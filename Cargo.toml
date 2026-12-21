@@ -2,7 +2,7 @@
 name = "citlali"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.91"
 publish = false
 default-run = "citlali"
 description = "CITLALI: fragment-based alignment and methylation analysis for paired-end reads"
