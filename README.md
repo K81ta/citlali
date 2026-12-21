@@ -4,7 +4,7 @@ CITLALI maps untrimmed paired-end DNA and methylation reads to a linear referenc
 
 CITLALI is under active development.
 
-**[Run your first directional WGBS sample](docs/get-started.md)**. Start with your reference FASTA and paired FASTQs; prepare the reference once, run one library, then inspect its report, BAM and molecular CpG table. No Rust, Python, or external aligner is needed to run the executable. No public binary or Bioconda package is available yet. To get started, [build CITLALI from source](docs/install.md#build-from-source).
+**[Run your first directional WGBS sample](docs/get-started.md)**. Start with your reference FASTA and paired FASTQs; prepare the reference once, run one library, then inspect its report, BAM and molecular CpG table. No Rust, Python, or external aligner is needed to run the executable. See [installation](docs/install.md) for native archives and source builds.
 
 | I have… | What to do |
 | --- | --- |
