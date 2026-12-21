@@ -338,13 +338,22 @@ fn build_sam_header(
     }
     writeln!(
         &mut text,
-        "@PG\tID:CITLALI\tPN:CITLALI\tVN:{}",
-        crate::version()
+        "@PG\tID:CITLALI\tPN:CITLALI\tVN:{}\tCL:{}",
+        crate::version(),
+        command_line()
     )
     .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
     text.parse::<sam::Header>().map_err(|error| {
         BamOutputError::Projection(format!("SAM header validation failed: {error}"))
     })
+}
+
+/// The invocation as one header field. Separators inside arguments become spaces.
+fn command_line() -> String {
+    std::env::args_os()
+        .map(|argument| argument.to_string_lossy().replace(char::is_control, " "))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn validate_header_field(value: &str) -> Result<(), BamOutputError> {
@@ -422,7 +431,7 @@ fn projected_data(
     read_group: &str,
 ) -> Result<SamData, BamOutputError> {
     let record = &projected.record;
-    let mut fields = Vec::with_capacity(12);
+    let mut fields = Vec::with_capacity(13);
     if let Some(nm) = record.nm {
         fields.push((
             Tag::EDIT_DISTANCE,
@@ -437,6 +446,9 @@ fn projected_data(
     }
     if let Some(sa) = &record.sa {
         fields.push((Tag::OTHER_ALIGNMENTS, SamValue::from(sa.clone())));
+    }
+    if let Some(mate_cigar) = &record.mate_cigar {
+        fields.push((Tag::MATE_CIGAR, SamValue::from(mate_cigar.clone())));
     }
     if record.component_primary {
         fields.push((Tag::new(b'Z', b'E'), SamValue::from("component")));

@@ -1,4 +1,7 @@
 //! CLI regression: end settings select intervals on the original fragment.
+#[path = "support/bam.rs"]
+mod bam;
+
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -126,8 +129,8 @@ fn ordinary_three_prime_ignore_excludes_the_shared_interval_and_replays() {
     assert_eq!(coverage_starts(&baseline), [21, 31, 38, 46]);
     assert_eq!(coverage_starts(&adjusted), [21, 31, 46]);
     assert_eq!(
-        fs::read(baseline.join("alignments.bam")).unwrap(),
-        fs::read(adjusted.join("alignments.bam")).unwrap()
+        bam::content(&baseline.join("alignments.bam")),
+        bam::content(&adjusted.join("alignments.bam"))
     );
 
     let replay = root.join("replay");
@@ -223,8 +226,8 @@ fn read_through_masks_form_a_union_and_preserve_adapter_evidence() {
     assert_eq!(coverage_starts(&adjacent), [21, 31]);
     for changed_ignore in [excluded, adjacent] {
         assert_eq!(
-            fs::read(trimmed.join("alignments.bam")).unwrap(),
-            fs::read(changed_ignore.join("alignments.bam")).unwrap()
+            bam::content(&trimmed.join("alignments.bam")),
+            bam::content(&changed_ignore.join("alignments.bam"))
         );
     }
 }
