@@ -7,6 +7,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use tempfile::NamedTempFile;
 
+use super::cpg_report::CpgReportWriter;
 use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggregationError};
 use crate::fragment_record::{GenomicOrientation, RawObservationKey};
 use crate::input::ReadRole;
@@ -15,21 +16,25 @@ use crate::reference::CanonicalReference;
 use crate::runtime::digest::Sha256Writer;
 
 #[derive(Clone, Debug)]
-pub(crate) struct CytosineStats {
+pub(crate) struct TableStats {
     pub(crate) path: PathBuf,
     pub(crate) sha256: [u8; 32],
-    pub(crate) sites: u64,
+    pub(crate) rows: u64,
 }
 
-struct CytosineWriter {
+/// A gzip table that appears under its final name only when complete.
+pub(super) struct TableWriter {
     path: PathBuf,
     file: NamedTempFile,
     encoder: GzEncoder<Sha256Writer<File>>,
-    sites: u64,
+    rows: u64,
 }
 
-impl CytosineWriter {
-    fn create(path: &Path, compression: Compression) -> Result<Self, SiteAggregationError> {
+impl TableWriter {
+    pub(super) fn create(
+        path: &Path,
+        compression: Compression,
+    ) -> Result<Self, SiteAggregationError> {
         if path.exists() {
             return Err(SiteAggregationError::Configuration(format!(
                 "cytosine output already exists: {}",
@@ -45,21 +50,34 @@ impl CytosineWriter {
         let output = file
             .reopen()
             .map_err(|source| io_error("open temporary cytosine output", path, source))?;
-        let mut encoder = GzEncoder::new(Sha256Writer::new(output), compression);
-        writeln!(
-            encoder,
-            "contig\tposition\tstrand\tcontext\tmethylated\tunmethylated\tdepth\tpercent"
-        )
-        .map_err(|source| io_error("write cytosine header", path, source))?;
+        let encoder = GzEncoder::new(Sha256Writer::new(output), compression);
         Ok(Self {
             path: path.to_owned(),
             file,
             encoder,
-            sites: 0,
+            rows: 0,
         })
     }
 
-    fn finish(self) -> Result<CytosineStats, SiteAggregationError> {
+    fn write_header(&mut self, header: &str) -> Result<(), SiteAggregationError> {
+        writeln!(self.encoder, "{header}")
+            .map_err(|source| io_error("write cytosine header", &self.path, source))
+    }
+
+    pub(super) fn write_row(&mut self, row: std::fmt::Arguments<'_>) -> Result<(), String> {
+        self.encoder
+            .write_fmt(row)
+            .and_then(|()| self.encoder.write_all(b"\n"))
+            .map_err(|error| format!("write cytosine output {}: {error}", self.path.display()))?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn finish(self) -> Result<TableStats, SiteAggregationError> {
         let writer = self
             .encoder
             .finish()
@@ -73,10 +91,10 @@ impl CytosineWriter {
         self.file
             .persist_noclobber(&self.path)
             .map_err(|error| io_error("publish cytosine output", &self.path, error.error))?;
-        Ok(CytosineStats {
+        Ok(TableStats {
             path: self.path,
             sha256,
-            sites: self.sites,
+            rows: self.rows,
         })
     }
 }
@@ -84,13 +102,15 @@ impl CytosineWriter {
 pub(super) struct CoverageStats {
     pub(super) records_written: u64,
     pub(super) digest: Option<[u8; 32]>,
-    pub(super) cytosines: Option<CytosineStats>,
+    pub(super) cytosines: Option<TableStats>,
+    pub(super) cpg_report: Option<TableStats>,
 }
 
 pub(super) struct CoverageWriter<'a> {
     encoder: Option<GzEncoder<Sha256Writer<File>>>,
     trace: Option<(PathBuf, GzEncoder<NamedTempFile>)>,
-    cytosines: Option<CytosineWriter>,
+    cytosines: Option<TableWriter>,
+    cpg_report: Option<CpgReportWriter<'a>>,
     reference: &'a CanonicalReference,
     target: CoverageTarget,
     contexts: super::CoverageContextPolicy,
@@ -149,12 +169,29 @@ impl<'a> CoverageWriter<'a> {
             .cytosine_path
             .as_deref()
             .map(|path| {
-                CytosineWriter::create(path, Compression::new(config.compression_level.min(9)))
+                let mut table =
+                    TableWriter::create(path, Compression::new(config.compression_level.min(9)))?;
+                table.write_header(
+                    "contig\tposition\tstrand\tcontext\tmethylated\tunmethylated\tdepth\tpercent",
+                )?;
+                Ok::<_, SiteAggregationError>(table)
+            })
+            .transpose()?;
+        let cpg_report = config
+            .cpg_report_path
+            .as_deref()
+            .map(|path| {
+                CpgReportWriter::create(
+                    path,
+                    reference,
+                    Compression::new(config.compression_level.min(9)),
+                )
             })
             .transpose()?;
         Ok(Self {
             trace,
             cytosines,
+            cpg_report,
             encoder,
             reference,
             target: config.target,
@@ -188,11 +225,13 @@ impl<'a> CoverageWriter<'a> {
             file.persist_noclobber(&path)
                 .map_err(|error| io_error("publish contributor output", &path, error.error))?;
         }
-        let cytosines = self.cytosines.map(CytosineWriter::finish).transpose()?;
+        let cytosines = self.cytosines.map(TableWriter::finish).transpose()?;
+        let cpg_report = self.cpg_report.map(CpgReportWriter::finish).transpose()?;
         Ok(CoverageStats {
             records_written: self.records_written,
             digest,
             cytosines,
+            cpg_report,
         })
     }
 
@@ -242,6 +281,11 @@ impl<'a> CoverageWriter<'a> {
         if !self.matches_target(key) {
             return Ok(());
         }
+        if key.context == CytosineContext::Cg
+            && let Some(report) = &mut self.cpg_report
+        {
+            report.write_site(key, methylated, unmethylated)?;
+        }
         let coverage = self.contexts.includes(key.context);
         let cytosine_context = match key.context {
             CytosineContext::Cg => Some("CG"),
@@ -285,13 +329,11 @@ impl<'a> CoverageWriter<'a> {
             } else {
                 '-'
             };
-            writeln!(
-                writer.encoder,
+            writer.write_row(format_args!(
                 "{}\t{coordinate}\t{strand}\t{context}\t{methylated}\t{unmethylated}\t{}\t{percent}",
-                contig.name, denominator.get()
-            )
-            .map_err(|error| format!("write cytosine output {}: {error}", writer.path.display()))?;
-            writer.sites += 1;
+                contig.name,
+                denominator.get()
+            ))?;
         }
         Ok(())
     }
@@ -303,7 +345,11 @@ fn percent_text(methylated: u64, denominator: NonZeroU64) -> String {
     format!("{}.{:06}", scaled / 1_000_000, scaled % 1_000_000)
 }
 
-fn io_error(operation: &'static str, path: &Path, source: std::io::Error) -> SiteAggregationError {
+pub(super) fn io_error(
+    operation: &'static str,
+    path: &Path,
+    source: std::io::Error,
+) -> SiteAggregationError {
     SiteAggregationError::Io {
         operation,
         path: path.to_owned(),
@@ -319,7 +365,7 @@ mod tests {
     fn cytosine_writer_does_not_overwrite_a_concurrently_created_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cytosines.tsv.gz");
-        let writer = CytosineWriter::create(&path, Compression::default()).unwrap();
+        let writer = TableWriter::create(&path, Compression::default()).unwrap();
         assert!(!path.exists());
         std::fs::write(&path, b"existing").unwrap();
         let error = writer.finish().unwrap_err();

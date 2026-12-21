@@ -93,6 +93,8 @@ pub struct ExecutionReport {
     pub pat: Option<PatReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cytosines: Option<CytosineReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpg_report: Option<CytosineReport>,
     pub bam_sha256: Option<String>,
     pub bam_index_sha256: Option<String>,
     pub coverage_sha256: Option<String>,
@@ -666,6 +668,11 @@ fn render_html(summary: &WorkflowSummary) -> String {
         row(&mut html, "Cytosine table SHA-256", &report.sha256);
         row(&mut html, "Callable cytosine sites", report.sites);
     }
+    if let Some(report) = &execution.cpg_report {
+        row(&mut html, "Genome-wide CpG report", report.path.display());
+        row(&mut html, "CpG report SHA-256", &report.sha256);
+        row(&mut html, "Reference CpG cytosines", report.sites);
+    }
     optional_row(&mut html, "BAM records", execution.bam_records);
     optional_row(
         &mut html,
@@ -731,6 +738,7 @@ mod tests {
                 cpg_trace: None,
                 pat: None,
                 cytosines: None,
+                cpg_report: None,
                 mbias: None,
                 bam_sha256: None,
                 bam_index_sha256: None,

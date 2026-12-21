@@ -136,3 +136,26 @@ are omitted. Counts are molecular calls after grouping and exclusions.
 Depth is methylated plus unmethylated calls, and percent is the methylated
 percentage rounded to six decimal places. Summing counts and callable
 rows by context reproduces the corresponding report counts.
+
+## Optional genome-wide CpG report
+
+For WGBS, select `cpg-report` in `--emit` on `run meth` or `export` to write
+`methylation.CpG_report.txt.gz`. It uses the layout of Bismark's
+`coverage2cytosine` report, which tools such as bsseq read directly. The file has no header.
+
+| Column | Meaning |
+| --- | --- |
+| 1 | Chromosome |
+| 2 | 1-based position |
+| 3 | Strand of the cytosine |
+| 4 | Methylated molecule count |
+| 5 | Unmethylated molecule count |
+| 6 | Context, always `CG` |
+| 7 | Trinucleotide on that strand, such as `CGT` |
+
+The report lists both cytosines of every CpG in the prepared reference, in
+reference order. Uncovered cytosines have zero counts. As in Bismark, a cytosine
+whose trinucleotide would cross a contig end is omitted, and so are both
+cytosines of a CpG that ends a contig. The counts equal those in
+`methylation.cov.gz`. A human genome gives nearly 60 million rows, so the file is
+not written by default.

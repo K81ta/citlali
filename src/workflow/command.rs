@@ -47,6 +47,7 @@ pub struct OutputRequest {
     pub require_methylation: bool,
     pub pat: bool,
     pub cytosine_report: bool,
+    pub cpg_report: bool,
     pub mbias_report: bool,
 }
 
@@ -57,9 +58,12 @@ impl OutputRequest {
                 || self.emit == OutputSet::Coverage
                 || self.pat
                 || self.cytosine_report
+                || self.cpg_report
                 || self.cpg_trace)
         {
-            return Err("coverage, pat and cytosines require a methylation library".to_owned());
+            return Err(
+                "coverage, pat, cytosines and cpg-report require a methylation library".to_owned(),
+            );
         }
         Ok(())
     }
@@ -393,13 +397,11 @@ fn publish(
         pat.path = output.join(pat.path.file_name().expect("staged PAT filename"));
         pat.index_path = output.join(pat.index_path.file_name().expect("staged CSI filename"));
     }
-    if let Some(cytosines) = &mut execution.cytosines {
-        cytosines.path = output.join(
-            cytosines
-                .path
-                .file_name()
-                .expect("staged cytosine filename"),
-        );
+    for table in [&mut execution.cytosines, &mut execution.cpg_report]
+        .into_iter()
+        .flatten()
+    {
+        table.path = output.join(table.path.file_name().expect("staged cytosine filename"));
     }
     crate::report::write_reports(staged.path(), &summary)?;
     staged
