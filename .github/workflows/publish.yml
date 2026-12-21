@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    paths: [CITATION.cff]
+    paths: [CITATION.cff, .github/workflows/publish.yml]
   workflow_dispatch:
 
 permissions:
@@ -106,6 +106,7 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Publish the versioned release
+        shell: bash
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,7 +124,8 @@ jobs:
               echo "Release $tag is already published"
               exit 0
             fi
-            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha' 2>/dev/null || true)
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -r --arg ref "refs/tags/$tag" '.[] | select(.ref == $ref) | .object.type + " " + .object.sha')
             if [[ -z "$ref" ]]; then
               gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
             elif [[ "$ref" != "commit $GITHUB_SHA" ]]; then
