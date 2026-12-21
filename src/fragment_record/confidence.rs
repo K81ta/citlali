@@ -4,6 +4,10 @@ use super::MappingState;
 
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
+/// Allowance for competitors that a limited search may have left unexamined,
+/// equal to a tenfold higher error probability.
+const LIMITED_SEARCH_PENALTY: i128 = 10;
+
 // Convert fixed-point natural-log scores to Phred units.
 pub(crate) fn margin_phred(best: i64, competing: i64) -> i128 {
     ((i128::from(best) - i128::from(competing)) * 4343) / (1000_i128 << 32)
@@ -99,14 +103,18 @@ impl MapqEvidence {
         let margin = self
             .best_competitor_score
             .map_or(support, |score| margin_phred(self.best_score, score));
-        let cap = if self.unresolved_competitor {
-            19
-        } else if search.limited() {
-            20
+        let (margin, cap) = if self.unresolved_competitor {
+            (margin, 19)
         } else if self.competitor_absent_censored {
-            30
+            (margin, if search.limited() { 20 } else { 30 })
+        } else if search.limited() {
+            // The allowance ranks accepted placements. It does not change
+            // which placements reach the correspondence threshold.
+            let threshold = i128::from(MIN_CORRESPONDENCE_QUALITY);
+            let discounted = (margin - LIMITED_SEARCH_PENALTY).max(margin.min(threshold));
+            (discounted, 60)
         } else {
-            60
+            (margin, 60)
         };
         margin.clamp(1, support.min(cap)) as u8
     }
@@ -145,10 +153,23 @@ mod tests {
             unresolved_competitor: true,
             ..repeat
         };
-        assert_eq!(
-            MapqStatus::Uncalibrated.projected(Some(repeat), repeat_search, false),
-            Some(20)
-        );
+        let limited = |best_competitor_score, support| {
+            let evidence = MapqEvidence {
+                best_competitor_score,
+                competitor_absent_censored: best_competitor_score.is_none(),
+                aligned_atoms: support,
+                seed_supported_atoms: support,
+                ..evidence
+            };
+            MapqStatus::Uncalibrated.projected(Some(evidence), repeat_search, false)
+        };
+        // Margins of 4, 6, 10 and 40 nats are 17, 26, 43 and 173 Phred.
+        assert_eq!(limited(Some(96 * NAT), 80), Some(17));
+        assert_eq!(limited(Some(94 * NAT), 80), Some(20));
+        assert_eq!(limited(Some(90 * NAT), 80), Some(33));
+        assert_eq!(limited(Some(60 * NAT), 80), Some(60));
+        assert_eq!(limited(Some(60 * NAT), 40), Some(40));
+        assert_eq!(limited(None, 80), Some(20));
         assert_eq!(
             MapqStatus::Uncalibrated.projected(Some(unresolved), repeat_search, false),
             Some(19)

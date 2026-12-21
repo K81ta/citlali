@@ -114,7 +114,7 @@ fn project_fragment(
     let r1_primary = primary_summary(&r1_records);
     let r2_primary = primary_summary(&r2_records);
     let proper = proper_pair(best, &r1_records, &r2_records, &geometry);
-    let tlen = template_lengths(r1_primary, r2_primary)?;
+    let tlen = template_lengths(r1_primary.as_ref(), r2_primary.as_ref())?;
 
     let paired = r2.is_some();
     let r1_sa = sa_strings(&r1_records, reference)?;
@@ -127,7 +127,7 @@ fn project_fragment(
         r1_records,
         ReadRole::R1,
         paired,
-        r2_primary,
+        r2_primary.as_ref(),
         proper,
         tlen.0,
         &r1_sa,
@@ -140,7 +140,7 @@ fn project_fragment(
         r2_records,
         ReadRole::R2,
         paired,
-        r1_primary,
+        r1_primary.as_ref(),
         proper,
         tlen.1,
         &r2_sa,
@@ -252,12 +252,13 @@ fn assign_primary(records: &mut [DraftRecord], raw: Option<RawPrimary>) -> bool 
     exact.is_some()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PrimarySummary {
     ref_id: i32,
     pos: i32,
     end: i32,
     reverse: bool,
+    cigar: String,
 }
 
 fn primary_summary(records: &[DraftRecord]) -> Option<PrimarySummary> {
@@ -269,6 +270,7 @@ fn primary_summary(records: &[DraftRecord]) -> Option<PrimarySummary> {
             pos: record.pos,
             end: record.end,
             reverse: record.reverse,
+            cigar: cigar_string(&record.cigar),
         })
 }
 
@@ -297,8 +299,8 @@ fn proper_pair(
 }
 
 fn template_lengths(
-    r1: Option<PrimarySummary>,
-    r2: Option<PrimarySummary>,
+    r1: Option<&PrimarySummary>,
+    r2: Option<&PrimarySummary>,
 ) -> Result<(i32, i32), String> {
     let (Some(r1), Some(r2)) = (r1, r2) else {
         return Ok((0, 0));
@@ -365,7 +367,7 @@ fn finalize_mate_records(
     records: Vec<DraftRecord>,
     role: ReadRole,
     paired: bool,
-    mate_primary: Option<PrimarySummary>,
+    mate_primary: Option<&PrimarySummary>,
     proper: bool,
     tlen: i32,
     sa: &[Option<String>],
@@ -420,6 +422,7 @@ fn finalize_mate_records(
             nm: record.nm,
             md: record.md,
             sa: sa.get(index).cloned().flatten(),
+            mate_cigar: mate_primary.map(|mate| mate.cigar.clone()),
             component_primary: component_primary && record.primary && mapped_record,
             state,
             global_ordinal,
@@ -994,29 +997,37 @@ mod tests {
             pos: 10,
             end: 26,
             reverse: false,
+            cigar: "16M".to_owned(),
         };
         let r2 = PrimarySummary {
             reverse: true,
-            ..r1
+            ..r1.clone()
         };
-        assert_eq!(template_lengths(Some(r1), Some(r2)).unwrap(), (16, -16));
-        assert_eq!(template_lengths(Some(r1), None).unwrap(), (0, 0));
-        assert_eq!(template_lengths(None, Some(r2)).unwrap(), (0, 0));
+        assert_eq!(template_lengths(Some(&r1), Some(&r2)).unwrap(), (16, -16));
+        assert_eq!(template_lengths(Some(&r1), None).unwrap(), (0, 0));
+        assert_eq!(template_lengths(None, Some(&r2)).unwrap(), (0, 0));
         assert_eq!(
-            template_lengths(Some(r1), Some(PrimarySummary { ref_id: 1, ..r2 })).unwrap(),
+            template_lengths(
+                Some(&r1),
+                Some(&PrimarySummary {
+                    ref_id: 1,
+                    ..r2.clone()
+                })
+            )
+            .unwrap(),
             (0, 0)
         );
         let split_primary = PrimarySummary {
             pos: 30,
             end: 46,
-            ..r2
+            ..r2.clone()
         };
         assert_eq!(
-            template_lengths(Some(r1), Some(split_primary)).unwrap(),
+            template_lengths(Some(&r1), Some(&split_primary)).unwrap(),
             (36, -36)
         );
         assert_eq!(
-            template_lengths(Some(split_primary), Some(r1)).unwrap(),
+            template_lengths(Some(&split_primary), Some(&r1)).unwrap(),
             (-36, 36)
         );
     }

@@ -20,7 +20,21 @@ Reverse-strand records emit reverse-complemented SEQ and reversed QUAL as requir
 
 Each mapped record soft-clips bases outside its displayed genomic alignment, including unassigned bases at read ends and between genomic sources. A retained insertion assigned to the displayed genomic source uses an `I` operation. Both projections calculate `NM`, `MD`, and `SA` from the displayed alignments.
 
-In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. Current runs estimate MAPQ from the retained score margin and aligned and seed-supported positions, with caps for limited search evidence. The resulting values are uncalibrated. Export can also use calibrated confidence when it is present in the artifact. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment. Tags `ZQ` and `ZK` describe the stored fragment and component confidence states.
+In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. Current runs [estimate MAPQ](#estimated-mapq) from the score margin over the best competing placement. The resulting values are uncalibrated. Export can also use calibrated confidence when it is present in the artifact. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment. Tags `ZQ` and `ZK` describe the stored fragment and component confidence states.
+
+### Estimated MAPQ
+
+The estimate starts from the score margin over the best competing placement, in Phred units. It cannot exceed the number of aligned, seed-supported positions, or the following maximum:
+
+| Situation | Estimate |
+| --- | --- |
+| Complete search with a known competitor | Margin, at most 60 |
+| Search stopped at a limit, with a known competitor | Margin minus 10, at most 60. A margin of 20 or more is not reduced below 20. |
+| Complete search without a competitor | At most 30 |
+| Search stopped at a limit, without a competitor | At most 20 |
+| Another placement may compete but was not resolved | At most 19 |
+
+The reduction of 10 allows for a competitor that a [limited search](placement.md) did not examine. It is a general rule and was not fitted to a data set. A MAPQ of 20 or more is the [threshold for CpG counting](methylation.md).
 
 For paired input, mate coordinates and flags derive from the finalized representative alignment. The proper-pair flag requires one genomic source, one mapped piece per mate, and expected mate order for the source orientation. TLEN spans the outer reference coordinates of the two primary mates on the same contig, including split projections. The leftmost primary has positive TLEN and its mate has negative TLEN. For equal starts, R1 has positive TLEN. Intercontig pairs, missing primary mates, and supplementary records have TLEN zero.
 
@@ -58,7 +72,9 @@ CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer
 | `ZE` | Quantification projection when an original mate origin disappears | `component` (see [Quantification projection](#quantification-projection)) |
 | `RG` | Every projected record | Explicit read-group ID or generated `citlali-source-<source_id>` |
 
-`NM`, `MD`, and `SA` are emitted when applicable with their standard SAM meanings.
+`NM`, `MD`, `SA`, and `MC` are emitted when applicable with their standard SAM meanings. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
+
+The `@PG` header line records the CITLALI version (`VN`) and the command that wrote the file (`CL`). `CL` contains the paths given on the command line, so check it before sharing a BAM file publicly. It is also the only difference between BAM files written by equivalent commands.
 
 A query-only mate is emitted unmapped with its raw SEQ/QUAL, even when the fragment has a mapped anchor in the other mate. Query-only insertions create no mapped position, reference correspondence or methylation evidence. The molecule key remains unavailable when the required physical endpoint is not established.
 
@@ -68,7 +84,7 @@ A query-only mate is emitted unmapped with its raw SEQ/QUAL, even when the fragm
 
 For partial overlap, R1 retains the shared sequence when R2 has a separate aligned 5′ end. If only R1 has a separate aligned 5′ end, R2 retains the overlap. When both 5′ ends lie in the overlap, the preferred cut is the midpoint of the shared aligned span in R1 coordinates. For both partial and complete overlaps, the exporter moves the cut as little as possible to keep insertions and deletions with both aligned flanks in one mate. If the 5′ endpoints preclude retaining every indel in one mate, it selects the cut that retains the most complete indels. Each mate retains its 5′ part and soft-clips the redundant 3′ part. If the only aligned physical base is shared, R1 retains it and R2 is emitted unmapped. A deletion contributes to the CIGAR when the retained piece spans its flanks.
 
-Both mates keep their original sequence, read identity and orientation. An agreeing pair of observations contributes the greater Phred quality to the retained copy. A disagreement or primer-derived physical base contributes quality zero with the retained base unchanged. Aligned technical observations also receive quality zero. An extractor with a positive minimum base quality excludes those positions. Soft-clipped observations retain their original qualities. Mate coordinates, TLEN, NM, MD, SA and the coordinate index describe the exported pieces. The original pair geometry and molecule grouping determine proper-pair and duplicate eligibility.
+Both mates keep their original sequence, read identity and orientation. An agreeing pair of observations contributes the greater Phred quality to the retained copy. A disagreement or primer-derived physical base contributes quality zero with the retained base unchanged. Aligned technical observations also receive quality zero. An extractor with a positive minimum base quality excludes those positions. Soft-clipped observations retain their original qualities. Mate coordinates, TLEN, NM, MD, SA, MC and the coordinate index describe the exported pieces. The original pair geometry and molecule grouping determine proper-pair and duplicate eligibility.
 
 The exporter preserves each raw primary component and its strand-specific 5′ alignment coordinate when that origin survives clipping. If only another piece of the same component survives, it selects that component before considering other components. If an original mate origin disappears, both mapped primaries carry `ZE:Z:component`. Their MAPQ and the MAPQ in each corresponding SA entry then refer to the component actually displayed. The paired-origin calibration target refers to the raw BAM primary pair. A placement tie retains MAPQ 0.
 

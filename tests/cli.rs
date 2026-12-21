@@ -1,3 +1,5 @@
+#[path = "support/bam.rs"]
+mod bam;
 #[path = "support/cli.rs"]
 mod cli;
 
@@ -12,6 +14,19 @@ fn binary() -> &'static str {
 }
 fn run(args: &[&str]) -> Output {
     cli::command(args)
+}
+/// Each BAM header records its own command, which also moves the index offsets.
+fn assert_same_file(name: &str, actual: &Path, expected: &Path) {
+    let (actual, expected) = (actual.join(name), expected.join(name));
+    match name {
+        "alignments.bam" => assert_eq!(bam::content(&actual), bam::content(&expected)),
+        "alignments.bam.bai" => assert!(actual.is_file() && expected.is_file()),
+        _ => assert_eq!(
+            fs::read(&actual).unwrap(),
+            fs::read(&expected).unwrap(),
+            "{name}"
+        ),
+    }
 }
 fn prepare(fasta: &Path, output: &Path) {
     let mut command = Command::new(binary());
@@ -465,14 +480,24 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
         &second_output,
         &["--threads", &usize::MAX.to_string(), "--mem", "256MiB"],
     ));
-    for name in [
-        "alignments.bam",
-        "alignments.bam.bai",
-        "mapping.citlali-fragments",
-    ] {
-        let bytes = fs::read(output.join(name)).unwrap();
-        assert!(!bytes.is_empty());
-        assert_eq!(bytes, fs::read(second_output.join(name)).unwrap(), "{name}");
+    assert_same_file("alignments.bam", &second_output, &output);
+    assert_same_file("mapping.citlali-fragments", &second_output, &output);
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    let header = bam.read_header().unwrap();
+    let program = header.programs().as_ref().values().next().unwrap();
+    let command = noodles_sam::header::record::value::map::program::tag::COMMAND_LINE;
+    let recorded = program.other_fields().get(&command).unwrap().to_string();
+    assert!(recorded.contains(" run dna "), "{recorded}");
+    assert!(recorded.contains(output.to_str().unwrap()), "{recorded}");
+    let mate_cigar = noodles_sam::alignment::record::data::field::Tag::MATE_CIGAR;
+    for (record, expected) in bam.records().map(Result::unwrap).zip(["30M", "32M"]) {
+        let value = record.data().get(&mate_cigar).unwrap().unwrap();
+        let noodles_sam::alignment::record::data::field::Value::String(value) = value else {
+            panic!("MC must be a string");
+        };
+        assert_eq!(value, expected.as_bytes());
     }
     let report = read_report(&output, "run");
     assert_eq!(report["mode"], "dna");
@@ -1029,13 +1054,8 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
     let replay = dir.path().join("replay");
     cli::assert_success(&export(&reference, &artifact, &replay, &[]));
     for name in ["methylation.cov.gz", "alignments.bam", "alignments.bam.bai"] {
-        let expected = fs::read(baseline.join(name)).unwrap();
-        assert_eq!(fs::read(run.join(name)).unwrap(), expected, "{name} (run)");
-        assert_eq!(
-            fs::read(replay.join(name)).unwrap(),
-            expected,
-            "{name} (export)"
-        );
+        assert_same_file(name, &run, &baseline);
+        assert_same_file(name, &replay, &baseline);
     }
     let without_trace = dir.path().join("without-trace");
     cli::assert_success(&export(
@@ -1161,10 +1181,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     let rg = header.read_groups().values().next().unwrap();
     let pl = noodles_sam::header::record::value::map::read_group::tag::PLATFORM;
     assert_eq!(rg.other_fields().get(&pl).unwrap(), "ILLUMINA");
-    assert_eq!(
-        fs::read(bam).unwrap(),
-        fs::read(replay.join("alignments.bam")).unwrap()
-    );
+    assert_same_file("alignments.bam", &replay, &asymmetric);
     let asymmetric_run = read_report(&asymmetric, "run");
     let asymmetric_export = read_report(&replay, "export");
     assert_eq!(
@@ -1289,11 +1306,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         }
         for result in [&selected, &replay] {
             for name in files {
-                assert_eq!(
-                    fs::read(result.join(name)).unwrap(),
-                    fs::read(output.join(name)).unwrap(),
-                    "{name}"
-                );
+                assert_same_file(name, result, &output);
             }
             for name in omitted {
                 assert!(!result.join(name).exists());
