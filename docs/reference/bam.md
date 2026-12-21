@@ -20,7 +20,21 @@ Reverse-strand records emit reverse-complemented SEQ and reversed QUAL as requir
 
 Each mapped record soft-clips bases outside its displayed genomic alignment, including unassigned bases at read ends and between genomic sources. A retained insertion assigned to the displayed genomic source uses an `I` operation. Both projections calculate `NM`, `MD`, and `SA` from the displayed alignments.
 
-In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. Current runs estimate MAPQ from the retained score margin and aligned and seed-supported positions, with caps for limited search evidence. The resulting values are uncalibrated. Export can also use calibrated confidence when it is present in the artifact. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment. Tags `ZQ` and `ZK` describe the stored fragment and component confidence states.
+In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. Current runs [estimate MAPQ](#estimated-mapq) from the score margin over the best competing placement. The resulting values are uncalibrated. Export can also use calibrated confidence when it is present in the artifact. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment. Tags `ZQ` and `ZK` describe the stored fragment and component confidence states.
+
+### Estimated MAPQ
+
+The estimate starts from the score margin over the best competing placement, in Phred units. It cannot exceed the number of aligned, seed-supported positions, or the following maximum:
+
+| Situation | Estimate |
+| --- | --- |
+| Complete search with a known competitor | Margin, at most 60 |
+| Search stopped at a limit, with a known competitor | Margin minus 10, at most 60. A margin of 20 or more is not reduced below 20. |
+| Complete search without a competitor | At most 30 |
+| Search stopped at a limit, without a competitor | At most 20 |
+| Another placement may compete but was not resolved | At most 19 |
+
+The reduction of 10 allows for a competitor that a [limited search](placement.md) did not examine. It is a general rule and was not fitted to a data set. A MAPQ of 20 or more is the [threshold for CpG counting](methylation.md).
 
 For paired input, mate coordinates and flags derive from the finalized representative alignment. The proper-pair flag requires one genomic source, one mapped piece per mate, and expected mate order for the source orientation. TLEN spans the outer reference coordinates of the two primary mates on the same contig, including split projections. The leftmost primary has positive TLEN and its mate has negative TLEN. For equal starts, R1 has positive TLEN. Intercontig pairs, missing primary mates, and supplementary records have TLEN zero.
 

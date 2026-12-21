@@ -8,7 +8,7 @@ use crate::mapper::score::WholeFragmentScorePolicy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SearchPolicy;
 impl SearchPolicy {
-    pub(crate) const PRIMARY_ANCHORS: usize = 24;
+    pub(crate) const PRIMARY_ANCHORS: usize = 96;
     pub(crate) const RESCUE_ANCHORS: usize = 4;
     pub(crate) const ANCHORS: usize = Self::PRIMARY_ANCHORS + Self::RESCUE_ANCHORS;
     /// Maximum reference gap between aligned inner ends of a separated same-source pair.
