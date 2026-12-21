@@ -2,9 +2,11 @@ name: Publish release
 
 on:
   pull_request:
-    paths: [.github/workflows/publish.yml]
+    paths: [.github/workflows/publish.yml, CITATION.cff]
   push:
+    branches: [main]
     tags: ['v*']
+    paths: [CITATION.cff]
   workflow_dispatch:
 
 permissions:
@@ -60,8 +62,17 @@ jobs:
           tar -xzf "citlali-$PLATFORM.tar.gz" -C release-smoke
           cli="./release-smoke/$EXE"
           version=$("$cli" --version)
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v${version#citlali }" ]]; then
-            echo "Tag $GITHUB_REF_NAME does not match $version" >&2
+          expected_tag=
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            expected_tag=$GITHUB_REF_NAME
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            citation_version=$(sed -n 's/^version: //p' CITATION.cff)
+            if [[ -n "$citation_version" ]]; then
+              expected_tag="v$citation_version"
+            fi
+          fi
+          if [[ -n "$expected_tag" && "$expected_tag" != "v${version#citlali }" ]]; then
+            echo "Release version $expected_tag does not match $version" >&2
             exit 1
           fi
           fixtures=tests/fixtures/paired-workflows
@@ -78,23 +89,47 @@ jobs:
           retention-days: 7
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.ref_type == 'branch'
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Create checksums and publish the existing tag
+      - name: Publish the versioned release
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum citlali-linux-x86_64.tar.gz citlali-macos-arm64.tar.gz citlali-windows-x86_64.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          tag=$GITHUB_REF_NAME
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            version=$(sed -n 's/^version: //p' ../CITATION.cff)
+            if [[ -z "$version" ]]; then
+              echo "No release version in CITATION.cff; nothing to publish"
+              exit 0
+            fi
+            tag="v$version"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $tag is already published"
+              exit 0
+            fi
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha' 2>/dev/null || true)
+            if [[ -z "$ref" ]]; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+            elif [[ "$ref" != "commit $GITHUB_SHA" ]]; then
+              echo "Refusing to publish: $tag points to a different commit" >&2
+              exit 1
+            fi
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             citlali-linux-x86_64.tar.gz citlali-macos-arm64.tar.gz citlali-windows-x86_64.tar.gz SHA256SUMS
