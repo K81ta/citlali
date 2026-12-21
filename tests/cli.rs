@@ -80,7 +80,8 @@ fn failure(output: Output, code: i32, message: &str) {
 
 #[test]
 fn public_help_and_version_match_the_compact_command_tree() {
-    let mut root = citlali::cli::command();
+    let executable = Path::new(binary()).file_name().unwrap().to_str().unwrap();
+    let mut root = citlali::cli::command().bin_name(executable);
     root.build();
     assert_eq!(
         root.get_subcommands()

@@ -12,7 +12,7 @@ use super::error::{invalid, Result};
 use super::packing::{base_code, GlobalBaseWriter, GlobalMaskWriter};
 use super::resource::{validate_resource_request, PrepareResourceRequest, ResourcePlanSummary};
 use crate::runtime::parser_io::buffer_sequence_file;
-use crate::runtime::publish::{sync_directory, StagedDir};
+use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -353,6 +353,8 @@ fn ensure_target_absent(target: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn sync_artifact_directories(root: &Path) -> Result<()> {
+    use crate::runtime::publish::sync_directory;
+
     sync_directory(&root.join("reference"))?;
     for space in crate::search::SearchSpace::ALL {
         let component = root.join("search").join(space.directory_name());
