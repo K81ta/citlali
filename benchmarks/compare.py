@@ -77,7 +77,7 @@ def run_biscuit(sh, _, index, reads, out, direction, clip, threads):
     if direction == 'pbat':
         reads = reads[::-1]
         filters += ' -p'  # keep improper pairs, which chimeric fragments produce
-    sh(f'biscuit align -@ {threads} -b 1 {fasta} {q(*reads)} | dupsifter {fasta} - '
+    sh(f'biscuit align -@ {threads} -b 1 {fasta} {q(*reads)} | dupsifter -O {q(out / "dupsifter.stat")} {fasta} - '
        f'| samtools sort -@ {threads} --write-index -o {q(bam)}##idx##{q(bam)}.bai -')
     sh(f'biscuit pileup -@ {threads} {filters} -o {q(out / "calls.vcf")} {fasta} {q(bam)}')
     sh(f'biscuit vcf2bed -t cg -c {q(out / "calls.vcf")} > {q(out / "calls.bed")}')
