@@ -25,9 +25,17 @@ jobs:
             platform: linux-x86_64
             target: x86_64-unknown-linux-musl
             executable: citlali
+          - os: ubuntu-22.04-arm
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            executable: citlali
           - os: macos-15
             platform: macos-arm64
             target: aarch64-apple-darwin
+            executable: citlali
+          - os: macos-15-intel
+            platform: macos-x86_64
+            target: x86_64-apple-darwin
             executable: citlali
           - os: windows-2025
             platform: windows-x86_64
@@ -111,7 +119,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum citlali-linux-x86_64.tar.gz citlali-macos-arm64.tar.gz citlali-windows-x86_64.tar.gz > SHA256SUMS
+          archives=(citlali-{linux-x86_64,linux-arm64,macos-arm64,macos-x86_64,windows-x86_64}.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS
           tag=$GITHUB_REF_NAME
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
             version=$(sed -n 's/^version: //p' ../CITATION.cff)
@@ -134,4 +143,4 @@ jobs:
             fi
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            citlali-linux-x86_64.tar.gz citlali-macos-arm64.tar.gz citlali-windows-x86_64.tar.gz SHA256SUMS
+            "${archives[@]}" SHA256SUMS
