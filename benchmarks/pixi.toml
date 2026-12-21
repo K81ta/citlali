@@ -1,0 +1,13 @@
+[workspace]
+name = "citlali-benchmarks"
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64", "osx-arm64"]
+
+[dependencies]
+python = ">=3.11"
+bismark = "==3.6.0"
+bowtie2 = "==2.5.5"
+biscuit = "1.11.0.*"
+dupsifter = "1.4.0.*"
+samtools = "==1.25"
+trim-galore = "==2.7.0"

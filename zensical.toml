@@ -29,6 +29,8 @@ nav = [
     { "Methylation Coverage" = "reference/methylation.md" },
     { "JSON & HTML Reports" = "reference/reports.md" },
     { "Reproducibility & Compatibility" = "reference/compatibility.md" },
+    { "Known Limitations" = "reference/limitations.md" },
+    { "Benchmarks" = "reference/benchmarks.md" },
   ] },
   { "Troubleshooting" = "troubleshooting.md" },
 ]
