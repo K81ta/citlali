@@ -2,7 +2,13 @@
 
 CITLALI is one native executable. The same program prepares the reference, maps reads, writes results, and screens methylation end settings.
 
-CITLALI is currently available from source. No public binaries or Bioconda package are available yet.
+Bioconda is not currently available. If there is no native release for your system, [build from source](#build-from-source).
+
+## Install a native release
+
+Visit [GitHub Releases](https://github.com/K81ta/citlali/releases) and choose the archive for your platform: Linux x86-64, macOS arm64, or Windows x86-64. Compare its SHA-256 digest with `SHA256SUMS`, then extract the archive.
+
+From the extracted directory, run `./citlali --version` on Linux or macOS, or `.\citlali.exe --version` in Windows PowerShell. Use that executable or add its directory to `PATH` before following the examples. The archive contains the executable and license notices, not example data.
 
 For analysis, use a computer with **at least 16 GB of installed RAM**. That is a machine requirement, not a request to give the entire machine to CITLALI. See [memory and scratch space](guide/results.md#memory-budget).
 
