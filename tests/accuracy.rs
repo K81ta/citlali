@@ -223,5 +223,7 @@ fn pbat_fragments_with_primer_mismatches() {
 
 #[test]
 fn chimeric_pbat_fragments() {
-    check(score("chimera", "pbat", "6"), [36_974, 541], [317, 1]);
+    // v0.1.1 recovered 317 CpGs. The deeper search finds competing placements
+    // for a few of these fragments and withholds their calls.
+    check(score("chimera", "pbat", "6"), [36_971, 544], [304, 1]);
 }
