@@ -1,0 +1,146 @@
+//! Canonical cytosine context for direct FragmentRecord evidence.
+
+use super::CytosineContext;
+use crate::reference::{CanonicalReference, ContigRecord, ReferenceError};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Conversion {
+    C2T,
+    G2A,
+}
+
+/// Express a canonical raw observation on the reference strand used for chemistry.
+pub(crate) fn reference_strand_base(
+    raw: &crate::fragment_record::RawObservation,
+    orientation: crate::fragment_record::GenomicOrientation,
+) -> Option<u8> {
+    let mut base = raw.base.to_ascii_uppercase();
+    if raw.complement_to_fragment {
+        base = complement_base(base)?;
+    }
+    if orientation == crate::fragment_record::GenomicOrientation::Reverse {
+        base = complement_base(base)?;
+    }
+    Some(base)
+}
+
+/// Return the context of a cytosine on the chemistry's canonical strand,
+/// or no site when the observation does not refer to a cytosine.
+pub(crate) fn reference_context(
+    reference: &CanonicalReference,
+    contig: &ContigRecord,
+    coordinate: u64,
+    chemistry: Conversion,
+) -> Result<Option<CytosineContext>, ReferenceError> {
+    if coordinate >= contig.base_length {
+        return Err(ReferenceError::Invalid(format!(
+            "requested base crosses contig {}",
+            contig.name,
+        )));
+    }
+    let decode = |position| reference.base_at(contig.base_offset + position);
+    let canonical = decode(coordinate)?;
+    let length = match (chemistry, canonical.to_ascii_uppercase()) {
+        (Conversion::C2T, b'C') => (contig.base_length - coordinate).min(3),
+        (Conversion::G2A, b'G') => coordinate.min(2) + 1,
+        _ => return Ok(None),
+    };
+    let mut oriented = [b'C', 0, 0];
+    for (offset, slot) in (1..length).zip(&mut oriented[1..]) {
+        *slot = match chemistry {
+            Conversion::C2T => decode(coordinate + offset)?,
+            Conversion::G2A => {
+                let Some(base) = complement_base(decode(coordinate - offset)?) else {
+                    return Ok(Some(CytosineContext::Unresolved));
+                };
+                base
+            }
+        };
+    }
+    Ok(Some(classify_oriented_context(
+        &oriented[..length as usize],
+    )))
+}
+
+fn classify_oriented_context(oriented: &[u8]) -> CytosineContext {
+    if oriented.len() < 2 {
+        return CytosineContext::Unresolved;
+    }
+    let second = oriented[1].to_ascii_uppercase();
+    if second == b'G' {
+        return CytosineContext::Cg;
+    }
+    if !is_h(second) || oriented.len() < 3 {
+        return CytosineContext::Unresolved;
+    }
+    let third = oriented[2].to_ascii_uppercase();
+    if third == b'G' {
+        CytosineContext::Chg
+    } else if is_h(third) {
+        CytosineContext::Chh
+    } else {
+        CytosineContext::Unresolved
+    }
+}
+
+pub(super) fn complement_base(base: u8) -> Option<u8> {
+    match base.to_ascii_uppercase() {
+        b'A' => Some(b'T'),
+        b'C' => Some(b'G'),
+        b'G' => Some(b'C'),
+        b'T' | b'U' => Some(b'A'),
+        _ => None,
+    }
+}
+
+const fn is_h(base: u8) -> bool {
+    matches!(base, b'A' | b'C' | b'T')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_context_covers_both_conversion_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let artifact = dir.path().join("reference.ref");
+        std::fs::write(&fasta, b">chr1\nCGCAGCTGC\n>chr2\nGNCG\n").unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let contig = reference.contig_by_internal_id(0).unwrap();
+        assert_eq!(
+            reference_context(&reference, contig, 0, Conversion::C2T).unwrap(),
+            Some(CytosineContext::Cg)
+        );
+        assert_eq!(
+            reference_context(&reference, contig, 2, Conversion::C2T).unwrap(),
+            Some(CytosineContext::Chg)
+        );
+        assert_eq!(
+            reference_context(&reference, contig, 4, Conversion::G2A).unwrap(),
+            Some(CytosineContext::Chg)
+        );
+        assert_eq!(
+            reference_context(&reference, contig, 7, Conversion::C2T).unwrap(),
+            None
+        );
+        // Do not read across contig boundaries even if the next base is G.
+        assert_eq!(
+            reference_context(&reference, contig, 8, Conversion::C2T).unwrap(),
+            Some(CytosineContext::Unresolved)
+        );
+        assert!(reference_context(&reference, contig, 9, Conversion::C2T).is_err());
+        let next = reference.contig_by_internal_id(1).unwrap();
+        assert_eq!(
+            reference_context(&reference, next, 0, Conversion::G2A).unwrap(),
+            Some(CytosineContext::Unresolved)
+        );
+        // Preserve the conservative reverse-strand ambiguity rule.
+        assert_eq!(
+            reference_context(&reference, next, 3, Conversion::G2A).unwrap(),
+            Some(CytosineContext::Unresolved)
+        );
+    }
+}

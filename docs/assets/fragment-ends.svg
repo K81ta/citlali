@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="710" height="342" viewBox="0 0 710 342" role="img" aria-labelledby="title desc">
+  <title id="title">Read ends in overlapping and read-through pairs</title>
+  <desc id="desc">In the first panel the middle of a long fragment is observed by both mates. R1 ends within the insert. In the second panel R1 reaches the physical end where R2 starts, then reads adapter sequence; R2 likewise reads through the other end. Only the template part of either read is eligible.</desc>
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#0a527e"/>
+    </marker>
+  </defs>
+  <rect width="710" height="342" rx="6" fill="#fff"/>
+  <g font-family="system-ui,sans-serif" font-size="15" fill="#172633">
+    <text x="14" y="24" font-size="18" font-weight="bold">Overlap: both mates cover the middle of one fragment</text>
+    <rect x="332" y="42" width="108" height="93" fill="#e1eef5"/>
+    <g fill="#344956">
+      <text x="16" y="61">Fragment</text><text x="16" y="93">R1</text><text x="16" y="126">R2</text>
+    </g>
+    <path d="M140 55H636 M140 49V61 M636 49V61" stroke="#344956" stroke-width="3" fill="none"/>
+    <g stroke="#0a527e" stroke-width="3" fill="none" marker-end="url(#arrow)">
+      <path d="M140 88H440"/><path d="M636 121H332"/>
+    </g>
+    <text x="112" y="93">5′</text><text x="450" y="93">3′</text>
+    <text x="648" y="126">5′</text><text x="308" y="126">3′</text>
+    <text x="231" y="155">The shaded interval is observed twice, not two molecules.</text>
+    <path d="M14 174H696" stroke="#b7c7d1"/>
+    <text x="14" y="201" font-size="18" font-weight="bold">Read-through: sequencing continues beyond the insert</text>
+    <text x="16" y="237">Fragment</text><text x="16" y="267">R1</text><text x="16" y="299">R2</text>
+    <path d="M220 231H518 M220 225V237 M518 225V237" stroke="#344956" stroke-width="3" fill="none"/>
+    <path d="M220 237V304 M518 237V304" stroke="#8397a5" stroke-dasharray="3 3"/>
+    <g stroke="#0a527e" stroke-width="3" fill="none" marker-end="url(#arrow)">
+      <path d="M220 262H518"/><path d="M518 294H220"/>
+    </g>
+    <g stroke="#945213" stroke-width="3" stroke-dasharray="5 3" fill="none">
+      <path d="M522 262H629 M216 294H109"/>
+    </g>
+    <text x="194" y="267">5′</text><text x="526" y="299">5′</text>
+    <text x="545" y="251" fill="#74400e">adapter</text><text x="127" y="315" fill="#74400e">adapter</text>
+    <text x="261" y="333">R1 template 3′ and R2 5′ refer to the same right end.</text>
+  </g>
+</svg>

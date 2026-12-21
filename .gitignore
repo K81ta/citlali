@@ -1,0 +1,20 @@
+/target/
+/.pixi/
+/.venv/
+/.venv-docs/
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+
+# Local measurement artifacts
+/results/
+/logs/
+
+# Generated documentation artifacts
+/site/
+/docs/reference/cli.md
+
+__pycache__/

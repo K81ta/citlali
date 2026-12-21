@@ -1,0 +1,434 @@
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::fragment::adapters::MateAdapter;
+use crate::fragment::{AdapterCandidateSource, FragmentInterpreter, PrimerInterval};
+use crate::fragment_record::AnalysisMode;
+use crate::fragment_record::{
+    AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, MoleculeGroupingPolicy,
+    RunSemanticCatalog, SourceCatalogEntry,
+};
+use crate::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
+use crate::mapper::policy::ProductionMappingPolicy;
+use crate::mapper::production::{mapping_policies, runtime_config};
+use crate::mapper::runtime::{run_captured_records, MapperRunContext};
+use crate::output::bam::BamOptions;
+use crate::reference::CanonicalReference;
+use crate::runtime::budget::{resolve_memory_budget, MemoryPlan};
+use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
+use crate::runtime::publish::StagedDir;
+use crate::search::{SearchError, SearchIndex, SearchSpace};
+const DEFAULT_COMPRESSION_LEVEL: u32 = 6;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OutputSet {
+    #[default]
+    All,
+    Bam,
+    Coverage,
+    None,
+}
+
+impl OutputSet {
+    pub(crate) fn bam(self) -> bool {
+        matches!(self, Self::All | Self::Bam)
+    }
+    pub(crate) fn coverage(self) -> bool {
+        matches!(self, Self::All | Self::Coverage)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OutputRequest {
+    pub emit: OutputSet,
+    pub cpg_trace: bool,
+    pub require_methylation: bool,
+    pub pat: bool,
+    pub cytosine_report: bool,
+    pub mbias_report: bool,
+}
+
+impl OutputRequest {
+    pub(crate) fn validate(self, mode: AnalysisMode) -> Result<(), String> {
+        if mode == AnalysisMode::Dna
+            && (self.require_methylation
+                || self.emit == OutputSet::Coverage
+                || self.pat
+                || self.cytosine_report
+                || self.cpg_trace)
+        {
+            return Err("coverage, pat and cytosines require a methylation library".to_owned());
+        }
+        Ok(())
+    }
+}
+
+pub use crate::fragment_record::EndLengths;
+
+pub struct AnalysisRunRequest {
+    pub mode: AnalysisMode,
+    pub reference: PathBuf,
+    pub r1: PathBuf,
+    pub r2: PathBuf,
+    pub output: PathBuf,
+    pub adapter_r1: Option<String>,
+    pub adapter_r2: Option<String>,
+    pub read_group: Option<String>,
+    pub sample: Option<String>,
+    pub library: Option<String>,
+    pub threads: Option<usize>,
+    pub memory_bytes: Option<u64>,
+    pub temp_dir: Option<PathBuf>,
+    pub primer_intervals: Vec<PrimerInterval>,
+    pub primer_length: EndLengths,
+    pub mbias_length: EndLengths,
+    pub primer_length_3p: EndLengths,
+    pub mbias_length_3p: EndLengths,
+    pub outputs: OutputRequest,
+    pub bam: BamOptions,
+    pub save_fragments: bool,
+}
+
+#[derive(Debug)]
+pub struct AnalysisRunError(String);
+
+impl AnalysisRunError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for AnalysisRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for AnalysisRunError {}
+
+pub(super) fn external_sort_config(root: PathBuf) -> ExternalSortConfig {
+    ExternalSortConfig {
+        temp_root: root,
+        // Molecules, BAM records and methylation rows can coexist. Leave
+        // a fourth share for merge heads, record decoding and codecs.
+        run_budget_divisor: 4,
+        merge_fan_in: 8,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethDirectionality {
+    Directional,
+    Pbat,
+    NonDirectional,
+}
+
+pub(super) enum RequestedAdapter {
+    Known,
+    None,
+    Sequence(Vec<u8>),
+}
+
+impl RequestedAdapter {
+    pub(super) fn candidates(&self) -> MateAdapter<'_> {
+        match self {
+            Self::Known => MateAdapter::Known,
+            Self::None => MateAdapter::None,
+            Self::Sequence(value) => MateAdapter::Sequence(value),
+        }
+    }
+}
+
+pub(super) fn normalize_adapter(
+    option: &str,
+    value: Option<&str>,
+) -> Result<RequestedAdapter, String> {
+    let Some(value) = value else {
+        return Ok(RequestedAdapter::Known);
+    };
+    if value.eq_ignore_ascii_case("none") {
+        return Ok(RequestedAdapter::None);
+    }
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|b| crate::fragment::adapters::is_adapter_base(b.to_ascii_uppercase()))
+    {
+        return Err(format!(
+            "{option}: expected a nonempty A/C/G/T sequence or none"
+        ));
+    }
+    Ok(RequestedAdapter::Sequence(
+        value.to_ascii_uppercase().into_bytes(),
+    ))
+}
+
+pub(super) struct OpenedMapping {
+    pub reference: CanonicalReference,
+    pub indexes: Vec<SearchIndex>,
+    pub production: ProductionMappingPolicy,
+    pub runtime: crate::mapper::runtime::RuntimeConfig,
+    pub streaming_bytes: usize,
+    pub with_indexes: usize,
+    pub without_indexes: usize,
+}
+
+pub(super) fn open_mapping(
+    root: &Path,
+    mode: AnalysisMode,
+    threads: Option<usize>,
+    budget: u64,
+) -> Result<OpenedMapping, String> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = threads.unwrap_or(available).min(available);
+    if workers == 0 {
+        return Err("threads must be greater than zero".to_owned());
+    }
+    let selected: &[SearchSpace] = if mode == AnalysisMode::Dna {
+        &[SearchSpace::Dna]
+    } else {
+        &[SearchSpace::C2t, SearchSpace::G2a]
+    };
+    let (reference, working) =
+        CanonicalReference::open_budgeted(root, selected, budget).map_err(|e| e.to_string())?;
+    let indexes = selected
+        .iter()
+        .map(|&space| SearchIndex::open(root, space, reference.reference_id()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| match error {
+            SearchError::Invalid(reason) => format!(
+                "{reason}. Run `citlali prepare` on the original FASTA in a new output directory."
+            ),
+            error => error.to_string(),
+        })?;
+    let production = ProductionMappingPolicy::for_reference(
+        mode,
+        reference.contigs().iter().map(|c| c.base_length).sum(),
+    );
+    let (runtime, streaming_bytes) = runtime_config(production, workers, working.with_indexes)?;
+    Ok(OpenedMapping {
+        reference,
+        indexes,
+        production,
+        runtime,
+        streaming_bytes,
+        with_indexes: working.with_indexes,
+        without_indexes: working.without_indexes,
+    })
+}
+
+pub(super) fn make_catalog(
+    mode: AnalysisMode,
+    reference: &CanonicalReference,
+    source: &crate::input::IdentifiedInputSource,
+    read_group: Option<String>,
+    policies: crate::fragment_record::MappingPolicyProvenance,
+    adapters: AdapterCandidateSource<'_>,
+) -> Result<RunSemanticCatalog, String> {
+    let mut entry = SourceCatalogEntry::from_identified_source(source, policies);
+    entry.read_group = read_group;
+    entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
+    for role in ReadRole::ALL {
+        adapters.for_each_candidate(role, |name, sequence| {
+            entry.adapter_candidates.push(AdapterCandidateSummary {
+                role: EvidenceRole::from(role),
+                name: name.to_owned(),
+                sequence: String::from_utf8(sequence.to_vec()).expect("validated adapter sequence"),
+            });
+        });
+    }
+    RunSemanticCatalog::new(reference.reference_id(), mode, vec![entry]).map_err(|e| e.to_string())
+}
+
+pub fn execute_run(
+    request: AnalysisRunRequest,
+) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
+    execute_run_inner(request).map_err(AnalysisRunError::new)
+}
+
+fn execute_run_inner(
+    request: AnalysisRunRequest,
+) -> Result<crate::workflow::WorkflowSummary, String> {
+    request.outputs.validate(request.mode)?;
+    let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
+    let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;
+    let adapters =
+        AdapterCandidateSource::PerMate([adapters_r1.candidates(), adapters_r2.candidates()]);
+    let memory = resolve_memory_budget(request.memory_bytes)?;
+    let OpenedMapping {
+        reference,
+        indexes,
+        production,
+        runtime,
+        streaming_bytes,
+        without_indexes,
+        ..
+    } = open_mapping(
+        &request.reference,
+        request.mode,
+        request.threads,
+        memory.budget_bytes,
+    )?;
+    let end_intervals = FragmentEndIntervals {
+        primer: request.primer_length,
+        mbias: request.mbias_length,
+        primer_3p: request.primer_length_3p,
+        mbias_3p: request.mbias_length_3p,
+    };
+    let mut assignment = SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1));
+    if let Some(sample) = request.sample {
+        assignment = assignment.with_sample_label(sample);
+    }
+    if let Some(library) = request.library {
+        assignment = assignment.with_library_label(library);
+    }
+    let source = InputSource::paired(1, request.r1, request.r2).with_sample_library(assignment);
+    let policies = mapping_policies(
+        request.mode,
+        &request.primer_intervals,
+        production,
+        end_intervals,
+    );
+    let catalog = make_catalog(
+        request.mode,
+        &reference,
+        &source,
+        request.read_group,
+        policies,
+        adapters,
+    )?;
+    let interpreter = FragmentInterpreter::new_with_source(adapters)
+        .with_primer_lengths(end_intervals.primer.0)
+        .with_trim_lengths_3p(end_intervals.primer_3p.0)
+        .with_primer_intervals(&request.primer_intervals);
+    publish(
+        &request.output,
+        request.temp_dir.as_deref(),
+        memory,
+        without_indexes,
+        request.outputs,
+        request.save_fragments,
+        |config, spill_tracker| {
+            let reference = &reference;
+            super::run(
+                super::RunSemantics {
+                    reference,
+                    catalog: &catalog,
+                    end_intervals,
+                },
+                config,
+                request.bam,
+                spill_tracker,
+                streaming_bytes,
+                move |sink| {
+                    let context = MapperRunContext {
+                        interpreter,
+                        mode: request.mode,
+                        reference,
+                        index: &indexes,
+                    };
+                    run_captured_records(vec![source], context, runtime, sink)
+                        .map_err(|error| error.to_string())
+                },
+            )
+        },
+    )
+}
+
+// Both commands publish the same set of files together. A failed replay
+// leaves neither a partial result nor a path that prevents retrying it.
+fn publish(
+    output: &Path,
+    temp_dir: Option<&Path>,
+    memory: MemoryPlan,
+    memory_bytes: usize,
+    outputs: OutputRequest,
+    save_fragments: bool,
+    produce: impl FnOnce(
+        &super::WorkflowOutputConfig,
+        &SpillDiskTracker,
+    ) -> Result<super::WorkflowSummary, String>,
+) -> Result<super::WorkflowSummary, String> {
+    let staged = StagedDir::create(output, ".citlali-run-").map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!("output already exists: {}", output.display())
+        } else {
+            e.to_string()
+        }
+    })?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".citlali-sort-")
+        .tempdir_in(temp_dir.unwrap_or(staged.parent()))
+        .map_err(|e| e.to_string())?;
+    let temp_root = scratch.path().to_owned();
+    let config = super::WorkflowOutputConfig {
+        bam_sort: external_sort_config(temp_root.join("bam-sort")),
+        meth_sort: external_sort_config(temp_root.join("meth-sort")),
+        root: staged.path().to_owned(),
+        temp_root,
+        compression_level: DEFAULT_COMPRESSION_LEVEL,
+        memory_bytes,
+        outputs,
+        save_fragments,
+    };
+    let mut summary = produce(&config, &SpillDiskTracker::new())?;
+    scratch.close().map_err(|e| e.to_string())?;
+    let execution = &mut summary.execution_summary;
+    execution.memory = Some(memory);
+    let paths = [
+        &mut execution.bam,
+        &mut execution.bam_index,
+        &mut execution.coverage,
+        &mut execution.cpg_trace,
+    ];
+    let saved_artifact = save_fragments.then_some(&mut execution.artifact);
+    for path in paths.into_iter().chain(saved_artifact).flatten() {
+        // These products are named files directly inside the stage. An export's
+        // input artifact is not a product and retains its original path.
+        *path = output.join(path.file_name().expect("staged output has a filename"));
+    }
+    if let Some(pat) = &mut execution.pat {
+        pat.path = output.join(pat.path.file_name().expect("staged PAT filename"));
+        pat.index_path = output.join(pat.index_path.file_name().expect("staged CSI filename"));
+    }
+    if let Some(cytosines) = &mut execution.cytosines {
+        cytosines.path = output.join(
+            cytosines
+                .path
+                .file_name()
+                .expect("staged cytosine filename"),
+        );
+    }
+    crate::report::write_reports(staged.path(), &summary)?;
+    staged
+        .publish()
+        .map_err(|e| format!("publish output {}: {e}", output.display()))?;
+    Ok(summary)
+}
+
+pub fn execute_export(
+    reference_path: &Path,
+    artifact: &Path,
+    output: PathBuf,
+    memory: Option<u64>,
+    temp_dir: Option<&Path>,
+    outputs: OutputRequest,
+    options: BamOptions,
+) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
+    let memory = resolve_memory_budget(memory).map_err(AnalysisRunError::new)?;
+    let (reference, working) =
+        CanonicalReference::open_budgeted(reference_path, &[], memory.budget_bytes)
+            .map_err(|error| AnalysisRunError::new(error.to_string()))?;
+    publish(
+        &output,
+        temp_dir,
+        memory,
+        working.without_indexes,
+        outputs,
+        false,
+        |config, spill_tracker| super::export(artifact, &reference, config, options, spill_tracker),
+    )
+    .map_err(AnalysisRunError::new)
+}

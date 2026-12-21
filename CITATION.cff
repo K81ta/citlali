@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use CITLALI, please cite the software using the metadata below."
+title: "CITLALI"
+authors:
+  - name: K81ta
+license: MIT
+repository-code: "https://github.com/K81ta/citlali"
+url: "https://github.com/K81ta/citlali"

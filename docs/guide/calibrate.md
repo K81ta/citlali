@@ -1,0 +1,32 @@
+# Compare methylation end settings
+
+Use `citlali calibrate meth` before mapping a large library when choosing how much of each read end to exclude. It runs the same mapper and molecule-level CpG caller as `run meth` on the same prefix of the paired FASTQs. It measures alternatives; it does not choose or apply a setting. Use the prepared reference and FASTQs from [your WGBS workflow](../get-started.md) and the **same direction as your production run** (for example `pbat` if your library retains CTOT/CTOB).
+
+```bash
+citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
+```
+
+The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The four ends specify physical fragment intervals, just as in [run](run.md); overlapping copies do not provide an independent second observation.
+
+The original input is read through at most the first 1,024 pairs, in order. Increase `--pairs` for more observations, including at rare read-through ends, or reduce it for a shorter run. The per-position counts show exactly what each input prefix contributed. To focus on R2 3′ while leaving the other ends fixed:
+
+```bash
+citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-3p --trim-range 0:12:1 --ignore-range 0:15:1 --pairs 25000 -o results/sample-calibrate-r2-3p
+```
+
+Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
+
+```text
+name	trim	ignore	trim-3p	ignore-3p
+joint	5,5	5,5	0,10	0,0
+```
+
+A single value means the same length in R1 and R2; a comma-separated pair means R1,R2. An empty setting field inherits that option from the command line. A joint case is run directly; separate single-end curves are never added together. Before mapping, the command prints the actual numbers of unique placements and quantifications. Use `-t`, `-m`, and `-T` to specify threads, memory and temporary storage. One placement cache is retained at a time, spilling to temporary storage when needed for the memory budget.
+
+## Reading the results
+
+Open `calibrate.html` in the output directory (for the first command, `results/sample-calibrate/calibrate.html`). Its tables and figures distinguish read-level observations from **molecule-level** CpG calls. For the same trim, changing ignore leaves placement unchanged but can change molecular CpG counts. Rates with denominator zero are missing, not zero. All-input base composition and quality include unmapped pairs; a reference mismatch requires a mapped, comparable base. A read-through 3′ profile counts from the last template base inward rather than from the end of the sequenced adapter. A position in the R1 or R2 5′, ordinary 3′ or read-through 3′ plot is a position in **that** coordinate system.
+
+The two standalone vector figures, `calibrate-diagnostic.svg` and `calibrate-comparison.svg`, can be used in supplementary material. `calibrate.tsv` lists exact settings, native argument vectors (replace the input/output path placeholders), and measured counts. The companion TSVs identify the FASTQ prefix and reference, profile numerators and denominators, physical-length and boundary-support distributions, sweep membership, and changes from zero and between measured adjacent 1 bp settings. The zero of an end-specific curve fixes the other ends at their supplied values. Unmatched molecule groups and partial evidence are reported separately from call changes within a matched molecule and locus. No per-condition BAM or saved fragment file is published.
+
+To confirm that two screens used the same reads, compare the prefix scheme and identifier in `calibrate-metadata.tsv`. The [calibration prefix definition](../reference/compatibility.md#calibration-prefix-identity) specifies exactly what they identify.

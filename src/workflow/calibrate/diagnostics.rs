@@ -1,0 +1,539 @@
+//! End-resolved raw observations and paired changes between measured placements.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use tempfile::{NamedTempFile, TempPath};
+
+use crate::fragment_record::{
+    ChemistryComparison, FragmentRecord, FragmentRelation, GenomicOrientation, MappingState,
+    PhysicalResolution, RawObservationKey, SamePhysicalInvariant,
+};
+use crate::input::ReadRole;
+use crate::methylation::context::{reference_context, reference_strand_base, Conversion};
+use crate::methylation::CytosineContext;
+use crate::reference::CanonicalReference;
+
+const ENDS: [&str; 4] = ["5p", "ordinary-3p", "read-through-3p", "raw-3p"];
+const MATES: [&str; 2] = ["R1", "R2"];
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct DiagnosticCycle {
+    pub mate: &'static str,
+    pub end: &'static str,
+    pub bp: u64,
+    pub methylated: u64,
+    pub unmethylated: u64,
+    pub mismatches: u64,
+    pub compared: u64,
+    pub clipped: u64,
+    pub clip_eligible: u64,
+    pub bases: [u64; 5],
+    pub phred_sum: u64,
+    pub raw_bases: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct DiagnosticCounts {
+    pub pairs: u64,
+    pub mapped: u64,
+    pub unmapped: u64,
+    pub no_template_reads: u64,
+    pub cycles: Vec<DiagnosticCycle>,
+    /// Mapped pairs by physical length, or explicitly separated / unresolved.
+    pub lengths: BTreeMap<String, u64>,
+    pub boundary_support: BTreeMap<String, u64>,
+    /// A split pair counts once on each contig it hits.
+    pub contigs: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub(super) struct PlacementDelta {
+    pub gained: u64,
+    pub lost: u64,
+    pub moved: u64,
+    pub same_anchor: u64,
+    pub mixed_anchor: u64,
+    pub unresolved: u64,
+    pub topology_changed: u64,
+    pub boundary_changed: [u64; 2],
+}
+
+pub(super) struct PlacementProfile {
+    pub counts: DiagnosticCounts,
+    snapshots: TempPath,
+}
+
+// A run of consecutive confident raw-to-reference correspondences. This compact
+// scratch representation permits ordered, exact comparisons without retaining
+// reads, alignment matrices, or a per-base map for every trim condition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Anchor {
+    role: ReadRole,
+    start: u64,
+    end: u64,
+    contig: u64,
+    reverse: bool,
+    coordinate: u64,
+}
+
+impl Anchor {
+    fn at(&self, raw: u64) -> Option<u64> {
+        let delta = raw - self.start;
+        if self.reverse {
+            self.coordinate.checked_sub(delta)
+        } else {
+            self.coordinate.checked_add(delta)
+        }
+    }
+
+    fn append(
+        anchors: &mut Vec<Self>,
+        raw: RawObservationKey,
+        contig: u64,
+        coord: u64,
+        orientation: GenomicOrientation,
+    ) {
+        let reverse = orientation.reverses(raw.role);
+        if let Some(last) = anchors.last_mut()
+            && last.role == raw.role
+            && last.end == raw.raw_offset
+            && last.contig == contig
+            && last.reverse == reverse
+            && last.at(raw.raw_offset) == Some(coord)
+        {
+            last.end += 1;
+        } else {
+            anchors.push(Self {
+                role: raw.role,
+                start: raw.raw_offset,
+                end: raw.raw_offset + 1,
+                contig,
+                reverse,
+                coordinate: coord,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PairSnapshot {
+    ordinal: u64,
+    mapped: bool,
+    split: bool,
+    // Raw template end (exclusive); a 0 denotes an all-technical mate.
+    template_end: [u64; 2],
+    anchors: Vec<Anchor>,
+}
+
+fn anchor_agreement(a: &[Anchor], b: &[Anchor]) -> (bool, bool) {
+    let (mut i, mut j) = (0, 0);
+    let (mut same, mut different) = (false, false);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        if x.role < y.role || (x.role == y.role && x.end <= y.start) {
+            i += 1;
+            continue;
+        }
+        if x.role > y.role || y.end <= x.start {
+            j += 1;
+            continue;
+        }
+        let start = x.start.max(y.start);
+        if x.contig == y.contig && x.reverse == y.reverse && x.at(start) == y.at(start) {
+            same = true;
+        } else {
+            different = true;
+        }
+        if same && different {
+            break;
+        }
+        i += usize::from(x.end <= y.end);
+        j += usize::from(y.end <= x.end);
+    }
+    (same, different)
+}
+
+impl PlacementDelta {
+    fn compare_pair(&mut self, a: &PairSnapshot, b: &PairSnapshot) {
+        debug_assert_eq!(a.ordinal, b.ordinal);
+        for (n, (old, new)) in a.template_end.iter().zip(b.template_end).enumerate() {
+            self.boundary_changed[n] += u64::from(*old != new);
+        }
+        match (a.mapped, b.mapped) {
+            (false, true) => self.gained += 1,
+            (true, false) => self.lost += 1,
+            (false, false) => {}
+            (true, true) => {
+                self.topology_changed += u64::from(a.split != b.split);
+                match anchor_agreement(&a.anchors, &b.anchors) {
+                    (true, false) => self.same_anchor += 1,
+                    (false, true) => self.moved += 1,
+                    (true, true) => self.mixed_anchor += 1,
+                    (false, false) => self.unresolved += 1,
+                }
+            }
+        }
+    }
+}
+
+impl PlacementProfile {
+    pub(super) fn compare(&self, newer: &Self) -> Result<PlacementDelta, String> {
+        fn open(path: &Path) -> Result<BufReader<File>, String> {
+            Ok(BufReader::new(File::open(path).map_err(io)?))
+        }
+        fn next(reader: &mut BufReader<File>, bytes: &mut Vec<u8>) -> Result<PairSnapshot, String> {
+            let mut size = [0; 8];
+            reader.read_exact(&mut size).map_err(io)?;
+            bytes.resize(u64::from_le_bytes(size) as usize, 0);
+            reader.read_exact(bytes).map_err(io)?;
+            postcard::from_bytes(bytes).map_err(|e| e.to_string())
+        }
+        let (mut a, mut b) = (open(&self.snapshots)?, open(&newer.snapshots)?);
+        let mut delta = PlacementDelta::default();
+        let mut bytes = Vec::new();
+        for _ in 0..self.counts.pairs {
+            delta.compare_pair(&next(&mut a, &mut bytes)?, &next(&mut b, &mut bytes)?);
+        }
+        Ok(delta)
+    }
+}
+
+pub(super) struct PlacementDiagnostics {
+    trim5: [u64; 2],
+    trim3: [u64; 2],
+    counts: DiagnosticCounts,
+    bins: [[Vec<DiagnosticCycle>; 4]; 2],
+    writer: BufWriter<NamedTempFile>,
+}
+
+fn io(e: std::io::Error) -> String {
+    format!("calibration placement scratch: {e}")
+}
+
+fn bin(
+    bins: &mut [Vec<DiagnosticCycle>; 4],
+    role: ReadRole,
+    end: usize,
+    bp: usize,
+) -> &mut DiagnosticCycle {
+    let v = &mut bins[end];
+    if v.len() < bp {
+        let base = v.len();
+        v.extend((base..bp).map(|i| DiagnosticCycle {
+            mate: MATES[role.index()],
+            end: ENDS[end],
+            bp: i as u64 + 1,
+            ..Default::default()
+        }));
+    }
+    &mut v[bp - 1]
+}
+
+#[derive(Default)]
+pub(super) struct InputCycles([[Vec<DiagnosticCycle>; 4]; 2]);
+
+impl InputCycles {
+    pub(super) fn observe(&mut self, record: &FragmentRecord) {
+        for (role, read) in [
+            (ReadRole::R1, Some(&record.r1)),
+            (ReadRole::R2, record.r2.as_ref()),
+        ] {
+            let Some(read) = read else { continue };
+            let bins = &mut self.0[role.index()];
+            for (raw, (&base, &quality)) in read.sequence.iter().zip(&read.quality).enumerate() {
+                let nucleotide = match base.to_ascii_uppercase() {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    b'T' => 3,
+                    _ => 4,
+                };
+                for (end, bp) in [(0, raw + 1), (3, read.sequence.len() - raw)] {
+                    let point = bin(bins, role, end, bp);
+                    point.bases[nucleotide] += 1;
+                    point.phred_sum += u64::from(quality - 33);
+                    point.raw_bases += 1;
+                }
+            }
+        }
+    }
+}
+
+impl PlacementDiagnostics {
+    pub(super) fn new(scratch: &Path, trim5: [u32; 2], trim3: [u32; 2]) -> Result<Self, String> {
+        Ok(Self {
+            trim5: trim5.map(u64::from),
+            trim3: trim3.map(u64::from),
+            counts: DiagnosticCounts::default(),
+            bins: Default::default(),
+            writer: BufWriter::new(NamedTempFile::new_in(scratch).map_err(io)?),
+        })
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        record: &FragmentRecord,
+        reference: &CanonicalReference,
+    ) -> Result<(), String> {
+        let mapped = record.state == MappingState::Mapped;
+        self.counts.pairs += 1;
+        self.counts.mapped += u64::from(mapped);
+        self.counts.unmapped += u64::from(!mapped);
+        let resolution = record.physical.resolution;
+        let support = match resolution {
+            PhysicalResolution::AdapterSupported => "adapter",
+            PhysicalResolution::DirectOverlap => "direct",
+            PhysicalResolution::ReferenceSupported => "reference",
+            PhysicalResolution::Unresolved | PhysicalResolution::SingleEnd => "unresolved",
+        };
+        let read_lengths = [
+            record.r1.sequence.len(),
+            record.r2.as_ref().map_or(0, |r| r.sequence.len()),
+        ];
+        let template_end = ReadRole::ALL.map(|r| record.raw_template_end(r));
+        let three_prime = ReadRole::ALL.map(|role| {
+            let i = role.index();
+            if template_end[i] == 0 {
+                None
+            } else if template_end[i] as usize == read_lengths[i] {
+                Some(1)
+            } else if support == "unresolved" {
+                None
+            } else {
+                Some(2)
+            }
+        });
+
+        let mut snapshot = PairSnapshot {
+            ordinal: record.global_ordinal,
+            mapped,
+            split: false,
+            template_end,
+            anchors: Vec::new(),
+        };
+        if let Some(placed) = &record.representative {
+            snapshot.split = placed.segments.len() > 1;
+            let length = match (record.physical.fragment_length, placed.relation) {
+                (Some(bp), _) => bp.to_string(),
+                (None, FragmentRelation::Separated) => "separated".to_string(),
+                _ => "unresolved".to_string(),
+            };
+            *self.counts.lengths.entry(length).or_default() += 1;
+            let contigs: BTreeSet<_> = placed.segments.iter().map(|s| s.contig_id).collect();
+            for id in contigs {
+                let contig = reference
+                    .contig_by_internal_id(id)
+                    .map_err(|e| e.to_string())?;
+                *self.counts.contigs.entry(contig.name.clone()).or_default() += 1;
+            }
+        }
+
+        // Count a soft-clipped raw position only once even when a mate is
+        // represented by several supplementary BAM pieces.
+        let aligned = crate::output::bam::raw_aligned_spans(record);
+        for (role, read) in [
+            (ReadRole::R1, Some(&record.r1)),
+            (ReadRole::R2, record.r2.as_ref()),
+        ] {
+            let Some(read) = read else { continue };
+            let i = role.index();
+            let end = template_end[i] as usize;
+            self.counts.no_template_reads += u64::from(end == 0);
+            let label = if end == 0 {
+                "no-template"
+            } else {
+                three_prime[i].map_or("unresolved-3p", |k| ENDS[k])
+            };
+            *self
+                .counts
+                .boundary_support
+                .entry(format!("{}:{label}:{support}", MATES[i]))
+                .or_default() += 1;
+            let bins = &mut self.bins[i];
+            if !aligned[i].is_empty() {
+                for raw in 0..end.min(read.sequence.len()) {
+                    let clipped = !aligned[i].iter().any(|r| r.contains(&raw));
+                    for (end_id, bp) in [(0, raw + 1)]
+                        .into_iter()
+                        .chain(three_prime[i].map(|k| (k, end - raw)))
+                    {
+                        let point = bin(bins, role, end_id, bp);
+                        point.clipped += u64::from(clipped);
+                        point.clip_eligible += 1;
+                    }
+                }
+            }
+        }
+
+        let mask = record.end_mask(self.trim5, self.trim3);
+        if let Some(common) = &record.all_best {
+            for item in &common.raw_reference {
+                let (Some(id), Some(coord), Some(orientation)) =
+                    (item.contig_id, item.reference_coordinate, item.orientation)
+                else {
+                    continue;
+                };
+                if item.technical
+                    || item.primer
+                    || !record.confident_correspondence(item)
+                    || !mask.retains(item.raw.role, item.raw.raw_offset)
+                {
+                    continue;
+                }
+                let physical_known = match item.same_physical {
+                    SamePhysicalInvariant::Single => true,
+                    SamePhysicalInvariant::Paired(other) => {
+                        if !mask.retains(other.role, other.raw_offset) {
+                            continue;
+                        }
+                        true
+                    }
+                    SamePhysicalInvariant::Unresolved => false,
+                };
+                Anchor::append(&mut snapshot.anchors, item.raw, id, coord, orientation);
+                let Some(raw) = record.raw_observation(item.raw) else {
+                    continue;
+                };
+                let conv = match item.chemistry {
+                    Some(ChemistryComparison::C2T) => Conversion::C2T,
+                    Some(ChemistryComparison::G2A) => Conversion::G2A,
+                    _ => continue,
+                };
+                let Some(base) = reference_strand_base(&raw, orientation) else {
+                    continue;
+                };
+                let ctg = reference
+                    .contig_by_internal_id(id)
+                    .map_err(|e| e.to_string())?;
+                let expected = reference
+                    .base_at(ctg.base_offset + coord)
+                    .map_err(|e| e.to_string())?
+                    .to_ascii_uppercase();
+                if !matches!(base, b'A' | b'C' | b'G' | b'T')
+                    || !matches!(expected, b'A' | b'C' | b'G' | b'T')
+                {
+                    continue;
+                }
+                let convertible = matches!(
+                    (conv, expected),
+                    (Conversion::C2T, b'C') | (Conversion::G2A, b'G')
+                );
+                let converted = matches!(
+                    (conv, expected, base),
+                    (Conversion::C2T, b'C', b'T') | (Conversion::G2A, b'G', b'A')
+                );
+                let mismatch = expected != base && !converted;
+                let cpg = !mismatch
+                    && physical_known
+                    && convertible
+                    && reference_context(reference, ctg, coord, conv).map_err(|e| e.to_string())?
+                        == Some(CytosineContext::Cg);
+                let role = raw.role;
+                let i = role.index();
+                let offset = raw.raw_offset;
+                for (end_id, bp) in [(0, offset + 1)]
+                    .into_iter()
+                    .chain(three_prime[i].map(|k| (k, template_end[i] as usize - offset)))
+                {
+                    let point = bin(&mut self.bins[i], role, end_id, bp);
+                    point.compared += 1;
+                    point.mismatches += u64::from(mismatch);
+                    point.methylated += u64::from(cpg && !converted);
+                    point.unmethylated += u64::from(cpg && converted);
+                }
+            }
+        }
+
+        let bytes = postcard::to_allocvec(&snapshot).map_err(|e| e.to_string())?;
+        self.writer
+            .write_all(&(bytes.len() as u64).to_le_bytes())
+            .map_err(io)?;
+        self.writer.write_all(&bytes).map_err(io)
+    }
+
+    pub(super) fn finish(mut self, input: &InputCycles) -> Result<PlacementProfile, String> {
+        for role in ReadRole::ALL {
+            let i = role.index();
+            for end in [0, 3] {
+                for (position, raw) in input.0[i][end].iter().enumerate() {
+                    let point = bin(&mut self.bins[i], role, end, position + 1);
+                    point.raw_bases = raw.raw_bases;
+                    point.bases = raw.bases;
+                    point.phred_sum = raw.phred_sum;
+                }
+            }
+        }
+        self.writer.flush().map_err(io)?;
+        self.counts.cycles = self.bins.into_iter().flatten().flatten().collect();
+        Ok(PlacementProfile {
+            counts: self.counts,
+            snapshots: self
+                .writer
+                .into_inner()
+                .map_err(|e| io(e.into_error()))?
+                .into_temp_path(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn anchor(start: u64, end: u64, coordinate: u64) -> Anchor {
+        Anchor {
+            role: ReadRole::R1,
+            start,
+            end,
+            coordinate,
+            reverse: false,
+            contig: 0,
+        }
+    }
+
+    #[test]
+    fn compare_same_raw_coordinate_not_alignment_endpoint_or_interval_overlap() {
+        let original = [anchor(0, 20, 100)];
+        assert_eq!(
+            anchor_agreement(&original, &[anchor(5, 15, 105)]),
+            (true, false)
+        );
+        assert_eq!(
+            anchor_agreement(&original, &[anchor(5, 15, 106)]),
+            (false, true)
+        );
+        assert_eq!(
+            anchor_agreement(&original, &[anchor(20, 25, 115)]),
+            (false, false)
+        );
+        assert_eq!(
+            anchor_agreement(&original, &[anchor(1, 6, 101), anchor(12, 18, 610)]),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn opposite_strands_are_not_the_same_anchor_and_reverse_runs_extend_safely() {
+        let mut mapped = Vec::new();
+        for n in 0..3 {
+            Anchor::append(
+                &mut mapped,
+                RawObservationKey {
+                    role: ReadRole::R2,
+                    raw_offset: n,
+                },
+                2,
+                2 - n,
+                GenomicOrientation::Forward,
+            );
+        }
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].at(2), Some(0));
+        assert_eq!(mapped[0].at(3), None);
+        let mut reversed = mapped.clone();
+        reversed[0].reverse = false;
+        assert_eq!(anchor_agreement(&mapped, &reversed), (false, true));
+    }
+}

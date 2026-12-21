@@ -1,0 +1,1613 @@
+#[path = "support/cli.rs"]
+mod cli;
+
+use citlali::reference::CanonicalReference;
+use citlali::search::SearchIndex;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_citlali")
+}
+fn run(args: &[&str]) -> Output {
+    cli::command(args)
+}
+fn prepare(fasta: &Path, output: &Path) {
+    let mut command = Command::new(binary());
+    command
+        .arg("prepare")
+        .arg(fasta)
+        .arg("-o")
+        .arg(output)
+        .args(["--threads", "1", "--mem", "512MiB"]);
+    let result = command.output().unwrap();
+    cli::assert_success(&result);
+}
+fn run_read(
+    mode: &str,
+    reference: &Path,
+    reads: [&Path; 2],
+    output: &Path,
+    extra: &[&str],
+) -> Output {
+    let mut command = Command::new(binary());
+    command
+        .arg("run")
+        .arg(mode)
+        .arg("-r")
+        .arg(reference)
+        .arg("--r1")
+        .arg(reads[0])
+        .arg("--r2")
+        .arg(reads[1])
+        .arg("-o")
+        .arg(output);
+    if !extra.contains(&"--threads") {
+        command.args(["--threads", "1"]);
+    }
+    if !extra.contains(&"--mem") {
+        command.args(["--mem", "512MiB"]);
+    }
+    command.args(extra).output().unwrap()
+}
+fn export(reference: &Path, artifact: &Path, output: &Path, options: &[&str]) -> Output {
+    Command::new(binary())
+        .arg("export")
+        .arg("--ref")
+        .arg(reference)
+        .arg(artifact)
+        .arg("--out")
+        .arg(output)
+        .args(["--mem", "512MiB"])
+        .args(options)
+        .output()
+        .unwrap()
+}
+
+fn failure(output: Output, code: i32, message: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+    cli::assert_plain(&output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+}
+
+#[test]
+fn public_help_and_version_match_the_compact_command_tree() {
+    let mut root = citlali::cli::command();
+    root.build();
+    assert_eq!(
+        root.get_subcommands()
+            .map(|c| c.get_name())
+            .collect::<Vec<_>>(),
+        ["prepare", "run", "calibrate", "export"]
+    );
+    let run = root.find_subcommand("run").unwrap();
+    assert_eq!(
+        run.get_subcommands()
+            .map(|c| c.get_name())
+            .collect::<Vec<_>>(),
+        ["dna", "meth"]
+    );
+    let calibrate = root.find_subcommand("calibrate").unwrap();
+    let nodes: &[(&[&str], &clap::Command)] = &[
+        (&[], &root),
+        (&["prepare"], root.find_subcommand("prepare").unwrap()),
+        (&["run"], run),
+        (&["run", "dna"], run.find_subcommand("dna").unwrap()),
+        (&["run", "meth"], run.find_subcommand("meth").unwrap()),
+        (&["calibrate"], calibrate),
+        (
+            &["calibrate", "meth"],
+            calibrate.find_subcommand("meth").unwrap(),
+        ),
+        (&["export"], root.find_subcommand("export").unwrap()),
+    ];
+    for (path, command) in nodes {
+        let help = (**command).clone().render_help().to_string();
+        assert!(
+            !help.contains("\n\n  "),
+            "blank line between help items: {help}"
+        );
+        for flag in ["-h", "--help"] {
+            let output = Command::new(binary())
+                .args(*path)
+                .arg(flag)
+                .env("CLICOLOR_FORCE", "1")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            assert!(output.stderr.is_empty());
+            cli::assert_plain(&output.stdout);
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), help);
+        }
+        for flag in ["-V", "--version"] {
+            let output = Command::new(binary())
+                .args(*path)
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            assert!(output.stderr.is_empty());
+            let name = std::iter::once("citlali")
+                .chain(path.iter().copied())
+                .collect::<Vec<_>>()
+                .join("-");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("{name} {}\n", env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+}
+
+#[test]
+fn usage_errors_use_stderr_and_exit_two() {
+    for args in [
+        vec![],
+        vec!["prepare"],
+        vec!["prepare", "reference.fa"],
+        vec!["calibrate"],
+        vec!["run"],
+        vec!["run", "dna"],
+        vec!["run", "meth"],
+        vec!["export"],
+        vec!["ref", "prepare"],
+        vec!["debug"],
+        vec!["run", "dna", "--ref", "ref", "--r1", "r1.fq", "-o", "out"],
+        vec!["run", "dna", "-r", "ref", "--r1", "r1.fq", "--out", "out"],
+        vec!["run", "dna", "-r", "ref", "--r1", "r1.fq", "-o", "out"],
+        vec![
+            "run",
+            "dna",
+            "-r",
+            "ref",
+            "--r1",
+            "r1.fq",
+            "-o",
+            "out",
+            "--paired-end",
+        ],
+        vec![
+            "run",
+            "meth",
+            "-r",
+            "ref",
+            "--r1",
+            "r1.fq",
+            "--r2",
+            "r2.fq",
+            "-o",
+            "out",
+            "--direction",
+            "invalid",
+        ],
+        vec![
+            "run",
+            "dna",
+            "-r",
+            "ref",
+            "--r1",
+            "r1.fq",
+            "-o",
+            "out",
+            "--direction",
+            "directional",
+        ],
+        vec!["prepare", "ref.fa", "-o", "ref", "--mem", "nonsense"],
+        vec![
+            "run", "dna", "-r", "ref", "--r1", "r1.fq", "-o", "out", "--umi", "r1:2-1",
+        ],
+    ] {
+        failure(run(&args), 2, "");
+    }
+}
+
+#[test]
+fn input_resource_and_output_errors_use_stderr_and_exit_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let fasta = dir.path().join("reference.fa");
+    fs::write(&fasta, b">chr1\nGATCACGTTGCAAGTCGATCTAGC\n").unwrap();
+    let reference = dir.path().join("ref");
+    let unopened_parent = dir.path().join("unopened");
+    let unopened_target = unopened_parent.join("ref");
+    failure(
+        run(&[
+            "prepare",
+            missing.to_str().unwrap(),
+            "-o",
+            unopened_target.to_str().unwrap(),
+            "--mem",
+            "128MiB",
+        ]),
+        1,
+        "must exceed the reference-build headroom",
+    );
+    assert!(!unopened_parent.exists());
+    failure(
+        run(&[
+            "prepare",
+            missing.to_str().unwrap(),
+            "-o",
+            reference.to_str().unwrap(),
+        ]),
+        1,
+        "citlali: error:",
+    );
+    failure(
+        run(&[
+            "prepare",
+            fasta.to_str().unwrap(),
+            "-o",
+            reference.to_str().unwrap(),
+            "--threads",
+            "0",
+        ]),
+        1,
+        "threads",
+    );
+    prepare(&fasta, &reference);
+    failure(
+        export(&reference, &missing, &dir.path().join("export"), &[]),
+        1,
+        "citlali: error:",
+    );
+}
+
+#[test]
+fn prepared_reference_is_shared_by_dna_and_meth() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("genome.fa");
+    fs::write(&fasta, b">chr1\nGATCACGTTGCAAGTCGATCTAGC\n").unwrap();
+    let artifact = dir.path().join("reference.ref");
+    prepare(&fasta, &artifact);
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    SearchIndex::open(
+        &artifact,
+        citlali::search::SearchSpace::Dna,
+        reference.reference_id(),
+    )
+    .unwrap();
+    let prepare_help = String::from_utf8(run(&["prepare", "--help"]).stdout).unwrap();
+    assert!(prepare_help.contains("--indexes"));
+    assert!(prepare_help.contains("dna,meth"));
+}
+
+#[test]
+fn short_flags_and_mate_specific_adapter_options_are_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ref_path = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    write_pair(
+        [&r1, &r2],
+        [
+            &PAIRED_REFERENCE[8..40],
+            &reverse_complement(&PAIRED_REFERENCE[24..54]),
+        ],
+    );
+    let dna = dir.path().join("dna");
+    cli::assert_success(&run_read(
+        "dna",
+        &ref_path,
+        [&r1, &r2],
+        &dna,
+        &["-e", "bam"],
+    ));
+    failure(
+        run_read("dna", dir.path(), [&r1, &r2], &dna, &["-e", "bam,pat"]),
+        1,
+        "methylation library",
+    );
+    for (ordinal, opts, expect_r2) in [
+        ("automatic-r2", &["--adapter1", "ACGTACGT"][..], true),
+        (
+            "disabled-r2",
+            &["--adapter1", "ACGTACGT", "--adapter2", "none"][..],
+            false,
+        ),
+    ] {
+        let out = dir.path().join(ordinal);
+        let mut cmd = Command::new(binary());
+        cmd.args(["run", "meth", "-r"])
+            .arg(&ref_path)
+            .arg("-1")
+            .arg(&r1)
+            .arg("-2")
+            .arg(&r2)
+            .args(["-d", "directional", "-m", "512MiB", "-t", "1", "-T"])
+            .arg(dir.path())
+            .args(["-e", "bam", "-o"])
+            .arg(&out)
+            .args(opts);
+        cli::assert_success(&cmd.output().unwrap());
+        let report = read_report(&out, "run");
+        let mapping = &report["mapping_summary"];
+        let candidates = mapping["adapter"][0]["candidates"].as_array().unwrap();
+        assert!(candidates
+            .iter()
+            .any(|row| row["role"] == "r1" && row["name"] == "user"));
+        assert_eq!(candidates.iter().any(|row| row["role"] == "r2"), expect_r2);
+        assert!(report["execution_summary"].get("mbias").is_none());
+        assert!(out.join("mapping.citlali-fragments").is_file());
+        assert!(!out.join("methylation.cov.gz").exists());
+    }
+}
+
+#[test]
+fn missing_mapping_inputs_do_not_publish_an_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let output = dir.path().join("output");
+    for (mode, args) in [
+        ("dna", &[][..]),
+        ("meth", &["--direction", "directional"][..]),
+    ] {
+        failure(
+            run_read(mode, &missing, [&missing, &missing], &output, args),
+            1,
+            "citlali: error:",
+        );
+        assert!(!output.exists());
+    }
+}
+
+const PAIRED_REFERENCE: &[u8] =
+    b"GGAATTTTGTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCACATGCTGGAAGCGA";
+
+fn sample_reference(root: &Path) -> std::path::PathBuf {
+    let fasta = root.join("reference.fa");
+    fs::write(
+        &fasta,
+        [b">chr1\n".as_slice(), PAIRED_REFERENCE, b"\n"].concat(),
+    )
+    .unwrap();
+    let reference = root.join("reference");
+    prepare(&fasta, &reference);
+    reference
+}
+
+#[test]
+fn incompatible_index_reports_how_to_rebuild_the_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let path = reference.join("search/dna/index.bin");
+    let mut index = fs::read(&path).unwrap();
+    index[0] ^= 1;
+    fs::write(path, index).unwrap();
+    let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
+    let paths = reads.each_ref().map(|p| p.as_path());
+    write_pair(
+        paths,
+        [PAIRED_REFERENCE, &reverse_complement(PAIRED_REFERENCE)],
+    );
+    let output = dir.path().join("output");
+    failure(
+        run_read("dna", &reference, paths, &output, &[]),
+        1,
+        "citlali prepare",
+    );
+    assert!(!output.exists());
+}
+
+fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
+    sequence
+        .iter()
+        .rev()
+        .map(|base| match base {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn write_pair(paths: [&Path; 2], reads: [&[u8]; 2]) -> [Vec<u8>; 2] {
+    let qualities = [vec![b'I'; reads[0].len()], vec![b'H'; reads[1].len()]];
+    for (mate, (path, sequence)) in paths.into_iter().zip(reads).enumerate() {
+        let header = format!("@physical/{}\n", mate + 1);
+        fs::write(
+            path,
+            [
+                header.as_bytes(),
+                sequence,
+                b"\n+\n",
+                &qualities[mate],
+                b"\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+    }
+    qualities
+}
+
+fn read_report(output: &Path, invocation: &str) -> serde_json::Value {
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
+    assert_eq!(report["format_version"], 1);
+    assert_eq!(report["execution_summary"]["invocation"], invocation);
+    let html = fs::read_to_string(output.join("citlali.html")).unwrap();
+    assert!(html.contains(&format!("<td>{invocation}</td>")));
+    report
+}
+
+#[test]
+fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
+    use citlali::fragment_record::artifact::ArtifactReader;
+    use citlali::runtime::memory::MemoryBudget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let paths = [r1.as_path(), r2.as_path()];
+    let second = reverse_complement(&PAIRED_REFERENCE[24..54]);
+    let fasta_reads = [&PAIRED_REFERENCE[8..40], &second];
+    let qualities = write_pair(paths, fasta_reads);
+    let output = dir.path().join("output");
+    let second_output = dir.path().join("same-different-resources");
+    cli::assert_success(&run_read("dna", &reference, paths, &output, &[]));
+    cli::assert_success(&run_read(
+        "dna",
+        &reference,
+        paths,
+        &second_output,
+        &["--threads", &usize::MAX.to_string(), "--mem", "256MiB"],
+    ));
+    for name in [
+        "alignments.bam",
+        "alignments.bam.bai",
+        "mapping.citlali-fragments",
+    ] {
+        let bytes = fs::read(output.join(name)).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(bytes, fs::read(second_output.join(name)).unwrap(), "{name}");
+    }
+    let report = read_report(&output, "run");
+    assert_eq!(report["mode"], "dna");
+    let execution = &report["execution_summary"];
+    for (field, name) in [
+        ("artifact", "mapping.citlali-fragments"),
+        ("bam", "alignments.bam"),
+        ("bam_index", "alignments.bam.bai"),
+    ] {
+        assert_eq!(execution[field], output.join(name).to_str().unwrap());
+    }
+    assert!(execution["coverage"].is_null());
+    let repeated = read_report(&second_output, "run");
+    assert_eq!(report["mapping_summary"], repeated["mapping_summary"]);
+    let execution = &repeated["execution_summary"];
+    assert_eq!(execution["memory"]["source"], "explicit");
+    assert_eq!(execution["memory"]["budget_bytes"], 256 << 20);
+    assert!(execution["memory"]["detected_ceiling_bytes"].is_null());
+    assert!(execution["mapping_workers"].as_u64().unwrap() > 0);
+    for stage in ["mapper", "downstream"] {
+        let peak = execution[format!("{stage}_memory_budget_high_water_bytes")]
+            .as_u64()
+            .unwrap();
+        let budget = execution[format!("{stage}_memory_budget_bytes")]
+            .as_u64()
+            .unwrap();
+        assert!(peak > 0 && peak <= budget && budget < 256 << 20);
+    }
+    assert!(execution["methylation_finish_wall_time_ms"].is_null());
+    assert!(execution["bam_finish_wall_time_ms"].is_u64());
+    let original = CanonicalReference::open(&reference).unwrap();
+    let artifact_memory = MemoryBudget::new(16 * 1024 * 1024).unwrap();
+    let mut reader = ArtifactReader::open(
+        &output.join("mapping.citlali-fragments"),
+        &original,
+        &artifact_memory,
+    )
+    .unwrap();
+    let record = reader.next_record().unwrap().unwrap();
+    assert_eq!(record.global_ordinal, 0);
+    assert_eq!(record.qname, b"physical");
+    assert_eq!(record.r1.sequence, fasta_reads[0]);
+    assert_eq!(record.r1.quality, qualities[0]);
+    let mate = record.r2.as_ref().unwrap();
+    assert_eq!(mate.sequence, fasta_reads[1]);
+    assert_eq!(mate.quality, qualities[1]);
+    assert_eq!(record.physical.fragment_length, Some(46));
+    assert_eq!(record.physical.same_physical_observations, 16);
+    assert!(reader.next_record().unwrap().is_none());
+
+    fs::write(&r2, b"").unwrap();
+    let output = dir.path().join("mismatched-output");
+    failure(
+        run_read("dna", &reference, paths, &output, &[]),
+        1,
+        "input source 1",
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn invalid_fastq_mates_prevent_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let output = dir.path().join("result");
+    for (left, right, message) in [
+        (
+            "@read/2",
+            "@read/1",
+            "header declares R2 but this file was supplied as R1",
+        ),
+        (
+            "@read 1:N:0:ACGT",
+            "@read 1:N:0:ACGT",
+            "header declares R1 but this file was supplied as R2",
+        ),
+    ] {
+        fs::write(&r1, format!("{left}\nACGT\n+\nIIII\n")).unwrap();
+        fs::write(&r2, format!("{right}\nTGCA\n+\nIIII\n")).unwrap();
+        failure(
+            run_read("dna", &reference, [&r1, &r2], &output, &[]),
+            1,
+            message,
+        );
+        assert!(!output.exists());
+    }
+    fs::write(&r1, b"@read\nACGT\n+\nIIII\n").unwrap();
+    let reject = |path: &Path| {
+        failure(
+            run_read("dna", &reference, [&r1, path], &output, &[]),
+            1,
+            "same FASTQ file",
+        );
+        assert!(!output.exists());
+    };
+    reject(&r1);
+    fs::create_dir(dir.path().join("lane")).unwrap();
+    reject(&dir.path().join("lane/../r1.fq"));
+    #[cfg(unix)]
+    {
+        let r2 = dir.path().join("other-name.fq");
+        fs::hard_link(&r1, &r2).unwrap();
+        reject(&r2);
+    }
+}
+
+#[test]
+fn repetitive_mates_find_the_joint_origin_and_its_competitor() {
+    let root = tempfile::tempdir().unwrap();
+    let r1 = root.path().join("r1.fq");
+    let r2 = root.path().join("r2.fq");
+    let reads = [r1.as_path(), r2.as_path()];
+    let left = &PAIRED_REFERENCE[..32];
+    let right = &PAIRED_REFERENCE[PAIRED_REFERENCE.len() - 32..];
+    write_pair(reads, [left, &reverse_complement(right)]);
+    let mut fasta = Vec::new();
+    // Each end alone has more copies than a single periodic probe used
+    // to keep. Only the last contigs can explain both ends in order.
+    // Both inner ends must still be eligible at the maximum gap, even
+    // when the seed starts are farther apart.
+    const GAP: usize = 1000;
+    for i in 0..96 {
+        fasta.extend(format!(">left-{i}\n").bytes());
+        fasta.extend_from_slice(left);
+        fasta.extend(format!("\n>right-{i}\n").bytes());
+        fasta.extend_from_slice(right);
+        fasta.push(b'\n');
+    }
+    for copies in 1..=2 {
+        fasta.extend(format!(">pair-{copies}\n").bytes());
+        fasta.extend_from_slice(left);
+        fasta.extend_from_slice(&[b'N'; GAP]);
+        fasta.extend_from_slice(right);
+        fasta.push(b'\n');
+        let input = root.path().join("ref.fa");
+        let index = root.path().join(format!("index-{copies}"));
+        let output = root.path().join(format!("out-{copies}"));
+        fs::write(&input, &fasta).unwrap();
+        prepare(&input, &index);
+        cli::assert_success(&run_read("dna", &index, reads, &output, &[]));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(output.join("alignments.bam"))
+            .unwrap();
+        let header = bam.read_header().unwrap();
+        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        assert_eq!(records.len(), 2);
+        let id = records[0].reference_sequence_id().unwrap().unwrap();
+        assert!(header
+            .reference_sequences()
+            .get_index(id)
+            .unwrap()
+            .0
+            .starts_with(b"pair-"));
+        for (record, start) in records.iter().zip([1, 1 + left.len() + GAP]) {
+            assert_eq!(record.reference_sequence_id().unwrap().unwrap(), id);
+            assert_eq!(
+                usize::from(record.alignment_start().unwrap().unwrap()),
+                start
+            );
+            assert_eq!(record.mapping_quality().unwrap().get() == 0, copies == 2);
+        }
+    }
+}
+
+#[test]
+fn genomic_tails_disambiguate_a_perfect_bisulfite_overlap_between_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let reference = dir.path().join("index");
+    let output = dir.path().join("result");
+    let first = dir.path().join("r1.fq");
+    let second = dir.path().join("r2.fq");
+    let middle = b"AGTTGCTCTGAGACACTATGGAACTGTGCACAAATTAGGCACGGAGTTTCTTGACTCAACCGAT";
+    let mut template = [PAIRED_REFERENCE, middle, PAIRED_REFERENCE].concat();
+    fs::write(&fasta, [b">copies\n".as_slice(), &template, b"\n"].concat()).unwrap();
+    prepare(&fasta, &reference);
+
+    template
+        .iter_mut()
+        .filter(|b| **b == b'C')
+        .for_each(|b| *b = b'T');
+    // Both reads cross from an identical repeat into distinct genomic sequence.
+    let len = PAIRED_REFERENCE.len() + 8;
+    let start = template.len() - len;
+    let paths = [first.as_path(), second.as_path()];
+    write_pair(
+        paths,
+        [&template[..len], &reverse_complement(&template[start..])],
+    );
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        paths,
+        &output,
+        &["--direction", "directional"],
+    ));
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let starts: Vec<_> = bam
+        .records()
+        .map(|record| usize::from(record.unwrap().alignment_start().unwrap().unwrap()))
+        .collect();
+    assert_eq!(starts, [1, start + 1]);
+    let report = read_report(&output, "run");
+    assert_eq!(
+        report["mapping_summary"]["counts"]["physical"]["short_insert"],
+        0
+    );
+}
+
+#[test]
+fn repetitive_seeds_retain_their_raw_offsets_after_reference_supported_read_through() {
+    let root = tempfile::tempdir().unwrap();
+    let reference = root.path().join("ref");
+    let input = root.path().join("copies.fa");
+    let template = "TGGGTTAACCATTCGCTCCAGCGTCATGAAAG";
+    let mut copies = String::new();
+    // Enough copies for a subsampled posting list in either orientation.
+    for i in 0..1050 {
+        copies.push_str(&format!(">copy{i}\n{template}\n"));
+    }
+    fs::write(&input, copies).unwrap();
+    prepare(&input, &reference);
+    let output = root.path().join("out");
+    let r1 = root.path().join("r1.fq");
+    let r2 = root.path().join("r2.fq");
+    // Only ten paired bases meet the direct-overlap quality floor. R1
+    // therefore seeds in reverse order before the short length is known.
+    for (path, bases, quality, tail) in [
+        (
+            &r1,
+            reverse_complement(template.as_bytes()),
+            "*".repeat(22) + "IIIIIIIIII",
+            73,
+        ),
+        (&r2, template.as_bytes().to_vec(), "I".repeat(32), 118),
+    ] {
+        let prefix = String::from_utf8(bases).unwrap();
+        fs::write(
+            path,
+            format!(
+                "@read\n{prefix}{}\n+\n{quality}{}\n",
+                "N".repeat(tail),
+                "!".repeat(tail)
+            ),
+        )
+        .unwrap();
+    }
+    cli::assert_success(&run_read("dna", &reference, [&r1, &r2], &output, &[]));
+    let report = read_report(&output, "run");
+    let counts = &report["mapping_summary"]["counts"];
+    assert_eq!(counts["physical"]["reference_resolved"], 1);
+    assert_eq!(counts["physical"]["short_insert"], 1);
+    assert_eq!(counts["equal_best_distinct_identity"], 1);
+}
+
+#[test]
+fn copied_primers_cannot_establish_a_genomic_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let paths = [r1.as_path(), r2.as_path()];
+    let adapter = b"AGATCGGAAGAGC";
+    let template = &PAIRED_REFERENCE[9..34];
+    let first = [template, adapter].concat();
+    let second = [reverse_complement(template).as_slice(), adapter].concat();
+    write_pair(paths, [&first, &second]);
+    // The adapters establish the same physical length in both runs.
+    // Only the first interpretation leaves a stretch beyond the primers.
+    for (lengths, expected_mapped) in [("4,5", true), ("9,16", false)] {
+        let output = dir.path().join(lengths);
+        cli::assert_success(&run_read(
+            "meth",
+            &reference,
+            paths,
+            &output,
+            &[
+                "--direction",
+                "pbat",
+                "--trim",
+                lengths,
+                "--adapter1",
+                "AGATCGGAAGAGC",
+                "--adapter2",
+                "AGATCGGAAGAGC",
+            ],
+        ));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(output.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(!record.flags().is_unmapped(), expected_mapped, "{lengths}");
+        }
+    }
+}
+
+#[test]
+fn converted_seed_decoys_cannot_hide_a_true_mapping_tie() {
+    use std::io::Read;
+
+    let root = tempfile::tempdir().unwrap();
+    let true_copy = b"GTGGTCGCTGCGTGAGTTCGCCCCCCACGCATATTCGCAGCAACTTCACGTTCTAACGTTGAGAATCTAGCGAGGG\
+        GGTGGCCTCAGCCGAATTTCCCAGTCGTCTGATAGCGACGTGAAGCCGTTAGGCCACAGATCGCATGCTTTCCTCA\
+        ATTGCTGTACGCGACTGTACCACACTGAGATGTGCCGAAACTCACTAAGCCTATATGATATCGGTATCCGTCTGAC\
+        TGGCCTGCAAAGCTCACCTGGACTTGTTCACGGTCTGTGGGCCTTCGCAGTTAAATCTGGATTTGTAAGGAGCCCT\
+        ATAATGTGGAAAAGGACGCCTGATGCGTCAACGCCTGTGAGGCTCCTTGTTCCAAGAAGTTGGCCCTGCCGCGCAT\
+        TTAGG";
+    let seed_decoy: Vec<_> = true_copy
+        .iter()
+        .map(|&b| if b == b'C' { b'T' } else { b })
+        .collect();
+    let mut pbat_query = true_copy.to_vec();
+    for (base, following) in pbat_query.iter_mut().zip(&true_copy[1..]) {
+        if *base == b'C' && *following != b'G' {
+            *base = b'T';
+        }
+    }
+    assert_eq!(true_copy[180], b'G');
+    pbat_query[180] = b'A';
+    let pbat_first = reverse_complement(&pbat_query[164..265]);
+    let directional_second = reverse_complement(&true_copy[164..265]);
+
+    let files = [root.path().join("tie-r1.fq"), root.path().join("tie-r2.fq")];
+    let reads = [files[0].as_path(), files[1].as_path()];
+    for (case, tied, decoys) in [
+        ("late", true, 6),
+        ("early", true, 6),
+        ("unique", false, 6),
+        ("late-high", true, 148),
+    ] {
+        let mut fasta = [b">true-a\n", true_copy.as_slice(), b"\n"].concat();
+        if case == "early" {
+            fasta.extend([b">true-b\n", true_copy.as_slice(), b"\n"].concat());
+        }
+        for i in 0..decoys {
+            fasta.extend(format!(">decoy-{i}\n").bytes());
+            fasta.extend_from_slice(&seed_decoy);
+            fasta.push(b'\n');
+        }
+        if case.starts_with("late") {
+            fasta.extend([b">true-b\n", true_copy.as_slice(), b"\n"].concat());
+        }
+        let path = root.path().join(format!("{case}.fa"));
+        let reference = root.path().join(format!("{case}-reference"));
+        fs::write(&path, fasta).unwrap();
+        prepare(&path, &reference);
+        let canonical = CanonicalReference::open(&reference).unwrap();
+        let modes: &[&str] = if case == "late-high" {
+            &["pbat"]
+        } else {
+            &["directional", "pbat"]
+        };
+        for &mode in modes {
+            let mut options = vec!["--direction", mode];
+            if mode == "pbat" {
+                // Both mates observe the substitution that divides the converted match.
+                write_pair(reads, [&pbat_first, &pbat_query[120..221]]);
+                options.extend(["--trim", "4", "--ignore", "6"]);
+            } else {
+                write_pair(reads, [&true_copy[120..221], &directional_second]);
+            }
+            let output = root.path().join(format!("{case}-{mode}-output"));
+            cli::assert_success(&run_read("meth", &reference, reads, &output, &options));
+            let mut bam = noodles_bam::io::reader::Builder
+                .build_from_path(output.join("alignments.bam"))
+                .unwrap();
+            bam.read_header().unwrap();
+            let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+            assert_eq!(records.len(), 2, "{case} {mode}");
+            for (record, pos) in records.iter().zip([121, 165]) {
+                let contig = record.reference_sequence_id().unwrap().unwrap();
+                assert!(
+                    canonical.contigs()[contig].name.starts_with("true-"),
+                    "{case} {mode}"
+                );
+                assert_eq!(
+                    usize::from(record.alignment_start().unwrap().unwrap()),
+                    pos,
+                    "{case} {mode}"
+                );
+                let mapq = record.mapping_quality().unwrap().get();
+                assert_eq!(mapq == 0, tied, "{case} {mode}");
+            }
+            let mut coverage = String::new();
+            flate2::read::MultiGzDecoder::new(
+                fs::File::open(output.join("methylation.cov.gz")).unwrap(),
+            )
+            .read_to_string(&mut coverage)
+            .unwrap();
+            assert_eq!(
+                coverage.is_empty(),
+                tied,
+                "{case} {mode}: only the unique fragment contributes coverage"
+            );
+            let html = fs::read_to_string(output.join("citlali.html")).unwrap();
+            assert_eq!(
+                html.contains("Coverage ran with no callable CpG sites."),
+                tied
+            );
+        }
+    }
+}
+
+#[test]
+fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let reference = dir.path().join("reference");
+    let fixed = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
+    let repeated = "TTAATCGGCATCGCCGGTTAACTCAGACTACCAGGAATAGACCCTCGGCCAATAACTCAACGGGCCCT";
+    fs::write(
+        &fasta,
+        format!(">fixed\n{fixed}\n>a\n{repeated}\n>b\n{repeated}\n"),
+    )
+    .unwrap();
+    prepare(&fasta, &reference);
+    let sequence = format!("{fixed}{repeated}").replace('G', "A");
+    let reverse = reverse_complement(sequence.as_bytes());
+    let paths = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
+    for (path, read) in paths
+        .iter()
+        .zip([sequence.as_str(), std::str::from_utf8(&reverse).unwrap()])
+    {
+        let quality = "I".repeat(read.len());
+        fs::write(
+            path,
+            format!("@first\n{read}\n+\n{quality}\n@second\n{read}\n+\n{quality}\n"),
+        )
+        .unwrap();
+    }
+    let out = dir.path().join("out");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        paths.each_ref().map(|p| p.as_path()),
+        &out,
+        &["--direction", "pbat", "--trim", "6"],
+    ));
+    let report = read_report(&out, "run");
+    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 2);
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(out.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    for record in bam.records().map(Result::unwrap) {
+        assert_eq!(record.mapping_quality().unwrap().get(), 0);
+        assert!(!record.flags().is_duplicate());
+    }
+    let mut coverage = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut coverage)
+        .unwrap();
+    let expected: String = fixed
+        .match_indices("CG")
+        .map(|(i, _)| i + 2) // Canonical G, 1-based
+        .map(|p| format!("fixed\t{p}\t{p}\t0.000000\t0\t1\n"))
+        .collect();
+    assert_eq!(coverage, expected);
+}
+
+#[test]
+fn a_conversion_change_at_a_junction_does_not_create_a_false_cpg() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let index = dir.path().join("index");
+    let left = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
+    let edge = "TCGGGTGAAAGTGGGAGTGGAGG";
+    let core = "AGGCGGTGGGTGTCTAGCATTAATACTATCAAAAGCACCAAAGAAAGTATACAATTCCCACCGGAAAAAGCAACTTGGCC";
+    fs::write(&fasta, format!(">left\n{left}\n>right\n{edge}{core}\n")).unwrap();
+    prepare(&fasta, &index);
+    let paths = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
+    let paths = paths.each_ref().map(|p| p.as_path());
+    let converted = core.replace('G', "A");
+    let switched = edge.replace("CG", "CA");
+    for (name, prefix, rest, expected) in [
+        ("retained", edge, converted.as_str(), vec![28, 86]),
+        ("converted", &switched, &converted, vec![28, 86]),
+        ("uniform", edge, core, vec![3, 28, 86]),
+    ] {
+        let molecule = format!("{}{prefix}{rest}", left.replace('G', "A"));
+        let seq = molecule.as_bytes();
+        write_pair(paths, [seq, &reverse_complement(seq)]);
+        let options = ["--direction", "pbat", "--trim", "6"];
+        let out = dir.path().join(name);
+        cli::assert_success(&run_read("meth", &index, paths, &out, &options));
+        let mut coverage = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        let positions = |contig: &str| {
+            coverage
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split('\t');
+                    (fields.next() == Some(contig))
+                        .then(|| fields.next().unwrap().parse::<usize>().unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positions("left"), [22, 32, 39, 47, 69], "{name}");
+        assert_eq!(positions("right"), expected, "{name}");
+    }
+}
+
+#[test]
+fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
+    let paths = reads.each_ref().map(|p| p.as_path());
+    let converted = PAIRED_REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect::<Vec<_>>();
+    write_pair(
+        paths,
+        [&converted[8..40], &reverse_complement(&converted[24..54])],
+    );
+    // Two identical physical molecules in the FASTQ: coordinate grouping
+    // collapses them, and the two mates overlap at CpGs.
+    for (i, path) in reads.iter().enumerate() {
+        let first = fs::read_to_string(path).unwrap();
+        let (_, tail) = first.split_once('\n').unwrap();
+        fs::write(path, format!("{first}@duplicate/{}\n{tail}", i + 1)).unwrap();
+    }
+    let flags = ["--direction", "directional", "--trim", "6", "--ignore", "4"];
+    let baseline = dir.path().join("baseline");
+    let mut baseline_flags = flags.to_vec();
+    baseline_flags.push("--no-mbias");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        paths,
+        &baseline,
+        &baseline_flags,
+    ));
+    let original = read_report(&baseline, "run");
+    assert!(original["execution_summary"].get("mbias").is_none());
+    let run = dir.path().join("report");
+    cli::assert_success(&run_read("meth", &reference, paths, &run, &flags));
+    let artifact = run.join("mapping.citlali-fragments");
+    let replay = dir.path().join("replay");
+    cli::assert_success(&export(&reference, &artifact, &replay, &[]));
+    for name in ["methylation.cov.gz", "alignments.bam", "alignments.bam.bai"] {
+        let expected = fs::read(baseline.join(name)).unwrap();
+        assert_eq!(fs::read(run.join(name)).unwrap(), expected, "{name} (run)");
+        assert_eq!(
+            fs::read(replay.join(name)).unwrap(),
+            expected,
+            "{name} (export)"
+        );
+    }
+    let without_trace = dir.path().join("without-trace");
+    cli::assert_success(&export(
+        &reference,
+        &artifact,
+        &without_trace,
+        &["--emit", "coverage"],
+    ));
+    assert!(!without_trace.join("methylation.contrib.tsv.gz").exists());
+    let report = read_report(&run, "run");
+    let export_report = read_report(&replay, "export");
+    assert_eq!(
+        report["execution_summary"]["mbias"],
+        read_report(&without_trace, "export")["execution_summary"]["mbias"]
+    );
+    let execution = &report["execution_summary"];
+    let data = &execution["mbias"];
+    assert_eq!(*data, export_report["execution_summary"]["mbias"]);
+    assert_eq!(
+        execution["methylation_details"],
+        original["execution_summary"]["methylation_details"]
+    );
+    assert_eq!(execution["molecule_summary"]["duplicates"], 1);
+    assert_eq!(
+        execution["methylation_settings"]["end_excluded_bases"],
+        serde_json::json!([10, 10])
+    );
+    let by_stage = |name: &str| data[name].as_object().unwrap();
+    let counts = |stage: &str, context, state: char| -> u64 {
+        by_stage(stage)
+            .values()
+            .flat_map(|e| ["r1", "r2"].map(|mate| &e[mate][context]))
+            .flat_map(|e| {
+                [format!("c2t_{state}"), format!("g2a_{state}")]
+                    .map(|key| e[&key].as_u64().unwrap())
+            })
+            .sum()
+    };
+    for (i, label) in ["cg", "chg", "chh"].into_iter().enumerate() {
+        for (state, detail) in [('m', "methylated"), ('u', "unmethylated")] {
+            assert_eq!(
+                counts("final_support", i, state),
+                execution["methylation_details"]["context_calls"][label][detail]
+                    .as_u64()
+                    .unwrap()
+            );
+        }
+    }
+    assert!(counts("pre_exclusion", 0, 'u') > counts("final_support", 0, 'u'));
+    assert!(by_stage("pre_exclusion")
+        .keys()
+        .any(|c| c.parse::<u64>().unwrap() <= 10));
+    assert!(by_stage("final_support")
+        .keys()
+        .all(|c| c.parse::<u64>().unwrap() > 10));
+
+    let html = fs::read_to_string(run.join("citlali.html")).unwrap();
+    assert!(html.contains("M-bias by raw sequencing cycle"));
+    assert!(!html.contains("<script") && !html.contains("src=\"http"));
+}
+
+#[test]
+fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let output = dir.path().join("wgbs");
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let paths = [r1.as_path(), r2.as_path()];
+    let converted: Vec<_> = PAIRED_REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    let second = reverse_complement(&converted[24..54]);
+    write_pair(paths, [&converted[8..40], &second]);
+    let options = ["--direction", "directional", "--trim", "6", "--ignore", "4"];
+    cli::assert_success(&run_read("meth", &reference, paths, &output, &options));
+    let mut coverage = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut coverage)
+        .unwrap();
+    let calls: Vec<_> = coverage
+        .lines()
+        .map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            (fields[1].parse::<usize>().unwrap(), fields[4], fields[5])
+        })
+        .collect();
+    // CpG 46 is eight bases in from the R2 physical end. CpGs 31 and
+    // 38 are read by both mates, but each contributes only one U call.
+    assert_eq!(calls, [(21, "0", "1"), (31, "0", "1"), (38, "0", "1")]);
+    let asymmetric = dir.path().join("asymmetric");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        paths,
+        &asymmetric,
+        &[
+            "--direction",
+            "directional",
+            "--trim",
+            "6,3",
+            "--ignore",
+            "17,4",
+            "--platform",
+            "illumina",
+        ],
+    ));
+    let replay = dir.path().join("asymmetric-export");
+    cli::assert_success(&export(
+        &reference,
+        &asymmetric.join("mapping.citlali-fragments"),
+        &replay,
+        &["--platform", "ILLUMINA"],
+    ));
+    let bam = asymmetric.join("alignments.bam");
+    let mut reader = noodles_bam::io::reader::Builder
+        .build_from_path(&bam)
+        .unwrap();
+    let header = reader.read_header().unwrap();
+    let rg = header.read_groups().values().next().unwrap();
+    let pl = noodles_sam::header::record::value::map::read_group::tag::PLATFORM;
+    assert_eq!(rg.other_fields().get(&pl).unwrap(), "ILLUMINA");
+    assert_eq!(
+        fs::read(bam).unwrap(),
+        fs::read(replay.join("alignments.bam")).unwrap()
+    );
+    let asymmetric_run = read_report(&asymmetric, "run");
+    let asymmetric_export = read_report(&replay, "export");
+    assert_eq!(
+        asymmetric_run["execution_summary"]["methylation_settings"],
+        serde_json::json!({
+            "coverage_target": {"sample": 1},
+            "coverage_contexts": {"cg": true, "chg": false, "chh": false},
+            "end_excluded_bases": [23, 7]
+        })
+    );
+    assert_eq!(
+        asymmetric_run["execution_summary"]["methylation_settings"],
+        asymmetric_export["execution_summary"]["methylation_settings"]
+    );
+    assert_eq!(
+        asymmetric_run["mapping_summary"]["methylation_directionality"],
+        "directional"
+    );
+    assert_eq!(
+        asymmetric_run["mapping_summary"],
+        asymmetric_export["mapping_summary"]
+    );
+    let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
+    assert!(html.contains("WGBS library directionality</th><td>directional</td>"));
+    assert!(html.contains("Bases from the R1 end</th><td>23"));
+    assert!(html.contains("Bases from the R2 end</th><td>7"));
+    let saved = fs::read(asymmetric.join("methylation.cov.gz")).unwrap();
+    assert_eq!(saved, fs::read(replay.join("methylation.cov.gz")).unwrap());
+    let mut adjusted = String::new();
+    flate2::read::MultiGzDecoder::new(&saved[..])
+        .read_to_string(&mut adjusted)
+        .unwrap();
+    // Excluding 23 positions at R1 masks both observations of CpG 31.
+    // Seven positions at R2 leave CpG 46 accessible.
+    assert_eq!(
+        adjusted
+            .lines()
+            .map(|line| line.split('\t').nth(1).unwrap())
+            .collect::<Vec<_>>(),
+        ["38", "46"]
+    );
+    assert!(!output.join("methylation.contrib.tsv.gz").exists());
+    let regenerated = dir.path().join("export");
+    cli::assert_success(&export(
+        &reference,
+        &output.join("mapping.citlali-fragments"),
+        &regenerated,
+        &[],
+    ));
+    assert_eq!(
+        fs::read(output.join("methylation.cov.gz")).unwrap(),
+        fs::read(regenerated.join("methylation.cov.gz")).unwrap()
+    );
+    let report = read_report(&output, "run");
+    assert_eq!(report["mode"], "meth");
+    let execution = &report["execution_summary"];
+    assert_eq!(
+        execution["coverage"],
+        output.join("methylation.cov.gz").to_str().unwrap()
+    );
+    assert_eq!(execution["methylation_sites"], calls.len());
+    assert_eq!(
+        report["mapping_summary"],
+        read_report(&regenerated, "export")["mapping_summary"]
+    );
+
+    for (emit, files, omitted) in [
+        (
+            "coverage",
+            ["methylation.cov.gz"].as_slice(),
+            ["alignments.bam", "alignments.bam.bai"].as_slice(),
+        ),
+        (
+            "bam",
+            ["alignments.bam", "alignments.bam.bai"].as_slice(),
+            ["methylation.cov.gz"].as_slice(),
+        ),
+    ] {
+        let selected = dir.path().join(emit);
+        let mut args = options.to_vec();
+        let requested = ["--emit", emit];
+        args.extend_from_slice(&requested);
+        args.push("--no-fragments");
+        cli::assert_success(&run_read("meth", &reference, paths, &selected, &args));
+        let replay = dir.path().join(format!("export-{emit}"));
+        cli::assert_success(&export(
+            &reference,
+            &output.join("mapping.citlali-fragments"),
+            &replay,
+            &requested,
+        ));
+        assert_eq!(
+            read_report(&replay, "export")["mapping_summary"],
+            report["mapping_summary"]
+        );
+        let selected_report = read_report(&selected, "run");
+        let details = &selected_report["execution_summary"];
+        assert!(details["artifact"].is_null());
+        assert!(!selected.join("mapping.citlali-fragments").exists());
+        assert_eq!(details["molecule_summary"], execution["molecule_summary"]);
+        let mut expected_mapping = report["mapping_summary"].clone();
+        expected_mapping["artifact_integrity"] = serde_json::Value::Null;
+        assert_eq!(selected_report["mapping_summary"], expected_mapping);
+        for key in [
+            "bam",
+            "bam_index",
+            "bam_sha256",
+            "bam_index_sha256",
+            "bam_records",
+            "mapped_bam_records",
+        ] {
+            assert_eq!(details[key].is_null(), emit == "coverage", "{key}");
+        }
+        for key in [
+            "coverage",
+            "coverage_sha256",
+            "methylation_sites",
+            "methylation_details",
+            "methylation_settings",
+        ] {
+            assert_eq!(details[key].is_null(), emit == "bam", "{key}");
+        }
+        for result in [&selected, &replay] {
+            for name in files {
+                assert_eq!(
+                    fs::read(result.join(name)).unwrap(),
+                    fs::read(output.join(name)).unwrap(),
+                    "{name}"
+                );
+            }
+            for name in omitted {
+                assert!(!result.join(name).exists());
+            }
+        }
+    }
+    let invalid = dir.path().join("invalid");
+    failure(
+        export(
+            &reference,
+            &output.join("mapping.citlali-fragments"),
+            &invalid,
+            &["--emit", "coverage", "--platform", "ILLUMINA"],
+        ),
+        1,
+        "--platform requires BAM",
+    );
+    assert!(!invalid.exists());
+    failure(
+        run_read(
+            "meth",
+            &reference,
+            paths,
+            &invalid,
+            &["--direction", "directional", "--emit", "bam", "--cpg-trace"],
+        ),
+        2,
+        "--cpg-trace",
+    );
+    assert!(!invalid.exists());
+}
+
+#[test]
+fn distinct_affine_starts_sharing_an_end_have_zero_paired_mapq() {
+    use citlali::fragment_record::artifact::ArtifactReader;
+    use citlali::runtime::memory::MemoryBudget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sequence = concat!(
+        "CTCTCTCTCTCTCTCTCTCTCTAATGTCGGCGGGGGCATCTTTCCCGAGACAGCGAAAATACTCTGCGGCGCTCGTATT",
+        "GGCCTAGGCGGGTAAACCGTGATCTGAGAGTCGTTCAAACTCATAGGGCCGACTGCGAGCCTTCGTAATTGGAGTCTTT",
+        "AGGAGGAGATCGTGTGTGCTCCTATTGCGTTCTCGTATACCGGTGCGACCGCTTCTGCCGCCCTTGCTTAGACGCGGCA",
+        "ATTTCATGTTCTCCAGAATACGGAATGCGGTGTCCAATGAGGCAGAACTGATCGCTCGCTACTAGCCGAAAATGCGGCG",
+        "GAAGAAACAGAGTCTTGGTACCCTTCAAAAGCACCGTCCATGCTTACCGCTCTACCATAGCCTGATTGATACGTCTTTG",
+        "CCCCCTTAATCCGGGTCGAAACCGTTCACAACCACATTGGATCATTAATGTTCCAGATCCTCTTCGGCGCGCTACGAAC",
+        "CAGA",
+    );
+    let fasta = dir.path().join("reference.fa");
+    let reference = dir.path().join("reference");
+    fs::write(&fasta, format!(">chr1\n{sequence}\n")).unwrap();
+    prepare(&fasta, &reference);
+    let first = [
+        &sequence.as_bytes()[..20],
+        b"N",
+        &sequence.as_bytes()[22..139],
+    ]
+    .concat();
+    let second = reverse_complement(&sequence.as_bytes()[299..448]);
+    let paths = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
+    for (mate, (path, read)) in paths.iter().zip([&first, &second]).enumerate() {
+        let qualities = vec![b'I'; read.len()];
+        fs::write(
+            path,
+            [
+                format!("@same-end/{}\n", mate + 1).as_bytes(),
+                read,
+                b"\n+\n",
+                &qualities,
+                b"\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+    }
+    // Starting at 1 with 20M1D118M or at 3 with 20M1I117M yields 137
+    // informative matches and a single gap open. The N contributes no
+    // information. Both paths end at 139 and pair with the same R2.
+    let output = dir.path().join("output");
+    cli::assert_success(&run_read(
+        "dna",
+        &reference,
+        [&paths[0], &paths[1]],
+        &output,
+        &[],
+    ));
+    let original = CanonicalReference::open(&reference).unwrap();
+    let memory = MemoryBudget::new(16 * 1024 * 1024).unwrap();
+    let mut artifact = ArtifactReader::open(
+        &output.join("mapping.citlali-fragments"),
+        &original,
+        &memory,
+    )
+    .unwrap();
+    assert!(
+        artifact
+            .next_record()
+            .unwrap()
+            .unwrap()
+            .equal_best_distinct_identity
+    );
+
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let mut positions = Vec::new();
+    for alignment in bam.records() {
+        let alignment = alignment.unwrap();
+        assert!(!alignment.flags().is_unmapped());
+        assert_eq!(alignment.mapping_quality().unwrap().get(), 0);
+        positions.push(usize::from(alignment.alignment_start().unwrap().unwrap()));
+    }
+    assert_eq!(positions, [1, 300]);
+}
+
+#[test]
+fn pat_counts_physical_molecules_once_and_replays() {
+    use std::io::Read;
+
+    let work = tempfile::tempdir().unwrap();
+    let fasta = work.path().join("reference.fa");
+    let reference = work.path().join("reference");
+    let sequence = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
+    fs::write(&fasta, format!(">chr1\n{sequence}\n")).unwrap();
+    prepare(&fasta, &reference);
+
+    let converted = sequence.replace('G', "A");
+    let reverse = reverse_complement(converted.as_bytes());
+    let r1 = work.path().join("r1.fq");
+    let r2 = work.path().join("r2.fq");
+    for (path, read) in [(&r1, converted.as_bytes()), (&r2, reverse.as_slice())] {
+        let seq = std::str::from_utf8(read).unwrap();
+        let quality = "I".repeat(read.len());
+        fs::write(
+            path,
+            format!("@a\n{seq}\n+\n{quality}\n@b\n{seq}\n+\n{quality}\n"),
+        )
+        .unwrap();
+    }
+    let out = work.path().join("run");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        [&r1, &r2],
+        &out,
+        &["--direction", "pbat", "--emit", "coverage,pat"],
+    ));
+    let pat = out.join("methylation.pat.gz");
+    let mut lines = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(&pat).unwrap())
+        .read_to_string(&mut lines)
+        .unwrap();
+    assert_eq!(
+        lines,
+        format!(
+            "chr1\t1\t{}\t1\n",
+            "T".repeat(sequence.matches("CG").count())
+        )
+    );
+    let report = read_report(&out, "run");
+    assert_eq!(
+        report["execution_summary"]["pat"]["path"],
+        pat.to_str().unwrap()
+    );
+    assert_eq!(report["execution_summary"]["pat"]["molecules"], 1);
+    let replay = work.path().join("export");
+    cli::assert_success(&export(
+        &reference,
+        &out.join("mapping.citlali-fragments"),
+        &replay,
+        &["--emit", "coverage,pat"],
+    ));
+    for file in [
+        "methylation.pat.gz",
+        "methylation.pat.gz.csi",
+        "methylation.cov.gz",
+    ] {
+        assert_eq!(
+            fs::read(out.join(file)).unwrap(),
+            fs::read(replay.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+    let pat_only = work.path().join("pat-only");
+    cli::assert_success(&export(
+        &reference,
+        &out.join("mapping.citlali-fragments"),
+        &pat_only,
+        &["-e", "pat", "--no-mbias"],
+    ));
+    assert_eq!(
+        fs::read(pat_only.join("methylation.pat.gz")).unwrap(),
+        fs::read(&pat).unwrap()
+    );
+    let pat_report = read_report(&pat_only, "export");
+    assert!(pat_report["execution_summary"]["coverage"].is_null());
+    assert!(pat_report["execution_summary"].get("mbias").is_none());
+    assert!(!pat_only.join("methylation.cov.gz").exists());
+    assert!(!pat_only.join("alignments.bam").exists());
+    let plain = work.path().join("plain");
+    cli::assert_success(&export(
+        &reference,
+        &out.join("mapping.citlali-fragments"),
+        &plain,
+        &[],
+    ));
+    assert!(read_report(&plain, "export")["execution_summary"]
+        .get("pat")
+        .is_none());
+    assert!(!plain.join("methylation.pat.gz").exists());
+}
+
+#[test]
+fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    let work = tempfile::tempdir().unwrap();
+    let fasta = work.path().join("reference.fa");
+    let reference = work.path().join("reference");
+    let sequence = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
+    fs::write(&fasta, format!(">chr1\n{sequence}\n")).unwrap();
+    prepare(&fasta, &reference);
+
+    let converted = sequence.replace('G', "A");
+    let reverse = reverse_complement(converted.as_bytes());
+    let r1 = work.path().join("r1.fq");
+    let r2 = work.path().join("r2.fq");
+    write_pair([&r1, &r2], [converted.as_bytes(), &reverse]);
+    let out = work.path().join("run");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        [&r1, &r2],
+        &out,
+        &["--direction", "pbat", "--emit", "coverage,cytosines"],
+    ));
+    let site_table = out.join("methylation.cytosines.tsv.gz");
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(&site_table).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let report = read_report(&out, "run");
+    let execution = &report["execution_summary"];
+    assert_eq!(execution["cytosines"]["path"], site_table.to_str().unwrap());
+    let mut totals = BTreeMap::<String, [u64; 3]>::new();
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some("contig\tposition\tstrand\tcontext\tmethylated\tunmethylated\tdepth\tpercent")
+    );
+    for line in lines {
+        let x: Vec<_> = line.split('\t').collect();
+        assert_eq!(x.len(), 8);
+        let pos = x[1].parse::<usize>().unwrap();
+        let bases = sequence.as_bytes();
+        let context = if x[2] == "+" {
+            assert_eq!(bases[pos - 1], b'C');
+            if bases[pos] == b'G' {
+                "CG"
+            } else if bases[pos + 1] == b'G' {
+                "CHG"
+            } else {
+                "CHH"
+            }
+        } else {
+            assert_eq!(x[2], "-");
+            assert_eq!(bases[pos - 1], b'G');
+            if bases[pos - 2] == b'C' {
+                "CG"
+            } else if bases[pos - 3] == b'C' {
+                "CHG"
+            } else {
+                "CHH"
+            }
+        };
+        assert_eq!(x[3], context);
+        let nums: Vec<_> = x[4..7].iter().map(|x| x.parse::<u64>().unwrap()).collect();
+        assert!(nums[2] > 0);
+        assert_eq!(nums[0] + nums[1], nums[2]);
+        let total = totals.entry(x[3].to_ascii_lowercase()).or_default();
+        total[0] += nums[0];
+        total[1] += nums[1];
+        total[2] += 1;
+    }
+    for ctx in ["cg", "chg", "chh"] {
+        let stats = &execution["methylation_details"]["context_calls"][ctx];
+        let found = totals.get(ctx).copied().unwrap_or_default();
+        assert_eq!(
+            found,
+            ["methylated", "unmethylated", "callable_sites"].map(|k| stats[k].as_u64().unwrap())
+        );
+    }
+    assert!(totals.keys().any(|ctx| ctx != "cg"));
+    let replay = work.path().join("export");
+    let artifact = out.join("mapping.citlali-fragments");
+    cli::assert_success(&export(
+        &reference,
+        &artifact,
+        &replay,
+        &["--emit", "cytosines"],
+    ));
+    assert_eq!(
+        fs::read(&site_table).unwrap(),
+        fs::read(replay.join("methylation.cytosines.tsv.gz")).unwrap()
+    );
+    assert!(!replay.join("methylation.cov.gz").exists());
+    let replay_report = read_report(&replay, "export");
+    assert!(replay_report["execution_summary"]["coverage"].is_null());
+    assert!(replay_report["execution_summary"]["coverage_sha256"].is_null());
+    let plain = work.path().join("plain");
+    cli::assert_success(&export(&reference, &artifact, &plain, &[]));
+    assert!(!plain.join("methylation.cytosines.tsv.gz").exists());
+    assert_eq!(
+        fs::read(out.join("methylation.cov.gz")).unwrap(),
+        fs::read(plain.join("methylation.cov.gz")).unwrap()
+    );
+}

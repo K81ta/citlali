@@ -1,0 +1,58 @@
+[project]
+site_name = "CITLALI"
+site_description = "Fragment-based alignment and molecular methylation analysis for paired-end reads"
+repo_url = "https://github.com/K81ta/citlali"
+docs_dir = "docs"
+site_dir = "site"
+strict = true
+nav = [
+  { "Home" = "index.md" },
+  { "Get Started" = [
+    { "Install CITLALI" = "install.md" },
+    { "Your first WGBS analysis" = "get-started.md" },
+  ] },
+  { "Workflows" = [
+    { "Reference Preparation" = "guide/reference.md" },
+    { "Library orientation & read ends" = "guide/run.md" },
+    { "PBAT" = "guide/pbat.md" },
+    { "Ordinary DNA" = "guide/dna.md" },
+    { "Screen Methylation End Settings" = "guide/calibrate.md" },
+    { "Results & Export" = "guide/results.md" },
+  ] },
+  { "Reference" = [
+    { "CLI" = "reference/cli.md" },
+    { "Fragment Placement" = "reference/placement.md" },
+    { "Reference Artifact" = "reference/reference-artifact.md" },
+    { "Fragment Artifact" = "reference/fragment-artifact.md" },
+    { "BAM & Tags" = "reference/bam.md" },
+    { "Methylation Coverage" = "reference/methylation.md" },
+    { "JSON & HTML Reports" = "reference/reports.md" },
+    { "Reproducibility & Compatibility" = "reference/compatibility.md" },
+  ] },
+  { "Troubleshooting" = "troubleshooting.md" },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "navigation.tabs",
+  "navigation.tracking",
+  "navigation.path",
+  "navigation.top",
+  "toc.follow",
+  "content.tabs.link",
+]
+
+[project.markdown_extensions]
+attr_list = {}
+md_in_html = {}
+admonition = {}
+pymdownx.details = {}
+pymdownx.tabbed.alternate_style = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+
+[project.validation]
+invalid_links = true
+invalid_link_anchors = true

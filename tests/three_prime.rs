@@ -1,0 +1,307 @@
+//! CLI regression: end settings select intervals on the original fragment.
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::process::Command;
+
+const REFERENCE: &[u8] = b"GGAATTTTGTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCACATGCTGGAAGCGA";
+
+fn run(args: &[&str]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_citlali"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn coverage_starts(root: &Path) -> Vec<usize> {
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(root.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    text.lines()
+        .map(|line| line.split('\t').nth(1).unwrap().parse().unwrap())
+        .collect()
+}
+
+fn prepare_reference(root: &Path) -> std::path::PathBuf {
+    let fasta = root.join("input.fa");
+    let reference = root.join("ref");
+    fs::write(&fasta, [b">chr1\n".as_slice(), REFERENCE, b"\n"].concat()).unwrap();
+    run(&[
+        "prepare",
+        fasta.to_str().unwrap(),
+        "-o",
+        reference.to_str().unwrap(),
+        "-t",
+        "1",
+        "-m",
+        "512MiB",
+    ]);
+    reference
+}
+
+fn converted_reference() -> Vec<u8> {
+    REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect()
+}
+
+fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
+    sequence
+        .iter()
+        .rev()
+        .map(|&base| match base {
+            b'A' => b'T',
+            b'T' => b'A',
+            b'G' => b'C',
+            b'C' => b'G',
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn write_pair(root: &Path, r1: &[u8], r2: &[u8]) -> [std::path::PathBuf; 2] {
+    let paths = [root.join("reads1.fq"), root.join("reads2.fq")];
+    for (mate, (filename, read)) in paths.iter().zip([r1, r2]).enumerate() {
+        fs::write(
+            filename,
+            format!(
+                "@pair/{}\n{}\n{}\n{}\n",
+                mate + 1,
+                std::str::from_utf8(read).unwrap(),
+                "+",
+                "I".repeat(read.len())
+            ),
+        )
+        .unwrap();
+    }
+    paths
+}
+
+#[test]
+fn ordinary_three_prime_ignore_excludes_the_shared_interval_and_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = prepare_reference(root);
+    let path = |path: &Path| path.to_str().unwrap().to_owned();
+    let converted = converted_reference();
+    let [r1, r2] = write_pair(
+        root,
+        &converted[8..40],
+        &reverse_complement(&converted[24..54]),
+    );
+    let baseline = root.join("baseline");
+    let adjusted = root.join("adjusted");
+    for (out, ignore) in [(&baseline, "0"), (&adjusted, "6,0")] {
+        run(&[
+            "run",
+            "meth",
+            "-r",
+            &path(&reference),
+            "-1",
+            &path(&r1),
+            "-2",
+            &path(&r2),
+            "-d",
+            "directional",
+            "-t",
+            "1",
+            "-m",
+            "512MiB",
+            "-o",
+            &path(out),
+            "--ignore-3p",
+            ignore,
+        ]);
+    }
+
+    // Position 38 falls within R1's final six bases, and also within R2's
+    // retained template. Neither mate may restore this observation.
+    assert_eq!(coverage_starts(&baseline), [21, 31, 38, 46]);
+    assert_eq!(coverage_starts(&adjusted), [21, 31, 46]);
+    assert_eq!(
+        fs::read(baseline.join("alignments.bam")).unwrap(),
+        fs::read(adjusted.join("alignments.bam")).unwrap()
+    );
+
+    let replay = root.join("replay");
+    run(&[
+        "export",
+        &path(&adjusted.join("mapping.citlali-fragments")),
+        "-r",
+        &path(&reference),
+        "-o",
+        &path(&replay),
+        "-e",
+        "bam,coverage",
+        "-m",
+        "512MiB",
+    ]);
+    assert_eq!(
+        fs::read(adjusted.join("methylation.cov.gz")).unwrap(),
+        fs::read(replay.join("methylation.cov.gz")).unwrap(),
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(replay.join("citlali.json")).unwrap()).unwrap();
+    assert_eq!(
+        report["execution_summary"]["methylation_settings"]["end_excluded_bases_3p"],
+        serde_json::json!([6, 0]),
+    );
+}
+
+#[test]
+fn read_through_masks_form_a_union_and_preserve_adapter_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = prepare_reference(root);
+    let converted = converted_reference();
+    let insert = &converted[8..54];
+    let adapter = b"AGATCGGA";
+    let [r1, r2] = write_pair(
+        root,
+        &[insert, adapter].concat(),
+        &[reverse_complement(insert).as_slice(), adapter].concat(),
+    );
+    let path = |path: &Path| path.to_str().unwrap().to_owned();
+    let baseline = root.join("baseline");
+    let trimmed = root.join("trimmed");
+    let excluded = root.join("excluded");
+    let adjacent = root.join("same-end");
+    for (out, trim, ignore, ignore_3p) in [
+        (&baseline, "0", "0", "0"),
+        (&trimmed, "9,0", "0", "0"),
+        (&excluded, "9,0", "0,17", "0"),
+        (&adjacent, "9,0", "0", "8,0"),
+    ] {
+        run(&[
+            "run",
+            "meth",
+            "-r",
+            &path(&reference),
+            "-1",
+            &path(&r1),
+            "-2",
+            &path(&r2),
+            "-d",
+            "directional",
+            "-t",
+            "1",
+            "-m",
+            "512MiB",
+            "-o",
+            &path(out),
+            "--adapter1",
+            "AGATCGGA",
+            "--adapter2",
+            "AGATCGGA",
+            "--trim-3p",
+            trim,
+            "--ignore",
+            ignore,
+            "--ignore-3p",
+            ignore_3p,
+        ]);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();
+        assert_eq!(
+            report["mapping_summary"]["counts"]["physical"]["adapter_read_through"], 1,
+            "{out:?}"
+        );
+    }
+    // Distances from the adapter boundary are 9 (CpG 46), 17 (38),
+    // and 24 (31). Opposite-end 9/17 is a 17-base union, not 26 bases;
+    // on the same named end, 9 trim + 8 additional ignore is also 17.
+    assert_eq!(coverage_starts(&baseline), [21, 31, 38, 46]);
+    assert_eq!(coverage_starts(&trimmed), [21, 31, 38]);
+    assert_eq!(coverage_starts(&excluded), [21, 31]);
+    assert_eq!(coverage_starts(&adjacent), [21, 31]);
+    for changed_ignore in [excluded, adjacent] {
+        assert_eq!(
+            fs::read(trimmed.join("alignments.bam")).unwrap(),
+            fs::read(changed_ignore.join("alignments.bam")).unwrap()
+        );
+    }
+}
+
+#[test]
+fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = root.join("ref");
+    let fasta = root.join("copies.fa");
+    // R1 covers [8,40); R2 covers [24,54). Both read the three
+    // distinguishing sites in [34,40), the ordinary R1 3′ interval.
+    let mut decoy = REFERENCE.to_vec();
+    for i in [34, 36, 39] {
+        decoy[i] = if decoy[i] == b'A' { b'G' } else { b'A' };
+    }
+    fs::write(
+        &fasta,
+        [
+            b">first\n".as_slice(),
+            REFERENCE,
+            b"\n>second\n",
+            &decoy,
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    run(&[
+        "prepare",
+        fasta.to_str().unwrap(),
+        "-o",
+        reference.to_str().unwrap(),
+        "-t",
+        "1",
+        "-m",
+        "512MiB",
+    ]);
+    let converted = converted_reference();
+    let [r1, r2] = write_pair(
+        root,
+        &converted[8..40],
+        &reverse_complement(&converted[24..54]),
+    );
+    for (name, trim, expected_ties) in [("unmasked", "0", 0), ("masked", "6,0", 1)] {
+        let out = root.join(name);
+        run(&[
+            "run",
+            "meth",
+            "-r",
+            reference.to_str().unwrap(),
+            "-1",
+            r1.to_str().unwrap(),
+            "-2",
+            r2.to_str().unwrap(),
+            "-d",
+            "directional",
+            "-t",
+            "1",
+            "-m",
+            "512MiB",
+            "-o",
+            out.to_str().unwrap(),
+            "--trim-3p",
+            trim,
+        ]);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();
+        assert_eq!(
+            report["mapping_summary"]["mapped"], 1,
+            "{name}: {}",
+            report["mapping_summary"]
+        );
+        assert_eq!(
+            report["mapping_summary"]["equal_best_distinct_identity"], expected_ties,
+            "{name}: {}",
+            report["mapping_summary"]
+        );
+    }
+}

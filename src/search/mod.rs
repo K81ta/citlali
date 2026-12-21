@@ -1,0 +1,84 @@
+pub(crate) mod batch;
+mod builder;
+mod format;
+mod runtime;
+
+use std::fmt;
+use std::io;
+
+pub const INDEX_FILE_NAME: &str = "index.bin";
+pub const INDEX_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub enum SearchError {
+    Io(io::Error),
+    Resource(String),
+    Invalid(String),
+}
+
+impl fmt::Display for SearchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+            Self::Resource(message) => write!(f, "resource error: {message}"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+impl From<io::Error> for SearchError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, SearchError>;
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum SearchSpace {
+    Dna,
+    C2t,
+    G2a,
+}
+
+impl SearchSpace {
+    pub const ALL: [Self; 3] = [Self::Dna, Self::C2t, Self::G2a];
+
+    pub fn directory_name(self) -> &'static str {
+        match self {
+            Self::Dna => "dna",
+            Self::C2t => "c2t",
+            Self::G2a => "g2a",
+        }
+    }
+
+    pub(crate) const fn radix(self) -> u32 {
+        match self {
+            Self::Dna => 4,
+            Self::C2t | Self::G2a => 3,
+        }
+    }
+
+    pub(crate) fn digit(self, raw: u8) -> Option<u8> {
+        match (self, raw.to_ascii_uppercase()) {
+            (_, b'A') | (Self::G2a, b'G') => Some(0),
+            (_, b'C') | (Self::C2t, b'T') => Some(1),
+            (_, b'G') | (Self::G2a, b'T') => Some(2),
+            (Self::Dna, b'T') => Some(3),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct BuiltSearchComponent {
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+pub(crate) use builder::build_component;
+pub(crate) use format::build_memory_bound;
+pub use runtime::SearchIndex;

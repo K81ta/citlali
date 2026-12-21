@@ -1,0 +1,269 @@
+use std::fs;
+
+use super::*;
+use crate::fragment_record::{
+    AllBestInvariant, ComponentAssignmentPiece, ComponentConfidence, ComponentMapqEvidence,
+    ComponentRawInterval, EditRun, FragmentRelation, RawInterval, RawObservationKey,
+    RawTemplateRead,
+};
+use crate::fragment_record::{MapqEvidence, MapqStatus, SegmentTransitionKind};
+
+const READ_LEN: u64 = 23;
+
+fn paired_atom(offset: u64) -> RawAtom {
+    RawAtom {
+        first: RawObservationKey {
+            role: ReadRole::R1,
+            raw_offset: offset,
+        },
+        second: Some(RawObservationKey {
+            role: ReadRole::R2,
+            raw_offset: READ_LEN - 1 - offset,
+        }),
+    }
+}
+
+fn component(start: u64, end: u64, reference_range: std::ops::Range<u64>) -> ComponentConfidence {
+    ComponentConfidence {
+        assignment: ComponentAssignment {
+            chemistry: ChemistryComparison::Dna,
+            pieces: vec![ComponentAssignmentPiece {
+                shared_reference_range: None,
+                reference_range,
+                raw_intervals: vec![
+                    ComponentRawInterval {
+                        role: ReadRole::R1,
+                        interval: RawInterval { start, end },
+                    },
+                    ComponentRawInterval {
+                        role: ReadRole::R2,
+                        interval: RawInterval {
+                            start: READ_LEN - end,
+                            end: READ_LEN - start,
+                        },
+                    },
+                ],
+            }],
+        },
+        evidence: ComponentMapqEvidence {
+            placement: MapqEvidence::new(12, None),
+            preserved_competitors: 0,
+            changed_alone_competitors: 0,
+            changed_with_others_competitors: 0,
+        },
+        mapq_status: MapqStatus::Calibrated(21),
+    }
+}
+
+#[test]
+fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fasta = tmp.path().join("ref.fa");
+    fs::write(&fasta, b">left\nAAAAAAAAAAAAAAAAAAAA\n>right\nAAAAAAAAAA\n").unwrap();
+    let artifact = tmp.path().join("ref");
+    crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+    let reference = CanonicalReference::open(&artifact).unwrap();
+
+    let mut sequence = vec![b'A'; READ_LEN as usize];
+    sequence[..7].fill(b'C');
+    sequence[9] = b'G';
+    sequence[12..14].fill(b'T');
+    sequence[18] = b'C';
+    sequence[22] = b'G';
+    let read = |sequence, quality| RawTemplateRead {
+        sequence,
+        quality: vec![quality; READ_LEN as usize],
+        template_intervals: vec![RawInterval {
+            start: 0,
+            end: READ_LEN,
+        }],
+    };
+    let segment = |contig_id, reference_range, query_start, runs: &[(BaseEvent, u64)]| {
+        let mut query = query_start;
+        let mut reference_pos = reference_range;
+        let columns: Vec<_> = runs
+            .iter()
+            .flat_map(|&(event, length)| (0..length).map(move |_| event))
+            .map(|event| {
+                let column = (
+                    (event != BaseEvent::Deletion).then(|| paired_atom(query)),
+                    (event != BaseEvent::Insertion).then_some(reference_pos),
+                );
+                query += u64::from(event != BaseEvent::Deletion);
+                reference_pos += u64::from(event != BaseEvent::Insertion);
+                column
+            })
+            .collect();
+        RepresentativeSegment {
+            contig_id,
+            orientation: GenomicOrientation::Forward,
+            reference_range: reference_range..reference_pos,
+            columns,
+            edit_runs: runs
+                .iter()
+                .map(|&(event, length)| EditRun { event, length })
+                .collect(),
+        }
+    };
+
+    use BaseEvent::{Deletion, Exact, Insertion, OtherSubstitution};
+    let record = FragmentRecord {
+        fragment_id: serde_json::from_value(serde_json::json!({
+            "source_id": 1,
+            "source_ordinal": 0,
+        }))
+        .unwrap(),
+        global_ordinal: 0,
+        qname: b"junction".to_vec(),
+        r1: read(sequence.clone(), b'I'),
+        r2: Some(read(oriented_sequence(&sequence, true).unwrap(), b'J')),
+        annotations: Vec::new(),
+        physical: Default::default(),
+        state: MappingState::Mapped,
+        equal_best_distinct_identity: false,
+        search: Default::default(),
+        representative: Some(RepresentativeAlignment {
+            relation: FragmentRelation::Overlap {
+                r2_start_r1_index: 0,
+            },
+            objective_score: 12,
+            query_only_insertions: Vec::new(),
+            segments: vec![
+                segment(
+                    0,
+                    2,
+                    0,
+                    // Neither mate owns the deletion next to the unassigned
+                    // insertion. Both mates span the internal three-base deletion.
+                    &[
+                        (Insertion, 7),
+                        (Deletion, 2),
+                        (Exact, 2),
+                        (Insertion, 1),
+                        (Deletion, 3),
+                        (Exact, 2),
+                    ],
+                ),
+                segment(
+                    1,
+                    1,
+                    12,
+                    &[
+                        (Insertion, 2),
+                        (Exact, 4),
+                        (OtherSubstitution, 1),
+                        (Exact, 3),
+                        (Insertion, 1),
+                    ],
+                ),
+            ],
+            transitions: vec![SegmentTransitionKind::ObservedSplit],
+        }),
+        all_best: Some(AllBestInvariant {
+            segment_piece_counts: Some(vec![1, 1]),
+            transitions: Some(vec![SegmentTransitionKind::ObservedSplit]),
+            raw_reference: Vec::new(),
+            boundaries: Vec::new(),
+        }),
+        mapq_status: MapqStatus::Calibrated(37),
+        mapq_evidence: None,
+        component_confidence: vec![component(7, 12, 2..11), component(14, 22, 1..9)],
+    };
+    record.validate().unwrap();
+
+    // Positions not covered by either piece are soft-clipped in every raw BAM
+    // representation. Use raw read orientation, not BAM strand-normalized cycles.
+    assert_eq!(
+        raw_aligned_spans(&record),
+        [vec![7..12, 14..22], vec![11..16, 1..9]]
+    );
+    let standard = project_fragment(&record, &reference, BamProjection::Raw).unwrap();
+    assert_eq!(standard.len(), 4);
+    for (mate, [left, right]) in standard.as_chunks::<2>().0.iter().enumerate() {
+        let strand = if mate == 0 { '+' } else { '-' };
+        assert_eq!((left.pos, right.pos), (4, 1));
+        assert_eq!(cigar_string(&left.cigar), "7S2M1I3D2M11S");
+        assert_eq!(cigar_string(&right.cigar), "14S8M1S");
+        assert_eq!((left.nm, right.nm), (Some(4), Some(1)));
+        assert_eq!(
+            (left.md.as_deref(), right.md.as_deref()),
+            (Some("2^AAA2"), Some("4A3"))
+        );
+        assert_ne!(left.flag & Flags::SUPPLEMENTARY.bits(), 0);
+        assert_eq!(right.flag & Flags::SUPPLEMENTARY.bits(), 0);
+        assert_eq!(
+            left.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0,
+            mate == 1
+        );
+        assert_eq!(
+            right.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0,
+            mate == 1
+        );
+        assert_eq!(left.seq, sequence);
+        assert_eq!(right.seq, sequence);
+        assert_eq!(left.sa, Some(format!("right,2,{strand},14S8M1S,37,1;")));
+        assert_eq!(
+            right.sa,
+            Some(format!("left,5,{strand},7S2M1I3D2M11S,21,4;"))
+        );
+    }
+
+    let quant = project_fragment(&record, &reference, BamProjection::Quantification).unwrap();
+    assert_eq!(quant.len(), 2);
+    let (left, right) = (&quant[0], &quant[1]);
+    assert_eq!((left.mate_rank, right.mate_rank), (0, 1));
+    assert_eq!((left.pos, right.pos), (4, 1));
+    assert_eq!(cigar_string(&left.cigar), "7S2M1I3D2M11S");
+    assert_eq!(cigar_string(&right.cigar), "14S8M1S");
+    assert_eq!((left.nm, right.nm), (Some(4), Some(1)));
+    assert_eq!(
+        (left.md.as_deref(), right.md.as_deref()),
+        (Some("2^AAA2"), Some("4A3"))
+    );
+    assert_eq!((left.next_ref_id, left.next_pos, left.tlen), (1, 1, 0));
+    assert_eq!((right.next_ref_id, right.next_pos, right.tlen), (0, 4, 0));
+    assert!(left.component_primary && right.component_primary);
+    assert_eq!((left.sa.as_ref(), right.sa.as_ref()), (None, None));
+    assert_eq!(&left.qual[7..12], &[41; 5]);
+    assert_eq!(&left.qual[12..14], &[40; 2]);
+
+    // Separate the mates' insertion observations. R1 still has consecutive
+    // raw offsets across the deletion, but its immediate left flank is now
+    // R2-only. Never skip that atom to assign the deletion to R1.
+    let mut interrupted = record;
+    let segment = &mut interrupted.representative.as_mut().unwrap().segments[0];
+    let insert = segment
+        .columns
+        .iter()
+        .position(|c| c.0 == Some(paired_atom(9)))
+        .unwrap();
+    let r2 = segment.columns[insert]
+        .0
+        .as_mut()
+        .unwrap()
+        .second
+        .take()
+        .unwrap();
+    segment.columns.insert(
+        insert + 1,
+        (
+            Some(RawAtom {
+                first: r2,
+                second: None,
+            }),
+            None,
+        ),
+    );
+    segment.edit_runs[3].length += 1;
+    interrupted.validate().unwrap();
+    let standard = project_fragment(&interrupted, &reference, BamProjection::Raw).unwrap();
+    let has_left_deletion = |mate| {
+        standard.iter().any(|alignment| {
+            alignment.ref_id == 0
+                && alignment.mate_rank == mate
+                && alignment.cigar.iter().any(|op| op.code == CigarCode::D)
+        })
+    };
+    assert!(!has_left_deletion(0));
+    assert!(has_left_deletion(1));
+}

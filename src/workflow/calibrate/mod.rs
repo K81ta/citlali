@@ -1,0 +1,333 @@
+//! Measure end settings on one input prefix, using the ordinary mapper and molecule reducer.
+use self::{
+    diagnostics::{InputCycles, PlacementDiagnostics, PlacementProfile},
+    plan::{Condition, Plan},
+    records::PlacementRecords,
+    report::{Comparison, ConditionRow, PlacementRow, Report},
+};
+use super::command::{external_sort_config, make_catalog, normalize_adapter, open_mapping};
+use super::RunSemantics;
+use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
+use crate::fragment_record::AnalysisMode;
+use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
+use crate::mapper::{
+    production::mapping_policies,
+    runtime::{run_captured_records, MapperRunContext},
+};
+use crate::methylation::aggregation::{
+    BismarkCoverageConfig, CoverageTarget, MolecularMethylationConsumer,
+};
+use crate::molecule::MoleculeConsumer;
+use crate::runtime::{
+    budget::resolve_memory_budget, external_sort::SpillDiskTracker, memory::MemoryBudget,
+    publish::StagedDir,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+pub(crate) mod calls;
+mod diagnostics;
+mod plan;
+mod records;
+mod report;
+pub(crate) use plan::{Axis, SweepRange};
+
+pub(crate) struct Request {
+    pub reference: PathBuf,
+    pub r1: PathBuf,
+    pub r2: PathBuf,
+    pub output: PathBuf,
+    pub temp_dir: Option<PathBuf>,
+    pub mode: AnalysisMode,
+    pub adapters: [Option<String>; 2],
+    pub threads: Option<usize>,
+    pub memory: Option<u64>,
+    pub trim: [u32; 4],
+    pub ignore: [u32; 4],
+    pub pairs: u64,
+    pub ends: Vec<Axis>,
+    pub trim_range: SweepRange,
+    pub ignore_range: SweepRange,
+    pub cases: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(super) struct Counts {
+    pub methylated: u64,
+    pub unmethylated: u64,
+    pub no_calls: u64,
+    pub sites: u64,
+}
+
+fn native_args(request: &Request) -> Vec<String> {
+    let direction = match request.mode {
+        AnalysisMode::MethDirectional => "directional",
+        AnalysisMode::MethPbat => "pbat",
+        AnalysisMode::Meth => "non-directional",
+        AnalysisMode::Dna => unreachable!(),
+    };
+    let mut argv: Vec<_> = [
+        "citlali", "run", "meth", "-r", "REF", "-1", "R1", "-2", "R2", "-o", "OUT", "-d", direction,
+    ]
+    .map(str::to_owned)
+    .into();
+    for (flag, value) in ["--adapter1", "--adapter2"]
+        .into_iter()
+        .zip(&request.adapters)
+    {
+        if let Some(v) = value {
+            argv.extend([flag.to_owned(), v.clone()]);
+        }
+    }
+    argv
+}
+
+fn quantify(
+    semantics: RunSemantics<'_>,
+    records: &PlacementRecords,
+    scratch: &Path,
+    limit: usize,
+    calls_path: Option<PathBuf>,
+    spill: &SpillDiskTracker,
+) -> Result<Counts, String> {
+    let RunSemantics {
+        reference,
+        catalog,
+        end_intervals: ends,
+    } = semantics;
+    let memory = MemoryBudget::new(limit).map_err(|e| e.to_string())?;
+    let mut coverage = BismarkCoverageConfig::cpg(
+        scratch.join("counts"),
+        CoverageTarget::Sample(SampleId::new(1)),
+    );
+    coverage.write_coverage = false;
+    coverage.calibration_only = true;
+    coverage.calibration_calls = calls_path;
+    let mut meth = MolecularMethylationConsumer::new(
+        reference,
+        coverage,
+        ends.methylation_exclusion(),
+        ends.methylation_exclusion_3p(),
+        &external_sort_config(scratch.join("quant-sort")),
+        &memory,
+        spill,
+    )?;
+    let mut groups = MoleculeConsumer::new(
+        &catalog.sources()[0],
+        external_sort_config(scratch.join("molecule-sort")),
+        &memory,
+        spill,
+    )?;
+    records.replay(reference, &memory, |record, key| {
+        groups.push(record, key, None, Some(&mut meth))
+    })?;
+    groups.finish(None, Some(&mut meth))?;
+    let metrics = meth.finish()?;
+    let cg = metrics.details.context_calls.cg;
+    Ok(Counts {
+        methylated: cg.methylated,
+        unmethylated: cg.unmethylated,
+        no_calls: cg.no_call,
+        sites: cg.callable_sites,
+    })
+}
+
+pub(crate) fn execute(request: Request) -> Result<(), String> {
+    let memory = resolve_memory_budget(request.memory)?;
+    let plan = Plan::new(
+        Condition {
+            trim: request.trim,
+            ignore: request.ignore,
+        },
+        &request.ends,
+        request.trim_range,
+        request.ignore_range,
+        request.cases.as_deref(),
+        memory.budget_bytes,
+    )?;
+    eprintln!(
+        "citlali: {} distinct placements, {} distinct quantifications on the same first {} pairs",
+        plan.groups.len(),
+        plan.conditions.len(),
+        request.pairs
+    );
+    let r1 = normalize_adapter("--adapter1", request.adapters[0].as_deref())?;
+    let r2 = normalize_adapter("--adapter2", request.adapters[1].as_deref())?;
+    let adapters = AdapterCandidateSource::PerMate([r1.candidates(), r2.candidates()]);
+    let common_args = native_args(&request);
+    let opened = open_mapping(
+        &request.reference,
+        request.mode,
+        request.threads,
+        memory.budget_bytes,
+    )?;
+    let staged =
+        StagedDir::create(&request.output, ".citlali-calibrate-").map_err(|e| e.to_string())?;
+    let temp = tempfile::Builder::new()
+        .prefix(".citlali-screen-")
+        .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
+        .map_err(|e| e.to_string())?;
+    let scratch = temp.path();
+    let prefix = [scratch.join("prefix1.fq"), scratch.join("prefix2.fq")];
+    let (actual, prefix_id) = crate::input::paired_prefix(
+        InputSource::paired(1, &request.r1, &request.r2),
+        [&prefix[0], &prefix[1]],
+        request.pairs,
+        opened.with_indexes / 4,
+    )?;
+    let source = InputSource::paired(1, &prefix[0], &prefix[1]).with_sample_library(
+        SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
+    );
+    let n = plan.conditions.len();
+    let mut at = vec![0; n];
+    let mut profiles: Vec<PlacementProfile> = Vec::new();
+    let mut input_cycles = InputCycles::default();
+    let mut counts = vec![Counts::default(); n];
+    let mut ready = vec![false; n];
+    let mut compared = BTreeMap::new();
+    let mut neighbors = vec![BTreeSet::new(); n];
+    for edge in &plan.edges {
+        neighbors[edge.from].insert((edge.from, edge.to));
+        neighbors[edge.to].insert((edge.from, edge.to));
+    }
+    let call_file = |id| scratch.join(format!("calls-{id}"));
+    let spill = SpillDiskTracker::new();
+    let mut map_elapsed = std::time::Duration::ZERO;
+    let mut quant_elapsed = std::time::Duration::ZERO;
+    for (j, (trim, members)) in plan.groups.iter().enumerate() {
+        // The adaptive record cache belongs solely to this placement. Release
+        // it before advancing to another trim, including its spill artifact.
+        let dir = tempfile::tempdir_in(scratch).map_err(|e| e.to_string())?;
+        let setting = Condition {
+            trim: *trim,
+            ignore: [0; 4],
+        }
+        .intervals();
+        let policies = mapping_policies(request.mode, &[], opened.production, setting);
+        let catalog = make_catalog(
+            request.mode,
+            &opened.reference,
+            &source,
+            None,
+            policies,
+            adapters,
+        )?;
+        let interpreter = FragmentInterpreter::new_with_source(adapters)
+            .with_primer_lengths(setting.primer.0)
+            .with_trim_lengths_3p(setting.primer_3p.0);
+        let ctx = MapperRunContext {
+            interpreter,
+            mode: request.mode,
+            reference: &opened.reference,
+            index: &opened.indexes,
+        };
+        let capture_budget =
+            MemoryBudget::new(opened.streaming_bytes).map_err(|e| e.to_string())?;
+        let mut cache = PlacementRecords::new(dir.path());
+        let mut diagnostics =
+            PlacementDiagnostics::new(scratch, setting.primer.0, setting.primer_3p.0)?;
+        let start = Instant::now();
+        run_captured_records(vec![source.clone()], ctx, opened.runtime, |record| {
+            // Mapping preserves the raw FASTQ bytes, including unmapped mates.
+            if j == 0 {
+                input_cycles.observe(record.as_record());
+            }
+            diagnostics.observe(record.as_record(), &opened.reference)?;
+            cache.push(record, &opened.reference, &catalog, &capture_budget)
+        })
+        .map_err(|e| e.to_string())?;
+        cache.finish()?;
+        profiles.push(diagnostics.finish(&input_cycles)?);
+        map_elapsed += start.elapsed();
+        let start = Instant::now();
+        for &id in members {
+            at[id] = j;
+            let must_compare = !neighbors[id].is_empty();
+            counts[id] = quantify(
+                RunSemantics {
+                    reference: &opened.reference,
+                    catalog: &catalog,
+                    end_intervals: plan.conditions[id].intervals(),
+                },
+                &cache,
+                dir.path(),
+                opened.with_indexes - cache.retained_bytes(),
+                must_compare.then(|| call_file(id)),
+                &spill,
+            )?;
+            ready[id] = true;
+            for (from, to) in neighbors[id].clone() {
+                if ready[from] && ready[to] {
+                    compared.insert(
+                        (from, to),
+                        calls::compare(&call_file(from), &call_file(to))?,
+                    );
+                    for endpoint in [from, to] {
+                        neighbors[endpoint].remove(&(from, to));
+                        if neighbors[endpoint].is_empty() {
+                            fs::remove_file(call_file(endpoint)).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            }
+        }
+        quant_elapsed += start.elapsed();
+    }
+    let mut placement_deltas = BTreeMap::new();
+    let mut comparisons = Vec::with_capacity(plan.edges.len());
+    for e in plan.edges {
+        let key = (at[e.from], at[e.to]);
+        if key.0 != key.1 && !placement_deltas.contains_key(&key) {
+            placement_deltas.insert(key, profiles[key.0].compare(&profiles[key.1])?);
+        }
+        comparisons.push(Comparison {
+            from: e.from,
+            to: e.to,
+            axis: e.axis,
+            along: e.along,
+            kind: e.kind,
+            placement: placement_deltas.get(&key).cloned(),
+            molecular: compared[&(e.from, e.to)].clone(),
+        });
+    }
+    let placements = plan
+        .groups
+        .into_iter()
+        .zip(profiles)
+        .map(|((trim, _), p)| PlacementRow {
+            trim,
+            diagnostics: p.counts,
+        })
+        .collect();
+    let conditions = plan
+        .conditions
+        .into_iter()
+        .zip(plan.names)
+        .enumerate()
+        .map(|(id, (setting, names))| ConditionRow {
+            setting,
+            placement: at[id],
+            names,
+            counts: counts[id],
+        })
+        .collect();
+    let report = Report {
+        reference: opened.reference.reference_id().to_owned(),
+        requested_pairs: request.pairs,
+        actual_pairs: actual,
+        prefix_id,
+        argv: common_args,
+        conditions,
+        sweep: plan.sweep,
+        placements,
+        comparisons,
+    };
+    report::write(staged.path(), &report)?;
+    eprintln!("citlali: {actual} pairs; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s; sort spill high-water {} bytes",map_elapsed.as_secs_f64(),quant_elapsed.as_secs_f64(),spill.high_water_bytes());
+    temp.close().map_err(|e| e.to_string())?;
+    staged.publish().map_err(|e| e.to_string())
+}

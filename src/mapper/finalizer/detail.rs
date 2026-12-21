@@ -1,0 +1,704 @@
+use std::io;
+
+use super::*;
+use crate::runtime::temp_arena::TempArray;
+
+const STATE_COUNT: usize = 3;
+
+// Each cell persists only the all-optimal predecessor transitions. Numeric
+// scores remain in two rolling rows, so retained matrix storage is 2 bytes/cell.
+struct PredecessorMatrix {
+    storage: TempArray,
+    stride: usize,
+    max_insertions: usize,
+}
+
+impl PredecessorMatrix {
+    fn new(
+        cells: usize,
+        memory: Option<&MemoryAccount>,
+        stride: usize,
+        max_insertions: usize,
+    ) -> io::Result<Self> {
+        let bytes = cells * size_of::<u16>();
+        TempArray::new(bytes, memory).map(|storage| Self {
+            storage,
+            stride,
+            max_insertions,
+        })
+    }
+
+    fn read(&mut self, cell: usize) -> io::Result<u16> {
+        let mut bytes = [0; 2];
+        self.storage.read(cell * size_of::<u16>(), &mut bytes)?;
+        Ok(u16::from_le_bytes(bytes))
+    }
+
+    fn write_run(&mut self, first: usize, bytes: &[u8]) -> io::Result<()> {
+        self.storage.write(first * size_of::<u16>(), bytes)
+    }
+}
+
+/// These sums are bounded by the validated whole-span score range.
+fn transition(prior: [i64; STATE_COUNT], deltas: [i64; STATE_COUNT], target: State) -> (i64, u16) {
+    let scores = std::array::from_fn::<_, STATE_COUNT, _>(|i| {
+        if prior[i] == UNREACHABLE {
+            UNREACHABLE
+        } else {
+            prior[i] + deltas[i]
+        }
+    });
+    let best = scores[0].max(scores[1]).max(scores[2]);
+    if best == UNREACHABLE {
+        return (best, 0);
+    }
+    let parents = u16::from(scores[0] == best)
+        | (u16::from(scores[1] == best) << 1)
+        | (u16::from(scores[2] == best) << 2);
+    (best, parents << (target.index() * STATE_COUNT))
+}
+
+pub(super) fn detail_exact_span(
+    scratch: &mut FinalizerScratch,
+    canonical_start: u64,
+    policy: AlignmentPolicy,
+    selected_score: i64,
+) -> io::Result<ExactDetail> {
+    let upper = emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods));
+
+    let query_len = scratch.atoms.len();
+    let reference_len = scratch.reference.len();
+    let band = crate::mapper::alignment_semantics::gap_band(
+        query_len,
+        reference_len,
+        upper,
+        selected_score,
+        policy.gap_open_cost,
+        policy.gap_extend_cost,
+    );
+    if band != (0, 0) {
+        return replay_banded(scratch, canonical_start, policy, band);
+    }
+
+    let mut score = 0_i64;
+    let mut columns = Vec::with_capacity(query_len);
+    let mut common_correspondence = Vec::with_capacity(query_len);
+    let mut common_base_between = Vec::with_capacity(query_len);
+    for (i, (atom, &base)) in scratch.atoms.iter().zip(&scratch.reference).enumerate() {
+        let emission = emission_at(atom.likelihoods, base, policy);
+        let coordinate = canonical_start + i as u64;
+        score += emission.score;
+        columns.push(FinalizedColumn {
+            atom: Some(atom.atom),
+            reference_coordinate: Some(coordinate),
+            event: emission.event,
+        });
+        common_correspondence.push((atom.atom, Some(coordinate)));
+        common_base_between.push([Some(coordinate), Some(coordinate + 1)]);
+    }
+    Ok(ExactDetail {
+        score,
+        columns,
+        common_correspondence,
+        common_base_between,
+    })
+}
+
+fn replay_banded(
+    scratch: &mut FinalizerScratch,
+    canonical_start: u64,
+    policy: AlignmentPolicy,
+    (max_insertions, max_deletions): (usize, usize),
+) -> io::Result<ExactDetail> {
+    let query_len = scratch.atoms.len();
+    let reference_len = scratch.reference.len();
+    let rows = query_len + 1;
+    let columns = reference_len + 1;
+    let stride = columns.min(
+        max_insertions
+            .saturating_add(max_deletions)
+            .saturating_add(1),
+    );
+    let range = |q: usize| {
+        q.saturating_sub(max_insertions)..=q.saturating_add(max_deletions).min(reference_len)
+    };
+    let cells = rows * stride;
+
+    let mut transitions =
+        PredecessorMatrix::new(cells, scratch.memory.as_ref(), stride, max_insertions)?;
+    scratch
+        .row_current
+        .resize(stride, [UNREACHABLE; STATE_COUNT]);
+    scratch
+        .row_previous
+        .resize(stride, [UNREACHABLE; STATE_COUNT]);
+    scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
+    scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
+    scratch
+        .reference_common
+        .resize(query_len, CommonValue::Unset);
+    scratch.reference_common.fill(CommonValue::Unset);
+    scratch
+        .boundary_common
+        .resize(query_len, [CommonValue::Unset; 2]);
+    scratch.boundary_common.fill([CommonValue::Unset; 2]);
+
+    let gap_open = -(policy.gap_open_cost as i64);
+    let gap_extend = -(policy.gap_extend_cost as i64);
+    let insert_costs = [gap_open, gap_extend, gap_open];
+    let delete_costs = [gap_open, gap_open, gap_extend];
+
+    // Write contiguous masks together. The fixed buffer keeps the
+    // temporary-store overhead bounded independently of the band width.
+    const MASKS_PER_WRITE: usize = 256;
+    let mut masks = [[0; size_of::<u16>()]; MASKS_PER_WRITE];
+    scratch.row_previous[0][State::Aligned.index()] = 0;
+    for query_index in 1..rows {
+        scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
+        let start = *range(query_index).start();
+        let previous_start = query_index.saturating_sub(1).saturating_sub(max_insertions);
+        let end = *range(query_index).end();
+        for first in (start..=end).step_by(MASKS_PER_WRITE) {
+            let stop = (first + MASKS_PER_WRITE - 1).min(end);
+            for (reference_offset, mask_bytes) in (first..=stop).zip(&mut masks) {
+                let index = reference_offset - start;
+                let prior = |r: usize| {
+                    r.checked_sub(previous_start)
+                        .and_then(|i| scratch.row_previous.get(i))
+                        .copied()
+                        .unwrap_or([UNREACHABLE; STATE_COUNT])
+                };
+                let mut values = [UNREACHABLE; STATE_COUNT];
+                let mut mask = 0_u16;
+
+                if reference_offset > 0 {
+                    let score = scratch.reference[reference_offset - 1].score(
+                        scratch.atoms[query_index - 1].likelihoods,
+                        policy.comparison,
+                        policy.substitution_cost,
+                    );
+                    let (score, optimal) = transition(
+                        prior(reference_offset - 1),
+                        [score; STATE_COUNT],
+                        State::Aligned,
+                    );
+                    values[State::Aligned.index()] = score;
+                    mask |= optimal;
+
+                    let (score, optimal) =
+                        transition(prior(reference_offset), insert_costs, State::Insertion);
+                    values[State::Insertion.index()] = score;
+                    mask |= optimal;
+                }
+
+                if reference_offset > start {
+                    let (score, optimal) = transition(
+                        scratch.row_current[index - 1],
+                        delete_costs,
+                        State::Deletion,
+                    );
+                    values[State::Deletion.index()] = score;
+                    mask |= optimal;
+                }
+
+                scratch.row_current[index] = values;
+                *mask_bytes = mask.to_le_bytes();
+            }
+            transitions.write_run(
+                query_index * stride + (first - start),
+                masks[..stop - first + 1].as_flattened(),
+            )?;
+        }
+
+        std::mem::swap(&mut scratch.row_current, &mut scratch.row_previous);
+    }
+
+    let endpoint = scratch.row_previous[reference_len - *range(query_len).start()];
+    let best_score = endpoint[State::Aligned.index()];
+    debug_assert_ne!(best_score, UNREACHABLE);
+
+    let traceback_columns = representative_traceback(
+        scratch,
+        &mut transitions,
+        canonical_start,
+        policy,
+        State::Aligned,
+    )?;
+
+    // Reuse the rolling score rows as two rows of reachability flags. Starting
+    // from every best terminal state, following the persisted optimal masks
+    // visits exactly the global all-best subgraph.
+    scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
+    scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
+    scratch.row_current[reference_len - query_len.saturating_sub(max_insertions)]
+        [State::Aligned.index()] = 0;
+
+    for query_index in (1..rows).rev() {
+        let start = *range(query_index).start();
+        let previous_start = query_index.saturating_sub(1).saturating_sub(max_insertions);
+        for reference_offset in range(query_index).rev() {
+            let index = reference_offset - start;
+            let reachable = scratch.row_current[index];
+            if reachable == [UNREACHABLE; STATE_COUNT] {
+                continue;
+            }
+            let mask = transitions.read(query_index * stride + index)?;
+            for target in State::ALL {
+                if reachable[target.index()] == UNREACHABLE {
+                    continue;
+                }
+
+                match target {
+                    State::Aligned if reference_offset > 0 => {
+                        let atom_index = query_index - 1;
+                        let boundary = canonical_start + (reference_offset - 1) as u64;
+
+                        scratch.reference_common[atom_index].merge(Some(boundary));
+                        scratch.boundary_common[atom_index][0].merge(boundary);
+                        scratch.boundary_common[atom_index][1].merge(boundary + 1);
+                    }
+                    State::Insertion => {
+                        let atom_index = query_index - 1;
+                        let boundary = canonical_start + reference_offset as u64;
+
+                        scratch.reference_common[atom_index].merge(None);
+                        scratch.boundary_common[atom_index][0].merge(boundary);
+                        scratch.boundary_common[atom_index][1].merge(boundary);
+                    }
+                    State::Aligned | State::Deletion => {}
+                }
+
+                for parent in State::ALL {
+                    if mask & transition_bit(target, parent) == 0 {
+                        continue;
+                    }
+                    match target {
+                        State::Aligned => {
+                            scratch.row_previous[reference_offset - 1 - previous_start]
+                                [parent.index()] = 0;
+                        }
+                        State::Insertion => {
+                            scratch.row_previous[reference_offset - previous_start]
+                                [parent.index()] = 0;
+                        }
+                        State::Deletion => {
+                            scratch.row_current[index - 1][parent.index()] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        std::mem::swap(&mut scratch.row_current, &mut scratch.row_previous);
+        scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
+    }
+
+    let common_correspondence = scratch
+        .atoms
+        .iter()
+        .zip(scratch.reference_common.iter().copied())
+        .map(|(atom, choice)| match choice {
+            CommonValue::Single(reference) => (atom.atom, reference),
+            CommonValue::Conflict => (atom.atom, None),
+            CommonValue::Unset => unreachable!("all-best subgraph visits every query atom"),
+        })
+        .collect();
+    let common_base_between = scratch
+        .boundary_common
+        .iter()
+        .copied()
+        .map(|edges| edges.map(CommonValue::single))
+        .collect();
+
+    Ok(ExactDetail {
+        score: best_score,
+        columns: traceback_columns,
+        common_correspondence,
+        common_base_between,
+    })
+}
+
+fn representative_traceback(
+    scratch: &FinalizerScratch,
+    transitions: &mut PredecessorMatrix,
+    canonical_start: u64,
+    policy: AlignmentPolicy,
+    mut state: State,
+) -> io::Result<Vec<FinalizedColumn>> {
+    let stride = transitions.stride;
+    let mut query_index = scratch.atoms.len();
+    let mut reference_offset = scratch.reference.len();
+    let mut output = Vec::with_capacity(query_index + reference_offset);
+
+    while query_index > 0 || reference_offset > 0 {
+        let index = reference_offset - query_index.saturating_sub(transitions.max_insertions);
+        let mask = transitions.read(query_index * stride + index)?;
+        let previous = State::ALL
+            .into_iter()
+            .find(|parent| mask & transition_bit(state, *parent) != 0)
+            .expect("reachable DP cell has an optimal predecessor");
+
+        match state {
+            State::Aligned => {
+                let atom = scratch.atoms[query_index - 1];
+                let emission = emission_at(
+                    atom.likelihoods,
+                    scratch.reference[reference_offset - 1],
+                    policy,
+                );
+                output.push(FinalizedColumn {
+                    atom: Some(atom.atom),
+                    reference_coordinate: Some(canonical_start + (reference_offset - 1) as u64),
+                    event: emission.event,
+                });
+                query_index -= 1;
+                reference_offset -= 1;
+            }
+            State::Insertion => {
+                output.push(FinalizedColumn {
+                    atom: Some(scratch.atoms[query_index - 1].atom),
+                    reference_coordinate: None,
+                    event: BaseEvent::Insertion,
+                });
+                query_index -= 1;
+            }
+            State::Deletion => {
+                output.push(FinalizedColumn {
+                    atom: None,
+                    reference_coordinate: Some(canonical_start + (reference_offset - 1) as u64),
+                    event: BaseEvent::Deletion,
+                });
+                reference_offset -= 1;
+            }
+        }
+        state = previous;
+    }
+
+    output.reverse();
+    Ok(output)
+}
+
+fn emission_at(
+    likelihoods: [i64; 4],
+    reference: PreparedReferenceBase,
+    policy: AlignmentPolicy,
+) -> crate::mapper::alignment_semantics::Emission {
+    evaluate_likelihoods(likelihoods, reference, policy)
+}
+
+const fn transition_bit(target: State, parent: State) -> u16 {
+    1_u16 << (target.index() * STATE_COUNT + parent.index())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapper::align::MethConversion;
+
+    #[derive(Clone)]
+    struct Path {
+        score: i64,
+        coordinates: Vec<Option<u64>>,
+        boundaries: Vec<[u64; 2]>,
+    }
+    fn emission(likelihood: [i64; 4], base: u8, p: AlignmentPolicy) -> i64 {
+        let Some(r) = b"ACGT".iter().position(|&b| b == base) else {
+            return 0;
+        };
+        (0..4)
+            .map(|z| {
+                let legal = z == r
+                    || (p.comparison == ComparisonPolicy::Meth(MethConversion::C2T)
+                        && r == 1
+                        && z == 3)
+                    || (p.comparison == ComparisonPolicy::Meth(MethConversion::G2A)
+                        && r == 2
+                        && z == 0);
+                likelihood[z] - if legal { 0 } else { p.substitution_cost as i64 }
+            })
+            .max()
+            .unwrap()
+    }
+    // Enumerate operation strings, never production transitions or DP states.
+    #[allow(clippy::too_many_arguments)]
+    fn enumerate(
+        q: usize,
+        r: usize,
+        last: u8,
+        query: &[[i64; 4]],
+        reference: &[u8],
+        p: AlignmentPolicy,
+        path: Path,
+        output: &mut Vec<Path>,
+    ) {
+        if q == query.len() && r == reference.len() {
+            if last == b'M' {
+                output.push(path);
+            }
+            return;
+        }
+        if q < query.len() && r < reference.len() {
+            let mut next = path.clone();
+            next.score += emission(query[q], reference[r], p);
+            next.coordinates.push(Some(r as u64));
+            next.boundaries.push([r as u64, (r + 1) as u64]);
+            enumerate(q + 1, r + 1, b'M', query, reference, p, next, output);
+        }
+        // A normalized component starts and ends in M. Outer insertions are
+        // independently enumerated in the fragment-composition oracle.
+        if q > 0 && r > 0 && q < query.len() {
+            let mut next = path.clone();
+            next.score -= if last == b'I' {
+                p.gap_extend_cost
+            } else {
+                p.gap_open_cost
+            } as i64;
+            next.coordinates.push(None);
+            next.boundaries.push([r as u64; 2]);
+            enumerate(q + 1, r, b'I', query, reference, p, next, output);
+        }
+        if q > 0 && r > 0 && r < reference.len() {
+            let mut next = path;
+            next.score -= if last == b'D' {
+                p.gap_extend_cost
+            } else {
+                p.gap_open_cost
+            } as i64;
+            enumerate(q, r + 1, b'D', query, reference, p, next, output);
+        }
+    }
+    #[test]
+    fn paired_likelihoods_recover_all_three_affine_gap_runs() {
+        use crate::mapper::align::ObservationOrientation;
+        let reference = b"CGTATAGACCTTCAGTTACCAGTAAAGCGCAAAATCCTTAACAACGTGGGACTACGAACACCAGTATCCACGGATATTTGTTCCCTTAGGGGTCGTCGTCCAGTTGATTATGCTAACCGATGAAAATCTTCGACTGATCTACTGCCCGCCTAAGTATCAGAGGAAGCTGGGC";
+        let query = [
+            &reference[..43],
+            &b"CAG"[..],
+            &reference[43..89],
+            &reference[93..125],
+            b"TC",
+            &reference[125..],
+        ]
+        .concat();
+        let mut scratch = FinalizerScratch::new();
+        scratch.reference = reference
+            .iter()
+            .map(|&b| prepare_reference_base(b))
+            .collect();
+        scratch.atoms = query
+            .iter()
+            .enumerate()
+            .map(|(i, &base)| {
+                let count = usize::from(i < 143) + usize::from(i >= query.len() - 141);
+                let observation =
+                    RawBaseObservation::new(base, 40, ObservationOrientation::AsObserved);
+                PreparedAtom {
+                    atom: EvidenceAtom::single(RawObservationId::new(
+                        crate::input::ReadRole::R1,
+                        i,
+                    )),
+                    likelihoods: prepare_likelihoods(&[observation; 2][..count]),
+                }
+            })
+            .collect();
+        let policy = AlignmentPolicy {
+            comparison: ComparisonPolicy::Dna,
+            substitution_cost: 4 << 32,
+            gap_open_cost: 5 << 32,
+            gap_extend_cost: 1 << 32,
+        };
+        // Fixed by independent full-grid scoring on the original synthetic
+        // pair (43M3I46M4D32M2I47M, one optimal path).
+        let score = 1_541_108_369_234;
+        let result = detail_exact_span(&mut scratch, 204, policy, score).unwrap();
+        assert_eq!(result.score, score);
+        let ops: String = result
+            .columns
+            .iter()
+            .map(|c| match (c.atom, c.reference_coordinate) {
+                (Some(_), Some(_)) => 'M',
+                (Some(_), None) => 'I',
+                (None, Some(_)) => 'D',
+                (None, None) => unreachable!(),
+            })
+            .collect();
+        let expected = [
+            (43, 'M'),
+            (3, 'I'),
+            (46, 'M'),
+            (4, 'D'),
+            (32, 'M'),
+            (2, 'I'),
+            (47, 'M'),
+        ]
+        .into_iter()
+        .flat_map(|(n, op)| std::iter::repeat_n(op, n))
+        .collect::<String>();
+        assert_eq!(ops, expected);
+    }
+
+    #[test]
+    fn emission_bound_keeps_gap_path_at_exact_score_bound() {
+        let reward = 2 * crate::mapper::alignment_semantics::LN_TWO;
+        let query = b"ACGCA";
+        let reference = b"AGCTA";
+        let mut scratch = FinalizerScratch::new();
+        scratch.atoms = query
+            .iter()
+            .enumerate()
+            .map(|(q, base)| PreparedAtom {
+                atom: EvidenceAtom::single(RawObservationId::new(crate::input::ReadRole::R1, q)),
+                likelihoods: b"ACGT".map(|b| if b == *base { reward } else { -8 * reward }),
+            })
+            .collect();
+        scratch.reference = reference
+            .iter()
+            .map(|&base| prepare_reference_base(base))
+            .collect();
+        let p = AlignmentPolicy {
+            comparison: ComparisonPolicy::Dna,
+            substitution_cost: 8 * reward as u64,
+            gap_open_cost: reward as u64 / 2,
+            gap_extend_cost: reward as u64 / 4,
+        };
+        // Four matches and exactly one opening of each gap. Both gap
+        // directions are needed to attain this bound inside the fixed endpoints.
+        let score = 4 * reward - 2 * p.gap_open_cost as i64;
+        let result = detail_exact_span(&mut scratch, 0, p, score).unwrap();
+        assert_eq!(result.score, score);
+        assert_eq!(
+            result
+                .common_correspondence
+                .iter()
+                .map(|(_, position)| *position)
+                .collect::<Vec<_>>(),
+            [Some(0), None, Some(1), Some(2), Some(4)],
+        );
+    }
+
+    #[test]
+    fn finalizer_matches_all_exhaustive_optimal_operation_strings() {
+        let mut random = 562_u64;
+        let mut multiple_optima = 0;
+        for round in 0..241 {
+            let mut next = || {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                random >> 32
+            };
+            // Include the emission-upper-bound fast path for each comparison
+            // alongside the general all-optimal DP cases.
+            let (query, reference) = if round == 240 {
+                // Conflicting high-quality paired observations have negative
+                // row maxima. Gap-free matching those maxima is not optimal:
+                // two affine runs can avoid the contradictory middle rows.
+                let query = [*b"GG", *b"AC", *b"AC", *b"TT"]
+                    .map(|pair| {
+                        let observations = pair.map(|base| {
+                            RawBaseObservation::new(
+                                base,
+                                40,
+                                crate::mapper::align::ObservationOrientation::AsObserved,
+                            )
+                        });
+                        prepare_likelihoods(&observations)
+                    })
+                    .to_vec();
+                (query, b"GAAT".to_vec())
+            } else if round < 3 {
+                (vec![[5, 0, 0, 0], [0, 5, 0, 0]], b"AC".to_vec())
+            } else {
+                let n = (next() % 4 + 2) as usize;
+                let m = (next() % 4 + 2) as usize;
+                (
+                    (0..n)
+                        .map(|_| std::array::from_fn(|_| next() as i64 % 9 - 5))
+                        .collect(),
+                    (0..m).map(|_| b"ACGTN"[(next() % 5) as usize]).collect(),
+                )
+            };
+            let n = query.len();
+            let comparison = [
+                ComparisonPolicy::Dna,
+                ComparisonPolicy::Meth(MethConversion::C2T),
+                ComparisonPolicy::Meth(MethConversion::G2A),
+            ][round % 3];
+            let p = AlignmentPolicy {
+                comparison,
+                substitution_cost: if round == 240 { 4 << 32 } else { 4 },
+                gap_open_cost: if round == 240 { 5 << 32 } else { 3 },
+                gap_extend_cost: if round == 240 { 1 << 32 } else { 1 },
+            };
+            let mut paths = Vec::new();
+            enumerate(
+                0,
+                0,
+                b'M',
+                &query,
+                &reference,
+                p,
+                Path {
+                    score: 0,
+                    coordinates: Vec::new(),
+                    boundaries: Vec::new(),
+                },
+                &mut paths,
+            );
+            let best = paths.iter().map(|p| p.score).max().unwrap();
+            let selected_score = if round % 2 == 0 { best } else { paths[0].score };
+            paths.retain(|p| p.score == best);
+            multiple_optima += usize::from(paths.len() > 1);
+            let mut scratch = FinalizerScratch::new();
+            scratch.atoms = query
+                .iter()
+                .enumerate()
+                .map(|(q, &likelihoods)| PreparedAtom {
+                    atom: EvidenceAtom::single(RawObservationId::new(
+                        crate::input::ReadRole::R1,
+                        q,
+                    )),
+                    likelihoods,
+                })
+                .collect();
+            scratch.reference = reference
+                .iter()
+                .map(|&b| prepare_reference_base(b))
+                .collect();
+            let actual = detail_exact_span(&mut scratch, 0, p, selected_score).unwrap();
+            assert_eq!(actual.score, best);
+            if round == 240 {
+                assert_eq!(best, -27_724_969_852);
+            }
+            let representative: Vec<_> = actual
+                .columns
+                .iter()
+                .filter(|c| c.atom.is_some())
+                .map(|c| c.reference_coordinate)
+                .collect();
+            assert!(paths.iter().any(|p| p.coordinates == representative));
+            for q in 0..n {
+                let expected = paths
+                    .iter()
+                    .all(|p| p.coordinates[q] == paths[0].coordinates[q])
+                    .then_some(paths[0].coordinates[q])
+                    .flatten();
+                assert_eq!(
+                    actual.common_correspondence[q].1, expected,
+                    "round {round}, atom {q}"
+                );
+            }
+            for q in 0..n {
+                for edge in 0..2 {
+                    let expected = paths
+                        .iter()
+                        .all(|p| p.boundaries[q][edge] == paths[0].boundaries[q][edge])
+                        .then_some(paths[0].boundaries[q][edge]);
+                    assert_eq!(
+                        actual.common_base_between[q][edge], expected,
+                        "round {round}, atom {q}, edge {edge}"
+                    );
+                }
+            }
+        }
+        assert!(multiple_optima > 20);
+    }
+}
