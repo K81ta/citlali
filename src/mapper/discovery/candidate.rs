@@ -72,7 +72,8 @@ fn seed_capacity(symbols: usize) -> usize {
 pub(super) fn workspace_bytes(symbols: usize) -> usize {
     let per_seed = std::mem::size_of::<CandidateWindow>()
         + std::mem::size_of::<Chain>()
-        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<PairEnd>()
+        + std::mem::size_of::<usize>()
         + std::mem::size_of::<bool>();
     let contexts = MAX_POSTINGS
         * (std::mem::size_of::<crate::search::batch::WordHit>()
@@ -286,6 +287,15 @@ fn chain(seeds: &[CandidateWindow]) -> Vec<Chain> {
     chains
 }
 
+// Field order is the deterministic scan order. A seed index resolves exact ties.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PairEnd {
+    group: (u64, crate::mapper::model::GenomicOrientation, SearchSpace),
+    outer: i128,
+    reverse: bool,
+    seed: usize,
+}
+
 /// Join the two sets of observations before selecting the retained genomic
 /// origins. Sliding maxima avoid enumerating a Cartesian product in repeats.
 fn pair_support(
@@ -294,54 +304,52 @@ fn pair_support(
     queries: &[SearchRoute],
     template_bases: usize,
 ) {
-    let mut order: Vec<_> = (0..seeds.len()).collect();
-    let group = |i: usize| {
-        let s = seeds[i];
-        (
-            s.contig_id,
-            queries[s.query].orientation,
-            queries[s.query].space(),
-        )
-    };
-    let left = |i: usize| !queries[seeds[i].query].reverse();
-    // Project the two outermost bases from the seed diagonals. Their
-    // inclusive span is the two template lengths plus the inner gap.
-    // A negative gap still allows overlap or unresolved read-through.
+    // Project the two outermost bases once per seed, before ordering them.
+    // Negative gaps allow overlap or unresolved read-through.
     let limit = template_bases as i128 + i128::from(SearchPolicy::MAX_UNSEQUENCED_REF_GAP) - 1;
-    let outer = |i: usize| {
-        let seed = seeds[i];
-        let query = &queries[seed.query];
-        if query.reverse() {
-            seed.diagonal() + (query.offset() + query.bases.len()) as i128 - 1
-        } else {
-            seed.diagonal() - query.offset() as i128
-        }
-    };
-    order.sort_unstable_by_key(|&i| (group(i), outer(i), !left(i), i));
+    let mut order: Vec<_> = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let query = &queries[seed.query];
+            let reverse = query.reverse();
+            PairEnd {
+                group: (seed.contig_id, query.orientation, query.space()),
+                outer: if reverse {
+                    seed.diagonal() + (query.offset() + query.bases.len()) as i128 - 1
+                } else {
+                    seed.diagonal() - query.offset() as i128
+                },
+                reverse,
+                seed: i,
+            }
+        })
+        .collect();
+    order.sort_unstable();
     let mut active = std::collections::VecDeque::<usize>::with_capacity(seeds.len());
     for forward in [true, false] {
         active.clear();
-        for &i in &order {
-            let x = outer(i);
-            while active
-                .front()
-                .is_some_and(|&j| group(i) != group(j) || (x - outer(j)).abs() > limit)
-            {
+        for (offset, end) in order.iter().enumerate() {
+            while active.front().is_some_and(|&j| {
+                end.group != order[j].group || (end.outer - order[j].outer).abs() > limit
+            }) {
                 active.pop_front();
             }
-            if left(i) == forward {
+            if end.reverse != forward {
                 while active
                     .back()
-                    .is_some_and(|&j| chains[j].score <= chains[i].score)
+                    .is_some_and(|&j| chains[order[j].seed].score <= chains[end.seed].score)
                 {
                     active.pop_back();
                 }
-                active.push_back(i);
+                active.push_back(offset);
             } else if let Some(&j) = active.front() {
-                chains[i].partner = Some(j);
+                chains[end.seed].partner = Some(order[j].seed);
             }
         }
-        order.reverse();
+        if forward {
+            order.reverse();
+        }
     }
 }
 
