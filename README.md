@@ -13,6 +13,6 @@ CITLALI is under active development.
 | Uncertain read-end settings | [Compare trim and ignore](docs/guide/calibrate.md) on a FASTQ prefix before mapping the full library. |
 | A completed run | [Export other outputs](docs/guide/results.md#export) without remapping the FASTQs. |
 
-[Documentation](docs/index.md) · [Troubleshooting](docs/troubleshooting.md) · [Build from source](docs/install.md#build-from-source) · [Issues](https://github.com/K81ta/citlali/issues)
+[Documentation](docs/index.md) · [Known limitations](docs/reference/limitations.md) · [Benchmarks](docs/reference/benchmarks.md) · [Troubleshooting](docs/troubleshooting.md) · [Build from source](docs/install.md#build-from-source) · [Issues](https://github.com/K81ta/citlali/issues)
 
 CITLALI is distributed under the [MIT License](LICENSE); see also the [bundled Zstandard notices](licenses/zstd.txt).

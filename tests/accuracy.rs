@@ -1,0 +1,227 @@
+//! Accuracy regression: map simulated reads and compare them with their known origins.
+//!
+//! `benchmarks/simulate.py` generated the fixtures from 100 kb of GRCh38 chr22
+//! (UCSC hg38, 0-based 30,000,000-30,100,000):
+//!   python3 benchmarks/simulate.py tests/fixtures/accuracy/reference.fa.gz \
+//!     tests/fixtures/accuracy --pairs 200
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use noodles_sam::alignment::record::cigar::op::Kind;
+
+const READ_LENGTH: usize = 100;
+/// Contig, 0-based position and whether the read matches the reverse strand.
+type Base = (String, usize, bool);
+
+#[derive(Debug)]
+struct Score {
+    bases: usize,
+    bases_correct: usize,
+    bases_wrong: usize,
+    cpgs: u64,
+    cpgs_correct: u64,
+    cpgs_wrong: u64,
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/accuracy")
+}
+
+fn read_gzip(path: &Path) -> String {
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(path).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+fn citlali(arguments: &[&str], paths: &[(&str, &Path)]) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_citlali"));
+    command.args(arguments).args(["-t", "2", "-m", "512MiB"]);
+    for (flag, path) in paths {
+        command.arg(flag).arg(path);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn score(condition: &str, direction: &str, trim: &str) -> Score {
+    let root = tempfile::tempdir().unwrap();
+    let (reference, run) = (root.path().join("ref"), root.path().join("run"));
+    let fasta = fixtures().join("reference.fa.gz");
+    citlali(
+        &["prepare", fasta.to_str().unwrap(), "-i", "meth"],
+        &[("-o", &reference)],
+    );
+    let reads = fixtures().join(condition);
+    citlali(
+        &["run", "meth", "-d", direction, "--trim", trim],
+        &[
+            ("-r", &reference),
+            ("-1", &reads.join("R1.fastq.gz")),
+            ("-2", &reads.join("R2.fastq.gz")),
+            ("-o", &run),
+        ],
+    );
+
+    let mut score = Score {
+        bases: 0,
+        bases_correct: 0,
+        bases_wrong: 0,
+        cpgs: 0,
+        cpgs_correct: 0,
+        cpgs_wrong: 0,
+    };
+    let mut origins = HashMap::new();
+    let mut calls: HashMap<(String, usize, char), u64> = HashMap::new();
+    for row in read_gzip(&reads.join("truth.tsv.gz")).lines().skip(1) {
+        let [name, original, clip, segments, cpgs] =
+            row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let clip: usize = clip.parse().unwrap();
+        let mut template: Vec<Base> = Vec::new();
+        for segment in segments.split(',') {
+            let [contig, interval, strand] =
+                segment.split(':').collect::<Vec<_>>().try_into().unwrap();
+            let (start, end) = interval.split_once('-').unwrap();
+            let positions = start.parse::<usize>().unwrap()..end.parse().unwrap();
+            if strand == "+" {
+                template.extend(positions.map(|p| (contig.to_owned(), p, false)));
+            } else {
+                template.extend(positions.rev().map(|p| (contig.to_owned(), p, true)));
+            }
+        }
+        score.bases += 2 * (template.len().min(READ_LENGTH) - clip);
+        origins.insert(name.to_owned(), (clip, template));
+        // PCR copies observe the same molecule, so only the original counts.
+        if name == original && cpgs != "." {
+            for cpg in cpgs.split(',') {
+                let [contig, position, state] =
+                    cpg.split(':').collect::<Vec<_>>().try_into().unwrap();
+                let key = (
+                    contig.to_owned(),
+                    position.parse().unwrap(),
+                    state.parse().unwrap(),
+                );
+                *calls.entry(key).or_default() += 1;
+                score.cpgs += 1;
+            }
+        }
+    }
+
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(run.join("alignments.bam"))
+        .unwrap();
+    let header = bam.read_header().unwrap();
+    let contigs: Vec<_> = header
+        .reference_sequences()
+        .keys()
+        .map(|name| name.to_string())
+        .collect();
+    for record in bam.records() {
+        let record = record.unwrap();
+        let flags = record.flags();
+        if flags.is_unmapped() {
+            continue;
+        }
+        let (clip, template) = &origins[&record.name().unwrap().to_string()];
+        let contig = &contigs[record.reference_sequence_id().unwrap().unwrap()];
+        let reverse = flags.is_reverse_complemented();
+        let mut position = record.alignment_start().unwrap().unwrap().get() - 1;
+        let mut offset = 0;
+        for operation in record.cigar().iter() {
+            let operation = operation.unwrap();
+            let (kind, length) = (operation.kind(), operation.len());
+            if matches!(
+                kind,
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch
+            ) {
+                for i in 0..length {
+                    let shown = offset + i;
+                    let cycle = if reverse {
+                        READ_LENGTH - 1 - shown
+                    } else {
+                        shown
+                    };
+                    if cycle < *clip {
+                        continue;
+                    }
+                    // R1 reads the template forwards and R2 reads it backwards.
+                    let (slot, flip) = if flags.is_last_segment() {
+                        (template.len().checked_sub(cycle + 1), true)
+                    } else {
+                        (Some(cycle), false)
+                    };
+                    let expected = slot.and_then(|slot| template.get(slot));
+                    if expected.is_some_and(|(c, p, strand)| {
+                        c == contig && *p == position + i && *strand ^ flip == reverse
+                    }) {
+                        score.bases_correct += 1;
+                    } else {
+                        score.bases_wrong += 1;
+                    }
+                }
+            }
+            if kind.consumes_read() {
+                offset += length;
+            }
+            if kind.consumes_reference() {
+                position += length;
+            }
+        }
+    }
+
+    for row in read_gzip(&run.join("methylation.cov.gz")).lines() {
+        let fields: Vec<_> = row.split('\t').collect();
+        for (state, count) in [('M', fields[4]), ('U', fields[5])] {
+            let count: u64 = count.parse().unwrap();
+            let key = (
+                fields[0].to_owned(),
+                fields[1].parse::<usize>().unwrap() - 1,
+                state,
+            );
+            let correct = count.min(calls.get(&key).copied().unwrap_or(0));
+            score.cpgs_correct += correct;
+            score.cpgs_wrong += count - correct;
+        }
+    }
+    score
+}
+
+/// The limits are the results of v0.1.1. An improvement passes; raise the
+/// limits with it. Lower them only for a deliberate, explained trade-off.
+fn check(score: Score, bases: [usize; 2], cpgs: [u64; 2]) {
+    assert!(
+        score.bases_correct >= bases[0]
+            && score.bases_wrong <= bases[1]
+            && score.cpgs_correct >= cpgs[0]
+            && score.cpgs_wrong <= cpgs[1],
+        "accuracy fell below bases {bases:?}, CpGs {cpgs:?}: {score:?}"
+    );
+}
+
+#[test]
+fn ordinary_directional_fragments_and_pcr_copies() {
+    check(score("wgbs", "directional", "0"), [39_800, 200], [398, 0]);
+}
+
+#[test]
+fn short_fragments_that_read_into_adapters() {
+    check(score("short", "directional", "0"), [24_188, 60], [102, 0]);
+}
+
+#[test]
+fn pbat_fragments_with_primer_mismatches() {
+    check(score("pbat", "pbat", "6"), [37_600, 0], [335, 0]);
+}
+
+#[test]
+fn chimeric_pbat_fragments() {
+    check(score("chimera", "pbat", "6"), [36_974, 541], [317, 1]);
+}
