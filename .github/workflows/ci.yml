@@ -32,3 +32,19 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)"
           --volume "$PWD:/docs" --workdir /docs
           zensical/zensical:0.1.7@sha256:15a49523da2c9c2b306f7aa757ce97dbfab7b7aede0fc157e322a2013c01f75c build --strict --clean
+
+  native-cli:
+    name: Native CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Build the release CLI and exercise it
+        run: cargo test --release --locked --test cli
