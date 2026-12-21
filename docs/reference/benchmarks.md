@@ -4,7 +4,19 @@ This page compares CITLALI 0.1.1 with Bismark 3.6.0 and BISCUIT 1.11.0 on simula
 
 ## Results
 
-Each condition has 10,000 read pairs of 2 × 100 bp from human chromosome 22 (hg38).
+A real library mixes ordinary, short and chimeric fragments, so the main result combines four conditions in equal parts. Together they contain 40,000 read pairs of 2 × 100 bp from human chromosome 22 (hg38).
+
+| Tool | CpG calls correct | CpG calls wrong | Bases placed correctly | Bases placed elsewhere | Elsewhere, MAPQ 0 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CITLALI | 84,404 / 93,202 (90.6%) | 536 | 93.95% | 0.64% | 5.17% |
+| Bismark | 77,052 / 93,202 (82.7%) | 214 | 82.24% | 0.10% | 0.04% |
+| BISCUIT | 75,569 / 93,202 (81.1%) | 298 | 91.52% | 0.53% | 4.99% |
+
+CITLALI recovers the most CpG calls, mainly because it can place chimeric fragments. It also makes the most wrong calls. The equal mixture is not an estimate of how often each kind of fragment occurs in a library.
+
+## Results by condition
+
+Each condition has 10,000 pairs. Use this table to see where the tools differ.
 
 | Condition | Simulated library |
 | --- | --- |
@@ -13,26 +25,24 @@ Each condition has 10,000 read pairs of 2 × 100 bp from human chromosome 22 (hg
 | `pbat` | PBAT, 110–300 bp fragments, mismatches in 6 bp primers |
 | `chimera` | PBAT, two unrelated 55–150 bp pieces joined in one fragment, same primers |
 
-| Condition | Tool | Bases placed correctly | Bases placed elsewhere | Elsewhere, MAPQ 0 | CpG calls correct | CpG calls wrong |
+| Condition | Tool | CpG calls correct | CpG calls wrong | Bases placed correctly | Bases placed elsewhere | Elsewhere, MAPQ 0 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `wgbs` | CITLALI | 96.81% | 0.53% | 2.66% | 27,316 / 28,799 (94.9%) | 127 |
-| `wgbs` | Bismark | 95.13% | 0.06% | 0.00% | 27,434 / 28,799 (95.3%) | 44 |
-| `wgbs` | BISCUIT | 96.79% | 0.09% | 2.60% | 25,831 / 28,799 (89.7%) | 9 |
-| `short` | CITLALI | 90.13% | 0.46% | 9.39% | 8,316 / 9,626 (86.4%) | 37 |
-| `short` | Bismark | 86.95% | 0.00% | 0.00% | 8,217 / 9,626 (85.4%) | 6 |
-| `short` | BISCUIT | 90.55% | 0.07% | 9.29% | 6,956 / 9,626 (72.3%) | 3 |
-| `pbat` | CITLALI | 95.97% | 0.45% | 3.58% | 24,917 / 26,689 (93.4%) | 103 |
-| `pbat` | Bismark | 93.92% | 0.11% | 0.01% | 25,101 / 26,689 (94.0%) | 55 |
-| `pbat` | BISCUIT | 95.85% | 0.12% | 3.49% | 23,436 / 26,689 (87.8%) | 17 |
-| `chimera` | CITLALI | 91.33% | 1.06% | 6.74% | 23,855 / 28,088 (84.9%) | 269 |
-| `chimera` | Bismark | 53.86% | 0.20% | 0.15% | 16,300 / 28,088 (58.0%) | 109 |
-| `chimera` | BISCUIT | 82.20% | 1.69% | 6.29% | 19,346 / 28,088 (68.9%) | 269 |
+| `wgbs` | CITLALI | 27,316 / 28,799 (94.9%) | 127 | 96.81% | 0.53% | 2.66% |
+| `wgbs` | Bismark | 27,434 / 28,799 (95.3%) | 44 | 95.13% | 0.06% | 0.00% |
+| `wgbs` | BISCUIT | 25,831 / 28,799 (89.7%) | 9 | 96.79% | 0.09% | 2.60% |
+| `short` | CITLALI | 8,316 / 9,626 (86.4%) | 37 | 90.13% | 0.46% | 9.39% |
+| `short` | Bismark | 8,217 / 9,626 (85.4%) | 6 | 86.95% | 0.00% | 0.00% |
+| `short` | BISCUIT | 6,956 / 9,626 (72.3%) | 3 | 90.55% | 0.07% | 9.29% |
+| `pbat` | CITLALI | 24,917 / 26,689 (93.4%) | 103 | 95.97% | 0.45% | 3.58% |
+| `pbat` | Bismark | 25,101 / 26,689 (94.0%) | 55 | 93.92% | 0.11% | 0.01% |
+| `pbat` | BISCUIT | 23,436 / 26,689 (87.8%) | 17 | 95.85% | 0.12% | 3.49% |
+| `chimera` | CITLALI | 23,855 / 28,088 (84.9%) | 269 | 91.33% | 1.06% | 6.74% |
+| `chimera` | Bismark | 16,300 / 28,088 (58.0%) | 109 | 53.86% | 0.20% | 0.15% |
+| `chimera` | BISCUIT | 19,346 / 28,088 (68.9%) | 269 | 82.20% | 1.69% | 6.29% |
 
-- For ordinary WGBS and PBAT, Bismark recovers slightly more CpG calls than CITLALI and makes fewer wrong ones.
-- For short fragments, CITLALI recovers slightly more CpG calls than Bismark, with more wrong ones.
-- For chimeric fragments, CITLALI recovers the most CpG calls. Its wrong calls equal BISCUIT's and exceed Bismark's.
+For ordinary WGBS and PBAT fragments, Bismark recovers slightly more CpG calls than CITLALI and makes fewer wrong ones.
 
-## How to read the table
+## How to read the tables
 
 - **Bases placed correctly** are read bases aligned to their true coordinate and strand. The denominator is every genomic base sequenced, excluding primers and adapters. Trimmed, clipped and unaligned bases make up the rest.
 - **Elsewhere, MAPQ 0** are misplaced bases that the tool itself marked as ambiguous. Bismark discards ambiguous reads, whereas CITLALI and BISCUIT report one candidate.

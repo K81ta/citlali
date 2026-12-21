@@ -187,15 +187,29 @@ def score(panel, bams, calls):
             'cpgs': truth.total(), 'cpgs_correct': matched, 'cpgs_wrong': observed.total() - matched}
 
 
-def markdown(rows):
-    lines = ['| Condition | Tool | Bases placed correctly | Bases placed elsewhere | Elsewhere, MAPQ 0 | CpG calls correct | CpG calls wrong |',
-             '| --- | --- | ---: | ---: | ---: | ---: | ---: |']
+NAMES = {'citlali': 'CITLALI', 'bismark': 'Bismark', 'biscuit': 'BISCUIT'}
+
+
+def table(rows, condition):
+    lines = [f"{'| Condition ' if condition else ''}| Tool | CpG calls correct | CpG calls wrong "
+             '| Bases placed correctly | Bases placed elsewhere | Elsewhere, MAPQ 0 |',
+             f"{'| --- ' if condition else ''}| --- | ---: | ---: | ---: | ---: | ---: |"]
     for row in rows:
-        lines.append(f"| {row['condition']} | {row['tool']} | {row['bases_correct'] / row['bases']:.2%} "
-                     f"| {row['bases_wrong'] / row['bases']:.2%} | {row['bases_wrong_mapq0'] / row['bases']:.2%} "
+        lines.append((f"| `{row['condition']}` " if condition else '') + f"| {NAMES[row['tool']]} "
                      f"| {row['cpgs_correct']:,} / {row['cpgs']:,} ({row['cpgs_correct'] / row['cpgs']:.1%}) "
-                     f"| {row['cpgs_wrong']:,} |")
+                     f"| {row['cpgs_wrong']:,} | {row['bases_correct'] / row['bases']:.2%} "
+                     f"| {row['bases_wrong'] / row['bases']:.2%} | {row['bases_wrong_mapq0'] / row['bases']:.2%} |")
     return '\n'.join(lines) + '\n'
+
+
+def markdown(rows):
+    combined = {}
+    for row in rows:
+        total = combined.setdefault(row['tool'], {'tool': row['tool']})
+        for key, value in row.items():
+            if key not in ('condition', 'tool'):
+                total[key] = total.get(key, 0) + value
+    return f"## Combined\n\n{table(combined.values(), False)}\n## By condition\n\n{table(rows, True)}"
 
 
 def main():
