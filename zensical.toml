@@ -1,5 +1,6 @@
 [project]
 site_name = "CITLALI"
+site_url = "https://k81ta.github.io/citlali/"
 site_description = "Fragment-based alignment and molecular methylation analysis for paired-end reads"
 repo_url = "https://github.com/K81ta/citlali"
 docs_dir = "docs"
