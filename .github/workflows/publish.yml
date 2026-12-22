@@ -60,6 +60,9 @@ jobs:
           rustup toolchain install
           rustup target add "$TARGET"
           cargo build --release --locked --target "$TARGET" --bin citlali
+      - name: Test the command line on the release target
+        shell: bash
+        run: cargo test --release --locked --target "$TARGET" --test cli
       - name: Archive and test the packaged executable
         shell: bash
         run: |

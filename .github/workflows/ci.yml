@@ -33,18 +33,14 @@ jobs:
           --volume "$PWD:/docs" --workdir /docs
           zensical/zensical:0.1.7@sha256:15a49523da2c9c2b306f7aa757ce97dbfab7b7aede0fc157e322a2013c01f75c build --strict --clean
 
-  native-cli:
-    name: Native CLI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  minimum-rust:
+    name: CLI on the minimum Rust version
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.91.0 --profile minimal
-      - name: Build the release CLI and exercise it on the minimum Rust version
-        run: cargo +1.91.0 test --release --locked --test cli
+      # publish.yml runs the same tests on every release target.
+      - run: cargo +1.91.0 test --release --locked --test cli
