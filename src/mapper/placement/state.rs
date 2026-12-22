@@ -64,6 +64,15 @@ fn span_length(c: &Component) -> usize {
     (c.span.end - c.span.start) as usize
 }
 
+/// Atoms of a component in ascending reference order. The finalizer aligns in
+/// this order too, so tied gaps fall on the same bases on either strand.
+fn atoms_along_reference(c: &Component) -> impl Iterator<Item = usize> + '_ {
+    (0..c.end - c.first).map(|k| match c.span.orientation {
+        GenomicOrientation::Forward => c.first + k,
+        GenomicOrientation::Reverse => c.end - 1 - k,
+    })
+}
+
 fn upper(rows: impl Iterator<Item = Row>) -> EmissionUpper {
     let mut upper = EmissionUpper::default();
     for row in rows {
@@ -211,7 +220,7 @@ impl Mapper<'_> {
         let mut memory = self.scratch_account();
         memory.ensure(n * size_of::<Row>() + band.bases)?;
         let mut rows = Vec::with_capacity(n);
-        rows.extend((s.first..s.end).map(row));
+        rows.extend(atoms_along_reference(s).map(row));
         let classes = self.reference_classes(s.span)?;
         let failed = |error: std::io::Error| MapperError::Invalid(error.to_string());
         let stride = band.stride();
@@ -228,7 +237,11 @@ impl Mapper<'_> {
                 .map_err(failed)?;
             match state {
                 ALIGNED => {
-                    out[q - 1] = Some(reference_coordinate(s.span, r - 1));
+                    let offset = match s.span.orientation {
+                        GenomicOrientation::Forward => q - 1,
+                        GenomicOrientation::Reverse => n - q,
+                    };
+                    out[offset] = Some(s.span.start + (r - 1) as u64);
                     q -= 1;
                     r -= 1;
                 }
@@ -266,7 +279,7 @@ impl Mapper<'_> {
         // The present path loses at most this much, which bounds the optimum
         // from below.
         let mut loss = 0;
-        for q in c.first..c.end {
+        for q in atoms_along_reference(c) {
             let row = self.row(
                 self.profiles.likelihood_swapping(
                     relation,
@@ -338,17 +351,14 @@ impl Mapper<'_> {
         }
     }
 
-    /// Reference classes of a span in the order of the fragment. The scores
-    /// are oriented instead of the bases, so nothing is complemented.
+    /// Reference classes of a span in ascending order. The scores are oriented
+    /// instead of the bases, so nothing is complemented.
     fn reference_classes(&self, span: CanonicalSpan) -> Result<Vec<u8>, MapperError> {
         let mut bases = self.reference.sequence_by_internal_id(
             span.contig,
             span.start,
             span.end - span.start,
         )?;
-        if span.orientation == GenomicOrientation::Reverse {
-            bases.reverse();
-        }
         for base in &mut bases {
             *base = prepare_reference_base(*base).score_class();
         }
@@ -473,7 +483,7 @@ mod tests {
         reads: &[(Vec<u8>, Vec<u8>)],
         policy: WholeFragmentScorePolicy,
         budget: &MemoryBudget,
-        check: impl FnOnce(&Mapper<'_>) -> T,
+        check: impl FnOnce(&mut Mapper<'_>) -> T,
     ) -> T {
         let temp = tempfile::tempdir().unwrap();
         let paths: Vec<_> = reads
@@ -502,7 +512,7 @@ mod tests {
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let windows = CandidateWindows::empty(evidence, AnalysisMode::Meth);
-        check(&Mapper::new(windows, evidence, reference, policy, 0, budget, 0).unwrap())
+        check(&mut Mapper::new(windows, evidence, reference, policy, 0, budget, 0).unwrap())
     }
 
     fn budget() -> MemoryBudget {
@@ -510,11 +520,13 @@ mod tests {
     }
 
     /// Every alignment of a component as its score, its operations from the
-    /// last to the first, and the coordinates of its atoms.
+    /// last to the first, and the coordinates of its atoms. Paths run along
+    /// the ascending reference, or along the fragment if `along_fragment`.
     struct Paths<'a> {
         mapper: &'a Mapper<'a>,
         relation: &'a Relation,
         component: Component,
+        along_fragment: bool,
         operations: Vec<usize>,
         coordinates: Vec<Option<u64>>,
         best: Option<(i64, Vec<usize>, Vec<Option<u64>>)>,
@@ -525,16 +537,30 @@ mod tests {
             relation: &Relation,
             component: Component,
         ) -> (i64, Vec<usize>, Vec<Option<u64>>) {
+            Self::best_along(mapper, relation, component, false)
+        }
+
+        fn best_along(
+            mapper: &Mapper<'_>,
+            relation: &Relation,
+            component: Component,
+            along_fragment: bool,
+        ) -> (i64, Vec<usize>, Vec<Option<u64>>) {
             let mut paths = Paths {
                 mapper,
                 relation,
                 component,
+                along_fragment,
                 operations: Vec::new(),
                 coordinates: Vec::new(),
                 best: None,
             };
             paths.visit(0, 0, 0);
-            paths.best.unwrap()
+            let (score, operations, mut coordinates) = paths.best.unwrap();
+            if component.span.orientation == Reverse && !along_fragment {
+                coordinates.reverse();
+            }
+            (score, operations, coordinates)
         }
 
         fn visit(&mut self, q: usize, r: usize, score: i64) {
@@ -554,9 +580,10 @@ mod tests {
                 return;
             }
             if q < n && r < m {
-                let coordinate = match c.span.orientation {
-                    Forward => c.span.start + r as u64,
-                    Reverse => c.span.end - 1 - r as u64,
+                let (atom, coordinate) = match (c.span.orientation, self.along_fragment) {
+                    (Forward, _) => (c.first + q, c.span.start + r as u64),
+                    (Reverse, false) => (c.end - 1 - q, c.span.start + r as u64),
+                    (Reverse, true) => (c.first + q, c.span.end - 1 - r as u64),
                 };
                 let base = self
                     .mapper
@@ -565,7 +592,7 @@ mod tests {
                     .unwrap();
                 let likelihoods = self.mapper.profiles.genomic_likelihoods(
                     self.relation,
-                    c.first + q,
+                    atom,
                     c.span.orientation,
                     c.comparison,
                 );
@@ -736,6 +763,95 @@ mod tests {
             );
         }
         assert_eq!(budget.snapshot().current_bytes, 0);
+    }
+
+    /// CpGs are looked up on the path of `aligned_coordinates` and withheld on
+    /// the path of the finalizer, so both must break ties alike.
+    #[test]
+    fn reverse_strand_tied_deletion_matches_finalizer_representative_path() {
+        use crate::mapper::finalizer::{finalize_fragment, raw_atom, FinalizerScratch};
+        // The molecule lacks one of the two equal bases. Only one of them
+        // belongs to the CpG.
+        for (contig, comparison, cpg) in [
+            (b"TACCGAT", ComparisonPolicy::Meth(C2T), 3),
+            (b"TACGGAT", ComparisonPolicy::Meth(G2A), 3),
+        ] {
+            let reference = open_reference(&[contig]);
+            for orientation in [Forward, Reverse] {
+                let read = match orientation {
+                    Forward => b"TACGAT".to_vec(),
+                    Reverse => b"ATCGTA".to_vec(),
+                };
+                let reads = [(read, vec![b'I'; 6])];
+                with_mapper(&reference, &reads, CHEAP_GAPS, &budget(), |mapper| {
+                    let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+                    let mut component = Component {
+                        first: 0,
+                        end: 6,
+                        span: CanonicalSpan {
+                            contig: 0,
+                            start: 0,
+                            end: 7,
+                            orientation,
+                        },
+                        comparison,
+                        score: 0,
+                    };
+                    let (score, operations, expected) = Paths::best(mapper, &relation, component);
+                    assert_eq!(operations.iter().filter(|&&o| o == DELETION).count(), 1);
+                    let (tied, _, along_fragment) =
+                        Paths::best_along(mapper, &relation, component, true);
+                    assert_eq!(tied, score);
+                    if orientation == Reverse {
+                        // The other direction puts the gap on the other base.
+                        assert_ne!(along_fragment, expected);
+                        assert_ne!(
+                            along_fragment.contains(&Some(cpg)),
+                            expected.contains(&Some(cpg))
+                        );
+                    }
+                    component.score = score;
+                    let mut coordinates = Vec::new();
+                    mapper
+                        .aligned_coordinates(&relation, &component, &mut coordinates)
+                        .unwrap();
+                    assert_eq!(coordinates, expected, "{comparison:?} {orientation:?}");
+                    let actual: Vec<_> = (0..6)
+                        .map(|q| raw_atom(mapper.profiles.atom(&relation, q)))
+                        .zip(coordinates)
+                        .collect();
+
+                    let found = Witnesses {
+                        ranked: vec![Ranked {
+                            score,
+                            relation: RelationKey::SingleEnd,
+                            components: vec![component],
+                        }],
+                        diagnostics: SearchDiagnostics::default(),
+                        _memory: mapper.scratch_account(),
+                    };
+                    let result = mapper.conclude(found).unwrap();
+                    let (captured, _) = finalize_fragment(
+                        mapper.profiles.evidence,
+                        result,
+                        &reference,
+                        CHEAP_GAPS,
+                        &mut FinalizerScratch::new(),
+                    )
+                    .unwrap();
+                    let representative = captured.into_record().representative.unwrap();
+                    let mut finalized: Vec<_> = representative.segments[0]
+                        .columns
+                        .iter()
+                        .filter_map(|&(atom, coordinate)| Some((atom?, coordinate)))
+                        .collect();
+                    if orientation == Reverse {
+                        finalized.reverse();
+                    }
+                    assert_eq!(actual, finalized, "{comparison:?} {orientation:?}");
+                });
+            }
+        }
     }
 
     #[test]
