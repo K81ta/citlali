@@ -59,6 +59,19 @@ pub(super) struct Condition {
     pub trim: [u32; 4],
     pub ignore: [u32; 4],
 }
+impl From<FragmentEndIntervals> for Condition {
+    fn from(ends: FragmentEndIntervals) -> Self {
+        let [t1, t2] = ends.trim.0;
+        let [t3, t4] = ends.trim_3p.0;
+        let [i1, i2] = ends.ignore.0;
+        let [i3, i4] = ends.ignore_3p.0;
+        Self {
+            trim: [t1, t2, t3, t4],
+            ignore: [i1, i2, i3, i4],
+        }
+    }
+}
+
 impl Condition {
     pub(super) fn intervals(self) -> FragmentEndIntervals {
         let [t1, t2, t3, t4] = self.trim;

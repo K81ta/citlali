@@ -290,17 +290,9 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
             let result = mapper.map().unwrap();
             assert!(result.best.is_some(), "case {case}, meth={meth}");
             let relation = result.best.as_ref().unwrap().relation;
-            let mapq_evidence = result.mapq_evidence;
             let mut scratch = FinalizerScratch::new();
-            let (captured, _) = finalize_fragment(
-                evidence,
-                result,
-                &reference,
-                p.score,
-                mapq_evidence,
-                &mut scratch,
-            )
-            .unwrap();
+            let (captured, _) =
+                finalize_fragment(evidence, result, &reference, p.score, &mut scratch).unwrap();
             let record = captured.into_record();
             let common = record.all_best.unwrap();
             let mut known = 0;
@@ -512,13 +504,11 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         );
         let expected_components = result.component_confidence.len();
         let placement = result.best.clone().unwrap();
-        let mapq_evidence = result.mapq_evidence;
         let (captured, _) = crate::mapper::finalizer::finalize_fragment(
             evidence,
             result,
             &reference,
             policy.score,
-            mapq_evidence,
             &mut crate::mapper::finalizer::FinalizerScratch::new(),
         )
         .unwrap();
@@ -739,13 +729,11 @@ fn complete_overlaps_score_every_informative_observation() {
         .unwrap();
         let result = mapper.map().unwrap();
         assert_eq!(result.mapq_evidence.unwrap().seed_supported_atoms, 64);
-        let mapq_evidence = result.mapq_evidence;
         let (captured, _) = finalize_fragment(
             evidence,
             result,
             &reference,
             policy.score,
-            mapq_evidence,
             &mut FinalizerScratch::new(),
         )
         .unwrap();
@@ -893,13 +881,11 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         .unwrap()
         .map()
         .unwrap();
-        let mapq_evidence = result.mapq_evidence;
         let (captured, _) = finalize_fragment(
             evidence,
             result,
             &reference,
             policy.score,
-            mapq_evidence,
             &mut FinalizerScratch::new(),
         )
         .unwrap();
@@ -1093,13 +1079,11 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
         )
         .unwrap();
         let result = mapper.map().unwrap();
-        let mapq_evidence = result.mapq_evidence;
         let (captured, _) = finalize_fragment(
             evidence,
             result,
             &reference,
             p.score,
-            mapq_evidence,
             &mut FinalizerScratch::new(),
         )
         .unwrap();

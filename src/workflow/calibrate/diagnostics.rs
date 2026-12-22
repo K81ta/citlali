@@ -417,14 +417,9 @@ impl PlacementDiagnostics {
                 {
                     continue;
                 }
-                let convertible = matches!(
-                    (conv, expected),
-                    (Conversion::C2T, b'C') | (Conversion::G2A, b'G')
-                );
-                let converted = matches!(
-                    (conv, expected, base),
-                    (Conversion::C2T, b'C', b'T') | (Conversion::G2A, b'G', b'A')
-                );
+                let (unconverted, converted_base) = conv.bases();
+                let convertible = expected == unconverted;
+                let converted = convertible && base == converted_base;
                 let mismatch = expected != base && !converted;
                 let cpg = !mismatch
                     && physical_known

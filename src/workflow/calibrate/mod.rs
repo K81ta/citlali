@@ -5,9 +5,13 @@ use self::{
     records::PlacementRecords,
     report::{Comparison, ConditionRow, PlacementRow, Report},
 };
-use super::command::{external_sort_config, make_catalog, normalize_adapter, open_mapping};
-use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
-use crate::fragment_record::{AnalysisMode, MoleculeGroupingPolicy, SourceCatalogEntry};
+use super::command::{
+    external_sort_config, fragment_interpreter, make_catalog, normalize_adapter, open_mapping,
+};
+use crate::fragment::AdapterCandidateSource;
+use crate::fragment_record::{
+    AnalysisMode, FragmentEndIntervals, MoleculeGroupingPolicy, SourceCatalogEntry,
+};
 use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::methylation::aggregation::{
@@ -44,8 +48,7 @@ pub(crate) struct Request {
     pub adapters: [Option<String>; 2],
     pub threads: Option<usize>,
     pub memory: Option<u64>,
-    pub trim: [u32; 4],
-    pub ignore: [u32; 4],
+    pub end_intervals: FragmentEndIntervals,
     pub pairs: u64,
     pub ends: Vec<Axis>,
     pub trim_range: SweepRange,
@@ -106,13 +109,8 @@ fn quantify(
     spill: &SpillDiskTracker,
 ) -> Result<Counts, String> {
     let memory = MemoryBudget::new(limit).map_err(|e| e.to_string())?;
-    let mut coverage = BismarkCoverageConfig::cpg(
-        scratch.join("counts"),
-        CoverageTarget::Sample(SampleId::new(1)),
-    );
-    coverage.write_coverage = false;
-    coverage.calibration_only = true;
-    coverage.calibration_calls = calls_path;
+    let coverage =
+        BismarkCoverageConfig::calibration(CoverageTarget::Sample(SampleId::new(1)), calls_path);
     let ends = source.end_intervals;
     let mut meth = MolecularMethylationConsumer::new(
         reference,
@@ -151,10 +149,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let paired = request.r2.is_some();
     let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
-        Condition {
-            trim: request.trim,
-            ignore: request.ignore,
-        },
+        Condition::from(request.end_intervals),
         &request.ends,
         request.trim_range,
         request.ignore_range,
@@ -236,9 +231,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             adapters,
         )?
         .with_max_mate_gap(request.max_mate_gap);
-        let interpreter = FragmentInterpreter::new_with_source(adapters)
-            .with_primer_lengths(setting.trim.0)
-            .with_trim_lengths_3p(setting.trim_3p.0);
+        let interpreter = fragment_interpreter(adapters, setting);
         let ctx = MapperRunContext {
             interpreter,
             mode: request.mode,

@@ -8,7 +8,7 @@ use std::io;
 use crate::fragment::{FragmentEvidenceView, PhysicalOrigin, RawProvenanceInterval};
 use crate::fragment_record::{
     BaseEvent, CapturedFragmentRecord, ChemistryComparison, EditRun, FragmentRecord,
-    FragmentRelation, GenomicOrientation, MappingState, MapqEvidence, ObservationAnnotation,
+    FragmentRelation, GenomicOrientation, MappingState, ObservationAnnotation,
     PhysicalFragmentFacts, PhysicalResolution, RawAtom, RawInterval, RawObservationKey,
     RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
 };
@@ -134,11 +134,7 @@ impl FinalizerScratch {
         let mut query = 0_usize;
         let mut reference = 0_usize;
         let mut placement_units = 0_usize;
-        if let Some(placement) = proof
-            .best
-            .as_ref()
-            .filter(|_| proof.state() == MappingState::Mapped)
-        {
+        if let Some(placement) = proof.best.as_ref() {
             let mut units = 0_usize;
             for piece in placement
                 .segments
@@ -382,19 +378,18 @@ fn normalize_annotations(
     annotations
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_fragment(
     evidence: FragmentEvidenceView<'_, '_>,
     proof: MappingResult,
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
-    mapq_evidence: Option<MapqEvidence>,
     scratch: &mut FinalizerScratch,
 ) -> Result<(CapturedFragmentRecord, Option<MemoryAccount>), MapperError> {
     let MappingResult {
         best,
         equal_best_distinct_identity,
         search,
+        mapq_evidence,
         mut component_confidence,
         ..
     } = proof;

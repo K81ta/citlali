@@ -6,7 +6,7 @@ use crate::mapper::error::MapperError;
 use crate::mapper::evidence::EvidenceAtom;
 #[cfg(test)]
 use crate::mapper::model::AnalysisMode;
-use crate::mapper::model::{GenomicOrientation, MappingState};
+use crate::mapper::model::GenomicOrientation;
 use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
@@ -24,11 +24,8 @@ mod profiles;
 mod refine;
 #[cfg(test)]
 pub(crate) use super::discovery::discover_candidate_windows;
-pub(crate) use super::discovery::{
-    admit_candidate_discovery, discover_candidate_windows_admitted, CandidateWindows,
-};
+use super::discovery::CandidateWindows;
 use periodic::JunctionBackground;
-pub(super) use profiles::can_exceed_floor;
 use profiles::{Profiles, Relation, RelationKey};
 type Cost = i128;
 
@@ -69,11 +66,14 @@ pub(crate) struct MappingResult {
     pub(crate) _memory: Option<MemoryCredit>,
 }
 impl MappingResult {
-    pub(crate) fn state(&self) -> MappingState {
-        if self.best.is_some() {
-            MappingState::Mapped
-        } else {
-            MappingState::Unmapped
+    pub(super) fn unmapped(search: crate::mapper::mapq::SearchDiagnostics) -> Self {
+        Self {
+            best: None,
+            equal_best_distinct_identity: false,
+            search,
+            mapq_evidence: None,
+            component_confidence: Vec::new(),
+            _memory: None,
         }
     }
 }
@@ -129,14 +129,7 @@ impl<'a> Mapper<'a> {
     }
 
     pub(crate) fn map(&mut self) -> Result<MappingResult, MapperError> {
-        let mut result = MappingResult {
-            best: None,
-            equal_best_distinct_identity: false,
-            search: self.windows.diagnostics,
-            mapq_evidence: None,
-            component_confidence: Vec::new(),
-            _memory: None,
-        };
+        let mut result = MappingResult::unmapped(self.windows.diagnostics);
         if self.profiles.maximum <= i128::from(self.floor) {
             return Ok(result);
         }

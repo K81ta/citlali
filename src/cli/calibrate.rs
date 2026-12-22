@@ -75,28 +75,8 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     } else {
         return Err("--ends: R2 requires paired input (-2)".into());
     };
-    let [a, b] = m
-        .primer_length
-        .for_input(paired)
-        .map_err(|e| format!("--trim: {e}"))?
-        .0;
-    let [c, d] = m
-        .primer_length_3p
-        .for_input(paired)
-        .map_err(|e| format!("--trim-3p: {e}"))?
-        .0;
-    let [e, f] = args
-        .meth
-        .mbias_length
-        .for_input(paired)
-        .map_err(|e| format!("--ignore: {e}"))?
-        .0;
-    let [g, h] = args
-        .meth
-        .mbias_length_3p
-        .for_input(paired)
-        .map_err(|e| format!("--ignore-3p: {e}"))?
-        .0;
+    let mut end_intervals = m.end_intervals(Default::default())?;
+    [end_intervals.ignore, end_intervals.ignore_3p] = args.meth.ignore_lengths(paired)?;
     calibrate::execute(Request {
         reference: m.reference,
         r1: m.r1,
@@ -108,8 +88,7 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         max_mate_gap: m.max_mate_gap,
         threads: m.threads,
         memory: m.memory,
-        trim: [a, b, c, d],
-        ignore: [e, f, g, h],
+        end_intervals,
         pairs: args.pairs.get(),
         ends,
         trim_range: args.trim_range,

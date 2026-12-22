@@ -10,7 +10,9 @@ use citlali::reference::{
     PrepareResourceRequest,
 };
 use citlali::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use citlali::workflow::command::{execute_run, AnalysisRunRequest, OutputRequest, OutputSet};
+use citlali::workflow::command::{
+    execute_run, AnalysisRunRequest, OutputKind, OutputRequest, Outputs,
+};
 use citlali::workflow::{export, WorkflowOutputConfig};
 use noodles_csi::BinningIndex as _;
 
@@ -95,13 +97,10 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
         threads: Some(2),
         memory_bytes: Some(256 << 20),
         temp_dir: None,
-        primer_length: Default::default(),
+        end_intervals: Default::default(),
         max_mate_gap: 1000,
-        mbias_length: Default::default(),
-        primer_length_3p: Default::default(),
-        mbias_length_3p: Default::default(),
         outputs: OutputRequest {
-            emit: OutputSet::None,
+            emit: Some(Outputs::default()),
             ..Default::default()
         },
         bam: Default::default(),
@@ -113,11 +112,18 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
     let reference = CanonicalReference::open(&ref_dir).unwrap();
 
     let all_outputs = OutputRequest {
-        emit: OutputSet::All,
-        pat: true,
-        cx_report: true,
-        cpg_report: true,
-        merged_coverage: true,
+        emit: Some(
+            [
+                OutputKind::Bam,
+                OutputKind::Coverage,
+                OutputKind::Pat,
+                OutputKind::CxReport,
+                OutputKind::CpgReport,
+                OutputKind::MergedCoverage,
+            ]
+            .into_iter()
+            .collect(),
+        ),
         mbias_report: true,
         ..Default::default()
     };

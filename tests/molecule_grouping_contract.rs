@@ -679,8 +679,10 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 compression_level: 6,
                 output_threads: 1,
                 outputs: citlali::workflow::command::OutputRequest {
-                    pat: mode == AnalysisMode::Meth,
-                    cx_report: mode == AnalysisMode::Meth,
+                    emit: (mode == AnalysisMode::Meth).then(|| {
+                        use citlali::workflow::command::OutputKind::*;
+                        [Bam, Coverage, Pat, CxReport].into_iter().collect()
+                    }),
                     mbias_report: mode == AnalysisMode::Meth,
                     ..Default::default()
                 },

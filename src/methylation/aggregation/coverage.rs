@@ -248,7 +248,6 @@ pub(super) struct CoverageWriter<'a> {
 
 impl<'a> CoverageWriter<'a> {
     pub(super) fn create(
-        path: &Path,
         reference: &'a CanonicalReference,
         config: &BismarkCoverageConfig,
         output_threads: usize,
@@ -260,7 +259,7 @@ impl<'a> CoverageWriter<'a> {
             [
                 config.cx_report_path.is_some(),
                 config.cpg_report_path.is_some(),
-                config.write_coverage,
+                config.coverage_path.is_some(),
                 config.merged_coverage_path.is_some(),
             ],
         );
@@ -294,8 +293,9 @@ impl<'a> CoverageWriter<'a> {
             })
             .transpose()?;
         let coverage = config
-            .write_coverage
-            .then(|| TableWriter::create(path, level, cov_threads, memory, headroom_bytes))
+            .coverage_path
+            .as_deref()
+            .map(|path| TableWriter::create(path, level, cov_threads, memory, headroom_bytes))
             .transpose()?;
         let merged_coverage = config
             .merged_coverage_path

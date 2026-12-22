@@ -130,24 +130,31 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn finish_with_threads(
         mut self,
         output_threads: usize,
+        staged: bool,
     ) -> Result<BamOutputStats, BamOutputError> {
         let output_threads = output_threads.min(self.config.output_threads.max(1)).max(1);
         let index_path = index_path_for(&self.config.bam_path, self.index_kind);
-        let bam_partial = partial_path(&self.config.bam_path);
-        let index_partial = partial_path(&index_path);
-        reject_existing_outputs(&[
-            &self.config.bam_path,
-            &index_path,
-            &bam_partial,
-            &index_partial,
-        ])?;
+        let partials = (!staged).then(|| {
+            (
+                partial_path(&self.config.bam_path),
+                partial_path(&index_path),
+            )
+        });
+        let (bam_write, index_write) = partials.as_ref().map_or(
+            (self.config.bam_path.as_path(), index_path.as_path()),
+            |(bam, index)| (bam.as_path(), index.as_path()),
+        );
+        reject_existing_outputs(&[&self.config.bam_path, &index_path])?;
+        if !staged {
+            reject_existing_outputs(&[bam_write, index_write])?;
+        }
         let _hts_credit = self.coordinate_sorter.reserve_for_sink(self.hts_bytes)?;
         let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
         let sort_headroom = self.coordinate_sorter.spilled_finish_headroom_bytes();
         let (worker_count, _worker_credit) =
             acquire_worker_memory(self.memory, desired_workers, true, sort_headroom);
         let mut writer = match BamWriter::create(
-            &bam_partial,
+            bam_write,
             self.reference,
             &self.sources,
             self.config.compression_level,
@@ -157,7 +164,7 @@ impl<'a> BamConsumer<'a> {
         ) {
             Ok(writer) => writer,
             Err(error) => {
-                cleanup_paths(&[&bam_partial]);
+                cleanup_paths(&[bam_write]);
                 return Err(error);
             }
         };
@@ -167,23 +174,25 @@ impl<'a> BamConsumer<'a> {
                 .map_err(|error| error.to_string())
         }) {
             drop(writer);
-            cleanup_paths(&[&bam_partial, &index_partial]);
+            cleanup_paths(&[bam_write, index_write]);
             return Err(error.into());
         }
-        let written = match writer.finish(&index_partial) {
+        let written = match writer.finish(index_write) {
             Ok(value) => value,
             Err(error) => {
-                cleanup_paths(&[&bam_partial, &index_partial]);
+                cleanup_paths(&[bam_write, index_write]);
                 return Err(error);
             }
         };
-        if let Err(source) = fs::rename(&bam_partial, &self.config.bam_path) {
-            cleanup_paths(&[&bam_partial, &index_partial]);
-            return Err(io_error("publish BAM", &self.config.bam_path, source));
-        }
-        if let Err(source) = fs::rename(&index_partial, &index_path) {
-            cleanup_paths(&[&index_partial]);
-            return Err(io_error("publish BAM index", &index_path, source));
+        if !staged {
+            if let Err(source) = fs::rename(bam_write, &self.config.bam_path) {
+                cleanup_paths(&[bam_write, index_write]);
+                return Err(io_error("publish BAM", &self.config.bam_path, source));
+            }
+            if let Err(source) = fs::rename(index_write, &index_path) {
+                cleanup_paths(&[index_write]);
+                return Err(io_error("publish BAM index", &index_path, source));
+            }
         }
         Ok(BamOutputStats {
             records: written.records,

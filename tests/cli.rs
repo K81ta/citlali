@@ -2260,3 +2260,52 @@ fn export_and_run_accept_threads_and_produce_identical_outputs_across_thread_cou
         }
     }
 }
+
+#[test]
+fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
+    let reads = reads.each_ref().map(|path| path.as_path());
+    write_pair(
+        reads,
+        [PAIRED_REFERENCE, &reverse_complement(PAIRED_REFERENCE)],
+    );
+
+    let dna = dir.path().join("dna");
+    cli::assert_success(&run_read("dna", &reference, reads, &dna, &[]));
+    assert!(dna.join("alignments.bam").is_file());
+    assert!(!dna.join("methylation.cov.gz").exists());
+
+    let bad = dir.path().join("invalid");
+    failure(
+        run_read("dna", &reference, reads, &bad, &["--emit", "bam,coverage"]),
+        2,
+        "invalid value",
+    );
+    assert!(!bad.exists());
+
+    let meth = dir.path().join("meth");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        reads,
+        &meth,
+        &["--direction", "directional"],
+    ));
+    assert!(meth.join("alignments.bam").is_file());
+    assert!(meth.join("methylation.cov.gz").is_file());
+
+    let replay = dir.path().join("replay");
+    let result = export(
+        &reference,
+        &meth.join("mapping.citlali-fragments"),
+        &replay,
+        &["--emit", "cx-report"],
+    );
+    cli::assert_success(&result);
+    assert_lists_outputs(&result, &replay);
+    assert!(replay.join("methylation.CX_report.txt.gz").is_file());
+    assert!(!replay.join("methylation.cov.gz").exists());
+    assert!(!replay.join("alignments.bam").exists());
+}

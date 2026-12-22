@@ -5,15 +5,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::fragment_record::{AnalysisMode, EndLengthArg};
+use crate::fragment_record::{AnalysisMode, EndLengthArg, FragmentEndIntervals};
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
 };
 use crate::runtime::budget::parse_memory_size;
 use crate::workflow::command::{
-    execute_export, execute_run, AnalysisRunRequest, EndLengths, MethDirectionality, OutputRequest,
-    OutputSet,
+    execute_export, execute_run, AnalysisRunRequest, EndLengths, MethDirectionality, OutputKind,
+    OutputRequest, Outputs,
 };
 use crate::workflow::WorkflowSummary;
 
@@ -146,7 +146,7 @@ pub enum RunCommand {
     #[command(
         about = "Map DNA reads",
         mut_arg("emit", |arg| {
-            arg.value_parser(PossibleValuesParser::new(["bam"]).map(|_| Emit::Bam))
+            arg.value_parser(PossibleValuesParser::new(["bam"]).map(|_| OutputKind::Bam))
                 .help("Outputs to write. DNA libraries have only bam, the default")
         })
     )]
@@ -280,6 +280,27 @@ pub struct MappingArgs {
     pub max_mate_gap: u64,
 }
 
+impl MappingArgs {
+    fn end_intervals(
+        &self,
+        [ignore, ignore_3p]: [EndLengths; 2],
+    ) -> Result<FragmentEndIntervals, String> {
+        let paired = self.r2.is_some();
+        Ok(FragmentEndIntervals {
+            trim: self
+                .primer_length
+                .for_input(paired)
+                .map_err(|e| format!("--trim: {e}"))?,
+            trim_3p: self
+                .primer_length_3p
+                .for_input(paired)
+                .map_err(|e| format!("--trim-3p: {e}"))?,
+            ignore,
+            ignore_3p,
+        })
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct MethRunArgs {
     #[command(flatten)]
@@ -318,6 +339,19 @@ pub struct MethSettings {
     )]
     pub mbias_length_3p: EndLengthArg,
 }
+impl MethSettings {
+    fn ignore_lengths(&self, paired: bool) -> Result<[EndLengths; 2], String> {
+        Ok([
+            self.mbias_length
+                .for_input(paired)
+                .map_err(|e| format!("--ignore: {e}"))?,
+            self.mbias_length_3p
+                .for_input(paired)
+                .map_err(|e| format!("--ignore-3p: {e}"))?,
+        ])
+    }
+}
+
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
 pub struct ExportArgs {
@@ -387,16 +421,6 @@ pub struct ExportArgs {
     )]
     pub temp_dir: Option<PathBuf>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Emit {
-    Bam,
-    Coverage,
-    Pat,
-    MergedCoverage,
-    CpgReport,
-    CxReport,
-}
-
 #[derive(Debug, Default, Args)]
 pub struct OutputSelection {
     #[arg(
@@ -408,39 +432,24 @@ pub struct OutputSelection {
         hide_possible_values = true,
         help = EMIT_HELP
     )]
-    emit: Vec<Emit>,
+    emit: Vec<OutputKind>,
     #[arg(long, help = NO_DEDUP_HELP)]
     no_dedup: bool,
 }
 
 impl OutputSelection {
     fn request(&self, mbias_report: bool) -> Result<OutputRequest, String> {
-        if self
-            .emit
-            .iter()
-            .enumerate()
-            .any(|(i, item)| self.emit[..i].contains(item))
-        {
-            return Err("--emit repeats an output".to_owned());
+        let mut outputs = Outputs::default();
+        for &kind in &self.emit {
+            if !outputs.insert(kind) {
+                return Err("--emit repeats an output".to_owned());
+            }
         }
-        let has = |output| self.emit.contains(&output);
-        let emit = match (self.emit.is_empty(), has(Emit::Bam), has(Emit::Coverage)) {
-            (true, _, _) | (_, true, true) => OutputSet::All,
-            (_, true, false) => OutputSet::Bam,
-            (_, false, true) => OutputSet::Coverage,
-            _ => OutputSet::None,
-        };
         Ok(OutputRequest {
-            emit,
-            ignore: None,
-            ignore_3p: None,
-            require_methylation: has(Emit::Coverage),
-            pat: has(Emit::Pat),
-            cx_report: has(Emit::CxReport),
-            cpg_report: has(Emit::CpgReport),
-            merged_coverage: has(Emit::MergedCoverage),
+            emit: (!self.emit.is_empty()).then_some(outputs),
             mbias_report,
             no_dedup: self.no_dedup,
+            ..OutputRequest::default()
         })
     }
 }
@@ -498,13 +507,7 @@ fn dispatch_run(command: RunCommand) -> Result<(), String> {
     let request = match command {
         RunCommand::Dna(args) => {
             let outputs = args.emit.request(false)?;
-            analysis_request(
-                args,
-                AnalysisMode::Dna,
-                EndLengths::default(),
-                EndLengths::default(),
-                outputs,
-            )?
+            analysis_request(args, AnalysisMode::Dna, [EndLengths::default(); 2], outputs)?
         }
         RunCommand::Meth(args) => AnalysisRunRequest::try_from(args)?,
     };
@@ -529,19 +532,8 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
         let paired = args.common.input.r2.is_some();
         let mode = args.settings.directionality.mode();
         let outputs = args.common.emit.request(!args.no_mbias)?;
-        analysis_request(
-            args.common,
-            mode,
-            args.settings
-                .mbias_length
-                .for_input(paired)
-                .map_err(|e| format!("--ignore: {e}"))?,
-            args.settings
-                .mbias_length_3p
-                .for_input(paired)
-                .map_err(|e| format!("--ignore-3p: {e}"))?,
-            outputs,
-        )
+        let ignore = args.settings.ignore_lengths(paired)?;
+        analysis_request(args.common, mode, ignore, outputs)
     }
 }
 
@@ -556,11 +548,11 @@ impl MethDirectionality {
 }
 
 fn bam_options(
-    emit: OutputSet,
+    writes_bam: bool,
     platform: Option<SamPlatform>,
     projection: Option<BamProjection>,
 ) -> Result<BamOptions, String> {
-    if !emit.bam() {
+    if !writes_bam {
         if platform.is_some() {
             return Err("--platform requires BAM output".to_owned());
         }
@@ -577,12 +569,11 @@ fn bam_options(
 fn analysis_request(
     args: RunArgs,
     mode: AnalysisMode,
-    mbias_length: EndLengths,
-    mbias_length_3p: EndLengths,
+    ignore: [EndLengths; 2],
     outputs: OutputRequest,
 ) -> Result<AnalysisRunRequest, String> {
-    let bam = bam_options(outputs.emit, args.platform, None)?;
-    let paired = args.input.r2.is_some();
+    let bam = bam_options(outputs.wants_bam(), args.platform, None)?;
+    let end_intervals = args.input.end_intervals(ignore)?;
     Ok(AnalysisRunRequest {
         mode,
         reference: args.input.reference,
@@ -597,19 +588,8 @@ fn analysis_request(
         threads: args.input.threads,
         memory_bytes: args.input.memory,
         temp_dir: args.input.temp_dir,
-        primer_length: args
-            .input
-            .primer_length
-            .for_input(paired)
-            .map_err(|e| format!("--trim: {e}"))?,
-        mbias_length,
-        primer_length_3p: args
-            .input
-            .primer_length_3p
-            .for_input(paired)
-            .map_err(|e| format!("--trim-3p: {e}"))?,
+        end_intervals,
         max_mate_gap: args.input.max_mate_gap,
-        mbias_length_3p,
         save_fragments: !args.no_fragments,
         bam,
         outputs,
@@ -622,7 +602,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         ignore_3p: args.ignore_3p,
         ..args.emit.request(!args.no_mbias)?
     };
-    let bam = bam_options(outputs.emit, args.platform, args.bam_projection)?;
+    let bam = bam_options(outputs.wants_bam(), args.platform, args.bam_projection)?;
     status(format_args!(
         "exporting {} into {}",
         args.artifact.display(),

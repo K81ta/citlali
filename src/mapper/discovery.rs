@@ -280,9 +280,6 @@ pub(super) fn discover_one(
         seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
         _memory: memory,
     };
-    if !super::placement::can_exceed_floor(evidence, policy.validity_floor.score()) {
-        return Ok(result);
-    }
     let mut routes = Vec::new();
     if evidence.physical_overlap().is_some() {
         routes.extend(
