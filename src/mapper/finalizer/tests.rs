@@ -113,6 +113,7 @@ fn complete_result(candidate: Placement) -> MappingResult {
         component_confidence,
         best: Some(candidate),
         equal_best_distinct_identity: false,
+        state_dependent: Vec::new(),
         search: Default::default(),
         _memory: None,
     }

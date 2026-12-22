@@ -4,6 +4,7 @@ use crate::fragment_record::{
 };
 
 use super::*;
+use crate::mapper::placement::is_cpg;
 
 fn push_atom_raw_invariants(
     evidence: FragmentEvidenceView<'_, '_>,
@@ -385,6 +386,38 @@ pub(super) fn mask_uncertain_extensions(
                 edge(i).atom.unwrap(),
             );
             invalidate_atom(common, edge(i).atom.unwrap());
+        }
+    }
+    Ok(())
+}
+
+/// Withhold the CpGs of sources whose confidence rests on methylated reads.
+/// The alignment and its other bases stay as they are.
+pub(super) fn mask_state_dependent_cpgs(
+    placement: &DetailedPlacement,
+    reference: &CanonicalReference,
+    state_dependent: &[bool],
+    common: &mut AllBestInvariant,
+) -> crate::reference::Result<()> {
+    let sources = placement.segments.iter().zip(state_dependent);
+    for piece in sources.filter(|&(_, &d)| d).flat_map(|(source, _)| source) {
+        let (Some(span), Some(ComparisonPolicy::Meth(conversion))) = (piece.span, piece.chemistry)
+        else {
+            continue;
+        };
+        for column in &piece.columns {
+            let (Some(atom), Some(coordinate)) = (column.atom, column.reference_coordinate) else {
+                continue;
+            };
+            if is_cpg(reference, span.contig, coordinate, conversion)? {
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::masked(
+                    crate::diagnostics::Mask::StateDependentCpg,
+                    common,
+                    atom,
+                );
+                invalidate_atom(common, atom);
+            }
         }
     }
     Ok(())

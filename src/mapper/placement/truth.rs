@@ -554,6 +554,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 &[selected.clone(), local, multiple],
                 &relation,
                 &mapper.source_groups(&selected.components, &relation),
+                Default::default(),
             );
             assert_eq!(summary[0].evidence.preserved_competitors, 1);
             assert_eq!(summary[0].evidence.changed_alone_competitors, 0);
@@ -578,6 +579,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 &[suffix.clone(), selected.clone()],
                 &relation,
                 &mapper.source_groups(&suffix.components, &relation),
+                Default::default(),
             );
             assert!(summary
                 .iter()
@@ -588,11 +590,12 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 score: selected.score + (1 << 32),
                 ..selected.clone()
             };
-            let common = |other| {
+            let common = |others: &[Ranked], search| {
                 mapper.component_confidence(
-                    &[primary.clone(), other],
+                    &[std::slice::from_ref(&primary), others].concat(),
                     &relation,
                     &mapper.source_groups(&primary.components, &relation),
+                    search,
                 )[0]
                 .assignment
                 .pieces[0]
@@ -600,10 +603,22 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                     .clone()
             };
             let retained = original[3].span;
-            assert_eq!(common(selected.clone()), Some(retained.start..retained.end));
-            let mut alternative = selected;
+            let complete = crate::mapper::mapq::SearchDiagnostics::default();
+            let limited = crate::mapper::mapq::SearchDiagnostics {
+                anchor_budget_reached: true,
+                ..complete
+            };
+            let range = Some(retained.start..retained.end);
+            assert_eq!(common(std::slice::from_ref(&selected), complete), range);
+            let mut alternative = selected.clone();
             alternative.components[3].span.contig = 4;
-            assert_eq!(common(alternative), None);
+            assert_eq!(common(std::slice::from_ref(&alternative), complete), None);
+            // One substitution behind the best placement, another copy is
+            // excluded by a complete search only.
+            alternative.score = primary.score - (5 << 32);
+            let others = [selected, alternative];
+            assert_eq!(common(&others, complete), range);
+            assert_eq!(common(&others, limited), None);
         }
         assert_eq!(
             placement.relation,

@@ -391,6 +391,7 @@ pub(crate) fn finalize_fragment(
         search,
         mapq_evidence,
         mut component_confidence,
+        state_dependent,
         ..
     } = proof;
     let Some(first) = best else {
@@ -446,6 +447,8 @@ pub(crate) fn finalize_fragment(
         &mut all_best,
     )
     .map_err(|error| MapperError::Invalid(error.to_string()))?;
+    common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
+        .map_err(|error| MapperError::Invalid(error.to_string()))?;
 
     let (representative, total_aligned_atoms) =
         build_representative(detailed, &mut component_confidence);
