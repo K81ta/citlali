@@ -106,7 +106,6 @@ fn complete_result(candidate: Placement) -> MappingResult {
                 changed_alone_competitors: 0,
                 changed_with_others_competitors: 0,
             },
-            mapq_status: MapqStatus::Uncalibrated,
         })
         .collect();
     MappingResult {
@@ -119,11 +118,8 @@ fn complete_result(candidate: Placement) -> MappingResult {
     }
 }
 
-fn mapq(score: i64) -> (MapqStatus, Option<MapqEvidence>) {
-    (
-        MapqStatus::Uncalibrated,
-        Some(MapqEvidence::new(score, None)),
-    )
+fn mapq(score: i64) -> Option<MapqEvidence> {
+    Some(MapqEvidence::new(score, None))
 }
 
 fn matched_piece_score(
@@ -189,13 +185,12 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
     };
     let result = complete_result(candidate);
     let expected_assignment = result.component_confidence[0].assignment.clone();
-    let (status, mapq_evidence) = mapq(score);
+    let mapq_evidence = mapq(score);
     let (captured, _) = finalize_fragment(
         evidence,
         result,
         &reference,
         policy(),
-        status,
         mapq_evidence,
         &mut FinalizerScratch::new(),
     )
@@ -262,7 +257,6 @@ fn exact_repeat_becomes_ambiguous_without_detail_changing_identity() {
         result,
         &reference,
         policy(),
-        MapqStatus::Uncalibrated,
         None,
         &mut FinalizerScratch::new(),
     )
@@ -318,13 +312,12 @@ fn separated_pe_keeps_observed_pieces_separate() {
         result.component_confidence[0].assignment.pieces[1].reference_range,
         12..20
     );
-    let (status, mapq_evidence) = mapq(score);
+    let mapq_evidence = mapq(score);
     let (captured, _) = finalize_fragment(
         evidence,
         result,
         &reference,
         policy(),
-        status,
         mapq_evidence,
         &mut FinalizerScratch::new(),
     )
@@ -383,13 +376,12 @@ fn meth_chemistry_is_recomputed_from_raw_and_canonical_bases() {
             }],
         };
         let result = complete_result(candidate);
-        let (status, mapq_evidence) = mapq(score);
+        let mapq_evidence = mapq(score);
         let (captured, _) = finalize_fragment(
             evidence,
             result,
             &reference,
             policy(),
-            status,
             mapq_evidence,
             &mut FinalizerScratch::new(),
         )
@@ -448,13 +440,12 @@ fn continuous_pe_preserves_same_physical_raw_relation() {
         }],
     };
     let result = complete_result(candidate);
-    let (status, mapq_evidence) = mapq(score);
+    let mapq_evidence = mapq(score);
     let (captured, _) = finalize_fragment(
         evidence,
         result,
         &reference,
         policy(),
-        status,
         mapq_evidence,
         &mut FinalizerScratch::new(),
     )
@@ -539,13 +530,12 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
                 }],
             }],
         };
-        let (status, mapq_evidence) = mapq(score);
+        let mapq_evidence = mapq(score);
         let (captured, _) = finalize_fragment(
             evidence,
             complete_result(candidate),
             &reference,
             policy(),
-            status,
             mapq_evidence,
             &mut FinalizerScratch::new(),
         )
@@ -638,13 +628,12 @@ fn chemistry_is_selected_once_for_all_pieces_in_one_segment() {
         }],
     };
     let result = complete_result(candidate);
-    let (status, mapq_evidence) = mapq(c2t_total);
+    let mapq_evidence = mapq(c2t_total);
     let (captured, _) = finalize_fragment(
         evidence,
         result,
         &reference,
         policy(),
-        status,
         mapq_evidence,
         &mut FinalizerScratch::new(),
     )
@@ -728,14 +717,13 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
         ],
     };
     let result = complete_result(candidate);
-    let (status, mapq_evidence) = mapq(score);
+    let mapq_evidence = mapq(score);
     let mut scratch = FinalizerScratch::new();
     let (captured, _) = finalize_fragment(
         evidence,
         result,
         &reference,
         policy(),
-        status,
         mapq_evidence,
         &mut scratch,
     )

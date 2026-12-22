@@ -59,6 +59,6 @@ Mapping validates the header, layout, size, canonical identity, and bucket offse
 
 Treat the completed directory as one unit. Editing or copying individual component files can break manifest consistency.
 
-Preparation constructs a fresh private artifact for each invocation. Canonical files and selected search components are completed first. CITLALI then writes `manifest.json` and publishes the directory with an atomic no-replace rename. See [Reference Preparation](../guide/reference.md) for retry behavior and [Reproducibility & Compatibility](compatibility.md) for release compatibility.
+Preparation constructs a fresh private artifact for each invocation. Canonical files and selected search components are completed first. CITLALI then writes `manifest.json` and publishes the directory with an atomic no-replace rename. See [Reference Preparation](../guide/reference.md) for retry behavior.
 
 The manifest records the state of all three search components. Components omitted by `--indexes dna` or `--indexes meth` have `absent` state. `run dna` requires the DNA index and `run meth` requires the C2T and G2A indexes.

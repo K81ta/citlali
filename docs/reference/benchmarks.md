@@ -44,7 +44,7 @@ For ordinary WGBS and PBAT fragments, Bismark recovers slightly more CpG calls t
 
 ## Change from 0.1.1
 
-Version 0.2.0 [searches more candidates](compatibility.md#changes-in-020). On these reads its wrong CpG calls fell from 536 to 234, and correct calls rose from 84,404 to 84,567. The same reads were used to choose the search limit, so a second set was simulated from the whole genome (GRCh38) with another seed. There, wrong calls fell from 449 to 311.
+Version 0.2.0 searches more candidates than 0.1. On these reads its wrong CpG calls fell from 536 to 234, and correct calls rose from 84,404 to 84,567. The same reads were used to choose the search limit, so a second set was simulated from the whole genome (GRCh38) with another seed. There, wrong calls fell from 449 to 311.
 
 ## How to read the tables
 

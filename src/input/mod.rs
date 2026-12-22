@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 mod fastq;
 mod metadata;
-pub(crate) use self::fastq::{is_iupac_dna, paired_prefix, PREFIX_ID_SCHEME};
+pub(crate) use self::fastq::{is_iupac_dna, paired_prefix};
 use self::fastq::{read_identity, FragmentRecords, RawRecord, SourceReader};
 pub use self::metadata::{IdentifiedInputSource, LibraryId, SampleId, SampleLibraryAssignment};
 

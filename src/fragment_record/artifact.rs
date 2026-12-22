@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::summary::{adapter_effective_source, MappingTally};
+use super::summary::MappingTally;
 use crate::fragment_record::{
     AllBestInvariant, CapturedFragmentRecord, ComponentConfidence, FragmentRecord, MappingState,
-    MappingSummary, MapqEvidence, MapqStatus, MoleculeKeyDerivability, ObservationAnnotation,
+    MappingSummary, MapqEvidence, MoleculeKeyDerivability, ObservationAnnotation,
     PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment, RunSemanticCatalog,
     SearchDiagnostics,
 };
@@ -57,7 +57,8 @@ fn grow_buffer(
 }
 
 pub const EXTENSION: &str = "citlali-fragments";
-pub const FORMAT_VERSION: u32 = 1;
+/// Increase this whenever the layout below changes. Older files are refused.
+pub const FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -112,12 +113,7 @@ impl From<ArtifactError> for String {
 }
 impl From<crate::fragment_record::summary::TallyError> for ArtifactError {
     fn from(error: crate::fragment_record::summary::TallyError) -> Self {
-        match error {
-            crate::fragment_record::summary::TallyError::Resource(error) => Self::Resource(error),
-            crate::fragment_record::summary::TallyError::Overflow(field) => {
-                Self::Invalid(format!("mapping summary counter overflow: {field}"))
-            }
-        }
+        Self::Invalid(error.to_string())
     }
 }
 type Result<T> = std::result::Result<T, ArtifactError>;
@@ -142,7 +138,6 @@ struct WireHeader {
     catalog_json: Vec<u8>,
     reference_identity: String,
     contigs: Vec<ArtifactContig>,
-    mapq_model_identity: String,
 }
 
 #[derive(Serialize)]
@@ -151,27 +146,21 @@ struct WireHeaderRef<'a> {
     catalog_json: &'a [u8],
     reference_identity: &'a str,
     contigs: &'a [ArtifactContig],
-    mapq_model_identity: &'a str,
 }
 
 pub struct ArtifactMetadata {
     pub catalog: RunSemanticCatalog,
     pub contigs: Vec<ArtifactContig>,
-    pub mapq_model_identity: String,
     _memory: Option<MemoryCredit>,
 }
 impl ArtifactMetadata {
     pub fn new(
         catalog: &RunSemanticCatalog,
         reference: &CanonicalReference,
-        mapq_model_identity: &str,
         memory: &MemoryBudget,
     ) -> Result<Self> {
         if catalog.reference_identity() != reference.reference_id() {
             return Err(err("reference identity differs from catalog"));
-        }
-        if mapq_model_identity.is_empty() {
-            return Err(err("MAPQ model identity is empty"));
         }
         let contigs = reference
             .contigs()
@@ -187,7 +176,6 @@ impl ArtifactMetadata {
                 catalog
                     .owned_bytes()
                     .checked_add(contigs)
-                    .and_then(|v| v.checked_add(mapq_model_identity.len()))
                     .ok_or("artifact metadata allocation overflow")?,
             )
             .map_err(ArtifactError::Resource)?;
@@ -203,14 +191,12 @@ impl ArtifactMetadata {
                     m5: c.m5,
                 })
                 .collect(),
-            mapq_model_identity: mapq_model_identity.to_owned(),
             _memory: Some(_memory),
         })
     }
     fn owned_bytes(&self) -> usize {
         self.catalog
             .owned_bytes()
-            .saturating_add(self.mapq_model_identity.capacity())
             .saturating_add(
                 self.contigs
                     .capacity()
@@ -224,11 +210,6 @@ impl ArtifactMetadata {
             )
     }
     fn from_wire(header: WireHeader, reference: &CanonicalReference) -> Result<Self> {
-        if header.format_version != FORMAT_VERSION {
-            return Err(err(
-                "unsupported FragmentRecord artifact format; remap with the current version",
-            ));
-        }
         let catalog =
             RunSemanticCatalog::decode_json(&header.catalog_json, MAX_HEADER).map_err(err)?;
         if header.reference_identity != reference.reference_id()
@@ -247,13 +228,9 @@ impl ArtifactMetadata {
         {
             return Err(err("FragmentRecord artifact reference mismatch"));
         }
-        if header.mapq_model_identity.is_empty() {
-            return Err(err("MAPQ model identity is empty"));
-        }
         Ok(Self {
             catalog,
             contigs: header.contigs,
-            mapq_model_identity: header.mapq_model_identity,
             _memory: None,
         })
     }
@@ -277,7 +254,6 @@ struct WireRecord {
     representative: Option<RepresentativeAlignment>,
     #[serde(with = "compact::common")]
     all_best: Option<AllBestInvariant>,
-    mapq_status: MapqStatus,
     mapq_evidence: Option<MapqEvidence>,
     component_confidence: Vec<ComponentConfidence>,
 }
@@ -298,7 +274,6 @@ struct WireRecordRef<'a> {
     representative: &'a Option<RepresentativeAlignment>,
     #[serde(with = "compact::common")]
     all_best: &'a Option<AllBestInvariant>,
-    mapq_status: MapqStatus,
     mapq_evidence: &'a Option<MapqEvidence>,
     component_confidence: &'a Vec<ComponentConfidence>,
 }
@@ -317,7 +292,6 @@ impl<'a> From<&'a FragmentRecord> for WireRecordRef<'a> {
             search: r.search,
             representative: &r.representative,
             all_best: &r.all_best,
-            mapq_status: r.mapq_status,
             mapq_evidence: &r.mapq_evidence,
             component_confidence: &r.component_confidence,
         }
@@ -338,7 +312,6 @@ impl From<WireRecord> for FragmentRecord {
             search: r.search,
             representative: r.representative,
             all_best: r.all_best,
-            mapq_status: r.mapq_status,
             mapq_evidence: r.mapq_evidence,
             component_confidence: r.component_confidence,
         }
@@ -367,16 +340,8 @@ fn decode_record(bytes: &[u8]) -> Result<FragmentRecord> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactSummary {
     pub logical_input_identity: [u8; 32],
-    pub total_fragments: u64,
     pub artifact_integrity: [u8; 32],
-    pub mapping_states: [u64; 2],
     pub mapping: MappingSummary,
-}
-
-impl ArtifactSummary {
-    pub(crate) fn owned_bytes(&self) -> usize {
-        self.mapping.owned_bytes()
-    }
 }
 
 fn block_header(count: u32, first: u64, last: u64, payload: &[u8], decoded_len: usize) -> [u8; 36] {
@@ -471,7 +436,6 @@ impl ArtifactWriter {
             catalog_json: &catalog_json,
             reference_identity: metadata.catalog.reference_identity(),
             contigs: &metadata.contigs,
-            mapq_model_identity: &metadata.mapq_model_identity,
         };
         let header_len = wire_size(&wire)?;
         if header_len > MAX_HEADER {
@@ -506,7 +470,7 @@ impl ArtifactWriter {
             path: path.to_owned(),
             out,
             artifact_hash,
-            tally: MappingTally::new(memory),
+            tally: MappingTally::new(),
             block: Vec::new(),
             record_buffer: Vec::new(),
             block_count: 0,
@@ -643,22 +607,17 @@ impl ArtifactWriter {
         self.block_count = 0;
         Ok(())
     }
-    pub fn complete(mut self) -> Result<(ArtifactSummary, MemoryCredit)> {
+    pub fn complete(mut self) -> Result<ArtifactSummary> {
         self.flush_block()?;
         self.block = Vec::new();
         self.record_buffer = Vec::new();
         self.account
             .ensure(self.metadata_bytes)
             .map_err(ArtifactError::Resource)?;
-        let (logical_input_identity, mapping, summary_credit) = self
-            .tally
-            .finish(&self.catalog)
-            .map_err(ArtifactError::Resource)?;
+        let (logical_input_identity, mapping) = self.tally.finish();
         let summary = ArtifactSummary {
             logical_input_identity,
-            total_fragments: mapping.fragments,
             artifact_integrity: digest(&self.artifact_hash),
-            mapping_states: mapping.states,
             mapping,
         };
         let encoded_len = wire_size(&summary)?;
@@ -685,7 +644,7 @@ impl ArtifactWriter {
         let temp = self.out.into_inner().map_err(err)?;
         temp.as_file().sync_all().map_err(err)?;
         temp.persist(&self.path).map_err(err)?;
-        Ok((summary, summary_credit))
+        Ok(summary)
     }
 }
 
@@ -697,7 +656,7 @@ pub struct ArtifactReader {
     cursor: usize,
     block_remaining: u32,
     tally: MappingTally,
-    summary: Option<(ArtifactSummary, MemoryCredit)>,
+    summary: Option<ArtifactSummary>,
     memory: MemoryBudget,
     account: MemoryAccount,
     metadata_bytes: usize,
@@ -751,6 +710,13 @@ impl ArtifactReader {
             .map_err(ArtifactError::Resource)?;
         let mut bytes = vec![0; n];
         input.read_exact(&mut bytes).map_err(err)?;
+        // The version comes first, so that an older layout is never decoded.
+        let (version, _) = postcard::take_from_bytes::<u32>(&bytes).map_err(err)?;
+        if version != FORMAT_VERSION {
+            return Err(err(
+                "this fragment file was written by another CITLALI version; map the FASTQs again",
+            ));
+        }
         let decoded_bytes = admission::header(&bytes)?;
         account
             .ensure(
@@ -780,7 +746,7 @@ impl ArtifactReader {
             block: Vec::new(),
             cursor: 0,
             block_remaining: 0,
-            tally: MappingTally::new(memory),
+            tally: MappingTally::new(),
             summary: None,
             memory: memory.clone(),
             account,
@@ -791,9 +757,9 @@ impl ArtifactReader {
         &self.metadata
     }
     pub fn summary(&self) -> Option<&ArtifactSummary> {
-        self.summary.as_ref().map(|(summary, _)| summary)
+        self.summary.as_ref()
     }
-    pub(crate) fn into_summary(self) -> Option<(ArtifactSummary, MemoryCredit)> {
+    pub(crate) fn into_summary(self) -> Option<ArtifactSummary> {
         self.summary
     }
     pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
@@ -835,35 +801,12 @@ impl ArtifactReader {
                 if u32::from_le_bytes(crc) != crc32fast::hash(&bytes) {
                     return Err(err("artifact trailer checksum mismatch"));
                 }
-                let mut summary_credit = self
-                    .memory
-                    .reserve_now(admission::summary(&bytes)?)
-                    .map_err(ArtifactError::Resource)?;
                 let summary: ArtifactSummary = postcard::from_bytes(&bytes).map_err(err)?;
-                let sources = self.metadata.catalog.sources();
-                if summary.total_fragments != self.tally.fragments()
-                    || summary.artifact_integrity != digest(&self.hash)
+                if summary.artifact_integrity != digest(&self.hash)
                     || summary.logical_input_identity != self.tally.logical_input_identity()
-                    || summary.mapping_states != self.tally.states()
                     || summary.mapping.fragments != self.tally.fragments()
                     || summary.mapping.states != self.tally.states()
                     || summary.mapping.counts != *self.tally.counts()
-                    || !summary
-                        .mapping
-                        .policies
-                        .iter()
-                        .eq(sources.iter().map(|source| &source.policies))
-                    || summary.mapping.adapter.len() != sources.len()
-                    || summary
-                        .mapping
-                        .adapter
-                        .iter()
-                        .zip(sources)
-                        .any(|(adapter, source)| {
-                            adapter.source_id != source.source_id
-                                || adapter.effective_source != adapter_effective_source(source)
-                                || adapter.candidates != source.adapter_candidates
-                        })
                 {
                     return Err(err("artifact summary mismatch"));
                 }
@@ -871,14 +814,8 @@ impl ArtifactReader {
                 if self.input.read(&mut extra).map_err(err)? != 0 {
                     return Err(err("trailing artifact bytes"));
                 }
-                drop(bytes);
-                drop(
-                    summary_credit
-                        .split_off_bytes(summary_credit.bytes() - summary.owned_bytes())
-                        .expect("admission covers the owned summary"),
-                );
-                self.tally = MappingTally::new(&self.memory);
-                self.summary = Some((summary, summary_credit));
+                self.tally = MappingTally::new();
+                self.summary = Some(summary);
                 return Ok(None);
             }
             if &tag != BLOCK {
@@ -987,9 +924,9 @@ mod tests {
     use crate::fragment_record::{
         AnalysisMode, BaseEvent, BoundaryInvariant, ChemistryComparison, ComponentAssignment,
         ComponentAssignmentPiece, ComponentMapqEvidence, ComponentRawInterval, EditRun,
-        EvidenceRole, FragmentRelation, GenomicOrientation, MappingPolicyProvenance,
-        MoleculeGroupingPolicy, PolicyIdentity, RawAtom, RawInterval, RawObservationKey,
-        RawReferenceInvariant, RepresentativeSegment, SamePhysicalInvariant, SourceCatalogEntry,
+        EvidenceRole, FragmentEndIntervals, FragmentRelation, GenomicOrientation,
+        MoleculeGroupingPolicy, RawAtom, RawInterval, RawObservationKey, RawReferenceInvariant,
+        RepresentativeSegment, SamePhysicalInvariant, SourceCatalogEntry,
     };
     use crate::input::ReadRole;
 
@@ -1064,7 +1001,6 @@ mod tests {
             search: Default::default(),
             representative: None,
             all_best: None,
-            mapq_status: MapqStatus::NotApplicable,
             mapq_evidence: None,
             component_confidence: Vec::new(),
         }
@@ -1073,7 +1009,6 @@ mod tests {
     fn mapped_fixture_record(global_ordinal: u64) -> FragmentRecord {
         let mut valid = fixture_record(global_ordinal);
         valid.state = MappingState::Mapped;
-        valid.mapq_status = MapqStatus::Uncalibrated;
         let r1 = RawObservationKey {
             role: ReadRole::R1,
             raw_offset: 0,
@@ -1156,7 +1091,6 @@ mod tests {
                 changed_alone_competitors: 0,
                 changed_with_others_competitors: 0,
             },
-            mapq_status: MapqStatus::Uncalibrated,
         }];
         valid
     }
@@ -1170,10 +1104,6 @@ mod tests {
     }
 
     fn fixture_catalog(reference: &CanonicalReference) -> RunSemanticCatalog {
-        let policy = || PolicyIdentity {
-            name: "test".to_owned(),
-            parameters: [0; 32],
-        };
         RunSemanticCatalog::new(
             reference.reference_id(),
             AnalysisMode::Dna,
@@ -1186,17 +1116,7 @@ mod tests {
                 sample_label: Some("sample".to_owned()),
                 library_label: None,
                 roles: vec![EvidenceRole::R1, EvidenceRole::R2],
-                policies: MappingPolicyProvenance {
-                    calibration: None,
-                    fragment_interpretation: policy(),
-                    annotation: policy(),
-                    search: policy(),
-                    alignment: policy(),
-                    decision: policy(),
-                    validity_floor: policy(),
-                    mapq_policy: policy(),
-                    base_event_schema: policy(),
-                },
+                end_intervals: FragmentEndIntervals::default(),
                 adapter_candidates: Vec::new(),
             }],
         )
@@ -1220,14 +1140,12 @@ mod tests {
         // room for the simultaneous record, block, output and metadata.
         let memory =
             MemoryBudget::new(compression_workspace(block_bytes) + 4 * block_bytes).unwrap();
-        let metadata = ArtifactMetadata::new(&catalog, &reference, "test", &memory).unwrap();
+        let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
         drop(metadata);
         writer.push(&expected).unwrap();
-        let (summary, summary_credit) = writer.complete().unwrap();
-        assert_eq!(summary.total_fragments, 1);
-        drop(summary);
-        drop(summary_credit);
+        let summary = writer.complete().unwrap();
+        assert_eq!(summary.mapping.fragments, 1);
         assert_eq!(memory.snapshot().current_bytes, 0);
 
         let mut reader = ArtifactReader::open(&path, &reference, &memory).unwrap();
@@ -1277,7 +1195,7 @@ mod tests {
         let failed_path = temp.path().join("failed.citlali-fragments");
         let mut writer = ArtifactWriter::create(
             &failed_path,
-            &ArtifactMetadata::new(&catalog, &reference, "test", &memory).unwrap(),
+            &ArtifactMetadata::new(&catalog, &reference, &memory).unwrap(),
             512,
             &memory,
         )
@@ -1301,8 +1219,7 @@ mod tests {
         let reference = fixture_reference(temp.path());
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let metadata =
-            ArtifactMetadata::new(&fixture_catalog(&reference), &reference, "test", &memory)
-                .unwrap();
+            ArtifactMetadata::new(&fixture_catalog(&reference), &reference, &memory).unwrap();
         let output = tempfile::tempdir().unwrap();
         let path = output.path().join("mapping.citlali-fragments");
         let start = || ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
@@ -1332,20 +1249,17 @@ mod tests {
         let catalog = fixture_catalog(&reference);
         let mut expected = fixture_record(0);
         expected.state = MappingState::Unmapped;
-        let tally_memory = MemoryBudget::new(IO_BUFFER_BYTES).unwrap();
-        let mut tally = MappingTally::new(&tally_memory);
+        let mut tally = MappingTally::new();
         tally.push(&expected, &catalog).unwrap();
-        let (logical_input_identity, mapping, tally_credit) = tally.finish(&catalog).unwrap();
+        let (logical_input_identity, mapping) = tally.finish();
         assert_eq!(
             logical_input_identity,
             [
-                0xdd, 0x79, 0x70, 0x44, 0xd0, 0x21, 0xc8, 0xe0, 0xec, 0xb6, 0x9a, 0x65, 0x09, 0x96,
-                0xa7, 0x64, 0x39, 0x5d, 0x25, 0xdb, 0xe5, 0xf6, 0x2e, 0xe5, 0x2d, 0xb5, 0x6b, 0xcf,
-                0xa8, 0xda, 0x3b, 0x93,
+                0xd0, 0xab, 0xca, 0x3b, 0xbb, 0xa5, 0x16, 0x1a, 0x8c, 0xec, 0x0b, 0x38, 0xf9, 0xcf,
+                0xb9, 0x15, 0x98, 0x25, 0x79, 0xe9, 0x62, 0xfa, 0x01, 0xda, 0xf1, 0xa0, 0x1a, 0x36,
+                0x50, 0xc7, 0xa0, 0x80,
             ],
         );
-        assert_eq!(tally_memory.snapshot().current_bytes, tally_credit.bytes());
-        assert!(tally_credit.bytes() > 0);
         let mut artifacts = Vec::new();
         for (index, limit) in [compression_workspace(512) + 128 * 1024, 1024 * 1024]
             .into_iter()
@@ -1353,27 +1267,21 @@ mod tests {
         {
             let memory = MemoryBudget::new(limit).unwrap();
             let path = temp.path().join(format!("{index}.citlali-fragments"));
-            let metadata = ArtifactMetadata::new(&catalog, &reference, "test", &memory).unwrap();
+            let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
             let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
             drop(metadata);
             writer.push(&expected).unwrap();
-            let (summary, credit) = writer.complete().unwrap();
+            let summary = writer.complete().unwrap();
             assert_eq!(summary.logical_input_identity, logical_input_identity);
             assert_eq!(summary.mapping, mapping);
             let mut reader = ArtifactReader::open(&path, &reference, &memory).unwrap();
             assert_eq!(*reader.next_record().unwrap().unwrap(), expected);
             assert!(reader.next_record().unwrap().is_none());
             assert_eq!(reader.summary(), Some(&summary));
-            drop(summary);
-            drop(credit);
-            let (summary, credit) = reader.into_summary().unwrap();
-            assert_eq!(summary.total_fragments, 1);
-            assert_eq!(summary.mapping_states, [0, 1]);
+            let summary = reader.into_summary().unwrap();
+            assert_eq!(summary.mapping.fragments, 1);
+            assert_eq!(summary.mapping.states, [0, 1]);
             assert_eq!(summary.mapping.counts.molecule_keys.no_placement, 1);
-            assert_eq!(memory.snapshot().current_bytes, credit.bytes());
-            assert_eq!(credit.bytes(), summary.owned_bytes());
-            drop(summary);
-            drop(credit);
             assert_eq!(memory.snapshot().current_bytes, 0);
             artifacts.push(std::fs::read(path).unwrap());
         }
@@ -1392,14 +1300,12 @@ mod tests {
                     m5: c.m5,
                 })
                 .collect(),
-            mapq_model_identity: "test".to_owned(),
         };
         let borrowed = WireHeaderRef {
             format_version: FORMAT_VERSION,
             catalog_json: &owned_header.catalog_json,
             reference_identity: &owned_header.reference_identity,
             contigs: &owned_header.contigs,
-            mapq_model_identity: &owned_header.mapq_model_identity,
         };
         let old_bytes = postcard::to_allocvec(&owned_header).unwrap();
         assert_eq!(postcard::to_allocvec(&borrowed).unwrap(), old_bytes);
@@ -1422,24 +1328,20 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_header_version_requires_remapping() {
+    fn another_format_version_requires_remapping() {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
-        let catalog = fixture_catalog(&reference);
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let metadata = ArtifactMetadata::new(&catalog, &reference, "test", &memory).unwrap();
-        let header = WireHeader {
-            format_version: FORMAT_VERSION + 1,
-            mapq_model_identity: metadata.mapq_model_identity.clone(),
-            reference_identity: reference.reference_id().to_owned(),
-            contigs: metadata.contigs.clone(),
-            catalog_json: catalog.encode_json().unwrap(),
-        };
-        let error = ArtifactMetadata::from_wire(header, &reference)
+        let header = postcard::to_allocvec(&(FORMAT_VERSION - 1)).unwrap();
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend((header.len() as u32).to_le_bytes());
+        bytes.extend(header);
+        let path = temp.path().join("older");
+        std::fs::write(&path, bytes).unwrap();
+        let error = ArtifactReader::open(&path, &reference, &memory)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("unsupported"));
-        assert!(error.to_string().contains("remap"));
+        assert!(error.to_string().contains("map the FASTQs again"));
     }
 
     #[test]
@@ -1482,7 +1384,6 @@ mod tests {
             search: record.search,
             representative: record.representative.clone(),
             all_best: record.all_best.clone(),
-            mapq_status: record.mapq_status,
             mapq_evidence: record.mapq_evidence,
             component_confidence: record.component_confidence.clone(),
         }
@@ -1662,7 +1563,7 @@ mod tests {
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let write_and_read = |name: &str, record: &FragmentRecord| -> Result<FragmentRecord> {
             let path = temp.path().join(format!("{name}.citlali-fragments"));
-            let metadata = ArtifactMetadata::new(&catalog, &reference, "test", &memory)?;
+            let metadata = ArtifactMetadata::new(&catalog, &reference, &memory)?;
             let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory)?;
             drop(metadata);
             writer.push(record)?;
@@ -1761,7 +1662,7 @@ mod tests {
         let catalog = fixture_catalog(&reference);
         let path = temp.path().join("mapping.citlali-fragments");
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let metadata = ArtifactMetadata::new(&catalog, &reference, "test", &memory).unwrap();
+        let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
         writer.push(&fixture_record(0)).unwrap();
         writer.complete().unwrap();

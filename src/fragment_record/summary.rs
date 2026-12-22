@@ -1,17 +1,13 @@
 //! Run-level mapping summary, counts, and logical input identity tallying.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    AdapterCandidateSummary, EvidenceRole, FragmentRecord, KeyUnavailableReason,
-    MappingPolicyProvenance, MappingState, MapqStatus, MoleculeKeyDerivability,
+    EvidenceRole, FragmentRecord, KeyUnavailableReason, MappingState, MoleculeKeyDerivability,
     ObservationAnnotation, PhysicalResolution, RunSemanticCatalog, SourceCatalogEntry,
 };
 use crate::input::ReadRole;
-use crate::runtime::memory::{btree_bytes, MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingCounts {
@@ -21,8 +17,6 @@ pub struct MappingCounts {
     pub component_confidence: ComponentCounts,
     pub reads_by_role: ReadCounts,
     pub molecule_keys: MoleculeKeyCounts,
-    pub mapq_status: MapqStatusCounts,
-    pub calibrated_mapq: BTreeMap<u8, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +48,6 @@ pub struct SearchCounts {
 pub struct ComponentCounts {
     pub multi_source_fragments: u64,
     pub components: u64,
-    pub mapq_status: MapqStatusCounts,
-    pub calibrated_mapq: BTreeMap<u8, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,144 +66,11 @@ pub struct MoleculeKeyCounts {
     pub endpoint_unresolved: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MapqStatusCounts {
-    pub not_applicable: u64,
-    pub calibrated: u64,
-    pub uncalibrated: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MappingMeasurements {
-    /// Peak bytes charged to the mapper's managed MemoryBudget.
-    pub mapper_memory_budget_high_water_bytes: Option<u64>,
-    /// Present only when mapping temporary files have an instrumented peak.
-    pub temporary_disk_high_water_bytes: Option<u64>,
-    pub wall_time_ms: Option<u64>,
-    pub cpu_time_ms: Option<u64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingSummary {
     pub fragments: u64,
     pub states: [u64; 2],
     pub counts: MappingCounts,
-    pub measurements: MappingMeasurements,
-    pub policies: Vec<MappingPolicyProvenance>,
-    pub adapter: Vec<SourceAdapterSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceAdapterSummary {
-    pub source_id: u64,
-    pub effective_source: String,
-    pub candidates: Vec<AdapterCandidateSummary>,
-}
-
-impl MappingSummary {
-    pub(crate) fn owned_bytes(&self) -> usize {
-        let mut bytes = mapq_bytes(
-            self.counts.calibrated_mapq.len(),
-            self.counts.component_confidence.calibrated_mapq.len(),
-        )
-        .saturating_add(
-            self.policies
-                .capacity()
-                .saturating_mul(std::mem::size_of::<MappingPolicyProvenance>()),
-        )
-        .saturating_add(
-            self.adapter
-                .capacity()
-                .saturating_mul(std::mem::size_of::<SourceAdapterSummary>()),
-        );
-        for policies in &self.policies {
-            bytes = bytes.saturating_add(policies_owned_bytes(policies));
-        }
-        for source in &self.adapter {
-            bytes = bytes
-                .saturating_add(source.effective_source.capacity())
-                .saturating_add(
-                    source
-                        .candidates
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<AdapterCandidateSummary>()),
-                );
-            for candidate in &source.candidates {
-                bytes = bytes
-                    .saturating_add(candidate.name.capacity())
-                    .saturating_add(candidate.sequence.capacity());
-            }
-        }
-        bytes
-    }
-}
-
-fn mapq_bytes(fragment_entries: usize, component_entries: usize) -> usize {
-    btree_bytes::<u8, u64>(fragment_entries) + btree_bytes::<u8, u64>(component_entries)
-}
-
-fn policies_owned_bytes(p: &MappingPolicyProvenance) -> usize {
-    [
-        &p.fragment_interpretation,
-        &p.annotation,
-        &p.search,
-        &p.alignment,
-        &p.decision,
-        &p.validity_floor,
-        &p.mapq_policy,
-        &p.base_event_schema,
-    ]
-    .into_iter()
-    .map(|identity| identity.name.capacity())
-    .sum::<usize>()
-    .saturating_add(
-        p.calibration
-            .as_ref()
-            .map_or(0, |c| c.description.capacity()),
-    )
-}
-
-fn summary_catalog_bytes(catalog: &RunSemanticCatalog) -> usize {
-    let sources = catalog.sources();
-    let mut bytes = sources.len().saturating_mul(
-        std::mem::size_of::<MappingPolicyProvenance>()
-            + std::mem::size_of::<SourceAdapterSummary>(),
-    );
-    for source in sources {
-        bytes = bytes
-            .saturating_add(policies_owned_bytes(&source.policies))
-            .saturating_add(source.policies.fragment_interpretation.name.capacity())
-            .saturating_add(
-                source
-                    .adapter_candidates
-                    .len()
-                    .saturating_mul(std::mem::size_of::<AdapterCandidateSummary>()),
-            );
-        for candidate in &source.adapter_candidates {
-            bytes = bytes
-                .saturating_add(candidate.name.capacity())
-                .saturating_add(candidate.sequence.capacity());
-        }
-    }
-    bytes
-}
-
-pub(super) fn adapter_effective_source(source: &SourceCatalogEntry) -> &str {
-    let name = &source.policies.fragment_interpretation.name;
-    name.strip_prefix("fragment-interpretation/")
-        .unwrap_or(name)
-}
-
-fn adapter_summaries(catalog: &RunSemanticCatalog) -> Vec<SourceAdapterSummary> {
-    catalog
-        .sources()
-        .iter()
-        .map(|source| SourceAdapterSummary {
-            source_id: source.source_id,
-            effective_source: adapter_effective_source(source).to_owned(),
-            candidates: source.adapter_candidates.clone(),
-        })
-        .collect()
 }
 
 fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -288,41 +147,20 @@ fn count_state(counts: &mut [u64; 2], state: MappingState) {
 }
 
 fn add_unbounded(total: &mut u64, value: u64, field: &'static str) -> Result<(), TallyError> {
-    *total = total
-        .checked_add(value)
-        .ok_or(TallyError::Overflow(field))?;
+    *total = total.checked_add(value).ok_or(TallyError(field))?;
     Ok(())
 }
 
 #[derive(Debug)]
-pub(crate) enum TallyError {
-    Resource(MemoryError),
-    Overflow(&'static str),
-}
+pub(crate) struct TallyError(&'static str);
 
 impl std::fmt::Display for TallyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Resource(error) => error.fmt(f),
-            Self::Overflow(field) => write!(f, "mapping summary counter overflow: {field}"),
-        }
+        write!(f, "mapping summary counter overflow: {}", self.0)
     }
 }
 
-impl std::error::Error for TallyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Resource(error) => Some(error),
-            Self::Overflow(_) => None,
-        }
-    }
-}
-
-impl From<MemoryError> for TallyError {
-    fn from(error: MemoryError) -> Self {
-        Self::Resource(error)
-    }
-}
+impl std::error::Error for TallyError {}
 
 fn count_record(
     counts: &mut MappingCounts,
@@ -406,25 +244,7 @@ fn count_record(
     }
     if record.component_confidence.len() > 1 {
         counts.component_confidence.multi_source_fragments += 1;
-        for component in &record.component_confidence {
-            counts.component_confidence.components += 1;
-            match component.mapq_status {
-                MapqStatus::NotApplicable => {
-                    counts.component_confidence.mapq_status.not_applicable += 1;
-                }
-                MapqStatus::Uncalibrated => {
-                    counts.component_confidence.mapq_status.uncalibrated += 1;
-                }
-                MapqStatus::Calibrated(q) => {
-                    counts.component_confidence.mapq_status.calibrated += 1;
-                    *counts
-                        .component_confidence
-                        .calibrated_mapq
-                        .entry(q)
-                        .or_default() += 1;
-                }
-            }
-        }
+        counts.component_confidence.components += record.component_confidence.len() as u64;
     }
     for role in &source.roles {
         match role {
@@ -451,14 +271,6 @@ fn count_record(
             counts.molecule_keys.endpoint_unresolved += 1;
         }
     }
-    match record.mapq_status {
-        MapqStatus::NotApplicable => counts.mapq_status.not_applicable += 1,
-        MapqStatus::Calibrated(value) => {
-            *counts.calibrated_mapq.entry(value).or_default() += 1;
-            counts.mapq_status.calibrated += 1;
-        }
-        MapqStatus::Uncalibrated => counts.mapq_status.uncalibrated += 1,
-    }
     Ok(derivability)
 }
 
@@ -467,19 +279,17 @@ pub(crate) struct MappingTally {
     fragments: u64,
     states: [u64; 2],
     counts: MappingCounts,
-    account: MemoryAccount,
 }
 
 impl MappingTally {
-    pub(crate) fn new(memory: &MemoryBudget) -> Self {
+    pub(crate) fn new() -> Self {
         let mut input_hash = Sha256::new();
-        input_hash.update(b"CITLALI-LOGICAL-INPUT-V1\0");
+        input_hash.update(b"CITLALI-LOGICAL-INPUT\0");
         Self {
             input_hash,
             fragments: 0,
             states: [0; 2],
             counts: MappingCounts::default(),
-            account: MemoryAccount::new(memory, 0),
         }
     }
 
@@ -488,25 +298,6 @@ impl MappingTally {
         record: &FragmentRecord,
         catalog: &RunSemanticCatalog,
     ) -> Result<MoleculeKeyDerivability, TallyError> {
-        let mut fragment_entries = self.counts.calibrated_mapq.len();
-        let component_mapq = &self.counts.component_confidence.calibrated_mapq;
-        let mut component_entries = component_mapq.len();
-        if let MapqStatus::Calibrated(q) = record.mapq_status {
-            fragment_entries += usize::from(!self.counts.calibrated_mapq.contains_key(&q));
-        }
-        if record.component_confidence.len() > 1 {
-            let mut seen = [false; 256];
-            for component in &record.component_confidence {
-                if let MapqStatus::Calibrated(q) = component.mapq_status
-                    && !std::mem::replace(&mut seen[usize::from(q)], true)
-                    && !component_mapq.contains_key(&q)
-                {
-                    component_entries += 1;
-                }
-            }
-        }
-        self.account
-            .ensure(mapq_bytes(fragment_entries, component_entries))?;
         let source = catalog
             .source(record.fragment_id.source_id())
             .expect("record source is present in run catalog");
@@ -517,30 +308,15 @@ impl MappingTally {
         Ok(derivability)
     }
 
-    pub(crate) fn finish(
-        mut self,
-        catalog: &RunSemanticCatalog,
-    ) -> Result<([u8; 32], MappingSummary, MemoryCredit), MemoryError> {
-        let logical_input_identity = self.logical_input_identity();
-        self.account
-            .ensure(summary_catalog_bytes(catalog).saturating_add(self.account.accounted_bytes))?;
-        let summary = MappingSummary {
-            fragments: self.fragments,
-            states: self.states,
-            counts: self.counts,
-            measurements: MappingMeasurements::default(),
-            policies: catalog
-                .sources()
-                .iter()
-                .map(|source| source.policies.clone())
-                .collect(),
-            adapter: adapter_summaries(catalog),
-        };
-        let credit = self
-            .account
-            .split_off_bytes(self.account.accounted_bytes)
-            .expect("accounted bytes fit");
-        Ok((logical_input_identity, summary, credit))
+    pub(crate) fn finish(self) -> ([u8; 32], MappingSummary) {
+        (
+            self.logical_input_identity(),
+            MappingSummary {
+                fragments: self.fragments,
+                states: self.states,
+                counts: self.counts,
+            },
+        )
     }
 
     pub(super) fn fragments(&self) -> u64 {
@@ -646,14 +422,10 @@ mod tests {
     #[test]
     fn tally_rejects_overflowing_unbounded_wire_counters() {
         use crate::fragment_record::{
-            AnalysisMode, MappingPolicyProvenance, MoleculeGroupingPolicy, PhysicalFragmentFacts,
-            PolicyIdentity, RawInterval, RawTemplateRead, SearchDiagnostics,
+            AnalysisMode, FragmentEndIntervals, MoleculeGroupingPolicy, PhysicalFragmentFacts,
+            RawInterval, RawTemplateRead, SearchDiagnostics,
         };
 
-        let policy = || PolicyIdentity {
-            name: "test".to_owned(),
-            parameters: [0; 32],
-        };
         let catalog = RunSemanticCatalog::new(
             "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             AnalysisMode::Dna,
@@ -666,17 +438,7 @@ mod tests {
                 sample_label: None,
                 library_label: None,
                 roles: vec![EvidenceRole::R1],
-                policies: MappingPolicyProvenance {
-                    calibration: None,
-                    fragment_interpretation: policy(),
-                    annotation: policy(),
-                    search: policy(),
-                    alignment: policy(),
-                    decision: policy(),
-                    validity_floor: policy(),
-                    mapq_policy: policy(),
-                    base_event_schema: policy(),
-                },
+                end_intervals: FragmentEndIntervals::default(),
                 adapter_candidates: Vec::new(),
             }],
         )
@@ -709,25 +471,20 @@ mod tests {
                 },
                 representative: None,
                 all_best: None,
-                mapq_status: MapqStatus::NotApplicable,
                 mapq_evidence: None,
                 component_confidence: Vec::new(),
             };
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let mut tally = MappingTally::new(&memory);
+        let mut tally = MappingTally::new();
         tally.push(&make_record(0, u64::MAX, 0), &catalog).unwrap();
         let error = tally.push(&make_record(1, 1, 0), &catalog).unwrap_err();
-        assert!(matches!(
-            error,
-            TallyError::Overflow("search.seed_occurrences")
-        ));
+        assert!(matches!(error, TallyError("search.seed_occurrences")));
 
-        let mut tally = MappingTally::new(&memory);
+        let mut tally = MappingTally::new();
         tally.push(&make_record(0, 0, u64::MAX), &catalog).unwrap();
         let error = tally.push(&make_record(1, 0, 1), &catalog).unwrap_err();
         assert!(matches!(
             error,
-            TallyError::Overflow("physical.same_physical_observations")
+            TallyError("physical.same_physical_observations")
         ));
     }
 }

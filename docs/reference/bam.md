@@ -12,7 +12,7 @@ The option requires BAM output and applies to the current BAM header. Supply it 
 
 | Mapping state | Projection |
 | --- | --- |
-| Mapped without an observed tie | Deterministic representative alignment and MAPQ 1–254 |
+| Mapped without an observed tie | Deterministic representative alignment and MAPQ 1–60 |
 | Mapped with distinct equal-best | Deterministic mapped representative, MAPQ 0 and `ZT:i:1` |
 | Unmapped | Unmapped record with MAPQ 0 |
 
@@ -20,7 +20,7 @@ Reverse-strand records emit reverse-complemented SEQ and reversed QUAL as requir
 
 Each mapped record soft-clips bases outside its displayed genomic alignment, including unassigned bases at read ends and between genomic sources. A retained insertion assigned to the displayed genomic source uses an `I` operation. Both projections calculate `NM`, `MD`, and `SA` from the displayed alignments.
 
-In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. Current runs [estimate MAPQ](#estimated-mapq) from the score margin over the best competing placement. The resulting values are uncalibrated. Export can also use calibrated confidence when it is present in the artifact. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment. Tags `ZQ` and `ZK` describe the stored fragment and component confidence states.
+In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. CITLALI [estimates MAPQ](#estimated-mapq) from the score margin over the best competing placement. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment.
 
 ### Estimated MAPQ
 
@@ -67,8 +67,7 @@ CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer
 | `ZP` | Every projected record | Source provenance as `source=<source_id>` |
 | `ZD` | Every projected record | `singleton`, `resolved_group`, or `unresolved` in either analysis mode |
 | `ZM` | Every projected record | Lowercase SHA-256 digest of the complete group identity under the CITLALI domain prefix, or `unavailable` |
-| `ZQ` | Every projected record | Whole-fragment MAPQ state `not_applicable`, `calibrated`, or `uncalibrated` |
-| `ZK` | Mapped multi-source projections | Selected component and its confidence state, such as `component=0;state=uncalibrated`. The zero-based index follows the ordered selected placement. |
+| `ZK` | Mapped multi-source projections | Selected component, such as `component=0`. The zero-based index follows the ordered selected placement. |
 | `ZE` | Quantification projection when an original mate origin disappears | `component` (see [Quantification projection](#quantification-projection)) |
 | `RG` | Every projected record | Explicit read-group ID or generated `citlali-source-<source_id>` |
 
@@ -86,7 +85,7 @@ For partial overlap, R1 retains the shared sequence when R2 has a separate align
 
 Both mates keep their original sequence, read identity and orientation. An agreeing pair of observations contributes the greater Phred quality to the retained copy. A disagreement or primer-derived physical base contributes quality zero with the retained base unchanged. Aligned technical observations also receive quality zero. An extractor with a positive minimum base quality excludes those positions. Soft-clipped observations retain their original qualities. Mate coordinates, TLEN, NM, MD, SA, MC and the coordinate index describe the exported pieces. The original pair geometry and molecule grouping determine proper-pair and duplicate eligibility.
 
-The exporter preserves each raw primary component and its strand-specific 5′ alignment coordinate when that origin survives clipping. If only another piece of the same component survives, it selects that component before considering other components. If an original mate origin disappears, both mapped primaries carry `ZE:Z:component`. Their MAPQ and the MAPQ in each corresponding SA entry then refer to the component actually displayed. The paired-origin calibration target refers to the raw BAM primary pair. A placement tie retains MAPQ 0.
+The exporter preserves each raw primary component and its strand-specific 5′ alignment coordinate when that origin survives clipping. If only another piece of the same component survives, it selects that component before considering other components. If an original mate origin disappears, both mapped primaries carry `ZE:Z:component`. Their MAPQ and the MAPQ in each corresponding SA entry then refer to the component actually displayed. A placement tie retains MAPQ 0.
 
 Mapped Meth records carry Bismark-compatible `XG:Z` (genome conversion) and `XR:Z` (read conversion) from the selected component. For R1, the `(XG, XR)` values are `(CT, CT)` for OT, `(GA, CT)` for OB, `(CT, GA)` for CTOT, and `(GA, GA)` for CTOB. R2 has its mate’s XG and the opposite XR. DNA records and unmapped mates omit these fields.
 

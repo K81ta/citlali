@@ -4,7 +4,7 @@ use noodles_sam::alignment::record::Flags;
 use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::ChemistryComparison;
-use crate::fragment_record::{MappingState, MapqStatus};
+use crate::fragment_record::MappingState;
 use crate::runtime::external_sort::{SortEncoder, SortRecordCodec};
 
 use super::BamOutputError;
@@ -57,31 +57,6 @@ impl BamDuplicateState {
             Self::Singleton => "singleton",
             Self::ResolvedGroup => "resolved_group",
             Self::Unresolved => "unresolved",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum BamMapqStatus {
-    NotApplicable,
-    Calibrated,
-    Uncalibrated,
-}
-impl From<MapqStatus> for BamMapqStatus {
-    fn from(status: MapqStatus) -> Self {
-        match status {
-            MapqStatus::NotApplicable => Self::NotApplicable,
-            MapqStatus::Calibrated(_) => Self::Calibrated,
-            MapqStatus::Uncalibrated => Self::Uncalibrated,
-        }
-    }
-}
-impl BamMapqStatus {
-    pub(super) const fn tag(self) -> &'static str {
-        match self {
-            Self::NotApplicable => "not_applicable",
-            Self::Calibrated => "calibrated",
-            Self::Uncalibrated => "uncalibrated",
         }
     }
 }
@@ -167,9 +142,8 @@ pub(crate) struct BamProjectedRecord {
     pub(super) chemistry: ChemistryTag,
     pub(super) duplicate_state: BamDuplicateState,
     pub(super) molecular_observation: Option<[u8; 32]>,
-    pub(super) mapq_state: BamMapqStatus,
     pub(super) conversion: Option<ChemistryComparison>,
-    pub(super) component_confidence: Option<BamMapqStatus>,
+    pub(super) multi_source: bool,
     pub(super) equal_best: bool,
 }
 
@@ -256,8 +230,7 @@ mod tests {
             chemistry,
             duplicate_state: BamDuplicateState::Unresolved,
             molecular_observation: Some([0x43; 32]),
-            mapq_state: BamMapqStatus::NotApplicable,
-            component_confidence: None,
+            multi_source: false,
         };
 
         assert_eq!(chemistry.tag(), "unresolved=1;tuples=c2t+g2a");

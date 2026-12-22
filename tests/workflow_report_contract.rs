@@ -6,7 +6,9 @@ mod fragment_record;
 
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::AnalysisMode;
-use citlali::fragment_record::{ChemistryComparison, RunSemanticCatalog, SourceCatalogEntry};
+use citlali::fragment_record::{
+    ChemistryComparison, FragmentEndIntervals, RunSemanticCatalog, SourceCatalogEntry,
+};
 use citlali::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
 use citlali::reference::CanonicalReference;
 use citlali::runtime::memory::MemoryBudget;
@@ -27,7 +29,8 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
             .with_sample_label("<b>sample&</b>")
             .with_library_label("library<6>"),
     );
-    let mut entry = SourceCatalogEntry::from_identified_source(&source, fragment_record::policy());
+    let mut entry =
+        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
     entry.read_group = Some("archive-read-group".to_owned());
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Dna, vec![entry]).unwrap();
@@ -37,7 +40,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     let catalog =
         RunSemanticCatalog::decode_json(catalog_json.to_string().as_bytes(), 1 << 20).unwrap();
     let memory = MemoryBudget::new(16 << 20).unwrap();
-    let metadata = ArtifactMetadata::new(&catalog, &reference, "archived", &memory).unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     writer
         .push(&fragment_record::record(
@@ -47,7 +50,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
             false,
         ))
         .unwrap();
-    let (stored, _credit) = writer.complete().unwrap();
+    let stored = writer.complete().unwrap();
 
     let export_to = |output: &std::path::Path, emit| {
         cli::command(&[
@@ -74,13 +77,11 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     assert!(!export_to(&output, "bam").status.success());
     assert_eq!(fs::read(output.join("citlali.json")).unwrap(), original);
     let report: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    assert_eq!(report["format_version"], 1);
     assert_eq!(report["mode"], "dna");
     let mapping = &report["mapping_summary"];
     assert_eq!(mapping["citlali_version"], "0.1.0-test-producer");
     assert!(mapping["methylation_directionality"].is_null());
     assert_eq!(mapping["mapped"], 1);
-    assert_eq!(mapping["counts"]["calibrated_mapq"]["60"], 1);
     assert_eq!(
         mapping["sample_library"],
         serde_json::json!({
@@ -111,7 +112,6 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     }
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
     assert!(html.contains("Mapping software version</th><td>0.1.0-test-producer</td>"));
-    assert!(html.contains("Calibrated confidence: 1"));
     assert!(html.contains("Not applicable (DNA mode)."));
     assert!(html.contains("Sample label</th><td>&lt;b&gt;sample&amp;&lt;/b&gt;"));
     assert!(html.contains("Library label</th><td>library&lt;6&gt;"));

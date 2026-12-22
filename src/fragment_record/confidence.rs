@@ -1,7 +1,5 @@
 //! Mapping confidence and placement evidence stored in fragment artifacts.
 
-use super::MappingState;
-
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
 /// Allowance for competitors that a limited search may have left unexamined,
@@ -11,38 +9,6 @@ const LIMITED_SEARCH_PENALTY: i128 = 10;
 // Convert fixed-point natural-log scores to Phred units.
 pub(crate) fn margin_phred(best: i64, competing: i64) -> i128 {
     ((i128::from(best) - i128::from(competing)) * 4343) / (1000_i128 << 32)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MapqStatus {
-    NotApplicable,
-    Calibrated(u8),
-    Uncalibrated,
-}
-
-impl MapqStatus {
-    pub const fn for_mapping_state(state: MappingState) -> Self {
-        match state {
-            MappingState::Mapped => Self::Uncalibrated,
-            MappingState::Unmapped => Self::NotApplicable,
-        }
-    }
-
-    pub(crate) fn projected(
-        self,
-        evidence: Option<MapqEvidence>,
-        search: SearchDiagnostics,
-        tied: bool,
-    ) -> Option<u8> {
-        if tied {
-            return Some(0);
-        }
-        match self {
-            Self::Calibrated(q @ 1..=254) => Some(q),
-            Self::Uncalibrated => evidence.map(|evidence| evidence.estimated(search)),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -98,7 +64,10 @@ impl MapqEvidence {
 
     /// Convert a retained score margin into a conservative estimate, without
     /// claiming empirical calibration or an exhaustive search.
-    fn estimated(self, search: SearchDiagnostics) -> u8 {
+    pub(crate) fn mapq(self, search: SearchDiagnostics, tied: bool) -> u8 {
+        if tied {
+            return 0;
+        }
         let support = i128::from(self.aligned_atoms.min(self.seed_supported_atoms)).max(1);
         let margin = self
             .best_competitor_score
@@ -125,21 +94,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numeric_projection_preserves_calibration_limits_and_distinct_ties() {
+    fn mapq_follows_the_score_margin_and_search_limits() {
         const NAT: i64 = 1 << 32;
         let search = SearchDiagnostics::default();
         let mut evidence = MapqEvidence::new(100 * NAT, Some(98 * NAT));
         evidence.aligned_atoms = 60;
         evidence.seed_supported_atoms = 40;
-        let project = |status: MapqStatus, tied| status.projected(Some(evidence), search, tied);
-        assert_eq!(project(MapqStatus::Uncalibrated, false), Some(8));
-        assert_eq!(project(MapqStatus::Uncalibrated, true), Some(0));
-        assert_eq!(project(MapqStatus::Calibrated(30), false), Some(30));
-        assert_eq!(project(MapqStatus::Calibrated(255), false), None);
-        assert_eq!(
-            MapqStatus::Uncalibrated.projected(None, search, false),
-            None
-        );
+        assert_eq!(evidence.mapq(search, false), 8);
+        assert_eq!(evidence.mapq(search, true), 0);
         let repeat_search = SearchDiagnostics {
             anchor_budget_reached: true,
             unlocated_occurrences: 300,
@@ -161,22 +123,16 @@ mod tests {
                 seed_supported_atoms: support,
                 ..evidence
             };
-            MapqStatus::Uncalibrated.projected(Some(evidence), repeat_search, false)
+            evidence.mapq(repeat_search, false)
         };
         // Margins of 4, 6, 10 and 40 nats are 17, 26, 43 and 173 Phred.
-        assert_eq!(limited(Some(96 * NAT), 80), Some(17));
-        assert_eq!(limited(Some(94 * NAT), 80), Some(20));
-        assert_eq!(limited(Some(90 * NAT), 80), Some(33));
-        assert_eq!(limited(Some(60 * NAT), 80), Some(60));
-        assert_eq!(limited(Some(60 * NAT), 40), Some(40));
-        assert_eq!(limited(None, 80), Some(20));
-        assert_eq!(
-            MapqStatus::Uncalibrated.projected(Some(unresolved), repeat_search, false),
-            Some(19)
-        );
-        assert_eq!(
-            MapqStatus::Uncalibrated.projected(Some(unresolved), repeat_search, true),
-            Some(0)
-        );
+        assert_eq!(limited(Some(96 * NAT), 80), 17);
+        assert_eq!(limited(Some(94 * NAT), 80), 20);
+        assert_eq!(limited(Some(90 * NAT), 80), 33);
+        assert_eq!(limited(Some(60 * NAT), 80), 60);
+        assert_eq!(limited(Some(60 * NAT), 40), 40);
+        assert_eq!(limited(None, 80), 20);
+        assert_eq!(unresolved.mapq(repeat_search, false), 19);
+        assert_eq!(unresolved.mapq(repeat_search, true), 0);
     }
 }

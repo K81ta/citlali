@@ -20,7 +20,7 @@ flowchart LR
 
 The FASTA path is positional. An explicit output directory is required through `-o` or `--out`. Use `-i` or `--indexes` to specify a comma-separated list. Omitting it builds `dna,meth`.
 
-If mapping reports an incompatible search index, run `citlali prepare` with the original FASTA and a new output path. Pass the new directory to `citlali run` with `-r`. Keep the original reference and the executable that wrote any saved fragment artifacts until you have exported the results you need. See [artifact compatibility](../reference/compatibility.md#initial-010-versions).
+If mapping reports an incompatible search index, run `citlali prepare` with the original FASTA and a new output path. Pass the new directory to `citlali run` with `-r`. See [compatibility](../reference/compatibility.md).
 
 ## FASTA requirements
 

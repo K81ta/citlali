@@ -1,7 +1,6 @@
 //! Shared membership, policy-specific physical site evidence, and spill invariance.
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::BaseEvent;
-use citlali::fragment_record::MapqStatus;
 use citlali::fragment_record::*;
 use citlali::fragment_record::{AnalysisMode, GenomicOrientation, SegmentTransitionKind};
 use citlali::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
@@ -15,7 +14,7 @@ use std::io::Read;
 
 #[path = "support/fragment_record.rs"]
 mod fragment_record;
-use fragment_record::{policy, record};
+use fragment_record::{mapq_evidence, record};
 
 #[test]
 fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() {
@@ -29,13 +28,14 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
     let source = InputSource::single(1, temp.path().join("unused.fq")).with_sample_library(
         SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
     );
-    let mut entry = SourceCatalogEntry::from_identified_source(&source, policy());
+    let mut entry =
+        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
     entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry]).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
     let memory = MemoryBudget::new(16 << 20).unwrap();
-    let metadata = ArtifactMetadata::new(&catalog, &reference, "fixture", &memory).unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for ordinal in 0..2 * FAMILY {
         let source = if ordinal < FAMILY {
@@ -199,13 +199,14 @@ fn export_fixture_with_trace(
         SampleId::new(1),
         LibraryId::new(1),
     ));
-    let mut entry = SourceCatalogEntry::from_identified_source(&source, policy());
+    let mut entry =
+        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
     entry.molecule_grouping = grouping;
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry]).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
     let memory = MemoryBudget::new(16 << 20).unwrap();
-    let metadata = ArtifactMetadata::new(&catalog, &reference, "fixture", &memory).unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, record) in records.iter().enumerate() {
         let mut record = record.clone();
@@ -286,7 +287,7 @@ fn chimera_record_with_cuts(
     right_start: u64,
 ) -> FragmentRecord {
     let mut record = record(ordinal, chemistry, b"TT", false);
-    record.mapq_status = MapqStatus::Calibrated(7);
+    record.mapq_evidence = Some(mapq_evidence(7));
     record.r1.sequence = b"CGCCGTCGATCG".to_vec();
     record.r1.quality = vec![b'I'; 12];
     record.r1.template_intervals = vec![RawInterval { start: 0, end: 12 }];
@@ -373,17 +374,14 @@ fn chimera_record_with_cuts(
                 }],
             },
             evidence: ComponentMapqEvidence {
-                placement: citlali::fragment_record::MapqEvidence::new(12, Some(6)),
+                placement: mapq_evidence(match component {
+                    0 => 60,
+                    _ if ordinal % 2 == 0 => 1,
+                    _ => 19,
+                }),
                 preserved_competitors: 0,
                 changed_alone_competitors: 1,
                 changed_with_others_competitors: 0,
-            },
-            mapq_status: if component == 0 {
-                MapqStatus::Calibrated(60)
-            } else if ordinal % 2 == 0 {
-                MapqStatus::Calibrated(1)
-            } else {
-                MapqStatus::Calibrated(19)
             },
         });
     }
@@ -490,14 +488,15 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         ),
         ("none", MoleculeGroupingPolicy::None, 2 << 20, 16_384),
     ] {
-        let mut entry = SourceCatalogEntry::from_identified_source(&source, policy());
+        let mut entry =
+            SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
         entry.molecule_grouping = grouping;
         let catalog =
             RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry])
                 .unwrap();
         let artifact = temp.path().join(format!("{label}.citlali-fragments"));
         let memory = MemoryBudget::new(memory_bytes).unwrap();
-        let metadata = ArtifactMetadata::new(&catalog, &reference, "fixture", &memory).unwrap();
+        let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for record in &records {
             writer.push(record).unwrap();
@@ -596,13 +595,9 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             if let Some(previous) = molecule_ids.insert(ordinal, id.to_vec()) {
                 assert_eq!(previous, id);
             }
-            let zq = data.get(&Tag::new(b'Z', b'Q')).unwrap().unwrap();
-            assert!(
-                matches!(zq, noodles_sam::alignment::record::data::field::Value::String(value) if value == b"calibrated")
-            );
             let zk = data.get(&Tag::new(b'Z', b'K')).unwrap().unwrap();
             assert!(
-                matches!(zk, noodles_sam::alignment::record::data::field::Value::String(value) if value == format!("component={contig};state=calibrated").as_bytes())
+                matches!(zk, noodles_sam::alignment::record::data::field::Value::String(value) if value == format!("component={contig}").as_bytes())
             );
             let sa = data.get(&Tag::OTHER_ALIGNMENTS).unwrap().unwrap();
             let noodles_sam::alignment::record::data::field::Value::String(sa) = sa else {
@@ -657,17 +652,22 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
         ("dna", AnalysisMode::Dna, ChemistryComparison::Dna),
         ("meth", AnalysisMode::Meth, ChemistryComparison::C2T),
     ] {
-        let mut entry = SourceCatalogEntry::from_identified_source(&source, policy());
+        let mut entry =
+            SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
         entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
-        entry.policies.annotation.name = "fragment-end-intervals-v1/p=1/m=1".into();
+        entry.end_intervals = FragmentEndIntervals {
+            trim: EndLengths([1; 2]),
+            ignore: EndLengths([1; 2]),
+            ..Default::default()
+        };
         let catalog = RunSemanticCatalog::new(reference.reference_id(), mode, vec![entry]).unwrap();
         let artifact = temp.path().join(format!("{name}.citlali-fragments"));
         let memory = MemoryBudget::new(16 << 20).unwrap();
-        let metadata = ArtifactMetadata::new(&catalog, &reference, "fixture", &memory).unwrap();
+        let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for ordinal in 0..2 {
             let mut record = chimera_record(ordinal, chemistry);
-            record.component_confidence[1].mapq_status = MapqStatus::Calibrated(60);
+            record.component_confidence[1].evidence.placement = mapq_evidence(60);
             if mode == AnalysisMode::Meth {
                 record.r1.sequence[6] = b'T';
                 record.r2.as_mut().unwrap().sequence[5] = b'A';
@@ -879,8 +879,8 @@ fn none_uses_resolved_site_facts_without_grouping_endpoints_and_rejects_equal_be
     source_unresolved.all_best.as_mut().unwrap().raw_reference[0].chemistry = None;
     let mut equal_best = coordinate_record(3);
     equal_best.equal_best_distinct_identity = true;
-    equal_best.mapq_status = MapqStatus::Calibrated(0);
-    equal_best.component_confidence[0].mapq_status = MapqStatus::Calibrated(0);
+    equal_best.mapq_evidence = Some(mapq_evidence(0));
+    equal_best.component_confidence[0].evidence.placement = mapq_evidence(0);
     let (coverage, _, summary) = export_fixture(
         &[
             unresolved.clone(),
@@ -1144,8 +1144,8 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
         assert!(flags.values().all(|&duplicate| !duplicate));
     }
     let mut low_confidence = partial;
-    low_confidence.mapq_status = MapqStatus::Calibrated(19);
-    low_confidence.component_confidence[0].mapq_status = MapqStatus::Calibrated(19);
+    low_confidence.mapq_evidence = Some(mapq_evidence(19));
+    low_confidence.component_confidence[0].evidence.placement = mapq_evidence(19);
     let (coverage, _, _) =
         export_fixture(&[low_confidence], MoleculeGroupingPolicy::Coordinate, false);
     assert!(

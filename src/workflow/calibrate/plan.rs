@@ -64,19 +64,19 @@ impl Condition {
         let [t1, t2, t3, t4] = self.trim;
         let [i1, i2, i3, i4] = self.ignore;
         FragmentEndIntervals {
-            primer: EndLengths([t1, t2]),
-            primer_3p: EndLengths([t3, t4]),
-            mbias: EndLengths([i1, i2]),
-            mbias_3p: EndLengths([i3, i4]),
+            trim: EndLengths([t1, t2]),
+            trim_3p: EndLengths([t3, t4]),
+            ignore: EndLengths([i1, i2]),
+            ignore_3p: EndLengths([i3, i4]),
         }
     }
     pub(super) fn native_args(self) -> Vec<String> {
         let e = self.intervals();
         [
-            ("--trim", e.primer),
-            ("--ignore", e.mbias),
-            ("--trim-3p", e.primer_3p),
-            ("--ignore-3p", e.mbias_3p),
+            ("--trim", e.trim),
+            ("--ignore", e.ignore),
+            ("--trim-3p", e.trim_3p),
+            ("--ignore-3p", e.ignore_3p),
         ]
         .into_iter()
         .flat_map(|(flag, v)| [flag.to_owned(), v.to_string()])

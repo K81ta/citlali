@@ -6,18 +6,15 @@ use self::{
     report::{Comparison, ConditionRow, PlacementRow, Report},
 };
 use super::command::{external_sort_config, make_catalog, normalize_adapter, open_mapping};
-use super::RunSemantics;
 use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
-use crate::fragment_record::AnalysisMode;
+use crate::fragment_record::{AnalysisMode, SourceCatalogEntry};
 use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
-use crate::mapper::{
-    production::mapping_policies,
-    runtime::{run_captured_records, MapperRunContext},
-};
+use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::methylation::aggregation::{
     BismarkCoverageConfig, CoverageTarget, MolecularMethylationConsumer,
 };
 use crate::molecule::MoleculeConsumer;
+use crate::reference::CanonicalReference;
 use crate::runtime::{
     budget::resolve_memory_budget, external_sort::SpillDiskTracker, memory::MemoryBudget,
     publish::StagedDir,
@@ -87,18 +84,14 @@ fn native_args(request: &Request) -> Vec<String> {
 }
 
 fn quantify(
-    semantics: RunSemantics<'_>,
+    reference: &CanonicalReference,
+    source: &SourceCatalogEntry,
     records: &PlacementRecords,
     scratch: &Path,
     limit: usize,
     calls_path: Option<PathBuf>,
     spill: &SpillDiskTracker,
 ) -> Result<Counts, String> {
-    let RunSemantics {
-        reference,
-        catalog,
-        end_intervals: ends,
-    } = semantics;
     let memory = MemoryBudget::new(limit).map_err(|e| e.to_string())?;
     let mut coverage = BismarkCoverageConfig::cpg(
         scratch.join("counts"),
@@ -107,6 +100,7 @@ fn quantify(
     coverage.write_coverage = false;
     coverage.calibration_only = true;
     coverage.calibration_calls = calls_path;
+    let ends = source.end_intervals;
     let mut meth = MolecularMethylationConsumer::new(
         reference,
         coverage,
@@ -117,7 +111,7 @@ fn quantify(
         spill,
     )?;
     let mut groups = MoleculeConsumer::new(
-        &catalog.sources()[0],
+        source,
         external_sort_config(scratch.join("molecule-sort")),
         &memory,
         spill,
@@ -207,18 +201,17 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             ignore: [0; 4],
         }
         .intervals();
-        let policies = mapping_policies(request.mode, &[], opened.production, setting);
         let catalog = make_catalog(
             request.mode,
             &opened.reference,
             &source,
             None,
-            policies,
+            setting,
             adapters,
         )?;
         let interpreter = FragmentInterpreter::new_with_source(adapters)
-            .with_primer_lengths(setting.primer.0)
-            .with_trim_lengths_3p(setting.primer_3p.0);
+            .with_primer_lengths(setting.trim.0)
+            .with_trim_lengths_3p(setting.trim_3p.0);
         let ctx = MapperRunContext {
             interpreter,
             mode: request.mode,
@@ -229,7 +222,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             MemoryBudget::new(opened.streaming_bytes).map_err(|e| e.to_string())?;
         let mut cache = PlacementRecords::new(dir.path());
         let mut diagnostics =
-            PlacementDiagnostics::new(scratch, setting.primer.0, setting.primer_3p.0)?;
+            PlacementDiagnostics::new(scratch, setting.trim.0, setting.trim_3p.0)?;
         let start = Instant::now();
         run_captured_records(vec![source.clone()], ctx, opened.runtime, |record| {
             // Mapping preserves the raw FASTQ bytes, including unmapped mates.
@@ -247,12 +240,13 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         for &id in members {
             at[id] = j;
             let must_compare = !neighbors[id].is_empty();
+            let source = SourceCatalogEntry {
+                end_intervals: plan.conditions[id].intervals(),
+                ..catalog.sources()[0].clone()
+            };
             counts[id] = quantify(
-                RunSemantics {
-                    reference: &opened.reference,
-                    catalog: &catalog,
-                    end_intervals: plan.conditions[id].intervals(),
-                },
+                &opened.reference,
+                &source,
                 &cache,
                 dir.path(),
                 opened.with_indexes - cache.retained_bytes(),

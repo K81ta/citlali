@@ -1,7 +1,7 @@
 use citlali::fragment_record::AnalysisMode;
 use citlali::fragment_record::{
-    AdapterCandidateSummary, EvidenceRole, MappingPolicyProvenance, PolicyIdentity,
-    RunSemanticCatalog, SourceCatalogEntry,
+    AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, RunSemanticCatalog,
+    SourceCatalogEntry,
 };
 use citlali::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
 
@@ -9,29 +9,7 @@ fn source_entry() -> SourceCatalogEntry {
     let source = InputSource::single(7, "unused.fq").with_sample_library(
         SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(2)),
     );
-    SourceCatalogEntry::from_identified_source(&source, policies())
-}
-
-fn policy_identity(name: &str) -> PolicyIdentity {
-    PolicyIdentity {
-        name: name.to_owned(),
-        parameters: [3; 32],
-    }
-}
-
-fn policies() -> MappingPolicyProvenance {
-    MappingPolicyProvenance {
-        calibration: None,
-        fragment_interpretation: policy_identity("physical"),
-        annotation: policy_identity("annotation"),
-        search: policy_identity("search"),
-        alignment: policy_identity("alignment"),
-        decision: policy_identity("decision"),
-        validity_floor: policy_identity("validity-floor"),
-
-        mapq_policy: policy_identity("mapq"),
-        base_event_schema: policy_identity("base-events"),
-    }
+    SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default())
 }
 
 #[test]
@@ -40,11 +18,11 @@ fn source_catalog_roles_follow_r2_presence() {
     let se = InputSource::single(7, "r1.fq").with_sample_library(assignment.clone());
     let pe = InputSource::paired(8, "r1.fq", "r2.fq").with_sample_library(assignment);
     assert_eq!(
-        SourceCatalogEntry::from_identified_source(&se, policies()).roles,
+        SourceCatalogEntry::from_identified_source(&se, FragmentEndIntervals::default()).roles,
         vec![EvidenceRole::R1]
     );
     assert_eq!(
-        SourceCatalogEntry::from_identified_source(&pe, policies()).roles,
+        SourceCatalogEntry::from_identified_source(&pe, FragmentEndIntervals::default()).roles,
         vec![EvidenceRole::R1, EvidenceRole::R2]
     );
 }
@@ -66,7 +44,7 @@ fn catalog_handles_multiple_libraries_and_multiple_sources_per_library() {
     let reverse =
         RunSemanticCatalog::new("ref:test", AnalysisMode::Dna, vec![c, b.clone(), a.clone()])
             .unwrap();
-    assert_eq!(forward.digest(), reverse.digest());
+    assert_eq!(forward, reverse);
     assert_eq!(
         forward.source(7).unwrap().library_id,
         forward.source(8).unwrap().library_id
@@ -91,10 +69,6 @@ fn durable_catalog_requires_canonical_adapter_sequences() {
     let encoded = catalog.encode_json().unwrap();
     let decoded = RunSemanticCatalog::decode_json(&encoded, 1 << 20).unwrap();
     assert_eq!(decoded, catalog);
-    assert_eq!(
-        decoded.source(7).unwrap().policies.mapq_policy,
-        policy_identity("mapq")
-    );
     let mut data: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
     for sequence in ["ACNGT", "ACRGT", "acgt", "AC+GT", ""] {
         data["sources"][0]["adapter_candidates"][0]["sequence"] = sequence.into();

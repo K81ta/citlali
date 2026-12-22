@@ -1,24 +1,18 @@
 use citlali::fragment_record::BaseEvent;
-use citlali::fragment_record::MapqStatus;
 use citlali::fragment_record::*;
 use citlali::fragment_record::{GenomicOrientation, MappingState};
 use citlali::input::ReadRole;
 
-pub fn policy() -> MappingPolicyProvenance {
-    let identity = || PolicyIdentity {
-        name: "grouping-fixture".into(),
-        parameters: [0; 32],
-    };
-    MappingPolicyProvenance {
-        fragment_interpretation: identity(),
-        annotation: identity(),
-        search: identity(),
-        alignment: identity(),
-        decision: identity(),
-        base_event_schema: identity(),
-        validity_floor: identity(),
-        mapq_policy: identity(),
-        calibration: None,
+/// Evidence that projects to `mapq`; zero describes an equal-best tie.
+pub fn mapq_evidence(mapq: u8) -> MapqEvidence {
+    const BEST: i64 = 1 << 40;
+    let atoms = u64::from(mapq);
+    MapqEvidence {
+        equal_best_candidates: if mapq == 0 { 2 } else { 1 },
+        physical_atoms: atoms,
+        aligned_atoms: atoms,
+        seed_supported_atoms: atoms,
+        ..MapqEvidence::new(BEST, Some(if mapq == 0 { BEST } else { 0 }))
     }
 }
 
@@ -69,7 +63,7 @@ pub fn record(
             length: 12,
         }],
     };
-    let mapq_status = MapqStatus::Calibrated(if tie { 0 } else { 60 });
+    let evidence = mapq_evidence(if tie { 0 } else { 60 });
     let mut record = FragmentRecord {
         fragment_id: serde_json::from_value(
             serde_json::json!({"source_id": 1, "source_ordinal": ordinal}),
@@ -101,8 +95,7 @@ pub fn record(
             raw_reference,
             boundaries,
         }),
-        mapq_status,
-        mapq_evidence: None,
+        mapq_evidence: Some(evidence),
         component_confidence: vec![ComponentConfidence {
             assignment: ComponentAssignment {
                 chemistry: source,
@@ -116,12 +109,11 @@ pub fn record(
                 }],
             },
             evidence: ComponentMapqEvidence {
-                placement: citlali::fragment_record::MapqEvidence::new(1, None),
+                placement: evidence,
                 preserved_competitors: 0,
                 changed_alone_competitors: 0,
                 changed_with_others_competitors: 0,
             },
-            mapq_status,
         }],
     };
     if ordinal == 1 {
