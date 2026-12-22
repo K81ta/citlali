@@ -137,7 +137,7 @@ Once the fragment length is known, the bases of the other mate at the same fragm
 
 A base counts only when its position in the reference is certain enough. Normally this needs a MAPQ of at least 20: that of the fragment, or that of the relevant source in a split fragment. There are two exceptions.
 
-**Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. The source must have enough aligned, seed-supported positions and no unresolved competitor.
+**Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. A competitor is close when its margin is below 20, or below 30 after a [limited search](placement.md#limits-of-the-search). All close competitors must share the interval. The source must have enough aligned, seed-supported positions and no unresolved competitor.
 
 **Tied placements.** Fragments with equally good placements have MAPQ 0 in the BAM. With coordinate grouping, one source of such a fragment can still count when exactly one fragment end is known and all of these hold:
 
@@ -146,6 +146,14 @@ A base counts only when its position in the reference is certain enough. Normall
 - If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read.
 
 A source that is itself tied between genomic copies never counts. With `--no-dedup`, fragments tied between placements do not contribute.
+
+### CpGs that count only when methylated
+
+Another copy of a sequence can have TpG where the selected place has CpG, or CpA when the G is converted. A methylated CpG then separates the two copies, but an unmethylated one fits both. Counting such a place would find methylated molecules and miss unmethylated ones.
+
+CITLALI tests each genomic source with all its methylated CpGs read as unmethylated. If a competitor at another place would gain from this and come within the margin that MAPQ 20 requires (20, or 30 after a [limited search](placement.md#limits-of-the-search)), all CpG calls of that source are withheld.
+
+The BAM alignment, its MAPQ and the other bases of the source stay the same. If a withheld base is the first usable base at a fragment end, that end is unknown for [duplicate marking](bam.md#duplicate-marking). The fragment file stores the decision, so `export` uses the one made during mapping.
 
 ### Fragments with one known end
 

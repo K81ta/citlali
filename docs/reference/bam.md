@@ -46,12 +46,12 @@ The estimate starts from the score margin over the best competing placement, in 
 | Situation | Estimate |
 | --- | --- |
 | Complete search with a known competitor | Margin, at most 60 |
-| Search stopped at a limit, with a known competitor | Margin minus 10, at most 60. A margin of 20 or more is not reduced below 20. |
+| Search stopped at a limit, with a known competitor | Margin minus 10, at most 60 |
 | Complete search without a competitor | At most 30 |
 | Search stopped at a limit, without a competitor | At most 20 |
 | Another placement may compete but was not resolved | At most 19 |
 
-The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It is a general rule and was not fitted to a data set. A MAPQ of 20 or more is the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement).
+The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It is a general rule and was not fitted to a data set. It also applies at MAPQ 20, the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement). A single substitution at a high-quality base gives a margin of about 21.7. It can therefore reach MAPQ 20 only after a complete search. After a limited search, the margin must be at least 30.
 
 ## Duplicate marking
 

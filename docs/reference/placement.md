@@ -13,6 +13,14 @@ An apparent overlap can be wrong: a long fragment with two similar genomic copie
 
 CITLALI then checks for an adapter and can use the reference to decide between the remaining possibilities.
 
+An overlap accepted without adapter evidence is still checked after placement. CITLALI searches the mates again as separated reads if the placement of the overlap
+
+- is missing, split, gapped or clipped, not counting trimmed bases;
+- is less than 20 Phred ahead of a competitor; or
+- scores at least one substitution below a perfect match.
+
+The placements from both searches then compete under the same score. If the overlap wins, only the limits reached by its own search affect its confidence.
+
 When fragment lengths are compared, a match within a class that conversion can merge (C/T or G/A) counts half as much as a four-base match. Non-directional libraries use the average of the two orientations.
 
 ## Using both mates
@@ -29,6 +37,15 @@ CITLALI looks up short words from the reads in the index and joins compatible hi
 - Space is reserved for parts of the fragment that have no hit yet.
 - Repeated hits on the same stretch are merged to make room for other copies.
 - When the two ends are searched separately, they share one pool of candidates. A pair of hits can identify a copy even when each end alone is repetitive, so CITLALI keeps both ends of such a pair first.
+- If there are more than 96 chains of compatible hits, the leading 1,024 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits.
+
+When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
+
+- more placements compete at that place;
+- a competing place was not searched; or
+- the hit at that place was itself chosen from copies that were not all kept or examined.
+
+A source supported by such a hit has an [unresolved competitor](bam.md#estimated-mapq), so its MAPQ is at most 19.
 
 A well-supported interval can start an extra search for a shorter piece of the fragment. This search uses exact words and words with one substitution. It needs enough unexplained sequence: two sampling periods of the index in a partly explained block, or one period in a wholly unexplained block. Shorter pieces can still be placed from the first hits or by extending a nearby alignment, also across a gap.
 
@@ -47,7 +64,9 @@ At a junction, inserted bases can come from a short periodic pattern or from ano
 The search is heuristic, so a better place can be missed. It limits
 
 - the index entries examined for repetitive words;
-- the hits kept: 96 per fragment, plus 4 for unexplained ends;
+- the hits kept: 96 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
 - the competing placements kept.
 
-If a limit was reached, the [estimated MAPQ](bam.md#estimated-mapq) is lower. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.
+The search counts as limited if index entries were left unexamined or if hits were dropped at the limit of 96 or 4. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
+
+After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.
