@@ -5,8 +5,8 @@ use std::fs;
 use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::{
-    ChemistryComparison, FragmentRecord, GenomicOrientation, RawObservation, RawObservationKey,
-    SamePhysicalInvariant,
+    ChemistryComparison, EndLengths, FragmentEndIntervals, FragmentRecord, GenomicOrientation,
+    RawObservation, RawObservationKey, SamePhysicalInvariant,
 };
 use crate::input::ReadRole;
 use crate::methylation::{
@@ -133,6 +133,15 @@ pub struct ContextCallCounts {
     pub callable_sites: u64,
 }
 
+impl ContextCallCounts {
+    fn add_site(&mut self, methylated: u64, unmethylated: u64, no_call: u64) {
+        self.methylated += methylated;
+        self.unmethylated += unmethylated;
+        self.no_call += no_call;
+        self.callable_sites += u64::from(methylated != 0 || unmethylated != 0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct ContextBreakdown {
     pub cg: ContextCallCounts,
@@ -192,6 +201,8 @@ pub struct MethylationDetails {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct MethylationSettings {
     pub coverage_target: super::CoverageTarget,
+    pub ignore: EndLengths,
+    pub ignore_3p: EndLengths,
     pub end_excluded_bases: [u64; 2],
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub end_excluded_bases_3p: [u64; 2],
@@ -658,8 +669,7 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
 pub struct MolecularMethylationConsumer<'a> {
     reference: &'a CanonicalReference,
     coverage: BismarkCoverageConfig,
-    end_exclusion: [u64; 2],
-    end_exclusion_3p: [u64; 2],
+    settings: MethylationSettings,
     sorter: ExternalSorter<'a, SiteRow, EvidenceCodec>,
     metrics: MolecularMethylationMetrics,
     calibration: Option<CallRecords<'a>>,
@@ -671,8 +681,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
     pub fn new(
         reference: &'a CanonicalReference,
         coverage: BismarkCoverageConfig,
-        end_exclusion: [u64; 2],
-        end_exclusion_3p: [u64; 2],
+        ends: FragmentEndIntervals,
         external_sort: &ExternalSortConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
@@ -702,9 +711,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mbias = coverage.mbias_report.then(|| MbiasAccumulator::new(memory));
         Ok(Self {
             reference,
+            settings: MethylationSettings {
+                coverage_target: coverage.target,
+                ignore: ends.ignore,
+                ignore_3p: ends.ignore_3p,
+                end_excluded_bases: ends.methylation_exclusion(),
+                end_excluded_bases_3p: ends.methylation_exclusion_3p(),
+            },
             coverage,
-            end_exclusion,
-            end_exclusion_3p,
             sorter,
             metrics: MolecularMethylationMetrics::default(),
             calibration,
@@ -714,11 +728,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
     }
 
     pub(crate) fn settings(&self) -> MethylationSettings {
-        MethylationSettings {
-            coverage_target: self.coverage.target,
-            end_excluded_bases: self.end_exclusion,
-            end_excluded_bases_3p: self.end_exclusion_3p,
-        }
+        self.settings
     }
 
     pub(crate) fn unavailable(&mut self) {
@@ -747,7 +757,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .filter(|_| record.physical.fragment_length.is_none())
             .and_then(|end| {
                 let length = record.separated_length_lower_bound(common)?;
-                Some((length, self.end_exclusion[usize::from(end == ReadRole::R2)]))
+                Some((
+                    length,
+                    self.settings.end_excluded_bases[usize::from(end == ReadRole::R2)],
+                ))
             });
         let super::CoverageTarget::Sample(report_sample) = self.coverage.target;
         let mut mbias = self
@@ -758,7 +771,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut weights = Vec::new();
         let mut supporters = BTreeMap::<_, SupportCandidates>::new();
         let mut confidence_eligible = false;
-        let end_mask = record.end_mask(self.end_exclusion, self.end_exclusion_3p);
+        let end_mask = record.end_mask(
+            self.settings.end_excluded_bases,
+            self.settings.end_excluded_bases_3p,
+        );
         // The fragment length, for each read that reaches the far end of the fragment.
         let reached_length = ReadRole::ALL.map(|role| {
             let read = record.raw_read(role)?;
@@ -1096,7 +1112,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.pat.is_none() && self.coverage.cx_report_path.is_none() && self.sorter.is_in_memory()
     }
 
-    pub fn finish(mut self) -> Result<MolecularMethylationMetrics, String> {
+    pub fn finish(self) -> Result<MolecularMethylationMetrics, String> {
+        self.finish_with_contigs(None)
+    }
+
+    pub(crate) fn finish_with_contigs(
+        mut self,
+        contig_calls: Option<&mut [ContextBreakdown]>,
+    ) -> Result<MolecularMethylationMetrics, String> {
         let coverage = self.coverage;
         if coverage.write_coverage && coverage.path.exists() {
             return Err(format!(
@@ -1118,7 +1141,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .map_err(|error| error.to_string())?;
         let writer = CoverageWriter::create(&partial, self.reference, &coverage)
             .map_err(|error| error.to_string())?;
-        let mut reducer = Reducer::new(writer);
+        let mut reducer = Reducer::new(writer, contig_calls);
         reducer.mbias = self.mbias.take().map(|report| {
             let super::CoverageTarget::Sample(sample) = coverage.target;
             (sample, report)
@@ -1246,7 +1269,8 @@ fn observe_final_support(
     )
 }
 
-struct Reducer<'a> {
+struct Reducer<'a, 'stats> {
+    contig_calls: Option<&'stats mut [ContextBreakdown]>,
     writer: CoverageWriter<'a>,
     tile: Option<Tile>,
     counts: BTreeMap<Site, [u64; 3]>,
@@ -1259,9 +1283,13 @@ struct Reducer<'a> {
     context_calls: ContextBreakdown,
     site_depth_histogram: BTreeMap<u64, u64>,
 }
-impl<'a> Reducer<'a> {
-    fn new(writer: CoverageWriter<'a>) -> Self {
+impl<'a, 'stats> Reducer<'a, 'stats> {
+    fn new(
+        writer: CoverageWriter<'a>,
+        contig_calls: Option<&'stats mut [ContextBreakdown]>,
+    ) -> Self {
         Self {
+            contig_calls,
             writer,
             tile: None,
             counts: BTreeMap::new(),
@@ -1347,13 +1375,20 @@ impl<'a> Reducer<'a> {
         };
         // Complete calls arrive in batches within a tile. The raw
         // evidence follows in site order. Publish each site once, in order.
+        let mut contig_calls = self
+            .contig_calls
+            .as_deref_mut()
+            .map(|calls| &mut calls[tile.contig as usize]);
         for (site, [methylated, unmethylated, no_call]) in std::mem::take(&mut self.counts) {
-            let calls = self.context_calls.get_mut(site.context);
+            self.context_calls
+                .get_mut(site.context)
+                .add_site(methylated, unmethylated, no_call);
+            if let Some(calls) = contig_calls.as_deref_mut() {
+                calls
+                    .get_mut(site.context)
+                    .add_site(methylated, unmethylated, no_call);
+            }
             let depth = methylated + unmethylated;
-            calls.methylated += methylated;
-            calls.unmethylated += unmethylated;
-            calls.no_call += no_call;
-            calls.callable_sites += u64::from(depth != 0);
             self.calls += depth + no_call;
             self.no_calls += no_call;
             *self.site_depth_histogram.entry(depth).or_default() += 1;
@@ -1551,7 +1586,8 @@ mod tests {
             super::super::CoverageTarget::Sample(SampleId::new(1)),
         );
         let writer = CoverageWriter::create(&path, &reference, &config).unwrap();
-        let mut reducer = Reducer::new(writer);
+        let mut per_contig = [ContextBreakdown::default()];
+        let mut reducer = Reducer::new(writer, Some(&mut per_contig));
         // Two molecules independently contribute a completed call at the
         // same coordinate as the raw evidence below.
         let tile = Tile {
@@ -1623,6 +1659,16 @@ mod tests {
         let (writer, calls, no_calls, _, _) = reducer.into_parts();
         writer.finish().unwrap();
         assert_eq!((calls, no_calls), (7, 2));
+        let cg = per_contig[0].cg;
+        assert_eq!(
+            (
+                cg.methylated,
+                cg.unmethylated,
+                cg.no_call,
+                cg.callable_sites
+            ),
+            (3, 2, 2, 2)
+        );
         let mut decoded = String::new();
         flate2::read::GzDecoder::new(std::fs::File::open(&path).unwrap())
             .read_to_string(&mut decoded)
@@ -1666,8 +1712,7 @@ mod tests {
         let mut consumer = MolecularMethylationConsumer::new(
             &reference,
             coverage,
-            [0; 2],
-            [0; 2],
+            FragmentEndIntervals::default(),
             &sort_config,
             &memory,
             &spill_tracker,

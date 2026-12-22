@@ -17,7 +17,9 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `counts` | Physical, search, component, and identity counts |
-| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths used for mapping, each in R1,R2 order |
+| `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
+| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order |
+| `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
 | `adapter_candidates` | Adapter sequences considered for each mate |
 | `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
 
@@ -41,6 +43,12 @@ Physical counts describe the original observations and inferred geometry of each
 | `same_physical_observations` | R1/R2 pairs sampling the same physical nucleotide under a resolved fragment length |
 
 `counts.reads_by_role` reports raw read counts for `r1` and `r2`.
+
+### `fragment_lengths`
+
+`histogram` maps each observed physical length in base pairs to its number of mapped fragments. Each mapped pair with a resolved length contributes once, including duplicate pairs. Fragments with unknown physical length are excluded, not assigned length zero or estimated from genomic span (BAM TLEN). The distribution therefore describes the **resolved subset**, not the entire library.
+
+`resolved` is the sum of the histogram counts; compare it with `mapping_summary.mapped` for the denominator. `p25_bp`, `median_bp`, and `p75_bp` are the observed lengths at the 25th, 50th, and 75th percentiles by nearest rank (the lower middle length for an even-sized median). With no resolved mapped fragments the histogram is empty and all three percentiles are null. The HTML chart groups adjacent lengths into equal-width bins for display; JSON retains the count at each individual length.
 
 ### Other counts
 
@@ -73,7 +81,9 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `citlali_version` | CITLALI software version that wrote this report |
 | `methylation_settings` | Effective coverage settings when coverage ran |
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
+| `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--no-dedup` disables grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
+| `per_contig` | Mapped fragments and methylation calls by reference contig |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |
 | `mbias` | Optional cycle summaries; present when quantifying methylation unless `--no-mbias` is given |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file |
@@ -100,13 +110,23 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-`policy` is `coordinate`. `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count.
+With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. With `policy: none`, each eligible fragment forms its own group, duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
 
 ### `methylation_settings`
 
-`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The individual settings are in `mapping_summary.end_intervals`; `export` reuses them.
+`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
+
+### `per_contig`
+
+`contigs` contains one row per reference contig in reference order, including contigs without any observations. Each row has a `name`, `mapped_fragments`, and `context_calls`.
+
+A sequenced fragment counts once on the contig of its representative placement, before duplicate grouping and independent of the requested BAM projection. If the representative spans contigs, it counts only in `multi_contig_fragments`. Multiple segments on the same contig still count as one fragment. As with the mapping summary, an equal-best alignment uses its deterministic representative for this count. The contig fragment counts plus `multi_contig_fragments` equal `mapping_summary.mapped`.
+
+`context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
+
+The HTML table shows at most 40 contigs, in descending mapped fragment count, breaking ties in reference order. The complete table is in JSON.
 
 ### `methylation_details`
 
@@ -138,4 +158,4 @@ The percentages use different denominators and should not be read as estimates f
 
 ## HTML
 
-`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The search, physical-length and resource counts are only in `citlali.json`. The file is standalone and needs no network.
+`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.

@@ -7,7 +7,7 @@ use self::{
 };
 use super::command::{external_sort_config, make_catalog, normalize_adapter, open_mapping};
 use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
-use crate::fragment_record::{AnalysisMode, SourceCatalogEntry};
+use crate::fragment_record::{AnalysisMode, MoleculeGroupingPolicy, SourceCatalogEntry};
 use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::methylation::aggregation::{
@@ -109,14 +109,14 @@ fn quantify(
     let mut meth = MolecularMethylationConsumer::new(
         reference,
         coverage,
-        ends.methylation_exclusion(),
-        ends.methylation_exclusion_3p(),
+        ends,
         &external_sort_config(scratch.join("quant-sort")),
         &memory,
         spill,
     )?;
     let mut groups = MoleculeConsumer::new(
         source,
+        source.molecule_grouping,
         external_sort_config(scratch.join("molecule-sort")),
         &memory,
         spill,
@@ -213,6 +213,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             &source,
             None,
             setting,
+            MoleculeGroupingPolicy::Coordinate,
             adapters,
         )?
         .with_max_mate_gap(request.max_mate_gap);

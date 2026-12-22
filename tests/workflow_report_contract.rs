@@ -83,6 +83,12 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     assert!(mapping["methylation_directionality"].is_null());
     assert_eq!(mapping["mapped"], 1);
     assert_eq!(
+        mapping["fragment_lengths"],
+        serde_json::json!({
+            "histogram": {}, "resolved": 0, "p25_bp": null, "median_bp": null, "p75_bp": null
+        })
+    );
+    assert_eq!(
         mapping["sample_library"],
         serde_json::json!({
             "sample_id": 4,

@@ -1,11 +1,16 @@
 //! JSON and HTML views of a completed workflow.
 mod html;
 
-use crate::fragment_record::{AdapterCandidateSummary, FragmentEndIntervals, MappingCounts};
-use crate::methylation::aggregation::{MbiasData, MethylationDetails, MethylationSettings};
+use crate::fragment_record::{
+    AdapterCandidateSummary, FragmentEndIntervals, MappingCounts, MoleculeGroupingPolicy,
+};
+use crate::methylation::aggregation::{
+    ContextBreakdown, MbiasData, MethylationDetails, MethylationSettings,
+};
 use crate::molecule::MoleculeSummary;
 use crate::runtime::budget::MemoryPlan;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,10 +35,43 @@ pub struct MappingReport {
 
     pub unmapped: u64,
     pub counts: MappingCounts,
+    pub fragment_lengths: FragmentLengthReport,
     pub end_intervals: FragmentEndIntervals,
+    pub molecule_grouping: MoleculeGroupingPolicy,
     pub max_mate_gap: u64,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
+}
+
+/// Exact physical lengths of mapped fragments, before molecule grouping.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FragmentLengthReport {
+    pub histogram: BTreeMap<u64, u64>,
+    pub resolved: u64,
+    pub p25_bp: Option<u64>,
+    pub median_bp: Option<u64>,
+    pub p75_bp: Option<u64>,
+}
+
+impl From<BTreeMap<u64, u64>> for FragmentLengthReport {
+    fn from(histogram: BTreeMap<u64, u64>) -> Self {
+        let resolved: u64 = histogram.values().sum();
+        let quartile = |quarter: u128| {
+            let rank = (u128::from(resolved) * quarter).div_ceil(4) as u64;
+            let mut seen = 0;
+            histogram.iter().find_map(|(&bp, &count)| {
+                seen += count;
+                (seen >= rank).then_some(bp)
+            })
+        };
+        Self {
+            resolved,
+            p25_bp: quartile(1),
+            median_bp: quartile(2),
+            p75_bp: quartile(3),
+            histogram,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +100,19 @@ pub struct CytosineReport {
     pub sites: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PerContigReport {
+    pub contigs: Vec<ContigReport>,
+    pub multi_contig_fragments: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContigReport {
+    pub name: String,
+    pub mapped_fragments: u64,
+    pub context_calls: Option<ContextBreakdown>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ExecutionReport {
     pub invocation: &'static str,
@@ -76,6 +127,8 @@ pub struct ExecutionReport {
     pub molecule_site_calls: Option<u64>,
     pub methylation_no_calls: Option<u64>,
     pub molecule_summary: Option<MoleculeSummary>,
+    pub molecule_grouping: MoleculeGroupingPolicy,
+    pub per_contig: PerContigReport,
     pub methylation_details: Option<MethylationDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbias: Option<MbiasData>,
@@ -145,6 +198,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fragment_length_quartiles_count_fragments_not_distinct_lengths() {
+        let report = FragmentLengthReport::from(BTreeMap::from([(40, 1), (110, 2), (166, 1)]));
+        assert_eq!(report.resolved, 4);
+        assert_eq!(
+            [report.p25_bp, report.median_bp, report.p75_bp],
+            [Some(40), Some(110), Some(110)]
+        );
+    }
+
+    #[test]
     fn html_renders_typed_values_and_escapes_untrusted_metadata() {
         let report = WorkflowSummary {
             mode: "dna",
@@ -159,7 +222,9 @@ mod tests {
                 equal_best_distinct_identity: 0,
                 unmapped: 1,
                 counts: MappingCounts::default(),
+                fragment_lengths: FragmentLengthReport::default(),
                 end_intervals: FragmentEndIntervals::default(),
+                molecule_grouping: MoleculeGroupingPolicy::Coordinate,
                 max_mate_gap: 1000,
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
@@ -182,6 +247,8 @@ mod tests {
                 molecule_site_calls: None,
                 methylation_no_calls: None,
                 molecule_summary: None,
+                molecule_grouping: MoleculeGroupingPolicy::None,
+                per_contig: PerContigReport::default(),
                 methylation_details: None,
                 artifact: None,
                 bam: None,

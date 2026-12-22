@@ -1,17 +1,21 @@
 //! One-pass FragmentRecord workflow shared by normal runs and artifact export.
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
 
 use command::OutputRequest;
+use contigs::ContigTally;
+
+mod contigs;
 
 use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
 };
 use crate::fragment_record::{
     AnalysisMode, CapturedFragmentRecord, FragmentRecord, MappingSummary, MappingTally,
-    MoleculeKeyDerivability, RunSemanticCatalog,
+    MoleculeGroupingPolicy, MoleculeKeyDerivability, RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
@@ -75,6 +79,8 @@ fn coverage_config(
     coverage
 }
 struct DownstreamConsumers<'a> {
+    fragment_lengths: BTreeMap<u64, u64>,
+    contigs: ContigTally<'a>,
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
     meth: Option<MolecularMethylationConsumer<'a>>,
@@ -86,6 +92,12 @@ impl DownstreamConsumers<'_> {
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
     ) -> Result<(), String> {
+        if record.state == crate::fragment_record::MappingState::Mapped
+            && let Some(bp) = record.physical.fragment_length
+        {
+            *self.fragment_lengths.entry(bp).or_default() += 1;
+        }
+        self.contigs.record(record);
         match self.molecule.as_mut() {
             Some(molecule) => {
                 molecule.push(record, derivability, self.bam.as_mut(), self.meth.as_mut())
@@ -120,6 +132,7 @@ fn make_consumers<'a>(
             || requested.cx_report
             || requested.cpg_report
             || requested.merged_coverage);
+    let contigs = ContigTally::new(reference, meth, memory)?;
     let bam = if !requested.emit.bam() {
         None
     } else {
@@ -136,12 +149,16 @@ fn make_consumers<'a>(
     };
     let meth = if meth {
         let coverage = coverage_config(config, catalog);
-        let intervals = catalog.sources()[0].end_intervals;
+        let saved = catalog.sources()[0].end_intervals;
+        let applied = crate::fragment_record::FragmentEndIntervals {
+            ignore: requested.ignore.unwrap_or(saved.ignore),
+            ignore_3p: requested.ignore_3p.unwrap_or(saved.ignore_3p),
+            ..saved
+        };
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
-            intervals.methylation_exclusion(),
-            intervals.methylation_exclusion_3p(),
+            applied,
             &config.meth_sort,
             memory,
             spill_tracker,
@@ -150,13 +167,13 @@ fn make_consumers<'a>(
         None
     };
     let source = &catalog.sources()[0];
-    let molecule = if meth.is_some()
-        || source.molecule_grouping == crate::fragment_record::MoleculeGroupingPolicy::Coordinate
-    {
+    let policy = requested.grouping(source.molecule_grouping);
+    let molecule = if meth.is_some() || policy == MoleculeGroupingPolicy::Coordinate {
         let mut grouping_sort = config.bam_sort.clone();
         grouping_sort.temp_root = config.temp_root.join("molecule-sort");
         Some(MoleculeConsumer::new(
             source,
+            policy,
             grouping_sort,
             memory,
             spill_tracker,
@@ -165,6 +182,8 @@ fn make_consumers<'a>(
         None
     };
     Ok(DownstreamConsumers {
+        fragment_lengths: BTreeMap::new(),
+        contigs,
         molecule,
         bam,
         meth,
@@ -183,7 +202,7 @@ fn timed<T, E>(finish: impl FnOnce() -> Result<T, E>) -> Result<(T, u64), E> {
 fn finalize(
     run: Option<&RuntimeStats>,
     artifact: Option<PathBuf>,
-    mapping_summary: MappingReport,
+    mut mapping_summary: MappingReport,
     consumers: DownstreamConsumers<'_>,
     memory: &MemoryBudget,
     spill_tracker: &SpillDiskTracker,
@@ -192,10 +211,13 @@ fn finalize(
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
+        fragment_lengths,
+        mut contigs,
         molecule,
         mut bam,
         mut meth,
     } = consumers;
+    mapping_summary.fragment_lengths = fragment_lengths.into();
     let molecule_summary = if let Some(molecule) = molecule {
         Some(molecule.finish(bam.as_mut(), meth.as_mut())?)
     } else {
@@ -223,7 +245,10 @@ fn finalize(
     } else {
         None
     };
-    let finish_meth = || meth.map(|meth| timed(|| meth.finish())).transpose();
+    let finish_meth = || {
+        meth.map(|meth| timed(|| meth.finish_with_contigs(contigs.context_calls.as_deref_mut())))
+            .transpose()
+    };
     let finish_bam = || {
         bam.map(|bam| timed(|| bam.finish()))
             .transpose()
@@ -275,7 +300,11 @@ fn finalize(
         methylation_evidence_rows: meth.as_ref().map(|m| m.evidence_rows),
         molecule_site_calls: meth.as_ref().map(|m| m.molecule_site_calls),
         methylation_no_calls: meth.as_ref().map(|m| m.no_calls),
+        molecule_grouping: molecule_summary
+            .as_ref()
+            .map_or(MoleculeGroupingPolicy::None, |m| m.policy),
         molecule_summary,
+        per_contig: contigs.finish(),
         artifact,
         bam: bam_stats.as_ref().map(|bam| bam.path.clone()),
         bam_index: bam_stats.as_ref().map(|bam| bam.index_path.clone()),
@@ -371,7 +400,9 @@ impl MappingReport {
             equal_best_distinct_identity: summary.counts.equal_best_distinct_identity,
             unmapped: summary.states[1],
             counts: summary.counts,
+            fragment_lengths: Default::default(),
             end_intervals: source.end_intervals,
+            molecule_grouping: source.molecule_grouping,
             max_mate_gap: catalog.max_mate_gap(),
             adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {

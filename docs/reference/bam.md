@@ -59,7 +59,9 @@ One fragment represents each group: the one with the greatest sum of base qualit
 
 If the identity of a fragment is incomplete, for example because one end is unknown, its duplicate status is unresolved and the flag is not set. Different molecules with the same ends and junctions cannot be told apart and are grouped together.
 
-`export` groups the fragments again from the saved evidence.
+For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
+
+`export` uses the grouping policy saved by the run. To disable grouping for a new set of outputs from a coordinate-grouped run, use `export --no-dedup`. The saved artifact is unchanged.
 
 ### Chimeric fragments
 
@@ -72,7 +74,7 @@ Fragments with matching sources are ordered by the upper bounds of their cuts, t
 
 ## CITLALI-specific fields
 
-These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark.
+These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark; `YD` follows [BISCUIT](https://huishenlab.github.io/biscuit/docs/alignment/understand_bam.html).
 
 | Tag | Presence | Value |
 | --- | --- | --- |
@@ -86,13 +88,14 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |
 | `XR` | Mapped methylation records | Read conversion, `CT` or `GA` |
+| `YD` | Mapped methylation records | Bisulfite strand: `f` for `XG:Z:CT`, `r` for `XG:Z:GA` |
 | `RG` | Every record | Read-group ID from `--rg`, or `citlali-source-<source_id>` |
 
 `NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
 
 ### Conversion tags
 
-`XG` and `XR` are compatible with Bismark and describe the displayed alignment. DNA records and unmapped records do not have them.
+In both BAM projections, `XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags.
 
 | Strand | R1 `XG` | R1 `XR` | R2 `XG` | R2 `XR` |
 | --- | --- | --- | --- | --- |

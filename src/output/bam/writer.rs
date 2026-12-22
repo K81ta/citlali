@@ -460,6 +460,10 @@ fn projected_data(
             SamValue::from(if ct { "CT" } else { "GA" }),
         ));
         fields.push((
+            Tag::new(b'Y', b'D'),
+            SamValue::from(if ct { "f" } else { "r" }),
+        ));
+        fields.push((
             Tag::new(b'X', b'R'),
             SamValue::from(if ct != reverse { "CT" } else { "GA" }),
         ));

@@ -1,9 +1,10 @@
 //! The HTML report: a summary, the figures a user checks, and the output files.
 //! Everything else is in the JSON report.
-use super::{escape_html, WorkflowSummary};
-use crate::fragment_record::MoleculeKeyCounts;
+use super::{escape_html, PerContigReport, WorkflowSummary};
+use crate::fragment_record::{MoleculeGroupingPolicy, MoleculeKeyCounts};
 use crate::methylation::aggregation::{MbiasData, RawCycleEvidence};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -74,6 +75,68 @@ fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
         html.push_str("</tr>");
     }
     html.push_str("</tbody></table></div>");
+}
+
+fn per_contig(html: &mut String, report: &PerContigReport) {
+    const ROW_LIMIT: usize = 40;
+    let Some(first) = report.contigs.first() else {
+        return;
+    };
+    let quantify = first.context_calls.is_some();
+    let mut ranks = BinaryHeap::with_capacity(ROW_LIMIT);
+    for (id, row) in report.contigs.iter().enumerate() {
+        let rank = (Reverse(row.mapped_fragments), id);
+        if ranks.len() < ROW_LIMIT {
+            ranks.push(rank);
+        } else if let Some(mut worst) = ranks.peek_mut()
+            && rank < *worst
+        {
+            *worst = rank;
+        }
+    }
+    html.push_str("<h2>Per-contig summary</h2><section class=\"card contigs\">");
+    put!(
+        html,
+        "<p class=\"soft\">Showing {} of {} contigs, ranked by mapped fragments. <a href=\"citlali.json\">All counts in JSON</a>.</p>",
+        count(ranks.len() as u64),
+        count(report.contigs.len() as u64),
+    );
+    if report.multi_contig_fragments != 0 {
+        put!(
+            html,
+            "<p class=\"soft\">Fragments mapped across more than one contig (not assigned to individual rows): {}.</p>",
+            count(report.multi_contig_fragments),
+        );
+    }
+    let rows: Vec<_> = ranks
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, id)| {
+            let row = &report.contigs[id];
+            let mut cells = vec![escape_html(&row.name), count(row.mapped_fragments)];
+            if let Some(calls) = row.context_calls {
+                for calls in [calls.cg, calls.chg, calls.chh] {
+                    let m = calls.methylated;
+                    let u = calls.unmethylated;
+                    cells.push(format!(
+                        "{} ({}/{})",
+                        percent(m, m + u, 2),
+                        count(m),
+                        count(u)
+                    ));
+                }
+            }
+            cells
+        })
+        .collect();
+    let headings = ["Contig", "Mapped fragments", "CG", "CHG", "CHH"];
+    number_table(html, &headings[..if quantify { 5 } else { 2 }], &rows);
+    html.push_str(if quantify {
+        "<p class=\"soft note\">Cells show the methylated fraction (methylated/unmethylated molecule calls).</p>"
+    } else {
+        "<p class=\"soft note\">Methylation counts are not available because quantification did not run.</p>"
+    });
+    html.push_str("</section>");
 }
 
 fn legend(html: &mut String, items: &[(&str, &str)]) {
@@ -155,6 +218,20 @@ fn histogram(
     for (&key, &value) in counts.range(1..) {
         columns[key.min(last) as usize - 1] += value;
     }
+    draw_columns(html, columns, title, x_title, unit, |key| {
+        (key, key, key == last && largest > last)
+    });
+}
+
+fn draw_columns(
+    html: &mut String,
+    columns: Vec<u64>,
+    title: &str,
+    x_title: &str,
+    unit: &str,
+    bounds: impl Fn(u64) -> (u64, u64, bool),
+) {
+    let last = columns.len() as u64;
     let plot = 140.0;
     let top = round_up(columns.iter().copied().max().unwrap_or(0).max(2));
     let ticks = [0, top / 2, top].map(|tick| (tick as f64 / top as f64, short_count(tick)));
@@ -164,8 +241,13 @@ fn histogram(
     let every = round_up(last.div_ceil(12));
     for (key, value) in (1..=last).zip(columns) {
         let middle = LEFT + step * (key as f64 - 0.5);
-        let pooled = key == last && largest > last;
-        let label = format!("{key}{}", if pooled { "+" } else { "" });
+        let (low, high, pooled) = bounds(key);
+        let tick = format!("{low}{}", if pooled { "+" } else { "" });
+        let label = if high > low {
+            format!("{low}–{high}")
+        } else {
+            tick.clone()
+        };
         if value > 0 {
             let height = (plot * value as f64 / top as f64).max(1.5);
             let radius = height.min(width / 2.0).min(4.0);
@@ -196,7 +278,7 @@ fn histogram(
             _ => key == 1 || key.is_multiple_of(every),
         };
         if labelled || pooled {
-            x_label(html, middle, plot, &label);
+            x_label(html, middle, plot, &tick);
         }
     }
     html.push_str("</svg>");
@@ -542,6 +624,39 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     }
     html.push_str("</div>");
 
+    let lengths = &mapping.fragment_lengths;
+    html.push_str("<h2>Physical fragment length</h2><section class=\"card\">");
+    if let Some(median) = lengths.median_bp {
+        put!(
+            &mut html,
+            "<p>{} of {} mapped fragments have a resolved physical length. Median: {} bp.</p>",
+            count(lengths.resolved),
+            count(mapping.mapped),
+            count(median)
+        );
+        let largest = *lengths.histogram.last_key_value().unwrap().0;
+        // Unlike depth or family size, a whole size distribution can lie above 100 bp.
+        let width = round_up(largest.div_ceil(60));
+        let mut columns = vec![0_u64; (largest / width + 1) as usize];
+        for (&bp, &n) in &lengths.histogram {
+            columns[(bp / width) as usize] += n;
+        }
+        draw_columns(
+            &mut html,
+            columns,
+            "Mapped fragments by physical length",
+            "Physical fragment length (bp)",
+            "fragments",
+            |i| {
+                let low = (i - 1) * width;
+                (low, low.saturating_add(width - 1), false)
+            },
+        );
+    } else {
+        html.push_str("<p>No mapped fragments have a resolved physical length.</p>");
+    }
+    html.push_str("</section>");
+
     if let Some(details) = details {
         html.push_str("<h2>Methylation</h2><div class=\"two\"><section class=\"card\"><h3>By context</h3><p class=\"soft\">Each molecule counts once at a cytosine.</p>");
         let contexts = &details.context_calls;
@@ -592,6 +707,8 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             });
         mbias(&mut html, data, five, three);
     }
+
+    per_contig(&mut html, &run.per_contig);
 
     html.push_str("<h2>Files</h2><section class=\"card\">");
     let artifact = run.artifact.as_deref();
@@ -680,16 +797,56 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         format!("{} bp", mapping.max_mate_gap),
     );
     let ends = &mapping.end_intervals;
+    let export = run.invocation == "export";
     for (label, lengths, applies) in [
         ("Trimmed at the read start (5′)", ends.trim, true),
         ("Trimmed at the read end (3′)", ends.trim_3p, true),
-        ("Ignored at the read start (5′)", ends.ignore, methylation),
-        ("Ignored at the read end (3′)", ends.ignore_3p, methylation),
+        (
+            if export {
+                "Original ignore at the read start (5′)"
+            } else {
+                "Ignored at the read start (5′)"
+            },
+            ends.ignore,
+            methylation,
+        ),
+        (
+            if export {
+                "Original ignore at the read end (3′)"
+            } else {
+                "Ignored at the read end (3′)"
+            },
+            ends.ignore_3p,
+            methylation,
+        ),
     ] {
         if applies {
             let [r1, r2] = lengths.0;
             add(label, format!("R1 {r1}, R2 {r2} bases"));
         }
+    }
+    if export && let Some(settings) = run.methylation_settings {
+        for (label, lengths) in [
+            ("Applied ignore at the read start (5′)", settings.ignore),
+            ("Applied ignore at the read end (3′)", settings.ignore_3p),
+        ] {
+            let [r1, r2] = lengths.0;
+            add(label, format!("R1 {r1}, R2 {r2} bases"));
+        }
+    }
+    let grouping_name = |policy| match policy {
+        MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
+        MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
+    };
+    add(
+        "Duplicate grouping",
+        grouping_name(run.molecule_grouping).to_owned(),
+    );
+    if mapping.molecule_grouping != run.molecule_grouping {
+        add(
+            "Original duplicate grouping",
+            grouping_name(mapping.molecule_grouping).to_owned(),
+        );
     }
     if let Some(workers) = run.mapping_workers {
         add("Mapping threads", workers.to_string());
@@ -720,6 +877,30 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contig_table_is_bounded_and_breaks_ties_in_reference_order() {
+        let contigs = (0..41)
+            .map(|id| super::super::ContigReport {
+                name: format!("scaffold-{id}"),
+                mapped_fragments: u64::from(id == 40),
+                context_calls: None,
+            })
+            .collect();
+        let mut html = String::new();
+        per_contig(
+            &mut html,
+            &PerContigReport {
+                contigs,
+                multi_contig_fragments: 3,
+            },
+        );
+        assert!(html.contains("Showing 40 of 41 contigs"));
+        assert!(html.find("scaffold-40<").unwrap() < html.find("scaffold-0<").unwrap());
+        assert!(html.contains("scaffold-38<"));
+        assert!(!html.contains("scaffold-39<"));
+        assert!(!html.contains(">CHG<"));
+    }
 
     #[test]
     fn counts_stay_readable_at_any_size() {

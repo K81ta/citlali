@@ -43,16 +43,32 @@ impl OutputSet {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutputRequest {
     pub emit: OutputSet,
+    pub ignore: Option<EndLengths>,
+    pub ignore_3p: Option<EndLengths>,
     pub require_methylation: bool,
     pub pat: bool,
     pub cx_report: bool,
     pub cpg_report: bool,
     pub merged_coverage: bool,
     pub mbias_report: bool,
+    pub no_dedup: bool,
 }
 
 impl OutputRequest {
+    pub(crate) fn grouping(self, original: MoleculeGroupingPolicy) -> MoleculeGroupingPolicy {
+        if self.no_dedup {
+            MoleculeGroupingPolicy::None
+        } else {
+            original
+        }
+    }
+
     pub(crate) fn validate(self, mode: AnalysisMode) -> Result<(), String> {
+        if mode == AnalysisMode::Dna && (self.ignore.is_some() || self.ignore_3p.is_some()) {
+            return Err(
+                "--ignore and --ignore-3p require a methylation fragment artifact".to_owned(),
+            );
+        }
         if mode == AnalysisMode::Dna
             && (self.require_methylation
                 || self.emit == OutputSet::Coverage
@@ -227,11 +243,12 @@ pub(super) fn make_catalog(
     source: &crate::input::IdentifiedInputSource,
     read_group: Option<String>,
     end_intervals: FragmentEndIntervals,
+    molecule_grouping: MoleculeGroupingPolicy,
     adapters: AdapterCandidateSource<'_>,
 ) -> Result<RunSemanticCatalog, String> {
     let mut entry = SourceCatalogEntry::from_identified_source(source, end_intervals);
     entry.read_group = read_group;
-    entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
+    entry.molecule_grouping = molecule_grouping;
     for role in ReadRole::ALL {
         adapters.for_each_candidate(role, |name, sequence| {
             entry.adapter_candidates.push(AdapterCandidateSummary {
@@ -293,6 +310,7 @@ fn execute_run_inner(
         &source,
         request.read_group,
         end_intervals,
+        request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
         adapters,
     )?
     .with_max_mate_gap(request.max_mate_gap);
