@@ -1,30 +1,43 @@
 # BAM & Tags
 
-When BAM output is selected, `run` and `export` project coordinate-sorted BAM from finalized fragment records. The standard projection is `alignments.bam` with a BAI or CSI index chosen for the reference.
+`run` and `export` write a coordinate-sorted `alignments.bam` with a BAI or CSI index, chosen for the reference. For external base-counting tools, `export` can write the [quantification projection](#quantification-projection) instead.
 
-The `@PG` entry records the CITLALI version that wrote the BAM. The [mapping summary](reports.md#mapping_summary) records the version that mapped the fragments.
+## Header
 
-Use `--platform` on `run dna`, `run meth`, or `export` to set the read group's `PL` field. Supply the sequencing technology, for example `--platform ILLUMINA` for Illumina reads. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). Some validators, including [HTSJDK's SamFileValidator](https://github.com/samtools/htsjdk/blob/master/src/main/java/htsjdk/samtools/SamFileValidator.java#L640-L648), require this field.
+The `@PG` line records the CITLALI version (`VN`) and the command (`CL`) that wrote the BAM. `CL` contains the paths from the command line, so check it before you share a BAM publicly. It is also the only difference between BAM files written by equivalent commands. The version that mapped the fragments is in the [mapping summary](reports.md#mapping_summary).
 
-The option requires BAM output and applies to the current BAM header. Supply it again on export to reproduce that header.
+`--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. Some validators, including [HTSJDK's SamFileValidator](https://github.com/samtools/htsjdk/blob/master/src/main/java/htsjdk/samtools/SamFileValidator.java#L640-L648), require it. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
 
 ## Placement projection
 
-| Mapping state | Projection |
+| Fragment | Records |
 | --- | --- |
-| Mapped without an observed tie | Deterministic representative alignment and MAPQ 1–60 |
-| Mapped with distinct equal-best | Deterministic mapped representative, MAPQ 0 and `ZT:i:1` |
-| Unmapped | Unmapped record with MAPQ 0 |
+| Mapped, no tie seen | One representative alignment, MAPQ 1–60 |
+| Mapped, several equally good placements | One representative alignment, MAPQ 0 and `ZT:i:1` |
+| Unmapped | Unmapped records, MAPQ 0 |
 
-When only one mate is mapped, the unmapped mate takes the reference name and position of its mate's primary alignment, as the SAM specification recommends. Sorting keeps the two together and a region query returns both. When neither mate is mapped, both records have no position and come last in the file.
+The choice of the representative is deterministic: the same input gives the same alignment.
 
-Reverse-strand records emit reverse-complemented SEQ and reversed QUAL as required by SAM. Additional mapped pieces from one read are supplementary and connected with `SA`. The BAM contains the deterministic representative of any equal-best placements.
+- **Reverse strand:** SEQ is reverse-complemented and QUAL is reversed, as SAM requires.
+- **Split reads:** additional pieces of a read are supplementary alignments, connected with `SA`.
+- **Soft clips:** bases outside the displayed alignment are soft-clipped. This includes unassigned bases at read ends and between genomic sources.
+- **Insertions:** an insertion assigned to the displayed source uses an `I` operation.
+- **One mate mapped:** the unmapped mate takes the reference name and position of its mate's primary alignment, as the SAM specification recommends. A region query returns both.
+- **No mate mapped:** both records have no position and come last in the file.
 
-Each mapped record soft-clips bases outside its displayed genomic alignment, including unassigned bases at read ends and between genomic sources. A retained insertion assigned to the displayed genomic source uses an `I` operation. Both projections calculate `NM`, `MD`, and `SA` from the displayed alignments.
+A mate without any base aligned to a reference position is written unmapped with its original sequence and qualities, even when the other mate is mapped. Inserted bases have no reference position and give no methylation evidence.
 
-In the standard projection, each mate's primary alignment carries the whole-fragment MAPQ. Supplementary alignments carry MAPQ for their selected genomic source. CITLALI [estimates MAPQ](#estimated-mapq) from the score margin over the best competing placement. Distinct equal-best fragments receive MAPQ 0 for every alignment. Each `SA` entry carries the MAPQ of the referenced alignment.
+### Pair fields
+
+Mate coordinates and flags come from the representative alignment.
+
+- **Proper pair** requires one genomic source, one mapped piece per mate, and the expected mate order for the orientation.
+- **TLEN** spans the outer coordinates of the two primary alignments when they are on the same contig, also for split fragments. The leftmost mate is positive and the other is negative. If both start at the same position, R1 is positive.
+- **TLEN is zero** for pairs on different contigs, for a missing primary mate, and for supplementary records.
 
 ### Estimated MAPQ
+
+A primary alignment carries the MAPQ of the whole fragment. A supplementary alignment carries the MAPQ of its own genomic source. Each `SA` entry gives the MAPQ of the alignment it refers to. If placements tie, every alignment has MAPQ 0.
 
 The estimate starts from the score margin over the best competing placement, in Phred units. It cannot exceed the number of aligned, seed-supported positions, or the following maximum:
 
@@ -36,63 +49,90 @@ The estimate starts from the score margin over the best competing placement, in 
 | Search stopped at a limit, without a competitor | At most 20 |
 | Another placement may compete but was not resolved | At most 19 |
 
-The reduction of 10 allows for a competitor that a [limited search](placement.md) did not examine. It is a general rule and was not fitted to a data set. A MAPQ of 20 or more is the [threshold for CpG counting](methylation.md).
-
-For paired input, mate coordinates and flags derive from the finalized representative alignment. The proper-pair flag requires one genomic source, one mapped piece per mate, and expected mate order for the source orientation. TLEN spans the outer reference coordinates of the two primary mates on the same contig, including split projections. The leftmost primary has positive TLEN and its mate has negative TLEN. For equal starts, R1 has positive TLEN. Intercontig pairs, missing primary mates, and supplementary records have TLEN zero.
-
-`NM` and `MD` describe literal differences against the canonical reference, including methylation-equivalent C/T or G/A differences.
+The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It is a general rule and was not fitted to a data set. A MAPQ of 20 or more is the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement).
 
 ## Duplicate marking
 
-DNA and WGBS runs group fragments by their template 5′ endpoints, orientations and WGBS chemistry, independently of MAPQ. The endpoints must agree across the best placements. Export recomputes groups from the saved fragment evidence using the stored grouping policy.
+DNA and WGBS fragments are duplicates when they have the same template 5′ ends, orientations and, for WGBS, conversion strand. MAPQ plays no role. If a fragment has several best placements, the ends must agree in all of them.
 
-For chimeras, the genomic sources must agree in fragment order. At each junction, CITLALI compares the correspondence between the read and reference on both sides.
+One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
-- When a mate spans the junction, the cut can fall anywhere between the nearest aligned bases. All members of a group must share at least one possible cut at each observed junction. A shift that preserves the read-to-reference correspondence can therefore leave the group unchanged.
-- When neither mate spans the junction, both reference boundaries facing the junction must agree exactly.
+If the identity of a fragment is incomplete, for example because one end is unknown, its duplicate status is unresolved and the flag is not set. Different molecules with the same ends and junctions cannot be told apart and are grouped together.
 
-Within a set of matching sources and correspondences, CITLALI orders candidates by the upper bounds of the cuts, then by the lower bounds, in fragment order. It groups compatible candidates in that order. With multiple observed junctions it checks the remaining candidates before closing a group, even if an intervening candidate belongs to a different group. Distinct molecules with indistinguishable endpoints and junctions can still be grouped together.
+`export` groups the fragments again from the saved evidence.
 
-The representative has the greatest summed eligible template Phred evidence, with the lowest fragment ordinal resolving ties. Other members receive the duplicate flag on all records, including supplementary alignments. A fragment without a complete identity has unresolved duplicate status and its duplicate flag is clear.
+### Chimeric fragments
 
-For artifacts with grouping set to `none`, export leaves duplicate status unresolved. Eligible individual WGBS fragments contribute methylation coverage. For complete coordinate groups, the selected BAM representative also supplies the group's native methylation evidence. [Molecular counting rules](methylation.md)
+The genomic sources must agree, in fragment order. Each junction is then compared.
+
+- **A mate spans the junction:** the cut can lie anywhere between the nearest aligned bases. All members of a group must share at least one possible cut at each such junction. A shift that keeps the same base-to-reference matches can therefore leave the group unchanged.
+- **No mate spans the junction:** both reference boundaries that face the junction must agree exactly.
+
+Fragments with matching sources are ordered by the upper bounds of their cuts, then by the lower bounds, in fragment order. Compatible fragments are grouped in that order. With several observed junctions, all remaining candidates are checked before a group closes, even if a fragment in between belongs to another group.
 
 ## CITLALI-specific fields
 
-CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer (`i`) tie flag `ZT`. `RG` is a standard SAM tag used by CITLALI. `XG` and `XR` follow Bismark.
+These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark.
 
-| Tag | Presence | Current value |
+| Tag | Presence | Value |
 | --- | --- | --- |
-| `ZC` | Every projected record | Mapping state `mapped` or `unmapped` |
-| `ZT` | Every projected record | `1` for distinct equal-best identities, otherwise `0` |
-| `ZY` | Every projected record | Chemistry summary such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The chemistry list uses `+` between resolved values, or `none` when empty. |
-| `ZP` | Every projected record | Source provenance as `source=<source_id>` |
-| `ZD` | Every projected record | `singleton`, `resolved_group`, or `unresolved` in either analysis mode |
-| `ZM` | Every projected record | Lowercase SHA-256 digest of the complete group identity under the CITLALI domain prefix, or `unavailable` |
-| `ZK` | Mapped multi-source projections | Selected component, such as `component=0`. The zero-based index follows the ordered selected placement. |
-| `ZE` | Quantification projection when an original mate origin disappears | `component` (see [Quantification projection](#quantification-projection)) |
-| `XG` | Mapped methylation records | Genome conversion `CT` or `GA` (see [Conversion tags](#conversion-tags)) |
-| `XR` | Mapped methylation records | Read conversion `CT` or `GA` |
-| `RG` | Every projected record | Explicit read-group ID or generated `citlali-source-<source_id>` |
+| `ZC` | Every record | `mapped` or `unmapped` |
+| `ZT` | Every record | `1` if different placements tie, otherwise `0` |
+| `ZY` | Every record | Conversion summary, such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The list joins resolved values with `+`, or is `none`. |
+| `ZP` | Every record | Input source, as `source=<source_id>` |
+| `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
+| `ZM` | Every record | Lowercase SHA-256 digest of the complete group identity, or `unavailable` |
+| `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
+| `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
+| `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |
+| `XR` | Mapped methylation records | Read conversion, `CT` or `GA` |
+| `RG` | Every record | Read-group ID from `--rg`, or `citlali-source-<source_id>` |
 
-`NM`, `MD`, `SA`, and `MC` are emitted when applicable with their standard SAM meanings. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
-
-The `@PG` header line records the CITLALI version (`VN`) and the command that wrote the file (`CL`). `CL` contains the paths given on the command line, so check it before sharing a BAM file publicly. It is also the only difference between BAM files written by equivalent commands.
-
-A query-only mate is emitted unmapped with its raw SEQ/QUAL, even when the fragment has a mapped anchor in the other mate. Query-only insertions create no mapped position, reference correspondence or methylation evidence. The molecule key remains unavailable when the required physical endpoint is not established.
+`NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
 
 ### Conversion tags
 
-In both projections, mapped methylation records carry Bismark-compatible `XG:Z` (genome conversion) and `XR:Z` (read conversion) from the displayed component. For R1, the `(XG, XR)` values are `(CT, CT)` for OT, `(GA, CT)` for OB, `(CT, GA)` for CTOT, and `(GA, GA)` for CTOB. R2 has its mate’s XG and the opposite XR. DNA records and unmapped records omit these fields.
+`XG` and `XR` are compatible with Bismark and describe the displayed alignment. DNA records and unmapped records do not have them.
+
+| Strand | R1 `XG` | R1 `XR` | R2 `XG` | R2 `XR` |
+| --- | --- | --- | --- | --- |
+| OT | `CT` | `CT` | `CT` | `GA` |
+| OB | `GA` | `CT` | `GA` | `GA` |
+| CTOT | `CT` | `GA` | `CT` | `CT` |
+| CTOB | `GA` | `GA` | `GA` | `CT` |
+
+Neither projection has the per-read `XM` string that the Bismark methylation extractor needs. For molecular counts, use CITLALI's [methylation outputs](methylation.md).
 
 ## Quantification projection
 
-`citlali export --projection quantification` writes `quantification.bam` and its coordinate index when BAM output is selected. A shared aligned physical nucleotide is represented in one mate's CIGAR. The representative fragment correspondence identifies the paired observations of a shared nucleotide, including insertions.
+`citlali export --projection quantification` writes `quantification.bam` and its index. Each base that both mates cover is aligned in only one of them, so an external tool does not count it twice.
 
-For partial overlap, R1 retains the shared sequence when R2 has a separate aligned 5′ end. If only R1 has a separate aligned 5′ end, R2 retains the overlap. When both 5′ ends lie in the overlap, the preferred cut is the midpoint of the shared aligned span in R1 coordinates. For both partial and complete overlaps, the exporter moves the cut as little as possible to keep insertions and deletions with both aligned flanks in one mate. If the 5′ endpoints preclude retaining every indel in one mate, it selects the cut that retains the most complete indels. Each mate retains its 5′ part and soft-clips the redundant 3′ part. If the only aligned physical base is shared, R1 retains it and R2 is emitted unmapped. A deletion contributes to the CIGAR when the retained piece spans its flanks.
+### Which mate keeps the overlap
 
-Both mates keep their original sequence, read identity and orientation. An agreeing pair of observations contributes the greater Phred quality to the retained copy. A disagreement contributes quality zero with the retained base unchanged. Aligned technical observations also receive quality zero. An extractor with a positive minimum base quality excludes those positions. Soft-clipped observations retain their original qualities. Mate coordinates, TLEN, NM, MD, SA, MC and the coordinate index describe the exported pieces. The original pair geometry and molecule grouping determine proper-pair and duplicate eligibility.
+Each mate keeps its 5′ part, and the redundant 3′ part is soft-clipped.
 
-The exporter preserves each raw primary component and its strand-specific 5′ alignment coordinate when that origin survives clipping. If only another piece of the same component survives, it selects that component before considering other components. If an original mate origin disappears, both mapped primaries carry `ZE:Z:component`. Their MAPQ and the MAPQ in each corresponding SA entry then refer to the component actually displayed. A placement tie retains MAPQ 0.
+| Overlap | Kept by |
+| --- | --- |
+| R2 has a separate aligned 5′ end | R1 |
+| Only R1 has a separate aligned 5′ end | R2 |
+| Both 5′ ends lie in the overlap | Split at the midpoint of the shared aligned span, in R1 coordinates |
+| The only aligned base is shared | R1; R2 is written unmapped |
 
-Both BAM projections omit the per-read `XM` methylation string required by the Bismark methylation extractor. For molecular counts, use CITLALI’s [CpG coverage](methylation.md) from `run meth` or `export --emit coverage`.
+The cut moves as little as possible to keep each insertion or deletion, with both aligned flanks, in one mate. If that is impossible for all of them, the cut keeps the most complete ones. A deletion is in the CIGAR when the kept piece spans both flanks. Shared inserted bases are treated like other shared bases.
+
+### Base qualities
+
+Both mates keep their original sequence, name and orientation.
+
+- **The mates agree:** the kept base has the higher of the two qualities.
+- **The mates disagree:** the kept base is unchanged and has quality zero.
+- **Aligned technical bases** have quality zero.
+- **Soft-clipped bases** keep their original qualities.
+
+Set a positive minimum base quality in the external tool to skip the bases with quality zero.
+
+### MAPQ and primary pieces
+
+Coordinates, TLEN, `NM`, `MD`, `SA`, `MC` and the index describe the clipped alignments. The proper-pair flag also requires that the original pair was proper. Duplicate flags are the same as in the standard BAM.
+
+A mate keeps its original primary source and 5′ alignment coordinate when they survive clipping. If only another piece of the same source survives, that piece becomes primary. Other sources come last. If a mate loses its original primary piece, both mapped primaries carry `ZE:Z:component`. Their MAPQ, also in `SA`, then refers to the genomic source that is displayed. Ties keep MAPQ 0.

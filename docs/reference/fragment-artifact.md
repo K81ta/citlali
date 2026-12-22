@@ -6,7 +6,7 @@
 
 | Layer | Contents |
 | --- | --- |
-| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, molecule-grouping policy, trim and ignore lengths, adapter candidates, run metadata |
+| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, trim and ignore lengths, adapter candidates, run metadata |
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
 | Final summary | Logical input identity, fragment/placement counts, whole-artifact integrity |
 
@@ -27,8 +27,6 @@ Export applies the saved trim and ignore lengths to the original fragment interv
 | Trailer | 32-bit little-endian length, postcard summary of at most 1 MiB, then a 32-bit little-endian CRC32 of the encoded summary |
 | Whole-stream integrity | SHA-256 over the header and blocks as stored |
 
-The writer finishes and syncs the artifact in the temporary working directory after input EOF. The mapping command publishes it with the other requested outputs and reports. [Publication and scratch storage](../guide/results.md#temporary-storage-and-publication)
-
 ## Decoder contract
 
 A complete decode validates the following properties.
@@ -42,15 +40,11 @@ A complete decode validates the following properties.
 
 A consumer must reach the completed trailer for full artifact validation.
 
-Writing and reading account for the stored and decoded blocks and the compression or decompression workspace in the managed memory budget. Export also budgets header, trailer, and decoded-record storage. An insufficient budget produces a resource error.
-
-`citlali export` requires the matching prepared reference, decodes records sequentially, reuses the stored mapping summary, and never rewrites the source artifact.
-
 Boundary facts identify the contig, orientation, and immediate `reference_before` and `reference_after` edges for a physical base, possibly shared by both mates. Edges are in canonical reference order. Each edge is independently common across optimal paths, and facing edges across a deletion stay separate.
 
-Downstream processing derives molecule keys and group identifiers from the saved correspondence, template boundaries, and grouping policy. Coordinate grouping uses those facts independently of MAPQ.
+Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
 
-The header starts with a format number. `citlali export` reads only the format of its own release; see [Compatibility](compatibility.md).
+The header starts with a format number. `citlali export` reads only the current format; see [Compatibility](compatibility.md).
 
 ## Placement and confidence
 
@@ -58,4 +52,4 @@ The summary `states` array is ordered `[Mapped, Unmapped]`. Every record has sea
 
 Each genomic source stores its contig, orientation, assigned reference span, chemistry, and raw R1/R2 intervals. Separated mate pieces can belong to the same genomic source. Evidence for an unassigned or query-only base retains its raw observation without a genomic coordinate.
 
-Confidence evidence records the selected score, best retained distinct competitor score when available, whether missing or unresolved competitors limit confidence, and counts of retained competitors, ties, and physical, aligned, or seed-supported positions. Component evidence tracks the highest retained score that changes each source assignment and can record a shared reference interval supported by nearby competitors. These counts cover the retained placements from the heuristic search. A distinct equal-best tie keeps a mapped representative with MAPQ 0. A source preserved by the tied placements can supply [partial methylation evidence](methylation.md). Export applies the current molecular counting rules to the saved placements. [Placement search](../guide/run.md#how-citlali-places-a-fragment) · [BAM projection](bam.md#placement-projection)
+Confidence evidence records the selected score, best retained distinct competitor score when available, whether missing or unresolved competitors limit confidence, and counts of retained competitors, ties, and physical, aligned, or seed-supported positions. Component evidence tracks the highest retained score that changes each source assignment and can record a shared reference interval supported by nearby competitors. These counts cover the retained placements from the heuristic search. A distinct equal-best tie keeps a mapped representative with MAPQ 0. A source preserved by the tied placements can supply [methylation evidence](methylation.md#confidence-of-the-placement). Export applies the current molecular counting rules to the saved placements. [Placement search](placement.md) · [BAM projection](bam.md#placement-projection)

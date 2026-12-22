@@ -34,10 +34,6 @@ Bias at the start of R2, common after end repair, is therefore removed with `--i
 
 The ordinary BAM preserves the original reads. Bases withheld from placement can still have aligned coordinates inferred from the rest of the fragment. To inspect the calls after end masking, use the [molecular coverage table](../reference/methylation.md), not a pileup of every base in the standard BAM. To compare candidate settings, use [`calibrate meth`](calibrate.md).
 
-## How CITLALI places a fragment
-
-For the physical interpretation of mate overlap, separated reads, split placement and confidence, see [fragment placement](../reference/placement.md). The [output guide](results.md) explains why fragment counts, BAM records and molecular calls differ.
-
 ## Command output and exit status
 
 Normal execution leaves stdout empty. Status, warnings and errors go to stderr. When `run`, `export` or `calibrate meth` finishes, it names every file it wrote, the HTML report first. Help and version go to stdout. Exit status 0 is success; 2 indicates command-line usage and 1 indicates an input, runtime, resource or output failure. See [troubleshooting](../troubleshooting.md).

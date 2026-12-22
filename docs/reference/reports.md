@@ -100,7 +100,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-`policy` is `coordinate` or `none`. With coordinate grouping, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. With policy `none`, each eligible fragment counts as its own unit, `duplicates` is zero, and `class_size_histogram` is null.
+`policy` is `coordinate`. `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count.
 
 ### `methylation_settings`
 
@@ -115,8 +115,6 @@ The settings are null when coverage processing is skipped. When coverage runs an
 `site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. `chemistry_evidence` counts accepted raw C2T/G2A methylated and unmethylated observations before duplicate selection. `raw_cycle_evidence` indexes accepted raw observations by 1-based sequencing cycle **after** end exclusions, but before molecule-site reduction. Its definition is unchanged by `--no-mbias`. Each R1 and R2 array has CG, CHG, and CHH entries with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` counts.
 
 `whole_confidence_rejected_fragments` and `component_confidence_rejected_fragments` partition confidence-only exclusions by fragment topology. Structural ineligibility is accounted separately by `unavailable_molecule_keys`.
-
-`methylation_details` is null when the command skips coverage processing.
 
 When `pat` is selected, `execution_summary.pat` records the pattern and index paths and SHA-256 digests, the number of contributing molecules, the number of distinct pattern rows, and `overlong` (molecules omitted because the CpG span exceeds the PAT limit). Otherwise the field is absent.
 
@@ -134,9 +132,9 @@ The report includes M-bias when quantifying methylation unless `--no-mbias` is g
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
 - `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
 
-The combined `--trim` plus `--ignore` for each end is in `methylation_settings.end_excluded_bases`. Both 5′ and 3′ exclusions apply to either mate observing the same fragment interval.
+The combined exclusion lengths are in [`methylation_settings`](#methylation_settings). Once the fragment length is known, an exclusion in one mate also applies to the other mate at the same fragment positions.
 
-The percentages use different denominators and should not be read as estimates from the same set of observations. Neither stage requests or applies automatic trimming. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
+The percentages use different denominators and should not be read as estimates from the same set of observations. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 
 ## HTML
 

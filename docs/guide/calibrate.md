@@ -6,7 +6,7 @@ Use `citlali calibrate meth` before mapping a large library when choosing how mu
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
 ```
 
-The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The four ends specify physical fragment intervals, just as in [run](run.md); overlapping copies do not provide an independent second observation.
+The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The settings work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of a read, and 3′ lengths count back from its last base before any adapter. Once the fragment length is known, the other mate is excluded at the same positions.
 
 The original input is read through at most the first 1,024 pairs, in order. Increase `--pairs` for more observations, including at rare read-through ends, or reduce it for a shorter run. The per-position counts show exactly what each input prefix contributed. To focus on R2 3′ while leaving the other ends fixed:
 
@@ -21,7 +21,7 @@ name	trim	ignore	trim-3p	ignore-3p
 joint	5,5	5,5	0,10	0,0
 ```
 
-A single value means the same length in R1 and R2; a comma-separated pair means R1,R2. An empty setting field inherits that option from the command line. A joint case is run directly; separate single-end curves are never added together. Before mapping, the command prints the actual numbers of unique placements and quantifications. Use `-t`, `-m`, and `-T` to specify threads, memory and temporary storage. One placement cache is retained at a time, spilling to temporary storage when needed for the memory budget.
+A single value means the same length in R1 and R2; a comma-separated pair means R1,R2. An empty setting field inherits that option from the command line. A joint case is run directly; separate single-end curves are never added together. Before mapping, the command prints the actual numbers of unique placements and quantifications. Use `-t`, `-m`, and `-T` to specify threads, memory and temporary storage.
 
 ## Reading the results
 

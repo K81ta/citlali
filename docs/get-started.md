@@ -58,7 +58,7 @@ Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs*
 | File in `results/sample/` | What you can do with it |
 | --- | --- |
 | `alignments.bam` and its `.bai` or `.csi` index | Load the same assembly and open the BAM in a genome browser. Keep its index beside the BAM. Inspect the two mates, alignments and duplicate flags. |
-| `methylation.cov.gz` | Open as gzip-compressed tabular text. Each row gives a called CpG cytosine coordinate; the last two columns count methylated and unmethylated **molecules**, not reads. [Coverage columns and coordinates](reference/methylation.md#six-column-layout) |
+| `methylation.cov.gz` | Open as gzip-compressed tabular text. Each row gives a called CpG cytosine coordinate; the last two columns count methylated and unmethylated **molecules**, not reads. [Coverage columns and coordinates](reference/methylation.md#cpg-coverage) |
 | `citlali.json` | Read the same sample metrics programmatically or [compare samples with MultiQC](guide/results.md#compare-samples-in-multiqc). |
 | `mapping.citlali-fragments` | Keep this file and the prepared reference to [export other formats](guide/results.md#export) later without reading FASTQ or remapping. |
 

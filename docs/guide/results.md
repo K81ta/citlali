@@ -2,40 +2,43 @@
 
 ## Output directory
 
-Start with the HTML report for the sample, the BAM for individual alignments, and the CpG table for methylated and unmethylated **molecules**. One paired fragment can produce multiple BAM records; a read overlap or PCR copy is not an extra independent molecule. A successful `run dna`, `run meth`, or `export` publishes its selected outputs and both reports together.
+Start with the HTML report for the sample, the BAM for individual alignments, and the CpG table for methylated and unmethylated **molecules**. One paired fragment can produce several BAM records. A read overlap or a PCR copy is not an extra molecule.
 
-| File | Role |
+Every run and export writes both reports:
+
+| File | Content |
 | --- | --- |
-| `alignments.bam` | Coordinate-sorted standard alignment projection when BAM is selected |
-| `alignments.bam.bai` or `alignments.bam.csi` | Coordinate index selected for the prepared reference |
-| `mapping.citlali-fragments` | Saved mapping result (written by default by `run` unless `--no-fragments` is given) |
-| `methylation.cov.gz` | Molecular CpG coverage when selected for WGBS |
-| `methylation.merged_CpG.cov.gz` | CpG coverage summed over both strands, when `merged-coverage` is selected |
-| `methylation.pat.gz` and `methylation.pat.gz.csi` | Molecular CpG patterns and Tabix index, when `pat` is selected |
-| `methylation.CX_report.txt.gz` | Covered CG, CHG and CHH cytosines, when `cx-report` is selected |
-| `methylation.CpG_report.txt.gz` | Every reference CpG on both strands in Bismark's cytosine report layout, when `cpg-report` is selected |
-| `citlali.json` | Machine-readable mapping and invocation summaries |
-| `citlali.html` | Self-contained browser report |
+| `citlali.html` | Report for the browser, in one file |
+| `citlali.json` | [The same results and more](../reference/reports.md) for programs |
 
-Without an explicit selection, DNA writes indexed BAM and methylation writes indexed BAM and CpG coverage. Use `-e` / `--emit` to select exactly which analysis products to write. DNA workflows accept only `bam`. Use `-e merged-coverage` for [CpG coverage merged across strands](../reference/methylation.md#optional-strand-merged-coverage), or `-e coverage,merged-coverage` for both forms. `-e coverage,pat` writes only CpG coverage and [indexed molecular patterns](../reference/methylation.md#optional-molecular-cpg-patterns), in addition to the reports and any saved run artifact. `-e cpg-report` writes the [genome-wide CpG report](../reference/methylation.md#optional-genome-wide-cpg-report), and `-e cx-report` the [CX report](../reference/methylation.md#optional-cx-report) of covered cytosines in all contexts.
+`run` also saves `mapping.citlali-fragments`, the mapping result that `export` reads. Use `--no-fragments` to omit it.
 
-Methylation reports include M-bias by default whenever methylation is quantified. Use `--no-mbias` to omit the profiles without changing the calls. A BAM-only selection does not run methylation quantification.
+Select the other outputs with `-e` / `--emit`, separated by commas. A selection replaces the default.
+
+| `--emit` | File | Content |
+| --- | --- | --- |
+| `bam` (default) | `alignments.bam` and its `.bai` or `.csi` index | [Coordinate-sorted alignments](../reference/bam.md) |
+| `coverage` (default for methylation) | `methylation.cov.gz` | [CpG counts](../reference/methylation.md#cpg-coverage), one row per strand |
+| `merged-coverage` | `methylation.merged_CpG.cov.gz` | [CpG counts](../reference/methylation.md#strand-merged-coverage) summed over both strands |
+| `cpg-report` | `methylation.CpG_report.txt.gz` | [Every reference CpG](../reference/methylation.md#cpg-report) on both strands, in Bismark's layout |
+| `cx-report` | `methylation.CX_report.txt.gz` | [Covered CG, CHG and CHH cytosines](../reference/methylation.md#cx-report), in Bismark's layout |
+| `pat` | `methylation.pat.gz` and `methylation.pat.gz.csi` | [CpG patterns of single molecules](../reference/methylation.md#molecular-cpg-patterns) |
+
+For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA runs accept only `bam`. The reports include [M-bias](../reference/methylation.md#m-bias) whenever methylation is counted; a BAM-only selection does not count it.
 
 ## Export
 
-Use `citlali export` with a completed fragment artifact saved by either mapping command. Export uses the saved placement, confidence evidence, annotations, and grouping policy. Keep the artifact and matching prepared reference together if you intend to export later.
+`citlali export` writes outputs from a saved `mapping.citlali-fragments` without mapping again. It needs the same prepared reference, so keep both if you want to export later.
 
 ```bash
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/sample-export
 ```
 
-`-r` or `--ref` selects the matching prepared reference. The completed fragment artifact is positional, and `-o` or `--out` selects a new output directory.
+The output directory must be new. Export does not need the FASTQs or the search indexes. It uses the placements and the end settings of the original run. To change `--trim` or `--ignore`, map the FASTQs again.
 
-The example reuses the [directional WGBS run](../get-started.md). Export checks the reference identity and contig dictionary and regenerates outputs without FASTQ or search indexes. To change trim or ignore, rerun the FASTQs; export uses the end settings stored with the original mapping. It reuses the mapping summary from the artifact and records the current invocation's downstream measurements. The report names the supplied artifact as input.
+Export cannot read fragment files written by CITLALI 0.2.0 or earlier. See [compatibility](../reference/compatibility.md).
 
-For exact formats, see [Fragment Artifact](../reference/fragment-artifact.md), [BAM & Tags](../reference/bam.md), [Methylation Coverage](../reference/methylation.md), and [JSON Report](../reference/reports.md).
-
-Use `--projection quantification` to export `quantification.bam` and its index for external base-counting tools. Supply `--platform` when the sequencing technology is known and the consumer requires read-group platform metadata. Both options require BAM output. See the [quantification projection](../reference/bam.md#quantification-projection).
+Use `--projection quantification` to export `quantification.bam` and its index for external base-counting tools. It requires BAM output. See the [quantification projection](../reference/bam.md#quantification-projection).
 
 ## Export molecular patterns
 
@@ -45,7 +48,7 @@ To get molecule-level CpG patterns instead of a per-site table, request PAT on t
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -e pat -o results/sample-patterns
 ```
 
-This writes `methylation.pat.gz` (BGZF) and `methylation.pat.gz.csi`. Use [wgbstools with a matching reference dictionary](../reference/methylation.md#using-pat-with-wgbstools) on a supported assembly. The PAT encodes global CpG ordinals: both tools need the same contigs, in the same order, not just a genome with a similar name.
+To read the file, [set up wgbstools with the same reference](../reference/methylation.md#using-pat-with-wgbstools).
 
 ## Compare samples in MultiQC
 
@@ -75,16 +78,22 @@ to add other metrics from the [CITLALI JSON report](../reference/reports.md).
 
 ## Temporary storage and publication
 
-`run` and `export` build their outputs in a temporary working directory beside the requested output path. External sorting uses a separate scratch directory. By default it is also beside the output path. Use `--tmp` to place the scratch directory under an existing directory.
+`run` and `export` build their outputs in a temporary directory beside the output path. Sorting uses a second temporary directory, also beside the output path. Use `--tmp` to place this one under another existing directory.
 
-After the selected outputs and reports are complete, CITLALI publishes the result directory with a single atomic rename to a path that must be new. If a command fails before publication, fix the error and rerun the command. A process killed during execution can leave temporary files behind.
+The output path must be new. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again. A process that was killed can leave temporary files behind.
 
 ## Memory budget
 
 Use a machine with **at least 16 GB of installed RAM**. The application budget (`-m` / `--mem`) is not the amount printed on the computer: allow room for the operating system and other jobs. On a dedicated machine start with automatic sizing.
 
-`prepare`, `run` and `export` use the same rule for automatic sizing. CITLALI detects physical memory. On Linux it also considers the process's soft address-space limit and the cgroup memory limit, including limits imposed by parent cgroups. It uses the smallest detected limit and leaves one quarter of it, up to 4 GiB, for other memory use. For example, a 16 GiB limit gives a 12 GiB budget. If detection is unavailable, the budget defaults to 12 GiB.
+`prepare`, `run` and `export` use the same rule for automatic sizing. CITLALI takes the smallest of these limits:
 
-Set `--mem` to give an explicit budget, especially when sharing a machine with other jobs. CITLALI does not subtract headroom from an explicit budget. The budget covers the loaded reference data and managed working storage for the selected stages, including external sorting. Process memory measurements can also include executable code, allocator overhead and cached pages.
+- the physical memory;
+- on Linux, the soft address-space limit of the process;
+- on Linux, the cgroup memory limit, including the limits of parent cgroups.
 
-During mapping, CITLALI reserves space for the reference, search indexes, worker stacks and bounded queues. The output stages can use the remaining working memory to hold records for sorting. When mapping ends, CITLALI closes the search indexes and makes the space reserved for them and the mapping workers available to the output stages. Export needs only the canonical reference. Larger budgets can reduce temporary file traffic in both commands. Changing the budget or worker count leaves placements and molecular counts unchanged.
+It leaves one quarter of that limit, up to 4 GiB, for other use. For example, a 16 GiB limit gives a 12 GiB budget. If no limit is detected, the budget is 12 GiB.
+
+Set `--mem` when you share a machine with other jobs. CITLALI uses this value as it is. The budget covers the reference and the working memory, including sorting. The memory measured for the process can be higher, because it also includes program code, allocator overhead and cached pages.
+
+A larger budget can reduce temporary file traffic. The budget and the number of threads do not change placements or molecular counts.

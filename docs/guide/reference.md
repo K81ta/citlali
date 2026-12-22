@@ -1,24 +1,16 @@
 # Reference Preparation
 
-`citlali prepare` creates canonical reference data plus the coordinate indexes selected for DNA and/or methylation.
-
-```mermaid
-flowchart LR
-    accTitle: Reference preparation
-    accDescr: FASTA supplies canonical reference data and DNA/C2T/G2A coordinate indexes with one canonical identity.
-    fasta["FASTA"] --> canonical["Canonical reference"]
-    canonical --> indexes["DNA / C2T / G2A<br/>coordinate indexes"]
-```
+`citlali prepare` builds the reference directory that `run` and `export` read. It holds the sequence and the search indexes for DNA, methylation or both. Prepare it once for each assembly.
 
 ## Prepare a reference
 
-| Command | Components |
+| Command | Contents |
 | --- | --- |
-| `citlali prepare reference.fa.gz -o ref/reference` | Canonical sequence and DNA, C2T, and G2A indexes for both workflows |
-| `citlali prepare reference.fa.gz -o ref/reference --indexes dna` | Canonical + DNA only |
-| `citlali prepare reference.fa.gz -o ref/reference --indexes meth` | Canonical + C2T/G2A only |
+| `citlali prepare reference.fa.gz -o ref/reference` | Sequence and the DNA, C2T and G2A indexes, for both workflows |
+| `citlali prepare reference.fa.gz -o ref/reference --indexes dna` | Sequence and the DNA index |
+| `citlali prepare reference.fa.gz -o ref/reference --indexes meth` | Sequence and the C2T and G2A indexes |
 
-The FASTA path is positional. An explicit output directory is required through `-o` or `--out`. Use `-i` or `--indexes` to specify a comma-separated list. Omitting it builds `dna,meth`.
+The output directory must be new. A completed reference is never replaced.
 
 If mapping reports an incompatible search index, run `citlali prepare` with the original FASTA and a new output path. Pass the new directory to `citlali run` with `-r`. See [compatibility](../reference/compatibility.md).
 
@@ -32,32 +24,9 @@ If mapping reports an incompatible search index, run `citlali prepare` with the 
 
 | Option | Controls |
 | --- | --- |
-| `--mem SIZE` | Construction memory budget, including the canonical reference, indexes being built together, and worker stacks |
-| `--threads N` | CPU ceiling, subject to available CPUs and memory |
+| `--mem SIZE` | Memory budget. Without it, the [automatic budget](results.md#memory-budget) is used. |
+| `--threads N` | Maximum number of CPU threads |
 
-When `--mem` is omitted, preparation uses the same [automatic memory budget](results.md#memory-budget) as mapping and export.
+If the budget is too small for the largest selected index, preparation reports an error. Memory and threads do not change the result.
 
-Construction uses the largest selected index's worst-case size to determine its memory floor. If the budget is below that floor, preparation reports an error. When the budget and worker count allow it, construction builds multiple indexes together. The completed components and their checksums are independent of the memory budget and worker count.
-
-## Construction and retry
-
-```mermaid
-flowchart TD
-    accTitle: Fresh reference preparation
-    accDescr: Each invocation builds a temporary artifact, writes the final manifest after the requested search components finish, and publishes the directory atomically without replacing an existing target.
-    start["prepare"] --> temp["Unique temporary artifact in output parent"]
-    temp --> canonical["One FASTA stream -> canonical files"]
-    canonical --> build["Build selected coordinate indexes within the resource budget"]
-    build --> manifest["Write final manifest once"]
-    manifest --> publish["Atomic no-replace publication"]
-```
-
-??? info "Retry rules"
-    An unsuccessful invocation cleans up its temporary artifact. A retry starts again from the FASTA. Memory and thread settings may change on the retry.
-
-    One preparation owns a target at a time. Later invocations use the same sibling lock file. A process killed during preparation can leave its temporary directory behind.
-
-!!! warning "Completed targets are immutable"
-    Publication never replaces an existing file, directory, or symlink at the requested output path. For a different completed reference, choose another output path or remove an obsolete completed artifact explicitly.
-
-Mapping opens the canonical reference and the indexes for the selected analysis mode. Export opens the canonical reference and checks its identity and contig dictionary against the saved fragment artifact. [Prepared reference format](../reference/reference-artifact.md)
+If preparation fails, run it again from the FASTA. See [temporary storage](results.md#temporary-storage-and-publication) and the [reference format](../reference/reference-artifact.md).
