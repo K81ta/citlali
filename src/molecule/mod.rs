@@ -147,6 +147,12 @@ impl<'a> MoleculeConsumer<'a> {
                     && !record.equal_best_distinct_identity
                 {
                     let evidence = meth.prepare(record, self.sample, self.library, None)?;
+                    meth.compare_complete_member(
+                        &record.global_ordinal.to_be_bytes(),
+                        record.global_ordinal,
+                        &[],
+                        Some(&evidence),
+                    )?;
                     meth.push_group(evidence, record.global_ordinal)?;
                     self.eligible_fragments += 1;
                 } else {

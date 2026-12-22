@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use super::{PlacementRow, Report, AXES};
+use crate::fragment_record::MoleculeGroupingPolicy;
 
 const BLUE: &str = "#10658c";
 const ORANGE: &str = "#a64723";
@@ -282,9 +283,14 @@ pub(super) fn comparison(r: &Report) -> String {
         h,
         "B. Placement and molecular quantification",
         &format!(
-            "{} input {}. Gains, losses and moves are measured against the same series at trim=0.",
+            "{} input {}. Gains, losses and moves are measured against the same series at trim=0.{}",
             r.actual_pairs,
-            r.units()
+            r.units(),
+            if r.molecule_grouping == MoleculeGroupingPolicy::None {
+                " Duplicate grouping off."
+            } else {
+                ""
+            }
         ),
     );
     for (row, &axis) in axes.iter().enumerate() {

@@ -8,6 +8,7 @@ use super::calls::CallDifference;
 use super::diagnostics::{DiagnosticCounts, PlacementDelta};
 use super::plan::Condition;
 use super::Counts;
+use crate::fragment_record::MoleculeGroupingPolicy;
 use crate::report::escape_html as escape;
 
 mod figures;
@@ -17,6 +18,7 @@ const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 
 pub(super) struct Report {
     pub paired: bool,
+    pub molecule_grouping: MoleculeGroupingPolicy,
     pub reference: String,
     pub requested_pairs: u64,
     pub actual_pairs: u64,
@@ -144,6 +146,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             ),
             ("unique_placements", r.placements.len().to_string()),
             ("unique_conditions", r.conditions.len().to_string()),
+            ("molecule_grouping", text_json(&r.molecule_grouping)),
         ] {
             writeln!(w, "{key}\t{value}")?;
         }
@@ -321,8 +324,12 @@ fn write_html(
     let mut w = file(root, "calibrate.html")?;
     let units = r.units();
     let unit = if r.paired { "pair" } else { "read" };
+    let grouping_label = match r.molecule_grouping {
+        MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
+        MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
+    };
     w.write_all(include_bytes!("report/head.html"))?;
-    writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} {} FASTQ records ({} requested) · {} distinct placements · {} quantified settings.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,if r.paired {"paired"} else {"single-end"},r.requested_pairs,r.placements.len(),r.conditions.len())?;
+    writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} {} FASTQ records ({} requested) · {} distinct placements · {} quantified settings · duplicate grouping: {}.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,if r.paired {"paired"} else {"single-end"},r.requested_pairs,r.placements.len(),r.conditions.len(),grouping_label)?;
     writeln!(
         w,
         "<p>{} FASTQ prefix identifier: <code>{}</code></p>",
@@ -361,7 +368,11 @@ fn write_html(
             )?;
         }
     }
-    writeln!(w,"<h2>Placement and quantification</h2>{comparison}<h3>Measured settings</h3><p>Counts are molecule–CpG calls after grouping. Sites count distinct callable CpGs. A blank percentage means M+U = 0.</p><label>Filter by case, ID or setting <input id=\"filter\" type=\"search\"></label><div class=\"scroll\"><table id=\"settings\"><thead><tr><th>Setting</th><th>Names</th><th>Placement</th><th>Trim 5′/3′</th><th>Ignore 5′/3′</th><th>Mapped {units}</th><th>M</th><th>U</th><th>NoCall</th><th>CpG sites</th><th>M (%)</th><th>Production arguments (JSON argv)</th></tr></thead><tbody>")?;
+    let settings_note = match r.molecule_grouping {
+        MoleculeGroupingPolicy::Coordinate => "Counts are molecule–CpG calls after grouping. Sites count distinct callable CpGs. A blank percentage means M+U = 0.",
+        MoleculeGroupingPolicy::None => "Counts are fragment–CpG calls without duplicate grouping (overlapping mates still contribute one call per fragment). Sites count distinct callable CpGs. A blank percentage means M+U = 0.",
+    };
+    writeln!(w,"<h2>Placement and quantification</h2>{comparison}<h3>Measured settings</h3><p>{settings_note}</p><label>Filter by case, ID or setting <input id=\"filter\" type=\"search\"></label><div class=\"scroll\"><table id=\"settings\"><thead><tr><th>Setting</th><th>Names</th><th>Placement</th><th>Trim 5′/3′</th><th>Ignore 5′/3′</th><th>Mapped {units}</th><th>M</th><th>U</th><th>NoCall</th><th>CpG sites</th><th>M (%)</th><th>Production arguments (JSON argv)</th></tr></thead><tbody>")?;
     for (i, c) in r.conditions.iter().enumerate() {
         let n = &c.counts;
         writeln!(
@@ -437,7 +448,15 @@ fn write_html(
         }
         writeln!(w, "</tbody></table></template>")?;
     }
-    write!(w,"<h3>Matched-input comparisons</h3><p>For each measured comparison: {unit} placement changes; molecule calls at matching group/locus identities; unmatched and partial groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>.</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
+    let comparisons_note = match r.molecule_grouping {
+        MoleculeGroupingPolicy::Coordinate => format!(
+            "For each measured comparison: {unit} placement changes; molecule calls at matching group/locus identities; unmatched and partial groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
+        ),
+        MoleculeGroupingPolicy::None => format!(
+            "For each measured comparison: {unit} placement changes; fragment calls at matching fragment/locus identities without duplicate grouping (overlapping mates still contribute one call per fragment); unmatched fragments separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
+        ),
+    };
+    write!(w,"<h3>Matched-input comparisons</h3><p>{comparisons_note}</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
     for c in &r.comparisons {
         let p = c.placement.as_ref();
         let d = &c.molecular;
@@ -535,8 +554,9 @@ mod tests {
                 ..Default::default()
             },
         };
-        let r = Report {
+        let mut r = Report {
             paired: true,
+            molecule_grouping: MoleculeGroupingPolicy::Coordinate,
             reference: "ref&test".into(),
             requested_pairs: 4,
             actual_pairs: 3,
@@ -598,15 +618,34 @@ mod tests {
             values[head.iter().position(|n| *n == "delta_m").unwrap()],
             "2"
         );
+        let meta = read("calibrate-metadata.tsv");
+        assert!(meta.contains("molecule_grouping\t\"coordinate\"\n"));
         let html = read("calibrate.html");
+        assert!(html.contains("duplicate grouping: By fragment coordinates."));
+        assert!(html.contains("Counts are molecule–CpG calls after grouping."));
         assert!(!html.contains("</script><test>"));
         assert!(html.contains("&lt;/script&gt;&lt;test&gt;"));
         assert!(html.contains(&read("calibrate-diagnostic.svg")));
         let comparison = read("calibrate-comparison.svg");
         assert!(html.contains(&comparison));
+        assert!(!comparison.contains("Duplicate grouping off."));
         assert!(comparison.contains("ignore 0: 25.00%"));
         assert!(comparison.contains("ignore 0: 75.00%"));
         assert!(!html.contains("NaN"));
         assert_eq!(percent(0, 0), "");
+
+        r.molecule_grouping = MoleculeGroupingPolicy::None;
+        let off_dir = tempfile::tempdir().unwrap();
+        write(off_dir.path(), &r).unwrap();
+        let read_off = |name| fs::read_to_string(off_dir.path().join(name)).unwrap();
+        assert!(read_off("calibrate-metadata.tsv").contains("molecule_grouping\t\"none\"\n"));
+        let html_off = read_off("calibrate.html");
+        assert!(html_off.contains("duplicate grouping: Off (fragments counted separately)."));
+        assert!(html_off.contains("Counts are fragment–CpG calls without duplicate grouping"));
+        assert!(html_off.contains(
+            "fragment calls at matching fragment/locus identities without duplicate grouping"
+        ));
+        let comparison_off = read_off("calibrate-comparison.svg");
+        assert!(comparison_off.contains("Duplicate grouping off."));
     }
 }

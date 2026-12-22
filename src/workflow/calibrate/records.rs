@@ -74,6 +74,7 @@ impl PlacementRecords {
     pub fn replay(
         &self,
         reference: &CanonicalReference,
+        policy: MoleculeGroupingPolicy,
         memory: &MemoryBudget,
         mut use_record: impl FnMut(&FragmentRecord, MoleculeKeyDerivability) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -89,10 +90,7 @@ impl PlacementRecords {
         } else {
             for captured in &self.records {
                 let record = captured.as_record();
-                use_record(
-                    record,
-                    record.molecule_key(MoleculeGroupingPolicy::Coordinate),
-                )?;
+                use_record(record, record.molecule_key(policy))?;
             }
         }
         Ok(())

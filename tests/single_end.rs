@@ -461,3 +461,166 @@ fn reject_absent_mate_in_flags_and_candidate_tables() {
         assert!(!root.join("out").exists());
     }
 }
+
+#[test]
+fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let chr = bases(2873301, 412);
+    fs::write(root.join("ref.fa"), format!(">chr1\n{chr}\n")).unwrap();
+    run(
+        root,
+        &[
+            "prepare", "ref.fa", "-i", "meth", "-o", "ref", "-m", "256MiB", "-t", "1",
+        ],
+    );
+
+    let start = 24;
+    let end = chr[120..].find("CG").unwrap() + 121;
+    let source = &chr[start..end];
+    let expected: Vec<_> = (start..end).filter(|&i| &chr[i..i + 2] == "CG").collect();
+    assert!(expected.len() >= 3);
+    let mut converted: Vec<_> = source
+        .bytes()
+        .map(|b| if b == b'C' { b'T' } else { b })
+        .collect();
+    *converted.last_mut().unwrap() = b'C';
+    const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
+    let read = format!("{}{ADAPTER}", std::str::from_utf8(&converted).unwrap());
+    let prefix = fq("first", &read) + &fq("copy", &read);
+    fs::write(root.join("prefix.fq"), &prefix).unwrap();
+    fs::write(
+        root.join("cases.tsv"),
+        "name\ttrim\tignore\ttrim-3p\tignore-3p\njoint\t1\t2\t1\t1\n",
+    )
+    .unwrap();
+
+    for (out, extra) in [
+        ("cal-default", Vec::<&str>::new()),
+        ("cal-no-dedup", vec!["--no-dedup"]),
+    ] {
+        let mut args = vec![
+            "calibrate",
+            "meth",
+            "-r",
+            "ref",
+            "-1",
+            "prefix.fq",
+            "-d",
+            "directional",
+            "--adapter1",
+            ADAPTER,
+            "--pairs",
+            "2",
+            "--cases",
+            "cases.tsv",
+            "--trim-range",
+            "0:1:1",
+            "--ignore-range",
+            "0:1:1",
+            "-t",
+            "1",
+            "-m",
+            "256MiB",
+            "-o",
+            out,
+        ];
+        args.extend(extra);
+        run(root, &args);
+    }
+
+    let meta_default = fs::read_to_string(root.join("cal-default/calibrate-metadata.tsv")).unwrap();
+    let meta_no_dedup =
+        fs::read_to_string(root.join("cal-no-dedup/calibrate-metadata.tsv")).unwrap();
+    assert!(meta_default.contains("molecule_grouping\t\"coordinate\"\n"));
+    assert!(meta_no_dedup.contains("molecule_grouping\t\"none\"\n"));
+
+    let default_rows = fs::read_to_string(root.join("cal-default/calibrate.tsv")).unwrap();
+    let default_zero: Vec<_> = default_rows.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(default_zero[11], "2"); // mapped_reads
+    assert_eq!(default_zero[12].parse::<usize>().unwrap(), 1); // cpg_m (collapsed to 1 molecule)
+    assert_eq!(
+        default_zero[13].parse::<usize>().unwrap(),
+        expected.len() - 1
+    ); // cpg_u
+
+    let no_dedup_rows = fs::read_to_string(root.join("cal-no-dedup/calibrate.tsv")).unwrap();
+    let no_dedup_zero: Vec<_> = no_dedup_rows.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(no_dedup_zero[11], "2"); // mapped_reads
+    assert_eq!(no_dedup_zero[12].parse::<usize>().unwrap(), 2); // cpg_m (2 separate fragments)
+    assert_eq!(
+        no_dedup_zero[13].parse::<usize>().unwrap(),
+        2 * (expected.len() - 1)
+    ); // cpg_u
+
+    for line in no_dedup_rows.lines().skip(1) {
+        let cols: Vec<_> = line.split('\t').collect();
+        let argv: Vec<String> = serde_json::from_str(cols.last().unwrap()).unwrap();
+        assert!(argv.iter().any(|v| v == "--no-dedup"), "{argv:?}");
+        assert!(
+            !argv.iter().any(|v| v == "-2" || v.contains(',')),
+            "{argv:?}"
+        );
+        let output = format!("native-no-dedup-{}", cols[0]);
+        let mut args: Vec<&str> = argv
+            .iter()
+            .skip(1)
+            .map(|v| match v.as_str() {
+                "REF" => "ref",
+                "R1" => "prefix.fq",
+                "OUT" => &output,
+                arg => arg,
+            })
+            .collect();
+        args.extend([
+            "-e",
+            "coverage",
+            "--no-fragments",
+            "-t",
+            "1",
+            "-m",
+            "256MiB",
+        ]);
+        run(root, &args);
+        let native = report(root, &output);
+        let cg = &native["execution_summary"]["methylation_details"]["context_calls"]["cg"];
+        for (col, key) in [
+            (12, "methylated"),
+            (13, "unmethylated"),
+            (14, "no_call"),
+            (15, "callable_sites"),
+        ] {
+            assert_eq!(
+                cg[key].as_u64().unwrap(),
+                cols[col].parse::<u64>().unwrap(),
+                "condition {} {key}",
+                cols[0]
+            );
+        }
+    }
+
+    let changes = fs::read_to_string(root.join("cal-no-dedup/calibrate-changes.tsv")).unwrap();
+    let mut lines = changes.lines();
+    let head: Vec<_> = lines.next().unwrap().split('\t').collect();
+    let mut saw_ignore_edge = false;
+    for line in lines {
+        let row: BTreeMap<_, _> = head.iter().copied().zip(line.split('\t')).collect();
+        if row["along"] == "ignore" {
+            saw_ignore_edge = true;
+            assert_eq!(row["matched_groups"], "2", "{row:?}");
+        }
+        for partial_col in [
+            "left_partial_m",
+            "left_partial_u",
+            "left_partial_n",
+            "right_partial_m",
+            "right_partial_u",
+            "right_partial_n",
+        ] {
+            assert_eq!(row[partial_col], "0", "expected 0 for {partial_col}");
+        }
+    }
+    assert!(saw_ignore_edge);
+}

@@ -2,7 +2,8 @@ use std::{num::NonZeroU64, path::PathBuf};
 
 use clap::{Args, Subcommand};
 
-use super::{list_outputs, MappingArgs, MethSettings};
+use super::{list_outputs, MappingArgs, MethSettings, NO_DEDUP_HELP};
+use crate::fragment_record::MoleculeGroupingPolicy;
 use crate::workflow::calibrate::{self, Axis, Request, SweepRange};
 
 #[derive(Debug, Subcommand)]
@@ -54,6 +55,8 @@ pub struct MethCalibration {
         help = "Table of further settings to test, with columns name, trim, ignore, trim-3p and ignore-3p"
     )]
     cases: Option<PathBuf>,
+    #[arg(long, help = NO_DEDUP_HELP)]
+    no_dedup: bool,
 }
 
 pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
@@ -112,6 +115,11 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         trim_range: args.trim_range,
         ignore_range: args.ignore_range,
         cases: args.cases,
+        molecule_grouping: if args.no_dedup {
+            MoleculeGroupingPolicy::None
+        } else {
+            MoleculeGroupingPolicy::Coordinate
+        },
     })?;
     list_outputs(&output)
 }
