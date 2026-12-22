@@ -29,7 +29,16 @@ CPU count, memory budget, batching, queues, temporary storage, and output paths 
 | JSON report | `format_version` | Additions compatible with the current schema policy | Established name/type/required-structure/meaning changes require a report-version decision |
 | Mapping algorithm | Software + policy provenance | Algorithm can improve while file schemas stay stable | Reproducing the earlier result requires its recorded software/policy |
 
-During the 0.1.x series, patch releases preserve documented commands and durable mapping-result compatibility. A released change that requires user action belongs in a new minor release and is described in release notes.
+Patch releases preserve documented commands and durable mapping-result compatibility. A released change that requires user action belongs in a new minor release and is described in release notes.
+
+## Changes in 0.2.0
+
+Existing references and fragment files remain valid, and documented commands work as before. Results differ from 0.1.x in these ways:
+
+- **Mapping.** The search keeps up to 96 candidate anchors per fragment instead of 24. Mapping the same reads again can change placements, MAPQ and CpG counts, with fewer wrong CpG calls in the [benchmarks](benchmarks.md). Mapping takes up to about 30% more CPU time. Use one version for all samples of a study.
+- **MAPQ.** Reads that were given exactly 20 because the search reached a limit now have [values from 20 to 60](bam.md#estimated-mapq). A filter such as MAPQ ≥ 30 therefore keeps more reads. Exporting a 0.1.x fragment file applies the new values, but its CpG counts stay the same.
+- **BAM.** Records carry the mate CIGAR (`MC`), and the header records the command (`CL`). BAM files from equivalent runs are no longer byte-identical, although their records are.
+- **New optional outputs.** `--emit` accepts [`merged-coverage`](methylation.md#optional-strand-merged-coverage) and [`cpg-report`](methylation.md#optional-genome-wide-cpg-report).
 
 ## Initial 0.1.0 versions
 
