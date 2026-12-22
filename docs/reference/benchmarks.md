@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page compares CITLALI 0.2.0 with Bismark 3.6.0 and BISCUIT 1.11.0 on simulated reads, whose true origin and methylation are known. The results describe these simulated conditions. They do not predict accuracy on a particular library, and speed was not compared.
+This page compares CITLALI 0.3.0 with Bismark 3.6.0 and BISCUIT 1.11.0 on simulated reads, whose true origin and methylation are known. The results describe these simulated conditions. They do not predict accuracy on a particular library, and speed was not compared.
 
 ## Results
 
