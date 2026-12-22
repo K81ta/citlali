@@ -513,18 +513,18 @@ fn position_from_zero_based(value: i32, field: &str) -> Result<Position, BamOutp
 fn index_alignment_context(
     record: &ProjectedRecord,
 ) -> Result<Option<(usize, Position, Position, bool)>, BamOutputError> {
-    if !record.mapped() {
+    if !record.placed() {
         return Ok(None);
     }
     let reference_sequence_id = usize::try_from(record.ref_id).map_err(|_| {
-        BamOutputError::Projection("mapped BAM record has negative reference id".to_owned())
+        BamOutputError::Projection("placed BAM record has negative reference id".to_owned())
     })?;
     let start = position_from_zero_based(record.pos, "POS")?;
     let end = usize::try_from(record.index_end()?)
         .ok()
         .and_then(|value| Position::try_from(value).ok())
         .ok_or_else(|| BamOutputError::Projection("invalid BAM alignment end".to_owned()))?;
-    Ok(Some((reference_sequence_id, start, end, true)))
+    Ok(Some((reference_sequence_id, start, end, record.mapped())))
 }
 
 #[cfg(test)]

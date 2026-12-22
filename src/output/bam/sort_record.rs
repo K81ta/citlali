@@ -120,7 +120,12 @@ impl ProjectedRecord {
         self.flag & Flags::UNMAPPED.bits() == 0
     }
 
-    /// Exclusive end for indexing a mapped record. A zero-span CIGAR
+    /// Whether the record has a position. An unmapped mate has that of its mapped mate.
+    pub(super) fn placed(&self) -> bool {
+        self.ref_id >= 0
+    }
+
+    /// Exclusive end for indexing a placed record. A zero-span CIGAR
     /// occupies one reference base for bin selection.
     pub(super) fn index_end(&self) -> Result<i64, BamOutputError> {
         let mut end = i64::from(self.pos);
@@ -155,7 +160,7 @@ impl SortRecordCodec<BamProjectedRecord> for BamProjectedRecordCodec {
         record: &BamProjectedRecord,
         output: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        if record.record.mapped() {
+        if record.record.placed() {
             output.push(0)?;
             output.extend(&(record.record.ref_id as u32).to_be_bytes())?;
             output.extend(&(record.record.pos as u32).to_be_bytes())?;
