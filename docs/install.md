@@ -16,7 +16,7 @@ Visit [GitHub Releases](https://github.com/K81ta/citlali/releases) and choose th
 | `citlali-macos-x86_64.tar.gz` | Mac with an Intel processor |
 | `citlali-windows-x86_64.tar.gz` | Windows on Intel or AMD |
 
-From the extracted directory, run `./citlali --version` on Linux or macOS, or `.\citlali.exe --version` in Windows PowerShell. Use that executable or add its directory to `PATH` before following the examples. The archive contains the executable and license notices, not example data.
+From the extracted directory, run `./citlali --version` on Linux or macOS, or `.\citlali.exe --version` in Windows PowerShell. Use that executable or add its directory to `PATH` before following the examples. The archive also contains `example/`, a small dataset for the [first run](get-started.md).
 
 For analysis, use a computer with **at least 16 GB of installed RAM**. That is a machine requirement, not a request to give the entire machine to CITLALI. See [memory and scratch space](guide/results.md#memory-budget).
 
@@ -31,4 +31,4 @@ cargo install --path . --locked
 citlali --version
 ```
 
-Use the installed executable on your `PATH` and follow the [WGBS workflow](get-started.md) from your analysis directory. Building the documentation or installing downstream tools is not required.
+The checkout contains the same `example/` as the release archives. Stay in it for the [first run](get-started.md). Building the documentation or installing downstream tools is not required.

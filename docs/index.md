@@ -1,6 +1,6 @@
 # CITLALI documentation
 
-**Start with [your first WGBS analysis](get-started.md).** Start with your reference FASTA and paired reads from one library. Prepare the assembly once, map the reads, and check what the report, alignment file and molecular CpG table tell you.
+**Start with [your first WGBS analysis](get-started.md).** Use the small example that comes with CITLALI to prepare a reference, map reads and read the report in a few seconds. Then do the same with your own data.
 
 | Task | Guide |
 | --- | --- |

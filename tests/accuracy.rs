@@ -2,7 +2,7 @@
 //!
 //! `benchmarks/simulate.py` generated the fixtures from 100 kb of GRCh38 chr22
 //! (UCSC hg38, 0-based 30,000,000-30,100,000):
-//!   python3 benchmarks/simulate.py tests/fixtures/accuracy/reference.fa.gz \
+//!   python3 benchmarks/simulate.py example/genome.fa.gz \
 //!     tests/fixtures/accuracy --pairs 200
 use std::collections::HashMap;
 use std::fs;
@@ -55,7 +55,7 @@ fn citlali(arguments: &[&str], paths: &[(&str, &Path)]) {
 fn score(condition: &str, direction: &str, trim: &str) -> Score {
     let root = tempfile::tempdir().unwrap();
     let (reference, run) = (root.path().join("ref"), root.path().join("run"));
-    let fasta = fixtures().join("reference.fa.gz");
+    let fasta = Path::new(env!("CARGO_MANIFEST_DIR")).join("example/genome.fa.gz");
     citlali(
         &["prepare", fasta.to_str().unwrap(), "-i", "meth"],
         &[("-o", &reference)],

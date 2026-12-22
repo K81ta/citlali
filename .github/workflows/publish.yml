@@ -68,8 +68,8 @@ jobs:
         run: |
           mkdir release-package release-smoke
           cp "target/$TARGET/release/$EXE" LICENSE release-package/
-          cp -R licenses release-package/
-          tar -czf "citlali-$PLATFORM.tar.gz" -C release-package "$EXE" LICENSE licenses
+          cp -R licenses example release-package/
+          tar -czf "citlali-$PLATFORM.tar.gz" -C release-package "$EXE" LICENSE licenses example
           tar -xzf "citlali-$PLATFORM.tar.gz" -C release-smoke
           cli="./release-smoke/$EXE"
           version=$("$cli" --version)
@@ -86,12 +86,18 @@ jobs:
             echo "Release version $expected_tag does not match $version" >&2
             exit 1
           fi
-          fixtures=tests/fixtures/paired-workflows
-          "$cli" prepare "$fixtures/reference.fa" -o release-smoke/ref -i meth -m 512MiB
-          "$cli" run meth -r release-smoke/ref -1 "$fixtures/wgbs_R1.fastq" -2 "$fixtures/wgbs_R2.fastq" -d directional -o release-smoke/run -m 512MiB
-          "$cli" export release-smoke/run/mapping.citlali-fragments -r release-smoke/ref -o release-smoke/replay -m 512MiB
-          cmp release-smoke/run/methylation.cov.gz release-smoke/replay/methylation.cov.gz
-          test -s release-smoke/replay/alignments.bam
+          # The commands of docs/get-started.md, in the extracted archive.
+          cd release-smoke
+          export PATH="$PWD:$PATH"
+          citlali prepare example/genome.fa.gz -i meth -o refs/example
+          citlali run meth -r refs/example -1 example/sample_R1.fastq.gz -2 example/sample_R2.fastq.gz -d directional -o results/example
+          grep '"mapped": 5000,' results/example/citlali.json
+          test -s results/example/citlali.html
+          test -s results/example/alignments.bam
+          gzip -dc results/example/methylation.cov.gz | grep -c chr22_slice
+          citlali export results/example/mapping.citlali-fragments -r refs/example -o results/export
+          cmp results/example/methylation.cov.gz results/export/methylation.cov.gz
+          test -s results/export/alignments.bam
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.platform }}
