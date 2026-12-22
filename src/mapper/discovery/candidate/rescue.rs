@@ -8,13 +8,16 @@ use std::ops::Range;
 /// A primary anchor can stop at an error within a continuous match. Extend
 /// it once on its own strand before deciding which regions merit new seeds.
 /// The extra bases never become anchor support for scoring or confidence.
+/// A short anchor explains nothing unless it accounts for its whole query.
 pub(super) fn explained(
     reference: &CanonicalReference,
     query: &SearchRoute,
     seed: CandidateWindow,
-) -> Result<(usize, Range<usize>)> {
+    k: usize,
+) -> Result<Option<(usize, Range<usize>)>> {
     let (span, _) = extend(reference, query, seed)?;
-    Ok((query.owner(), query.observed_range(span.start, span.end)))
+    let trusted = seed.query_end - seed.query_start >= 2 * k || span == (0..query.bases.len());
+    Ok(trusted.then(|| (query.owner(), query.observed_range(span.start, span.end))))
 }
 
 /// Coverage belongs to a physical block or to its original mate, regardless
@@ -103,13 +106,13 @@ impl<'a> Rescue<'a> {
         if self.primary.iter().any(|&a| same_diagonal(a, seed)) {
             return Ok(());
         }
-        let (_, mut score) = extend(self.reference, query, seed)?;
-        let contig = &self.reference.contigs()[seed.contig_id as usize];
-        let first = contig.base_offset + seed.support_reference_start;
-        let bases = &query.bases[seed.query_start..seed.query_end];
-        for (offset, &base) in bases.iter().enumerate() {
-            score += base_score(self.reference, query.space(), base, first + offset as u64)?;
-        }
+        let score = extend(self.reference, query, seed)?.1
+            + matched(
+                self.reference,
+                query,
+                seed,
+                seed.query_start..seed.query_end,
+            )?;
         if score < 2 * k as i32 {
             return Ok(());
         }
@@ -152,7 +155,19 @@ impl<'a> Rescue<'a> {
 }
 
 /// Two bits for a match, one for either state of a convertible base.
-fn base_score(
+pub(super) fn base_score(space: SearchSpace, x: u8, y: u8) -> i32 {
+    match (space, x, y) {
+        (SearchSpace::C2t, b'T', b'C' | b'T')
+        | (SearchSpace::C2t, b'C', b'C')
+        | (SearchSpace::G2a, b'A', b'G' | b'A')
+        | (SearchSpace::G2a, b'G', b'G') => 1,
+        (_, b'N', _) | (_, _, b'N') => 0,
+        _ if x == y => 2,
+        _ => -5,
+    }
+}
+
+fn score_at(
     reference: &CanonicalReference,
     space: SearchSpace,
     x: u8,
@@ -161,15 +176,65 @@ fn base_score(
     let y = reference
         .base_at(position)
         .map_err(|e| SearchError::Invalid(e.to_string()))?;
-    Ok(match (space, x, y) {
-        (SearchSpace::C2t, b'T', b'C' | b'T')
-        | (SearchSpace::C2t, b'C', b'C')
-        | (SearchSpace::G2a, b'A', b'G' | b'A')
-        | (SearchSpace::G2a, b'G', b'G') => 1,
-        (_, b'N', _) | (_, _, b'N') => 0,
-        _ if x == y => 2,
-        _ => -5,
-    })
+    Ok(base_score(space, x, y))
+}
+
+/// Matched information of query bases on the diagonal of a seed.
+fn matched(
+    reference: &CanonicalReference,
+    query: &SearchRoute,
+    seed: CandidateWindow,
+    span: Range<usize>,
+) -> Result<i32> {
+    let contig = &reference.contigs()[seed.contig_id as usize];
+    let origin = i128::from(contig.base_offset) + seed.diagonal();
+    let mut score = 0;
+    for q in span {
+        score += score_at(
+            reference,
+            query.space(),
+            query.bases[q],
+            (origin + q as i128) as u64,
+        )?;
+    }
+    Ok(score)
+}
+
+/// Lost bits that end the continuation of a chain, about four substitutions.
+const ASSESSED_DROP: i32 = 24;
+
+/// Matched information of a whole chain, with the bases between its seeds
+/// and an ungapped continuation at both ends. Seeds alone cannot tell copies
+/// of a repeat apart that differ at a base no seed covers.
+pub(super) fn assess(
+    reference: &CanonicalReference,
+    query: &SearchRoute,
+    seeds: &[CandidateWindow],
+    parent: impl Fn(usize) -> usize,
+    mut i: usize,
+) -> Result<i32> {
+    let whole = query.bases.len();
+    let mut score = grow(reference, query, seeds[i], false, whole, ASSESSED_DROP)?.1;
+    loop {
+        let seed = seeds[i];
+        let j = parent(i);
+        if j == i {
+            return Ok(score
+                + matched(reference, query, seed, seed.query_start..seed.query_end)?
+                + grow(reference, query, seed, true, whole, ASSESSED_DROP)?.1);
+        }
+        let before = seeds[j];
+        let gap = (seed.diagonal() - before.diagonal()).unsigned_abs() as i32;
+        let first = if gap == 0 {
+            before.query_end
+        } else {
+            // About the cost of the shortest gap in the fragment score.
+            score -= 10 + gap;
+            before.query_end.max(seed.query_start)
+        };
+        score += matched(reference, query, seed, first..seed.query_end)?;
+        i = j;
+    }
 }
 
 /// Stop after a local score drop. The fragment DP rechecks the retained
@@ -179,36 +244,47 @@ fn extend(
     query: &SearchRoute,
     seed: CandidateWindow,
 ) -> Result<(Range<usize>, i32)> {
+    let (left, before) = grow(reference, query, seed, true, 24, 9)?;
+    let (right, after) = grow(reference, query, seed, false, 24, 9)?;
+    Ok((
+        seed.query_start - left..seed.query_end + right,
+        before + after,
+    ))
+}
+
+/// Bases gained beyond one end of a seed, and their score.
+fn grow(
+    reference: &CanonicalReference,
+    query: &SearchRoute,
+    seed: CandidateWindow,
+    reverse: bool,
+    limit: usize,
+    drop: i32,
+) -> Result<(usize, i32)> {
     let contig = &reference.contigs()[seed.contig_id as usize];
-    let mut span = seed.query_start..seed.query_end;
-    let mut score = 0;
-    let left = seed.query_start.min(seed.support_reference_start as usize);
-    let right = (query.bases.len() - seed.query_end)
-        .min((contig.base_length - seed.support_reference_end) as usize);
+    let room = if reverse {
+        seed.query_start.min(seed.support_reference_start as usize)
+    } else {
+        (query.bases.len() - seed.query_end)
+            .min((contig.base_length - seed.support_reference_end) as usize)
+    };
     let first = contig.base_offset + seed.support_reference_start;
     let after = contig.base_offset + seed.support_reference_end;
-    for (reverse, room) in [(true, left), (false, right)] {
-        let (mut gain, mut best) = (0, 0);
-        for d in 0..room.min(24) {
-            let (i, position) = if reverse {
-                (seed.query_start - 1 - d, first - 1 - d as u64)
-            } else {
-                (seed.query_end + d, after + d as u64)
-            };
-            gain += base_score(reference, query.space(), query.bases[i], position)?;
-            if gain > best {
-                best = gain;
-                if reverse {
-                    span.start = i;
-                } else {
-                    span.end = i + 1;
-                }
-            }
-            if best - gain >= 9 {
-                break;
-            }
+    let (mut gain, mut best, mut length) = (0, 0, 0);
+    for d in 0..room.min(limit) {
+        let (i, position) = if reverse {
+            (seed.query_start - 1 - d, first - 1 - d as u64)
+        } else {
+            (seed.query_end + d, after + d as u64)
+        };
+        gain += score_at(reference, query.space(), query.bases[i], position)?;
+        if gain > best {
+            best = gain;
+            length = d + 1;
         }
-        score += best;
+        if best - gain >= drop {
+            break;
+        }
     }
-    Ok((span, score))
+    Ok((length, best))
 }

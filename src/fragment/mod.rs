@@ -128,6 +128,22 @@ pub(crate) struct FragmentInterpretation {
 }
 
 impl FragmentInterpretation {
+    /// The same reads with the length of the fragment left open. Only an
+    /// overlap inferred from the reads alone can be withdrawn: a repeat
+    /// shared by both inner ends looks the same. An adapter is independent
+    /// evidence of the end.
+    pub(crate) fn without_direct_overlap(&self) -> Option<Self> {
+        (self.physical_origin == PhysicalOrigin::Direct).then(|| Self {
+            terminal_starts: [None; 2],
+            physical_overlap: None,
+            physical_origin: PhysicalOrigin::Unresolved,
+            overlap_adapter_conflict: false,
+            annotations: Vec::new(),
+            primer_lengths: self.primer_lengths,
+            trim_lengths_3p: self.trim_lengths_3p,
+        })
+    }
+
     fn terminal_start(&self, role: ReadRole) -> Option<usize> {
         self.terminal_starts[role.index()]
     }
@@ -359,5 +375,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_an_overlap_without_an_adapter_can_be_withdrawn() {
+        let interpretation = |origin| FragmentInterpretation {
+            terminal_starts: [Some(30), None],
+            physical_overlap: Some(40),
+            physical_origin: origin,
+            overlap_adapter_conflict: false,
+            annotations: Vec::new(),
+            primer_lengths: [6, 0],
+            trim_lengths_3p: [0, 4],
+        };
+        for origin in [PhysicalOrigin::Adapter, PhysicalOrigin::Unresolved] {
+            assert!(interpretation(origin).without_direct_overlap().is_none());
+        }
+        let open = interpretation(PhysicalOrigin::Direct)
+            .without_direct_overlap()
+            .unwrap();
+        assert_eq!(open.physical_overlap, None);
+        assert_eq!(open.terminal_starts, [None; 2]);
+        assert_eq!(
+            (open.primer_lengths, open.trim_lengths_3p),
+            ([6, 0], [0, 4])
+        );
     }
 }

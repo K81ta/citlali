@@ -26,6 +26,24 @@ impl SearchDiagnostics {
     pub(crate) fn limited(&self) -> bool {
         self.anchor_budget_reached || self.unlocated_occurrences > 0
     }
+
+    /// Add the search of the same reads under another physical relation.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.seed_occurrences += other.seed_occurrences;
+        self.retained_anchors += other.retained_anchors;
+        self.genomic_candidates += other.genomic_candidates;
+        self.anchor_budget_reached |= other.anchor_budget_reached;
+        self.unlocated_occurrences += other.unlocated_occurrences;
+        for (mine, theirs) in self.route_anchors.iter_mut().zip(other.route_anchors) {
+            *mine += theirs;
+        }
+    }
+
+    /// Take over what another search left unexamined.
+    pub(crate) fn limit_as(&mut self, other: &Self) {
+        self.anchor_budget_reached = other.anchor_budget_reached;
+        self.unlocated_occurrences = other.unlocated_occurrences;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
