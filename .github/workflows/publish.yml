@@ -91,7 +91,7 @@ jobs:
           export PATH="$PWD:$PATH"
           citlali prepare example/genome.fa.gz -i meth -o refs/example
           citlali run meth -r refs/example -1 example/sample_R1.fastq.gz -2 example/sample_R2.fastq.gz -d directional -o results/example
-          grep '"mapped": 5000,' results/example/citlali.json
+          grep '"mapped": 8000,' results/example/citlali.json
           test -s results/example/citlali.html
           test -s results/example/alignments.bam
           gzip -dc results/example/methylation.cov.gz | grep -c chr22_slice

@@ -49,14 +49,26 @@ fn tutorial_commands_give_the_documented_numbers() {
 
     let report: Value =
         serde_json::from_slice(&fs::read(results.join("citlali.json")).unwrap()).unwrap();
-    let first = &report["execution_summary"]["mbias"]["pre_exclusion"]["1"]["r2"][0];
-    let count = |state: &str| -> u64 {
-        ["c2t", "g2a"]
-            .map(|kind| first[format!("{kind}_{state}")].as_u64().unwrap())
-            .iter()
-            .sum()
+    // CpG methylation over the outermost bases of one read end.
+    let share = |stage: &str, mate: &str, bases: u64| {
+        let count = |state: &str| -> f64 {
+            (1..=bases)
+                .flat_map(|base| ["c2t", "g2a"].map(|kind| (base.to_string(), kind)))
+                .map(|(base, kind)| {
+                    let position = &report["execution_summary"]["mbias"][stage][base];
+                    position[mate][0][format!("{kind}_{state}")]
+                        .as_f64()
+                        .unwrap()
+                })
+                .sum()
+        };
+        100.0 * count("m") / (count("m") + count("u"))
     };
-    let (methylated, unmethylated) = (count("m") as f64, count("u") as f64);
-    let share = 100.0 * methylated / (methylated + unmethylated);
-    assert!(tutorial.contains(&format!("| M-bias, CpG in R2 at cycle 1 | {share:.0}% |")));
+    let first = share("pre_exclusion", "r2", 1);
+    assert!(tutorial.contains(&format!(
+        "| M-bias, CpG at the first base of R2 | {first:.0}% |"
+    )));
+    // The filled-in bases are at the end of R1, next to the adapter, and not at the end of R2.
+    assert!(share("far_end", "r1", 4) < 25.0);
+    assert!(share("far_end", "r2", 4) > 60.0);
 }

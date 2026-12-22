@@ -209,73 +209,101 @@ fn calls(evidence: &RawCycleEvidence, mate: usize, context: usize) -> (u64, u64)
     (methylated, methylated + counts.c2t_u + counts.g2a_u)
 }
 
-type Cycles = BTreeMap<u64, RawCycleEvidence>;
-
-struct Line<'a> {
-    name: &'a str,
-    style: &'a str,
-    cycles: &'a Cycles,
-    context: usize,
+/// One end of one mate. Position 1 is the outermost base.
+struct ReadEnd<'a> {
+    mate: usize,
+    name: &'static str,
+    positions: &'a BTreeMap<u64, RawCycleEvidence>,
+    /// Bases left out of methylation counting at this end.
+    excluded: u64,
+    /// The end is drawn at the right edge, so that a read runs from left to right.
+    right: bool,
 }
 
-/// Methylation of one mate by cycle. The vertical axis ends at `top` percent.
-fn cycle_plot(html: &mut String, mate: usize, title: &str, plot: f64, top: f64, lines: &[Line]) {
-    let last: u64 = lines
-        .iter()
-        .filter_map(|line| line.cycles.keys().next_back().copied())
-        .max()
-        .unwrap_or(1);
-    let steps = if top == 100.0 { 4 } else { 2 };
-    let ticks: Vec<_> = (0..=steps)
-        .map(|index| {
-            let fraction = f64::from(index) / f64::from(steps);
-            (fraction, format!("{}%", top * fraction))
-        })
-        .collect();
-    start_plot(html, title, "Sequencing cycle", plot, &ticks);
-    let step = (WIDTH - LEFT) / last.saturating_sub(1).max(1) as f64;
-    let x = |cycle: u64| LEFT + step * (cycle - 1) as f64;
+const MATES: [&str; 2] = ["R1", "R2"];
+/// Name and colour, in the order of `RawCycleEvidence`.
+const CONTEXTS: [(&str, &str); 3] = [("CpG", BLUE), ("CHG", ORANGE), ("CHH", AQUA)];
+
+impl ReadEnd<'_> {
+    fn calls(&self, position: u64, context: usize) -> (u64, u64) {
+        self.positions
+            .get(&position)
+            .map_or((0, 0), |evidence| calls(evidence, self.mate, context))
+    }
+
+    /// Positions and their calls. Those with less than a quarter of the calls of
+    /// the deepest one say little and are left out of the drawing.
+    fn drawn(&self, context: usize) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        let all = move || {
+            self.positions.keys().map(move |&position| {
+                let (methylated, total) = self.calls(position, context);
+                (position, methylated, total)
+            })
+        };
+        let deepest = all().map(|(_, _, total)| total).max().unwrap_or(0);
+        all().filter(move |&(_, _, total)| total > 0 && total >= deepest.div_ceil(4))
+    }
+}
+
+/// Methylation by distance from a read end, up to `last` bases.
+fn end_plot(html: &mut String, end: &ReadEnd, last: u64) {
+    let plot = 170.0;
+    let place = format!("the {} end of {}", end.name, MATES[end.mate]);
+    let ticks = [0, 25, 50, 75, 100].map(|tick| (f64::from(tick) / 100.0, format!("{tick}%")));
+    let title = format!("Methylation from {place}");
+    let x_title = format!("Position from the {} end (bp)", end.name);
+    start_plot(html, &title, &x_title, plot, &ticks);
+    let step = (WIDTH - LEFT) / last as f64;
+    let x = |position: u64| {
+        let distance = step * (position as f64 - 0.5);
+        if end.right {
+            WIDTH - distance
+        } else {
+            LEFT + distance
+        }
+    };
+    if end.excluded > 0 {
+        let width = step * end.excluded.min(last) as f64;
+        let left = if end.right { WIDTH - width } else { LEFT };
+        put!(
+            html,
+            "<rect class=\"cut\" x=\"{left:.1}\" y=\"{TOP}\" width=\"{width:.1}\" height=\"{plot}\"/>"
+        );
+    }
     let every = round_up(last.div_ceil(8));
     x_label(html, x(1), plot, "1");
-    for cycle in (1..=last / every)
+    for position in (1..=last / every)
         .map(|index| index * every)
-        .filter(|&cycle| cycle > 1)
+        .filter(|&position| position > 1)
     {
-        x_label(html, x(cycle), plot, &cycle.to_string());
+        x_label(html, x(position), plot, &position.to_string());
     }
-    for line in lines {
+    // CpG is drawn last, on top.
+    for (context, (_, color)) in CONTEXTS.into_iter().enumerate().rev() {
         let mut path = String::new();
         let mut previous = None;
-        for (&cycle, evidence) in line.cycles {
-            let (methylated, total) = calls(evidence, mate, line.context);
-            if total == 0 {
-                continue;
-            }
-            let share = (100.0 * methylated as f64 / total as f64 / top).min(1.0);
-            let command = if previous == Some(cycle - 1) {
-                'L'
-            } else {
-                'M'
-            };
+        for (position, methylated, total) in end.drawn(context) {
+            let share = methylated as f64 / total as f64;
+            let joined = previous == Some(position - 1);
             put!(
                 path,
-                "{command}{:.1} {:.1}",
-                x(cycle),
+                "{}{:.1} {:.1}",
+                if joined { 'L' } else { 'M' },
+                x(position),
                 TOP + plot * (1.0 - share)
             );
-            previous = Some(cycle);
+            previous = Some(position);
         }
-        put!(html, "<path class=\"ln\" {} d=\"{path}\"/>", line.style);
+        put!(html, "<path class=\"ln\" stroke=\"{color}\" d=\"{path}\"/>");
     }
-    for cycle in 1..=last {
-        let mut label = format!("Cycle {cycle}");
-        for line in lines {
-            if let Some(evidence) = line.cycles.get(&cycle) {
-                let (methylated, total) = calls(evidence, mate, line.context);
+    for position in 1..=last {
+        let mut label = format!("Base {position} from {place}");
+        for (context, (name, _)) in CONTEXTS.into_iter().enumerate() {
+            let (methylated, total) = end.calls(position, context);
+            if total > 0 {
                 put!(
                     label,
-                    "\n{}: {} ({} of {})",
-                    line.name,
+                    "\n{name}: {} ({} of {})",
                     percent(methylated, total, 1),
                     count(methylated),
                     count(total)
@@ -285,86 +313,91 @@ fn cycle_plot(html: &mut String, mate: usize, title: &str, plot: f64, top: f64, 
         put!(
             html,
             "<rect class=\"hit\" x=\"{:.1}\" y=\"{TOP}\" width=\"{step:.1}\" height=\"{plot}\"><title>{label}</title></rect>",
-            x(cycle) - step / 2.0
+            x(position) - step / 2.0
         );
     }
     html.push_str("</svg>");
 }
 
-fn mbias(html: &mut String, data: &MbiasData, excluded: bool) {
-    let before = &data.pre_exclusion;
-    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation at each sequencing cycle, before <code>--ignore</code>. The lines should be flat. A rise or fall at the start or end of a read usually comes from library preparation. Leave out the first bases with <code>--ignore</code> and the last bases with <code>--ignore-3p</code>. For example, <code>--ignore 0,10</code> leaves out the first 10 bases of R2.");
-    if excluded {
-        html.push_str(" The dashed line shows the calls that were kept.");
+fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2]) {
+    let ends = [0, 1].map(|mate| {
+        [
+            ReadEnd {
+                mate,
+                name: "5′",
+                positions: &data.pre_exclusion,
+                excluded: five[mate],
+                right: false,
+            },
+            // The other mate starts here, so its 5′ exclusion applies as well.
+            ReadEnd {
+                mate,
+                name: "actual 3′",
+                positions: &data.far_end,
+                excluded: three[mate].max(five[1 - mate]),
+                right: true,
+            },
+        ]
+    });
+    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there. It is the place where the other mate starts, so R1 at its actual 3′ end and R2 at its 5′ end show the same bias. The lines should be flat. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same bases in R1.");
+    if [five, three] != [[0; 2]; 2] {
+        html.push_str(" Shaded bases were left out of the calls.");
     }
     html.push_str("</p>");
-    // Rare calls would stretch the axis, so cycles with few calls do not set it.
-    let rates = || {
-        [0, 1].into_iter().flat_map(|mate| {
-            [1, 2].into_iter().flat_map(move |context| {
-                let deepest = before.values().map(|e| calls(e, mate, context).1).max();
-                before
-                    .values()
-                    .map(move |evidence| calls(evidence, mate, context))
-                    .filter(move |&(_, total)| total > 0 && Some(total * 4) >= deepest)
-                    .map(|(methylated, total)| 100.0 * methylated as f64 / total as f64)
-            })
-        })
-    };
-    let highest = rates().fold(0.0, f64::max);
-    let top = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0]
-        .into_iter()
-        .find(|&top| highest <= top)
-        .unwrap_or(100.0);
-    let line = |name, style, cycles, context| Line {
-        name,
-        style,
-        cycles,
-        context,
-    };
+    let last = data
+        .pre_exclusion
+        .keys()
+        .chain(data.far_end.keys())
+        .max()
+        .copied()
+        .unwrap_or(1);
+    legend(html, &CONTEXTS);
     html.push_str("<div class=\"two\">");
-    for (mate, name) in ["R1", "R2"].into_iter().enumerate() {
-        put!(html, "<section class=\"card\"><h3>{name}</h3>");
-        let mut cpg = vec![line("CpG", "stroke=\"var(--blue)\"", before, 0)];
-        let mut key = vec![("CpG", BLUE)];
-        if excluded {
-            cpg.push(line(
-                "CpG, final calls",
-                "stroke=\"var(--ink)\" stroke-dasharray=\"4 3\"",
-                &data.final_support,
-                0,
-            ));
-            key.push(("CpG, final calls", "var(--ink)"));
+    for end in ends.iter().flatten() {
+        let mate = MATES[end.mate];
+        put!(
+            html,
+            "<section class=\"card\"><h3>{mate}, {} end</h3>",
+            end.name
+        );
+        if end
+            .positions
+            .values()
+            .all(|evidence| (0..3).all(|i| calls(evidence, end.mate, i).1 == 0))
+        {
+            put!(
+                html,
+                "<p class=\"soft\">No {mate} read reaches the end of its fragment.</p></section>"
+            );
+            continue;
         }
-        legend(html, &key);
-        let title = format!("{name} CpG methylation by sequencing cycle");
-        cycle_plot(html, mate, &title, 170.0, 100.0, &cpg);
-        legend(html, &[("CHG", ORANGE), ("CHH", AQUA)]);
-        let title = format!("{name} CHG and CHH methylation by sequencing cycle");
-        let other = [
-            line("CHG", "stroke=\"var(--orange)\"", before, 1),
-            line("CHH", "stroke=\"var(--aqua)\"", before, 2),
-        ];
-        cycle_plot(html, mate, &title, 90.0, top, &other);
+        end_plot(html, end, last);
         html.push_str("</section>");
     }
     html.push_str("</div><details class=\"after\"><summary>M-bias as a table</summary>");
-    let rows: Vec<_> = before
-        .iter()
-        .map(|(cycle, evidence)| {
-            let mut row = vec![cycle.to_string()];
-            for mate in [0, 1] {
-                for context in 0..3 {
-                    let (methylated, total) = calls(evidence, mate, context);
-                    row.push(percent(methylated, total, 1));
-                }
-            }
+    let columns = || {
+        ends.iter()
+            .flatten()
+            .flat_map(|end| [0, 1, 2].map(|context| (end, context)))
+    };
+    let mut head = vec!["Base".to_owned()];
+    head.extend(columns().map(|(end, context)| {
+        format!(
+            "{} {}<br>{}",
+            MATES[end.mate], end.name, CONTEXTS[context].0
+        )
+    }));
+    let head: Vec<_> = head.iter().map(String::as_str).collect();
+    let rows: Vec<_> = (1..=last)
+        .map(|position| {
+            let mut row = vec![position.to_string()];
+            row.extend(columns().map(|(end, context)| {
+                let (methylated, total) = end.calls(position, context);
+                percent(methylated, total, 1)
+            }));
             row
         })
         .collect();
-    let head = [
-        "Cycle", "R1 CpG", "R1 CHG", "R1 CHH", "R2 CpG", "R2 CHG", "R2 CHH",
-    ];
     number_table(html, &head, &rows);
     html.push_str("</details>");
 }
@@ -552,10 +585,12 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     if let Some(data) = &run.mbias
         && !data.pre_exclusion.is_empty()
     {
-        let excluded = run.methylation_settings.is_some_and(|settings| {
-            [settings.end_excluded_bases, settings.end_excluded_bases_3p] != [[0; 2]; 2]
-        });
-        mbias(&mut html, data, excluded);
+        let (five, three) = run
+            .methylation_settings
+            .map_or_else(Default::default, |settings| {
+                (settings.end_excluded_bases, settings.end_excluded_bases_3p)
+            });
+        mbias(&mut html, data, five, three);
     }
 
     html.push_str("<h2>Files</h2><section class=\"card\">");

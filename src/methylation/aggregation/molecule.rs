@@ -759,6 +759,12 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut supporters = BTreeMap::<_, SupportCandidates>::new();
         let mut confidence_eligible = false;
         let end_mask = record.end_mask(self.end_exclusion, self.end_exclusion_3p);
+        // The fragment length, for each read that reaches the far end of the fragment.
+        let reached_length = ReadRole::ALL.map(|role| {
+            let read = record.raw_read(role)?;
+            let length = record.physical.fragment_length?;
+            (length <= read.sequence.len() as u64).then_some(length)
+        });
         let excludes = |raw: RawObservationKey| !end_mask.retains(raw.role, raw.raw_offset);
 
         // A whole pattern represents one independent source. Partial-end
@@ -859,16 +865,22 @@ impl<'a> MolecularMethylationConsumer<'a> {
                         continue;
                     }
                     if let Some(direction) = observation_direction(raw, orientation, chemistry) {
-                        report.observe(
-                            false,
-                            RawObservationKey {
-                                role: raw.role,
-                                raw_offset: raw.raw_offset as u64,
-                            },
-                            context,
-                            chemistry,
-                            direction,
-                        )?;
+                        let key = RawObservationKey {
+                            role: raw.role,
+                            raw_offset: raw.raw_offset as u64,
+                        };
+                        report.observe(false, key, context, chemistry, direction)?;
+                        if let Some(length) = reached_length[raw.role.index()]
+                            && let Some(far_offset) = length
+                                .checked_sub(1)
+                                .and_then(|end| end.checked_sub(key.raw_offset))
+                        {
+                            let position = RawObservationKey {
+                                raw_offset: far_offset,
+                                ..key
+                            };
+                            report.observe_far_end(position, context, chemistry, direction)?;
+                        }
                     }
                 }
             }

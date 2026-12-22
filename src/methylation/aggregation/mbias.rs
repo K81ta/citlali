@@ -11,6 +11,9 @@ use super::molecule::{EvidenceDirection, RawCycleEvidence};
 pub struct MbiasData {
     pub pre_exclusion: BTreeMap<u64, RawCycleEvidence>,
     pub final_support: BTreeMap<u64, RawCycleEvidence>,
+    /// The reads of `pre_exclusion` that reach the far end of their fragment,
+    /// where the other mate starts, by distance from it. Key 1 is the last base.
+    pub far_end: BTreeMap<u64, RawCycleEvidence>,
 }
 
 pub(super) struct MbiasAccumulator {
@@ -50,6 +53,25 @@ impl MbiasAccumulator {
             &mut self.data.pre_exclusion
         };
         super::molecule::add_cycle_evidence(table, raw, context, chemistry, direction);
+        Ok(())
+    }
+
+    /// `position` has the distance from the far end of the fragment as its offset.
+    pub(super) fn observe_far_end(
+        &mut self,
+        position: RawObservationKey,
+        context: CytosineContext,
+        chemistry: Conversion,
+        direction: EvidenceDirection,
+    ) -> Result<(), String> {
+        if context == CytosineContext::Unresolved {
+            return Ok(());
+        }
+        if !self.data.far_end.contains_key(&(position.raw_offset + 1)) {
+            self.reserve(1024)?;
+        }
+        let table = &mut self.data.far_end;
+        super::molecule::add_cycle_evidence(table, position, context, chemistry, direction);
         Ok(())
     }
 

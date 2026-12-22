@@ -4,7 +4,7 @@ Run the small example that comes with CITLALI, then repeat the steps with your o
 
 ## 1. Run the example
 
-[Install CITLALI](install.md) as `citlali`, then go to the directory that holds `example/`: the extracted release archive or the source checkout. The [example](https://github.com/K81ta/citlali/tree/main/example) is a simulated directional WGBS library of 5,000 read pairs from 100 kb of human chromosome 22.
+[Install CITLALI](install.md) as `citlali`, then go to the directory that holds `example/`: the extracted release archive or the source checkout. The [example](https://github.com/K81ta/citlali/tree/main/example) is a simulated directional WGBS library of 8,000 read pairs from 100 kb of human chromosome 22.
 
 ```sh
 citlali prepare example/genome.fa.gz -i meth -o refs/example
@@ -16,10 +16,10 @@ Both commands together take a few seconds. Open **`results/example/citlali.html`
 | Result | Value | Meaning |
 | --- | --- | --- |
 | Mapped | 100.0% | Every read pair was placed, because the reads come from this very sequence. Real libraries map less completely. |
-| Duplicates | 14.9% | Pairs that are further copies of a molecule. They do not count again at a CpG. About 15% of the simulated pairs are copies. |
-| CpG methylation | 69.4% | Methylated share of the CpG calls. The simulation methylated 70%. |
-| CHH methylation | 0.53% | Cytosines outside CpG that stayed unconverted. The simulation left 0.5% unconverted. |
-| M-bias, CpG in R2 at cycle 1 | 10% | Far below the 69.4% overall: the simulation fills in unmethylated bases at the fragment ends, as end repair does in the laboratory. The bias fades over the first 12 bases of R2. |
+| Duplicates | 14.4% | Pairs that are further copies of a molecule. They do not count again at a CpG. About 15% of the simulated pairs are copies. |
+| CpG methylation | 67.9% | Methylated share of the CpG calls. The simulation methylated 70%. |
+| CHH methylation | 0.55% | Cytosines outside CpG that stayed unconverted. The simulation left 0.5% unconverted. |
+| M-bias, CpG at the first base of R2 | 4% | Far below the 67.9% overall: the simulation fills in unmethylated bases at the fragment ends, as end repair does in the laboratory. The bias fades over the first 12 bases of R2. The last 12 bases of R1 before the adapter show it too, because they are the same part of the fragment. |
 
 If your own library shows such a bias, [compare methylation end settings](guide/calibrate.md) to decide how many bases to exclude.
 

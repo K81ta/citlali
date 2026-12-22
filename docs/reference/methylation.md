@@ -57,7 +57,12 @@ to look for a C/T variant, which affects only one strand.
 
 ## Optional M-bias report
 
-The HTML report plots methylation by sequencing cycle for each mate, separately for CpG, CHG and CHH. Use `--no-mbias` to omit it. The solid lines use every confidently placed observation before end exclusions, so both mates of an overlap and all PCR copies count. When bases are excluded, a dashed line shows the CpG calls that were kept, with one observation for each molecule and site.
+The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit it. There are four charts:
+
+- **R1 and R2, 5′ end** count from the first base of the read.
+- **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included. The other mate starts there, so a bias at the 5′ end of R2 also appears at the actual 3′ end of R1.
+
+The charts use every confidently placed observation before end exclusions, so both mates of an overlap and all PCR copies count. Excluded bases are shaded. Positions with less than a quarter of the calls of the deepest position are not drawn; the table below the charts has them all.
 
 The report does not infer trim lengths, remap reads or change methylation calls. Bases removed by `--trim` during mapping do not appear in it. See [the JSON fields and attribution rule](reports.md#mbias).
 

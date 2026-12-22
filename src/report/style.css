@@ -35,7 +35,6 @@ svg text{fill:var(--soft);font-size:11px;font-variant-numeric:tabular-nums}
 .hit{fill:transparent}
 .col:hover{opacity:.75}
 .legend{display:flex;flex-wrap:wrap;gap:.2rem 1.1rem;font-size:.85rem;color:var(--soft);margin:.1rem 0 .5rem}
-.legend+svg+.legend{margin-top:1.1rem}
 details{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:0 0 .7rem;padding:0 1.2rem}
 summary{cursor:pointer;padding:.75rem 0;font-weight:600}
 details[open]{padding-bottom:1rem}
@@ -43,6 +42,7 @@ code{font:.86em/1.5 ui-monospace,monospace;overflow-wrap:anywhere}
 a{color:inherit;text-decoration-color:var(--blue);text-underline-offset:3px}
 @media print{body{background:#fff}.card,details{break-inside:avoid}}
 .note{margin:.8rem 0 0}
-.after{margin-top:1rem}
 .hit:hover{fill:var(--mute);fill-opacity:.35}
 p code{white-space:nowrap}
+.cut{fill:var(--mute);fill-opacity:.3}
+.after{margin-top:1rem}

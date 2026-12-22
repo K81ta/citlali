@@ -34,8 +34,8 @@ CONDITIONS = {
     'chimera': ('pbat', [(55, 150), (55, 150)], 6, 0.0),
 }
 # The library shipped in example/. Its fragment ends are also filled in.
-EXAMPLE = ('directional', [(120, 350)], 0, 0.15)
-EXAMPLE_PAIRS = 5000
+EXAMPLE = ('directional', [(50, 200)], 0, 0.15)
+EXAMPLE_PAIRS = 8000
 
 COMPLEMENT = str.maketrans('ACGTN', 'TGCAN')
 

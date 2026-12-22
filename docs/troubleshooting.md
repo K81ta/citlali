@@ -10,7 +10,7 @@ Open `citlali.html` and check the number of input and mapped **pairs** and the l
 
 - **No coverage file:** check the mode and selected outputs. DNA and methylation BAM-only runs do not write coverage. [Export coverage](guide/results.md#export) from a saved methylation run if needed.
 - **Coverage file exists but is empty or smaller than expected:** look at mapped fragments, molecule groups and callable CpGs. A mapped base may not be eligible after grouping, end exclusions, correspondence or confidence checks. See the [counting rules](reference/methylation.md).
-- **An end looks biased:** compare the per-cycle M-bias counts with their denominators. The [calibration guide](guide/calibrate.md) explains how to compare alternative end settings and distinguish read-through 3′ ends.
+- **An end looks biased:** check in the M-bias charts how many calls the biased positions have. The [calibration guide](guide/calibrate.md) explains how to compare alternative end settings and distinguish read-through 3′ ends.
 
 ## A job runs out of memory or temporary disk
 

@@ -128,14 +128,15 @@ When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fie
 
 ### `mbias`
 
-The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains two cycle maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.
+The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.
 
 - `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
+- `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
 
 The combined `--trim` plus `--ignore` for each end is in `methylation_settings.end_excluded_bases`. Both 5′ and 3′ exclusions apply to either mate observing the same fragment interval.
 
-The two percentages use different denominators and should not be read as estimates from the same set of observations. Neither stage requests or applies automatic trimming. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
+The percentages use different denominators and should not be read as estimates from the same set of observations. Neither stage requests or applies automatic trimming. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 
 ## HTML
 
