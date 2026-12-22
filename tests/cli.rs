@@ -1699,3 +1699,66 @@ fn cx_report_matches_stranded_callable_totals_and_saved_export() {
         fs::read(plain.join("methylation.cov.gz")).unwrap()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn published_files_and_directories_follow_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    fn check(path: &Path, expected: [u32; 2]) {
+        assert_eq!(
+            mode(path),
+            expected[usize::from(path.is_dir())],
+            "{}",
+            path.display()
+        );
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                check(&entry.unwrap().path(), expected);
+            }
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let reference = sample_reference(work.path());
+    let reads = [work.path().join("R1.fq"), work.path().join("R2.fq")];
+    let reads = reads.each_ref().map(|p| p.as_path());
+    write_pair(
+        reads,
+        [PAIRED_REFERENCE, &reverse_complement(PAIRED_REFERENCE)],
+    );
+    let directory = work.path().join("plain");
+    fs::create_dir(&directory).unwrap();
+    let expected = [mode(reads[0]), mode(&directory)];
+
+    let [dna, meth, exported, calibrated] =
+        ["dna", "meth", "export", "calibrate"].map(|name| work.path().join(name));
+    let emit = [
+        "--emit",
+        "bam,coverage,pat,cx-report,cpg-report,merged-coverage",
+    ];
+    cli::assert_success(&run_read("dna", &reference, reads, &dna, &[]));
+    let options = [&["--direction", "directional"], &emit[..]].concat();
+    cli::assert_success(&run_read("meth", &reference, reads, &meth, &options));
+    let artifact = meth.join("mapping.citlali-fragments");
+    cli::assert_success(&export(&reference, &artifact, &exported, &emit));
+    let calibration = Command::new(binary())
+        .args(["calibrate", "meth", "--direction", "directional", "-r"])
+        .arg(&reference)
+        .arg("--r1")
+        .arg(reads[0])
+        .arg("--r2")
+        .arg(reads[1])
+        .arg("-o")
+        .arg(&calibrated)
+        .args(["--threads", "1", "--mem", "512MiB", "--pairs", "1"])
+        .output()
+        .unwrap();
+    cli::assert_success(&calibration);
+    for output in [reference, dna, meth, exported, calibrated] {
+        check(&output, expected);
+    }
+}

@@ -6,7 +6,7 @@ use crate::runtime::budget::MemoryPlan;
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -113,21 +113,11 @@ pub struct ExecutionReport {
 pub(crate) fn write_reports(root: &Path, summary: &WorkflowSummary) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(summary).map_err(|error| error.to_string())?;
     let html = render_html(summary);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     for (name, bytes) in [
         ("citlali.json", json.as_slice()),
         ("citlali.html", html.as_bytes()),
     ] {
-        // Only called while the whole report directory is still private.
-        let mut file = options
-            .open(root.join(name))
-            .map_err(|error| error.to_string())?;
+        let mut file = File::create_new(root.join(name)).map_err(|error| error.to_string())?;
         file.write_all(bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
     }

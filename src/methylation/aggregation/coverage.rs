@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use tempfile::NamedTempFile;
 
 use super::cytosine_report::{CpgReportWriter, CxReportWriter};
 use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggregationError};
@@ -21,10 +20,9 @@ pub(crate) struct TableStats {
     pub(crate) rows: u64,
 }
 
-/// A gzip table that appears under its final name only when complete.
+/// A gzip table and the statistics of what it holds.
 pub(super) struct TableWriter {
     path: PathBuf,
-    file: NamedTempFile,
     encoder: GzEncoder<Sha256Writer<File>>,
     rows: u64,
 }
@@ -34,25 +32,11 @@ impl TableWriter {
         path: &Path,
         compression: Compression,
     ) -> Result<Self, SiteAggregationError> {
-        if path.exists() {
-            return Err(SiteAggregationError::Configuration(format!(
-                "cytosine output already exists: {}",
-                path.display()
-            )));
-        }
-        let parent = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let file = NamedTempFile::new_in(parent)
-            .map_err(|source| io_error("create temporary cytosine output", path, source))?;
-        let output = file
-            .reopen()
-            .map_err(|source| io_error("open temporary cytosine output", path, source))?;
-        let encoder = GzEncoder::new(Sha256Writer::new(output), compression);
+        let file = File::create_new(path)
+            .map_err(|source| io_error("create cytosine output", path, source))?;
+        let encoder = GzEncoder::new(Sha256Writer::new(file), compression);
         Ok(Self {
             path: path.to_owned(),
-            file,
             encoder,
             rows: 0,
         })
@@ -80,14 +64,9 @@ impl TableWriter {
             .get_ref()
             .sync_all()
             .map_err(|source| io_error("sync cytosine output", &self.path, source))?;
-        let sha256 = writer.digest();
-        drop(writer);
-        self.file
-            .persist_noclobber(&self.path)
-            .map_err(|error| io_error("publish cytosine output", &self.path, error.error))?;
         Ok(TableStats {
             path: self.path,
-            sha256,
+            sha256: writer.digest(),
             rows: self.rows,
         })
     }
@@ -333,29 +312,5 @@ pub(super) fn io_error(
         operation,
         path: path.to_owned(),
         source,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cytosine_writer_does_not_overwrite_a_concurrently_created_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cytosines.tsv.gz");
-        let writer = TableWriter::create(&path, Compression::default()).unwrap();
-        assert!(!path.exists());
-        std::fs::write(&path, b"existing").unwrap();
-        let error = writer.finish().unwrap_err();
-        assert!(matches!(
-            error,
-            SiteAggregationError::Io {
-                operation: "publish cytosine output",
-                ..
-            }
-        ));
-        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

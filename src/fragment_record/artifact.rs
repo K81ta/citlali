@@ -1,7 +1,7 @@
 //! Durable, sequential FragmentRecord artifact (".citlali-fragments").
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -388,8 +388,7 @@ fn decode_block(compressed: &[u8], output: &mut [u8]) -> Result<()> {
 }
 
 pub struct ArtifactWriter {
-    path: PathBuf,
-    out: BufWriter<tempfile::NamedTempFile>,
+    out: BufWriter<File>,
     artifact_hash: Sha256,
     tally: MappingTally,
     block: Vec<u8>,
@@ -420,7 +419,7 @@ impl ArtifactWriter {
         }
         let parent = path.parent().ok_or("artifact path has no parent")?;
         std::fs::create_dir_all(parent).map_err(err)?;
-        let temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
+        let file = File::create_new(path).map_err(err)?;
         let json_len = metadata.catalog.encoded_json_len().map_err(err)?;
         let admitted_json = json_len
             .checked_mul(4)
@@ -454,7 +453,7 @@ impl ArtifactWriter {
         let metadata_bytes = IO_BUFFER_BYTES
             .checked_add(metadata.catalog.owned_bytes())
             .ok_or("artifact metadata allocation overflow")?;
-        let mut out = BufWriter::with_capacity(IO_BUFFER_BYTES, temp);
+        let mut out = BufWriter::with_capacity(IO_BUFFER_BYTES, file);
         let mut artifact_hash = Sha256::new();
         let length = (header.len() as u32).to_le_bytes();
         for bytes in [MAGIC.as_slice(), length.as_slice(), header.as_slice()] {
@@ -467,7 +466,6 @@ impl ArtifactWriter {
             .ensure(metadata_bytes)
             .map_err(ArtifactError::Resource)?;
         Ok(Self {
-            path: path.to_owned(),
             out,
             artifact_hash,
             tally: MappingTally::new(),
@@ -641,9 +639,8 @@ impl ArtifactWriter {
         self.out
             .write_all(&crc32fast::hash(&encoded).to_le_bytes())
             .map_err(err)?;
-        let temp = self.out.into_inner().map_err(err)?;
-        temp.as_file().sync_all().map_err(err)?;
-        temp.persist(&self.path).map_err(err)?;
+        let file = self.out.into_inner().map_err(err)?;
+        file.sync_all().map_err(err)?;
         Ok(summary)
     }
 }
@@ -1205,38 +1202,7 @@ mod tests {
             .unwrap();
         assert!(matches!(writer.complete(), Err(ArtifactError::Resource(_))));
         drop(hold);
-        assert!(!failed_path.exists());
         assert_eq!(memory.snapshot().current_bytes, 0);
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 3);
-    }
-
-    #[test]
-    fn abandoned_or_failed_artifact_does_not_publish() {
-        let temp = tempfile::tempdir().unwrap();
-        let reference = fixture_reference(temp.path());
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let metadata =
-            ArtifactMetadata::new(&fixture_catalog(&reference), &reference, &memory).unwrap();
-        let output = tempfile::tempdir().unwrap();
-        let path = output.path().join("mapping.citlali-fragments");
-        let start = || ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
-
-        std::fs::write(&path, b"existing").unwrap();
-        let mut writer = start();
-        writer.push(&fixture_record(0)).unwrap();
-        drop(writer);
-        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
-        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 1);
-
-        start().complete().unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(MAGIC));
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        let marker = path.join("keep");
-        std::fs::write(&marker, b"keep").unwrap();
-        assert!(start().complete().is_err());
-        assert_eq!(std::fs::read(marker).unwrap(), b"keep");
-        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 1);
     }
 
     #[test]

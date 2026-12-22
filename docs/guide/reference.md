@@ -44,7 +44,7 @@ Construction uses the largest selected index's worst-case size to determine its 
 ```mermaid
 flowchart TD
     accTitle: Fresh reference preparation
-    accDescr: Each invocation builds a private temporary artifact, writes the final manifest after the requested search components finish, and publishes the directory atomically without replacing an existing target.
+    accDescr: Each invocation builds a temporary artifact, writes the final manifest after the requested search components finish, and publishes the directory atomically without replacing an existing target.
     start["prepare"] --> temp["Unique temporary artifact in output parent"]
     temp --> canonical["One FASTA stream -> canonical files"]
     canonical --> build["Build selected coordinate indexes within the resource budget"]
@@ -55,7 +55,7 @@ flowchart TD
 ??? info "Retry rules"
     An unsuccessful invocation cleans up its temporary artifact. A retry starts again from the FASTA. Memory and thread settings may change on the retry.
 
-    One preparation owns a target at a time. Later invocations use the same sibling lock file. A process killed during preparation can leave its private temporary directory behind.
+    One preparation owns a target at a time. Later invocations use the same sibling lock file. A process killed during preparation can leave its temporary directory behind.
 
 !!! warning "Completed targets are immutable"
     Publication never replaces an existing file, directory, or symlink at the requested output path. For a different completed reference, choose another output path or remove an obsolete completed artifact explicitly.
