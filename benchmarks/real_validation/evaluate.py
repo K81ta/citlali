@@ -48,8 +48,8 @@ def sam_lines(path):
         raise RuntimeError(f'samtools view failed on {path}')
 
 
-def primary_alignments(source):
-    """Primary records, mapped or not.
+def alignments(source):
+    """Primary records, mapped or not, and mapped supplementary records.
 
     `1=path` and `2=path` give the mate of a single-end file. `swap=path` exchanges the mates of a paired file:
     Bismark flags R1 of a PBAT pair as the second mate, and BISCUIT reads PBAT mates in reverse order.
@@ -61,18 +61,67 @@ def primary_alignments(source):
             continue
         f = line.rstrip('\n').split('\t')
         flag = int(f[1])
-        if flag & 0x900:
+        if flag & 0x100 or flag & 0x804 == 0x804:
             continue
         tags = {tag[:2]: tag[5:] for tag in f[11:]}
         yield Alignment(read_name(f[0]), second if flag & 0x80 else first, flag, f[2], int(f[3]) - 1, int(f[4]),
                         [(int(n), op) for n, op in CIGAR.findall(f[5])], tags)
 
 
-def alignment_class(record, min_clip=1):
-    """Split when SA links another piece of the read; soft-clipped when bases are only left out."""
+def primary_alignments(source):
+    return (record for record in alignments(source) if not record.flag & 0x800)
+
+
+def read_length(record):
+    """Bases of the original read, hard-clipped ones included."""
+    return sum(n for n, op in record.cigar if op in 'MIS=XH')
+
+
+def template_positions(record):
+    """{offset from the 5' end of the original read: (contig, reverse, reference position)}"""
+    length, reverse = read_length(record), bool(record.flag & 16)
+    query, reference, places = 0, record.position, {}
+    for n, op in record.cigar:
+        if op in 'M=X':
+            for i in range(n):
+                offset = query + i
+                places[length - 1 - offset if reverse else offset] = record.contig, reverse, reference + i
+        query += n if op in 'MIS=XH' else 0
+        reference += n if op in 'MDN=X' else 0
+    return places
+
+
+def query_masks(record):
+    """(aligned, inserted) as bit masks over offsets from the 5' end of the original read."""
+    length, query, masks = read_length(record), 0, {'aligned': 0, 'inserted': 0}
+    for n, op in record.cigar:
+        if op in 'M=XI':
+            start = length - query - n if record.flag & 16 else query
+            masks['inserted' if op == 'I' else 'aligned'] |= ((1 << n) - 1) << start
+        query += n if op in 'MIS=XH' else 0
+    return masks['aligned'], masks['inserted']
+
+
+def base_counts(primary, supplementaries=()):
+    """(aligned, inserted, clipped) bases of one read. A base aligned by several records counts once. A base that no
+    record aligns is inserted if a record places it in an insertion, and clipped otherwise."""
+    length = read_length(primary)
+    aligned = inserted = 0
+    for record in (primary, *supplementaries):
+        if read_length(record) != length:
+            raise ValueError(f'{record.name}: CIGARs of one read describe different read lengths')
+        a, i = query_masks(record)
+        aligned |= a
+        inserted |= i
+    inserted &= ~aligned
+    return aligned.bit_count(), inserted.bit_count(), length - (aligned | inserted).bit_count()
+
+
+def alignment_class(record, supplementaries=(), min_clip=1):
+    """Split when SA or a supplementary record gives another piece; soft-clipped when bases are only left out."""
     if record.flag & 4:
-        return 'unmapped'
-    if 'SA' in record.tags:
+        return UNMAPPED
+    if 'SA' in record.tags or supplementaries:
         return 'split'
     clipped = sum(n for n, op in record.cigar if op in 'SH')
     return 'soft_clipped' if clipped >= min_clip else 'full_length'
@@ -82,70 +131,158 @@ def evidence_class(record):
     """Reading of ZT and MAPQ. A limited search without a known competitor cannot exceed MAPQ 20, nor can an
     unresolved competitor exceed 19. The BAM has no flag for a limited search, so that class is a proxy: it also
     holds low score margins, and a limited search with a wide margin counts as clear."""
-    if record.flag & 4:
-        return 'unmapped'
     if record.tags.get('ZT') == '1' or record.mapq == 0:
         return 'ambiguous'
     return 'clear' if record.mapq > 20 else 'search_limited_proxy'
 
 
-def load_classes(sources, classify):
-    """(name, mate) -> class. In a later file, only a mapped read replaces an unmapped one."""
-    classes = {}
+def load_reads(sources, summarize):
+    """(name, mate) -> summarize(primary, supplementaries), or None for a read with only unmapped records.
+
+    The first file with a mapped primary is adopted for a read, with the supplementary records of that file only.
+    """
+    reads = {}
     for source in sources:
-        for record in primary_alignments(source):
-            key, value = (record.name, record.mate), classify(record)
-            if classes.get(key, 'unmapped') == 'unmapped':
-                classes[key] = value
-    return classes
+        primaries, supplementaries = {}, defaultdict(list)
+        for record in alignments(source):
+            key = record.name, record.mate
+            if reads.get(key) is not None:
+                continue
+            if record.flag & 0x800:
+                supplementaries[key].append(record)
+            elif key not in primaries or primaries[key].flag & 4:
+                primaries[key] = record
+        for key, record in primaries.items():
+            reads[key] = None if record.flag & 4 else summarize(record, supplementaries.get(key, ()))
+    return reads
 
 
-def transitions(test, baseline):
-    return Counter((baseline.get(key, 'unmapped'), test.get(key, 'unmapped')) for key in test.keys() | baseline.keys())
+UNMAPPED = 'unmapped_by_mapper'
+MISSING = 'missing_from_output'
+REMOVED = 'removed_by_preprocessing'
+NOT_PLACED = {UNMAPPED, MISSING, REMOVED}
 
 
-def recovery_report(test, baseline=(), min_clip=1):
-    """Reads recovered by soft clipping, by a split, or by a full-length alignment, each counted separately."""
-    bases = defaultdict(Counter)
+def fastq_cohort(sources):
+    """(name, mate) of every read. Files are R1 then R2, or any number of `1=path` and `2=path`."""
+    if not all(source.startswith(('1=', '2=')) for source in sources):
+        if len(sources) > 2 or any(source.startswith(('1=', '2=')) for source in sources):
+            raise ValueError('give R1 and R2, or mark every FASTQ with 1= or 2=')
+        sources = [f'{mate}={path}' for mate, path in enumerate(sources, 1)]
+    cohort = set()
+    for source in sources:
+        mate = int(source[0])
+        for name, *_ in fastq(source[2:]):
+            if (name, mate) in cohort:
+                raise ValueError(f'{name} (R{mate}) occurs twice in the FASTQ input')
+            cohort.add((name, mate))
+    return cohort
 
-    def classify(record):
-        name = alignment_class(record, min_clip)
-        for n, op in record.cigar:
-            if op in 'M=X':
-                bases[name]['aligned'] += n
-            elif op in 'SH':
-                bases[name]['clipped'] += n
-        return name
 
-    classes = load_classes(test, classify)
-    report = {'reads': dict(Counter(classes.values())), 'bases': {name: dict(c) for name, c in bases.items()}}
-    if baseline:
-        moves = transitions(classes, load_classes(baseline, lambda r: alignment_class(r, min_clip)))
-        report |= gains_and_losses(moves)
-        report['both_mapped'] = {f'{a}->{b}': n for (a, b), n in sorted(moves.items()) if 'unmapped' not in (a, b)}
-    return report
+class Cohort:
+    """The reads that a report counts, and why each unplaced one is unplaced."""
+
+    def __init__(self, *outputs, input_fastq=(), trimmed_fastq=(), baseline_trimmed_fastq=()):
+        self.fixed = bool(input_fastq)
+        if not self.fixed and (trimmed_fastq or baseline_trimmed_fastq):
+            raise ValueError('a trimmed FASTQ needs the input FASTQ')
+        seen = set().union(*outputs)
+        self.reads = fastq_cohort(input_fastq) if self.fixed else seen
+        self.outside = len(seen - self.reads)
+        self.trimmed = fastq_cohort(trimmed_fastq) if trimmed_fastq else None
+        self.baseline_trimmed = fastq_cohort(baseline_trimmed_fastq) if baseline_trimmed_fastq else self.trimmed
+        for trimmed in (self.trimmed, self.baseline_trimmed):
+            if trimmed is not None and not trimmed <= self.reads:
+                raise ValueError('the trimmed FASTQ has reads that the input FASTQ lacks')
+
+    def status(self, key, output, name, trimmed):
+        """`name` turns the summary of a mapped read into its class. Output records win over the trimmed FASTQ."""
+        if key in output:
+            return UNMAPPED if output[key] is None else name(output[key])
+        return REMOVED if trimmed is not None and key not in trimmed else MISSING
+
+    def report(self, counts):
+        result = {
+            'denominator_source': 'input_fastq_cohort' if self.fixed else 'sam_union_only',
+            'denominator_reads': len(self.reads),
+        }
+        if self.fixed:
+            result['output_reads_outside_input'] = self.outside
+            if self.trimmed is None:
+                result['caveat'] = f'No trimmed FASTQ: {MISSING} also holds reads removed by preprocessing.'
+        else:
+            result['caveat'] = ('Reads absent from every SAM or BAM are not counted, so losses in preprocessing '
+                                'or output are hidden and fractions have no fixed denominator.')
+        return result | {'reads': dict(counts)}
 
 
 def gains_and_losses(moves):
-    return {
-        'gained': {b: n for (a, b), n in sorted(moves.items()) if a == 'unmapped' != b},
-        'lost': {a: n for (a, b), n in sorted(moves.items()) if b == 'unmapped' != a},
+    """Changes of placement in a Counter of (baseline status, test status)."""
+    changes = {key: Counter() for key in ('gained', 'gained_from', 'lost', 'lost_to')}
+    for (before, after), n in sorted(moves.items()):
+        if before in NOT_PLACED and after not in NOT_PLACED:
+            changes['gained'][after] += n
+            changes['gained_from'][before] += n
+        elif before not in NOT_PLACED and after in NOT_PLACED:
+            changes['lost'][before] += n
+            changes['lost_to'][after] += n
+    return {key: dict(value) for key, value in changes.items()}
+
+
+def recovery_report(test, baseline=(), min_clip=1, **fastqs):
+    """Reads recovered by soft clipping, by a split, or by a full-length alignment, each counted separately."""
+    def summarize(primary, supplementaries):
+        listed = primary.tags.get('SA', '').count(';')
+        return (alignment_class(primary, supplementaries, min_clip), listed > len(supplementaries),
+                *base_counts(primary, supplementaries))
+
+    reads = load_reads(test, summarize)
+    before = load_reads(baseline, lambda primary, extra: alignment_class(primary, extra, min_clip))
+    cohort = Cohort(reads, before, **fastqs)
+    counts, moves, incomplete = Counter(), Counter(), 0
+    bases = defaultdict(lambda: Counter(aligned=0, inserted=0, clipped=0))
+    for key in cohort.reads:
+        after = cohort.status(key, reads, lambda value: value[0], cohort.trimmed)
+        counts[after] += 1
+        if baseline:
+            moves[cohort.status(key, before, str, cohort.baseline_trimmed), after] += 1
+        if reads.get(key) is not None:
+            _, partial, *numbers = reads[key]
+            incomplete += partial
+            bases[after].update(dict(zip(('aligned', 'inserted', 'clipped'), numbers)))
+    report = cohort.report(counts) | {
+        'bases': {name: dict(value) for name, value in bases.items()},
+        'split_reads_with_missing_supplementary': incomplete,
     }
+    if incomplete:
+        report['split_caveat'] = 'SA lists pieces without a record in the file. Their bases count as clipped.'
+    if baseline:
+        report |= gains_and_losses(moves)
+        report['both_mapped'] = {f'{a}->{b}': n for (a, b), n in sorted(moves.items())
+                                 if a not in NOT_PLACED and b not in NOT_PLACED}
+    return report
 
 
-def gains_report(citlali, baseline):
+def gains_report(citlali, baseline, **fastqs):
     """Reads CITLALI places and the baseline does not, by the strength of CITLALI's own evidence."""
-    pairs = load_classes(citlali, lambda r: (evidence_class(r), alignment_class(r)) if not r.flag & 4 else 'unmapped')
-    evidence = {key: value if value == 'unmapped' else value[0] for key, value in pairs.items()}
-    mapped = load_classes(baseline, lambda r: 'unmapped' if r.flag & 4 else 'mapped')
-    gained = Counter('/'.join(value) for key, value in pairs.items()
-                     if value != 'unmapped' and mapped.get(key, 'unmapped') == 'unmapped')
-    moves = transitions(evidence, mapped)
-    return {
-        'reads': dict(Counter(evidence.values())),
-        'gained': {name: moves['unmapped', name] for name in ('clear', 'ambiguous', 'search_limited_proxy')},
-        'gained_by_alignment': dict(sorted(gained.items())),
-        'lost': moves['mapped', 'unmapped'],
+    reads = load_reads(citlali, lambda primary, extra: (evidence_class(primary), alignment_class(primary, extra)))
+    before = load_reads(baseline, lambda primary, extra: 'mapped')
+    cohort = Cohort(reads, before, **fastqs)
+    counts, moves, by_alignment = Counter(), Counter(), Counter()
+    for key in cohort.reads:
+        after = cohort.status(key, reads, lambda value: value[0], cohort.trimmed)
+        earlier = cohort.status(key, before, str, cohort.baseline_trimmed)
+        counts[after] += 1
+        moves[earlier, after] += 1
+        if after not in NOT_PLACED and earlier in NOT_PLACED:
+            by_alignment['/'.join(reads[key])] += 1
+    changes = gains_and_losses(moves)
+    return cohort.report(counts) | {
+        'gained': {name: changes['gained'].get(name, 0) for name in ('clear', 'ambiguous', 'search_limited_proxy')},
+        'gained_from': changes['gained_from'],
+        'gained_by_alignment': dict(sorted(by_alignment.items())),
+        'lost': sum(changes['lost'].values()),
+        'lost_to': changes['lost_to'],
     }
 
 
@@ -177,7 +314,7 @@ def tail_length(bases, base, min_run=10):
 
 def polyg_report(paths, sam=(), min_run=10, min_length=20):
     """Tails per mate. The other three bases give the background expected from real sequence."""
-    mapped = {key for key, value in load_classes(sam, alignment_class).items() if value != 'unmapped'} if sam else None
+    mapped = {key for key, value in load_reads(sam, alignment_class).items() if value} if sam else None
     report = {}
     for mate, path in enumerate(paths, 1):
         tails, count, placed = Counter(), Counter(), Counter()
@@ -359,10 +496,11 @@ def level(counts):
     return counts[0] / sum(counts)
 
 
-def support(counts, truth, tolerance):
+def concordance(counts, truth, tolerance):
+    """Agreement in level with an orthogonal assay. It does not confirm where the reads came from."""
     if truth is None:
         return 'no_truth'
-    return 'supported' if abs(level(counts) - level(truth)) <= tolerance else 'unsupported'
+    return 'concordant' if abs(level(counts) - level(truth)) <= tolerance else 'discordant'
 
 
 def site_report(calls, truth, comparator=None, variants=None, regions=None, fragments=None,
@@ -396,9 +534,9 @@ def site_report(calls, truth, comparator=None, variants=None, regions=None, frag
                         difference['shared_calls_vs_truth'].add(a, t)
                         difference['shared_comparator_vs_truth'].add(b, t)
                 elif a:
-                    count['additional', support(a, t, tolerance)] += 1
+                    count['additional', concordance(a, t, tolerance)] += 1
                 elif b:
-                    count['missing', support(b, t, tolerance)] += 1
+                    count['missing', concordance(b, t, tolerance)] += 1
 
     def summary(name):
         count = counts[name]
@@ -409,10 +547,11 @@ def site_report(calls, truth, comparator=None, variants=None, regions=None, frag
         result |= {key: value.report() for key, value in differences[name].items()}
         if comparator_given:
             for side in ('additional', 'missing'):
-                result[side] = {key: count[side, key] for key in ('supported', 'unsupported', 'no_truth')}
+                result[side] = {key: count[side, key] for key in ('concordant', 'discordant', 'no_truth')}
         return result
 
-    report = {'min_depth': min_depth, 'truth_min_depth': truth_min_depth, 'tolerance': tolerance, 'all': summary('all')}
+    report = {'site_use': 'concordance with an orthogonal assay; not confirmed placement', 'min_depth': min_depth,
+              'truth_min_depth': truth_min_depth, 'tolerance': tolerance, 'all': summary('all')}
     if variants is not None:
         report['strata_use'] = 'stratification only; not per-read origin truth'
         report['strata'] = {name: summary(name) for name in sorted(counts) if name != 'all'}
@@ -442,7 +581,8 @@ def main():
     sites.add_argument('--tolerance', type=float, default=0.2)
 
     recovery = commands.add_parser('recovery', help='soft-clipped and split placements, from CIGAR and SA')
-    recovery.add_argument('--test', nargs='+', required=True, help='SAM or BAM; 2=FILE for single-end R2, swap=FILE for swapped mates')
+    recovery.add_argument('--test', nargs='+', required=True,
+                          help='SAM or BAM; 2=FILE for single-end R2, swap=FILE for swapped mates')
     recovery.add_argument('--baseline', nargs='+', default=[])
     recovery.add_argument('--min-clip', type=int, default=1)
 
@@ -450,12 +590,21 @@ def main():
     gains.add_argument('--citlali', nargs='+', required=True)
     gains.add_argument('--baseline', nargs='+', required=True)
 
+    for command in (recovery, gains):
+        command.add_argument('--input-fastq', nargs='+', default=[],
+                             help='untrimmed R1 and R2, or 1=FILE and 2=FILE; fixes the denominator')
+        command.add_argument('--trimmed-fastq', nargs='+', default=[], help='the FASTQ that the mappers read')
+        command.add_argument('--baseline-trimmed-fastq', nargs='+', default=[],
+                             help='for the baseline only, if it read another FASTQ')
+
     polyg = commands.add_parser('polyg', help="3' poly-G tails in FASTQ")
     polyg.add_argument('fastq', nargs='+', help='R1, then R2')
     polyg.add_argument('--sam', nargs='+', default=[], help='alignments of the same untrimmed names')
     polyg.add_argument('--min-run', type=int, default=10)
     polyg.add_argument('--min-length', type=int, default=20)
     args = parser.parse_args()
+    if args.command in ('recovery', 'gains'):
+        fastqs = {name: getattr(args, name) for name in ('input_fastq', 'trimmed_fastq', 'baseline_trimmed_fastq')}
 
     if args.command == 'sites':
         if bool(args.vcf) != bool(args.confident_bed):
@@ -473,9 +622,9 @@ def main():
             load_regions(args.confident_bed) if args.vcf else None,
             args.fragments, args.min_depth, args.truth_min_depth, args.tolerance)
     elif args.command == 'recovery':
-        result = recovery_report(args.test, args.baseline, args.min_clip)
+        result = recovery_report(args.test, args.baseline, args.min_clip, **fastqs)
     elif args.command == 'gains':
-        result = gains_report(args.citlali, args.baseline)
+        result = gains_report(args.citlali, args.baseline, **fastqs)
     else:
         if len(args.fastq) > 2:
             parser.error('give R1, or R1 and R2')

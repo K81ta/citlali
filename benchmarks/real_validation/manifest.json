@@ -1,8 +1,9 @@
 {
   "schema": 1,
   "issue": 72,
-  "locked_on": "2026-12-22",
-  "status": "inputs locked; execution waits until #70 and #71 freeze the mapper policy",
+  "prepared_on": "2026-12-22",
+  "status": "preparation; mapper commit, trim lengths, and PBAT orientation are not yet finalized",
+  "execution": "waits until #70 and #71 freeze the mapper policy",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
@@ -12,7 +13,7 @@
   "manual_confirmation": [
     {
       "item": "EpiQC PromethION data",
-      "reason": "The paper cites SRR13050956-SRR13051274 for all sequencing, but all 319 runs are Illumina NovaSeq 6000, and GSE186383 lists no ONT file. The ONT truth locked below is another data set of the same cell lines."
+      "reason": "The paper cites SRR13050956-SRR13051274 for all sequencing, but all 319 runs are Illumina NovaSeq 6000, and GSE186383 lists no ONT file. The ONT truth listed below is another data set, from a separate culture of the same cell lines."
     },
     {
       "item": "GSE203292 clip length",
@@ -485,11 +486,11 @@
           "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
           "citlali_options": "--trim 0 --trim-3p 0",
           "lengths": null,
-          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Lock the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
+          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
         },
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim and --trim-3p set to the locked matched lengths",
+          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
           "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
         },
         "calibration_runs": [
@@ -542,7 +543,7 @@
       "truth": {
         "ont": {
           "verified": true,
-          "same_specimen": "same cell line, independent culture and sequencing; not the EpiQC ONT run",
+          "specimen_relation": "separate culture of the same cell line, sequenced independently; not same-specimen truth for EpiQC, so a difference can be biological",
           "format": "modkit bedMethyl, both strands combined, GRCh38; sum the haplotype and ungrouped files. 5mC + 5hmC corresponds to bisulfite and EM-seq.",
           "HG002": [
             {
@@ -600,7 +601,7 @@
         "epic_array": {
           "verified": true,
           "geo": "GSE230132",
-          "same_specimen": "EpiQC study, 850k array",
+          "specimen_relation": "850k array data of the EpiQC study itself",
           "beta_matrix": {
             "url": "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE230nnn/GSE230132/suppl/GSE230132_funnorm.beta.txt.gz",
             "bytes": 217716158
@@ -913,11 +914,11 @@
           "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
           "citlali_options": "--trim 0 --trim-3p 0",
           "lengths": null,
-          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Lock the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
+          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
         },
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim and --trim-3p set to the locked matched lengths",
+          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
           "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
         },
         "calibration_runs": [
@@ -1030,11 +1031,11 @@
           "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
           "citlali_options": "--trim 0 --trim-3p 0",
           "lengths": null,
-          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Lock the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
+          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
         },
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim and --trim-3p set to the locked matched lengths",
+          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
           "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
         },
         "calibration_runs": [
@@ -1408,7 +1409,7 @@
         "hairpin_proxy.py score {out}/recovered.sam {test_bam}"
       ],
       "caveats": [
-        "The unambiguous subset depends on the DNA aligner and is easier than the library.",
+        "The proxy-selected reads depend on BWA-MEM2 and are easier than the library. The selection is not independent ground truth.",
         "E14TG2a is a 129 line, so the reference differs from the sample."
       ]
     },
@@ -1662,7 +1663,9 @@
       "Report null and unfavourable results."
     ],
     "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Check it against counts.search in citlali.json.",
-    "not_implemented": [
+    "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
+    "denominator": "Give recovery and gains the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
+    "remaining_issue_72_work": [
       "true 3-prime endpoint subset from FASTQ adapter and overlap evidence",
       "placement comparison for the two DNA panels, which have no per-read truth"
     ]

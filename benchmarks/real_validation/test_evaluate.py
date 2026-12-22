@@ -49,23 +49,102 @@ class Reads(Files):
         baseline = self.write('base.sam', *(sam(n, **UNMAPPED) for n in ('full', 'clip', 'split')), sam('base'),
                               sam('none'))
         report = evaluate.recovery_report([test], [baseline])
-        self.assertEqual(report['reads'], {'full_length': 2, 'soft_clipped': 1, 'split': 1, 'unmapped': 1})
+        self.assertEqual(report['reads'], {'full_length': 2, 'soft_clipped': 1, 'split': 1, 'unmapped_by_mapper': 1})
         self.assertEqual(report['gained'], {'full_length': 1, 'soft_clipped': 1, 'split': 1})
         self.assertEqual(report['lost'], {'full_length': 1})
         self.assertEqual(report['both_mapped'], {'full_length->full_length': 1})
-        self.assertEqual(report['bases']['soft_clipped'], {'aligned': 30, 'clipped': 20})
+        self.assertEqual(report['bases']['soft_clipped'], {'aligned': 30, 'inserted': 0, 'clipped': 20})
+        self.assertEqual(report['bases']['split'], {'aligned': 50, 'inserted': 0, 'clipped': 0})
         self.assertEqual(evaluate.recovery_report([test], min_clip=21)['reads']['full_length'], 3)
 
     def test_single_end_rescue_of_r2_joins_the_pair(self):
         pair = self.write('pair.sam', sam('a_1:N:0:X', 99), sam('a_2:N:0:X', 147))
         single = self.write('single2.sam', sam('b_2:N:0:X'))
-        self.assertEqual(set(evaluate.load_classes([pair, f'2={single}'], evaluate.alignment_class)),
+        self.assertEqual(set(evaluate.load_reads([pair, f'2={single}'], evaluate.alignment_class)),
                          {('a', 1), ('a', 2), ('b', 2)})
 
     def test_swapped_mates_of_a_pbat_pair(self):
         pair = self.write('pair=x.sam', sam('a', 147), sam('a', 99, cigar='40M10S'))
-        self.assertEqual(evaluate.load_classes([f'swap={pair}'], evaluate.alignment_class),
+        self.assertEqual(evaluate.load_reads([f'swap={pair}'], evaluate.alignment_class),
                          {('a', 1): 'full_length', ('a', 2): 'soft_clipped'})
+
+    def test_a_mate_in_two_files_is_adopted_once(self):
+        first, second = self.write('a.sam', sam('x')), self.write('b.sam', sam('x', pos=5001))
+        report = evaluate.recovery_report([first, second])
+        self.assertEqual(report['reads'], {'full_length': 1})
+        self.assertEqual(report['bases'], {'full_length': {'aligned': 50, 'inserted': 0, 'clipped': 0}})
+
+    def test_supplementary_records_come_from_the_adopted_file(self):
+        tag = 'SA:Z:chr2,5,+,40S60M,40,0;'
+        unmapped = self.write('a.sam', sam('x', **UNMAPPED))
+        adopted = self.write('b.sam', sam('x', 0, 101, 40, '40M60S', tag))
+        other = self.write('c.sam', sam('x', 0, 101, 40, '40M60S', tag), sam('x', 2048, 5, 40, '40H60M'))
+        report = evaluate.recovery_report([unmapped, adopted, other])
+        self.assertEqual(report['bases']['split'], {'aligned': 40, 'inserted': 0, 'clipped': 60})
+        self.assertEqual(report['split_reads_with_missing_supplementary'], 1)
+        self.assertIn('SA lists pieces', report['split_caveat'])
+
+    def test_split_pieces_share_the_read_coordinates(self):
+        tag = 'SA:Z:chr2,5,+,40S60M,40,0;'
+        for name, primary, pieces, expected in (
+                ('adjacent', (0, '40M60S'), [(2048, '40H60M')], (100, 0, 0)),
+                ('overlap', (0, '50M50S'), [(2048, '40H60M')], (100, 0, 0)),
+                ('opposite strands', (0, '40M60S'), [(2064, '60M40H')], (100, 0, 0)),
+                ('gap', (16, '60S40M'), [(2064, '50M50H')], (90, 0, 10)),
+                ('insertion', (0, '20M5I15M60S'), [(2048, '40H60M')], (95, 5, 0)),
+                ('ignored', (0, '40M60S'), [(2048, '40H60M'), (256, '100M'), (2052, '100M')], (100, 0, 0))):
+            with self.subTest(name):
+                flag, cigar = primary
+                path = self.write('s.sam', *(sam('x', f, 5, 40, c) for f, c in pieces),
+                                  sam('x', flag, 101, 40, cigar, tag))
+                report = evaluate.recovery_report([path])
+                self.assertEqual(report['reads'], {'split': 1})
+                self.assertEqual(tuple(report['bases']['split'].values()), expected)
+                self.assertEqual(report['split_reads_with_missing_supplementary'], 0)
+
+    def test_fixed_input_cohort(self):
+        def reads(name, names, mate):
+            return self.fastq(name, [(f'{n} {mate}/{mate}', 'ACGT', 'I') for n in names])
+
+        names = ('mapped', 'unmapped', 'trimmed', 'missing')
+        kept = [n for n in names if n != 'trimmed']
+        raw = [reads(f'raw{m}.fq', names, m) for m in (1, 2)]
+        cut = [reads(f'cut{m}.fq.gz', kept, m) for m in (1, 2)]
+        test = self.write('t.sam', *(sam('mapped', f) for f in (99, 147)), *(sam('unmapped', f) for f in (77, 141)),
+                          sam('stranger'))
+        base = self.write('b.sam', sam('missing', 99), sam('unmapped', 77, 0, 0, '*'))
+        report = evaluate.recovery_report([test], [base], input_fastq=raw, trimmed_fastq=cut)
+        self.assertEqual((report['denominator_source'], report['denominator_reads']), ('input_fastq_cohort', 8))
+        self.assertEqual(report['reads'], {'full_length': 2, 'unmapped_by_mapper': 2, 'removed_by_preprocessing': 2,
+                                           'missing_from_output': 2})
+        self.assertEqual((report['gained_from'], report['lost_to']),
+                         ({'missing_from_output': 2}, {'missing_from_output': 1}))
+        self.assertEqual((report['output_reads_outside_input'], report['bases']['full_length']['aligned']), (1, 100))
+        self.assertNotIn('caveat', report)
+
+        report = evaluate.gains_report([test], [base], input_fastq=[f'2={raw[1]}', f'1={raw[0]}'])
+        self.assertEqual(report['reads'], {'clear': 2, 'unmapped_by_mapper': 2, 'missing_from_output': 4})
+        self.assertIn('also holds reads removed by preprocessing', report['caveat'])
+
+        report = evaluate.gains_report([test], [base], input_fastq=raw, baseline_trimmed_fastq=cut)
+        self.assertEqual(report['reads']['missing_from_output'], 4)
+
+    def test_sam_union_is_named_as_the_denominator(self):
+        path = self.write('t.sam', sam('a'), sam('b', **UNMAPPED))
+        for report in (evaluate.recovery_report([path]), evaluate.gains_report([path], [path])):
+            self.assertEqual((report['denominator_source'], report['denominator_reads']), ('sam_union_only', 2))
+            self.assertIn('hidden', report['caveat'])
+
+    def test_cohort_input_errors(self):
+        raw = self.fastq('raw.fq', [('a', 'ACGT', 'I')])
+        other = self.fastq('other.fq', [('b', 'ACGT', 'I')])
+        test = [self.write('t.sam', sam('a'))]
+        for message, options in (('needs the input', {'trimmed_fastq': [raw]}),
+                                 ('lacks', {'input_fastq': [raw], 'trimmed_fastq': [other]}),
+                                 ('twice', {'input_fastq': [f'1={raw}', f'1={raw}']}),
+                                 ('mark every', {'input_fastq': [raw, f'2={raw}']})):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                evaluate.recovery_report(test, **options)
 
     def test_gains_by_evidence(self):
         citlali = self.write(
@@ -163,8 +242,8 @@ class Sites(Files):
         self.assertEqual((total['usable_sites'], total['covered_sites'], total['depth']), (4, 5, 41))
         self.assertEqual(total['depth_per_million_fragments'], 20.5)
         self.assertEqual(total['usable_sites_per_million_fragments'], 2)
-        self.assertEqual(total['additional'], {'supported': 1, 'unsupported': 1, 'no_truth': 1})
-        self.assertEqual(total['missing'], {'supported': 1, 'unsupported': 0, 'no_truth': 1})
+        self.assertEqual(total['additional'], {'concordant': 1, 'discordant': 1, 'no_truth': 1})
+        self.assertEqual(total['missing'], {'concordant': 1, 'discordant': 0, 'no_truth': 1})
         self.assertEqual(total['truth_sites_missing'], 2)
         self.assertEqual((total['calls_vs_truth']['sites'], total['calls_vs_truth']['discordant_sites']), (3, 1))
         self.assertAlmostEqual(total['calls_vs_truth']['mean_difference'], (0.1 + 0 - 1) / 3)
@@ -223,20 +302,69 @@ class Hairpin(Files):
         self.assertEqual(list(evaluate.fastq(out[0])), [('x', self.top, '5' * n)])
         self.assertEqual(list(evaluate.fastq(out[1])), [('x', r1[:n], 'I' * n)])
 
+    def scored(self, truth, *records, **options):
+        return hairpin_proxy.score(self.write('truth.sam', *truth), self.write('test.sam', *records), **options)
+
+    def outcome(self, report):
+        """The only outcome, with its base counts."""
+        names = [name for name in hairpin_proxy.OUTCOMES if report[name]]
+        self.assertEqual(sum(report[name] for name in names), report['proxy_selected_reads'])
+        self.assertEqual(sum(report[key] for key in hairpin_proxy.BASES[:3]), 100)
+        return *names, report['correct_bases'], report['wrong_bases'], report['unplaced_bases']
+
+    def test_complete_partial_and_wrong_split(self):
+        truth = [sam('x', mapq=60, cigar='100M')]
+        self.assertEqual(self.outcome(self.scored(truth, sam('x', cigar='100M'))), ('complete_correct', 100, 0, 0))
+        short = sam('x', 0, 101, 40, '10M90S')
+        self.assertEqual(self.outcome(self.scored(truth, short)), ('partial_correct', 10, 0, 90))
+        elsewhere = sam('x', 2048, 9001, 40, '10H90M', contig='chr2')
+        for records in ((short, elsewhere), (elsewhere, short)):
+            report = self.scored(truth, *records)
+            self.assertEqual(self.outcome(report), ('any_wrong', 10, 90, 0))
+            self.assertEqual(report['by_alignment']['split']['any_wrong'], 1)
+        self.assertEqual(report['wrong_fraction_of_placed'], 1)
+        self.assertEqual(report['wrong_base_fraction_of_placed'], 0.9)
+
+    def test_reverse_strand_pieces_with_hard_clips(self):
+        # Reverse strand: the 5' end of the read is at the right, so 90M10H holds offsets 10-99 of the read.
+        truth = [sam('x', 16, 101, 60, '100M')]
+        report = self.scored(truth, sam('x', 16, 191, 40, '90S10M'), sam('x', 2064, 101, 40, '90M10H'))
+        self.assertEqual(self.outcome(report), ('complete_correct', 100, 0, 0))
+
+    def test_overlapping_pieces(self):
+        truth = [sam('x', mapq=60, cigar='100M')]
+        first = sam('x', 0, 101, 40, '60M40S')
+        agree, disagree = sam('x', 2048, 141, 40, '40H60M'), sam('x', 2048, 5001, 40, '40H60M')
+        self.assertEqual(self.outcome(self.scored(truth, first, agree)), ('complete_correct', 100, 0, 0))
+        for records in ((first, disagree), (disagree, first)):
+            self.assertEqual(self.outcome(self.scored(truth, *records)), ('any_wrong', 40, 60, 0))
+
     def test_origin_score(self):
-        names = ('same', 'clipped', 'reverse', 'strand', 'elsewhere', 'unplaced', 'tied')
-        truth = self.write('truth.sam', *(sam(n, 16 if n == 'reverse' else 0, mapq=60) for n in names),
-                           sam('repeat', mapq=0), sam('partial', mapq=60, cigar='40M10S'))
-        test = self.write(
-            'test.sam', sam('same'), sam('clipped', pos=111, cigar='10S40M'), sam('reverse', 16, 101, 40, '45M5S'),
-            sam('strand', 16), sam('elsewhere', pos=5001, mapq=10), sam('unplaced', **UNMAPPED),
-            sam('tied', 0, 9001, 0, '50M', 'ZT:i:1'), sam('repeat'), sam('partial'))
-        report = hairpin_proxy.score(truth, test)
-        self.assertEqual((report['recovered_reads'], report['unambiguous_reads'], report['unplaced']), (9, 7, 1))
-        self.assertEqual((report['correct'], report['wrong']), (3, 3))
-        self.assertEqual((report['confident']['correct'], report['confident']['wrong']), (3, 1))
-        self.assertEqual(report['by_alignment']['soft_clipped'], {'correct': 2, 'wrong': 0})
+        names = ('same', 'clipped', 'reverse', 'strand', 'elsewhere', 'unplaced', 'tied', 'absent')
+        report = self.scored(
+            [*(sam(n, 16 if n == 'reverse' else 0, mapq=60) for n in names), sam('repeat', mapq=0),
+             sam('partial', mapq=60, cigar='40M10S')],
+            sam('same'), sam('same', 256, 7001), sam('clipped', pos=111, cigar='10S40M'),
+            sam('reverse', 16, 101, 40, '45M5S'), sam('strand', 16), sam('elsewhere', pos=5001, mapq=10),
+            sam('unplaced', **UNMAPPED), sam('tied', 0, 9001, 0, '50M', 'ZT:i:1'), sam('repeat'), sam('partial'))
+        self.assertEqual((report['recovered_reads'], report['proxy_selected_reads']), (10, 8))
+        self.assertEqual([report[name] for name in hairpin_proxy.OUTCOMES], [1, 2, 3, 2])
+        self.assertEqual((report['absent_from_converted_sam'], report['wrong_fraction_of_placed']), (1, 0.5))
+        self.assertEqual([report['confident'][name] for name in hairpin_proxy.OUTCOMES], [1, 2, 1, 0])
+        self.assertEqual(report['by_alignment']['soft_clipped']['partial_correct'], 2)
         self.assertIn('single-end, single-strand', report['scope'])
+        self.assertIn('not independent ground truth', report['proxy_selection_rule'])
+
+    def test_bases_outside_the_expected_places(self):
+        report = self.scored([sam('x', mapq=60, cigar='40M10I50M')], sam('x', cigar='100M'))
+        self.assertEqual([report[key] for key in hairpin_proxy.BASES], [40, 50, 0, 10])
+
+    def test_inputs_that_cannot_be_compared(self):
+        truth = [sam('x', mapq=60, cigar='100M')]
+        with self.assertRaisesRegex(ValueError, 'different read lengths'):
+            self.scored(truth, sam('x', cigar='90M'))
+        with self.assertRaisesRegex(ValueError, 'without a mapped primary'):
+            self.scored(truth, sam('x', 2048, 101, 40, '10H90M'))
 
     def test_paired_input_is_refused(self):
         truth = self.write('truth.sam', sam('x', mapq=60))
@@ -245,6 +373,15 @@ class Hairpin(Files):
 
 
 class Manifest(unittest.TestCase):
+    def test_status_and_remaining_work(self):
+        self.assertTrue(self.manifest['status'].startswith('preparation'))
+        self.assertIn('prepared_on', self.manifest)
+        remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
+        self.assertIn('true 3-prime endpoint', remaining)
+        self.assertIn('DNA', remaining)
+        ont = self.manifest['panels']['epiqc']['truth']['ont']
+        self.assertIn('separate culture', ont['specimen_relation'])
+
     def setUp(self):
         self.manifest = json.loads((HERE / 'manifest.json').read_text())
 
