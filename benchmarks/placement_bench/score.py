@@ -21,9 +21,10 @@ from pathlib import Path
 from common import Fasta, items, parse_segments, read_bam, read_fastq, revcomp, rows
 from oracle import MAX_EDITS, SmallReference, equivalent_shifts, path_cost, truth_places
 
-CLASSES = ('correct', 'microhomology_equivalent', 'indistinguishable_tie', 'separable_wrong', 'wrong_strand',
-           'unmapped')
-RIGHT = CLASSES[:2]
+CLASSES = ('correct', 'microhomology_equivalent', 'equal_cost_alt', 'lower_cost_alt', 'separable_wrong',
+           'wrong_strand', 'unmapped')
+RIGHT, ALT, WRONG = CLASSES[:2], CLASSES[2:4], CLASSES[4:6]
+OUTCOMES = ('complete_correct', 'partial_recovery', 'any_tie_no_wrong', 'any_wrong', 'all_unmapped')
 MAPQ_BINS = ((0, 0), (1, 9), (10, 19), (20, 29), (30, 59), (60, 255))
 # A truth segment shorter than this is not expected to be found.
 MIN_SEGMENT = 20
@@ -31,53 +32,110 @@ MIN_SEGMENT = 20
 MAX_GAP = 2000
 
 SECTIONS = {
-    'bases': ('Placement of bases', 'Of the sequenced genomic bases: not adapters, trimmed primers or random inserts. '
-              '`unmapped` includes clipped bases. A wrong placement is an `indistinguishable_tie` if it explains '
-              'the bases of the true segment with no more edits than the truth, and `separable_wrong` otherwise.'),
-    'fragments': ('Placement of fragments', 'The most frequent class among the placed bases of each fragment.'),
-    'structure': ('Overlaps and splits', '`false_overlap`: the mates share reference bases although the reads do not '
-                  'overlap; of the non-overlapping fragments with both mates placed. `false_split`: of the placed '
-                  f'one-segment fragments. `missed_split`: of the placed fragments with two segments of at least '
-                  f'{MIN_SEGMENT} observed bases. `inserted_bases_placed`: of the random bases between two segments.'),
-    'wrong_by_mapq': ('Separable errors by MAPQ', '`separable_wrong` and `wrong_strand` bases, of all placed bases in '
-                      'that MAPQ bin.'),
-    'ends_evidence': ('Stage 1: physical ends, evidence', 'How the fragment ends were resolved, of all fragments.'),
-    'ends_truth': ('Stage 1: physical ends, truth', 'Fragments by what the reads really show. The denominators are the '
-                   'fragments that end inside the reads (`adapter`), whose reads overlap without adapter (`overlap`), '
-                   'and whose reads do not meet (`apart`, where leaving the length unresolved is right).'),
-    'discovery': ('Stage 2: discovery', f'Truth segments with at least {MIN_SEGMENT} observed bases that have an anchor '
-                  'on their locus, strand and comparison. `rival_anchor`: of the fragments with a known rival '
-                  'locus. `truth_without_rival`: only the true one of the two was found.'),
-    'limits': ('Stage 2: search limits', 'Of all fragments. `limited_*` splits `search_limited` by cause. '
-               '`maximal_flank_drop` is not flagged as limited by the mapper. `rescue_eligible`: '
-               'a primary anchor could seed a rescue. Causes can overlap.'),
-    'words': ('Stage 2: occurrences of the searched words', 'Of all occurrences of the primary and rescue words. '
-              '`true_truncation`: never examined. `flank_rejected`: extend worse than the examined ones. '
-              '`maximal_flank_dropped`: examined and not kept, because another hit extends further. '
-              '`below_minimum_flank`: the part of these with a flank too short to be kept.'),
-    'ranking': ('Stage 3: refinement and ranking', 'Best rank of a candidate that covers at least half of each truth '
-                'segment, of the fragments with such a segment. `lost_after_discovery`: anchors existed for every '
-                'segment, but no such candidate was kept (at most 32, or 128 with the enlarged budget; repeats with '
-                'more equal copies end here). `not_discovered`: a segment had no anchor.'),
+    'bases': (
+        'Placement of bases',
+        'Of the sequenced genomic bases: not adapters, trimmed primers or random inserts. `unmapped` includes '
+        'clipped bases. The reported path is compared with the true path alone: it needs as many edits '
+        '(`equal_cost_alt`), fewer (`lower_cost_alt`), or more (`separable_wrong`). A copy far from a correctly '
+        'placed mate is also `separable_wrong`. This is a pairwise comparison, not a genome-wide proof of '
+        'ambiguity.'),
+    'fragments': (
+        'Placement of fragments',
+        'A unit is the part of one true segment that one mate reads. One `separable_wrong` or `wrong_strand` base '
+        'makes the unit wrong. Without one, an alternative base makes it a tie. Otherwise it is right if any base '
+        'is placed. `any_wrong`: a unit is wrong. `any_tie_no_wrong`: none is wrong and one is a tie. '
+        '`partial_recovery`: some units are right and the others unmapped. `complete_correct`: every unit is '
+        'right.'),
+    'units': (
+        'Placement of mate/source units',
+        'Class of each unit, as defined above, of all units. `alt_beside_right`: the alternative '
+        'units with other bases at the truth. The read was split, and only the misplaced piece is compared: the '
+        'junction itself is not charged, so these are not evidence of ambiguity. `wrong_under_10_bases`: the wrong '
+        'units with fewer than 10 wrong bases, mostly beside an indel or a junction. `right_mostly_clipped`: right '
+        'units with under half of their bases placed.'),
+    'units_by_mapq': (
+        'Wrong units by MAPQ',
+        'Wrong units, of the units with a placed base in that MAPQ bin. A unit has the MAPQ of its own record: '
+        'the wrong one if it is wrong, else the one with most of its bases. `wrong_at_mapq20` pools every unit '
+        'with MAPQ 20 or more.'),
+    'fragments_majority': (
+        'Fragments by majority of bases (auxiliary)',
+        'The most frequent class among the placed bases. This hides a wrong or unmapped mate behind a correct '
+        'one.'),
+    'structure': (
+        'Overlaps and splits',
+        '`false_overlap`: the mates share reference bases although the reads do not overlap; of the '
+        'non-overlapping fragments with both mates placed. `false_split`: of the placed one-segment fragments. '
+        f'`missed_split`: of the placed fragments with two segments of at least {MIN_SEGMENT} observed bases. '
+        '`inserted_bases_placed`: of the random bases between two segments.'),
+    'wrong_by_mapq': (
+        'Wrong bases by MAPQ',
+        '`separable_wrong` and `wrong_strand` bases, of all placed bases in that MAPQ bin.'),
+    'ends_evidence': (
+        'Stage 1: physical ends, evidence',
+        'How the fragment ends were resolved, of all fragments.'),
+    'ends_truth': (
+        'Stage 1: physical ends, truth',
+        'Fragments by what the reads really show. The denominators are the fragments that end inside the reads '
+        '(`adapter`), whose reads overlap without adapter (`overlap`), and whose reads do not meet (`apart`, '
+        'where leaving the length unresolved is right).'),
+    'discovery': (
+        'Stage 2: discovery',
+        f'Truth segments with at least {MIN_SEGMENT} observed bases, by the anchors on their locus, strand and '
+        'comparison. `natural_missing`: no primary or rescue anchor. `truth_only_injected`: the part of these '
+        'that `--inject-truth` supplied after discovery. `post_injection_missing`: the rest, in runs with '
+        'injection. `rival_anchor`: of the fragments with a known rival locus. `truth_without_rival`: only the '
+        'true one of the two was found.'),
+    'limits': (
+        'Stage 2: search limits',
+        'Of all fragments. `limited_*` splits `search_limited` by cause. `maximal_flank_drop` is not flagged as '
+        'limited by the mapper. `rescue_eligible`: a primary anchor could seed a rescue. Causes can overlap.'),
+    'words': (
+        'Stage 2: occurrences of the searched words',
+        'Of all occurrences of the primary and rescue words. `true_truncation`: never examined. `flank_rejected`: '
+        'extend worse than the examined ones. `maximal_flank_dropped`: examined and not kept, because another hit '
+        'extends further. `below_minimum_flank`: the part of these with a flank too short to be kept.'),
+    'ranking': (
+        'Stage 3: refinement and ranking',
+        'Best rank of a candidate that covers at least half of each truth segment, of the fragments with such a '
+        'segment. `lost_after_discovery`: anchors existed for every segment, but no such candidate was kept (at '
+        'most 32, or 128 with the enlarged budget; repeats with more equal copies end here). `not_discovered`: a '
+        'segment had no anchor, not even an injected one.'),
     'reporting': ('Stage 4: reporting', 'Of the mapped fragments.'),
     'mapq': ('Stage 4: MAPQ', 'Mapped fragments by MAPQ.'),
     'mapq_limited': ('Stage 4: MAPQ of limited searches', 'Mapped fragments with `search_limited`, by MAPQ.'),
-    'masked': ('Stage 4: finalizer masks', 'Aligned read bases withheld from calling, of all physical bases of the '
-               'mapped fragments.'),
-    'acceptance': ('Stage 5: acceptance', 'Raw observations of the quantified fragments by the rule that accepted them.'),
+    'masked': (
+        'Stage 4: finalizer masks',
+        'Aligned read bases withheld from calling, of all physical bases of the mapped fragments.'),
+    'acceptance': (
+        'Stage 5: acceptance',
+        'Raw observations of the quantified fragments by the rule that accepted them.'),
     'routes': ('Stage 5: quantification route', 'Of all fragments.'),
-    'calls': ('Molecule CpG calls', 'Of the calls that were made. `variant_site`: the molecule has no CpG there. '
-              '`unattributable_partial`: a call merged from the partial rows of several fragments.'),
-    'sites': ('True molecule CpGs', 'Of the CpGs covered by a molecule, counted once per molecule. `over_merged`: every '
-              'read of the molecule was discarded as the copy of another molecule.'),
-    'totals': ('Site totals', 'What remains visible without molecules: `absolute_error` sums |called - true| over M and '
-               'U of every site, against the true total. Opposite errors cancel here.'),
-    'focus': ('CpGs that a paralog lacks', 'Molecules with a call of the right state at the diverged CpG, of the true M '
-              'and U molecules. `beta_bias`: mean over sites of the called minus the true methylation level.'),
-    'exhaustive': ('Exhaustive oracle', 'Truth segments, labelled by a search of the whole reference for ungapped '
-                   'placements with no more edits than the truth. `unique_*` and `tied_*` are of the segments with '
-                   f'that label. `not_evaluated`: an indel, more than {MAX_EDITS} edits, or too few bases per edit. '
-                   '`pairwise_tie_unique`: called a tie by comparing two paths, but unique in the search.'),
+    'calls': (
+        'Molecule CpG calls',
+        'Of the calls that were made. `variant_site`: the molecule has no CpG there. `unattributable_partial`: a '
+        'call merged from the partial rows of several fragments. It cannot be credited to a molecule, so it '
+        'appears in this table only.'),
+    'sites': (
+        'True molecule CpGs',
+        'Of the CpGs covered by a molecule, counted once per molecule. `over_merged`: no read stands for the '
+        'molecule, and one was discarded as the copy of a known other molecule. `discarded_unknown_rep`: the '
+        'same, but the tool does not say which read replaced it.'),
+    'totals': (
+        'Site totals',
+        'What remains visible without molecules: `absolute_error` sums |called - true| over M and U of every '
+        'site, against the true total. Opposite errors cancel here.'),
+    'focus': (
+        'CpGs that a paralog lacks',
+        'Molecules with a call of the right state at the diverged CpG, of the true M and U molecules. '
+        '`beta_bias`: mean over sites of the called minus the true methylation level.'),
+    'exhaustive': (
+        'Exhaustive oracle',
+        f'Scope: small reference, ungapped, within MAX_EDITS ({MAX_EDITS}). Truth segments are `tied` if the '
+        'search finds any other placement, by the exact coordinates of both mates, with no more edits than the '
+        'truth. `unique_*` and `tied_*` are of the segments with that label. `not_evaluated`: an indel, more than '
+        f'{MAX_EDITS} edits, or too few bases per edit. `unique_alt`: an alternative of equal or lower cost in the '
+        'pairwise comparison, which can be gapped.'),
 }
 
 Call = namedtuple('Call', 'name contig position strand state kind', defaults=('complete',))
@@ -243,10 +301,41 @@ def place_bases(truth, alignments):
                 anchor = right.get((index, 1 - mate))
                 separable |= bool(anchor) and (contig != truth.segments[index].contig
                                                or abs(position - anchor[0]) > MAX_GAP)
-            label = 'separable_wrong' if separable or reported > true else 'indistinguishable_tie'
+            label = ('separable_wrong' if separable or reported > true else
+                     'lower_cost_alt' if reported < true else 'equal_cost_alt')
             for mate, o, _, _ in found:
                 result[mate, o] = label, result[mate, o][1]
     return result, inserted
+
+
+def classify_units(truth, result):
+    """{(mate, segment): (class, MAPQ of the record that decides it, share placed, wrong bases, right bases)}"""
+    units = defaultdict(list)
+    for (mate, o), base in result.items():
+        units[mate, truth.places[truth.fragment_offset(mate, o)][0]].append(base)
+    verdicts = {}
+    for unit, bases in units.items():
+        labels = Counter(label for label, _ in bases)
+        kind = next((k for k in (WRONG, ALT, RIGHT) if any(labels[c] for c in k)), None)
+        if kind is None:
+            verdicts[unit] = 'unmapped', None, 0, 0, 0
+            continue
+        deciding = Counter(mapq for label, mapq in bases if label in kind)
+        mapq = deciding.most_common(1)[0][0] if kind == RIGHT else max(deciding)
+        verdicts[unit] = (max(kind, key=lambda c: labels[c]), mapq, 1 - labels['unmapped'] / len(bases),
+                          sum(labels[c] for c in WRONG), sum(labels[c] for c in RIGHT))
+    return verdicts
+
+
+def outcome(verdicts):
+    """The class of a fragment from the classes of its units. No unit can hide another."""
+    if any(v in WRONG for v in verdicts):
+        return 'any_wrong'
+    if any(v in ALT for v in verdicts):
+        return 'any_tie_no_wrong'
+    if all(v == 'unmapped' for v in verdicts):
+        return 'all_unmapped'
+    return 'partial_recovery' if 'unmapped' in verdicts else 'complete_correct'
 
 
 def structure(truth, alignments):
@@ -274,28 +363,30 @@ def table(counts, names, denominator):
 
 
 def score_placement(truths, alignments):
-    """Base and fragment metrics, plus {name: (class, {(segment): class}, MAPQ)} for the later stages."""
-    bases, fragments, by_mapq = Counter(), Counter(), Counter()
+    """Base, unit and fragment metrics, plus the units of every fragment."""
+    bases, majority, by_mapq = Counter(), Counter(), Counter()
+    fragments, units, admitted, wrong_units = Counter(), Counter(), Counter(), Counter()
     shape, shape_of, inserted, details = Counter(), Counter(), [0, 0], {}
     for name, truth in truths.items():
         records = [a for a in alignments.get(name, ()) if not a.secondary]
         result, extra = place_bases(truth, records)
         inserted = [a + b for a, b in zip(inserted, extra)]
-        counts, segments = Counter(), defaultdict(Counter)
-        for (mate, o), (label, mapq) in result.items():
-            counts[label] += 1
-            segments[truth.places[truth.fragment_offset(mate, o)][0]][label] += 1
-            if mapq is not None:
-                by_mapq[mapq_bin(mapq), label] += 1
+        counts = Counter(label for label, _ in result.values())
+        by_mapq.update((mapq_bin(mapq), label) for label, mapq in result.values() if mapq is not None)
         bases += counts
+        majority[max(CLASSES, key=lambda c: (counts[c] if c != 'unmapped' else 0.5, -CLASSES.index(c)))] += 1
 
-        def majority(counts):
-            return max(CLASSES, key=lambda c: (counts[c] if c != 'unmapped' else 0.5, -CLASSES.index(c)))
-
-        label = majority(counts)
-        fragments[label] += 1
-        mapq = min((a.mapq for a in records), default=None)
-        details[name] = label, {i: majority(c) for i, c in segments.items()}, mapq
+        details[name] = classify_units(truth, result)
+        fragments[outcome([v for v, *_ in details[name].values()])] += 1
+        for verdict, mapq, placed, misplaced, kept in details[name].values():
+            units[verdict] += 1
+            units['alt_beside_right'] += verdict in ALT and kept > 0
+            units['wrong_under_10_bases'] += 0 < misplaced < 10
+            units['right_mostly_clipped'] += verdict in RIGHT and placed < 0.5
+            if mapq is not None:
+                for group in (f'MAPQ {mapq_bin(mapq)}', *(['wrong_at_mapq20'] if mapq >= 20 else [])):
+                    admitted[group] += 1
+                    wrong_units[group] += verdict in WRONG
         both, overlap, split = structure(truth, records)
         if both and truth.length >= sum(map(len, truth.reads)):
             shape_of['false_overlap'] += 1
@@ -309,7 +400,12 @@ def score_placement(truths, alignments):
     placed = {b: sum(by_mapq[b, c] for c in CLASSES) for b in BIN_NAMES}
     return {
         'bases': table(bases, CLASSES, bases.total()),
-        'fragments': table(fragments, CLASSES, len(truths)),
+        'fragments': table(fragments, OUTCOMES, len(truths)),
+        'units': table(units, (*CLASSES, 'alt_beside_right', 'wrong_under_10_bases', 'right_mostly_clipped'),
+                       sum(units[c] for c in CLASSES)),
+        'units_by_mapq': {g: [wrong_units[g], admitted[g]]
+                          for g in (*(f'MAPQ {b}' for b in BIN_NAMES), 'wrong_at_mapq20')},
+        'fragments_majority': table(majority, CLASSES, len(truths)),
         'structure': {k: [shape[k], shape_of[k]] for k in ('false_overlap', 'false_split', 'missed_split')}
         | {'inserted_bases_placed': inserted},
         'wrong_by_mapq': {f'MAPQ {b}': [by_mapq[b, 'separable_wrong'] + by_mapq[b, 'wrong_strand'], placed[b]]
@@ -318,13 +414,16 @@ def score_placement(truths, alignments):
 
 
 def score_exhaustive(truths, details, reference):
-    """Label truth segments as unique or tied without any aligner, and compare."""
+    """Label truth segments as unique or tied without any aligner, and compare.
+
+    Scope: small reference, ungapped, within MAX_EDITS.
+    """
     counts, labels = Counter(), Counter()
-    names = ('unique_right', 'unique_wrong', 'unique_wrong_mapq20', 'unique_unmapped',
-             'tied_right', 'tied_mapq20', 'pairwise_tie_unique')
+    names = ('unique_right', 'unique_partial', 'unique_alt', 'unique_wrong', 'unique_wrong_mapq20',
+             'unique_unmapped', 'tied_right', 'tied_mapq20')
     for name, truth in truths.items():
         for index in truth.extents():
-            queries, cost, gapped = [], 0, False
+            queries, starts, cost, gapped = [], [], 0, False
             for mate, read in enumerate(truth.reads):
                 offsets = truth.offsets(index, mate)
                 if not offsets:
@@ -333,28 +432,31 @@ def score_exhaustive(truths, details, reference):
                 blocks = truth.blocks(index, mate)
                 gapped |= not any(b.query <= first and end <= b.query + b.length for b in blocks)
                 cost += path_cost(truth.fetch, read, blocks, offsets)
+                ends = (truth.places[truth.fragment_offset(mate, o)][2] for o in (first, end - 1))
+                starts.append(min(ends))
                 queries.append((truth.length - end, revcomp(read[first:end])) if mate else (first, read[first:end]))
             shortest = min(len(b) for _, b in queries)
             if gapped or cost > MAX_EDITS or shortest < 8 * (cost + 1) or max(b.count('N') for _, b in queries) > 1:
                 labels['not_evaluated'] += 1
                 continue
             segment = truth.segments[index]
-            rivals = [r for r in reference.rivals(queries, truth.row['mode'], cost)
-                      if not (r[0] == segment.contig and segment.start - 50 <= r[1] < segment.end + 50
-                              and r[2:4] == (segment.reverse, segment.chemistry))]
-            label, mapq = details[name][1].get(index, 'unmapped'), details[name][2]
-            kind = 'tied' if rivals else 'unique'
+            placements = {r[:5] for r in reference.rivals(queries, truth.row['mode'], cost)}
+            first, second = (*starts, None)[:2]
+            exact = segment.contig, first, second, segment.reverse, segment.chemistry
+            if exact not in placements:
+                raise RuntimeError(f'{name}: the search missed the true placement {exact}')
+            kind = 'tied' if len(placements) > 1 else 'unique'
             labels[kind] += 1
-            confident = mapq is not None and mapq >= 20
-            if label in RIGHT:
-                counts[f'{kind}_right'] += 1
-            elif label == 'unmapped':
-                counts[f'{kind}_unmapped'] += 1
-            else:
+            verdicts = [(v, mapq) for (_, i), (v, mapq, *_) in details[name].items() if i == index]
+            result = outcome([v for v, _ in verdicts])
+            confident = any((mapq or 0) >= 20 for _, mapq in verdicts)
+            if result == 'any_wrong':
                 counts[f'{kind}_wrong'] += 1
-                counts[f'{kind}_wrong_mapq20'] += confident
+                counts[f'{kind}_wrong_mapq20'] += any(v in WRONG and mapq >= 20 for v, mapq in verdicts)
+            else:
+                counts[kind + {'any_tie_no_wrong': '_alt', 'all_unmapped': '_unmapped', 'partial_recovery': '_partial',
+                               'complete_correct': '_right'}[result]] += 1
             counts[f'{kind}_mapq20'] += confident
-            counts['pairwise_tie_unique'] += kind == 'unique' and label == 'indistinguishable_tie'
     total = labels.total()
     return {'exhaustive': {k: [labels[k], total] for k in ('unique', 'tied', 'not_evaluated')}
             | {k: [counts[k], labels['tied' if k.startswith('tied') else 'unique']] for k in names}}
@@ -370,8 +472,8 @@ def overlaps(item, contig, start, end):
 
 
 def on_segment(item, segment, intervals):
-    return (any(overlaps(item, segment.contig, *i) for i in intervals) and (item['orientation'] == '-') == segment.reverse
-            and item['comparison'] == segment.chemistry)
+    return (any(overlaps(item, segment.contig, *i) for i in intervals)
+            and (item['orientation'] == '-') == segment.reverse and item['comparison'] == segment.chemistry)
 
 
 def truth_rank(truth, extents, placement):
@@ -387,7 +489,7 @@ def truth_rank(truth, extents, placement):
     return None
 
 
-def score_stages(truths, trace, details):
+def score_stages(truths, trace, injected=False):
     ends, shown, shown_of = Counter(), Counter(), Counter()
     found, found_of, limits, ranks = Counter(), Counter(), Counter(), Counter()
     searched = Counter()
@@ -413,7 +515,8 @@ def score_stages(truths, trace, details):
             found['truth_primary'] += 'primary' in origins
             found['truth_only_by_rescue'] += 'rescue' in origins and 'primary' not in origins
             found['truth_only_injected'] += origins == {'injected'}
-            found['truth_missing'] += not origins
+            found['natural_missing'] += not origins & {'primary', 'rescue'}
+            found['post_injection_missing'] += not origins
             complete &= bool(origins)
         if truth.rivals and extents:
             rival = any(overlaps(a, *r) for a in anchors for r in truth.rivals)
@@ -452,8 +555,6 @@ def score_stages(truths, trace, details):
             reports['periodic_competitor'] += any(c['periodic_competitor'] for c in components)
             reports['unresolved_competitor'] += any(c['unresolved_competitor'] for c in components)
             reports['competitor_absent_censored'] += bool(evidence.get('competitor_absent_censored'))
-            wrong = details[truth.name][0] in ('separable_wrong', 'wrong_strand')
-            reports['separable_wrong_mapq20'] += wrong and report['mapq'] >= 20
             mapqs[mapq_bin(report['mapq'])] += 1
             if report['search_limited']:
                 limited_mapqs[mapq_bin(report['mapq'])] += 1
@@ -468,8 +569,9 @@ def score_stages(truths, trace, details):
                                       'unresolved', 'conflict'), total),
         'ends_truth': {f'{r}_{k}': [shown[r, k], shown_of[r]] for r in ('adapter', 'overlap', 'apart')
                        for k in ('right_length', 'wrong_length', 'unresolved')},
-        'discovery': table(found, ('truth_primary', 'truth_only_by_rescue', 'truth_only_injected', 'truth_missing'),
-                           found_of['segments'])
+        'discovery': table(found, ('truth_primary', 'truth_only_by_rescue', 'natural_missing', 'truth_only_injected',
+                                   'post_injection_missing'), found_of['segments'])
+        | ({} if injected else {'post_injection_missing': None})
         | table(found, ('rival_anchor', 'truth_without_rival'), found_of['rivals']),
         'limits': table(limits, ('search_limited', 'limited_true_truncation', 'limited_flank_rejection_only',
                                  'limited_anchor_budget', 'maximal_flank_drop', 'rescue_eligible', 'rescue_ran',
@@ -481,7 +583,7 @@ def score_stages(truths, trace, details):
         'ranking': table(ranks, ('top_1', 'tied_with_top_1', 'top_2_to_32', 'below_32', 'lost_after_discovery',
                                  'not_discovered'), ranked),
         'reporting': table(reports, ('equal_best_distinct_identity', 'periodic_competitor', 'unresolved_competitor',
-                                     'competitor_absent_censored', 'separable_wrong_mapq20'), mapped),
+                                     'competitor_absent_censored'), mapped),
         'mapq': {f'MAPQ {b}': [mapqs[b], mapped] for b in BIN_NAMES},
         'mapq_limited': {f'MAPQ {b}': [limited_mapqs[b], limited_mapqs.total()] for b in BIN_NAMES},
         'masked': table(masks, ('unconverted_edge', 'microhomology_shift', 'uncertain_extension', 'unanchored_tail'),
@@ -489,7 +591,8 @@ def score_stages(truths, trace, details):
         'routes': table(routes, ('complete', 'partial', 'unavailable', 'none'), total),
     }
     if acceptance:
-        result['acceptance'] = table(acceptance, ('mapq_ge_20', 'shared_range_exception', 'tied_single_source_exception',
+        result['acceptance'] = table(acceptance, ('mapq_ge_20', 'shared_range_exception',
+                                                  'tied_single_source_exception',
                                                   'rejected', 'without_coordinate'), acceptance.total())
     return result
 
@@ -497,27 +600,25 @@ def score_stages(truths, trace, details):
 # ---- Molecule CpG calls -----------------------------------------------------------------
 
 
-def score_calls(truths, calls, discarded):
-    """Compare calls to true molecule CpGs. `discarded` maps a read to the read that replaced it, or None."""
-    truth, variants, focus, reads = {}, set(), set(), defaultdict(list)
+def site_verdicts(truths, calls, discarded):
+    """({(molecule, *site): verdict}, true states, classes of the calls).
+
+    `discarded` maps a read to the read that replaced it, or None if the tool does not say.
+    """
+    truth, variants, reads = {}, set(), defaultdict(list)
     for t in truths.values():
         reads[t.molecule].append(t.name)
         truth.update({(t.molecule, *site): state for site, state in t.cpgs.items()})
         variants.update((t.molecule, *site) for site in t.variants)
-        focus.update((t.molecule, *site) for site in t.focus)
 
-    made, merged, partition = defaultdict(list), Counter(), Counter()
-    called_totals = Counter()
+    made, partition = defaultdict(list), Counter()
     for call in calls:
         site = call.contig, call.position, call.strand
-        called_totals[site, call.state] += 1
         if call.kind == 'unattributable':
             partition['unattributable_partial'] += 1
-            merged[site] += 1
         else:
             made[truths[call.name].molecule, *site].append(call.state)
 
-    outcome = Counter()
     state_of = {}
     for key, states in made.items():
         if key in truth:
@@ -527,37 +628,37 @@ def score_calls(truths, calls, discarded):
         else:
             partition['variant_site' if key in variants else 'wrong_locus'] += len(states)
 
-    def over_merged(molecule):
-        """No read of the molecule stands for itself, and one was given to another molecule."""
-        given_away = False
-        for name in reads[molecule]:
-            if name in discarded:
-                other = discarded[name]
-                given_away |= other is None or truths[other].molecule != molecule
-            elif name in used:
-                return False
-        return given_away
-
     used = {call.name for call in calls}
-    lost = {}
+
+    def fate(molecule):
+        """Why a molecule has no call at a site, as far as the output of the tool proves it."""
+        if any(name in used and name not in discarded for name in reads[molecule]):
+            return 'no_call_or_lost'
+        replaced_by = [discarded[name] for name in reads[molecule] if name in discarded]
+        if any(other is not None and truths[other].molecule != molecule for other in replaced_by):
+            return 'over_merged'
+        return 'discarded_unknown_rep' if None in replaced_by else 'no_call_or_lost'
+
+    fates = {}
     for key in truth:
         if key not in state_of:
-            if key[0] not in lost:
-                lost[key[0]] = over_merged(key[0])
-            if lost[key[0]]:
-                state_of[key] = 'over_merged'
-            elif merged[key[1:]] > 0:
-                merged[key[1:]] -= 1
-                state_of[key] = 'unattributable_partial'
-            else:
-                state_of[key] = 'no_call_or_lost'
-        outcome[state_of[key]] += 1
+            if key[0] not in fates:
+                fates[key[0]] = fate(key[0])
+            state_of[key] = fates[key[0]]
+    return state_of, truth, partition
 
+
+def score_calls(truths, calls, discarded):
+    """Tables of the calls, the true molecule CpGs and the site totals."""
+    state_of, truth, partition = site_verdicts(truths, calls, discarded)
+    outcomes = Counter(state_of.values())
+    focus = {(t.molecule, *site) for t in truths.values() for site in t.focus}
+    called_totals = Counter(((c.contig, c.position, c.strand), c.state) for c in calls)
     true_totals = Counter((key[1:], state) for key, state in truth.items())
     result = {
         'calls': table(partition, ('correct', 'wrong_state', 'wrong_locus', 'variant_site', 'duplicate_double_count',
                                    'unattributable_partial'), partition.total()),
-        'sites': table(outcome, ('correct', 'wrong_state', 'over_merged', 'unattributable_partial', 'no_call_or_lost'),
+        'sites': table(outcomes, ('correct', 'wrong_state', 'over_merged', 'discarded_unknown_rep', 'no_call_or_lost'),
                        len(truth)),
         'totals': site_totals(true_totals, called_totals),
     }
@@ -718,7 +819,8 @@ def evaluate(fasta, panel, tool, run, exhaustive=None):
     if exhaustive:
         result |= score_exhaustive(truths, details, exhaustive)
     if trace is not None:
-        result |= score_stages(truths, trace, details)
+        injected = json.loads((run / 'summary.json').read_text())['options']['inject_truth']
+        result |= score_stages(truths, trace, injected)
     if calls is not None and any(t.row['mode'] != 'dna' for t in truths.values()):
         result |= score_calls(truths, calls, discarded)
     elif notes:

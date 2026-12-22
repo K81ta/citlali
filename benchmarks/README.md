@@ -40,5 +40,7 @@ For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces 
 
 - **Splits.** `dev` uses odd autosomes and `eval` uses even ones, with other error, variant, length and adapter settings. Develop on `dev` only.
 - **`paralog_mu`.** Two copies of a stretch differ in one base: a CpG in the first is TpG (or CpA) in the second. Each locus gets matched methylated and unmethylated molecules that cover the CpG, some molecules of the second copy, and one from an exact repeat. The small reference is built with such pairs. In a real genome they are mined, never inserted, so the word frequencies stay real.
-- **`--enlarge-budget`** raises the limits of the search: postings and rescue anchors 16-fold, primary anchors, seeds per base and ranked candidates 4-fold. **`--inject-truth`** offers the true loci as anchors. Both only locate a loss.
-- **Ties.** A wrong placement counts as `indistinguishable_tie` if it needs no more edits than the truth, given the bisulfite conversion.
+- **`--enlarge-budget`** raises the limits of the search: postings and rescue anchors 16-fold, primary anchors, seeds per base and ranked candidates 4-fold. **`--inject-truth`** appends the true loci as anchors after discovery. Both only locate a loss.
+- **Alternatives.** A wrong placement that needs as many edits as the truth is an `equal_cost_alt`, and one that needs fewer is a `lower_cost_alt`, given the bisulfite conversion. This compares two paths. It does not prove that a read is ambiguous genome-wide.
+- **Exhaustive oracle.** Its scope is the small reference, ungapped, within `MAX_EDITS`.
+- **Fragments.** Each part of a true segment that a mate reads is judged alone, so a correct mate cannot hide a wrong or unmapped one.

@@ -63,10 +63,13 @@ class Bench(unittest.TestCase):
         return score.Truth(fields, [bases[:read], revcomp(bases)[:read]], self.fasta.fetch)
 
     def place(self, truth, *records):
-        """Score records given as (mate, contig, start, reverse, chemistry, first offset, length)."""
-        alignments = [Alignment(truth.name, mate, False, i > 1, False, 60, reverse, chemistry,
-                                [Block(first, length, contig, start, reverse, chemistry)], '')
-                      for i, (mate, contig, start, reverse, chemistry, first, length) in enumerate(records)]
+        """Score records given as (mate, contig, start, reverse, chemistry, first offset, length[, MAPQ])."""
+        alignments = []
+        for mate, contig, start, reverse, chemistry, first, length, *mapq in records:
+            supplementary = mate in {a.mate for a in alignments}
+            block = Block(first, length, contig, start, reverse, chemistry)
+            alignments.append(Alignment(truth.name, mate, False, supplementary, False, *(mapq or [60]), reverse,
+                                        chemistry, [block], ''))
         result, _ = score.score_placement({truth.name: truth}, {truth.name: alignments})
         bases = {k: n for k, (n, _) in result['bases'].items() if n}
         denominators = {d for _, d in result['bases'].values()}
@@ -93,7 +96,55 @@ class PlacementTest(Bench):
         bases, result = self.place(truth, (1, 'two', 2000, False, 'C2T', 0, 100), (2, 'two', 2100, True, 'C2T', 0, 80))
         self.assertEqual(bases, {'separable_wrong': 180, 'unmapped': 20})
         self.assertEqual(result['wrong_by_mapq']['MAPQ 60'], [180, 180])
+        self.assertEqual(self.outcome(result), 'any_wrong')
         self.assertEqual(self.place(truth)[0], {'unmapped': 200})
+
+    @staticmethod
+    def outcome(result):
+        [name] = (k for k, (n, _) in result['fragments'].items() if n)
+        return name
+
+    def test_a_correct_mate_does_not_hide_a_misplaced_one(self):
+        truth = self.truth('r', 'one:1000-1400:+:C2T:400=')
+        bases, result = self.place(truth, (1, 'one', 1000, False, 'C2T', 0, 100),
+                                   (2, 'two', 2000, True, 'C2T', 0, 90, 37))
+        self.assertEqual(bases, {'correct': 100, 'separable_wrong': 90, 'unmapped': 10})
+        self.assertEqual(self.outcome(result), 'any_wrong')
+        self.assertEqual(result['fragments_majority']['correct'], [1, 1])
+        self.assertEqual(result['units']['separable_wrong'], [1, 2])
+        self.assertEqual(result['units_by_mapq']['MAPQ 60'], [0, 1])
+        self.assertEqual(result['units_by_mapq']['MAPQ 30-59'], [1, 1])
+        self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], [1, 2])
+
+    def test_a_correct_mate_does_not_hide_an_unmapped_one(self):
+        truth = self.truth('r', 'one:1000-1400:+:C2T:400=')
+        _, result = self.place(truth, (1, 'one', 1000, False, 'C2T', 0, 100))
+        self.assertEqual(self.outcome(result), 'partial_recovery')
+        self.assertEqual((result['units']['correct'], result['units']['unmapped']), ([1, 2], [1, 2]))
+        # The unmapped mate is not admitted to any bin.
+        self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], [0, 1])
+
+    def test_a_long_split_arm_does_not_hide_a_short_misplaced_one(self):
+        truth = self.truth('r', 'one:1000-1080:+:C2T:80=;two:2000-2020:+:C2T:20=')
+        for mapq, wrong in ((25, [1, 3]), (5, [0, 2])):
+            _, result = self.place(truth, (1, 'one', 1000, False, 'C2T', 0, 80),
+                                   (1, 'two', 2500, False, 'C2T', 80, 20, mapq),
+                                   (2, 'one', 1000, True, 'C2T', 20, 80))
+            self.assertEqual(self.outcome(result), 'any_wrong')
+            self.assertEqual(result['fragments_majority']['correct'], [1, 1])
+            self.assertEqual(result['units']['separable_wrong'], [1, 4])
+            self.assertEqual(result['units']['unmapped'], [1, 4])
+            self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], wrong)
+            self.assertEqual(result['units_by_mapq'][f'MAPQ {score.mapq_bin(mapq)}'], [1, 1])
+
+    def test_lower_cost_alternative(self):
+        # The donor carries the base of the copy, so the copy explains the reads better.
+        bases = list(self.sequences['one'][310:510].translate(CONVERT['C2T']))
+        bases[90] = 'G'
+        truth = self.truth('r', 'one:310-510:+:C2T:90=1X109=', bases=''.join(bases))
+        found, result = self.place(truth, (1, 'two', 610, False, 'C2T', 0, 100), (2, 'two', 710, True, 'C2T', 0, 100))
+        self.assertEqual(found, {'lower_cost_alt': 200})
+        self.assertEqual(self.outcome(result), 'any_tie_no_wrong')
 
     def test_wrong_strand(self):
         truth = self.truth('r', 'one:1000-1200:+:C2T:200=')
@@ -102,10 +153,10 @@ class PlacementTest(Bench):
         bases, _ = self.place(truth, *((*r[:4], 'G2A', *r[5:]) for r in self.PAIR))
         self.assertEqual(bases, {'wrong_strand': 200})
 
-    def test_indistinguishable_tie(self):
+    def test_equal_cost_alternative(self):
         truth = self.truth('r', 'one:1500-1700:+:C2T:200=')
         bases, _ = self.place(truth, (1, 'two', 1500, False, 'C2T', 0, 100), (2, 'two', 1600, True, 'C2T', 0, 100))
-        self.assertEqual(bases, {'indistinguishable_tie': 200})
+        self.assertEqual(bases, {'equal_cost_alt': 200})
         # A clipped record must answer for the bases that it leaves out.
         clipped = self.truth('r', 'one:1750-1950:+:C2T:200=')
         bases, _ = self.place(clipped, (1, 'two', 1750, False, 'C2T', 0, 50))
@@ -114,7 +165,7 @@ class PlacementTest(Bench):
     def test_one_difference_separates_copies(self):
         # The copy has G for A. Only the converted G2A strand reads both as A.
         self.assertEqual((self.sequences['one'][400], self.sequences['two'][700]), ('A', 'G'))
-        for chemistry, label in (('C2T', 'separable_wrong'), ('G2A', 'indistinguishable_tie')):
+        for chemistry, label in (('C2T', 'separable_wrong'), ('G2A', 'equal_cost_alt')):
             truth = self.truth('r', f'one:310-510:+:{chemistry}:200=')
             bases, _ = self.place(truth, (1, 'two', 610, False, chemistry, 0, 100),
                                   (2, 'two', 710, True, chemistry, 0, 100))
@@ -176,9 +227,9 @@ class CallTest(Bench):
     def test_over_merged_molecules(self):
         truths = [self.molecule('a', 'M'), self.molecule('b', 'M'), self.molecule('a2', 'M', 'a')]
         calls = [self.call('a', 'M')]
-        for replaced_by in ('a', None):
+        for replaced_by, verdict in (('a', 'over_merged'), (None, 'discarded_unknown_rep')):
             made, sites, result = self.calls(truths, calls, {'a2': 'a', 'b': replaced_by})
-            self.assertEqual((made, sites), ({'correct': 1}, {'correct': 1, 'over_merged': 1}))
+            self.assertEqual((made, sites), ({'correct': 1}, {'correct': 1, verdict: 1}))
             self.assertEqual(result['totals']['absolute_error'], [1, 2])
         # Merging the copies of one molecule is right.
         self.assertEqual(self.calls(truths[::2], calls, {'a2': 'a'})[1], {'correct': 1})
@@ -189,7 +240,21 @@ class CallTest(Bench):
         calls = [self.call('a', 'M', 1070), self.call('a', 'M', 1060), self.call('a', 'U', kind='unattributable')]
         made, sites, _ = self.calls(truths, calls)
         self.assertEqual(made, {'wrong_locus': 1, 'variant_site': 1, 'unattributable_partial': 1})
-        self.assertEqual(sites, {'unattributable_partial': 1, 'no_call_or_lost': 1})
+        self.assertEqual(sites, {'no_call_or_lost': 2})
+
+    def test_verdicts_do_not_depend_on_the_order(self):
+        truths = [self.molecule('a', 'M'), self.molecule('b', 'U')]
+        calls = [self.call('c', 'M', kind='unattributable')]
+        for discarded, verdict in (({}, 'no_call_or_lost'), ({'b': None}, 'discarded_unknown_rep'),
+                                   ({'b': 'a'}, 'over_merged')):
+            verdicts = []
+            for ordered in (truths, truths[::-1]):
+                made, _, result = self.calls(ordered, calls, discarded)
+                self.assertEqual(made, {'unattributable_partial': 1})
+                verdicts.append(score.site_verdicts({t.name: t for t in ordered}, calls, discarded)[0])
+            self.assertEqual(verdicts[0], verdicts[1])
+            site = 'one', 1050, '+'
+            self.assertEqual(verdicts[0], {('a', *site): 'no_call_or_lost', ('b', *site): verdict})
 
     def test_paralog_bias(self):
         truths = [self.molecule('a', 'M'), self.molecule('b', 'U')]
@@ -224,10 +289,68 @@ class OracleTest(Bench):
         fragment = self.sequences['one'][1500:1790].translate(CONVERT['C2T'])
         queries = [(0, fragment[:80]), (210, fragment[210:])]
         self.assertEqual(reference.rivals(queries, 'directional', 0),
-                         [('one', 1500, False, 'C2T', 0), ('two', 1500, False, 'C2T', 0)])
+                         [('one', 1500, 1710, False, 'C2T', 0), ('two', 1500, 1710, False, 'C2T', 0)])
         # An overlap fixes the distance between the mates.
         self.assertEqual(len(reference.rivals([(0, fragment[:80]), (40, fragment[40:120])], 'directional', 0)), 2)
         self.assertEqual(reference.rivals([(0, fragment[:80]), (41, fragment[40:120])], 'directional', 0), [])
+
+    def small(self, sequence):
+        path = Path(self.temp.name) / 'tandem.fa'
+        path.write_text(f'>t\n{sequence}\n')
+        return Fasta(path)
+
+    def expected_pairs(self, sequence, queries, limit, max_gap):
+        """Every placement of two separated mates, by trying all pairs of positions."""
+        found = set()
+        for reverse, chemistry in ROUTES['directional']:
+            costs = [{at: mismatches(bases, sequence[at:at + len(bases)], chemistry)
+                      for at in range(len(sequence) - len(bases) + 1)}
+                     for bases in (revcomp(b) if reverse else b for _, b in queries)]
+            sizes = [len(b) for _, b in queries]
+            for x, first in costs[0].items():
+                if first > limit:
+                    continue
+                for y, second in costs[1].items():
+                    gap = x - y - sizes[1] if reverse else y - x - sizes[0]
+                    if 0 <= gap <= max_gap and first + second <= limit:
+                        found.add(('t', x, y, reverse, chemistry, first + second))
+        return found
+
+    def check_tandem(self, sequence, segment, limit, max_gap, count):
+        fasta = self.small(sequence)
+        start, end = segment
+        fragment = sequence[start:end].translate(CONVERT['C2T'])
+        queries = [(0, fragment[:60]), (len(fragment) - 60, fragment[-60:])]
+        expected = self.expected_pairs(sequence, queries, limit, max_gap)
+        self.assertEqual(len(expected), count)
+        found = SmallReference(fasta).rivals(queries, 'directional', limit, max_gap)
+        self.assertEqual(set(found), expected)
+        self.assertEqual(len(found), len(expected))
+        # The scorer must call the true segment tied, although one mate is where it should be.
+        table = dict.fromkeys(TRUTH_COLUMNS, '.') | {
+            'read_name': 'r', 'original_molecule_id': 'r', 'mode': 'directional', 'primer_trim': '0',
+            'true_fragment_len': str(end - start), 'segments': f't:{start}-{end}:+:C2T:{end - start}='}
+        truth = score.Truth(table, [fragment[:60], revcomp(fragment)[:60]], fasta.fetch)
+        records = [Alignment('r', m, False, False, False, 60, m == 2, 'C2T',
+                             [Block(0, 60, 't', at, m == 2, 'C2T')], '') for m, at in ((1, start), (2, end - 60))]
+        details = score.score_placement({'r': truth}, {'r': records})[1]
+        labels = score.score_exhaustive({'r': truth}, details, SmallReference(fasta))['exhaustive']
+        self.assertEqual((labels['tied'], labels['tied_right']), ([1, 1], [1, 1]))
+
+    def test_tandem_copy_within_50_bases(self):
+        one, two = self.sequences['one'], self.sequences['two']
+        # A repeat of a 40-base unit. The mates fit at 200 + 40i and 220 + 40j (i, j < 5), and 10 of
+        # these pairs keep the order without overlap.
+        sequence = one[1000:1200] + one[2000:2040] * 6 + two[2000:2200]
+        for limit in (0, 2):
+            self.check_tandem(sequence, (200, 360), limit, 1000, 10)
+
+    def test_two_copies_of_the_second_mate(self):
+        one, two = self.sequences['one'], self.sequences['two']
+        mate = one[2100:2160]
+        sequence = one[1000:1200] + two[2000:2050] + mate + two[2100:2130] + mate + two[2200:2400]
+        for limit in (0, 2):
+            self.check_tandem(sequence, (140, 310), limit, 1000, 2)
 
     def test_path_cost_counts_edits_and_gaps(self):
         one = self.sequences['one']
@@ -309,7 +432,8 @@ class EndToEndTest(unittest.TestCase):
                 with gzip.open(run / 'methylation.cov.gz', 'rt') as lines:
                     for line in lines:
                         contig, start, _, _, m, u = line.split()
-                        expected.update({(contig, int(start) - 1, s): int(n) for s, n in (('M', m), ('U', u)) if int(n)})
+                        expected.update({(contig, int(start) - 1, s): int(n)
+                                         for s, n in (('M', m), ('U', u)) if int(n)})
                 self.assertEqual(calls, expected)
                 self.assertTrue(json.loads((run / 'summary.json').read_text())['cov_gz_parity']['identical'])
 

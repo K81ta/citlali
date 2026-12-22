@@ -4,8 +4,10 @@ Nothing here comes from CITLALI: no index, score, affine recurrence or MAPQ. Evi
 a count of edits. A bisulfite T over C (or A over G) is a match, because the read
 cannot tell the two references apart.
 
-A rival placement is *indistinguishable* when it needs no more edits than the true one.
-It is then not separable from the truth by sequence, whatever a tool reports.
+The exhaustive search covers a small reference, ungapped placements, and at most
+MAX_EDITS edits. Within that scope, a rival that needs no more edits than the truth makes the
+source ambiguous, whatever a tool reports. `path_cost` compares two given paths on any
+reference. It says nothing about the rest of the genome.
 """
 
 from bisect import bisect_right
@@ -90,13 +92,14 @@ class SmallReference:
 
         `queries` holds one (fragment offset, bases in fragment orientation) per mate. Two
         mates must keep their order and leave no more than `max_gap` unread bases.
-        Returns (contig, start of the first query, reverse, chemistry, edits).
+        Returns every (contig, start of the first query, start of the second or None, reverse,
+        chemistry, edits). Two placements that differ in one mate only are two placements.
         """
         result = []
         for reverse, chemistry in ROUTES[mode]:
             hits = [self.placements(revcomp(bases) if reverse else bases, chemistry, limit) for _, bases in queries]
             if len(queries) == 1:
-                pairs = [(start, edits) for start, edits in hits[0].items()]
+                pairs = [(start, None, edits) for start, edits in hits[0].items()]
             else:
                 # An overlap fixes the distance between the mates. Otherwise it is unknown.
                 shift = queries[1][0] - queries[0][0]
@@ -112,11 +115,11 @@ class SmallReference:
                         mates = [s for s in seconds if 0 <= start - s - sizes[1] <= max_gap]
                     else:
                         mates = [s for s in seconds if 0 <= s - start - sizes[0] <= max_gap]
-                    mates = [s for s in mates if self.locate(s)[0] == self.locate(start)[0]]
-                    if mates:
-                        pairs.append((start, edits + min(hits[1][s] for s in mates)))
-            result.extend((*self.locate(start), reverse, chemistry, edits) for start, edits in pairs if edits <= limit)
-        return sorted(result)
+                    pairs.extend((start, s, edits + hits[1][s]) for s in mates
+                                 if self.locate(s)[0] == self.locate(start)[0])
+            result.extend((*self.locate(start), None if second is None else self.locate(second)[1],
+                           reverse, chemistry, edits) for start, second, edits in pairs if edits <= limit)
+        return sorted(result, key=lambda r: (*r[:2], r[2] or 0, *r[3:]))
 
 
 def path_cost(fetch, reads, blocks, offsets, chemistry=None):
