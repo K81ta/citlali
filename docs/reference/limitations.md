@@ -8,7 +8,7 @@ CITLALI identifies PCR copies by their fragment ends, orientation and conversion
 
 ## Mates far apart are not placed as one pair
 
-When the unsequenced gap between two mates is longer than 1,000 bp on the reference, CITLALI does not place them as one contiguous fragment. It can still map each mate, but as separate genomic sources of a split fragment and without the proper-pair flag.
+When the unsequenced gap between two mates exceeds `--max-mate-gap` (default: 1,000 bp) on the reference, CITLALI does not place them as one contiguous fragment. It can still map each mate, but as separate genomic sources of a split fragment and without the proper-pair flag. Raise the limit for a long-insert library; this also allows more distant, same-contig hits to compete as one source. Mates on different contigs cannot form a proper pair regardless of the limit.
 
 ## A repeat can hide the true origin
 

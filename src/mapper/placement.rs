@@ -208,7 +208,7 @@ impl<'a> Mapper<'a> {
         let second = candidates.get(1).map(|c| c.score);
         let tied = second == Some(selected.score);
         let relation = self.profiles.relation(selected.relation);
-        let groups = source_groups(&selected.components, &relation);
+        let groups = self.source_groups(&selected.components, &relation);
         witness_memory.ensure(
             2 * SearchPolicy::WITNESSES
                 * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
@@ -385,16 +385,29 @@ fn rank_witnesses(candidates: &mut Vec<Ranked>) {
     candidates.truncate(SearchPolicy::WITNESSES);
 }
 
-fn source_groups(components: &[Component], relation: &Relation) -> Vec<std::ops::Range<usize>> {
-    let mut groups = Vec::<std::ops::Range<usize>>::with_capacity(components.len());
-    for (index, component) in components.iter().enumerate() {
-        if index > 0 && refine::same_separated_source(&components[index - 1], component, relation) {
-            groups.last_mut().unwrap().end = index + 1;
-        } else {
-            groups.push(index..index + 1);
+impl Mapper<'_> {
+    fn source_groups(
+        &self,
+        components: &[Component],
+        relation: &Relation,
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut groups = Vec::<std::ops::Range<usize>>::with_capacity(components.len());
+        for (index, component) in components.iter().enumerate() {
+            if index > 0
+                && refine::same_separated_source(
+                    &components[index - 1],
+                    component,
+                    relation,
+                    self.windows.max_mate_gap,
+                )
+            {
+                groups.last_mut().unwrap().end = index + 1;
+            } else {
+                groups.push(index..index + 1);
+            }
         }
+        groups
     }
-    groups
 }
 fn mate_range(r: &Relation, mate: u8) -> std::ops::Range<usize> {
     match r.boundary {

@@ -77,6 +77,8 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
             memory,
             "--pairs",
             "2",
+            "--max-mate-gap",
+            "1450",
             "--trim",
             "1,0",
             "--ends",
@@ -130,6 +132,7 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
             .collect();
         run(&args);
         let measured = json(&dest.join("citlali.json"));
+        assert_eq!(measured["mapping_summary"]["max_mate_gap"], 1450);
         assert_eq!(
             fields["mapped_pairs"].parse::<u64>().unwrap(),
             measured["mapping_summary"]["mapped"].as_u64().unwrap()

@@ -31,6 +31,7 @@ pub struct MappingReport {
     pub unmapped: u64,
     pub counts: MappingCounts,
     pub end_intervals: FragmentEndIntervals,
+    pub max_mate_gap: u64,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
 }
@@ -159,6 +160,7 @@ mod tests {
                 unmapped: 1,
                 counts: MappingCounts::default(),
                 end_intervals: FragmentEndIntervals::default(),
+                max_mate_gap: 1000,
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
                     sample_id: 0,

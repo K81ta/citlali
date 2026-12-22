@@ -303,10 +303,11 @@ fn pair_support(
     chains: &mut [Chain],
     queries: &[SearchRoute],
     template_bases: usize,
+    max_mate_gap: u64,
 ) {
     // Project the two outermost bases once per seed, before ordering them.
     // Negative gaps allow overlap or unresolved read-through.
-    let limit = template_bases as i128 + i128::from(SearchPolicy::MAX_UNSEQUENCED_REF_GAP) - 1;
+    let limit = template_bases as i128 + i128::from(max_mate_gap) - 1;
     let mut order: Vec<_> = seeds
         .iter()
         .enumerate()
@@ -357,6 +358,7 @@ fn select(
     seeds: &[CandidateWindow],
     queries: &[SearchRoute],
     budget: usize,
+    max_mate_gap: u64,
     diagnostics: &mut SearchDiagnostics,
 ) -> Vec<CandidateWindow> {
     let mut lengths = [0; 3];
@@ -366,7 +368,13 @@ fn select(
     }
     let mut chains = chain(seeds);
     if lengths[0] != 0 && lengths[1] != 0 {
-        pair_support(seeds, &mut chains, queries, lengths[0] + lengths[1]);
+        pair_support(
+            seeds,
+            &mut chains,
+            queries,
+            lengths[0] + lengths[1],
+            max_mate_gap,
+        );
     }
     let mut order: Vec<_> = (0..seeds.len()).collect();
     order.sort_unstable_by_key(|&i| {
@@ -442,6 +450,7 @@ pub(super) fn discover(
     indexes: &[SearchIndex],
     queries: &[SearchRoute],
     budget: usize,
+    max_mate_gap: u64,
 ) -> Result<(Vec<CandidateWindow>, SearchDiagnostics), MapperError> {
     let mut state = DiscoverState::default();
     let count = queries.iter().map(|q| q.bases.len()).sum::<usize>();
@@ -498,7 +507,13 @@ pub(super) fn discover(
         }
     }
     seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
-    let mut selected = select(&seeds, queries, budget, &mut state.diagnostics);
+    let mut selected = select(
+        &seeds,
+        queries,
+        budget,
+        max_mate_gap,
+        &mut state.diagnostics,
+    );
     let extra = budget
         .saturating_sub(SearchPolicy::PRIMARY_ANCHORS)
         .min(SearchPolicy::RESCUE_ANCHORS);

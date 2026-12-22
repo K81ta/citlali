@@ -160,7 +160,7 @@ impl MappingWorkers<'_> {
             self.context.reference,
             self.context.index,
             self.context.mode,
-            self.config.validity_floor_policy,
+            self.config.search_policy,
             credit,
         )?;
         drop(lease);
@@ -237,7 +237,7 @@ fn map_fragment(
         evidence,
         context.reference,
         policy,
-        config.validity_floor_policy.score(),
+        config.search_policy.validity_floor.score(),
         memory,
         progress_reserve_bytes,
     )

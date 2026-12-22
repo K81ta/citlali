@@ -780,6 +780,100 @@ fn repetitive_mates_find_the_joint_origin_and_its_competitor() {
     }
 }
 
+/// Two unique, inward-facing reads. Place the second either across a known
+/// unsequenced interval on the same contig or on a separate genomic source.
+fn run_mate_gap_case(
+    root: &Path,
+    gap: usize,
+    separate_contigs: bool,
+    limits: &[(&str, Option<&str>, bool)],
+) {
+    let left = &PAIRED_REFERENCE[..32];
+    let right = &PAIRED_REFERENCE[PAIRED_REFERENCE.len() - 32..];
+    let reads = [root.join("r1.fq"), root.join("r2.fq")];
+    let reads = reads.each_ref().map(|p| p.as_path());
+    write_pair(reads, [left, &reverse_complement(right)]);
+    let mut fasta = b">first\n".to_vec();
+    fasta.extend(left);
+    fasta.resize(fasta.len() + gap, b'N');
+    if separate_contigs {
+        fasta.extend(b"\n>second\n");
+    }
+    fasta.extend(right);
+    fasta.push(b'\n');
+    let path = root.join("ref.fa");
+    fs::write(&path, fasta).unwrap();
+    let index = root.join("index");
+    prepare(&path, &index);
+    for &(name, limit, proper) in limits {
+        let out = root.join(name);
+        let flags: Vec<_> = limit
+            .into_iter()
+            .flat_map(|k| ["--max-mate-gap", k])
+            .collect();
+        cli::assert_success(&run_read("dna", &index, reads, &out, &flags));
+        let gap_report = read_report(&out, "run")["mapping_summary"]["max_mate_gap"].clone();
+        assert_eq!(gap_report, limit.unwrap_or("1000").parse::<u64>().unwrap());
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let records = bam.records().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records.len(), 2);
+        for (i, r) in records.iter().enumerate() {
+            assert!(!r.flags().is_unmapped());
+            assert_eq!(
+                r.reference_sequence_id().unwrap().unwrap(),
+                usize::from(i == 1 && separate_contigs)
+            );
+            assert_eq!(
+                r.alignment_start().unwrap().unwrap().get(),
+                if i == 0 || separate_contigs {
+                    1
+                } else {
+                    1 + left.len() + gap
+                }
+            );
+            assert_eq!(r.flags().is_properly_segmented(), proper, "{name}");
+        }
+        if proper {
+            let replay = root.join("replay");
+            cli::assert_success(&export(
+                &index,
+                &out.join("mapping.citlali-fragments"),
+                &replay,
+                &[],
+            ));
+            assert_eq!(
+                read_report(&replay, "export")["mapping_summary"]["max_mate_gap"],
+                gap_report
+            );
+            assert_same_file("alignments.bam", &out, &replay);
+        }
+    }
+}
+
+#[test]
+fn long_insert_is_proper_at_the_configured_inner_gap() {
+    let root = tempfile::tempdir().unwrap();
+    run_mate_gap_case(
+        root.path(),
+        1200,
+        false,
+        &[
+            ("default", None, false),
+            ("one-short", Some("1199"), false),
+            ("exact", Some("1200"), true),
+        ],
+    );
+}
+
+#[test]
+fn raising_mate_gap_does_not_merge_unrelated_contigs() {
+    let root = tempfile::tempdir().unwrap();
+    run_mate_gap_case(root.path(), 1200, true, &[("raised", Some("5000"), false)]);
+}
+
 #[test]
 fn genomic_tails_disambiguate_a_perfect_bisulfite_overlap_between_copies() {
     let dir = tempfile::tempdir().unwrap();

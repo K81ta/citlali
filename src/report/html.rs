@@ -675,6 +675,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     } else {
         add("Command", format!("citlali run {}", summary.mode));
     }
+    add(
+        "Maximum unsequenced mate gap",
+        format!("{} bp", mapping.max_mate_gap),
+    );
     let ends = &mapping.end_intervals;
     for (label, lengths, applies) in [
         ("Trimmed at the read start (5′)", ends.trim, true),

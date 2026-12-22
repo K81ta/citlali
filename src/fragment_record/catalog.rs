@@ -99,6 +99,10 @@ struct CatalogData {
     reference_identity: String,
     producer_version: String,
     analysis_mode: AnalysisMode,
+    // The original format used a fixed 1,000 bp gap. Omit that value to keep
+    // default artifacts byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_mate_gap: Option<u64>,
     sources: Vec<SourceCatalogEntry>,
 }
 
@@ -117,6 +121,7 @@ impl RunSemanticCatalog {
             reference_identity: reference_identity.into(),
             producer_version: crate::version().to_owned(),
             analysis_mode,
+            max_mate_gap: None,
             sources,
         })
     }
@@ -175,6 +180,18 @@ impl RunSemanticCatalog {
             }
         }
         Ok(Self { data })
+    }
+
+    pub(crate) fn with_max_mate_gap(mut self, gap: u64) -> Self {
+        self.data.max_mate_gap =
+            (gap != crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP).then_some(gap);
+        self
+    }
+
+    pub(crate) fn max_mate_gap(&self) -> u64 {
+        self.data
+            .max_mate_gap
+            .unwrap_or(crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP)
     }
 
     pub const fn analysis_mode(&self) -> AnalysisMode {

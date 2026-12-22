@@ -12,7 +12,7 @@ use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::CapturedFragmentRecord;
 use crate::input::{IdentifiedInputSource, InputBatch, InputError, InputReader, InputSource};
 use crate::mapper::model::AnalysisMode;
-use crate::mapper::policy::ValidityFloorPolicy;
+use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryBudgetSnapshot, MemoryError};
@@ -35,7 +35,7 @@ pub(crate) struct RuntimeConfig {
     pub result_queue_byte_limit: usize,
 
     pub score_policy: WholeFragmentScorePolicy,
-    pub validity_floor_policy: ValidityFloorPolicy,
+    pub search_policy: SearchPolicy,
 }
 
 #[derive(Clone, Copy)]
@@ -712,7 +712,7 @@ mod tests {
                 gap_extend_cost: 1_u64 << 32,
                 segment_open_cost: 4 * (1_u64 << 32),
             },
-            validity_floor_policy: Default::default(),
+            search_policy: Default::default(),
         }
     }
 
@@ -752,7 +752,7 @@ mod tests {
             let policy =
                 ProductionMappingPolicy::for_reference(mode, reference.contigs()[0].base_length);
             runtime.score_policy = policy.score;
-            runtime.validity_floor_policy = policy.validity_floor;
+            runtime.search_policy.validity_floor = policy.validity_floor;
             let mut records = Vec::new();
             run_captured_records(
                 vec![InputSource::single(1, reads.clone()).with_sample_library(

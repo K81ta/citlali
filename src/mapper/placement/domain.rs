@@ -362,7 +362,7 @@ mod tests {
                 &reference,
                 std::slice::from_ref(&index),
                 AnalysisMode::Dna,
-                crate::mapper::policy::ValidityFloorPolicy::default(),
+                crate::mapper::policy::SearchPolicy::default(),
                 budget,
                 None,
             )
