@@ -12,7 +12,7 @@ use crate::fragment_record::artifact::{
 };
 use crate::fragment_record::{
     AnalysisMode, CapturedFragmentRecord, FragmentRecord, MappingSummary, MappingTally,
-    MoleculeKeyDerivability, RunSemanticCatalog,
+    MoleculeGroupingPolicy, MoleculeKeyDerivability, RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
@@ -161,13 +161,13 @@ fn make_consumers<'a>(
         None
     };
     let source = &catalog.sources()[0];
-    let molecule = if meth.is_some()
-        || source.molecule_grouping == crate::fragment_record::MoleculeGroupingPolicy::Coordinate
-    {
+    let policy = requested.grouping(source.molecule_grouping);
+    let molecule = if meth.is_some() || policy == MoleculeGroupingPolicy::Coordinate {
         let mut grouping_sort = config.bam_sort.clone();
         grouping_sort.temp_root = config.temp_root.join("molecule-sort");
         Some(MoleculeConsumer::new(
             source,
+            policy,
             grouping_sort,
             memory,
             spill_tracker,
@@ -289,6 +289,9 @@ fn finalize(
         methylation_evidence_rows: meth.as_ref().map(|m| m.evidence_rows),
         molecule_site_calls: meth.as_ref().map(|m| m.molecule_site_calls),
         methylation_no_calls: meth.as_ref().map(|m| m.no_calls),
+        molecule_grouping: molecule_summary
+            .as_ref()
+            .map_or(MoleculeGroupingPolicy::None, |m| m.policy),
         molecule_summary,
         artifact,
         bam: bam_stats.as_ref().map(|bam| bam.path.clone()),
@@ -387,6 +390,7 @@ impl MappingReport {
             counts: summary.counts,
             fragment_lengths: Default::default(),
             end_intervals: source.end_intervals,
+            molecule_grouping: source.molecule_grouping,
             adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {
                 sample_id: source.sample_id,

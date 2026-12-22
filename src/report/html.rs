@@ -1,7 +1,7 @@
 //! The HTML report: a summary, the figures a user checks, and the output files.
 //! Everything else is in the JSON report.
 use super::{escape_html, WorkflowSummary};
-use crate::fragment_record::MoleculeKeyCounts;
+use crate::fragment_record::{MoleculeGroupingPolicy, MoleculeKeyCounts};
 use crate::methylation::aggregation::{MbiasData, RawCycleEvidence};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -764,6 +764,20 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             let [r1, r2] = lengths.0;
             add(label, format!("R1 {r1}, R2 {r2} bases"));
         }
+    }
+    let grouping_name = |policy| match policy {
+        MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
+        MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
+    };
+    add(
+        "Duplicate grouping",
+        grouping_name(run.molecule_grouping).to_owned(),
+    );
+    if mapping.molecule_grouping != run.molecule_grouping {
+        add(
+            "Original duplicate grouping",
+            grouping_name(mapping.molecule_grouping).to_owned(),
+        );
     }
     if let Some(workers) = run.mapping_workers {
         add("Mapping threads", workers.to_string());

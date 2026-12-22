@@ -59,7 +59,9 @@ One fragment represents each group: the one with the greatest sum of base qualit
 
 If the identity of a fragment is incomplete, for example because one end is unknown, its duplicate status is unresolved and the flag is not set. Different molecules with the same ends and junctions cannot be told apart and are grouped together.
 
-`export` groups the fragments again from the saved evidence.
+For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
+
+`export` uses the grouping policy saved by the run. To disable grouping for a new set of outputs from a coordinate-grouped run, use `export --no-dedup`. The saved artifact is unchanged.
 
 ### Chimeric fragments
 

@@ -396,6 +396,11 @@ pub struct OutputSelection {
         help = EMIT_HELP
     )]
     emit: Vec<Emit>,
+    #[arg(
+        long,
+        help = "Keep fragments with matching endpoints separate; do not mark PCR duplicates"
+    )]
+    no_dedup: bool,
 }
 
 impl OutputSelection {
@@ -425,6 +430,7 @@ impl OutputSelection {
             cpg_report: has(Emit::CpgReport),
             merged_coverage: has(Emit::MergedCoverage),
             mbias_report,
+            no_dedup: self.no_dedup,
         })
     }
 }
