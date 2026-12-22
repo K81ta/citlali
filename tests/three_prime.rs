@@ -1,7 +1,10 @@
 //! CLI regression: end settings select intervals on the original fragment.
 #[path = "support/bam.rs"]
 mod bam;
+#[path = "support/sequence.rs"]
+mod sequence;
 
+use sequence::reverse_complement;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -52,20 +55,6 @@ fn converted_reference() -> Vec<u8> {
     REFERENCE
         .iter()
         .map(|&base| if base == b'C' { b'T' } else { base })
-        .collect()
-}
-
-fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
-    sequence
-        .iter()
-        .rev()
-        .map(|&base| match base {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'G' => b'C',
-            b'C' => b'G',
-            _ => unreachable!(),
-        })
         .collect()
 }
 

@@ -1,7 +1,6 @@
 //! Direct FragmentRecord methylation evidence and site reduction.
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -193,7 +192,6 @@ pub struct MethylationDetails {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct MethylationSettings {
     pub coverage_target: super::CoverageTarget,
-    pub coverage_contexts: super::CoverageContextPolicy,
     pub end_excluded_bases: [u64; 2],
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub end_excluded_bases_3p: [u64; 2],
@@ -214,7 +212,6 @@ pub struct MolecularMethylationMetrics {
     pub sites: u64,
     pub details: MethylationDetails,
     pub path: Option<std::path::PathBuf>,
-    pub trace_path: Option<std::path::PathBuf>,
     pub coverage_sha256: Option<[u8; 32]>,
     pub(crate) pat: Option<PatStats>,
     pub(crate) cytosines: Option<TableStats>,
@@ -275,7 +272,7 @@ struct EvidenceRow {
     site: Site,
     partial: PartialSite,
     observations: [Option<RawMethylationEvidence>; 2],
-    trace: Option<TraceEvidence>,
+    raw: Option<RawKeys>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,35 +389,24 @@ impl EvidenceRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct TraceEvidence {
-    qname: Option<Arc<[u8]>>,
-    raw: [Option<RawObservationKey>; 2],
-}
+/// The raw position of each observation in a row.
+type RawKeys = [Option<RawObservationKey>; 2];
 
-// Kept only when a consumer needs the identity of an agreeing observation.
+// Kept only when M-bias needs the identity of an agreeing observation.
 #[derive(Default)]
 struct SupportCandidates {
-    qname: Option<Arc<[u8]>>,
     by_direction: [Option<(u8, RawObservationKey)>; 2],
 }
 
 impl SupportCandidates {
-    fn observe(
-        &mut self,
-        observations: &[Option<RawMethylationEvidence>; 2],
-        trace: &TraceEvidence,
-    ) {
-        for (&observation, raw) in observations.iter().zip(trace.raw) {
+    fn observe(&mut self, observations: &[Option<RawMethylationEvidence>; 2], raw: RawKeys) {
+        for (&observation, raw) in observations.iter().zip(raw) {
             if let (Some(observation), Some(raw)) = (observation, raw) {
                 select_support(
                     &mut self.by_direction[observation.direction as usize],
                     observation.quality,
                     raw,
                 );
-                if self.qname.is_none() {
-                    self.qname.clone_from(&trace.qname);
-                }
             }
         }
     }
@@ -432,11 +418,7 @@ impl SupportCandidates {
             MolecularState::NoCall => return None,
         };
         let (_, raw) = self.by_direction[direction as usize]?;
-        Some(SelectedSupport {
-            direction,
-            raw,
-            qname: self.qname,
-        })
+        Some(SelectedSupport { direction, raw })
     }
 }
 
@@ -444,7 +426,6 @@ impl SupportCandidates {
 struct SelectedSupport {
     direction: EvidenceDirection,
     raw: RawObservationKey,
-    qname: Option<Arc<[u8]>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,7 +598,6 @@ enum SiteRow {
     // Calls from one molecule in one reference tile, sharing one sort key.
     Calls(TileCalls),
     Partial(EvidenceRow, u64),
-    Contributor(Tile, Site, u64, SelectedSupport),
 }
 
 struct EvidenceCodec;
@@ -630,10 +610,7 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
     ) -> Result<(), postcard::Error> {
         let (tile, evidence) = match item {
             SiteRow::Calls(batch) => (batch.tile, None),
-            SiteRow::Partial(row, ordinal) => {
-                (row.tile, Some((row.site, Some(row.partial), *ordinal)))
-            }
-            SiteRow::Contributor(tile, site, ordinal, _) => (*tile, Some((*site, None, *ordinal))),
+            SiteRow::Partial(row, ordinal) => (row.tile, Some((row.site, row.partial, *ordinal))),
         };
         out.extend(&tile.sample.to_be_bytes())?;
         out.extend(&tile.contig.to_be_bytes())?;
@@ -644,25 +621,22 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
         out.push(1)?;
         out.extend(&site.offset.to_be_bytes())?;
         out.extend(&[site.orientation as u8, site.context as u8])?;
-        out.push(u8::from(partial.is_some()))?;
-        if let Some(partial) = partial {
-            // Partial copies can collide within a library, never across libraries.
-            out.extend(&tile.library.to_be_bytes())?;
-            let (side, distance, reverse) = partial.collision_position();
-            out.extend(&[side as u8, u8::from(reverse)])?;
-            out.extend(&distance.to_be_bytes())?;
-            // The nearer end and distance already fix the offset for a
-            // measured length. Put direct evidence before opposite-end rows.
-            match partial {
-                PartialSite::Overlap {
-                    fragment_length, ..
-                } => {
-                    out.push(0)?;
-                    out.extend(&fragment_length.to_be_bytes())?;
-                }
-                PartialSite::Separated { .. } => out.push(1)?,
-                PartialSite::Opposite { .. } => out.push(2)?,
+        // Partial copies can collide within a library, never across libraries.
+        out.extend(&tile.library.to_be_bytes())?;
+        let (side, distance, reverse) = partial.collision_position();
+        out.extend(&[side as u8, u8::from(reverse)])?;
+        out.extend(&distance.to_be_bytes())?;
+        // The nearer end and distance already fix the offset for a
+        // measured length. Put direct evidence before opposite-end rows.
+        match partial {
+            PartialSite::Overlap {
+                fragment_length, ..
+            } => {
+                out.push(0)?;
+                out.extend(&fragment_length.to_be_bytes())?;
             }
+            PartialSite::Separated { .. } => out.push(1)?,
+            PartialSite::Opposite { .. } => out.push(2)?,
         }
         out.extend(&group_ordinal.to_be_bytes())?;
         Ok(())
@@ -742,7 +716,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
     pub(crate) fn settings(&self) -> MethylationSettings {
         MethylationSettings {
             coverage_target: self.coverage.target,
-            coverage_contexts: self.coverage.contexts,
             end_excluded_bases: self.end_exclusion,
             end_excluded_bases_3p: self.end_exclusion_3p,
         }
@@ -751,26 +724,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
     pub(crate) fn unavailable(&mut self) {
         self.metrics.fragments += 1;
         self.metrics.unavailable_keys += 1;
-    }
-
-    pub(crate) fn observe_annotations(
-        &mut self,
-        record: &FragmentRecord,
-        sample: u64,
-    ) -> Result<(), String> {
-        let super::CoverageTarget::Sample(target) = self.coverage.target;
-        if let Some(report) = &mut self.mbias
-            && target == crate::input::SampleId::new(sample)
-        {
-            for annotation in record
-                .annotations
-                .iter()
-                .filter(|annotation| annotation.primer)
-            {
-                report.primer(annotation)?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn prepare(
@@ -794,16 +747,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .filter(|_| record.physical.fragment_length.is_none())
             .and_then(|end| {
                 let length = record.separated_length_lower_bound(common)?;
-                let excluded = record
-                    .annotations
-                    .iter()
-                    .filter(|annotation| annotation.role == end && annotation.primer)
-                    .map(|annotation| annotation.raw_end)
-                    .fold(
-                        self.end_exclusion[usize::from(end == ReadRole::R2)],
-                        u64::max,
-                    );
-                Some((length, excluded))
+                Some((length, self.end_exclusion[usize::from(end == ReadRole::R2)]))
             });
         let super::CoverageTarget::Sample(report_sample) = self.coverage.target;
         let mut mbias = self
@@ -814,7 +758,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut weights = Vec::new();
         let mut supporters = BTreeMap::<_, SupportCandidates>::new();
         let mut confidence_eligible = false;
-        let mut trace_qname = None;
         let end_mask = record.end_mask(self.end_exclusion, self.end_exclusion_3p);
         let excludes = |raw: RawObservationKey| !end_mask.retains(raw.role, raw.raw_offset);
 
@@ -966,24 +909,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 },
                 context,
             };
-            let contains_primer = raw_observations.iter().flatten().any(|raw| raw.primer);
             let mut observations = [None, None];
-            let mut trace = {
-                let contributor =
-                    self.coverage.trace_path.is_some() && self.coverage.contexts.includes(context);
-                (contributor || (mbias.is_some() && context != CytosineContext::Unresolved)).then(
-                    || TraceEvidence {
-                        qname: contributor.then(|| {
-                            Arc::clone(
-                                trace_qname.get_or_insert_with(|| Arc::from(&record.qname[..])),
-                            )
-                        }),
-                        raw: [None; 2],
-                    },
-                )
-            };
-
-            if !contains_primer {
+            let mut raw_keys: Option<RawKeys> =
+                (mbias.is_some() && context != CytosineContext::Unresolved).then_some([None; 2]);
+            {
                 let mut next = 0_usize;
                 for raw in raw_observations.into_iter().flatten() {
                     if raw.technical {
@@ -1017,8 +946,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
                         );
                     }
                     observations[next] = Some(RawMethylationEvidence { quality, direction });
-                    if let Some(trace) = &mut trace {
-                        trace.raw[next] = Some(RawObservationKey {
+                    if let Some(raw_keys) = &mut raw_keys {
+                        raw_keys[next] = Some(RawObservationKey {
                             role: raw.role,
                             raw_offset: raw.raw_offset as u64,
                         });
@@ -1032,17 +961,17 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     site,
                     partial,
                     observations,
-                    trace,
+                    raw: raw_keys,
                 });
             } else {
                 weights.push((tile, site, signed_weight(&observations)));
-                if let Some(trace) = trace
+                if let Some(raw) = raw_keys
                     && observations[0].is_some()
                 {
                     supporters
                         .entry((tile, site))
                         .or_default()
-                        .observe(&observations, &trace);
+                        .observe(&observations, raw);
                 }
             }
         }
@@ -1137,14 +1066,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 }
             }
             SiteDetails::Contributors(rows) => {
-                for (tile, site, support) in rows {
-                    if support.qname.is_some() {
-                        self.sorter
-                            .push(SiteRow::Contributor(tile, site, group_ordinal, support))
-                            .map_err(|error| error.to_string())?;
-                    } else if let Some(report) = &mut self.mbias {
-                        // The duplicate representative is already selected. Its
-                        // cycle support counts need no reference-coordinate sort.
+                if let Some(report) = &mut self.mbias {
+                    // The duplicate representative is already selected. Its
+                    // cycle support counts need no reference-coordinate sort.
+                    for (tile, site, support) in rows {
                         observe_final_support(report, self.coverage.target, tile, site, &support)?;
                     }
                 }
@@ -1161,9 +1086,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
 
     pub fn finish(mut self) -> Result<MolecularMethylationMetrics, String> {
         let coverage = self.coverage;
-        if !coverage.contexts.any() {
-            return Err("coverage context policy selects no context".to_owned());
-        }
         if coverage.write_coverage && coverage.path.exists() {
             return Err(format!(
                 "coverage already exists: {}",
@@ -1218,11 +1140,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     match update {
                         SiteRow::Calls(batch) => return reducer.push_calls(batch),
                         SiteRow::Partial(row, ordinal) => (row, ordinal),
-                        SiteRow::Contributor(tile, site, _, support) => {
-                            reducer.select_tile(tile)?;
-                            reducer.finish_molecule()?;
-                            return reducer.emit_support(tile, site, support);
-                        }
                     }
                 }
             };
@@ -1274,7 +1191,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.metrics.cpg_report = coverage_stats.cpg_report;
         self.metrics.merged_coverage = coverage_stats.merged_coverage;
         self.metrics.path = coverage.write_coverage.then_some(coverage.path);
-        self.metrics.trace_path = coverage.trace_path;
         self.metrics.no_calls = no_calls;
         self.metrics.sites = coverage_stats.records_written;
         if let Some(calibration) = self.calibration {
@@ -1376,8 +1292,8 @@ impl<'a> Reducer<'a> {
         // At most two observations per row and fewer than 2^64 rows.
         // The Q32 weights fit in 37 bits, including at Q93.
         self.signed_weight += row.signed_weight();
-        if let Some(trace) = &row.trace {
-            self.support.observe(&row.observations, trace);
+        if let Some(raw) = row.raw {
+            self.support.observe(&row.observations, raw);
         }
         Ok(())
     }
@@ -1400,15 +1316,6 @@ impl<'a> Reducer<'a> {
         site: Site,
         support: SelectedSupport,
     ) -> Result<(), String> {
-        let key = tile.key(site);
-        if let Some(qname) = &support.qname {
-            let state = match support.direction {
-                EvidenceDirection::Methylated => 'M',
-                EvidenceDirection::Unmethylated => 'U',
-            };
-            self.writer
-                .emit_contributor(key, qname, support.raw, state)?;
-        }
         if let Some((sample, report)) = &mut self.mbias {
             observe_final_support(
                 report,
@@ -1507,11 +1414,8 @@ mod tests {
             (29, M, R1, 2),
         ] {
             let observations = [Some(RawMethylationEvidence { quality, direction }), None];
-            let trace = TraceEvidence {
-                qname: None,
-                raw: [Some(RawObservationKey { role, raw_offset }), None],
-            };
-            candidates.observe(&observations, &trace);
+            let raw = [Some(RawObservationKey { role, raw_offset }), None];
+            candidates.observe(&observations, raw);
             weights.push((tile, site, signed_weight(&observations)));
         }
         let evidence =
@@ -1606,7 +1510,7 @@ mod tests {
                     direction: EvidenceDirection::Unmethylated,
                 }),
             ],
-            trace: None,
+            raw: None,
         };
         let codec = EvidenceCodec;
         let encoded = postcard::to_allocvec(&SiteRow::Partial(row.clone(), 567)).unwrap();
@@ -1695,7 +1599,7 @@ mod tests {
                             reverse: false,
                         },
                         observations: [Some(RawMethylationEvidence { quality, direction }), None],
-                        trace: None,
+                        raw: None,
                     },
                     key,
                 )
@@ -1815,7 +1719,7 @@ mod tests {
                                 }),
                                 None,
                             ],
-                            trace: None,
+                            raw: None,
                         }]),
                         ..Default::default()
                     },

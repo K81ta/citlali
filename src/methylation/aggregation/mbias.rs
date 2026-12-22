@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::fragment_record::{ObservationAnnotation, RawObservationKey};
-use crate::input::ReadRole;
+use crate::fragment_record::RawObservationKey;
 use crate::methylation::{context::Conversion, CytosineContext};
 use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 
@@ -12,22 +11,11 @@ use super::molecule::{EvidenceDirection, RawCycleEvidence};
 pub struct MbiasData {
     pub pre_exclusion: BTreeMap<u64, RawCycleEvidence>,
     pub final_support: BTreeMap<u64, RawCycleEvidence>,
-    /// Counts keyed by (mate, zero-based raw start, exclusive raw end).
-    pub primer_intervals: Vec<MbiasPrimerInterval>,
-}
-
-#[derive(Debug, Clone, Copy, serde::Serialize)]
-pub struct MbiasPrimerInterval {
-    pub mate: ReadRole,
-    pub start: u64,
-    pub end: u64,
-    pub annotations: u64,
 }
 
 pub(super) struct MbiasAccumulator {
     pub(super) data: MbiasData,
     memory: MemoryAccount,
-    primer_intervals: BTreeMap<(ReadRole, u64, u64), u64>,
 }
 
 impl MbiasAccumulator {
@@ -35,17 +23,7 @@ impl MbiasAccumulator {
         Self {
             data: MbiasData::default(),
             memory: MemoryAccount::new(memory, 0),
-            primer_intervals: BTreeMap::new(),
         }
-    }
-
-    pub(super) fn primer(&mut self, annotation: &ObservationAnnotation) -> Result<(), String> {
-        let key = (annotation.role, annotation.raw_start, annotation.raw_end);
-        if !self.primer_intervals.contains_key(&key) {
-            self.reserve(256)?;
-        }
-        *self.primer_intervals.entry(key).or_default() += 1;
-        Ok(())
     }
 
     pub(super) fn observe(
@@ -75,18 +53,7 @@ impl MbiasAccumulator {
         Ok(())
     }
 
-    pub(super) fn into_data(mut self) -> MbiasData {
-        // Each interval charged 256 bytes; its eventual vector entry fits
-        // inside that charge, including while the tree is being consumed.
-        self.data.primer_intervals = std::mem::take(&mut self.primer_intervals)
-            .into_iter()
-            .map(|((mate, start, end), annotations)| MbiasPrimerInterval {
-                mate,
-                start,
-                end,
-                annotations,
-            })
-            .collect();
+    pub(super) fn into_data(self) -> MbiasData {
         self.data
     }
 

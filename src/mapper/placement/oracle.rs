@@ -681,7 +681,7 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let mode = match comparison {
@@ -824,7 +824,7 @@ fn separated_overlapping_spans_require_a_source_change() {
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
     let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-        .interpret(raw, Vec::new())
+        .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let policy = WholeFragmentScorePolicy {
@@ -897,7 +897,7 @@ fn compatible_mates_extend_the_same_source() {
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
     let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-        .interpret(raw, Vec::new())
+        .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let policy = WholeFragmentScorePolicy {
@@ -983,7 +983,7 @@ fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
     let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-        .interpret(raw, Vec::new())
+        .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let policy = ProductionMappingPolicy::for_reference(AnalysisMode::Dna, 182);

@@ -82,7 +82,6 @@ pub struct ExecutionReport {
     pub bam: Option<PathBuf>,
     pub bam_index: Option<PathBuf>,
     pub coverage: Option<PathBuf>,
-    pub cpg_trace: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pat: Option<PatReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,8 +100,6 @@ pub struct ExecutionReport {
     pub downstream_memory_budget_bytes: usize,
     /// Peak bytes charged to the output budget across streaming and finalization.
     pub downstream_memory_budget_high_water_bytes: u64,
-    /// Whole execution temporary-file peak; absent until all spool files are measured.
-    pub temporary_disk_high_water_bytes: Option<u64>,
     /// Peak bytes reported for completed external-sort spill files.
     pub reported_sort_spill_high_water_bytes: Option<u64>,
     pub streaming_wall_time_ms: u64,
@@ -111,7 +108,6 @@ pub struct ExecutionReport {
     pub bam_finish_wall_time_ms: Option<u64>,
     /// Elapsed workflow time through output finalization, before writing reports.
     pub wall_time_ms: u64,
-    pub cpu_time_ms: Option<u64>,
 }
 
 pub(crate) fn write_reports(root: &Path, summary: &WorkflowSummary) -> Result<(), String> {
@@ -331,14 +327,8 @@ fn methylation_rows(html: &mut String, execution: &ExecutionReport, mode: &str) 
             end_table(html);
         }
         object_table(html, "Coverage target", &settings.coverage_target);
-        object_table(
-            html,
-            "Contexts emitted to coverage",
-            &settings.coverage_contexts,
-        );
     } else {
         object_table(html, "Coverage target", &());
-        object_table(html, "Contexts emitted to coverage", &());
     }
     start_table(html, "Methylation processing");
     for (label, count) in [
@@ -415,21 +405,6 @@ fn mbias_rows(html: &mut String, data: &MbiasData) {
     html.push_str("<h3 id=\"mbias\">M-bias by raw sequencing cycle</h3>");
     html.push_str("<p>See the fragment-end exclusions above. Raw cycles are 1-based from the FASTQ 5′ end. Unobserved rows are omitted; no exclusions are inferred from these rates.</p>");
     html.push_str("<p>Before exclusions: mapped and interpretable observations before terminal or primer exclusion and molecule-site reduction. Final support: one agreeing physical observation per final callable molecule-site, not every observation in an overlapping pair.</p>");
-    start_table(
-        html,
-        "Recorded explicit primer intervals (raw 0-based, half-open)",
-    );
-    if data.primer_intervals.is_empty() {
-        row(html, "Intervals", "No explicit primer intervals recorded");
-    }
-    for interval in &data.primer_intervals {
-        row(
-            html,
-            &format!("{:?}:{}–{}", interval.mate, interval.start, interval.end),
-            interval.annotations,
-        );
-    }
-    end_table(html);
     for (label, cycles) in [
         ("Before exclusions", &data.pre_exclusion),
         ("Final molecular support", &data.final_support),
@@ -585,11 +560,6 @@ fn render_html(summary: &WorkflowSummary) -> String {
         "Reported sort spill peak",
         execution.reported_sort_spill_high_water_bytes,
     );
-    bytes_row(
-        &mut html,
-        "Execution temporary disk",
-        execution.temporary_disk_high_water_bytes,
-    );
     end_table(&mut html);
     start_table(&mut html, "Workflow time (ms)");
     let streaming = if execution.invocation == "export" {
@@ -612,7 +582,6 @@ fn render_html(summary: &WorkflowSummary) -> String {
             "Workflow wall time before reporting",
             Some(execution.wall_time_ms),
         ),
-        ("Workflow CPU time", execution.cpu_time_ms),
     ] {
         optional_row(&mut html, label, time);
     }
@@ -625,7 +594,6 @@ fn render_html(summary: &WorkflowSummary) -> String {
         ("BAM", &execution.bam),
         ("BAM index", &execution.bam_index),
         ("Coverage", &execution.coverage),
-        ("CpG contributions", &execution.cpg_trace),
     ] {
         optional_row(&mut html, label, path.as_deref().map(Path::display));
     }
@@ -725,7 +693,6 @@ mod tests {
                 bam: None,
                 bam_index: None,
                 coverage: None,
-                cpg_trace: None,
                 pat: None,
                 cytosines: None,
                 cpg_report: None,
@@ -740,14 +707,12 @@ mod tests {
                 mapper_memory_budget_high_water_bytes: None,
                 downstream_memory_budget_bytes: 0,
                 downstream_memory_budget_high_water_bytes: 0,
-                temporary_disk_high_water_bytes: None,
                 reported_sort_spill_high_water_bytes: Some(0),
                 streaming_wall_time_ms: 26,
                 molecule_finish_wall_time_ms: None,
                 methylation_finish_wall_time_ms: None,
                 bam_finish_wall_time_ms: None,
                 wall_time_ms: 26,
-                cpu_time_ms: None,
             },
         };
         let html = render_html(&report);

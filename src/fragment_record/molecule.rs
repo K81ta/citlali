@@ -578,27 +578,13 @@ mod tests {
     #[test]
     fn template_five_prime_edges_exclude_masked_physical_slots() {
         let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
-        record.annotations = vec![
-            super::super::ObservationAnnotation {
-                role: ReadRole::R1,
-                raw_start: 0,
-                raw_end: 1,
-                primer: true,
-                technical: false,
-                terminal_technical: false,
-            },
-            super::super::ObservationAnnotation {
-                role: ReadRole::R2,
-                raw_start: 0,
-                raw_end: 1,
-                primer: false,
-                technical: true,
-                terminal_technical: false,
-            },
-        ];
+        record.annotations = vec![super::super::ObservationAnnotation {
+            role: ReadRole::R2,
+            raw_start: 0,
+            raw_end: 1,
+        }];
         for raw in &mut record.all_best.as_mut().unwrap().raw_reference {
             if raw.raw.raw_offset == 0 {
-                raw.primer = raw.raw.role == ReadRole::R1;
                 raw.technical = raw.raw.role == ReadRole::R2;
             }
         }
@@ -615,16 +601,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 22]
         );
-        assert!(
-            record
-                .raw_observation(RawObservationKey {
-                    role: ReadRole::R1,
-                    raw_offset: 0,
-                })
-                .unwrap()
-                .primer
-        );
-        record.annotations[1].raw_end = 2;
+        record.annotations[0].raw_end = 2;
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
@@ -633,16 +610,6 @@ mod tests {
 
     fn copied_primer_record() -> FragmentRecord {
         let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
-        record
-            .annotations
-            .push(super::super::ObservationAnnotation {
-                role: ReadRole::R1,
-                raw_start: 1,
-                raw_end: 2,
-                primer: true,
-                technical: false,
-                terminal_technical: false,
-            });
         let paired_atom = |offset| {
             RawAtom::normalized(
                 RawObservationKey {
@@ -720,15 +687,6 @@ mod tests {
                 .map(|end| end.base_between)
                 .collect::<Vec<_>>(),
             vec![10, 12]
-        );
-        assert!(
-            !record
-                .raw_observation(RawObservationKey {
-                    role: ReadRole::R2,
-                    raw_offset: 0
-                })
-                .unwrap()
-                .primer
         );
     }
 

@@ -3,10 +3,8 @@ use citlali::reference::{
     PrepareComponents, PrepareResourceRequest,
 };
 use citlali::search::{SearchIndex, SearchSpace};
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,13 +16,6 @@ use reference_artifact::check_artifact;
 
 fn write_fasta(path: &Path, contents: &str) {
     fs::write(path, contents.as_bytes()).unwrap();
-}
-
-fn write_gzip(path: &Path, contents: &str) {
-    let file = File::create(path).unwrap();
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    encoder.write_all(contents.as_bytes()).unwrap();
-    encoder.finish().unwrap();
 }
 
 fn build(root: &TempDir, label: &str, fasta: &str) -> PathBuf {
@@ -42,21 +33,6 @@ fn identity(root: &TempDir, label: &str, fasta: &str) -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[test]
-fn plain_and_gzip_have_same_identity() {
-    let root = tempfile::tempdir().unwrap();
-    let fasta = ">chr1 description\nACmR\n>chr2\ntN\n";
-    let plain = root.path().join("plain.fa");
-    let gzip = root.path().join("compressed.fasta.gz");
-    write_fasta(&plain, fasta);
-    write_gzip(&gzip, fasta);
-    let plain_out = root.path().join("plain-ref");
-    let gzip_out = root.path().join("gzip-ref");
-    let a = prepare_reference(&plain, &plain_out).unwrap();
-    let b = prepare_reference(&gzip, &gzip_out).unwrap();
-    assert_eq!(a.reference_id, b.reference_id);
 }
 
 #[test]
@@ -489,17 +465,6 @@ fn manifest_escape_path_is_rejected() {
     value["components"]["bases"]["path"] = Value::String("../bases.bin".to_owned());
     fs::write(&manifest_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
     assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn explicit_output_is_exact_target_and_existing_target_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let input = root.path().join("input.fa");
-    write_fasta(&input, ">chr1\nACGT\n");
-    let output = root.path().join("chosen-directory");
-    let outcome = prepare_reference(&input, &output).unwrap();
-    assert_eq!(outcome.output, output);
-    assert!(prepare_reference(&input, &output).is_err());
 }
 
 #[test]

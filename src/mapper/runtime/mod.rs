@@ -690,7 +690,7 @@ mod tests {
     use super::{run_captured_records, MapperRunContext, RuntimeConfig, RuntimeError};
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
     use crate::fragment_record::AnalysisMode;
-    use crate::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
+    use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
     use crate::mapper::score::WholeFragmentScorePolicy;
     use crate::reference::{prepare_reference, CanonicalReference};
     use crate::search::SearchIndex;
@@ -970,13 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_mapping_preserves_fragment_records_and_annotation_routes() {
-        use crate::fragment::PrimerInterval;
-        let primers = [PrimerInterval {
-            role: ReadRole::R1,
-            start: 0,
-            end: 1,
-        }];
+    fn parallel_mapping_preserves_fragment_records() {
         let dir = tempfile::tempdir().unwrap();
         let artifact = dir.path().join("reference.ref");
         let fasta = dir.path().join("reference.fa");
@@ -1056,8 +1050,7 @@ mod tests {
             (AnalysisMode::MethPbat, true),
         ] {
             let context = MapperRunContext {
-                interpreter: FragmentInterpreter::new(AdapterProfile::none())
-                    .with_primer_intervals(&primers),
+                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode,
                 reference: &reference,
                 index: &indexes,
@@ -1133,16 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn annotation_heavy_record_obeys_result_queue_byte_limit() {
-        use crate::fragment::PrimerInterval;
-        let primers = vec![
-            PrimerInterval {
-                role: ReadRole::R1,
-                start: 0,
-                end: 1,
-            };
-            10_000
-        ];
+    fn a_record_larger_than_the_result_queue_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
@@ -1158,12 +1142,13 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
-            interpreter: FragmentInterpreter::new(AdapterProfile::none())
-                .with_primer_intervals(&primers),
+            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
+        let mut runtime = config(16 * 1024 * 1024);
+        runtime.result_queue_byte_limit = 64;
         let mut emitted = 0;
         let outcome =
             run_captured_records(
@@ -1171,7 +1156,7 @@ mod tests {
                     SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
                 )],
                 context,
-                config(16 * 1024 * 1024),
+                runtime,
                 |_| {
                     emitted += 1;
                     Ok::<(), String>(())

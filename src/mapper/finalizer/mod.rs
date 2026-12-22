@@ -5,9 +5,7 @@
 
 use std::io;
 
-use crate::fragment::{
-    FragmentEvidenceView, PhysicalOrigin, ProvenanceKind, RawProvenanceInterval,
-};
+use crate::fragment::{FragmentEvidenceView, PhysicalOrigin, RawProvenanceInterval};
 use crate::fragment_record::{
     BaseEvent, CapturedFragmentRecord, ChemistryComparison, EditRun, FragmentRecord,
     FragmentRelation, GenomicOrientation, MappingState, MapqEvidence, ObservationAnnotation,
@@ -369,16 +367,10 @@ fn normalize_annotations(
             .cloned()
             .chain(resolved_terminal)
             .filter(|value| !value.raw_range.is_empty())
-            .map(|value| {
-                let technical = value.kind == ProvenanceKind::Technical;
-                ObservationAnnotation {
-                    role: value.role,
-                    raw_start: value.raw_range.start as u64,
-                    raw_end: value.raw_range.end as u64,
-                    primer: value.kind == ProvenanceKind::Primer,
-                    technical,
-                    terminal_technical: technical,
-                }
+            .map(|value| ObservationAnnotation {
+                role: value.role,
+                raw_start: value.raw_range.start as u64,
+                raw_end: value.raw_range.end as u64,
             }),
     );
     annotations

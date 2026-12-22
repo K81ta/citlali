@@ -375,7 +375,7 @@ mod tests {
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
             .with_trim_lengths_3p([2, 0])
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);
@@ -443,7 +443,7 @@ mod tests {
             let raw = batch.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new(AdapterProfile::none())
                 .with_primer_lengths([1, 0])
-                .interpret(raw, Vec::new())
+                .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             if evidence.read(ReadRole::R2).is_some() {
@@ -534,7 +534,7 @@ mod tests {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         let limit = i64::try_from(profiles.maximum).unwrap();
@@ -609,7 +609,7 @@ mod tests {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);
@@ -703,7 +703,7 @@ mod tests {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);

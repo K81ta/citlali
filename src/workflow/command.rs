@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::fragment::adapters::MateAdapter;
-use crate::fragment::{AdapterCandidateSource, FragmentInterpreter, PrimerInterval};
+use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
 use crate::fragment_record::AnalysisMode;
 use crate::fragment_record::{
     AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, MoleculeGroupingPolicy,
@@ -43,7 +43,6 @@ impl OutputSet {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutputRequest {
     pub emit: OutputSet,
-    pub cpg_trace: bool,
     pub require_methylation: bool,
     pub pat: bool,
     pub cytosine_report: bool,
@@ -60,8 +59,7 @@ impl OutputRequest {
                 || self.pat
                 || self.cytosine_report
                 || self.cpg_report
-                || self.merged_coverage
-                || self.cpg_trace)
+                || self.merged_coverage)
         {
             return Err(
                 "coverage, merged-coverage, pat, cytosines and cpg-report require a methylation library".to_owned(),
@@ -87,7 +85,6 @@ pub struct AnalysisRunRequest {
     pub threads: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub temp_dir: Option<PathBuf>,
-    pub primer_intervals: Vec<PrimerInterval>,
     pub primer_length: EndLengths,
     pub mbias_length: EndLengths,
     pub primer_length_3p: EndLengths,
@@ -298,8 +295,7 @@ fn execute_run_inner(
     )?;
     let interpreter = FragmentInterpreter::new_with_source(adapters)
         .with_primer_lengths(end_intervals.trim.0)
-        .with_trim_lengths_3p(end_intervals.trim_3p.0)
-        .with_primer_intervals(&request.primer_intervals);
+        .with_trim_lengths_3p(end_intervals.trim_3p.0);
     publish(
         &request.output,
         request.temp_dir.as_deref(),
@@ -375,7 +371,6 @@ fn publish(
         &mut execution.bam,
         &mut execution.bam_index,
         &mut execution.coverage,
-        &mut execution.cpg_trace,
     ];
     let saved_artifact = save_fragments.then_some(&mut execution.artifact);
     for path in paths.into_iter().chain(saved_artifact).flatten() {

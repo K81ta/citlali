@@ -9,8 +9,7 @@ use tempfile::NamedTempFile;
 
 use super::cpg_report::CpgReportWriter;
 use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggregationError};
-use crate::fragment_record::{GenomicOrientation, RawObservationKey};
-use crate::input::ReadRole;
+use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::Sha256Writer;
@@ -168,13 +167,11 @@ pub(super) struct CoverageStats {
 
 pub(super) struct CoverageWriter<'a> {
     encoder: Option<GzEncoder<Sha256Writer<File>>>,
-    trace: Option<(PathBuf, GzEncoder<NamedTempFile>)>,
     cytosines: Option<TableWriter>,
     cpg_report: Option<CpgReportWriter<'a>>,
     merged_coverage: Option<MergedCoverageWriter<'a>>,
     reference: &'a CanonicalReference,
     target: CoverageTarget,
-    contexts: super::CoverageContextPolicy,
     path: PathBuf,
     records_written: u64,
 }
@@ -197,33 +194,6 @@ impl<'a> CoverageWriter<'a> {
                     Sha256Writer::new(file),
                     Compression::new(config.compression_level.min(9)),
                 ))
-            })
-            .transpose()?;
-        let trace = config
-            .trace_path
-            .as_ref()
-            .map(|path| {
-                if path.exists() {
-                    return Err(SiteAggregationError::Configuration(format!(
-                        "contributor output already exists: {}",
-                        path.display()
-                    )));
-                }
-                let parent = path
-                    .parent()
-                    .filter(|dir| !dir.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                let file = NamedTempFile::new_in(parent).map_err(|source| {
-                    io_error("create temporary contributor output", path, source)
-                })?;
-                let mut encoder =
-                    GzEncoder::new(file, Compression::new(config.compression_level.min(9)));
-                writeln!(
-                    encoder,
-                    "qname\tmate\traw_offset\tcontig\tpos0\tstrand\tstate"
-                )
-                .map_err(|source| io_error("write contributor header", path, source))?;
-                Ok((path.clone(), encoder))
             })
             .transpose()?;
         let cytosines = config
@@ -264,14 +234,12 @@ impl<'a> CoverageWriter<'a> {
             })
             .transpose()?;
         Ok(Self {
-            trace,
             cytosines,
             cpg_report,
             merged_coverage,
             encoder,
             reference,
             target: config.target,
-            contexts: config.contexts,
             path: path.to_owned(),
             records_written: 0,
         })
@@ -291,16 +259,6 @@ impl<'a> CoverageWriter<'a> {
                 Ok::<_, SiteAggregationError>(writer.digest())
             })
             .transpose()?;
-        if let Some((path, trace)) = self.trace {
-            let file = trace
-                .finish()
-                .map_err(|source| io_error("finish contributor output", &path, source))?;
-            file.as_file()
-                .sync_all()
-                .map_err(|source| io_error("sync contributor output", &path, source))?;
-            file.persist_noclobber(&path)
-                .map_err(|error| io_error("publish contributor output", &path, error.error))?;
-        }
         let cytosines = self.cytosines.map(TableWriter::finish).transpose()?;
         let cpg_report = self.cpg_report.map(CpgReportWriter::finish).transpose()?;
         let merged_coverage = self
@@ -314,38 +272,6 @@ impl<'a> CoverageWriter<'a> {
             cpg_report,
             merged_coverage,
         })
-    }
-
-    pub(super) fn emit_contributor(
-        &mut self,
-        key: MethylationSiteKey,
-        qname: &[u8],
-        raw: RawObservationKey,
-        state: char,
-    ) -> Result<(), String> {
-        if !self.matches_target(key) || !self.contexts.includes(key.context) {
-            return Ok(());
-        }
-        let Some((_, writer)) = &mut self.trace else {
-            return Ok(());
-        };
-        let contig = self
-            .reference
-            .contig_by_internal_id(key.contig_id)
-            .map_err(|error| error.to_string())?;
-        let mate = if raw.role == ReadRole::R1 { 1 } else { 2 };
-        let strand = if key.genomic_orientation == GenomicOrientation::Forward {
-            '+'
-        } else {
-            '-'
-        };
-        writer.write_all(qname).map_err(|error| error.to_string())?;
-        writeln!(
-            writer,
-            "\t{mate}\t{}\t{}\t{}\t{strand}\t{state}",
-            raw.raw_offset, contig.name, key.reference_coordinate
-        )
-        .map_err(|error| error.to_string())
     }
 
     fn matches_target(&self, key: MethylationSiteKey) -> bool {
@@ -370,7 +296,7 @@ impl<'a> CoverageWriter<'a> {
                 merged.write_site(key, methylated, unmethylated)?;
             }
         }
-        let coverage = self.contexts.includes(key.context);
+        let coverage = key.context == CytosineContext::Cg;
         let cytosine_context = match key.context {
             CytosineContext::Cg => Some("CG"),
             CytosineContext::Chg => Some("CHG"),

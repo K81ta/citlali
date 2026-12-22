@@ -137,32 +137,12 @@ pub struct ReadDescriptor {
     quality: ByteSpan,
 }
 
-impl ReadDescriptor {
-    pub const fn role(self) -> ReadRole {
-        self.role
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FragmentDescriptor {
     id: FragmentId,
     global_ordinal: u64,
     read_start: u32,
     read_len: u32,
-}
-
-impl FragmentDescriptor {
-    pub const fn id(self) -> FragmentId {
-        self.id
-    }
-
-    pub const fn global_ordinal(self) -> u64 {
-        self.global_ordinal
-    }
-
-    pub const fn read_count(self) -> u32 {
-        self.read_len
-    }
 }
 
 pub struct InputBatch {

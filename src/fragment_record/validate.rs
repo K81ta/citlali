@@ -55,7 +55,6 @@ impl FragmentRecord {
                 .ok_or("annotation lacks raw read")?;
             if annotation.raw_start >= annotation.raw_end
                 || annotation.raw_end > read.sequence.len() as u64
-                || (annotation.terminal_technical && !annotation.technical)
             {
                 return Err("invalid owned observation annotation".to_owned());
             }
