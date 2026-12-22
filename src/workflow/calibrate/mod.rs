@@ -51,6 +51,7 @@ pub(crate) struct Request {
     pub trim_range: SweepRange,
     pub ignore_range: SweepRange,
     pub cases: Option<PathBuf>,
+    pub molecule_grouping: MoleculeGroupingPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -89,6 +90,9 @@ fn native_args(request: &Request) -> Vec<String> {
             request.max_mate_gap.to_string(),
         ]);
     }
+    if request.molecule_grouping == MoleculeGroupingPolicy::None {
+        argv.push("--no-dedup".to_owned());
+    }
     argv
 }
 
@@ -125,9 +129,12 @@ fn quantify(
         &memory,
         spill,
     )?;
-    records.replay(reference, &memory, |record, key| {
-        groups.push(record, key, None, Some(&mut meth))
-    })?;
+    records.replay(
+        reference,
+        source.molecule_grouping,
+        &memory,
+        |record, key| groups.push(record, key, None, Some(&mut meth)),
+    )?;
     groups.finish(None, Some(&mut meth))?;
     let metrics = meth.finish()?;
     let cg = metrics.details.context_calls.cg;
@@ -225,7 +232,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             &source,
             None,
             setting,
-            MoleculeGroupingPolicy::Coordinate,
+            request.molecule_grouping,
             adapters,
         )?
         .with_max_mate_gap(request.max_mate_gap);
@@ -331,6 +338,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .collect();
     let report = Report {
         paired,
+        molecule_grouping: request.molecule_grouping,
         reference: opened.reference.reference_id().to_owned(),
         requested_pairs: request.pairs,
         actual_pairs: actual,

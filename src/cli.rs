@@ -46,6 +46,8 @@ raw             all aligned bases of both mates
 quantification  mate overlap counted once, for external base-counting tools";
 const PLATFORM_HELP: &str = "Sequencing platform for the BAM read group (SAM PL), e.g. ILLUMINA";
 const NO_MBIAS_HELP: &str = "Leave the M-bias profiles out of the reports";
+pub(super) const NO_DEDUP_HELP: &str =
+    "Keep fragments with matching endpoints separate; do not mark PCR duplicates";
 const THREADS_HELP: &str =
     "Maximum CPU threads. Low memory can reduce the number used (default: available CPUs)";
 const MEMORY_HELP: &str = "Memory budget, e.g. 12GiB (default: most of the detected memory)";
@@ -400,10 +402,7 @@ pub struct OutputSelection {
         help = EMIT_HELP
     )]
     emit: Vec<Emit>,
-    #[arg(
-        long,
-        help = "Keep fragments with matching endpoints separate; do not mark PCR duplicates"
-    )]
+    #[arg(long, help = NO_DEDUP_HELP)]
     no_dedup: bool,
 }
 
