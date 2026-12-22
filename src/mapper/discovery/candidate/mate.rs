@@ -5,6 +5,10 @@ use super::rescue::base_score;
 use super::{outer, CandidateWindow, Ranking, SearchPolicy, SearchRoute, SearchSpace};
 use crate::input::ReadRole;
 use crate::mapper::error::MapperError;
+use std::cmp::Reverse;
+
+/// The bits and the shift of a diagonal, in the order of preference.
+type Diagonal = (Reverse<i32>, isize);
 
 /// Words of this length select the diagonals to compare.
 const WORD: usize = 8;
@@ -25,10 +29,14 @@ fn corridor(template_bases: usize, max_mate_gap: u64) -> usize {
 
 pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let width = corridor(symbols, max_mate_gap);
-    // Decoded bases, one mark per diagonal, and the words of the mate.
-    (2 * width + symbols)
+    // Decoded bases, one mark and one score per diagonal, the words of the
+    // mate, and the anchors before and after the limit.
+    let per_diagonal = 1 + std::mem::size_of::<Diagonal>();
+    width
+        .saturating_add((width + symbols).saturating_mul(per_diagonal))
         .saturating_add(symbols.saturating_mul(std::mem::size_of::<(u32, usize)>()))
-        .saturating_add(2 * SearchPolicy::local_anchors() * std::mem::size_of::<CandidateWindow>())
+        .saturating_add(2 * SearchPolicy::local_anchors() * std::mem::size_of::<Found>())
+        .saturating_add(4 * SearchPolicy::local_loci() * std::mem::size_of::<(usize, i32)>())
 }
 
 /// The best ungapped segment on a diagonal and its longest exact run.
@@ -96,17 +104,27 @@ fn perfect(query: &SearchRoute) -> i32 {
     query.bases.iter().map(|&b| base_score(space, b, b)).sum()
 }
 
-/// The diagonal of the best segment of a mate in a corridor, and an exact run.
+/// One diagonal of a mate in a corridor.
+struct Placement {
+    bits: i32,
+    shift: isize,
+    run: std::ops::Range<usize>,
+}
+
+/// Distinct placements of a mate in a corridor that compete with the best
+/// one, best first, and whether there are more than the limit.
 fn locate(
     space: SearchSpace,
     mate: &[u8],
     corridor: &[u8],
-) -> Option<(isize, std::ops::Range<usize>)> {
+    limit: usize,
+) -> (Vec<Placement>, bool) {
     let mut table = Vec::with_capacity(mate.len());
     words(space, mate, |q, code| table.push((code, q)));
     table.sort_unstable();
-    let mut seen = vec![false; corridor.len() + mate.len()];
-    let mut best: Option<(i32, isize, std::ops::Range<usize>)> = None;
+    let diagonals = corridor.len() + mate.len();
+    let mut seen = vec![false; diagonals];
+    let mut segments = Vec::<Diagonal>::with_capacity(diagonals);
     words(space, corridor, |r, code| {
         let first = table.partition_point(|&(other, _)| other < code);
         for &(_, q) in table[first..].iter().take_while(|&&(c, _)| c == code) {
@@ -115,23 +133,55 @@ fn locate(
             if std::mem::replace(mark, true) {
                 continue;
             }
-            let segment = best_segment(space, mate, corridor, shift);
-            if segment.bits >= MIN_BITS && best.as_ref().is_none_or(|b| segment.bits > b.0) {
-                best = Some((segment.bits, shift, segment.run));
+            let bits = best_segment(space, mate, corridor, shift).bits;
+            if bits >= MIN_BITS {
+                segments.push((Reverse(bits), shift));
             }
         }
     });
-    best.map(|(_, shift, run)| (shift, run))
+    segments.sort_unstable();
+    let mut placements = Vec::<Placement>::with_capacity(limit);
+    for (Reverse(bits), shift) in segments {
+        if placements
+            .first()
+            .is_some_and(|best| bits + COMPETITIVE_BITS < best.bits)
+        {
+            break;
+        }
+        // Neighbouring diagonals share a placement window.
+        if placements
+            .iter()
+            .any(|p| p.shift.abs_diff(shift) <= SearchPolicy::CORRIDOR_SLACK)
+        {
+            continue;
+        }
+        if placements.len() == limit {
+            return (placements, true);
+        }
+        let run = best_segment(space, mate, corridor, shift).run;
+        placements.push(Placement { bits, shift, run });
+    }
+    (placements, false)
+}
+
+/// An anchor beside the locus of the other mate.
+struct Found {
+    owner: ReadRole,
+    /// Matched bits of the locus, and of both mates.
+    locus: i32,
+    pair: i32,
+    anchor: CandidateWindow,
 }
 
 /// Anchors for mates that the ranked loci leave without one, best first.
 pub(super) fn rescue(
     ranking: &mut Ranking<'_>,
     max_mate_gap: u64,
+    limit: usize,
 ) -> Result<Vec<CandidateWindow>, MapperError> {
     let (reference, queries) = (ranking.reference, ranking.queries);
-    let per_mate = SearchPolicy::local_anchors() / 2;
-    let mut found = Vec::<(ReadRole, i32, CandidateWindow)>::new();
+    let per_mate = SearchPolicy::local_loci();
+    let mut found = Vec::<Found>::with_capacity(SearchPolicy::local_anchors());
     let Some(&first) = ranking.order.first() else {
         return Ok(Vec::new());
     };
@@ -197,33 +247,51 @@ pub(super) fn rescue(
             start as u64,
             (end - start) as u64,
         )?;
-        if let Some((shift, run)) = locate(query.space(), &mate.bases, &bases) {
+        let (placements, dropped) = locate(
+            query.space(),
+            &mate.bases,
+            &bases,
+            SearchPolicy::LOCAL_COPIES,
+        );
+        for Placement {
+            bits: gain,
+            shift,
+            run,
+        } in placements
+        {
             let first = (start + (run.start as isize + shift) as i128) as u64;
-            found.push((
+            found.push(Found {
                 owner,
-                bits,
-                CandidateWindow {
+                locus: bits,
+                pair: bits + gain,
+                anchor: CandidateWindow {
                     query: partner,
                     contig_id: seed.contig_id,
                     query_start: run.start,
                     query_end: run.end,
                     support_reference_start: first,
                     support_reference_end: first + run.len() as u64,
-                    subsampled: false,
+                    // Unseen copies of the locus have a mate of their own.
+                    subsampled: dropped || seed.subsampled,
                     max_word_conflicts: 0,
                 },
-            ));
+            });
         }
     }
-    // A mate beside one of many equal copies does not tell which is right.
+    found.sort_by_key(|f| Reverse(f.pair));
+    let omitted = found.split_off(limit.min(found.len()));
+    // Another copy that was not kept can hold the mate just as well.
     Ok(found
         .into_iter()
-        .map(|(owner, bits, mut anchor)| {
-            anchor.subsampled = loci[owner.index()]
+        .map(|mut f| {
+            f.anchor.subsampled |= loci[f.owner.index()]
                 .iter()
                 .skip(per_mate)
-                .any(|&(_, other)| other + COMPETITIVE_BITS >= bits);
-            anchor
+                .any(|&(_, other)| other + COMPETITIVE_BITS >= f.locus)
+                || omitted
+                    .iter()
+                    .any(|o| o.owner == f.owner && o.pair + COMPETITIVE_BITS >= f.pair);
+            f.anchor
         })
         .collect())
 }

@@ -120,10 +120,19 @@ fn beside(
     queries: &[SearchRoute; 2],
     seeds: &[CandidateWindow],
 ) -> Vec<CandidateWindow> {
+    beside_within(genome, queries, seeds, SearchPolicy::local_anchors())
+}
+
+fn beside_within(
+    genome: &Genome,
+    queries: &[SearchRoute; 2],
+    seeds: &[CandidateWindow],
+    limit: usize,
+) -> Vec<CandidateWindow> {
     let lengths = [queries[0].bases.len(), queries[1].bases.len(), 0];
     let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
     let mut ranking = Ranking::new(&genome.reference, queries, seeds, lengths, gap).unwrap();
-    mate::rescue(&mut ranking, gap).unwrap()
+    mate::rescue(&mut ranking, gap, limit).unwrap()
 }
 
 #[test]
@@ -157,7 +166,7 @@ fn a_mate_without_an_anchor_is_found_beside_the_other() {
 #[test]
 fn a_mate_beside_unsearched_copies_stays_uncertain() {
     let repeat = random(71, 60);
-    let per_mate = SearchPolicy::local_anchors() / 2;
+    let per_mate = SearchPolicy::local_loci();
     let contigs: Vec<_> = (0..=per_mate as u64)
         .map(|i| [random(100 + i, 40), repeat.clone(), random(200 + i, 400)].concat())
         .collect();
@@ -173,6 +182,79 @@ fn a_mate_beside_unsearched_copies_stays_uncertain() {
     // One copy more could hold another.
     let found = beside(&genome, &queries, &seeds);
     assert!(on(&found, 1, 0, 300).unwrap().subsampled);
+}
+
+/// A mate with this many equal copies after the only locus of the other.
+fn tandem(copies: usize) -> (Genome, [SearchRoute; 2], [CandidateWindow; 1]) {
+    let mate = random(85, 60);
+    let mut bases = random(86, 200);
+    for i in 0..copies as u64 {
+        bases.extend(random(500 + i, 40));
+        bases.extend(&mate);
+    }
+    let mut damaged = mate;
+    mutate(&mut damaged, 5..60, 10);
+    let queries = pair(&bases[100..160], &damaged);
+    (genome(&[bases]), queries, [exact(0, 0, 100, 60)])
+}
+
+#[test]
+fn equal_copies_of_a_mate_in_one_corridor_compete() {
+    let (genome, queries, seeds) = tandem(2);
+    let found = beside(&genome, &queries, &seeds);
+    assert_eq!(found.len(), 2);
+    for start in [240, 340] {
+        assert!(!on(&found, 1, 0, start).unwrap().subsampled);
+    }
+    // One slot cannot show the tie.
+    let found = beside_within(&genome, &queries, &seeds, 1);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].subsampled);
+
+    let (genome, queries, seeds) = tandem(SearchPolicy::LOCAL_COPIES + 1);
+    let found = beside(&genome, &queries, &seeds);
+    assert_eq!(found.len(), SearchPolicy::LOCAL_COPIES);
+    assert!(found.iter().all(|a| a.subsampled));
+}
+
+#[test]
+fn a_mate_beside_a_sampled_locus_is_uncertain() {
+    let (genome, queries, mut seeds) = tandem(1);
+    assert!(!beside(&genome, &queries, &seeds)[0].subsampled);
+    seeds[0].subsampled = true;
+    assert!(beside(&genome, &queries, &seeds)[0].subsampled);
+}
+
+#[test]
+fn additional_searches_stay_within_the_budget() {
+    let (genome, queries, _) = tandem(4);
+    // Repeats fill the primary anchors.
+    let repeat = random(87, 30);
+    let contigs: Vec<_> = (0..200)
+        .map(|i| [random(600 + i, 20), repeat.clone()].concat())
+        .collect();
+    let crowded = self::genome(&contigs);
+    let copied = pair(&repeat, &random(88, 60));
+    let primary = SearchPolicy::primary_anchors();
+    for budget in [
+        1,
+        primary,
+        primary + 1,
+        primary + 5,
+        SearchPolicy::anchors(),
+    ] {
+        for (genome, queries) in [(&genome, &queries), (&crowded, &copied)] {
+            let (anchors, _) = discover(
+                &genome.reference,
+                std::slice::from_ref(&genome.index),
+                queries,
+                budget,
+                SearchPolicy::DEFAULT_MAX_MATE_GAP,
+            )
+            .unwrap();
+            assert!(anchors.len() <= budget);
+        }
+    }
 }
 
 #[test]
@@ -272,8 +354,9 @@ fn a_short_anchor_that_accounts_for_its_whole_mate_starts_a_rescue() {
 #[test]
 fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     let at = |gap| workspace_bytes(300, gap);
-    // Two bytes for each base: the sequence and the visited diagonals.
-    assert_eq!(at(2000) - at(1000), 2 * 1000);
+    // Each base has a letter and a diagonal with a mark and a score.
+    let diagonal = 1 + std::mem::size_of::<(Reverse<i32>, isize)>();
+    assert_eq!(at(2000) - at(1000), (1 + diagonal) * 1000);
     assert_eq!(at(SearchPolicy::MAX_LOCAL_GAP), at(1 << 40));
     // Every seed can hold a remembered comparison.
     let seeds = seed_capacity(300);

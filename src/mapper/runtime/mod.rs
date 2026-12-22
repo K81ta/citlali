@@ -689,7 +689,7 @@ impl From<crate::mapper::error::MapperError> for RuntimeError {
 mod tests {
     use super::{run_captured_records, MapperRunContext, RuntimeConfig, RuntimeError};
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::fragment_record::AnalysisMode;
+    use crate::fragment_record::{AnalysisMode, FragmentRecord};
     use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
     use crate::mapper::score::WholeFragmentScorePolicy;
     use crate::reference::{prepare_reference, CanonicalReference};
@@ -713,6 +713,87 @@ mod tests {
                 segment_open_cost: 4 * (1_u64 << 32),
             },
             search_policy: Default::default(),
+        }
+    }
+
+    fn random_bases(mut state: u64) -> impl FnMut(usize) -> Vec<u8> {
+        move |n| {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b"ACGT"[(state >> 62) as usize]
+                })
+                .collect()
+        }
+    }
+
+    fn reverse_complement(bases: &[u8]) -> Vec<u8> {
+        let complement = |b: &u8| b"TGCA"[b"ACGT".iter().position(|x| x == b).unwrap()];
+        bases.iter().rev().map(complement).collect()
+    }
+
+    /// Maps DNA pairs against one contig.
+    struct Pairs {
+        dir: tempfile::TempDir,
+        reference: CanonicalReference,
+        index: SearchIndex,
+    }
+
+    impl Pairs {
+        fn new(genome: &[u8]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let fasta = dir.path().join("reference.fa");
+            let artifact = dir.path().join("reference.ref");
+            fs::write(&fasta, [b">chr1\n", genome, b"\n"].concat()).unwrap();
+            prepare_reference(&fasta, &artifact).unwrap();
+            let reference = CanonicalReference::open(&artifact).unwrap();
+            let space = crate::search::SearchSpace::Dna;
+            let index = SearchIndex::open(&artifact, space, reference.reference_id()).unwrap();
+            Self {
+                dir,
+                reference,
+                index,
+            }
+        }
+
+        /// The record, and the peak of the memory that has to be free again.
+        fn run(
+            &self,
+            r1: &[u8],
+            r2: &[u8],
+            budget: usize,
+        ) -> Result<(FragmentRecord, usize), RuntimeError> {
+            let [r1, r2] = [(r1, "r1.fq"), (r2, "r2.fq")].map(|(bases, name)| {
+                let path = self.dir.path().join(name);
+                let quality = vec![b'I'; bases.len()];
+                fs::write(&path, [b"@f\n", bases, b"\n+\n", &quality, b"\n"].concat()).unwrap();
+                path
+            });
+            let source = InputSource::paired(1, r1, r2).with_sample_library(
+                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
+            );
+            let context = MapperRunContext {
+                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                mode: AnalysisMode::Dna,
+                reference: &self.reference,
+                index: std::slice::from_ref(&self.index),
+            };
+            let mut runtime = config(budget);
+            runtime.input_batch_byte_target = 4096;
+            let policy = crate::mapper::policy::ProductionMappingPolicy::for_reference(
+                AnalysisMode::Dna,
+                self.reference.contigs()[0].base_length,
+            );
+            runtime.score_policy = policy.score;
+            runtime.search_policy.validity_floor = policy.validity_floor;
+            let mut records = Vec::new();
+            let stats = run_captured_records(vec![source], context, runtime, |record| {
+                records.push(record.into_record());
+                Ok::<(), String>(())
+            })?;
+            assert_eq!(stats.memory.current_bytes, 0);
+            assert!(stats.memory.peak_bytes <= stats.memory.limit_bytes);
+            Ok((records.remove(0), stats.memory.peak_bytes))
         }
     }
 
@@ -847,20 +928,8 @@ mod tests {
 
     #[test]
     fn a_questioned_overlap_competes_with_the_separated_mates() {
-        use crate::fragment_record::{FragmentRecord, FragmentRelation};
-        let mut state = 70_u64;
-        let mut random = |n: usize| -> Vec<u8> {
-            (0..n)
-                .map(|_| {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    b"ACGT"[(state >> 62) as usize]
-                })
-                .collect()
-        };
-        let reverse_complement = |bases: &[u8]| -> Vec<u8> {
-            let complement = |b: &u8| b"TGCA"[b"ACGT".iter().position(|x| x == b).unwrap()];
-            bases.iter().rev().map(complement).collect()
-        };
+        use crate::fragment_record::FragmentRelation;
+        let mut random = random_bases(70);
         // The inner ends of two separated mates are copies of one repeat.
         let repeat = random(30);
         let genome = [
@@ -871,48 +940,8 @@ mod tests {
             random(400),
         ]
         .concat();
-        let dir = tempfile::tempdir().unwrap();
-        let fasta = dir.path().join("reference.fa");
-        let artifact = dir.path().join("reference.ref");
-        fs::write(&fasta, [b">chr1\n", &genome[..], b"\n"].concat()).unwrap();
-        prepare_reference(&fasta, &artifact).unwrap();
-        let reference = CanonicalReference::open(&artifact).unwrap();
-        let index = SearchIndex::open(
-            &artifact,
-            crate::search::SearchSpace::Dna,
-            reference.reference_id(),
-        )
-        .unwrap();
-        let context = MapperRunContext {
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
-            mode: AnalysisMode::Dna,
-            reference: &reference,
-            index: std::slice::from_ref(&index),
-        };
-        let run = |r1: &[u8], r2: &[u8], budget: usize| {
-            let reads = [(r1, "r1.fq"), (r2, "r2.fq")].map(|(bases, name)| {
-                let path = dir.path().join(name);
-                let quality = vec![b'I'; bases.len()];
-                fs::write(&path, [b"@f\n", bases, b"\n+\n", &quality, b"\n"].concat()).unwrap();
-                path
-            });
-            let [r1, r2] = reads;
-            let source = InputSource::paired(1, r1, r2).with_sample_library(
-                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-            );
-            let mut runtime = config(budget);
-            runtime.input_batch_byte_target = 4096;
-            let mut records: Vec<FragmentRecord> = Vec::new();
-            run_captured_records(vec![source], context, runtime, |record| {
-                records.push(record.into_record());
-                Ok::<(), String>(())
-            })
-            .map(|stats| {
-                assert_eq!(stats.memory.current_bytes, 0);
-                assert!(stats.memory.peak_bytes <= stats.memory.limit_bytes);
-                (records.remove(0), stats.memory.peak_bytes)
-            })
-        };
+        let pairs = Pairs::new(&genome);
+        let run = |r1: &[u8], r2: &[u8], budget| pairs.run(r1, r2, budget);
         let budget = 16 << 20;
 
         // R1 ends in the first copy and R2 in the second.
@@ -949,6 +978,52 @@ mod tests {
         assert_eq!(placement.segments[0].reference_range, 700..820);
         assert_eq!(record.physical.fragment_length, Some(120));
         assert!(!record.search.limited());
+    }
+
+    #[test]
+    fn copies_of_a_rescued_mate_in_one_corridor_are_not_confident() {
+        const MATE_WORD: usize = 8;
+        let mut random = random_bases(71);
+        // Filler makes the indexed words longer than those of the corridor.
+        let filler = random(1_100_000);
+        let mate = random(35);
+        let r1 = random(90);
+        for copies in [1, 2, 3, 6] {
+            let mut genome = [&filler[..], &r1].concat();
+            for _ in 0..copies {
+                genome.extend(random(150));
+                genome.extend(&mate);
+            }
+            genome.extend(random(100));
+            let pairs = Pairs::new(&genome);
+            // Every indexed word of the mate has an error. The words of the other
+            // read are too short to search for words with an error as well.
+            assert!(pairs.index.key_len() > MATE_WORD);
+            let with_errors = |bases: &[u8], distance: usize| {
+                let mut bases = bases.to_vec();
+                for i in (distance - 1..bases.len()).step_by(distance) {
+                    bases[i] = reverse_complement(&bases[i..=i])[0];
+                }
+                bases
+            };
+            let read = with_errors(&r1, 15);
+            let r2 = with_errors(&mate, MATE_WORD + 1);
+            let (record, _) = pairs
+                .run(&read, &reverse_complement(&r2), 64 << 20)
+                .unwrap();
+            let start = (filler.len() + 90 + 150) as u64;
+            let placement = record.representative.as_ref().unwrap();
+            let segment = &placement.segments[0];
+            assert_eq!(segment.reference_range.start, filler.len() as u64);
+            assert!(segment.reference_range.end >= start + 30);
+            let mapq = record.projected_mapq(None).unwrap();
+            if copies == 1 {
+                assert!(mapq >= 20);
+            } else {
+                assert!(record.equal_best_distinct_identity);
+                assert_eq!(mapq, 0);
+            }
+        }
     }
 
     #[test]

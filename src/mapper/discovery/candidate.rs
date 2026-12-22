@@ -122,8 +122,7 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
         .saturating_add(
-            SearchPolicy::primary_anchors()
-                * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
+            SearchPolicy::anchors() * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
         )
         .saturating_add(seed_capacity(symbols).saturating_mul(per_seed))
         .saturating_add(symbols.saturating_mul(3))
@@ -637,13 +636,13 @@ pub(super) fn discover(
     );
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
-    if budget > SearchPolicy::primary_anchors() {
-        let found = mate::rescue(&mut ranking, max_mate_gap)?;
-        selected.extend(found);
+    // The neighbourhood search keeps its slots. Both draw on the same budget.
+    let additional = budget.saturating_sub(SearchPolicy::primary_anchors());
+    let extra = additional.min(SearchPolicy::rescue_anchors());
+    let local = (additional - extra).min(SearchPolicy::local_anchors());
+    if local > 0 {
+        selected.extend(mate::rescue(&mut ranking, max_mate_gap, local)?);
     }
-    let extra = budget
-        .saturating_sub(SearchPolicy::primary_anchors())
-        .min(SearchPolicy::rescue_anchors());
     let mut explained = Vec::with_capacity(selected.len());
     if extra > 0 {
         for &seed in &selected {
