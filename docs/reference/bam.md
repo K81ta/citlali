@@ -72,7 +72,7 @@ Fragments with matching sources are ordered by the upper bounds of their cuts, t
 
 ## CITLALI-specific fields
 
-These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark.
+These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark; `YD` follows [BISCUIT](https://huishenlab.github.io/biscuit/docs/alignment/understand_bam.html).
 
 | Tag | Presence | Value |
 | --- | --- | --- |
@@ -86,13 +86,14 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |
 | `XR` | Mapped methylation records | Read conversion, `CT` or `GA` |
+| `YD` | Mapped methylation records | Bisulfite strand: `f` for `XG:Z:CT`, `r` for `XG:Z:GA` |
 | `RG` | Every record | Read-group ID from `--rg`, or `citlali-source-<source_id>` |
 
 `NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
 
 ### Conversion tags
 
-`XG` and `XR` are compatible with Bismark and describe the displayed alignment. DNA records and unmapped records do not have them.
+In both BAM projections, `XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags.
 
 | Strand | R1 `XG` | R1 `XR` | R2 `XG` | R2 `XR` |
 | --- | --- | --- | --- | --- |

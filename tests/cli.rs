@@ -693,25 +693,26 @@ fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
                     _ => "-".to_owned(),
                 };
                 format!(
-                    "{} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {}",
                     record.name().unwrap(),
                     record.flags().bits(),
                     record.alignment_start().map_or(0, usize::from),
                     record.mate_alignment_start().map_or(0, usize::from),
                     tag(b"XG"),
                     tag(b"XR"),
+                    tag(b"YD"),
                 )
             })
             .collect();
         assert_eq!(
             rows,
             [
-                "whole 99 1 31 CT CT",
-                "half 101 21 21 - -",
-                "half 153 21 21 CT GA",
-                "whole 147 31 1 CT GA",
-                "lost 77 0 0 - -",
-                "lost 141 0 0 - -",
+                "whole 99 1 31 CT CT f",
+                "half 101 21 21 - - -",
+                "half 153 21 21 CT GA f",
+                "whole 147 31 1 CT GA f",
+                "lost 77 0 0 - - -",
+                "lost 141 0 0 - - -",
             ]
         );
         let index = noodles_bam::bai::fs::read(bam.with_extension("bam.bai")).unwrap();
@@ -719,6 +720,76 @@ fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
         assert_eq!(counts.mapped_record_count(), 3);
         assert_eq!(counts.unmapped_record_count(), 1);
         assert_eq!(index.unplaced_unmapped_record_count(), Some(2));
+    }
+}
+
+#[test]
+fn bisulfite_strand_tags_agree_across_directions_and_bam_projections() {
+    use noodles_sam::alignment::record_buf::data::field::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let paths = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
+    let reads = paths.each_ref().map(|p| p.as_path());
+    let template = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
+    let ct = template.replace('C', "T");
+    let ga = template.replace('G', "A");
+    for (direction, seq, swap, expected) in [
+        ("directional", ct.as_str(), false, Some(("CT", "f"))),
+        ("directional", ga.as_str(), true, Some(("GA", "r"))),
+        ("pbat", ct.as_str(), true, Some(("CT", "f"))),
+        ("pbat", ga.as_str(), false, Some(("GA", "r"))),
+        ("non-directional", ga.as_str(), false, Some(("GA", "r"))),
+        ("", template, false, None),
+    ] {
+        let case = tempfile::tempdir_in(dir.path()).unwrap();
+        let run = case.path().join("run");
+        let exported = case.path().join("export");
+        let quant = case.path().join("quant");
+        let mode = if expected.is_some() { "meth" } else { "dna" };
+        let flags = ["--direction", direction];
+        let options = if mode == "meth" { &flags[..] } else { &[] };
+        let right = reverse_complement(&seq.as_bytes()[25..]);
+        let mut mates = [&seq.as_bytes()[..45], &right];
+        if swap {
+            mates.swap(0, 1);
+        }
+        write_pair(reads, mates);
+        cli::assert_success(&run_read(mode, &reference, reads, &run, options));
+        let artifact = run.join("mapping.citlali-fragments");
+        cli::assert_success(&export(
+            &reference,
+            &artifact,
+            &exported,
+            &["--emit", "bam"],
+        ));
+        assert_same_file("alignments.bam", &run, &exported);
+        cli::assert_success(&export(
+            &reference,
+            &artifact,
+            &quant,
+            &["--emit", "bam", "--projection", "quantification"],
+        ));
+        for path in [run.join("alignments.bam"), quant.join("quantification.bam")] {
+            let mut reader = noodles_bam::io::reader::Builder
+                .build_from_path(path)
+                .unwrap();
+            let header = reader.read_header().unwrap();
+            let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+            assert_eq!(records.len(), 2);
+            for record in records {
+                assert!(!record.flags().is_unmapped(), "{mode} {direction}");
+                let data = record.data();
+                assert_eq!(
+                    data.get(b"XG"),
+                    expected.map(|(xg, _)| Value::from(xg)).as_ref()
+                );
+                assert_eq!(
+                    data.get(b"YD"),
+                    expected.map(|(_, yd)| Value::from(yd)).as_ref()
+                );
+            }
+        }
     }
 }
 
@@ -1067,11 +1138,18 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(out.join("alignments.bam"))
         .unwrap();
-    bam.read_header().unwrap();
-    for record in bam.records().map(Result::unwrap) {
+    let header = bam.read_header().unwrap();
+    let mut supplementary = 0;
+    for record in bam.record_bufs(&header).map(Result::unwrap) {
         assert_eq!(record.mapping_quality().unwrap().get(), 0);
         assert!(!record.flags().is_duplicate());
+        supplementary += usize::from(record.flags().is_supplementary());
+        assert_eq!(
+            record.data().get(b"YD"),
+            Some(&noodles_sam::alignment::record_buf::data::field::Value::from("r"))
+        );
     }
+    assert!(supplementary > 0);
     let mut coverage = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
