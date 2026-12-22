@@ -5,9 +5,10 @@ a count of edits. A bisulfite T over C (or A over G) is a match, because the rea
 cannot tell the two references apart.
 
 The exhaustive search covers a small reference, ungapped placements, and at most
-MAX_EDITS edits. Within that scope, a rival that needs no more edits than the truth makes the
-source ambiguous, whatever a tool reports. `path_cost` compares two given paths on any
-reference. It says nothing about the rest of the genome.
+MAX_EDITS edits. Within that scope, a rival that needs as many edits as the truth makes
+the source ambiguous, and one that needs fewer beats it, whatever a tool reports.
+`path_cost` compares two given paths on any reference. It says nothing about the rest of
+the genome.
 """
 
 from bisect import bisect_right

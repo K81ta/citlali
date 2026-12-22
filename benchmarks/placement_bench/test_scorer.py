@@ -47,7 +47,7 @@ class Bench(unittest.TestCase):
                                 for n, s in cls.sequences.items()))
         cls.fasta = Fasta(path)
 
-    def truth(self, name, segments, molecule=None, cpgs='.', bases=None, read=100, **row):
+    def truth(self, name, segments, molecule=None, cpgs='.', bases=None, read=100, mates=2, **row):
         parsed = parse_segments(segments)
         length = max(b.query + b.length for s in parsed for b in s.blocks)
         if bases is None:
@@ -60,21 +60,34 @@ class Bench(unittest.TestCase):
         fields = dict.fromkeys(TRUTH_COLUMNS, '.') | {
             'read_name': name, 'original_molecule_id': molecule or name, 'mode': 'directional', 'primer_trim': '0',
             'true_fragment_len': str(length), 'segments': segments, 'cpg_truth': cpgs} | row
-        return score.Truth(fields, [bases[:read], revcomp(bases)[:read]], self.fasta.fetch)
+        return score.Truth(fields, [bases[:read], revcomp(bases)[:read]][:mates], self.fasta.fetch)
 
-    def place(self, truth, *records):
-        """Score records given as (mate, contig, start, reverse, chemistry, first offset, length[, MAPQ])."""
+    @staticmethod
+    def alignments(truth, records):
+        """Records given as (mate, contig, start, reverse, chemistry, first offset, length[, MAPQ])."""
         alignments = []
         for mate, contig, start, reverse, chemistry, first, length, *mapq in records:
             supplementary = mate in {a.mate for a in alignments}
             block = Block(first, length, contig, start, reverse, chemistry)
             alignments.append(Alignment(truth.name, mate, False, supplementary, False, *(mapq or [60]), reverse,
                                         chemistry, [block], ''))
-        result, _ = score.score_placement({truth.name: truth}, {truth.name: alignments})
+        return alignments
+
+    def place(self, truth, *records):
+        result, _ = score.score_placement({truth.name: truth}, {truth.name: self.alignments(truth, records)})
         bases = {k: n for k, (n, _) in result['bases'].items() if n}
         denominators = {d for _, d in result['bases'].values()}
         self.assertEqual(denominators, {sum(bases.values())})
         return bases, result
+
+    def exhaustive(self, truth, *records):
+        """The oracle class of a one-segment truth, and the metrics of that class that count it."""
+        details = score.score_placement({truth.name: truth}, {truth.name: self.alignments(truth, records)})[1]
+        result = score.score_exhaustive({truth.name: truth}, details, SmallReference(self.fasta))
+        [kind] = (k for k, (n, _) in result['exhaustive'].items() if n)
+        for other in score.ORACLE_CLASSES:
+            self.assertEqual({d for _, d in result[f'exhaustive_{other}'].values()}, {int(other == kind)})
+        return kind, {k for k, (n, _) in result[f'exhaustive_{kind}'].items() if n}
 
     def calls(self, truths, calls, discarded=None):
         result = score.score_calls({t.name: t for t in truths}, calls, discarded or {})
@@ -101,7 +114,7 @@ class PlacementTest(Bench):
 
     @staticmethod
     def outcome(result):
-        [name] = (k for k, (n, _) in result['fragments'].items() if n)
+        [name] = (k for k, (n, _) in result['fragments'].items() if n and k in score.OUTCOMES)
         return name
 
     def test_a_correct_mate_does_not_hide_a_misplaced_one(self):
@@ -120,9 +133,31 @@ class PlacementTest(Bench):
         truth = self.truth('r', 'one:1000-1400:+:C2T:400=')
         _, result = self.place(truth, (1, 'one', 1000, False, 'C2T', 0, 100))
         self.assertEqual(self.outcome(result), 'partial_recovery')
+        self.assertEqual(result['fragments']['all_units_touched_right'], [0, 1])
         self.assertEqual((result['units']['correct'], result['units']['unmapped']), ([1, 2], [1, 2]))
         # The unmapped mate is not admitted to any bin.
         self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], [0, 1])
+
+    def test_one_right_base_is_not_complete(self):
+        truth = self.truth('r', 'one:1000-1100:+:C2T:100=', mates=1)
+        for length, name, metric in ((1, 'partial_recovery', 'unique_partial'),
+                                     (99, 'partial_recovery', 'unique_partial'),
+                                     (100, 'complete_correct', 'unique_right')):
+            record = 1, 'one', 1000, False, 'C2T', 0, length
+            _, result = self.place(truth, record)
+            self.assertEqual(self.outcome(result), name)
+            self.assertEqual(result['fragments']['all_units_touched_right'], [1, 1])
+            self.assertEqual(result['units']['right_clipped'], [int(length < 100), 1])
+            self.assertEqual(self.exhaustive(truth, record),
+                             ('unique', {metric, 'unique_touched_right', 'unique_mapq20'}))
+
+    def test_a_complete_mate_does_not_hide_a_clipped_one(self):
+        truth = self.truth('r', 'one:1000-1400:+:C2T:400=')
+        bases, result = self.place(truth, (1, 'one', 1000, False, 'C2T', 0, 100),
+                                   (2, 'one', 1350, True, 'C2T', 0, 50))
+        self.assertEqual(bases, {'correct': 150, 'unmapped': 50})
+        self.assertEqual(self.outcome(result), 'partial_recovery')
+        self.assertEqual(result['fragments']['all_units_touched_right'], [1, 1])
 
     def test_a_long_split_arm_does_not_hide_a_short_misplaced_one(self):
         truth = self.truth('r', 'one:1000-1080:+:C2T:80=;two:2000-2020:+:C2T:20=')
@@ -294,6 +329,21 @@ class OracleTest(Bench):
         self.assertEqual(len(reference.rivals([(0, fragment[:80]), (40, fragment[40:120])], 'directional', 0)), 2)
         self.assertEqual(reference.rivals([(0, fragment[:80]), (41, fragment[40:120])], 'directional', 0), [])
 
+    def one_edit(self, base):
+        """Reads of one[310:510] with one edit, where the copy in `two` differs."""
+        bases = list(self.sequences['one'][310:510].translate(CONVERT['C2T']))
+        bases[90] = base
+        truth = self.truth('r', 'one:310-510:+:C2T:90=1X109=', bases=''.join(bases))
+        return self.exhaustive(truth, (1, 'one', 310, False, 'C2T', 0, 100), (2, 'one', 410, True, 'C2T', 0, 100))
+
+    def test_a_rival_with_fewer_edits_is_better(self):
+        self.assertEqual(self.one_edit(self.sequences['two'][700]),
+                         ('better_alt', {'better_alt_right', 'better_alt_touched_right', 'better_alt_mapq20'}))
+
+    def test_a_rival_with_as_many_edits_is_tied(self):
+        # Neither copy has a T (or C) there.
+        self.assertEqual(self.one_edit('T'), ('tied', {'tied_right', 'tied_touched_right', 'tied_mapq20'}))
+
     def small(self, sequence):
         path = Path(self.temp.name) / 'tandem.fa'
         path.write_text(f'>t\n{sequence}\n')
@@ -334,8 +384,9 @@ class OracleTest(Bench):
         records = [Alignment('r', m, False, False, False, 60, m == 2, 'C2T',
                              [Block(0, 60, 't', at, m == 2, 'C2T')], '') for m, at in ((1, start), (2, end - 60))]
         details = score.score_placement({'r': truth}, {'r': records})[1]
-        labels = score.score_exhaustive({'r': truth}, details, SmallReference(fasta))['exhaustive']
-        self.assertEqual((labels['tied'], labels['tied_right']), ([1, 1], [1, 1]))
+        labels = score.score_exhaustive({'r': truth}, details, SmallReference(fasta))
+        self.assertEqual(labels['exhaustive']['tied'], [1, 1])
+        self.assertEqual(labels['exhaustive_tied']['tied_right'], [1, 1])
 
     def test_tandem_copy_within_50_bases(self):
         one, two = self.sequences['one'], self.sequences['two']

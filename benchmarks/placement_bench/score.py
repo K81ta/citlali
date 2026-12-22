@@ -25,6 +25,7 @@ CLASSES = ('correct', 'microhomology_equivalent', 'equal_cost_alt', 'lower_cost_
            'wrong_strand', 'unmapped')
 RIGHT, ALT, WRONG = CLASSES[:2], CLASSES[2:4], CLASSES[4:6]
 OUTCOMES = ('complete_correct', 'partial_recovery', 'any_tie_no_wrong', 'any_wrong', 'all_unmapped')
+ORACLE_CLASSES = ('unique', 'tied', 'better_alt')
 MAPQ_BINS = ((0, 0), (1, 9), (10, 19), (20, 29), (30, 59), (60, 255))
 # A truth segment shorter than this is not expected to be found.
 MIN_SEGMENT = 20
@@ -44,15 +45,16 @@ SECTIONS = {
         'A unit is the part of one true segment that one mate reads. One `separable_wrong` or `wrong_strand` base '
         'makes the unit wrong. Without one, an alternative base makes it a tie. Otherwise it is right if any base '
         'is placed. `any_wrong`: a unit is wrong. `any_tie_no_wrong`: none is wrong and one is a tie. '
-        '`partial_recovery`: some units are right and the others unmapped. `complete_correct`: every unit is '
-        'right.'),
+        '`complete_correct`: every genomic base of every unit is right. `partial_recovery`: only right bases, but '
+        'some are clipped or unmapped. These and `all_unmapped` add up to all fragments. '
+        '`all_units_touched_right` is a separate count: every unit is right, however much of it is clipped.'),
     'units': (
         'Placement of mate/source units',
         'Class of each unit, as defined above, of all units. `alt_beside_right`: the alternative '
         'units with other bases at the truth. The read was split, and only the misplaced piece is compared: the '
         'junction itself is not charged, so these are not evidence of ambiguity. `wrong_under_10_bases`: the wrong '
-        'units with fewer than 10 wrong bases, mostly beside an indel or a junction. `right_mostly_clipped`: right '
-        'units with under half of their bases placed.'),
+        'units with fewer than 10 wrong bases, mostly beside an indel or a junction. `right_clipped`: right units '
+        'with a clipped base. `right_mostly_clipped`: the part of these with under half of their bases placed.'),
     'units_by_mapq': (
         'Wrong units by MAPQ',
         'Wrong units, of the units with a placed base in that MAPQ bin. A unit has the MAPQ of its own record: '
@@ -131,11 +133,18 @@ SECTIONS = {
         '`beta_bias`: mean over sites of the called minus the true methylation level.'),
     'exhaustive': (
         'Exhaustive oracle',
-        f'Scope: small reference, ungapped, within MAX_EDITS ({MAX_EDITS}). Truth segments are `tied` if the '
-        'search finds any other placement, by the exact coordinates of both mates, with no more edits than the '
-        'truth. `unique_*` and `tied_*` are of the segments with that label. `not_evaluated`: an indel, more than '
-        f'{MAX_EDITS} edits, or too few bases per edit. `unique_alt`: an alternative of equal or lower cost in the '
-        'pairwise comparison, which can be gapped.'),
+        f'Scope: small reference, ungapped, within MAX_EDITS ({MAX_EDITS}). Of all truth segments, by the other '
+        'placements that the search finds, told apart by the exact coordinates of both mates. `better_alt`: one '
+        'needs fewer edits than the truth. `tied`: the best one needs as many. `unique`: all need more. '
+        f'`not_evaluated`: an indel, more than {MAX_EDITS} edits, or too few bases per edit.'),
+} | {
+    f'exhaustive_{kind}': (
+        f'Exhaustive oracle: `{kind}` segments',
+        f'Of the `{kind}` segments, with the classes of fragments applied to one segment: `_right` is '
+        '`complete_correct`, `_partial` is `partial_recovery`, and `_touched_right` is the separate count. `_alt`: '
+        'an alternative of equal or lower cost in the pairwise comparison, which can be gapped. `_wrong_mapq20`: '
+        'a wrong unit has MAPQ 20 or more. `_mapq20`: any unit has.')
+    for kind in ORACLE_CLASSES
 }
 
 Call = namedtuple('Call', 'name contig position strand state kind', defaults=('complete',))
@@ -327,15 +336,21 @@ def classify_units(truth, result):
     return verdicts
 
 
-def outcome(verdicts):
-    """The class of a fragment from the classes of its units. No unit can hide another."""
+def outcome(units):
+    """The class of a fragment from its units. No unit can hide another, and no base a clipped one."""
+    verdicts = [verdict for verdict, *_ in units]
     if any(v in WRONG for v in verdicts):
         return 'any_wrong'
     if any(v in ALT for v in verdicts):
         return 'any_tie_no_wrong'
     if all(v == 'unmapped' for v in verdicts):
         return 'all_unmapped'
-    return 'partial_recovery' if 'unmapped' in verdicts else 'complete_correct'
+    return 'complete_correct' if all(placed == 1 for _, _, placed, *_ in units) else 'partial_recovery'
+
+
+def touched_right(units):
+    """Whether every unit has a right base and nothing else but clipped ones."""
+    return bool(units) and all(verdict in RIGHT for verdict, *_ in units)
 
 
 def structure(truth, alignments):
@@ -377,11 +392,14 @@ def score_placement(truths, alignments):
         majority[max(CLASSES, key=lambda c: (counts[c] if c != 'unmapped' else 0.5, -CLASSES.index(c)))] += 1
 
         details[name] = classify_units(truth, result)
-        fragments[outcome([v for v, *_ in details[name].values()])] += 1
-        for verdict, mapq, placed, misplaced, kept in details[name].values():
+        found = list(details[name].values())
+        fragments[outcome(found)] += 1
+        fragments['all_units_touched_right'] += touched_right(found)
+        for verdict, mapq, placed, misplaced, kept in found:
             units[verdict] += 1
             units['alt_beside_right'] += verdict in ALT and kept > 0
             units['wrong_under_10_bases'] += 0 < misplaced < 10
+            units['right_clipped'] += verdict in RIGHT and placed < 1
             units['right_mostly_clipped'] += verdict in RIGHT and placed < 0.5
             if mapq is not None:
                 for group in (f'MAPQ {mapq_bin(mapq)}', *(['wrong_at_mapq20'] if mapq >= 20 else [])):
@@ -400,9 +418,9 @@ def score_placement(truths, alignments):
     placed = {b: sum(by_mapq[b, c] for c in CLASSES) for b in BIN_NAMES}
     return {
         'bases': table(bases, CLASSES, bases.total()),
-        'fragments': table(fragments, OUTCOMES, len(truths)),
-        'units': table(units, (*CLASSES, 'alt_beside_right', 'wrong_under_10_bases', 'right_mostly_clipped'),
-                       sum(units[c] for c in CLASSES)),
+        'fragments': table(fragments, (*OUTCOMES, 'all_units_touched_right'), len(truths)),
+        'units': table(units, (*CLASSES, 'alt_beside_right', 'wrong_under_10_bases', 'right_clipped',
+                               'right_mostly_clipped'), sum(units[c] for c in CLASSES)),
         'units_by_mapq': {g: [wrong_units[g], admitted[g]]
                           for g in (*(f'MAPQ {b}' for b in BIN_NAMES), 'wrong_at_mapq20')},
         'fragments_majority': table(majority, CLASSES, len(truths)),
@@ -414,13 +432,14 @@ def score_placement(truths, alignments):
 
 
 def score_exhaustive(truths, details, reference):
-    """Label truth segments as unique or tied without any aligner, and compare.
+    """Label truth segments as unique, tied or beaten without any aligner, and compare.
 
     Scope: small reference, ungapped, within MAX_EDITS.
     """
     counts, labels = Counter(), Counter()
-    names = ('unique_right', 'unique_partial', 'unique_alt', 'unique_wrong', 'unique_wrong_mapq20',
-             'unique_unmapped', 'tied_right', 'tied_mapq20')
+    suffixes = {'complete_correct': 'right', 'partial_recovery': 'partial', 'any_tie_no_wrong': 'alt',
+                'any_wrong': 'wrong', 'all_unmapped': 'unmapped'}
+    names = (*suffixes.values(), 'touched_right', 'wrong_mapq20', 'mapq20')
     for name, truth in truths.items():
         for index in truth.extents():
             queries, starts, cost, gapped = [], [], 0, False
@@ -440,26 +459,22 @@ def score_exhaustive(truths, details, reference):
                 labels['not_evaluated'] += 1
                 continue
             segment = truth.segments[index]
-            placements = {r[:5] for r in reference.rivals(queries, truth.row['mode'], cost)}
+            placements = {r[:5]: r[5] for r in reference.rivals(queries, truth.row['mode'], cost)}
             first, second = (*starts, None)[:2]
             exact = segment.contig, first, second, segment.reverse, segment.chemistry
-            if exact not in placements:
-                raise RuntimeError(f'{name}: the search missed the true placement {exact}')
-            kind = 'tied' if len(placements) > 1 else 'unique'
+            if placements.pop(exact, None) != cost:
+                raise RuntimeError(f'{name}: the search missed the true placement {exact} with {cost} edits')
+            best = min(placements.values(), default=cost + 1)
+            kind = 'better_alt' if best < cost else 'tied' if best == cost else 'unique'
             labels[kind] += 1
-            verdicts = [(v, mapq) for (_, i), (v, mapq, *_) in details[name].items() if i == index]
-            result = outcome([v for v, _ in verdicts])
-            confident = any((mapq or 0) >= 20 for _, mapq in verdicts)
-            if result == 'any_wrong':
-                counts[f'{kind}_wrong'] += 1
-                counts[f'{kind}_wrong_mapq20'] += any(v in WRONG and mapq >= 20 for v, mapq in verdicts)
-            else:
-                counts[kind + {'any_tie_no_wrong': '_alt', 'all_unmapped': '_unmapped', 'partial_recovery': '_partial',
-                               'complete_correct': '_right'}[result]] += 1
-            counts[f'{kind}_mapq20'] += confident
-    total = labels.total()
-    return {'exhaustive': {k: [labels[k], total] for k in ('unique', 'tied', 'not_evaluated')}
-            | {k: [counts[k], labels['tied' if k.startswith('tied') else 'unique']] for k in names}}
+            units = [unit for (_, i), unit in details[name].items() if i == index]
+            counts[kind, suffixes[outcome(units)]] += 1
+            counts[kind, 'touched_right'] += touched_right(units)
+            counts[kind, 'wrong_mapq20'] += any(v in WRONG and mapq >= 20 for v, mapq, *_ in units)
+            counts[kind, 'mapq20'] += any((mapq or 0) >= 20 for _, mapq, *_ in units)
+    return {'exhaustive': table(labels, (*ORACLE_CLASSES, 'not_evaluated'), labels.total())} | {
+        f'exhaustive_{kind}': {f'{kind}_{n}': [counts[kind, n], labels[kind]] for n in names}
+        for kind in ORACLE_CLASSES}
 
 
 # ---- Stages of CITLALI ------------------------------------------------------------------
