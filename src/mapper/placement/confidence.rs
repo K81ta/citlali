@@ -237,7 +237,7 @@ impl Mapper<'_> {
     }
 }
 
-fn same_component_assignment(
+pub(super) fn same_component_assignment(
     profiles: &Profiles<'_>,
     left_relation: &Relation,
     left: &Component,
