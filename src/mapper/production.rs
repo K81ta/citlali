@@ -1,6 +1,6 @@
 //! Resource planning for production mapping.
 
-use super::policy::ProductionMappingPolicy;
+use super::policy::{scaled, ProductionMappingPolicy};
 use super::runtime::{RuntimeConfig, THREAD_STACK_BYTES};
 
 pub(crate) fn runtime_config(
@@ -15,7 +15,7 @@ pub(crate) fn runtime_config(
     const MAX_ITEMS_PER_WORKER: usize = 12;
     // Once the scheduling window is full, more memory is useful for
     // sorting. Leave at least a quarter of working memory for output.
-    let mapping_target = 64 * MIB + worker_count * 32 * MIB;
+    let mapping_target = 64 * MIB + worker_count * scaled(32, 24) * MIB;
     let total_bytes = mapping_target.min(working_bytes - working_bytes / 4);
     // Reserve the producer's stack and use the remaining space to choose
     // how many workers can have stack and working storage simultaneously.

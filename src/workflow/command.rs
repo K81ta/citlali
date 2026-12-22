@@ -323,6 +323,8 @@ fn execute_run_inner(
         memory.budget_bytes,
         request.max_mate_gap,
     )?;
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostics::set_contigs(&reference);
     let end_intervals = request.end_intervals;
     let mut assignment = SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1));
     if let Some(sample) = request.sample {

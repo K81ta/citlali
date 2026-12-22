@@ -495,10 +495,30 @@ impl MolecularState {
             Self::NoCall
         }
     }
+
+    #[cfg(feature = "diagnostics")]
+    fn trace(self, group: u64, tile: Tile, site: Site, kind: crate::diagnostics::Attribution) {
+        if site.context == CytosineContext::Cg {
+            crate::diagnostics::cpg_call(
+                group,
+                tile.contig,
+                tile.start + u64::from(site.offset),
+                site.orientation,
+                match self {
+                    Self::Methylated => Some(true),
+                    Self::Unmethylated => Some(false),
+                    Self::NoCall => None,
+                },
+                kind,
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TileCalls {
+    #[cfg(feature = "diagnostics")]
+    group: u64,
     tile: Tile,
     calls: Vec<(Site, MolecularState)>,
 }
@@ -550,7 +570,12 @@ impl MolecularEvidence {
                     (site, call)
                 })
                 .collect();
-            tiles.push(TileCalls { tile, calls });
+            tiles.push(TileCalls {
+                #[cfg(feature = "diagnostics")]
+                group: 0,
+                tile,
+                calls,
+            });
         }
         Self {
             details: if contributors.is_empty() {
@@ -776,6 +801,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut weights = Vec::new();
         let mut supporters = BTreeMap::<_, SupportCandidates>::new();
         let mut confidence_eligible = false;
+        #[cfg(feature = "diagnostics")]
+        let mut acceptance = crate::diagnostics::AcceptanceTally::default();
         let end_mask = record.end_mask(
             self.settings.end_excluded_bases,
             self.settings.end_excluded_bases_3p,
@@ -802,6 +829,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
         };
         let mut pat_window: Option<PatWindow> = None;
         for invariant in &common.raw_reference {
+            #[cfg(feature = "diagnostics")]
+            acceptance.add(record, invariant);
             if !record.confident_correspondence(invariant) {
                 continue;
             }
@@ -1008,6 +1037,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        acceptance.finish(record.global_ordinal, partial_end.is_some());
         if !confidence_eligible && partial_end.is_none() {
             self.metrics.confidence_rejected_fragments += 1;
             if record.component_confidence.len() > 1 {
@@ -1084,6 +1115,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
         }
         self.metrics.evidence_rows += evidence.complete_rows;
         for batch in evidence.tiles {
+            #[cfg(feature = "diagnostics")]
+            let batch = TileCalls {
+                group: group_ordinal,
+                ..batch
+            };
             self.sorter
                 .push(SiteRow::Calls(batch))
                 .map_err(|error| error.to_string())?;
@@ -1157,6 +1193,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut pending = None::<(EvidenceRow, u64)>;
         let mut conflict = false;
         let mut blocker = None;
+        #[cfg(feature = "diagnostics")]
+        let mut collapsed = false;
         let result = self.sorter.finish(|update: SiteRow| {
             let (row, ordinal) = match (pending.take(), update) {
                 (Some((previous, previous_ordinal)), SiteRow::Partial(row, ordinal))
@@ -1165,6 +1203,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     let first = previous.signed_weight();
                     let next = row.signed_weight();
                     conflict |= first.signum() != next.signum();
+                    #[cfg(feature = "diagnostics")]
+                    if previous_ordinal != ordinal {
+                        collapsed = true;
+                        crate::diagnostics::partial_rows_collapsed();
+                    }
                     pending = Some(if next.abs() > first.abs() {
                         (row, ordinal)
                     } else {
@@ -1173,6 +1216,13 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     return Ok(());
                 }
                 (previous, update) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        reducer.collapsed = std::mem::take(&mut collapsed);
+                        if previous.is_some() && conflict {
+                            crate::diagnostics::partial_site_conflict();
+                        }
+                    }
                     if let Some((previous, ordinal)) = previous
                         && !std::mem::take(&mut conflict)
                     {
@@ -1199,7 +1249,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     // Each remaining row has a different confirmed endpoint.
                     if blocker.is_none_or(|(at, length)| at != position || length < minimum_length)
                     {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            reducer.collapsed = false;
+                        }
                         reducer.push(row, ordinal)?;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::opposite_row_blocked();
                     }
                     return Ok(());
                 }
@@ -1212,6 +1269,13 @@ impl<'a> MolecularMethylationConsumer<'a> {
             // background threads and removing their `.partial` files).
             drop(reducer);
             return Err(error.to_string());
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            reducer.collapsed = collapsed;
+            if pending.is_some() && conflict {
+                crate::diagnostics::partial_site_conflict();
+            }
         }
         if let Some((row, ordinal)) = pending
             && !conflict
@@ -1278,6 +1342,11 @@ struct Reducer<'a, 'stats> {
     tile: Option<Tile>,
     counts: BTreeMap<Site, [u64; 3]>,
     pending: Option<(Site, u64)>,
+    /// The next pushed row stands for rows of several fragments.
+    #[cfg(feature = "diagnostics")]
+    collapsed: bool,
+    #[cfg(feature = "diagnostics")]
+    attribution: crate::diagnostics::Attribution,
     signed_weight: i128,
     support: SupportCandidates,
     mbias: Option<(crate::input::SampleId, MbiasAccumulator)>,
@@ -1297,6 +1366,10 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             tile: None,
             counts: BTreeMap::new(),
             pending: None,
+            #[cfg(feature = "diagnostics")]
+            collapsed: false,
+            #[cfg(feature = "diagnostics")]
+            attribution: Default::default(),
             signed_weight: 0,
             support: SupportCandidates::default(),
             mbias: None,
@@ -1320,6 +1393,13 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
         self.select_tile(batch.tile)?;
         // Each outcome has at least one observation in evidence_rows.
         for (site, call) in batch.calls {
+            #[cfg(feature = "diagnostics")]
+            call.trace(
+                batch.group,
+                batch.tile,
+                site,
+                crate::diagnostics::Attribution::Complete,
+            );
             self.counts.entry(site).or_default()[call as usize] += 1;
         }
         Ok(())
@@ -1332,6 +1412,15 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             self.finish_molecule()?;
             self.pending = Some(identity);
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::diagnostics::Attribution;
+            self.attribution = self.attribution.max(match row.partial {
+                _ if self.collapsed => Attribution::Unattributable,
+                PartialSite::Opposite { .. } => Attribution::PartialOpposite,
+                _ => Attribution::PartialDirect,
+            });
+        }
         // At most two observations per row and fewer than 2^64 rows.
         // The Q32 weights fit in 37 bits, including at Q93.
         self.signed_weight += row.signed_weight();
@@ -1342,10 +1431,17 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
     }
 
     fn finish_molecule(&mut self) -> Result<(), String> {
-        let Some((site, _)) = self.pending.take() else {
+        let Some((site, _ordinal)) = self.pending.take() else {
             return Ok(());
         };
         let call = MolecularState::from_weight(std::mem::take(&mut self.signed_weight));
+        #[cfg(feature = "diagnostics")]
+        call.trace(
+            _ordinal,
+            self.tile.expect("the molecule has a tile"),
+            site,
+            std::mem::take(&mut self.attribution),
+        );
         self.counts.entry(site).or_default()[call as usize] += 1;
         if let Some(support) = std::mem::take(&mut self.support).select(call) {
             self.emit_support(self.tile.expect("the molecule has a tile"), site, support)?;
@@ -1624,6 +1720,8 @@ mod tests {
         reducer.push_calls(batches.next().unwrap()).unwrap();
         reducer
             .push_calls(TileCalls {
+                #[cfg(feature = "diagnostics")]
+                group: 0,
                 tile: Tile { library: 2, ..tile },
                 calls: vec![(site, MolecularState::Unmethylated)],
             })

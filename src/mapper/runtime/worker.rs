@@ -134,6 +134,8 @@ impl MappingWorkers<'_> {
         result_tx: &mpsc::SyncSender<RuntimeMessage>,
         scratch: &mut FinalizerScratch,
     ) -> Result<(), RuntimeError> {
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::begin_mapping();
         let mut metadata = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
         metadata.ensure(512)?;
         let interpretation = {
@@ -182,6 +184,8 @@ impl MappingWorkers<'_> {
             self.progress_reserve_bytes,
         )?;
 
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::finish_mapping(evidence.global_ordinal());
         let mut record_memory = mapped.record_memory;
         let record = mapped.record;
         drop(interpretation);

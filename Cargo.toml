@@ -16,6 +16,15 @@ path = "src/lib.rs"
 name = "citlali"
 path = "src/main.rs"
 
+[features]
+# Stage traces for benchmarks/placement_bench. Never part of a release.
+diagnostics = []
+
+[[bin]]
+name = "citlali-bench-diag"
+path = "src/bin/citlali_bench_diag.rs"
+required-features = ["diagnostics"]
+
 [workspace]
 members = ["maintenance"]
 default-members = ["."]

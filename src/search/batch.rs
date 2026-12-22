@@ -156,6 +156,8 @@ impl SearchIndex {
                 // The packed context gives an upper bound before resolving
                 // a contig or checking individual DNA bases at ambiguities.
                 let mut best = min_flank;
+                #[cfg(feature = "diagnostics")]
+                let mut tally = crate::diagnostics::WordTally::default();
                 for i in 0..examined {
                     let offset = if examined == available {
                         i
@@ -167,6 +169,8 @@ impl SearchIndex {
                     let mut left = left.min(diff.trailing_zeros() as usize / 2);
                     let mut right = right.min(diff.leading_zeros() as usize / 2);
                     if left + right < best {
+                        #[cfg(feature = "diagnostics")]
+                        tally.dropped(left + right, min_flank);
                         continue;
                     }
                     let previous = &contigs[contig_id];
@@ -205,10 +209,14 @@ impl SearchIndex {
                     }
                     let span = left + right;
                     if span < best {
+                        #[cfg(feature = "diagnostics")]
+                        tally.dropped(span, min_flank);
                         continue;
                     }
                     if span > best {
                         best = span;
+                        #[cfg(feature = "diagnostics")]
+                        tally.displaced(hits.len());
                         hits.clear();
                     }
                     hits.push(WordHit {
@@ -218,6 +226,13 @@ impl SearchIndex {
                         right: right as u8,
                     });
                 }
+                #[cfg(feature = "diagnostics")]
+                tally.finish(
+                    substitution_starts.is_some(),
+                    bucket.len(),
+                    available,
+                    examined,
+                );
                 consume(WordMatches {
                     start,
                     occurrences: bucket.len(),

@@ -494,6 +494,11 @@ pub fn run() -> ExitCode {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) fn run_arguments(arguments: &[String]) -> Result<(), String> {
+    dispatch(Cli::try_parse_from(arguments).map_err(|error| error.to_string())?)
+}
+
 fn dispatch(cli: Cli) -> Result<(), String> {
     match cli.command {
         TopLevelCommand::Calibrate { command } => calibrate::dispatch(*command),

@@ -153,9 +153,17 @@ impl<'a> MoleculeConsumer<'a> {
                         &[],
                         Some(&evidence),
                     )?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::grouped(
+                        record.global_ordinal,
+                        record.global_ordinal,
+                        false,
+                    );
                     meth.push_group(evidence, record.global_ordinal)?;
                     self.eligible_fragments += 1;
                 } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::quantification_unavailable(record.global_ordinal);
                     meth.unavailable();
                 }
             }
@@ -187,6 +195,8 @@ impl<'a> MoleculeConsumer<'a> {
                             })
                             .map_err(|error| error.to_string())?;
                     } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::quantification_unavailable(record.global_ordinal);
                         meth.unavailable();
                     }
                 }
@@ -383,6 +393,11 @@ impl PendingGroup {
 
     fn join(&mut self, next: Candidate) -> Option<CandidatePayload> {
         let mut next = next.payload;
+        #[cfg(feature = "diagnostics")]
+        if let CandidatePayload::Partial { ordinal, .. } = &next {
+            let blocked = !matches!(self.best.payload, CandidatePayload::Partial { .. });
+            crate::diagnostics::partial_joined(*ordinal, blocked);
+        }
         match (&mut self.best.payload, &next) {
             (
                 CandidatePayload::Complete {
@@ -434,6 +449,12 @@ fn emit(
     meth: Option<&mut MolecularMethylationConsumer<'_>>,
     key: Option<(&[u8], &[JunctionCut])>,
 ) -> Result<(), String> {
+    #[cfg(feature = "diagnostics")]
+    if let CandidatePayload::Complete { ordinal, .. } | CandidatePayload::Partial { ordinal, .. } =
+        &candidate
+    {
+        crate::diagnostics::grouped(group_ordinal, *ordinal, duplicate);
+    }
     match candidate {
         CandidatePayload::Complete {
             bam: records,

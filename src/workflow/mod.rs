@@ -103,6 +103,8 @@ impl DownstreamConsumers<'_> {
             *self.fragment_lengths.entry(bp).or_default() += 1;
         }
         self.contigs.record(record);
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::record(record);
         match self.molecule.as_mut() {
             Some(molecule) => {
                 molecule.push(record, derivability, self.bam.as_mut(), self.meth.as_mut())

@@ -6,7 +6,7 @@ use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::error::MapperError;
 use crate::mapper::mapq::SearchDiagnostics;
-use crate::mapper::policy::SearchPolicy;
+use crate::mapper::policy::{scaled, SearchPolicy};
 use crate::reference::CanonicalReference;
 use crate::search::{SearchIndex, SearchSpace};
 use std::cmp::Reverse;
@@ -37,6 +37,30 @@ impl CandidateWindow {
     fn diagonal(&self) -> i128 {
         i128::from(self.support_reference_start) - self.query_start as i128
     }
+
+    /// An anchor on a true diagonal that discovery did not retain.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn injected(
+        query: usize,
+        query_range: std::ops::Range<usize>,
+        (contig_id, reference_start): (u64, u64),
+        retained: &[Self],
+    ) -> Option<Self> {
+        let window = Self {
+            query,
+            contig_id,
+            query_start: query_range.start,
+            query_end: query_range.end,
+            support_reference_start: reference_start,
+            support_reference_end: reference_start + query_range.len() as u64,
+            subsampled: false,
+            max_word_conflicts: 0,
+        };
+        let known = retained
+            .iter()
+            .any(|a| (a.query, a.contig_id, a.diagonal()) == (query, contig_id, window.diagonal()));
+        (!known).then_some(window)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -59,12 +83,20 @@ const PER_WORD: usize = 8;
 const ANCHORS_PER_BASE: usize = 2 * PER_WORD;
 const MAX_POSTINGS: usize = 1024;
 
+fn max_postings() -> usize {
+    scaled(MAX_POSTINGS, 16)
+}
+
+fn anchors_per_base() -> usize {
+    scaled(ANCHORS_PER_BASE, 4)
+}
+
 fn seed_capacity(symbols: usize) -> usize {
     // After compaction, leave enough space for a full posting list and
     // amortize the sort over a number of hits proportional to query length.
     symbols
-        .saturating_mul(ANCHORS_PER_BASE)
-        .saturating_add(MAX_POSTINGS.max(symbols.saturating_mul(PER_WORD)))
+        .saturating_mul(anchors_per_base())
+        .saturating_add(max_postings().max(symbols.saturating_mul(PER_WORD)))
 }
 
 /// Working storage is reused across fragments in a discovery group. Only
@@ -75,19 +107,20 @@ pub(super) fn workspace_bytes(symbols: usize) -> usize {
         + std::mem::size_of::<PairEnd>()
         + std::mem::size_of::<usize>()
         + std::mem::size_of::<bool>();
-    let contexts = MAX_POSTINGS
+    let contexts = max_postings()
         * (std::mem::size_of::<crate::search::batch::WordHit>()
             + std::mem::size_of::<(usize, usize)>());
     // Query digits, covered positions and neighbourhood starts. Only a
     // bounded set of distinct extra diagonals survives streaming selection.
     contexts
         .saturating_add(
-            SearchPolicy::PRIMARY_ANCHORS * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
+            SearchPolicy::primary_anchors()
+                * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
         )
         .saturating_add(seed_capacity(symbols).saturating_mul(per_seed))
         .saturating_add(symbols.saturating_mul(3))
         .saturating_add(
-            SearchPolicy::RESCUE_ANCHORS * std::mem::size_of::<(i32, CandidateWindow)>(),
+            SearchPolicy::rescue_anchors() * std::mem::size_of::<(i32, CandidateWindow)>(),
         )
 }
 
@@ -117,8 +150,8 @@ fn collect(
     // A neighbourhood probes k * (radix - 1) keys per start. Share
     // the posting work across those keys.
     let (substitution_starts, limit) = match probe {
-        Probe::Neighbourhood(starts) => (Some(starts), MAX_POSTINGS / 32),
-        _ => (None, MAX_POSTINGS),
+        Probe::Neighbourhood(starts) => (Some(starts), max_postings() / 32),
+        _ => (None, max_postings()),
     };
     let period = index.stride() + 1;
     let mut next_probe = 0;
@@ -150,6 +183,8 @@ fn collect(
                 let mut keep = if length < k + 3 { 2 } else { PER_WORD };
                 if word.hits.len() > keep {
                     if word.start < next_probe {
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::thinned(word.hits.len());
                         return Ok(());
                     }
                     // Advance one residue on the reference sampling grid in
@@ -164,6 +199,8 @@ fn collect(
                     keep = word.hits.len();
                 }
                 let high_copy = word.hits.len() > keep;
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::thinned(word.hits.len().saturating_sub(keep));
                 let mut emit = |hit: crate::search::batch::WordHit, conflicts, tied_omissions| {
                     consume(CandidateWindow {
                         query: id,
@@ -388,7 +425,7 @@ fn select(
         )
     });
     let mut selected = Vec::with_capacity(budget);
-    let primary_limit = budget.min(SearchPolicy::PRIMARY_ANCHORS);
+    let primary_limit = budget.min(SearchPolicy::primary_anchors());
     let mut chosen = vec![false; seeds.len()];
     let mut coverage = lengths.map(|length| vec![0_u8; length]);
     let covered = |i: usize| {
@@ -456,7 +493,7 @@ pub(super) fn discover(
     let count = queries.iter().map(|q| q.bases.len()).sum::<usize>();
     let paired = queries.iter().any(|q| q.role() == Some(ReadRole::R1))
         && queries.iter().any(|q| q.role() == Some(ReadRole::R2));
-    let limit = ANCHORS_PER_BASE * count;
+    let limit = anchors_per_base() * count;
     let capacity = if paired { seed_capacity(count) } else { limit };
     let mut seeds = Vec::with_capacity(capacity);
     let mut truncated = false;
@@ -502,6 +539,8 @@ pub(super) fn discover(
     }
     merge(&mut seeds);
     if truncated {
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::seed_limit_reached();
         for seed in &mut seeds {
             seed.subsampled = true;
         }
@@ -515,8 +554,8 @@ pub(super) fn discover(
         &mut state.diagnostics,
     );
     let extra = budget
-        .saturating_sub(SearchPolicy::PRIMARY_ANCHORS)
-        .min(SearchPolicy::RESCUE_ANCHORS);
+        .saturating_sub(SearchPolicy::primary_anchors())
+        .min(SearchPolicy::rescue_anchors());
     let mut explained = Vec::with_capacity(selected.len());
     if extra > 0 {
         for &seed in &selected {
@@ -527,6 +566,11 @@ pub(super) fn discover(
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    let mut rescue_trace = crate::diagnostics::RescueTrace {
+        eligible_primary_anchors: explained.len() as u64,
+        ..Default::default()
+    };
     if !explained.is_empty() {
         let mut rescue = rescue::Rescue::new(reference, &selected, extra);
         for (id, query) in queries.iter().enumerate() {
@@ -534,6 +578,10 @@ pub(super) fn discover(
             let starts = rescue::targets(query, index, &explained);
             if !starts.iter().any(|&x| x) {
                 continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                rescue_trace.ran = true;
             }
             let k = index.key_len();
             // A low-ranked exact word can support the same short arm as a
@@ -560,8 +608,15 @@ pub(super) fn discover(
             )?;
         }
         state.diagnostics.anchor_budget_reached |= rescue.truncated;
+        #[cfg(feature = "diagnostics")]
+        {
+            rescue_trace.truncated = rescue.truncated;
+            rescue_trace.anchors_added = rescue.ranked.len() as u64;
+        }
         selected.extend(rescue.ranked.into_iter().map(|(_, s)| s));
     }
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostics::rescue(rescue_trace);
     state.diagnostics.retained_anchors = selected.len() as u64;
     Ok((selected, state.diagnostics))
 }

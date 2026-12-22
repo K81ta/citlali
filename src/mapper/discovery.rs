@@ -140,7 +140,7 @@ fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>) -> usize {
     read_lengths(evidence)
         .into_iter()
         .sum::<usize>()
-        .saturating_add(SearchPolicy::ANCHORS * std::mem::size_of::<SeedAnchor>())
+        .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<SeedAnchor>())
 }
 
 fn discovery_scratch(evidence: FragmentEvidenceView<'_, '_>, mode: AnalysisMode) -> usize {
@@ -152,7 +152,7 @@ fn discovery_scratch(evidence: FragmentEvidenceView<'_, '_>, mode: AnalysisMode)
         + std::mem::size_of::<PhysicalBlock>();
     candidate::workspace_bytes(symbols)
         .saturating_add(symbols.saturating_mul(projection))
-        .saturating_add(SearchPolicy::ANCHORS * std::mem::size_of::<CandidateWindow>())
+        .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<CandidateWindow>())
 }
 
 #[cfg(test)]
@@ -212,7 +212,7 @@ pub(crate) fn discover_candidate_windows_admitted(
         indexes,
         mode,
         policy,
-        SearchPolicy::ANCHORS,
+        SearchPolicy::anchors(),
         Some(retained),
     )
 }
@@ -322,6 +322,8 @@ pub(super) fn discover_one(
     }
     let (anchors, diagnostics) =
         candidate::discover(reference, indexes, &routes, budget, policy.max_mate_gap)?;
+    #[cfg(feature = "diagnostics")]
+    let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
     result.diagnostics = diagnostics;
     result.anchors.reserve_exact(anchors.len());
     let template = ReadRole::ALL.map(|role| evidence.template_offsets(role).len());
@@ -347,7 +349,99 @@ pub(super) fn discover_one(
         }
         result.anchors.push(route.project(seed, template));
     }
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostics::anchors(result.anchors.iter().map(trace_anchor).collect(), injected);
     Ok(result)
+}
+
+#[cfg(feature = "diagnostics")]
+fn trace_anchor(a: &SeedAnchor) -> crate::diagnostics::AnchorTrace {
+    use crate::diagnostics::{comparison_name, contig_name, strand, AnchorOrigin};
+    crate::diagnostics::AnchorTrace {
+        origin: AnchorOrigin::Primary,
+        contig: contig_name(a.contig_id),
+        support_reference_start: a.support_reference_start,
+        support_reference_end: a.support_reference_end,
+        physical_start: a.physical.start,
+        physical_end: a.physical.end,
+        mate: a.mate,
+        orientation: strand(a.orientation),
+        comparison: comparison_name(a.comparison),
+        subsampled: a.subsampled,
+    }
+}
+
+/// Offer the true diagonals of a fragment as ordinary anchors. A true locus
+/// that still loses was lost by refinement or scoring, not by discovery.
+#[cfg(feature = "diagnostics")]
+fn inject_truth(
+    evidence: FragmentEvidenceView<'_, '_>,
+    reference: &CanonicalReference,
+    routes: &[SearchRoute],
+    mut anchors: Vec<CandidateWindow>,
+) -> Result<(Vec<CandidateWindow>, usize), MapperError> {
+    let found = anchors.len();
+    let Some(truth) = crate::diagnostics::TrueFragment::find(evidence.raw().r1().identity()) else {
+        return Ok((anchors, 0));
+    };
+    for (id, route) in routes.iter().enumerate() {
+        let locate = |i: usize| {
+            let offset = route.observed_range(i, i + 1).start;
+            let from_r2 = |raw: usize| truth.length.checked_sub(raw + 1);
+            let position = match &route.evidence {
+                RouteEvidence::Raw(block) if block.role == ReadRole::R1 => offset,
+                RouteEvidence::Raw(_) => from_r2(offset)?,
+                RouteEvidence::Physical {
+                    first,
+                    observations,
+                } => {
+                    let o = observations[offset - first];
+                    o.r1.or_else(|| from_r2(o.r2?))?
+                }
+            };
+            truth.locate(position, route.orientation, route.comparison)
+        };
+        // The longest compatible run on each contiguous true diagonal.
+        let mut best: Option<(Range<usize>, (u64, u64))> = None;
+        let mut run: Option<(Range<usize>, (u64, u64))> = None;
+        let mut previous = None;
+        for i in 0..=route.bases.len() {
+            let here = (i < route.bases.len()).then(|| locate(i)).flatten();
+            let continues =
+                previous.is_some_and(|(contig, position)| here == Some((contig, position + 1)));
+            let matches = match here {
+                Some((contig, position)) => {
+                    let base = reference
+                        .base_by_internal_id(contig, position)
+                        .map_err(|e| MapperError::Invalid(e.to_string()))?;
+                    let digit = route.space().digit(route.bases[i]);
+                    digit.is_some() && digit == route.space().digit(base)
+                }
+                None => false,
+            };
+            if !(continues && matches) {
+                if let Some(run) = run.take() {
+                    if best.as_ref().is_none_or(|b| b.0.len() < run.0.len()) {
+                        best = Some(run);
+                    }
+                }
+            }
+            if !continues {
+                if let Some((range, start)) = best.take() {
+                    if range.len() >= SearchPolicy::MIN_SEED {
+                        anchors.extend(CandidateWindow::injected(id, range, start, &anchors));
+                    }
+                }
+            }
+            if matches {
+                let (range, _) = run.get_or_insert((i..i, here.unwrap()));
+                range.end = i + 1;
+            }
+            previous = here;
+        }
+    }
+    let injected = anchors.len() - found;
+    Ok((anchors, injected))
 }
 
 #[derive(Clone, Copy)]
