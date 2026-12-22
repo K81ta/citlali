@@ -18,7 +18,7 @@ use noodles_csi::{
 };
 
 use crate::output::bgzf::{
-    acquire_worker_memory, desired_workers_for_budget, BgzfWriter, PendingIndexQueue,
+    acquire_worker_memory, workers_for_background_threads, BgzfWriter, PendingIndexQueue,
 };
 use crate::reference::{CanonicalReference, ContigRecord, CpgScan, RANK_BLOCK};
 use crate::runtime::digest::Sha256Writer;
@@ -148,7 +148,7 @@ impl<'a> PatOutput<'a> {
             }
         }
 
-        let desired_workers = desired_workers_for_budget(output_threads);
+        let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
         let sort_headroom = sorter.spilled_finish_headroom_bytes();
         let (worker_count, _worker_credit) =
             acquire_worker_memory(memory, desired_workers, true, sort_headroom);

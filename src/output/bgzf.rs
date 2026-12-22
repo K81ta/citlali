@@ -253,18 +253,11 @@ impl<Ctx> PendingIndexQueue<Ctx> {
     }
 }
 
-/// Converts a total thread budget for one BGZF writer into the number of
-/// compression worker threads to request.
-///
-/// Each `MultithreadedWriter` spawns `worker_count` compression threads plus 1
-/// dedicated writer thread, so `thread_budget <= 1` yields `0` (single-threaded)
-/// and `thread_budget >= 2` yields `(thread_budget - 1).min(MAX_BGZF_WORKERS)`.
-pub(crate) fn desired_workers_for_budget(thread_budget: usize) -> usize {
-    if thread_budget <= 1 {
-        0
-    } else {
-        (thread_budget - 1).min(MAX_BGZF_WORKERS)
-    }
+/// Converts the background thread budget of one BGZF stream into a worker count.
+/// The caller is already accounted for. Parallel compression needs one
+/// dedicated writer thread in addition to its compression workers.
+pub(crate) fn workers_for_background_threads(background_threads: usize) -> usize {
+    background_threads.saturating_sub(1).min(MAX_BGZF_WORKERS)
 }
 
 /// Explicit memory estimate for a multithreaded BGZF writer with `worker_count`
@@ -308,14 +301,13 @@ pub(crate) fn acquire_worker_memory(
     (0, None)
 }
 
-/// Partitions `total_budget` across up to 4 simultaneously open quantification
-/// table writers in priority order: `[cx_report, cpg_report, coverage, merged_coverage]`.
+/// Reserves one thread for the shared caller, then partitions the background
+/// threads among `[cx_report, cpg_report, coverage, merged_coverage]`.
 ///
-/// Inactive tables receive `0`. Active tables receive at least `1` (single-threaded,
-/// zero extra threads). Any table assigned `b >= 2` spawns `b` threads (`b - 1`
-/// workers + 1 writer), and the sum of spawned threads across all active tables
-/// is guaranteed to be `<= total_budget`.
+/// Inactive tables receive `0`. An active table assigned `1` uses the shared
+/// caller only. An assignment of `b >= 2` spawns `b - 1` workers and one writer.
 pub(crate) fn partition_table_threads(total_budget: usize, active: [bool; 4]) -> [usize; 4] {
+    let background_threads = total_budget.saturating_sub(1);
     let mut budgets = [0_usize; 4];
     let mut active_indices = Vec::with_capacity(4);
     for (i, is_active) in active.into_iter().enumerate() {
@@ -324,16 +316,16 @@ pub(crate) fn partition_table_threads(total_budget: usize, active: [bool; 4]) ->
             active_indices.push(i);
         }
     }
-    if active_indices.is_empty() || total_budget < 2 {
+    if active_indices.is_empty() || background_threads < 2 {
         return budgets;
     }
     let max_per_table = MAX_BGZF_WORKERS + 1;
     if active_indices.len() == 1 {
-        budgets[active_indices[0]] = total_budget.min(max_per_table);
+        budgets[active_indices[0]] = background_threads.min(max_per_table);
         return budgets;
     }
 
-    let mut remaining = total_budget;
+    let mut remaining = background_threads;
 
     // Prioritize cx_report (index 0): give it up to 4 threads before funding
     // secondary tables so the largest table does not become the bottleneck.
@@ -381,12 +373,21 @@ mod tests {
 
     #[test]
     fn budget_to_workers_and_memory_downscaling() {
-        assert_eq!(desired_workers_for_budget(0), 0);
-        assert_eq!(desired_workers_for_budget(1), 0);
-        assert_eq!(desired_workers_for_budget(2), 1);
-        assert_eq!(desired_workers_for_budget(4), 3);
-        assert_eq!(desired_workers_for_budget(8), 7);
-        assert_eq!(desired_workers_for_budget(100), MAX_BGZF_WORKERS);
+        assert_eq!(workers_for_background_threads(0), 0);
+        assert_eq!(workers_for_background_threads(1), 0);
+        assert_eq!(workers_for_background_threads(2), 1);
+        assert_eq!(workers_for_background_threads(100), MAX_BGZF_WORKERS);
+
+        // BAM, PAT and a lone table have the same budget after reserving the caller.
+        for (total, expected_workers) in [(1, 0), (2, 0), (4, 2), (8, 6)] {
+            let table_background = partition_table_threads(total, [false, true, false, false])[1];
+            for budget in [total - 1, table_background] {
+                let workers = workers_for_background_threads(budget);
+                assert_eq!(workers, expected_workers);
+                let writer = usize::from(workers > 0);
+                assert!(1 + workers + writer <= total);
+            }
+        }
 
         // Tight budget smaller than 1 worker gracefully scales to 0 (Single) without error.
         let tiny = MemoryBudget::new(512 * 1024).unwrap();
@@ -421,7 +422,10 @@ mod tests {
         let spawned = |budgets: [usize; 4]| -> usize {
             budgets
                 .into_iter()
-                .map(|b| if b >= 2 { b } else { 0 })
+                .map(|budget| {
+                    let workers = workers_for_background_threads(budget);
+                    workers + usize::from(workers > 0)
+                })
                 .sum()
         };
 
@@ -430,7 +434,7 @@ mod tests {
                 let active = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0];
                 let budgets = partition_table_threads(total, active);
                 assert!(
-                    spawned(budgets) <= total,
+                    1 + spawned(budgets) <= total,
                     "total={total}, active={active:?}, budgets={budgets:?}"
                 );
                 for i in 0..4 {
@@ -445,9 +449,9 @@ mod tests {
 
         // Verify expected priority allocations when all 4 tables are active.
         assert_eq!(partition_table_threads(1, [true; 4]), [1, 1, 1, 1]);
-        assert_eq!(partition_table_threads(2, [true; 4]), [2, 1, 1, 1]);
-        assert_eq!(partition_table_threads(4, [true; 4]), [4, 1, 1, 1]);
-        assert_eq!(partition_table_threads(8, [true; 4]), [4, 2, 2, 1]);
+        assert_eq!(partition_table_threads(2, [true; 4]), [1, 1, 1, 1]);
+        assert_eq!(partition_table_threads(4, [true; 4]), [3, 1, 1, 1]);
+        assert_eq!(partition_table_threads(8, [true; 4]), [5, 2, 1, 1]);
     }
 
     #[test]

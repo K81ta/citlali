@@ -8,7 +8,7 @@ use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggre
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::output::bgzf::{
-    acquire_worker_memory, desired_workers_for_budget, partition_table_threads, BgzfWriter,
+    acquire_worker_memory, partition_table_threads, workers_for_background_threads, BgzfWriter,
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::Sha256Writer;
@@ -68,7 +68,7 @@ impl TableWriter {
     pub(super) fn create(
         path: &Path,
         compression_level: u32,
-        thread_budget: usize,
+        background_threads: usize,
         memory: &MemoryBudget,
         headroom_bytes: usize,
     ) -> Result<Self, SiteAggregationError> {
@@ -86,7 +86,7 @@ impl TableWriter {
         let file = File::create_new(&partial)
             .map_err(|source| io_error("create cytosine output", &partial, source))?;
         let partial_guard = PartialFileGuard::new(partial.clone());
-        let desired_workers = desired_workers_for_budget(thread_budget);
+        let desired_workers = workers_for_background_threads(background_threads);
         let (worker_count, worker_credit) =
             acquire_worker_memory(memory, desired_workers, false, headroom_bytes);
         let encoder = BgzfWriter::new(
