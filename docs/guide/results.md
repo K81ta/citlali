@@ -34,7 +34,13 @@ For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA ru
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/sample-export
 ```
 
-The output directory must be new. Export does not need the FASTQs or the search indexes. It uses the placements and the end settings of the original run. To change `--trim` or `--ignore`, map the FASTQs again.
+The output directory must be new. Export does not need the FASTQs or the search indexes. By default, export reuses the saved end settings. To change methylation counting after inspecting M-bias, override either ignore length without remapping:
+
+```bash
+citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/recount --ignore 0,6 --ignore-3p 2
+```
+
+Here, counting ignores six extra bases at R2’s 5′ end and two at both 3′ ends. An omitted option retains its saved value; an explicit zero removes that ignore mask. Neither the placements nor the fragment file changes. Changing `--trim` or `--trim-3p` requires a new run from the FASTQs. DNA artifacts do not accept ignore options.
 
 Export cannot read fragment files written by CITLALI 0.2.0 or earlier. See [compatibility](../reference/compatibility.md).
 

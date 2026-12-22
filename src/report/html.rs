@@ -728,13 +728,39 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         add("Command", format!("citlali run {}", summary.mode));
     }
     let ends = &mapping.end_intervals;
+    let export = run.invocation == "export";
     for (label, lengths, applies) in [
         ("Trimmed at the read start (5′)", ends.trim, true),
         ("Trimmed at the read end (3′)", ends.trim_3p, true),
-        ("Ignored at the read start (5′)", ends.ignore, methylation),
-        ("Ignored at the read end (3′)", ends.ignore_3p, methylation),
+        (
+            if export {
+                "Original ignore at the read start (5′)"
+            } else {
+                "Ignored at the read start (5′)"
+            },
+            ends.ignore,
+            methylation,
+        ),
+        (
+            if export {
+                "Original ignore at the read end (3′)"
+            } else {
+                "Ignored at the read end (3′)"
+            },
+            ends.ignore_3p,
+            methylation,
+        ),
     ] {
         if applies {
+            let [r1, r2] = lengths.0;
+            add(label, format!("R1 {r1}, R2 {r2} bases"));
+        }
+    }
+    if export && let Some(settings) = run.methylation_settings {
+        for (label, lengths) in [
+            ("Applied ignore at the read start (5′)", settings.ignore),
+            ("Applied ignore at the read end (3′)", settings.ignore_3p),
+        ] {
             let [r1, r2] = lengths.0;
             add(label, format!("R1 {r1}, R2 {r2} bases"));
         }

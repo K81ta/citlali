@@ -18,7 +18,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `counts` | Physical, search, component, and identity counts |
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
-| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths used for mapping, each in R1,R2 order |
+| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order |
 | `adapter_candidates` | Adapter sequences considered for each mate |
 | `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
 
@@ -111,7 +111,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `methylation_settings`
 
-`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The individual settings are in `mapping_summary.end_intervals`; `export` reuses them.
+`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
 

@@ -5,8 +5,8 @@ use std::fs;
 use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::{
-    ChemistryComparison, FragmentRecord, GenomicOrientation, RawObservation, RawObservationKey,
-    SamePhysicalInvariant,
+    ChemistryComparison, EndLengths, FragmentEndIntervals, FragmentRecord, GenomicOrientation,
+    RawObservation, RawObservationKey, SamePhysicalInvariant,
 };
 use crate::input::ReadRole;
 use crate::methylation::{
@@ -192,6 +192,8 @@ pub struct MethylationDetails {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct MethylationSettings {
     pub coverage_target: super::CoverageTarget,
+    pub ignore: EndLengths,
+    pub ignore_3p: EndLengths,
     pub end_excluded_bases: [u64; 2],
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub end_excluded_bases_3p: [u64; 2],
@@ -658,8 +660,7 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
 pub struct MolecularMethylationConsumer<'a> {
     reference: &'a CanonicalReference,
     coverage: BismarkCoverageConfig,
-    end_exclusion: [u64; 2],
-    end_exclusion_3p: [u64; 2],
+    settings: MethylationSettings,
     sorter: ExternalSorter<'a, SiteRow, EvidenceCodec>,
     metrics: MolecularMethylationMetrics,
     calibration: Option<CallRecords<'a>>,
@@ -671,8 +672,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
     pub fn new(
         reference: &'a CanonicalReference,
         coverage: BismarkCoverageConfig,
-        end_exclusion: [u64; 2],
-        end_exclusion_3p: [u64; 2],
+        ends: FragmentEndIntervals,
         external_sort: &ExternalSortConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
@@ -702,9 +702,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mbias = coverage.mbias_report.then(|| MbiasAccumulator::new(memory));
         Ok(Self {
             reference,
+            settings: MethylationSettings {
+                coverage_target: coverage.target,
+                ignore: ends.ignore,
+                ignore_3p: ends.ignore_3p,
+                end_excluded_bases: ends.methylation_exclusion(),
+                end_excluded_bases_3p: ends.methylation_exclusion_3p(),
+            },
             coverage,
-            end_exclusion,
-            end_exclusion_3p,
             sorter,
             metrics: MolecularMethylationMetrics::default(),
             calibration,
@@ -714,11 +719,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
     }
 
     pub(crate) fn settings(&self) -> MethylationSettings {
-        MethylationSettings {
-            coverage_target: self.coverage.target,
-            end_excluded_bases: self.end_exclusion,
-            end_excluded_bases_3p: self.end_exclusion_3p,
-        }
+        self.settings
     }
 
     pub(crate) fn unavailable(&mut self) {
@@ -747,7 +748,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .filter(|_| record.physical.fragment_length.is_none())
             .and_then(|end| {
                 let length = record.separated_length_lower_bound(common)?;
-                Some((length, self.end_exclusion[usize::from(end == ReadRole::R2)]))
+                Some((
+                    length,
+                    self.settings.end_excluded_bases[usize::from(end == ReadRole::R2)],
+                ))
             });
         let super::CoverageTarget::Sample(report_sample) = self.coverage.target;
         let mut mbias = self
@@ -758,7 +762,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut weights = Vec::new();
         let mut supporters = BTreeMap::<_, SupportCandidates>::new();
         let mut confidence_eligible = false;
-        let end_mask = record.end_mask(self.end_exclusion, self.end_exclusion_3p);
+        let end_mask = record.end_mask(
+            self.settings.end_excluded_bases,
+            self.settings.end_excluded_bases_3p,
+        );
         // The fragment length, for each read that reaches the far end of the fragment.
         let reached_length = ReadRole::ALL.map(|role| {
             let read = record.raw_read(role)?;
@@ -1666,8 +1673,7 @@ mod tests {
         let mut consumer = MolecularMethylationConsumer::new(
             &reference,
             coverage,
-            [0; 2],
-            [0; 2],
+            FragmentEndIntervals::default(),
             &sort_config,
             &memory,
             &spill_tracker,

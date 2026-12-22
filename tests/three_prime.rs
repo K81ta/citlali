@@ -145,6 +145,22 @@ fn ordinary_three_prime_ignore_excludes_the_shared_interval_and_replays() {
         report["execution_summary"]["methylation_settings"]["end_excluded_bases_3p"],
         serde_json::json!([6, 0]),
     );
+    let restored = root.join("recount");
+    run(&[
+        "export",
+        &path(&baseline.join("mapping.citlali-fragments")),
+        "-r",
+        &path(&reference),
+        "-o",
+        &path(&restored),
+        "-e",
+        "coverage",
+        "--ignore-3p",
+        "6,0",
+        "-m",
+        "512MiB",
+    ]);
+    assert_eq!(coverage_starts(&restored), [21, 31, 46]);
 }
 
 #[test]
@@ -295,5 +311,221 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
             "{name}: {}",
             report["mapping_summary"]
         );
+    }
+}
+
+#[test]
+fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = prepare_reference(root);
+    let converted = converted_reference();
+    let insert = &converted[8..54];
+    let adapter = b"AGATCGGA";
+    let reads = write_pair(
+        root,
+        &[insert, adapter].concat(),
+        &[reverse_complement(insert).as_slice(), adapter].concat(),
+    );
+    // Two read names, one physical molecule, with both mates sequencing
+    // past its far end. A shorter ignore mask must recover saved observations.
+    for read in &reads {
+        let first = fs::read_to_string(read).unwrap();
+        fs::write(
+            read,
+            format!("{first}{}", first.replace("@pair/", "@copy/")),
+        )
+        .unwrap();
+    }
+    let original = root.join("original");
+    let reference = reference.to_str().unwrap();
+    let emit = "bam,coverage,merged-coverage,cpg-report,cx-report,pat";
+    let map = |out: &Path, five: &str, three: &str| {
+        run(&[
+            "run",
+            "meth",
+            "-r",
+            reference,
+            "-1",
+            reads[0].to_str().unwrap(),
+            "-2",
+            reads[1].to_str().unwrap(),
+            "-d",
+            "directional",
+            "-t",
+            "1",
+            "-m",
+            "512MiB",
+            "--adapter1",
+            "AGATCGGA",
+            "--adapter2",
+            "AGATCGGA",
+            "--trim-3p",
+            "2,0",
+            "--ignore",
+            five,
+            "--ignore-3p",
+            three,
+            "-e",
+            emit,
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+    };
+    let replay = |from: &Path, out: &Path, overrides: &[&str]| {
+        let artifact = from.join("mapping.citlali-fragments");
+        let mut args = vec![
+            "export",
+            artifact.to_str().unwrap(),
+            "-r",
+            reference,
+            "--projection",
+            "quantification",
+            "-e",
+            emit,
+            "-o",
+            out.to_str().unwrap(),
+            "-m",
+            "512MiB",
+        ];
+        args.extend_from_slice(overrides);
+        run(&args);
+    };
+    let report = |out: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap()
+    };
+    map(&original, "18,0", "9,0");
+    let saved = report(&original);
+    assert_eq!(
+        saved["mapping_summary"]["counts"]["physical"]["adapter_read_through"],
+        2
+    );
+    assert_eq!(
+        saved["execution_summary"]["molecule_summary"]["duplicates"],
+        1
+    );
+    let artifact = original.join("mapping.citlali-fragments");
+    let bytes = fs::read(&artifact).unwrap();
+
+    for (name, five, three, flags) in [
+        ("keep-3p", "0", "9,0", vec!["--ignore", "0"]),
+        ("keep-5p", "18,0", "0", vec!["--ignore-3p", "0"]),
+        ("clear", "0", "0", vec!["--ignore", "0", "--ignore-3p", "0"]),
+    ] {
+        let direct = root.join(format!("direct-{name}"));
+        let actual = root.join(format!("actual-{name}"));
+        let projected = root.join(format!("projected-{name}"));
+        map(&direct, five, three);
+        replay(&original, &actual, &flags);
+        // The quantification BAM projection itself is an export option.
+        replay(&direct, &projected, &[]);
+        for file in [
+            "methylation.cov.gz",
+            "methylation.merged_CpG.cov.gz",
+            "methylation.CpG_report.txt.gz",
+            "methylation.CX_report.txt.gz",
+            "methylation.pat.gz",
+            "methylation.pat.gz.csi",
+        ] {
+            assert_eq!(
+                fs::read(actual.join(file)).unwrap(),
+                fs::read(direct.join(file)).unwrap(),
+                "{name}: {file}"
+            );
+        }
+        assert_eq!(
+            bam::content(&actual.join("quantification.bam")),
+            bam::content(&projected.join("quantification.bam"))
+        );
+        let observed = report(&actual);
+        let fresh = report(&direct);
+        assert_eq!(observed["mapping_summary"], saved["mapping_summary"]);
+        for key in [
+            "methylation_settings",
+            "mbias",
+            "methylation_details",
+            "molecule_summary",
+        ] {
+            assert_eq!(
+                observed["execution_summary"][key], fresh["execution_summary"][key],
+                "{name}: {key}"
+            );
+        }
+        let settings = &observed["execution_summary"]["methylation_settings"];
+        assert_eq!(
+            settings["ignore"],
+            fresh["mapping_summary"]["end_intervals"]["ignore"]
+        );
+        assert_eq!(
+            settings["ignore_3p"],
+            fresh["mapping_summary"]["end_intervals"]["ignore_3p"]
+        );
+        assert!(coverage_starts(&actual).len() > coverage_starts(&original).len());
+        // The HTML plot and its shaded end regions must match the fresh run,
+        // while its Settings section identifies original and applied values.
+        let html = fs::read_to_string(actual.join("citlali.html")).unwrap();
+        let fresh_html = fs::read_to_string(direct.join("citlali.html")).unwrap();
+        let plot = |doc: &str| {
+            doc.split_once("<h2 id=\"mbias\">")
+                .unwrap()
+                .1
+                .split_once("<h2>Files</h2>")
+                .unwrap()
+                .0
+                .to_owned()
+        };
+        assert_eq!(plot(&html), plot(&fresh_html));
+        assert!(html.contains("Original ignore at the read end (3′)"));
+        assert!(html.contains("Applied ignore at the read end (3′)"));
+    }
+    assert_eq!(fs::read(&artifact).unwrap(), bytes);
+}
+
+#[test]
+fn export_rejects_explicit_ignore_even_zero_for_dna() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = prepare_reference(root);
+    let reads = write_pair(
+        root,
+        &REFERENCE[8..40],
+        &reverse_complement(&REFERENCE[24..54]),
+    );
+    let dna = root.join("dna");
+    run(&[
+        "run",
+        "dna",
+        "-r",
+        reference.to_str().unwrap(),
+        "-1",
+        reads[0].to_str().unwrap(),
+        "-2",
+        reads[1].to_str().unwrap(),
+        "-o",
+        dna.to_str().unwrap(),
+        "-m",
+        "512MiB",
+        "-t",
+        "1",
+    ]);
+    for flag in ["--ignore", "--ignore-3p"] {
+        let out = root.join("invalid");
+        let result = Command::new(env!("CARGO_BIN_EXE_citlali"))
+            .arg("export")
+            .arg(dna.join("mapping.citlali-fragments"))
+            .arg("-r")
+            .arg(&reference)
+            .arg("-o")
+            .arg(&out)
+            .args([flag, "0", "-m", "512MiB"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("require a methylation fragment artifact"),
+            "{stderr}"
+        );
+        assert!(!out.exists());
     }
 }

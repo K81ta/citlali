@@ -315,6 +315,18 @@ pub struct MethSettings {
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
 pub struct ExportArgs {
+    #[arg(
+        long,
+        value_name = "BP",
+        help = "Override the saved 5′ methylation ignore length: one value or R1,R2"
+    )]
+    pub ignore: Option<EndLengths>,
+    #[arg(
+        long = "ignore-3p",
+        value_name = "BP",
+        help = "Override the saved 3′ methylation ignore length: one value or R1,R2"
+    )]
+    pub ignore_3p: Option<EndLengths>,
     #[command(flatten)]
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
@@ -405,6 +417,8 @@ impl OutputSelection {
         };
         Ok(OutputRequest {
             emit,
+            ignore: None,
+            ignore_3p: None,
             require_methylation: has(Emit::Coverage),
             pat: has(Emit::Pat),
             cx_report: has(Emit::CxReport),
@@ -565,7 +579,11 @@ fn analysis_request(
 }
 
 fn run_export(args: ExportArgs) -> Result<(), String> {
-    let outputs = args.emit.request(!args.no_mbias)?;
+    let outputs = OutputRequest {
+        ignore: args.ignore,
+        ignore_3p: args.ignore_3p,
+        ..args.emit.request(!args.no_mbias)?
+    };
     let bam = bam_options(outputs.emit, args.platform, args.bam_projection)?;
     status(format_args!(
         "exporting {} into {}",
