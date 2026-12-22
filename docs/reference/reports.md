@@ -83,6 +83,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
 | `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--no-dedup` disables grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
+| `per_contig` | Mapped fragments and methylation calls by reference contig |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |
 | `mbias` | Optional cycle summaries; present when quantifying methylation unless `--no-mbias` is given |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file |
@@ -116,6 +117,16 @@ With `policy: coordinate`, `eligible_fragments` counts fragments with complete k
 `coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
+
+### `per_contig`
+
+`contigs` contains one row per reference contig in reference order, including contigs without any observations. Each row has a `name`, `mapped_fragments`, and `context_calls`.
+
+A sequenced fragment counts once on the contig of its representative placement, before duplicate grouping and independent of the requested BAM projection. If the representative spans contigs, it counts only in `multi_contig_fragments`. Multiple segments on the same contig still count as one fragment. As with the mapping summary, an equal-best alignment uses its deterministic representative for this count. The contig fragment counts plus `multi_contig_fragments` equal `mapping_summary.mapped`.
+
+`context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
+
+The HTML table shows at most 40 contigs, in descending mapped fragment count, breaking ties in reference order. The complete table is in JSON.
 
 ### `methylation_details`
 

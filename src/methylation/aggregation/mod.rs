@@ -19,7 +19,9 @@ mod molecule;
 mod pat;
 
 pub use mbias::MbiasData;
-pub use molecule::{MethylationDetails, MethylationSettings, MolecularMethylationConsumer};
+pub use molecule::{
+    ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
+};
 pub(crate) use molecule::{MolecularEvidence, RawCycleEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

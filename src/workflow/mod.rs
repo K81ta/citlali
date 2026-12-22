@@ -6,6 +6,9 @@ use std::thread;
 use std::time::Instant;
 
 use command::OutputRequest;
+use contigs::ContigTally;
+
+mod contigs;
 
 use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
@@ -77,6 +80,7 @@ fn coverage_config(
 }
 struct DownstreamConsumers<'a> {
     fragment_lengths: BTreeMap<u64, u64>,
+    contigs: ContigTally<'a>,
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
     meth: Option<MolecularMethylationConsumer<'a>>,
@@ -93,6 +97,7 @@ impl DownstreamConsumers<'_> {
         {
             *self.fragment_lengths.entry(bp).or_default() += 1;
         }
+        self.contigs.record(record);
         match self.molecule.as_mut() {
             Some(molecule) => {
                 molecule.push(record, derivability, self.bam.as_mut(), self.meth.as_mut())
@@ -127,6 +132,7 @@ fn make_consumers<'a>(
             || requested.cx_report
             || requested.cpg_report
             || requested.merged_coverage);
+    let contigs = ContigTally::new(reference, meth, memory)?;
     let bam = if !requested.emit.bam() {
         None
     } else {
@@ -177,6 +183,7 @@ fn make_consumers<'a>(
     };
     Ok(DownstreamConsumers {
         fragment_lengths: BTreeMap::new(),
+        contigs,
         molecule,
         bam,
         meth,
@@ -205,6 +212,7 @@ fn finalize(
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
         fragment_lengths,
+        mut contigs,
         molecule,
         mut bam,
         mut meth,
@@ -237,7 +245,10 @@ fn finalize(
     } else {
         None
     };
-    let finish_meth = || meth.map(|meth| timed(|| meth.finish())).transpose();
+    let finish_meth = || {
+        meth.map(|meth| timed(|| meth.finish_with_contigs(contigs.context_calls.as_deref_mut())))
+            .transpose()
+    };
     let finish_bam = || {
         bam.map(|bam| timed(|| bam.finish()))
             .transpose()
@@ -293,6 +304,7 @@ fn finalize(
             .as_ref()
             .map_or(MoleculeGroupingPolicy::None, |m| m.policy),
         molecule_summary,
+        per_contig: contigs.finish(),
         artifact,
         bam: bam_stats.as_ref().map(|bam| bam.path.clone()),
         bam_index: bam_stats.as_ref().map(|bam| bam.index_path.clone()),

@@ -19,6 +19,8 @@ p{margin:.2rem 0 .8rem;max-width:46rem}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));gap:1rem}
 .two .card{margin:0}
 .scroll{overflow-x:auto}
+.contigs .scroll{max-height:26rem;overflow:auto}
+.contigs thead th{position:sticky;top:0;background:var(--card)}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{padding:.42rem .9rem .42rem 0;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
 tr:last-child>*{border-bottom:0}

@@ -4,7 +4,9 @@ mod html;
 use crate::fragment_record::{
     AdapterCandidateSummary, FragmentEndIntervals, MappingCounts, MoleculeGroupingPolicy,
 };
-use crate::methylation::aggregation::{MbiasData, MethylationDetails, MethylationSettings};
+use crate::methylation::aggregation::{
+    ContextBreakdown, MbiasData, MethylationDetails, MethylationSettings,
+};
 use crate::molecule::MoleculeSummary;
 use crate::runtime::budget::MemoryPlan;
 use serde::Serialize;
@@ -97,6 +99,19 @@ pub struct CytosineReport {
     pub sites: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PerContigReport {
+    pub contigs: Vec<ContigReport>,
+    pub multi_contig_fragments: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContigReport {
+    pub name: String,
+    pub mapped_fragments: u64,
+    pub context_calls: Option<ContextBreakdown>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ExecutionReport {
     pub invocation: &'static str,
@@ -112,6 +127,7 @@ pub struct ExecutionReport {
     pub methylation_no_calls: Option<u64>,
     pub molecule_summary: Option<MoleculeSummary>,
     pub molecule_grouping: MoleculeGroupingPolicy,
+    pub per_contig: PerContigReport,
     pub methylation_details: Option<MethylationDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbias: Option<MbiasData>,
@@ -230,6 +246,7 @@ mod tests {
                 methylation_no_calls: None,
                 molecule_summary: None,
                 molecule_grouping: MoleculeGroupingPolicy::None,
+                per_contig: PerContigReport::default(),
                 methylation_details: None,
                 artifact: None,
                 bam: None,

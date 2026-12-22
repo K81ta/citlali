@@ -1,9 +1,10 @@
 //! The HTML report: a summary, the figures a user checks, and the output files.
 //! Everything else is in the JSON report.
-use super::{escape_html, WorkflowSummary};
+use super::{escape_html, PerContigReport, WorkflowSummary};
 use crate::fragment_record::{MoleculeGroupingPolicy, MoleculeKeyCounts};
 use crate::methylation::aggregation::{MbiasData, RawCycleEvidence};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -74,6 +75,68 @@ fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
         html.push_str("</tr>");
     }
     html.push_str("</tbody></table></div>");
+}
+
+fn per_contig(html: &mut String, report: &PerContigReport) {
+    const ROW_LIMIT: usize = 40;
+    let Some(first) = report.contigs.first() else {
+        return;
+    };
+    let quantify = first.context_calls.is_some();
+    let mut ranks = BinaryHeap::with_capacity(ROW_LIMIT);
+    for (id, row) in report.contigs.iter().enumerate() {
+        let rank = (Reverse(row.mapped_fragments), id);
+        if ranks.len() < ROW_LIMIT {
+            ranks.push(rank);
+        } else if let Some(mut worst) = ranks.peek_mut()
+            && rank < *worst
+        {
+            *worst = rank;
+        }
+    }
+    html.push_str("<h2>Per-contig summary</h2><section class=\"card contigs\">");
+    put!(
+        html,
+        "<p class=\"soft\">Showing {} of {} contigs, ranked by mapped fragments. <a href=\"citlali.json\">All counts in JSON</a>.</p>",
+        count(ranks.len() as u64),
+        count(report.contigs.len() as u64),
+    );
+    if report.multi_contig_fragments != 0 {
+        put!(
+            html,
+            "<p class=\"soft\">Fragments mapped across more than one contig (not assigned to individual rows): {}.</p>",
+            count(report.multi_contig_fragments),
+        );
+    }
+    let rows: Vec<_> = ranks
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, id)| {
+            let row = &report.contigs[id];
+            let mut cells = vec![escape_html(&row.name), count(row.mapped_fragments)];
+            if let Some(calls) = row.context_calls {
+                for calls in [calls.cg, calls.chg, calls.chh] {
+                    let m = calls.methylated;
+                    let u = calls.unmethylated;
+                    cells.push(format!(
+                        "{} ({}/{})",
+                        percent(m, m + u, 2),
+                        count(m),
+                        count(u)
+                    ));
+                }
+            }
+            cells
+        })
+        .collect();
+    let headings = ["Contig", "Mapped fragments", "CG", "CHG", "CHH"];
+    number_table(html, &headings[..if quantify { 5 } else { 2 }], &rows);
+    html.push_str(if quantify {
+        "<p class=\"soft note\">Cells show the methylated fraction (methylated/unmethylated molecule calls).</p>"
+    } else {
+        "<p class=\"soft note\">Methylation counts are not available because quantification did not run.</p>"
+    });
+    html.push_str("</section>");
 }
 
 fn legend(html: &mut String, items: &[(&str, &str)]) {
@@ -645,6 +708,8 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         mbias(&mut html, data, five, three);
     }
 
+    per_contig(&mut html, &run.per_contig);
+
     html.push_str("<h2>Files</h2><section class=\"card\">");
     let artifact = run.artifact.as_deref();
     let saved = artifact.filter(|_| run.invocation == "run");
@@ -808,6 +873,30 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contig_table_is_bounded_and_breaks_ties_in_reference_order() {
+        let contigs = (0..41)
+            .map(|id| super::super::ContigReport {
+                name: format!("scaffold-{id}"),
+                mapped_fragments: u64::from(id == 40),
+                context_calls: None,
+            })
+            .collect();
+        let mut html = String::new();
+        per_contig(
+            &mut html,
+            &PerContigReport {
+                contigs,
+                multi_contig_fragments: 3,
+            },
+        );
+        assert!(html.contains("Showing 40 of 41 contigs"));
+        assert!(html.find("scaffold-40<").unwrap() < html.find("scaffold-0<").unwrap());
+        assert!(html.contains("scaffold-38<"));
+        assert!(!html.contains("scaffold-39<"));
+        assert!(!html.contains(">CHG<"));
+    }
 
     #[test]
     fn counts_stay_readable_at_any_size() {

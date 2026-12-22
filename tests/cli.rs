@@ -1142,6 +1142,17 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
     ));
     let report = read_report(&out, "run");
     assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 2);
+    let per_contig = &report["execution_summary"]["per_contig"];
+    assert_eq!(per_contig["multi_contig_fragments"], 2);
+    let rows = per_contig["contigs"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["mapped_fragments"] == 0));
+    assert_eq!(rows[0]["name"], "fixed");
+    assert!(
+        rows[0]["context_calls"]["cg"]["unmethylated"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(out.join("alignments.bam"))
         .unwrap();
