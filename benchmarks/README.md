@@ -6,7 +6,7 @@ Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page
 | --- | --- |
 | `simulate.py` | Simulate read pairs with known origins and CpG states. Needs only Python. |
 | `compare.py` | Run the three tools, score them, and write `summary.md`, `summary.tsv` and `commands.log`. |
-| `pixi.toml` | Versions of the tools used for the comparison. |
+| `pixi.toml` | Versions of the tools used for the comparison, and of the external simulators. |
 
 `--pairs`, `--seed`, `--conditions` and `--tools` change what is run. Run the comparison by hand before a release that changes mapping or methylation calling, then update the page.
 
@@ -23,6 +23,8 @@ Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page
 | `score.py` | Score bases, fragments, the stages of CITLALI, and single molecule CpGs. Also reads Bismark and BISCUIT runs in the layout of `compare.py`. |
 | `run_baseline.py` | Generate, run and score, then write `manifest.json`, `breakdown.json` and `breakdown.md`. |
 | `test_scorer.py` | Planted failures that the scorer must name correctly. |
+| `external_sim.py` | Turn reads of Sherman, ART or Mason2 into the same files, to check the results on reads from other generators. |
+| `test_external_sim.py` | Strands, coordinates, indels and read names of these adapters, on hand-made simulator files. |
 
 The stage trace comes from `citlali-bench-diag`, which exists only with `--features diagnostics` and runs the same pipeline as `citlali run`.
 
@@ -44,3 +46,26 @@ For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces 
 - **Alternatives.** A wrong placement that needs as many edits as the truth is an `equal_cost_alt`, and one that needs fewer is a `lower_cost_alt`, given the bisulfite conversion. This compares two paths. It does not prove that a read is ambiguous genome-wide.
 - **Exhaustive oracle.** Its scope is the small reference, ungapped, within `MAX_EDITS`. There, a true segment is `unique`, `tied` with another placement, or worse than one (`better_alt`).
 - **Fragments.** Each part of a true segment that a mate reads is judged alone, so a correct mate cannot hide a wrong or unmapped one. `complete_correct` needs every genomic base right. `all_units_touched_right` ignores clipping and is counted apart.
+
+### External simulators
+
+`external_sim.py` runs an independent simulator and writes the reads and `truth.tsv.gz` that `score.py` reads. Read names become `ext_<n>` in random order, so they carry no truth. Its docstring lists the coordinate, strand and CIGAR conventions.
+
+| `--simulator` | `--mode` | Source |
+| --- | --- | --- |
+| `sherman` | `directional`, `non-directional` | [Script](https://github.com/FelixKrueger/Sherman), tested at commit `c6f1c9b`. It has no conda package. Version 0.1.9 does not have its later fix of the truth set. |
+| `art` | `dna` | `pixi.toml` |
+| `mason` | `directional`, `non-directional`, `dna` | `pixi.toml` |
+
+```bash
+cd benchmarks
+OUT=../results/external  # ignored by git
+SHERMAN=c6f1c9b33d49b69d74047c07b3a7d8387b36ea2a
+mkdir -p $OUT
+curl -fLo $OUT/Sherman https://raw.githubusercontent.com/FelixKrueger/Sherman/$SHERMAN/Sherman
+pixi run python placement_bench/external_sim.py ../results/small/small.fa $OUT/reads --simulator sherman --sherman $OUT/Sherman
+../target/release/citlali-bench-diag --mode directional -r ../results/small/index -1 $OUT/reads/R1.fastq.gz -2 $OUT/reads/R2.fastq.gz -o $OUT/run
+python3 placement_bench/score.py ../results/small/small.fa $OUT/reads $OUT/run --exhaustive
+```
+
+These reads have sequencing errors but no variants, adapters or PCR copies. Sherman pairs never overlap, because it converts each mate on its own.
