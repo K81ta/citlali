@@ -32,11 +32,11 @@ directional      original strands (OT/OB), the usual WGBS and EM-seq library
 pbat             complementary strands (CTOT/CTOB)
 non-directional  both";
 const TRIM_HELP: &str = "\
-Bases at the 5′ end to leave out of alignment and methylation counting:
-one value for both mates or R1,R2, counted inward from the fragment end";
+Bases at the start (5′ end) of each read to leave out of alignment and
+methylation counting: one value for both mates or R1,R2";
 const TRIM_3P_HELP: &str = "\
-The same at the 3′ end of the fragment. A read that stops before
-that end is not cut where it stops";
+The same at the end (3′ end) of each read. If the read runs into the adapter,
+counted back from the last base before it";
 const IGNORE_HELP: &str = "\
 Further bases after --trim to leave out of methylation counting only:
 one value or R1,R2. Alignment does not change";
@@ -308,7 +308,7 @@ pub struct MethSettings {
         long = "ignore-3p",
         value_name = "BP",
         default_value_t = EndLengths::default(),
-        help = "The same at the 3′ end of the fragment, after --trim-3p"
+        help = "The same at the end (3′ end) of each read, after --trim-3p"
     )]
     pub mbias_length_3p: EndLengths,
 }

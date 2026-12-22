@@ -35,7 +35,8 @@ impl fmt::Display for EndLengths {
 }
 
 /// Lengths left out of placement (trim) and additionally of methylation
-/// calls (ignore), counted from the 5′ and 3′ ends of the fragment.
+/// calls (ignore), counted from the first and the last template base of each
+/// read. The last template base precedes the adapter, if the read reaches it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FragmentEndIntervals {

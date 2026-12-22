@@ -293,7 +293,7 @@ fn cycle_plot(html: &mut String, mate: usize, title: &str, plot: f64, top: f64, 
 
 fn mbias(html: &mut String, data: &MbiasData, excluded: bool) {
     let before = &data.pre_exclusion;
-    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation at each sequencing cycle, before <code>--ignore</code>. The lines should be flat. A rise or fall near a read end usually comes from library preparation. Leave those bases out with <code>--ignore</code> or <code>--ignore-3p</code>.");
+    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation at each sequencing cycle, before <code>--ignore</code>. The lines should be flat. A rise or fall at the start or end of a read usually comes from library preparation. Leave out the first bases with <code>--ignore</code> and the last bases with <code>--ignore-3p</code>. For example, <code>--ignore 0,10</code> leaves out the first 10 bases of R2.");
     if excluded {
         html.push_str(" The dashed line shows the calls that were kept.");
     }
@@ -642,10 +642,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     }
     let ends = &mapping.end_intervals;
     for (label, lengths, applies) in [
-        ("Trimmed at the 5′ end", ends.trim, true),
-        ("Trimmed at the 3′ end", ends.trim_3p, true),
-        ("Ignored at the 5′ end", ends.ignore, methylation),
-        ("Ignored at the 3′ end", ends.ignore_3p, methylation),
+        ("Trimmed at the read start (5′)", ends.trim, true),
+        ("Trimmed at the read end (3′)", ends.trim_3p, true),
+        ("Ignored at the read start (5′)", ends.ignore, methylation),
+        ("Ignored at the read end (3′)", ends.ignore_3p, methylation),
     ] {
         if applies {
             let [r1, r2] = lengths.0;
