@@ -1,6 +1,6 @@
 # Real-library validation
 
-Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper under test is frozen at commit `5a5bbe90a9fe925a23914590b708f9b1c9182cf2`, which contains #70 and #71. The trim lengths and the PBAT orientation are still open until the calibration runs. Do not use these libraries to change the mapper policy.
+Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper commit is **not frozen yet**: it will be pinned in `manifest.json` immediately after the follow-up fix to #71 in `state.rs` merges. The trim lengths and the PBAT orientation are still open until the calibration runs. Do not use these libraries to change the mapper policy.
 
 | File | Role |
 | --- | --- |
@@ -39,9 +39,10 @@ The two short DNA panels answer different questions. The cfDNA reads are long, s
 
 ## Before the first run
 
-1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
-2. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
-3. Measure the insert size of `short_fragment_dna`.
+1. Pin `tools.citlali.commit` once the `state.rs` follow-up fix to #71 merges.
+2. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
+3. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
+4. Measure the insert size of `short_fragment_dna`.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
@@ -89,11 +90,12 @@ evaluate.py dna --panel short_read_dna --citlali alignments.bam --baseline bowti
 | Class | Evidence |
 | --- | --- |
 | `true_3p_endpoint` | The overlap or an adapter shows a fragment no longer than the longer read |
-| `non_read_through` | The overlap shows a longer fragment, or there is neither overlap nor adapter |
-| `ambiguous` | Overlaps of different kinds fit, the adapters disagree with each other or with the overlap, there is no insert, or a read has too few bases |
+| `non_read_through` | The overlap shows a fragment longer than both reads |
+| `ambiguous` | Overlaps of different kinds fit, the adapters disagree with each other or with the overlap, there is no insert, a read has too few bases, or there is neither overlap nor adapter |
 
-- `evidence` counts the reasons in each class. `no_overlap_or_adapter` is absence of evidence: poor reads and unrecognised short fragments also land there.
-- Give the adapters of the library protocol. Without them, fragments below `--min-overlap` (20) are not recognised. A wrong adapter shows up as many `overlap_adapter_conflict` pairs.
+- `evidence` counts the reasons in each class. `no_overlap_or_adapter` is absence of evidence, so it is `ambiguous`: it holds long fragments whose mates do not overlap enough, fragments below `--min-overlap` without a recognised adapter, and pairs with mismatched or low-quality ends.
+- `non_read_through` therefore holds only pairs with a positive overlap (`overlap_of_longer_fragment`). It is not a count of all long fragments.
+- Give the adapters of the library protocol. Without them, fragments below `--min-overlap` (20) are not recognised and count as `ambiguous`. A wrong adapter shows up as many `overlap_adapter_conflict` pairs.
 - The class belongs to the pair. With mates of unequal length, only one of them may reach the end.
 - Raw reads that run into the adapter should be soft-clipped. `fragment_end` therefore splits the bases of the reads that reach the end into the insert and the part beyond it. Reads whose record is shorter than the raw read are counted but not assessed, because trimming may have moved the offsets.
 
@@ -109,12 +111,25 @@ evaluate.py dna --panel short_read_dna --citlali alignments.bam --baseline bowti
 | Stratum | Meaning |
 | --- | --- |
 | `same_span` | Same contig and strand; start and end within `--tolerance` (5) |
-| `same_position_other_span` | One end agrees after adding the clipped bases back, so only clipping, trimming or an indel differs |
+| `one_end_agrees` | The aligned spans differ, but at least one end agrees within `--tolerance` after adding the clipped bases back. The rest of the read may be clipped, shifted by an indel or placed elsewhere by one tool |
 | `only_another_piece_agrees` | The primary records disagree, but a supplementary piece agrees |
 | `opposite_strand` | Overlapping places on opposite strands |
 | `different_locus` | Any other place, including a larger shift |
 | `only_citlali`, `only_baseline` | `other_tool_status` says why the other tool has no placement |
 | `neither` | No placement in either |
+
+The strata describe whole reads, and `one_end_agrees` can rest on a few bases: `10M90S` and `100M` with the same start agree on 10 of 100 bases. `bases` therefore compares every base of the reads that both tools map, and `bases_by_stratum` gives the same numbers for each stratum. Positions are offsets from the 5′ end of the original read, over the primary and supplementary records, without a tolerance. Each base is in exactly one class:
+
+| Bases | Meaning |
+| --- | --- |
+| `same_coordinate` | Both tools give the same contig, strand and position |
+| `different_coordinate` | Both tools align the base, but not to the same place |
+| `only_citlali`, `only_baseline` | Only one tool aligns the base; the other clips or inserts it |
+| `neither_aligned` | No tool aligns the base |
+
+- If overlapping records of one tool put a base at two places, it never counts as `same_coordinate`. It is `different_coordinate` when the other tool aligns it, and otherwise belongs to the tool that does.
+- `assessed_both_mapped_reads` counts the reads compared. `uncomparable_length_reads` counts those whose records have different read lengths, for example trimmed against raw. Their offsets may not match, so none of their bases are counted.
+- `same_coordinate_fraction_of_read_bases` divides by all bases of the assessed reads, and `same_coordinate_fraction_of_union_aligned` by the bases that at least one tool aligns. Both are `null` without such bases.
 
 Read the disagreements together with `reads_with_mapq_at_least_20`: in a repeat, two tools can pick different copies at random.
 
@@ -151,8 +166,9 @@ This tests one strand of single-end reads. The selected reads are easier than th
 
 ## Remaining work for #72
 
-The evaluation code is complete. What remains needs real data:
+The evaluation code is complete. What remains needs the final mapper commit and real data:
 
+- Pin the mapper commit once the `state.rs` follow-up fix to #71 merges.
 - Resolve `manual_confirmation`, and record the trim lengths and the PBAT orientation from the calibration runs.
 - Measure the insert size of `short_fragment_dna`.
 - Run every panel with the frozen commit and report the results, including null and unfavourable ones.

@@ -70,7 +70,7 @@ def adapter_start(bases, adapter, min_adapter, max_mismatch):
 
 
 def classify(r1, r2, adapters=(None, None), min_overlap=20, min_adapter=12, max_mismatch=0.1):
-    """Endpoint of one pair. Contradictory or untestable evidence is ambiguous, never a guess."""
+    """Endpoint of one pair. Contradictory, untestable or absent evidence is ambiguous, never a guess."""
     overlap = Overlap(r1, r2, max_mismatch)
     lengths = overlap.lengths(min_overlap)
     starts = {adapter_start(bases, adapter, min_adapter, max_mismatch)
@@ -98,4 +98,5 @@ def classify(r1, r2, adapters=(None, None), min_overlap=20, min_adapter=12, max_
         return Endpoint(LONGER, 'overlap_of_longer_fragment', None)
     if min(called.bit_count() for called in overlap.called) < min_overlap:
         return Endpoint(AMBIGUOUS, 'too_few_bases', None)
-    return Endpoint(LONGER, 'no_overlap_or_adapter', None)
+    # Long fragments, short ones without a recognised adapter and poor reads all look like this.
+    return Endpoint(AMBIGUOUS, 'no_overlap_or_adapter', None)
