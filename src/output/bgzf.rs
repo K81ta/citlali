@@ -434,7 +434,7 @@ mod tests {
                 let active = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0];
                 let budgets = partition_table_threads(total, active);
                 assert!(
-                    1 + spawned(budgets) <= total,
+                    spawned(budgets) < total,
                     "total={total}, active={active:?}, budgets={budgets:?}"
                 );
                 for i in 0..4 {
