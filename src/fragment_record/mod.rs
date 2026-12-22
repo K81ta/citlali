@@ -245,7 +245,6 @@ pub struct ComponentMapqEvidence {
 pub struct ComponentConfidence {
     pub assignment: ComponentAssignment,
     pub evidence: ComponentMapqEvidence,
-    pub mapq_status: MapqStatus,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -281,7 +280,6 @@ pub struct FragmentRecord {
     pub search: SearchDiagnostics,
     pub representative: Option<RepresentativeAlignment>,
     pub all_best: Option<AllBestInvariant>,
-    pub mapq_status: MapqStatus,
     pub mapq_evidence: Option<MapqEvidence>,
     pub component_confidence: Vec<ComponentConfidence>,
 }
@@ -358,29 +356,15 @@ impl FragmentRecord {
             + confidence
     }
 
-    pub fn component_mapq_status(&self, index: usize) -> MapqStatus {
-        if self
-            .representative
-            .as_ref()
-            .is_some_and(|p| p.segments.len() == 1)
-        {
-            return self.mapq_status;
-        }
-        self.component_confidence
-            .get(index)
-            .map_or(MapqStatus::Uncalibrated, |c| c.mapq_status)
-    }
-
     pub(crate) fn projected_mapq(&self, component: Option<usize>) -> Option<u8> {
-        let (status, evidence) = if let Some(index) = component
+        let evidence = if let Some(index) = component
             && self.component_confidence.len() > 1
         {
-            let selected = self.component_confidence.get(index)?;
-            (selected.mapq_status, Some(selected.evidence.placement))
+            Some(self.component_confidence.get(index)?.evidence.placement)
         } else {
-            (self.mapq_status, self.mapq_evidence)
+            self.mapq_evidence
         };
-        status.projected(evidence, self.search, self.equal_best_distinct_identity)
+        evidence.map(|evidence| evidence.mapq(self.search, self.equal_best_distinct_identity))
     }
 
     fn covers_template_read(&self, assignment: &ComponentAssignment) -> bool {
@@ -401,14 +385,10 @@ impl FragmentRecord {
         if self.equal_best_distinct_identity {
             // BAM still reports a fragment tie. Here only competitors that
             // change this source's span, chemistry or raw assignment compete.
-            let quality = component.mapq_status.projected(
-                Some(evidence),
-                self.search,
-                evidence.equal_best_candidates > 1,
-            );
+            let quality = evidence.mapq(self.search, evidence.equal_best_candidates > 1);
             // With truncated search, a short piece alone may look fixed
             // because the other copies of its seed were never located.
-            return quality.is_some_and(|q| q >= MIN_CORRESPONDENCE_QUALITY)
+            return quality >= MIN_CORRESPONDENCE_QUALITY
                 && (!self.search.limited() || self.covers_template_read(&component.assignment));
         }
         if self
@@ -417,8 +397,7 @@ impl FragmentRecord {
         {
             return true;
         }
-        self.component_mapq_status(index) == MapqStatus::Uncalibrated
-            && !evidence.unresolved_competitor
+        !evidence.unresolved_competitor
             && evidence.aligned_atoms.min(evidence.seed_supported_atoms)
                 >= u64::from(MIN_CORRESPONDENCE_QUALITY)
             && component.assignment.pieces.iter().any(|piece| {
@@ -554,23 +533,22 @@ impl FragmentRecord {
 pub mod artifact;
 pub mod catalog;
 mod confidence;
+mod ends;
 mod molecule;
-pub mod policy;
 mod summary;
 mod validate;
 
 pub use catalog::{AdapterCandidateSummary, EvidenceRole, RunSemanticCatalog, SourceCatalogEntry};
 pub(crate) use confidence::{margin_phred, MIN_CORRESPONDENCE_QUALITY};
-pub use confidence::{MapqEvidence, MapqStatus, SearchDiagnostics};
+pub use confidence::{MapqEvidence, SearchDiagnostics};
+pub use ends::{EndLengths, FragmentEndIntervals};
 pub(crate) use molecule::JunctionCut;
 pub use molecule::{
     KeyUnavailableReason, MoleculeEndpoint, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability,
 };
-pub(crate) use policy::FragmentEndIntervals;
-pub use policy::{CalibrationProvenance, EndLengths, MappingPolicyProvenance, PolicyIdentity};
 pub(crate) use summary::MappingTally;
 pub use summary::{
-    ComponentCounts, MappingCounts, MappingMeasurements, MappingSummary, MapqStatusCounts,
-    MoleculeKeyCounts, PhysicalCounts, ReadCounts, SearchCounts, SourceAdapterSummary,
+    ComponentCounts, MappingCounts, MappingSummary, MoleculeKeyCounts, PhysicalCounts, ReadCounts,
+    SearchCounts,
 };

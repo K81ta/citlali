@@ -1,6 +1,6 @@
 # Single-sample JSON and HTML report
 
-Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands publish `citlali.json` and `citlali.html`. The report uses format version 1. Its top-level fields are `format_version`, `mode`, `mapping_summary`, and `execution_summary`. The mode is `dna` or `meth`.
+Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands publish `citlali.json` and `citlali.html`. Its top-level fields are `mode`, `mapping_summary`, and `execution_summary`. The mode is `dna` or `meth`.
 
 The self-contained HTML report renders its metrics and tables from the same report summary written to JSON. Percentages and other display transformations are calculated for HTML presentation.
 
@@ -18,10 +18,9 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
-| `counts` | Producer-owned physical, search, confidence, and identity counts |
-| `measurements` | Mapping resource and timing fields. Each unmeasured value is null. |
-| `policies` | Policy names, parameter hashes, and confidence-model binding |
-| `adapter` | Per-source effective adapter policy and candidates |
+| `counts` | Physical, search, component, and identity counts |
+| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths used for mapping, each in R1,R2 order |
+| `adapter_candidates` | Adapter sequences considered for each mate |
 | `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
 
 The IDs identify the sample and library within the run. Both reports include the labels supplied by `--sample` and `--library` verbatim as text. Leave those options unset if the reports will be shared without those labels. Unset labels are null in JSON.
@@ -45,7 +44,7 @@ Physical counts describe the original observations and inferred geometry of each
 
 `counts.reads_by_role` reports raw read counts for `r1` and `r2`.
 
-### `counts.search` and confidence
+### Other counts
 
 | Field in `counts.search` | Meaning |
 | --- | --- |
@@ -58,9 +57,7 @@ Physical counts describe the original observations and inferred geometry of each
 
 These counts describe the finite search. For example, `genomic_candidates` counts the windows scheduled for the selected physical relations, which can include windows skipped by later score bounds. An observed equal-best placement contributes to `equal_best_distinct_identity`. Search limits can affect confidence even when the mapper observes no tie.
 
-`counts.mapq_status` contains `not_applicable`, `calibrated` and `uncalibrated` fragment counts. `calibrated_mapq` is a numeric MAPQ histogram (JSON object keys are MAPQ values).
-
-`counts.component_confidence` reports `multi_source_fragments`, `components`, `mapq_status`, and `calibrated_mapq` for multi-source fragments. Single-source confidence is included in the fragment-level fields.
+`counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 
 `counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts are independent of MAPQ and duplicate selection.
 
@@ -111,7 +108,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `methylation_settings`
 
-`coverage_target.sample` is the sample ID used for coverage aggregation. `coverage_contexts` records whether each of `cg`, `chg`, and `chh` is emitted to the coverage file. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The individual settings appear in the saved mapping annotation policy; `export` reuses that policy.
+`coverage_target.sample` is the sample ID used for coverage aggregation. `coverage_contexts` records whether each of `cg`, `chg`, and `chh` is emitted to the coverage file. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The individual settings are in `mapping_summary.end_intervals`; `export` reuses them.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
 
@@ -146,5 +143,3 @@ The two percentages use different denominators and should not be read as estimat
 ## HTML
 
 `citlali.html` is generated from the same completed report as `citlali.json` and displays its counts, histograms, identities, provenance and output metadata. Rates such as mapped fraction and per-context methylated fraction are calculated for presentation only. All metadata is HTML escaped. The file is standalone and requires no network connectivity.
-
-See [Reproducibility & Compatibility](compatibility.md) for report/release versioning.

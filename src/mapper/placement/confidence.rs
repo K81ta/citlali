@@ -13,7 +13,7 @@ impl Mapper<'_> {
             ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
             ComponentMapqEvidence, ComponentRawInterval, RawInterval,
         };
-        use crate::mapper::mapq::{MapqEvidence, MapqStatus};
+        use crate::mapper::mapq::MapqEvidence;
         let selected = &candidates[0];
         let basic = self.profiles.relation(self.profiles.basic_key());
         let unresolved_competitor = |components: &[Component]| {
@@ -100,7 +100,6 @@ impl Mapper<'_> {
                     pieces,
                 },
                 evidence: summary,
-                mapq_status: MapqStatus::Uncalibrated,
             });
         }
         for competitor in candidates.iter().skip(1) {

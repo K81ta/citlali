@@ -2,8 +2,8 @@
 
 use super::artifact::ArtifactContig;
 use super::{
-    BaseEvent, EvidenceRole, FragmentRecord, MappingState, MapqEvidence, MapqStatus, RawAtom,
-    RawTemplateRead, RunSemanticCatalog, SamePhysicalInvariant,
+    BaseEvent, EvidenceRole, FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead,
+    RunSemanticCatalog, SamePhysicalInvariant,
 };
 
 impl super::RepresentativeAlignment {
@@ -46,19 +46,8 @@ impl FragmentRecord {
                 );
             }
         }
-        if self.state != MappingState::Mapped && self.mapq_status != MapqStatus::NotApplicable {
-            return Err("MAPQ status conflicts with placement state".to_owned());
-        }
-        if self.state == MappingState::Mapped && self.mapq_status == MapqStatus::NotApplicable {
-            return Err("Mapped placement lacks MAPQ status".to_owned());
-        }
         if matches!(self.state, MappingState::Unmapped) && self.representative.is_some() {
             return Err("unmapped state carries representative alignment".to_owned());
-        }
-        if self.equal_best_distinct_identity
-            && matches!(self.mapq_status, MapqStatus::Calibrated(q) if q > 0)
-        {
-            return Err("distinct equal-best placement carries nonzero MAPQ".to_owned());
         }
         for annotation in &self.annotations {
             let read = self
@@ -195,11 +184,7 @@ impl FragmentRecord {
                     );
                 }
             }
-            if component.mapq_status == MapqStatus::NotApplicable
-                || (self.equal_best_distinct_identity
-                    && matches!(component.mapq_status, MapqStatus::Calibrated(q) if q > 0))
-                || component.assignment.pieces.is_empty()
-            {
+            if component.assignment.pieces.is_empty() {
                 return Err("component confidence conflicts with selected placement".to_owned());
             }
             for piece in &component.assignment.pieces {

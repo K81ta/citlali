@@ -11,8 +11,7 @@ use crate::reference::CanonicalReference;
 
 use super::quantification::Quantification;
 use super::sort_record::{
-    BamDuplicateState, BamMapqStatus, BamProjectedRecord, ChemistryTag, CigarCode, CigarOp,
-    ProjectedRecord,
+    BamDuplicateState, BamProjectedRecord, ChemistryTag, CigarCode, CigarOp, ProjectedRecord,
 };
 use super::BamProjection;
 
@@ -955,15 +954,11 @@ pub(super) fn project_record_fragment(
     Ok(base
         .into_iter()
         .map(|alignment| {
-            let component_confidence = record
-                .representative
-                .as_ref()
-                .filter(|best| best.segments.len() > 1 && alignment.mapped())
-                .map(|_| {
-                    BamMapqStatus::from(
-                        record.component_mapq_status(alignment.segment_rank as usize),
-                    )
-                });
+            let multi_source = alignment.mapped()
+                && record
+                    .representative
+                    .as_ref()
+                    .is_some_and(|best| best.segments.len() > 1);
             let conversion = (projection == BamProjection::Quantification && alignment.mapped())
                 .then(|| {
                     record.component_confidence[alignment.segment_rank as usize]
@@ -978,8 +973,7 @@ pub(super) fn project_record_fragment(
                 chemistry,
                 duplicate_state: BamDuplicateState::Singleton,
                 molecular_observation: None,
-                mapq_state: BamMapqStatus::from(record.mapq_status),
-                component_confidence,
+                multi_source,
                 equal_best: record.equal_best_distinct_identity,
             }
         })

@@ -6,7 +6,7 @@ use crate::fragment_record::{
     ComponentRawInterval, EditRun, FragmentRelation, RawInterval, RawObservationKey,
     RawTemplateRead,
 };
-use crate::fragment_record::{MapqEvidence, MapqStatus, SegmentTransitionKind};
+use crate::fragment_record::{MapqEvidence, SegmentTransitionKind};
 
 const READ_LEN: u64 = 23;
 
@@ -46,12 +46,15 @@ fn component(start: u64, end: u64, reference_range: std::ops::Range<u64>) -> Com
             }],
         },
         evidence: ComponentMapqEvidence {
-            placement: MapqEvidence::new(12, None),
+            placement: MapqEvidence {
+                aligned_atoms: 21,
+                seed_supported_atoms: 21,
+                ..MapqEvidence::new(12, None)
+            },
             preserved_competitors: 0,
             changed_alone_competitors: 0,
             changed_with_others_competitors: 0,
         },
-        mapq_status: MapqStatus::Calibrated(21),
     }
 }
 
@@ -165,8 +168,11 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
             raw_reference: Vec::new(),
             boundaries: Vec::new(),
         }),
-        mapq_status: MapqStatus::Calibrated(37),
-        mapq_evidence: None,
+        mapq_evidence: Some(MapqEvidence {
+            aligned_atoms: 37,
+            seed_supported_atoms: 37,
+            ..MapqEvidence::new(1 << 40, Some(0))
+        }),
         component_confidence: vec![component(7, 12, 2..11), component(14, 22, 1..9)],
     };
     record.validate().unwrap();

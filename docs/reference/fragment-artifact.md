@@ -1,18 +1,18 @@
 # Fragment Artifact
 
-`run dna` and `run meth` write `mapping.citlali-fragments` in container format version 1 by default. Use `--no-fragments` to omit it. `citlali export` reads this file and its matching prepared reference.
+`run dna` and `run meth` write `mapping.citlali-fragments` by default. Use `--no-fragments` to omit it. `citlali export` reads this file and its matching prepared reference.
 
 ## Semantic layers
 
 | Layer | Contents |
 | --- | --- |
-| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, molecule-grouping policy, adapter interpretation, mapping-policy identities, run metadata, MAPQ model identity |
+| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, molecule-grouping policy, trim and ignore lengths, adapter candidates, run metadata |
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
-| Final summary | Logical input identity, fragment/placement counts, mapping measurements, policy provenance, adapter summary, whole-artifact integrity |
+| Final summary | Logical input identity, fragment/placement counts, whole-artifact integrity |
 
-Adapter candidate sequences in the run catalog and final summary use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
+Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
-The annotation policy records 5′ trim and additional ignore lengths in `fragment-end-intervals-v1/p=P/m=M`, with `/p3=P3/m3=M3` when either 3′ setting is nonzero. Values are a scalar or an R1,R2 pair. Export applies these lengths to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
+Export applies the saved trim and ignore lengths to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
 
 ## Framing
 
@@ -35,7 +35,7 @@ A complete decode validates the following properties.
 
 - Format version, bounded lengths, and block CRCs
 - Fragment ordinal continuity and source-catalog read roles
-- Annotation ranges, representative alignments, segment assignments, and confidence states
+- Annotation ranges, representative alignments, segment assignments, and confidence evidence
 - Common correspondence and boundary facts used to derive molecule identity
 - Reference identity and contig dictionary
 - Trailer checksum, summary counts, logical input identity, stream digest, and EOF
@@ -50,13 +50,11 @@ Boundary facts identify the contig, orientation, and immediate `reference_before
 
 Downstream processing derives molecule keys and group identifiers from the saved correspondence, template boundaries, and grouping policy. Coordinate grouping uses those facts independently of MAPQ.
 
-Logical input identity and version migration rules are in [Reproducibility & Compatibility](compatibility.md).
-
-Applied-model provenance retains `model_sha256`, the model's original `training_policy` digest, train/calibration/test checksums and counts, and its unchanged training description.
+The header starts with a format number. `citlali export` reads only the format of its own release; see [Compatibility](compatibility.md).
 
 ## Placement and confidence
 
-The summary `mapping_states` and mapping `states` arrays are ordered `[Mapped, Unmapped]`. Every record has search diagnostics and a separate `equal_best_distinct_identity` flag. A mapped record retains the physical relation, the deterministic representative alignment, and the correspondence and boundary facts shared by optimal alignments of the selected identity. Coordinates near an ambiguous junction or unsupported terminal extension can be missing from the common facts while still appearing in the BAM representative.
+The summary `states` array is ordered `[Mapped, Unmapped]`. Every record has search diagnostics and a separate `equal_best_distinct_identity` flag. A mapped record retains the physical relation, the deterministic representative alignment, and the correspondence and boundary facts shared by optimal alignments of the selected identity. Coordinates near an ambiguous junction or unsupported terminal extension can be missing from the common facts while still appearing in the BAM representative.
 
 Each genomic source stores its contig, orientation, assigned reference span, chemistry, and raw R1/R2 intervals. Separated mate pieces can belong to the same genomic source. Evidence for an unassigned or query-only base retains its raw observation without a genomic coordinate.
 

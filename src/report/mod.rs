@@ -1,7 +1,5 @@
 //! JSON and HTML views of a completed workflow.
-use crate::fragment_record::{
-    MappingCounts, MappingMeasurements, MappingPolicyProvenance, SourceAdapterSummary,
-};
+use crate::fragment_record::{AdapterCandidateSummary, FragmentEndIntervals, MappingCounts};
 use crate::methylation::aggregation::{MbiasData, MethylationDetails, MethylationSettings};
 use crate::molecule::MoleculeSummary;
 use crate::runtime::budget::MemoryPlan;
@@ -12,11 +10,8 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-pub const REPORT_FORMAT_VERSION: u32 = 1;
-
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkflowSummary {
-    pub format_version: u32,
     pub mode: &'static str,
     pub mapping_summary: MappingReport,
     pub execution_summary: ExecutionReport,
@@ -35,9 +30,8 @@ pub struct MappingReport {
 
     pub unmapped: u64,
     pub counts: MappingCounts,
-    pub measurements: MappingMeasurements,
-    pub policies: Vec<MappingPolicyProvenance>,
-    pub adapter: Vec<SourceAdapterSummary>,
+    pub end_intervals: FragmentEndIntervals,
+    pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
 }
 
@@ -272,21 +266,7 @@ fn statistical_rows(html: &mut String, summary: &MappingReport) {
         html.push_str("<p>No input fragments were mapped.</p>");
     }
 
-    let status = &counts.mapq_status;
-    write!(
-        html,
-        "<p>Calibrated confidence: {}. Uncalibrated confidence: {}.</p>",
-        status.calibrated, status.uncalibrated
-    )
-    .expect("string formatting");
-    object_table(html, "MAPQ status", status);
-    object_table(html, "Calibrated MAPQ histogram", &counts.calibrated_mapq);
     object_table(html, "Finite search diagnostics", &counts.search);
-    object_table(
-        html,
-        "Multi-source confidence",
-        &counts.component_confidence.mapq_status,
-    );
     start_table(html, "Multi-source component counts");
     row(
         html,
@@ -295,14 +275,27 @@ fn statistical_rows(html: &mut String, summary: &MappingReport) {
     );
     row(html, "Components", counts.component_confidence.components);
     end_table(html);
-    object_table(
-        html,
-        "Multi-source calibrated MAPQ histogram",
-        &counts.component_confidence.calibrated_mapq,
-    );
     object_table(html, "Molecule key availability", &counts.molecule_keys);
-    object_table(html, "Mapping policies", &summary.policies);
-    object_table(html, "Adapter candidates", &summary.adapter);
+    start_table(html, "Read-end settings (R1, R2)");
+    let ends = &summary.end_intervals;
+    for (label, [r1, r2]) in [
+        ("Trim, 5′ end", ends.trim.0),
+        ("Trim, 3′ end", ends.trim_3p.0),
+        ("Additional ignore, 5′ end", ends.ignore.0),
+        ("Additional ignore, 3′ end", ends.ignore_3p.0),
+    ] {
+        row(html, label, format!("{r1}, {r2} bp"));
+    }
+    end_table(html);
+    start_table(html, "Adapter candidates");
+    for candidate in &summary.adapter_candidates {
+        row(
+            html,
+            &format!("{:?}: {}", candidate.role, candidate.name),
+            &candidate.sequence,
+        );
+    }
+    end_table(html);
 }
 
 fn methylation_rows(html: &mut String, execution: &ExecutionReport, mode: &str) {
@@ -485,7 +478,6 @@ fn render_html(summary: &WorkflowSummary) -> String {
     );
     write!(html, "<h1>CITLALI {}</h1>", escape_html(mode)).expect("string formatting");
     start_table(&mut html, "Run identity");
-    row(&mut html, "Report format version", summary.format_version);
     row(
         &mut html,
         "Mapping software version",
@@ -625,14 +617,6 @@ fn render_html(summary: &WorkflowSummary) -> String {
         optional_row(&mut html, label, time);
     }
     end_table(&mut html);
-    let mapper = &mapping.measurements;
-    if mapper.mapper_memory_budget_high_water_bytes.is_some()
-        || mapper.temporary_disk_high_water_bytes.is_some()
-        || mapper.wall_time_ms.is_some()
-        || mapper.cpu_time_ms.is_some()
-    {
-        object_table(&mut html, "Recorded mapping measurements", mapper);
-    }
 
     html.push_str("<h2>Output files</h2>");
     start_table(&mut html, "Output paths and SHA-256");
@@ -701,11 +685,7 @@ mod tests {
 
     #[test]
     fn html_renders_typed_values_and_escapes_untrusted_metadata() {
-        let mut counts = MappingCounts::default();
-        counts.mapq_status.calibrated = 2;
-        counts.mapq_status.uncalibrated = 1;
         let report = WorkflowSummary {
-            format_version: REPORT_FORMAT_VERSION,
             mode: "dna",
             mapping_summary: MappingReport {
                 citlali_version: "test".into(),
@@ -717,10 +697,9 @@ mod tests {
                 mapped: 3,
                 equal_best_distinct_identity: 0,
                 unmapped: 1,
-                counts,
-                measurements: MappingMeasurements::default(),
-                policies: vec![],
-                adapter: vec![],
+                counts: MappingCounts::default(),
+                end_intervals: FragmentEndIntervals::default(),
+                adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
                     sample_id: 0,
                     sample_label: Some("A & B".into()),
@@ -775,7 +754,6 @@ mod tests {
         assert!(html.contains("CITLALI dna"));
         assert!(html.contains("Fragments</th><td>4"));
         assert!(html.contains("Mapped fraction</th><td>75.00%"));
-        assert!(html.contains("Calibrated confidence: 2"));
         assert!(html.contains("Artifact reading and streaming</th><td>26"));
         assert!(html.contains("Reported sort spill peak</th><td>0 bytes"));
         assert!(!html.contains("Mapping workers"));

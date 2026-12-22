@@ -421,8 +421,6 @@ pub(crate) fn is_iupac_dna(base: u8) -> bool {
     )
 }
 
-pub(crate) const PREFIX_ID_SCHEME: &str = "citlali-paired-prefix-v1-sha256";
-
 /// Snapshot exactly the requested logical prefix; never parse the following pair.
 /// Replays use this scratch pair rather than reopening or inflating the source.
 pub(crate) fn paired_prefix(
@@ -434,8 +432,7 @@ pub(crate) fn paired_prefix(
     use sha2::{Digest, Sha256};
     use std::io::{BufWriter, Write};
     let mut identity = Sha256::new();
-    identity.update(PREFIX_ID_SCHEME.as_bytes());
-    identity.update([0]);
+    identity.update(b"citlali-paired-prefix\0");
     let mut reader = SourceReader::open(source).map_err(|e| e.to_string())?;
     let create = |p| {
         File::create(p)

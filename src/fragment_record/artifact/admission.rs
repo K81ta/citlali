@@ -9,7 +9,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem::size_of;
 
-use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::*;
@@ -191,11 +191,10 @@ layout!(ComponentPieceLayout { reference_range: std::ops::Range<u64>,
     raw_intervals: Seq<ComponentRawInterval> } => raw_intervals);
 layout!(ComponentAssignmentLayout { chemistry: ChemistryComparison,
     pieces: Seq<ComponentPieceLayout, ComponentAssignmentPiece> } => pieces);
-layout!(ComponentConfidenceLayout { assignment: ComponentAssignmentLayout, evidence: ComponentMapqEvidence,
-    mapq_status: MapqStatus } => assignment);
+layout!(ComponentConfidenceLayout { assignment: ComponentAssignmentLayout, evidence: ComponentMapqEvidence } => assignment);
 layout!(RecordLayout { fragment_id: FragmentId, global_ordinal: u64, qname: Seq<u8>, r1: ReadLayout,
     r2: Option<ReadLayout>, annotations: Seq<ObservationAnnotation>, physical: PhysicalFragmentFacts, state: MappingState,
-    equal_best_distinct_identity: bool, search: SearchDiagnostics, representative: Option<RepresentativeLayout>, all_best: Option<CommonLayout>, mapq_status: MapqStatus,
+    equal_best_distinct_identity: bool, search: SearchDiagnostics, representative: Option<RepresentativeLayout>, all_best: Option<CommonLayout>,
     mapq_evidence: Option<MapqEvidence>, component_confidence: Seq<ComponentConfidenceLayout, ComponentConfidence> }
     => qname, r1, r2, annotations, representative, all_best, component_confidence);
 
@@ -248,11 +247,6 @@ fn validation_bytes(observations: usize, common: Option<(usize, usize)>) -> usiz
     )
 }
 
-layout!(PolicyLayout { name: Text, parameters: [u8; 32] } => name);
-layout!(CalibrationLayout {model_sha256:[u8;32],training_policy:[u8;32],split_sha256:[[u8;32];3],split_fragments:[u64;3],description:Text} => description);
-layout!(PoliciesLayout { calibration:Option<CalibrationLayout>, fragment_interpretation: PolicyLayout, annotation: PolicyLayout, search: PolicyLayout,
-    alignment: PolicyLayout, decision: PolicyLayout, validity_floor: PolicyLayout, mapq_policy: PolicyLayout,
-    base_event_schema: PolicyLayout } => calibration, fragment_interpretation, annotation, search, alignment, decision, validity_floor, mapq_policy, base_event_schema);
 layout!(AdapterLayout { role: EvidenceRole, name: Text, sequence: Text } => name, sequence);
 
 #[derive(Deserialize)]
@@ -270,7 +264,7 @@ struct CatalogEntryLayout {
     library_label: Option<Text>,
     roles: Seq<EvidenceRole>,
     molecule_grouping: super::super::MoleculeGroupingPolicy,
-    policies: PoliciesLayout,
+    end_intervals: FragmentEndIntervals,
     adapter_candidates: Seq<AdapterLayout, AdapterCandidateSummary>,
 }
 impl Heap for CatalogEntryLayout {
@@ -280,7 +274,6 @@ impl Heap for CatalogEntryLayout {
             self.sample_label.heap(),
             self.library_label.heap(),
             self.roles.heap(),
-            self.policies.heap(),
             self.adapter_candidates.heap(),
         ]
         .into_iter()
@@ -300,7 +293,6 @@ struct HeaderLayout<'a> {
     catalog_json: &'a [u8],
     reference_identity: Text,
     contigs: Seq<ContigLayout, ArtifactContig>,
-    mapq_model_identity: Text,
 }
 
 pub(super) fn header(bytes: &[u8]) -> Result<usize> {
@@ -326,7 +318,6 @@ pub(super) fn header(bytes: &[u8]) -> Result<usize> {
         catalog,
         header.reference_identity.heap(),
         header.contigs.heap(),
-        header.mapq_model_identity.heap(),
     ]
     .into_iter()
     .try_fold(0usize, |n, value| {
@@ -341,61 +332,4 @@ pub(super) fn catalog(bytes: &[u8]) -> Result<usize> {
         catalog.heap(),
         btree_bytes::<u64, u64>(catalog.sources.count),
     ))
-}
-
-struct Map<K, V> {
-    bytes: usize,
-    marker: PhantomData<(K, V)>,
-}
-impl<K, V> Heap for Map<K, V> {
-    fn heap(&self) -> usize {
-        self.bytes
-    }
-}
-impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de> for Map<K, V> {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
-        struct Count<K, V>(PhantomData<(K, V)>);
-        impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> Visitor<'de> for Count<K, V> {
-            type Value = Map<K, V>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a map")
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut count = 0usize;
-                while map.next_entry::<K, V>()?.is_some() {
-                    count = count
-                        .checked_add(1)
-                        .ok_or_else(|| A::Error::custom("map count overflow"))?;
-                }
-                let bytes = btree_bytes::<K, V>(count);
-                if bytes == usize::MAX {
-                    return Err(A::Error::custom("map allocation overflow"));
-                }
-                Ok(Map {
-                    bytes,
-                    marker: PhantomData,
-                })
-            }
-        }
-        de.deserialize_map(Count(PhantomData))
-    }
-}
-layout!(ComponentLayout { multi_source_fragments:u64, components:u64, mapq_status:MapqStatusCounts,
-    calibrated_mapq:Map<u8,u64> } => calibrated_mapq);
-layout!(CountsLayout { equal_best_distinct_identity:u64, physical:PhysicalCounts, search:SearchCounts,
-    component_confidence:ComponentLayout, reads_by_role: ReadCounts, molecule_keys: MoleculeKeyCounts, mapq_status: MapqStatusCounts,
-    calibrated_mapq: Map<u8,u64> } => component_confidence, calibrated_mapq);
-layout!(SourceAdapterLayout { source_id:u64,effective_source:Text,candidates:Seq<AdapterLayout,AdapterCandidateSummary> } => effective_source,candidates);
-layout!(MappingLayout { fragments:u64,states:[u64;2],counts:CountsLayout,measurements:MappingMeasurements,
-    policies:Seq<PoliciesLayout,MappingPolicyProvenance>,adapter:Seq<SourceAdapterLayout,SourceAdapterSummary> } => counts,policies,adapter);
-layout!(SummaryLayout { logical_input_identity:[u8;32],total_fragments:u64,artifact_integrity:[u8;32],mapping_states:[u64;2],mapping:MappingLayout } => mapping);
-pub(super) fn summary(bytes: &[u8]) -> Result<usize> {
-    let layout: SummaryLayout = postcard::from_bytes(bytes).map_err(err)?;
-    layout
-        .heap()
-        .checked_mul(2)
-        .ok_or_else(|| err("summary allocation overflow"))
 }

@@ -88,10 +88,6 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             ("reference_id", text_json(&r.reference)),
             ("prefix_requested_pairs", r.requested_pairs.to_string()),
             ("prefix_observed_pairs", r.actual_pairs.to_string()),
-            (
-                "prefix_id_scheme",
-                text_json(crate::input::PREFIX_ID_SCHEME),
-            ),
             ("prefix_id", text_json(&prefix_id)),
             (
                 "input_selection",
@@ -278,8 +274,7 @@ fn write_html(
     writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} paired FASTQ records ({} requested) · {} distinct placements · {} quantified settings.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,r.requested_pairs,r.placements.len(),r.conditions.len())?;
     writeln!(
         w,
-        "<p>Paired FASTQ prefix identifier (<code>{}</code>): <code>{}</code></p>",
-        crate::input::PREFIX_ID_SCHEME,
+        "<p>Paired FASTQ prefix identifier: <code>{}</code></p>",
         crate::runtime::digest::hex_lower(&r.prefix_id)
     )?;
     write!(w,"<h2>End profiles before additional ignore</h2><p>Choose two placements to compare. Values come from the same input pairs. The two profiles can include different mapped fragments.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;

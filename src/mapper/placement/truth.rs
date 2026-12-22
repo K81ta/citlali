@@ -167,7 +167,6 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
 fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
     use crate::fragment_record::SamePhysicalInvariant;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
-    use crate::mapper::mapq::MapqStatus;
     let temp = tempfile::tempdir().unwrap();
     let mut rng = 575u64;
     let genome: Vec<_> = (0..512)
@@ -303,7 +302,6 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                 result,
                 &reference,
                 p.score,
-                MapqStatus::Uncalibrated,
                 mapq_evidence,
                 &mut scratch,
             )
@@ -496,10 +494,6 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 assert_eq!(component.evidence.placement.best_competitor_score, None);
                 assert!(component.evidence.placement.competitor_absent_censored);
             }
-            assert_eq!(
-                component.mapq_status,
-                crate::mapper::mapq::MapqStatus::Uncalibrated
-            );
             let assigned = &component.assignment.pieces[0].raw_intervals;
             let offsets: Vec<_> = selected
                 .assigned_atoms
@@ -529,7 +523,6 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             result,
             &reference,
             policy.score,
-            crate::mapper::mapq::MapqStatus::Uncalibrated,
             mapq_evidence,
             &mut crate::mapper::finalizer::FinalizerScratch::new(),
         )
@@ -539,9 +532,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         // The finite shortlisted mapper may leave some raw bases unexplained.
         assert!(record.component_confidence.iter().all(|component| {
             let placement = &component.evidence.placement;
-            placement.aligned_atoms > 0
-                && placement.aligned_atoms <= placement.physical_atoms
-                && component.mapq_status == crate::mapper::mapq::MapqStatus::Uncalibrated
+            placement.aligned_atoms > 0 && placement.aligned_atoms <= placement.physical_atoms
         }));
         if mode == AnalysisMode::Dna && !paired {
             // Independent finite competitor truth: one source changes, then
@@ -670,7 +661,6 @@ fn primer_annotation_preserves_seed_discovery_scoring_and_traceback() {
     use crate::fragment::{ProvenanceKind, RawProvenanceInterval};
     use crate::mapper::align::BaseEvent;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
-    use crate::mapper::mapq::MapqStatus;
     let temp = tempfile::tempdir().unwrap();
     let mut random = 583u64;
     let genome: Vec<_> = (0..160)
@@ -772,7 +762,6 @@ fn primer_annotation_preserves_seed_discovery_scoring_and_traceback() {
                 result,
                 &reference,
                 policy.score,
-                MapqStatus::Uncalibrated,
                 mapq_evidence,
                 &mut FinalizerScratch::new(),
             )
@@ -834,7 +823,6 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
     use crate::fragment_record::RawObservationKey;
     use crate::input::ReadRole;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
-    use crate::mapper::mapq::MapqStatus;
 
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("genome.fa");
@@ -935,14 +923,12 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         .unwrap()
         .map()
         .unwrap();
-        let mapq_status = MapqStatus::for_mapping_state(result.state());
         let mapq_evidence = result.mapq_evidence;
         let (captured, _) = finalize_fragment(
             evidence,
             result,
             &reference,
             policy.score,
-            mapq_status,
             mapq_evidence,
             &mut FinalizerScratch::new(),
         )
@@ -1056,7 +1042,6 @@ fn periodic_sequence_needs_independent_flanking_support() {
 fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
     use crate::fragment_record::SegmentTransitionKind::{ObservedSplit, UnobservedTransition};
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
-    use crate::mapper::mapq::MapqStatus;
 
     let temp = tempfile::tempdir().unwrap();
     let left = b"CGTAGAATGGTATATTACGACATCGCTACTTATGACGAAG";
@@ -1144,7 +1129,6 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
             result,
             &reference,
             p.score,
-            MapqStatus::Uncalibrated,
             mapq_evidence,
             &mut FinalizerScratch::new(),
         )

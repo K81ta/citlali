@@ -569,14 +569,6 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
 
 fn workflow_status(summary: &WorkflowSummary) -> Result<(), String> {
     let mapping = &summary.mapping_summary;
-    if summary.execution_summary.invocation == "export"
-        && mapping.counts.mapq_status.uncalibrated > 0
-    {
-        status(format_args!(
-            "warning: {} mapped fragments lack a stored error probability; see citlali.json",
-            mapping.counts.mapq_status.uncalibrated
-        ))?;
-    }
     let results = &summary.execution_summary;
     status(format_args!(
         "{} {} complete: {}/{} fragments mapped, workflow time: {:.2} s",

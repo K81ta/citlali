@@ -5,7 +5,6 @@ use crate::fragment_record::{
     CapturedFragmentRecord, FragmentRecord, MoleculeGroupingPolicy, MoleculeKeyDerivability,
     RunSemanticCatalog,
 };
-use crate::mapper::production::MAPQ_POLICY_NAME;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::MemoryBudget;
 use std::path::{Path, PathBuf};
@@ -45,8 +44,8 @@ impl PlacementRecords {
                 self.records.push(record);
                 return Ok(());
             }
-            let meta = ArtifactMetadata::new(catalog, reference, MAPQ_POLICY_NAME, memory)
-                .map_err(|e| e.to_string())?;
+            let meta =
+                ArtifactMetadata::new(catalog, reference, memory).map_err(|e| e.to_string())?;
             let mut out = ArtifactWriter::create(&self.path, &meta, 1024 * 1024, memory)
                 .map_err(|e| e.to_string())?;
             for old in std::mem::take(&mut self.records) {

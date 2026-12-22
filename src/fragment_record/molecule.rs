@@ -429,9 +429,8 @@ mod tests {
     use crate::fragment_record::{
         AllBestInvariant, BaseEvent, BoundaryInvariant, ComponentAssignment,
         ComponentAssignmentPiece, ComponentConfidence, ComponentMapqEvidence, ComponentRawInterval,
-        EditRun, FragmentRelation, MapqEvidence, MapqStatus, RawAtom, RawInterval,
-        RawReferenceInvariant, RawTemplateRead, RepresentativeAlignment, RepresentativeSegment,
-        SegmentTransitionKind,
+        EditRun, FragmentRelation, MapqEvidence, RawAtom, RawInterval, RawReferenceInvariant,
+        RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
     };
 
     fn record(
@@ -528,7 +527,6 @@ mod tests {
                 raw_reference,
                 boundaries,
             }),
-            mapq_status: MapqStatus::Uncalibrated,
             mapq_evidence: None,
             component_confidence: vec![ComponentConfidence {
                 assignment: ComponentAssignment {
@@ -551,7 +549,6 @@ mod tests {
                     changed_alone_competitors: 0,
                     changed_with_others_competitors: 0,
                 },
-                mapq_status: MapqStatus::Uncalibrated,
             }],
         }
     }
@@ -749,7 +746,7 @@ mod tests {
     fn identity_ignores_internal_alignment_confidence_and_topology_but_splits_source() {
         let original = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
         let mut changed = original.clone();
-        changed.mapq_status = MapqStatus::Calibrated(60);
+        changed.mapq_evidence = Some(MapqEvidence::new(0, None));
         changed.representative.as_mut().unwrap().objective_score = 999;
         let common = changed.all_best.as_mut().unwrap();
         common.segment_piece_counts = None;

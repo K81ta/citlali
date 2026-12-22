@@ -12,7 +12,7 @@ use crate::fragment_record::{
 };
 use crate::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
 use crate::mapper::policy::ProductionMappingPolicy;
-use crate::mapper::production::{mapping_policies, runtime_config};
+use crate::mapper::production::runtime_config;
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::output::bam::BamOptions;
 use crate::reference::CanonicalReference;
@@ -174,7 +174,6 @@ pub(super) fn normalize_adapter(
 pub(super) struct OpenedMapping {
     pub reference: CanonicalReference,
     pub indexes: Vec<SearchIndex>,
-    pub production: ProductionMappingPolicy,
     pub runtime: crate::mapper::runtime::RuntimeConfig,
     pub streaming_bytes: usize,
     pub with_indexes: usize,
@@ -217,7 +216,6 @@ pub(super) fn open_mapping(
     Ok(OpenedMapping {
         reference,
         indexes,
-        production,
         runtime,
         streaming_bytes,
         with_indexes: working.with_indexes,
@@ -230,10 +228,10 @@ pub(super) fn make_catalog(
     reference: &CanonicalReference,
     source: &crate::input::IdentifiedInputSource,
     read_group: Option<String>,
-    policies: crate::fragment_record::MappingPolicyProvenance,
+    end_intervals: FragmentEndIntervals,
     adapters: AdapterCandidateSource<'_>,
 ) -> Result<RunSemanticCatalog, String> {
-    let mut entry = SourceCatalogEntry::from_identified_source(source, policies);
+    let mut entry = SourceCatalogEntry::from_identified_source(source, end_intervals);
     entry.read_group = read_group;
     entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
     for role in ReadRole::ALL {
@@ -266,7 +264,6 @@ fn execute_run_inner(
     let OpenedMapping {
         reference,
         indexes,
-        production,
         runtime,
         streaming_bytes,
         without_indexes,
@@ -278,10 +275,10 @@ fn execute_run_inner(
         memory.budget_bytes,
     )?;
     let end_intervals = FragmentEndIntervals {
-        primer: request.primer_length,
-        mbias: request.mbias_length,
-        primer_3p: request.primer_length_3p,
-        mbias_3p: request.mbias_length_3p,
+        trim: request.primer_length,
+        ignore: request.mbias_length,
+        trim_3p: request.primer_length_3p,
+        ignore_3p: request.mbias_length_3p,
     };
     let mut assignment = SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1));
     if let Some(sample) = request.sample {
@@ -291,23 +288,17 @@ fn execute_run_inner(
         assignment = assignment.with_library_label(library);
     }
     let source = InputSource::paired(1, request.r1, request.r2).with_sample_library(assignment);
-    let policies = mapping_policies(
-        request.mode,
-        &request.primer_intervals,
-        production,
-        end_intervals,
-    );
     let catalog = make_catalog(
         request.mode,
         &reference,
         &source,
         request.read_group,
-        policies,
+        end_intervals,
         adapters,
     )?;
     let interpreter = FragmentInterpreter::new_with_source(adapters)
-        .with_primer_lengths(end_intervals.primer.0)
-        .with_trim_lengths_3p(end_intervals.primer_3p.0)
+        .with_primer_lengths(end_intervals.trim.0)
+        .with_trim_lengths_3p(end_intervals.trim_3p.0)
         .with_primer_intervals(&request.primer_intervals);
     publish(
         &request.output,
@@ -319,11 +310,8 @@ fn execute_run_inner(
         |config, spill_tracker| {
             let reference = &reference;
             super::run(
-                super::RunSemantics {
-                    reference,
-                    catalog: &catalog,
-                    end_intervals,
-                },
+                reference,
+                &catalog,
                 config,
                 request.bam,
                 spill_tracker,

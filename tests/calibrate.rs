@@ -233,10 +233,6 @@ fn prefix_identifier_tracks_consumed_mates_fields_and_pair_order() {
             .map(|l| l.split_once('\t').unwrap())
             .collect();
         let id: String = serde_json::from_str(keys["prefix_id"]).unwrap();
-        assert_eq!(
-            keys["prefix_id_scheme"],
-            "\"citlali-paired-prefix-v1-sha256\""
-        );
         assert_eq!(keys["prefix_requested_pairs"], limit);
         assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
         let html = fs::read_to_string(out.join("calibrate.html")).unwrap();
@@ -252,7 +248,7 @@ fn prefix_identifier_tracks_consumed_mates_fields_and_pair_order() {
     assert_eq!(
         expected,
         (
-            "93a014d5686c388e905acd8e08ba0dc5a3141debdae65afc3ed8cedd55c2cf21".to_owned(),
+            "e598809b460edbabaad9ee8a0dbe945188b2ea48c97d66dd3a6904171255c67a".to_owned(),
             2
         ),
     );

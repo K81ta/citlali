@@ -346,7 +346,7 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
         cli::assert_success(&cmd.output().unwrap());
         let report = read_report(&out, "run");
         let mapping = &report["mapping_summary"];
-        let candidates = mapping["adapter"][0]["candidates"].as_array().unwrap();
+        let candidates = mapping["adapter_candidates"].as_array().unwrap();
         assert!(candidates
             .iter()
             .any(|row| row["role"] == "r1" && row["name"] == "user"));
@@ -450,7 +450,6 @@ fn write_pair(paths: [&Path; 2], reads: [&[u8]; 2]) -> [Vec<u8>; 2] {
 fn read_report(output: &Path, invocation: &str) -> serde_json::Value {
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
-    assert_eq!(report["format_version"], 1);
     assert_eq!(report["execution_summary"]["invocation"], invocation);
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
     assert!(html.contains(&format!("<td>{invocation}</td>")));

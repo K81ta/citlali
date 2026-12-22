@@ -10,10 +10,9 @@ use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
 };
 use crate::fragment_record::{
-    AnalysisMode, CapturedFragmentRecord, FragmentEndIntervals, FragmentRecord, MappingSummary,
-    MappingTally, MoleculeKeyDerivability, RunSemanticCatalog,
+    AnalysisMode, CapturedFragmentRecord, FragmentRecord, MappingSummary, MappingTally,
+    MoleculeKeyDerivability, RunSemanticCatalog,
 };
-use crate::mapper::production::MAPQ_POLICY_NAME;
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
 use crate::molecule::MoleculeConsumer;
@@ -38,9 +37,7 @@ pub struct WorkflowOutputConfig {
     pub save_fragments: bool,
 }
 
-pub use crate::report::{
-    ExecutionReport, MappingReport, SampleLibraryReport, WorkflowSummary, REPORT_FORMAT_VERSION,
-};
+pub use crate::report::{ExecutionReport, MappingReport, SampleLibraryReport, WorkflowSummary};
 
 fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputConfig {
     BamOutputConfig {
@@ -114,7 +111,6 @@ fn make_consumers<'a>(
     options: BamOptions,
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
-    end_intervals: Option<FragmentEndIntervals>,
 ) -> Result<DownstreamConsumers<'a>, String> {
     if catalog.sources().len() != 1 {
         return Err("one run requires exactly one input source and library".to_owned());
@@ -145,12 +141,7 @@ fn make_consumers<'a>(
     };
     let meth = if meth {
         let coverage = coverage_config(config, catalog);
-        let intervals = match end_intervals {
-            Some(intervals) => intervals,
-            None => {
-                FragmentEndIntervals::from_annotation(&catalog.sources()[0].policies.annotation)?
-            }
-        };
+        let intervals = catalog.sources()[0].end_intervals;
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
@@ -345,7 +336,6 @@ fn finalize(
         cpu_time_ms: None,
     };
     Ok(WorkflowSummary {
-        format_version: REPORT_FORMAT_VERSION,
         mode: if mapping_summary.methylation_directionality.is_some() {
             "meth"
         } else {
@@ -389,9 +379,8 @@ impl MappingReport {
             equal_best_distinct_identity: summary.counts.equal_best_distinct_identity,
             unmapped: summary.states[1],
             counts: summary.counts,
-            measurements: summary.measurements,
-            policies: summary.policies,
-            adapter: summary.adapter,
+            end_intervals: source.end_intervals,
+            adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {
                 sample_id: source.sample_id,
                 sample_label: source.sample_label.clone(),
@@ -402,14 +391,9 @@ impl MappingReport {
     }
 }
 
-struct RunSemantics<'a> {
-    reference: &'a CanonicalReference,
-    catalog: &'a RunSemanticCatalog,
-    end_intervals: FragmentEndIntervals,
-}
-
 fn run(
-    semantics: RunSemantics<'_>,
+    reference: &CanonicalReference,
+    catalog: &RunSemanticCatalog,
     config: &WorkflowOutputConfig,
     options: BamOptions,
     spill_tracker: &SpillDiskTracker,
@@ -419,42 +403,26 @@ fn run(
     ) -> Result<RuntimeStats, String>,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
-    let RunSemantics {
-        reference,
-        catalog,
-        end_intervals,
-    } = semantics;
     let memory = MemoryBudget::new(streaming_bytes).map_err(|error| error.to_string())?;
     let path = config
         .save_fragments
         .then(|| config.root.join(format!("mapping.{EXTENSION}")));
-    let mut downstream = make_consumers(
-        reference,
-        catalog,
-        config,
-        options,
-        &memory,
-        spill_tracker,
-        Some(end_intervals),
-    )?;
+    let mut downstream =
+        make_consumers(reference, catalog, config, options, &memory, spill_tracker)?;
     // Both routes stream records directly to consumers. The archive, when
     // requested, accounts for the same input and mapping statistics itself.
-    let (mapping, _summary_credit, stats) = if let Some(path) = &path {
-        let metadata = ArtifactMetadata::new(catalog, reference, MAPQ_POLICY_NAME, &memory)?;
+    let (mapping, stats) = if let Some(path) = &path {
+        let metadata = ArtifactMetadata::new(catalog, reference, &memory)?;
         let mut writer = ArtifactWriter::create(path, &metadata, 1024 * 1024, &memory)?;
         drop(metadata);
         let stats = map(&mut |record| {
             let derivability = writer.push_captured(&record)?;
             downstream.push(record.as_record(), derivability)
         })?;
-        let (summary, credit) = writer.complete()?;
-        (
-            MappingReport::from_artifact(catalog, summary),
-            credit,
-            stats,
-        )
+        let summary = writer.complete()?;
+        (MappingReport::from_artifact(catalog, summary), stats)
     } else {
-        let mut tally = MappingTally::new(&memory);
+        let mut tally = MappingTally::new();
         let stats = map(&mut |record| {
             let record = record.as_record();
             let derivability = tally
@@ -462,12 +430,8 @@ fn run(
                 .map_err(|error| error.to_string())?;
             downstream.push(record, derivability)
         })?;
-        let (input, summary, credit) = tally.finish(catalog).map_err(|error| error.to_string())?;
-        (
-            MappingReport::new(catalog, input, summary, None),
-            credit,
-            stats,
-        )
+        let (input, summary) = tally.finish();
+        (MappingReport::new(catalog, input, summary, None), stats)
     };
     // The mapping job owned the search indexes and joined its workers.
     memory.grow_to(config.memory_bytes);
@@ -497,19 +461,12 @@ pub fn export(
         .reserve_now(reader.metadata().catalog.owned_bytes())
         .map_err(|error| error.to_string())?;
     let catalog = reader.metadata().catalog.clone();
-    let mut downstream = make_consumers(
-        reference,
-        &catalog,
-        config,
-        options,
-        &memory,
-        spill_tracker,
-        None,
-    )?;
+    let mut downstream =
+        make_consumers(reference, &catalog, config, options, &memory, spill_tracker)?;
     while let Some((record, derivability)) = reader.next_record_with_molecule_key()? {
         downstream.push(&record, derivability)?;
     }
-    let (summary, _summary_credit) = reader.into_summary().expect("verified end of artifact");
+    let summary = reader.into_summary().expect("verified end of artifact");
     finalize(
         None,
         Some(artifact.to_owned()),

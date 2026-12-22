@@ -1,17 +1,13 @@
-//! Source catalog and stable semantic identities.
-//!
+//! Run metadata stored with the fragment records.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::AnalysisMode;
 use crate::input::{IdentifiedInputSource, ReadRole};
-
-pub type SemanticDigest = [u8; 32];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticError(String);
@@ -28,15 +24,7 @@ pub(super) fn invalid(message: impl Into<String>) -> SemanticError {
     SemanticError(message.into())
 }
 
-fn digest(domain: &[u8], bytes: &[u8]) -> SemanticDigest {
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-    hasher.finalize().into()
-}
-
-use super::policy::MappingPolicyProvenance;
+use super::ends::FragmentEndIntervals;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +56,7 @@ pub struct SourceCatalogEntry {
     pub library_label: Option<String>,
     pub roles: Vec<EvidenceRole>,
     pub molecule_grouping: super::MoleculeGroupingPolicy,
-    pub policies: MappingPolicyProvenance,
+    pub end_intervals: FragmentEndIntervals,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
 }
 
@@ -83,7 +71,7 @@ pub struct AdapterCandidateSummary {
 impl SourceCatalogEntry {
     pub fn from_identified_source(
         source: &IdentifiedInputSource,
-        policies: MappingPolicyProvenance,
+        end_intervals: FragmentEndIntervals,
     ) -> Self {
         let input = source.input_source();
         let mut roles = vec![EvidenceRole::R1];
@@ -99,7 +87,7 @@ impl SourceCatalogEntry {
             library_label: source.assignment().library_label().map(str::to_owned),
             roles,
             molecule_grouping: super::MoleculeGroupingPolicy::None,
-            policies,
+            end_intervals,
             adapter_candidates: Vec::new(),
         }
     }
@@ -117,7 +105,6 @@ struct CatalogData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSemanticCatalog {
     data: CatalogData,
-    digest: SemanticDigest,
 }
 
 impl RunSemanticCatalog {
@@ -152,7 +139,6 @@ impl RunSemanticCatalog {
                     return Err(invalid("one library id maps to multiple sample ids"));
                 }
             }
-            source.policies.validate()?;
             for (kind, label) in [
                 ("read group", source.read_group.as_deref()),
                 ("sample", source.sample_label.as_deref()),
@@ -188,13 +174,7 @@ impl RunSemanticCatalog {
                 }
             }
         }
-        let bytes = serde_json::to_vec(&data).map_err(|error| invalid(error.to_string()))?;
-        let digest = digest(b"citlali-semantic-catalog\0", &bytes);
-        Ok(Self { data, digest })
-    }
-
-    pub const fn digest(&self) -> SemanticDigest {
-        self.digest
+        Ok(Self { data })
     }
 
     pub const fn analysis_mode(&self) -> AnalysisMode {
@@ -241,22 +221,6 @@ impl RunSemanticCatalog {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<EvidenceRole>()),
             );
-            let policies = &source.policies;
-            if let Some(calibration) = &policies.calibration {
-                bytes = bytes.saturating_add(calibration.description.capacity());
-            }
-            for policy in [
-                &policies.fragment_interpretation,
-                &policies.annotation,
-                &policies.search,
-                &policies.alignment,
-                &policies.decision,
-                &policies.validity_floor,
-                &policies.mapq_policy,
-                &policies.base_event_schema,
-            ] {
-                bytes = bytes.saturating_add(policy.name.capacity());
-            }
             bytes = bytes.saturating_add(
                 source
                     .adapter_candidates

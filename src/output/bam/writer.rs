@@ -49,8 +49,7 @@ const CHEMISTRY_TAG: Tag = Tag::new(b'Z', b'Y');
 const PROVENANCE_TAG: Tag = Tag::new(b'Z', b'P');
 const DUPLICATE_STATE_TAG: Tag = Tag::new(b'Z', b'D');
 const MOLECULAR_OBSERVATION_TAG: Tag = Tag::new(b'Z', b'M');
-const MAPQ_STATE_TAG: Tag = Tag::new(b'Z', b'Q');
-const COMPONENT_CONFIDENCE_TAG: Tag = Tag::new(b'Z', b'K');
+const COMPONENT_TAG: Tag = Tag::new(b'Z', b'K');
 const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
 
 const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
@@ -492,15 +491,10 @@ fn projected_data(
         EQUAL_BEST_TAG,
         SamValue::from(i32::from(projected.equal_best)),
     ));
-    fields.push((MAPQ_STATE_TAG, SamValue::from(projected.mapq_state.tag())));
-    if let Some(component_confidence) = projected.component_confidence {
+    if projected.multi_source {
         fields.push((
-            COMPONENT_CONFIDENCE_TAG,
-            SamValue::from(format!(
-                "component={};state={}",
-                record.segment_rank,
-                component_confidence.tag()
-            )),
+            COMPONENT_TAG,
+            SamValue::from(format!("component={}", record.segment_rank)),
         ));
     }
     Ok(fields.into_iter().collect())

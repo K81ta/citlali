@@ -10,10 +10,9 @@ use crate::fragment::{
 };
 use crate::fragment_record::{
     BaseEvent, CapturedFragmentRecord, ChemistryComparison, EditRun, FragmentRecord,
-    FragmentRelation, GenomicOrientation, MappingState, MapqEvidence, MapqStatus,
-    ObservationAnnotation, PhysicalFragmentFacts, PhysicalResolution, RawAtom, RawInterval,
-    RawObservationKey, RawTemplateRead, RepresentativeAlignment, RepresentativeSegment,
-    SegmentTransitionKind,
+    FragmentRelation, GenomicOrientation, MappingState, MapqEvidence, ObservationAnnotation,
+    PhysicalFragmentFacts, PhysicalResolution, RawAtom, RawInterval, RawObservationKey,
+    RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
 };
 use crate::input::{ReadRole, ReadView};
 use crate::mapper::align::{
@@ -391,7 +390,6 @@ pub(crate) fn finalize_fragment(
     proof: MappingResult,
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
-    mapq_status: MapqStatus,
     mapq_evidence: Option<MapqEvidence>,
     scratch: &mut FinalizerScratch,
 ) -> Result<(CapturedFragmentRecord, Option<MemoryAccount>), MapperError> {
@@ -417,7 +415,6 @@ pub(crate) fn finalize_fragment(
             search,
             representative: None,
             all_best: None,
-            mapq_status,
             mapq_evidence,
             component_confidence: Vec::new(),
         };
@@ -479,7 +476,6 @@ pub(crate) fn finalize_fragment(
         search,
         representative: Some(representative),
         all_best: Some(all_best),
-        mapq_status,
         mapq_evidence,
         component_confidence,
     };

@@ -5,7 +5,6 @@ use crate::fragment::{FragmentEvidenceView, RawProvenanceInterval};
 use crate::fragment_record::ObservationAnnotation;
 use crate::input::FragmentView;
 use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
-use crate::mapper::mapq::MapqStatus;
 use crate::mapper::placement::{
     admit_candidate_discovery, discover_candidate_windows_admitted, CandidateWindows, Mapper,
 };
@@ -251,7 +250,6 @@ fn map_fragment(
 
     let placement = mapper.map()?;
     drop(mapper);
-    let mapq_status = MapqStatus::for_mapping_state(placement.state());
     let mapq_evidence = placement.mapq_evidence;
     let record_bytes = record_memory_upper_bound(evidence)?;
     let record_memory = memory
@@ -272,7 +270,6 @@ fn map_fragment(
         placement,
         context.reference,
         policy,
-        mapq_status,
         mapq_evidence,
         scratch,
     );
