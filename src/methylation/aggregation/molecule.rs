@@ -21,7 +21,7 @@ use crate::runtime::external_sort::{
 use crate::runtime::memory::MemoryBudget;
 
 use super::call_records::{CallRecords, GroupCalls, Item, Locus};
-use super::coverage::{CoverageWriter, CytosineStats};
+use super::coverage::{CoverageWriter, TableStats};
 use super::mbias::{MbiasAccumulator, MbiasData};
 use super::pat::{PatOutput, PatStats};
 use super::{BismarkCoverageConfig, MethylationSiteKey};
@@ -217,7 +217,8 @@ pub struct MolecularMethylationMetrics {
     pub trace_path: Option<std::path::PathBuf>,
     pub coverage_sha256: Option<[u8; 32]>,
     pub(crate) pat: Option<PatStats>,
-    pub(crate) cytosines: Option<CytosineStats>,
+    pub(crate) cytosines: Option<TableStats>,
+    pub(crate) cpg_report: Option<TableStats>,
     pub mbias: Option<MbiasData>,
 }
 
@@ -1269,6 +1270,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.metrics.molecule_site_calls = calls;
         self.metrics.coverage_sha256 = coverage_stats.digest;
         self.metrics.cytosines = coverage_stats.cytosines;
+        self.metrics.cpg_report = coverage_stats.cpg_report;
         self.metrics.path = coverage.write_coverage.then_some(coverage.path);
         self.metrics.trace_path = coverage.trace_path;
         self.metrics.no_calls = no_calls;

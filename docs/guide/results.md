@@ -12,10 +12,11 @@ Start with the HTML report for the sample, the BAM for individual alignments, an
 | `methylation.cov.gz` | Molecular CpG coverage when selected for WGBS |
 | `methylation.pat.gz` and `methylation.pat.gz.csi` | Molecular CpG patterns and Tabix index, when `pat` is selected |
 | `methylation.cytosines.tsv.gz` | Stranded CG/CHG/CHH sites, when `cytosines` is selected |
+| `methylation.CpG_report.txt.gz` | Every reference CpG on both strands in Bismark's cytosine report layout, when `cpg-report` is selected |
 | `citlali.json` | Machine-readable mapping and invocation summaries |
 | `citlali.html` | Self-contained browser report |
 
-Without an explicit selection, DNA writes indexed BAM and methylation writes indexed BAM and CpG coverage. Use `-e` / `--emit` to select exactly which analysis products to write. DNA workflows accept only `bam`. For example, `-e coverage,pat` writes only CpG coverage and [indexed molecular patterns](../reference/methylation.md#optional-molecular-cpg-patterns), in addition to the reports and any saved run artifact. `-e cytosines` writes the [stranded site table](../reference/methylation.md#optional-stranded-cytosine-table) without a separate coverage file.
+Without an explicit selection, DNA writes indexed BAM and methylation writes indexed BAM and CpG coverage. Use `-e` / `--emit` to select exactly which analysis products to write. DNA workflows accept only `bam`. For example, `-e coverage,pat` writes only CpG coverage and [indexed molecular patterns](../reference/methylation.md#optional-molecular-cpg-patterns), in addition to the reports and any saved run artifact. `-e cytosines` writes the [stranded site table](../reference/methylation.md#optional-stranded-cytosine-table) without a separate coverage file, and `-e cpg-report` writes the [genome-wide CpG report](../reference/methylation.md#optional-genome-wide-cpg-report).
 
 Methylation reports include M-bias by default whenever methylation is quantified. Use `--no-mbias` to omit the profiles without changing the calls. A BAM-only selection does not run methylation quantification.
 

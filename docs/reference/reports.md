@@ -129,6 +129,8 @@ When `pat` is selected, `execution_summary.pat` records the pattern and index pa
 
 When `cytosines` is selected, `execution_summary.cytosines` gives the stranded site table path, SHA-256 digest, and number of callable sites. This optional field is absent otherwise.
 
+When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fields for the genome-wide CpG report. Its `sites` counts all rows, including uncovered CpGs.
+
 ### `mbias`
 
 The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains two cycle maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.

@@ -13,6 +13,7 @@ use crate::methylation::CytosineContext;
 
 pub(crate) mod call_records;
 mod coverage;
+mod cpg_report;
 mod mbias;
 mod molecule;
 mod pat;
@@ -86,6 +87,7 @@ pub struct BismarkCoverageConfig {
     pub(crate) calibration_calls: Option<PathBuf>,
     pub(crate) pat_root: Option<PathBuf>,
     pub(crate) cytosine_path: Option<PathBuf>,
+    pub(crate) cpg_report_path: Option<PathBuf>,
     pub mbias_report: bool,
     pub target: CoverageTarget,
     pub contexts: CoverageContextPolicy,
@@ -102,6 +104,7 @@ impl BismarkCoverageConfig {
             calibration_calls: None,
             pat_root: None,
             cytosine_path: None,
+            cpg_report_path: None,
             mbias_report: false,
             target,
             contexts: CoverageContextPolicy::default(),

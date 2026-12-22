@@ -1614,6 +1614,61 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
         fs::read(replay.join("methylation.cytosines.tsv.gz")).unwrap()
     );
     assert!(!replay.join("methylation.cov.gz").exists());
+    let genome_wide = work.path().join("genome-wide");
+    cli::assert_success(&export(
+        &reference,
+        &artifact,
+        &genome_wide,
+        &["--emit", "cpg-report"],
+    ));
+    let called: BTreeMap<_, _> = text
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .filter(|x| x[3] == "CG")
+        .map(|x| {
+            (
+                x[1].parse::<usize>().unwrap(),
+                format!("{}\t{}", x[4], x[5]),
+            )
+        })
+        .collect();
+    let mut expected = String::new();
+    let mut rows = 0;
+    for start in 0..sequence.len() - 1 {
+        // Bismark omits a cytosine without a complete trinucleotide.
+        if &sequence[start..start + 2] != "CG" || start + 2 == sequence.len() {
+            continue;
+        }
+        let third = &sequence[start + 2..start + 3];
+        let counts = |position| called.get(&position).map_or("0\t0", String::as_str);
+        expected += &format!(
+            "chr1\t{}\t+\t{}\tCG\tCG{third}\n",
+            start + 1,
+            counts(start + 1)
+        );
+        rows += 1;
+        if start > 0 {
+            let third = reverse_complement(&sequence.as_bytes()[start - 1..start]);
+            let third = std::str::from_utf8(&third).unwrap();
+            expected += &format!(
+                "chr1\t{}\t-\t{}\tCG\tCG{third}\n",
+                start + 2,
+                counts(start + 2)
+            );
+            rows += 1;
+        }
+    }
+    assert!(!called.is_empty() && called.len() < rows);
+    let cpg_report = genome_wide.join("methylation.CpG_report.txt.gz");
+    let mut found = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(&cpg_report).unwrap())
+        .read_to_string(&mut found)
+        .unwrap();
+    assert_eq!(found, expected);
+    let genome_report = read_report(&genome_wide, "export");
+    let summary = &genome_report["execution_summary"]["cpg_report"];
+    assert_eq!(summary["path"], cpg_report.to_str().unwrap());
+    assert_eq!(summary["sites"], rows);
     let replay_report = read_report(&replay, "export");
     assert!(replay_report["execution_summary"]["coverage"].is_null());
     assert!(replay_report["execution_summary"]["coverage_sha256"].is_null());
