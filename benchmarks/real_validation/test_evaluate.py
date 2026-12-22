@@ -2,10 +2,13 @@ import gzip
 import json
 import random
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import endpoints
 import evaluate
 import hairpin_proxy
 
@@ -372,13 +375,231 @@ class Hairpin(Files):
             hairpin_proxy.score(truth, self.write('pair.sam', sam('x', 99), sam('x', 147)))
 
 
+ADAPTERS = 'AGATCGGAAGAGCACACGTCTGAAC', 'AGATCGGAAGAGCGTCGTGTAGGGA'
+
+
+def mates(fragment, length, adapters=ADAPTERS):
+    """R1 and R2 of a fragment. A read that passes its end continues into the adapter."""
+    return tuple((strand + adapter + 'A' * length)[:length]
+                 for strand, adapter in zip((fragment, revcomp(fragment)), adapters))
+
+
+class Endpoints(Files):
+    def setUp(self):
+        super().setUp()
+        rng = random.Random(3)
+        self.genome = ''.join(rng.choice('ACGT') for _ in range(400))
+
+    def classify(self, size, length=50, adapters=(None, None), **options):
+        return endpoints.classify(*mates(self.genome[:size], length), adapters, **options)
+
+    def test_mate_overlap(self):
+        for size in (20, 35, 49, 50):
+            with self.subTest(size):
+                self.assertEqual(self.classify(size), ('true_3p_endpoint', 'overlap', size))
+        for size, evidence in ((51, 'overlap_of_longer_fragment'), (80, 'overlap_of_longer_fragment'),
+                               (81, 'no_overlap_or_adapter'), (300, 'no_overlap_or_adapter')):
+            with self.subTest(size):
+                self.assertEqual(self.classify(size), ('non_read_through', evidence, None))
+
+    def test_bisulfite_reads_overlap_without_a_conversion_rule(self):
+        converted = self.genome[:40].replace('C', 'T')
+        self.assertEqual(endpoints.classify(*mates(converted, 50)), ('true_3p_endpoint', 'overlap', 40))
+
+    def test_mates_of_unequal_length(self):
+        r1, r2 = mates(self.genome[:70], 100)
+        self.assertEqual(endpoints.classify(r1, r2[:40]), ('true_3p_endpoint', 'overlap', 70))
+        self.assertEqual(endpoints.classify(r1[:60], r2[:40]).kind, 'non_read_through')
+
+    def test_adapter_read_through(self):
+        self.assertEqual(self.classify(30, adapters=ADAPTERS), ('true_3p_endpoint', 'overlap_and_adapter', 30))
+        # Too short for the overlap rule: only the adapter shows the end.
+        self.assertEqual(self.classify(12), ('non_read_through', 'no_overlap_or_adapter', None))
+        self.assertEqual(self.classify(12, adapters=ADAPTERS), ('true_3p_endpoint', 'adapter', 12))
+        self.assertEqual(self.classify(12, adapters=(ADAPTERS[0], None)), ('true_3p_endpoint', 'adapter', 12))
+        # A tail below min_adapter cannot be checked and does not contradict the overlap.
+        self.assertEqual(self.classify(45, adapters=ADAPTERS), ('true_3p_endpoint', 'overlap', 45))
+        self.assertEqual(self.classify(300, adapters=ADAPTERS).kind, 'non_read_through')
+
+    def test_ambiguous_evidence(self):
+        r1, r2 = mates(self.genome[:30], 50)
+        other = mates(self.genome[200:230], 50)[1]
+        third = mates(self.genome[:20], 50)[1]
+        wrong = 'CTGTCTCTTATACACATCT'
+        for evidence, arguments in (
+                ('overlap_adapter_conflict', (r1, r2, (wrong, wrong))),
+                ('overlap_adapter_conflict', (r1, other, (ADAPTERS[0], None))),
+                ('adapters_disagree', (r1, third, ADAPTERS)),
+                ('no_insert', (*mates('', 50), ADAPTERS)),
+                ('several_overlaps', ('AC' * 25, 'GT' * 25)),
+                ('too_few_bases', (r1[:15], r2)),
+                ('too_few_bases', (r1[:15] + 'N' * 35, r2))):
+            with self.subTest(evidence):
+                self.assertEqual(endpoints.classify(*arguments), ('ambiguous', evidence, None))
+
+    def test_mismatches_and_n(self):
+        r1, r2 = mates(self.genome[:40], 50)
+        swap = str.maketrans('ACGT', 'CATG')
+        for changed, kind in ((4, 'true_3p_endpoint'), (5, 'non_read_through')):
+            self.assertEqual(endpoints.classify(r1[:changed].translate(swap) + r1[changed:], r2).kind, kind)
+        self.assertEqual(endpoints.classify('N' * 10 + r1[10:], r2).length, 40)
+
+    def library(self):
+        """end: 60 bp read by 2 x 100, long: 300 bp, repeat: ambiguous, lost: 60 bp and absent from the BAM."""
+        pairs = {'end': mates(self.genome[:60], 100), 'long': mates(self.genome[:300], 100),
+                 'repeat': ('AC' * 50, 'GT' * 50), 'lost': mates(self.genome[100:160], 100)}
+        return [self.fastq(f'raw{m + 1}.fq', [(f'{n}/{m + 1}', reads[m], 'I') for n, reads in pairs.items()])
+                for m in (0, 1)]
+
+    def test_report(self):
+        raw = self.library()
+        tag = 'SA:Z:chr2,5,+,40H60M,40,0;'
+        test = self.write(
+            't.sam', sam('end', 99, cigar='60M40S'), sam('end', 147, cigar='30S70M'),
+            sam('long', 99, 101, 40, '50M50S', tag), sam('long', 2147, 5, 40, '40H60M', contig='chr2'),
+            sam('long', 147, cigar='100M'), sam('repeat', 77, 0, 0, '*'), sam('repeat', 141, 0, 0, '*'))
+        base = self.write('b.sam', sam('end', 99, cigar='60M'), sam('long', 147, cigar='100M'))
+        report = evaluate.endpoints_report([test], [base], adapters=ADAPTERS, input_fastq=raw)
+        strata = report['strata']
+        self.assertEqual({kind: value['pairs'] for kind, value in strata.items()},
+                         {'true_3p_endpoint': 2, 'non_read_through': 1, 'ambiguous': 1})
+        end, longer = strata['true_3p_endpoint'], strata['non_read_through']
+        self.assertEqual(end['evidence'], {'overlap_and_adapter': 2})
+        self.assertEqual(end['reads'], {'soft_clipped': 2, 'missing_from_output': 2})
+        self.assertEqual((end['gained'], end['both_mapped']),
+                         ({'soft_clipped': 1}, {'full_length->soft_clipped': 1}))
+        # R2 is on the reverse strand: 30S70M leaves out its last 30 bases and aligns 10 adapter bases.
+        self.assertEqual(end['fragment_end']['test'], {
+            'assessed_reads': 2, 'not_assessed_trimmed_reads': 0, 'last_insert_base_aligned': 2,
+            'insert_bases': {'aligned': 120, 'inserted': 0, 'clipped': 0},
+            'beyond_end_bases': {'aligned': 10, 'inserted': 0, 'clipped': 70}})
+        self.assertEqual(end['fragment_end']['baseline']['not_assessed_trimmed_reads'], 1)
+        self.assertEqual(longer['reads'], {'split': 1, 'full_length': 1})
+        # The two pieces share offsets 40-49, which count once.
+        self.assertEqual(longer['bases']['split'], {'aligned': 100, 'inserted': 0, 'clipped': 0})
+        self.assertEqual(strata['ambiguous']['reads'], {'unmapped_by_mapper': 2})
+        self.assertEqual((report['all']['denominator_source'], report['all']['denominator_reads']),
+                         ('input_fastq_cohort', 8))
+        for kind in {kind for value in strata.values() for kind in value['reads']}:
+            self.assertEqual(sum(value['reads'].get(kind, 0) for value in strata.values()), report['all']['reads'][kind])
+        self.assertEqual(sum(value['denominator_reads'] for value in strata.values()), 8)
+        self.assertNotIn('subset_caveat', report)
+
+    def test_without_adapter_or_baseline(self):
+        raw = self.library()
+        report = evaluate.endpoints_report([self.write('t.sam', sam('end', 99))], input_fastq=raw)
+        self.assertIn('below 20 bases', report['subset_caveat'])
+        self.assertEqual(report['strata']['true_3p_endpoint']['evidence'], {'overlap': 2})
+        self.assertNotIn('gained', report['all'])
+        self.assertNotIn('baseline', report['strata']['true_3p_endpoint']['fragment_end'])
+
+    def test_input_errors(self):
+        test = [self.write('t.sam', sam('a'))]
+        a, b = (self.fastq(f'{n}.fq', [(n, 'ACGT', 'I')]) for n in 'ab')
+        more = self.fastq('more.fq', [(n, 'ACGT', 'I') for n in 'ab'])
+        for message, options in (('same order', {'input_fastq': [a, b]}), ('same order', {'input_fastq': [a, more]}),
+                                 ('R2 file for every', {'input_fastq': [a]}),
+                                 ('at least 12', {'input_fastq': [a, a], 'adapters': ('ACGT', None)})):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                evaluate.endpoints_report(test, **options)
+
+
+class Dna(Files):
+    def raw(self, *names):
+        return [self.fastq(f'raw{m}.fq', [(f'{n}/{m}', 'ACGT', 'I') for n in names]) for m in (1, 2)]
+
+    def report(self, names, citlali, baseline, **options):
+        return evaluate.dna_report('short_fragment_dna', self.write('c.sam', *citlali), self.write('b.sam', *baseline),
+                                   'Bowtie 2', input_fastq=self.raw(*names), **options)
+
+    def test_categories_and_accounting(self):
+        names = ('proper', 'apart', 'single', 'none', 'cut', 'gone')
+        cut = [self.fastq(f'cut{m}.fq', [(n, 'ACGT', 'I') for n in names if n != 'cut']) for m in (1, 2)]
+        citlali = [sam('proper', 99, 101, 60, '50M'), sam('proper', 147, 201, 45, '10S40M'),
+                   sam('apart', 65, 101, 5, '30M20S', 'SA:Z:chr2,5,+,30S20M,40,0;'),
+                   sam('apart', 2113, 5, 40, '30H20M', contig='chr2'), sam('apart', 129, 9001, 0),
+                   sam('single', 73, 101, 255), sam('single', 133, 0, 0, '*'),
+                   sam('none', 77, 0, 0, '*'), sam('none', 141, 0, 0, '*')]
+        report = self.report(names, citlali, [sam('proper', 99), sam('proper', 147, 201)], trimmed_fastq=cut)
+        ours, theirs = report['tools']['citlali'], report['tools']['baseline']
+        self.assertEqual((report['denominator_pairs'], report['denominator_reads']), (6, 12))
+        self.assertEqual(ours['reads'], {'full_length': 3, 'soft_clipped': 1, 'split': 1, 'unmapped_by_mapper': 3,
+                                         'missing_from_output': 2, 'removed_by_preprocessing': 2})
+        self.assertEqual(ours['pairs'], {'properly_paired': 1, 'discordant': 1, 'single_mate_mapped': 1,
+                                         'neither_mapped': 3})
+        self.assertEqual({k: n for k, n in ours['mapq'].items() if n},
+                         {'0': 1, '1-9': 1, '40-49': 1, '60-254': 1, 'unavailable': 1})
+        self.assertEqual((ours['insert_size']['pairs'], ours['insert_size']['quantiles']['p50']), (1, 140))
+        self.assertEqual((theirs['name'], theirs['insert_size']['quantiles']['p50']), ('Bowtie 2', 150))
+        self.assertEqual((theirs['reads']['missing_from_output'], theirs['reads']['removed_by_preprocessing']), (8, 2))
+        for tool in (ours, theirs):
+            self.assertEqual((sum(tool['reads'].values()), sum(tool['pairs'].values())), (12, 6))
+        self.assertEqual(sum(report['agreement']['reads'].values()), 12)
+        self.assertEqual(report['agreement']['other_tool_status'], {'only_citlali': {'missing_from_output': 3}})
+        self.assertEqual(report['agreement']['pairs_baseline_to_citlali'], {
+            'neither_mapped->discordant': 1, 'neither_mapped->neither_mapped': 3,
+            'neither_mapped->single_mate_mapped': 1, 'properly_paired->properly_paired': 1})
+        self.assertIn('Neither is ground truth', report['use'])
+
+    def test_quantiles(self):
+        sizes = evaluate.Counter(range(1, 101))
+        self.assertEqual(evaluate.quantiles(sizes), {f'p{q}': q for q in evaluate.QUANTILES})
+        self.assertEqual(set(evaluate.quantiles(evaluate.Counter([167] * 3)).values()), {167})
+        self.assertEqual(evaluate.quantiles(evaluate.Counter()), {})
+
+    def test_agreement(self):
+        tag = 'SA:Z:chr2,5,+,30S20M,40,0;'
+        plain = [sam('x', 99)]
+        for expected, ours, theirs in (
+                ('same_span', [sam('x', 99, 106)], plain),
+                ('different_locus', [sam('x', 99, 107)], plain),
+                ('same_position_other_span', [sam('x', 99, 121, 40, '20S30M')], plain),
+                ('same_position_other_span', [sam('x', 99, 101, 40, '25M20D25M')], plain),
+                ('only_another_piece_agrees', [sam('x', 99, 101, 40, '30M20S', tag),
+                                               sam('x', 2147, 5, 40, '30H20M', contig='chr2')],
+                 [sam('x', 99, 5, 40, '30S20M', contig='chr2')]),
+                ('opposite_strand', [sam('x', 83)], plain),
+                ('different_locus', [sam('x', 83, 9001)], plain),
+                ('different_locus', [sam('x', 99, contig='chr2')], plain),
+                ('only_citlali', plain, [sam('x', 77, 0, 0, '*')]),
+                ('only_baseline', [], plain),
+                ('neither', [], [])):
+            with self.subTest(expected):
+                reads = self.report(['x'], ours, theirs)['agreement']['reads']
+                self.assertEqual({k: n for k, n in reads.items() if n and k != 'neither'},
+                                 {} if expected == 'neither' else {expected: 1})
+                self.assertEqual(sum(reads.values()), 2)
+
+    def test_mapq_of_disagreements(self):
+        report = self.report(['x'], [sam('x', 99, 101, 60), sam('x', 147, 201, 0)],
+                             [sam('x', 99, 9001, 1), sam('x', 147, 9101, 42)])
+        self.assertEqual(report['agreement']['reads_with_mapq_at_least_20'],
+                         {'different_locus': {'only_baseline': 1, 'only_citlali': 1}})
+
+    def test_input_needs_pairs(self):
+        path = self.write('t.sam', sam('a', 99))
+        with self.assertRaisesRegex(ValueError, 'without a mate'):
+            evaluate.dna_report('standard_dna', path, path, input_fastq=self.raw('a')[:1])
+
+    def test_command_line(self):
+        path = self.write('t.sam', sam('a', 99), sam('a', 147, 201))
+        for command in (['dna', '--panel', 'short_read_dna', '--citlali', path, '--baseline', path],
+                        ['endpoints', '--test', path, '--adapter1', ADAPTERS[0]]):
+            run = subprocess.run([sys.executable, HERE / 'evaluate.py', *command, '--input-fastq', *self.raw('a')],
+                                 capture_output=True, text=True, check=True)
+            self.assertIn('input_fastq_cohort', run.stdout)
+            self.assertIsInstance(json.loads(run.stdout), dict)
+
+
 class Manifest(unittest.TestCase):
     def test_status_and_remaining_work(self):
         self.assertTrue(self.manifest['status'].startswith('preparation'))
         self.assertIn('prepared_on', self.manifest)
+        self.assertEqual(self.manifest['tools']['citlali']['commit'], '5a5bbe90a9fe925a23914590b708f9b1c9182cf2')
+        self.assertIn('trim lengths and PBAT orientation wait', self.manifest['status'])
         remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
-        self.assertIn('true 3-prime endpoint', remaining)
-        self.assertIn('DNA', remaining)
+        self.assertIn('calibration runs', remaining)
+        self.assertNotIn('endpoint', remaining)
         ont = self.manifest['panels']['epiqc']['truth']['ont']
         self.assertIn('separate culture', ont['specimen_relation'])
 
@@ -413,6 +634,19 @@ class Manifest(unittest.TestCase):
         excluded = self.manifest['excluded_or_separate_panels']
         self.assertIn('GSE248696', {entry['accession'] for entry in excluded})
         self.assertFalse(used & {run for entry in excluded for run in entry['runs']})
+
+    def test_dna_panels(self):
+        panels = self.manifest['panels']
+        self.assertEqual({name for name in panels if name.endswith('_dna')}, set(evaluate.DNA_PANELS))
+        self.assertEqual(panels['short_fragment_dna']['bioproject'], 'PRJNA1338699')
+        self.assertIn('measure it', panels['short_fragment_dna']['insert_evidence'])
+        short = panels['short_read_dna']
+        self.assertEqual([(run['geo_sample'], run['run'], run['mean_mate_length']) for run in short['runs']],
+                         [('GSM3536510', 'SRR8383503', 25.0)])
+        self.assertEqual((short['reference'], short['original_analysis']['assembly']), ('human', 'UCSC hg19'))
+        bed = short['original_analysis']['processed_file']
+        self.assertTrue(bed['url'].endswith('/GSM3536510_K562_H3K27me3_600.bed.gz'))
+        self.assertIn('Never ground-truth', bed['use'])
 
     def test_hairpin_sequence(self):
         self.assertEqual(self.manifest['panels']['hairpin_bs']['hairpin']['sequence'], hairpin_proxy.HAIRPIN)

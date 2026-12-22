@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate mappers on real libraries: sites, clipped and split recovery, poly-G tails and gains.
+"""Evaluate mappers on real libraries: sites, recovery, gains, true 3' ends, DNA placement and poly-G tails.
 
 Every report is JSON. None of them treats agreement between tools as the truth for a read.
 """
@@ -12,8 +12,11 @@ import re
 import subprocess
 import sys
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, namedtuple
+from itertools import accumulate, zip_longest
+
+import endpoints
 
 CIGAR = re.compile(r'(\d+)([MIDNSHP=X])')
 MATE_SUFFIX = re.compile(r'(?:[ _][12]:[YN]:.*|[ _]?/[12]|_[12]/[12])$')
@@ -102,9 +105,9 @@ def query_masks(record):
     return masks['aligned'], masks['inserted']
 
 
-def base_counts(primary, supplementaries=()):
-    """(aligned, inserted, clipped) bases of one read. A base aligned by several records counts once. A base that no
-    record aligns is inserted if a record places it in an insertion, and clipped otherwise."""
+def read_masks(primary, supplementaries=()):
+    """(aligned, inserted) masks of one read over all of its records. A base aligned by several records counts once. A
+    base that no record aligns is inserted if a record places it in an insertion, and clipped otherwise."""
     length = read_length(primary)
     aligned = inserted = 0
     for record in (primary, *supplementaries):
@@ -113,8 +116,14 @@ def base_counts(primary, supplementaries=()):
         a, i = query_masks(record)
         aligned |= a
         inserted |= i
-    inserted &= ~aligned
-    return aligned.bit_count(), inserted.bit_count(), length - (aligned | inserted).bit_count()
+    return aligned, inserted & ~aligned
+
+
+def base_split(read, start, end):
+    """Aligned, inserted and clipped bases among the offsets start to end of the original read."""
+    window = (1 << end) - (1 << start)
+    aligned, inserted = (read.aligned & window).bit_count(), (read.inserted & window).bit_count()
+    return {'aligned': aligned, 'inserted': inserted, 'clipped': end - start - aligned - inserted}
 
 
 def alignment_class(record, supplementaries=(), min_clip=1):
@@ -163,16 +172,20 @@ REMOVED = 'removed_by_preprocessing'
 NOT_PLACED = {UNMAPPED, MISSING, REMOVED}
 
 
-def fastq_cohort(sources):
-    """(name, mate) of every read. Files are R1 then R2, or any number of `1=path` and `2=path`."""
+def fastq_files(sources):
+    """[(mate, path)]. Files are R1 then R2, or any number of `1=path` and `2=path`."""
     if not all(source.startswith(('1=', '2=')) for source in sources):
         if len(sources) > 2 or any(source.startswith(('1=', '2=')) for source in sources):
             raise ValueError('give R1 and R2, or mark every FASTQ with 1= or 2=')
-        sources = [f'{mate}={path}' for mate, path in enumerate(sources, 1)]
+        return list(enumerate(sources, 1))
+    return [(int(source[0]), source[2:]) for source in sources]
+
+
+def fastq_cohort(sources):
+    """(name, mate) of every read."""
     cohort = set()
-    for source in sources:
-        mate = int(source[0])
-        for name, *_ in fastq(source[2:]):
+    for mate, path in fastq_files(sources):
+        for name, *_ in fastq(path):
             if (name, mate) in cohort:
                 raise ValueError(f'{name} (R{mate}) occurs twice in the FASTQ input')
             cohort.add((name, mate))
@@ -229,38 +242,54 @@ def gains_and_losses(moves):
     return {key: dict(value) for key, value in changes.items()}
 
 
-def recovery_report(test, baseline=(), min_clip=1, **fastqs):
-    """Reads recovered by soft clipping, by a split, or by a full-length alignment, each counted separately."""
+RecoveredRead = namedtuple('RecoveredRead', 'kind incomplete length aligned inserted')
+
+
+def recovered_reads(sources, min_clip=1):
     def summarize(primary, supplementaries):
         listed = primary.tags.get('SA', '').count(';')
-        return (alignment_class(primary, supplementaries, min_clip), listed > len(supplementaries),
-                *base_counts(primary, supplementaries))
+        return RecoveredRead(alignment_class(primary, supplementaries, min_clip), listed > len(supplementaries),
+                             read_length(primary), *read_masks(primary, supplementaries))
 
-    reads = load_reads(test, summarize)
-    before = load_reads(baseline, lambda primary, extra: alignment_class(primary, extra, min_clip))
-    cohort = Cohort(reads, before, **fastqs)
+    return load_reads(sources, summarize)
+
+
+def read_kind(read):
+    return read.kind
+
+
+def recovery_counts(cohort, keys, reads, before, compare):
+    """(classes of the reads in `keys`, the rest of the recovery report)"""
     counts, moves, incomplete = Counter(), Counter(), 0
     bases = defaultdict(lambda: Counter(aligned=0, inserted=0, clipped=0))
-    for key in cohort.reads:
-        after = cohort.status(key, reads, lambda value: value[0], cohort.trimmed)
+    for key in keys:
+        after = cohort.status(key, reads, read_kind, cohort.trimmed)
         counts[after] += 1
-        if baseline:
-            moves[cohort.status(key, before, str, cohort.baseline_trimmed), after] += 1
-        if reads.get(key) is not None:
-            _, partial, *numbers = reads[key]
-            incomplete += partial
-            bases[after].update(dict(zip(('aligned', 'inserted', 'clipped'), numbers)))
-    report = cohort.report(counts) | {
+        if compare:
+            moves[cohort.status(key, before, read_kind, cohort.baseline_trimmed), after] += 1
+        read = reads.get(key)
+        if read is not None:
+            incomplete += read.incomplete
+            bases[after].update(base_split(read, 0, read.length))
+    report = {
         'bases': {name: dict(value) for name, value in bases.items()},
         'split_reads_with_missing_supplementary': incomplete,
     }
     if incomplete:
         report['split_caveat'] = 'SA lists pieces without a record in the file. Their bases count as clipped.'
-    if baseline:
+    if compare:
         report |= gains_and_losses(moves)
         report['both_mapped'] = {f'{a}->{b}': n for (a, b), n in sorted(moves.items())
                                  if a not in NOT_PLACED and b not in NOT_PLACED}
-    return report
+    return counts, report
+
+
+def recovery_report(test, baseline=(), min_clip=1, **fastqs):
+    """Reads recovered by soft clipping, by a split, or by a full-length alignment, each counted separately."""
+    reads, before = recovered_reads(test, min_clip), recovered_reads(baseline, min_clip)
+    cohort = Cohort(reads, before, **fastqs)
+    counts, report = recovery_counts(cohort, cohort.reads, reads, before, bool(baseline))
+    return cohort.report(counts) | report
 
 
 def gains_report(citlali, baseline, **fastqs):
@@ -283,6 +312,224 @@ def gains_report(citlali, baseline, **fastqs):
         'gained_by_alignment': dict(sorted(by_alignment.items())),
         'lost': sum(changes['lost'].values()),
         'lost_to': changes['lost_to'],
+    }
+
+
+# True 3' ends
+
+
+def fastq_pairs(sources):
+    """(name, R1, R2) of every pair. Several files of one mate follow each other in the given order."""
+    files = fastq_files(sources)
+    first, second = ([path for mate, path in files if mate == m] for m in (1, 2))
+    if not first or len(first) != len(second):
+        raise ValueError('this report needs an R2 file for every R1 file')
+    for r1, r2 in zip(first, second):
+        for a, b in zip_longest(fastq(r1), fastq(r2)):
+            if a is None or b is None or a[0] != b[0]:
+                raise ValueError(f'{r1} and {r2} do not hold the same reads in the same order')
+            yield a[0], a[1], b[1]
+
+
+def fragment_end_counts(pairs, reads):
+    """Bases before and beyond the fragment end. Offsets hold only for records with the untrimmed read length."""
+    count = Counter()
+    bases = {side: Counter(aligned=0, inserted=0, clipped=0) for side in ('insert_bases', 'beyond_end_bases')}
+    for name, (end, sizes) in pairs.items():
+        for mate, size in enumerate(sizes, 1):
+            read = reads.get((name, mate))
+            if read is None or end.length is None or end.length > size:
+                continue
+            if read.length != size:
+                count['trimmed'] += 1
+                continue
+            count['assessed'] += 1
+            count['aligned'] += read.aligned >> (end.length - 1) & 1
+            bases['insert_bases'].update(base_split(read, 0, end.length))
+            bases['beyond_end_bases'].update(base_split(read, end.length, size))
+    return {'assessed_reads': count['assessed'], 'not_assessed_trimmed_reads': count['trimmed'],
+            'last_insert_base_aligned': count['aligned'], **{side: dict(value) for side, value in bases.items()}}
+
+
+def endpoints_report(test, baseline=(), min_clip=1, adapters=(None, None), min_overlap=20, min_adapter=12,
+                     max_mismatch=0.1, *, input_fastq, **fastqs):
+    """Recovery, separately for pairs whose sequences show the true 3' end of the fragment and for the others."""
+    adapters = tuple(adapter and adapter.upper() for adapter in adapters)
+    for adapter in filter(None, adapters):
+        if len(adapter) < min_adapter or set(adapter) - set('ACGT'):
+            raise ValueError(f'{adapter}: an adapter needs at least {min_adapter} bases, all A, C, G or T')
+    reads, before = recovered_reads(test, min_clip), recovered_reads(baseline, min_clip)
+    cohort = Cohort(reads, before, input_fastq=input_fastq, **fastqs)
+    pairs = {kind: {} for kind in endpoints.CLASSES}
+    for name, r1, r2 in fastq_pairs(input_fastq):
+        end = endpoints.classify(r1, r2, adapters, min_overlap, min_adapter, max_mismatch)
+        pairs[end.kind][name] = end, (len(r1), len(r2))
+
+    def summary(keys):
+        counts, report = recovery_counts(cohort, keys, reads, before, bool(baseline))
+        return {'reads': dict(counts)} | report
+
+    strata = {}
+    for kind, members in pairs.items():
+        strata[kind] = {
+            'pairs': len(members),
+            'evidence': dict(sorted(Counter(end.evidence for end, _ in members.values()).items())),
+            'denominator_reads': 2 * len(members),
+        } | summary([(name, mate) for name in members for mate in (1, 2)])
+    strata[endpoints.TRUE_3P]['fragment_end'] = {
+        tool: fragment_end_counts(pairs[endpoints.TRUE_3P], output)
+        for tool, output in (('test', reads), ('baseline', before)) if tool == 'test' or baseline}
+    counts, everything = recovery_counts(cohort, cohort.reads, reads, before, bool(baseline))
+    report = {
+        'subset_rule': 'FASTQ sequences only: mate overlap and the given adapters. Not a truth for placement.',
+        'settings': {'adapter1': adapters[0], 'adapter2': adapters[1], 'min_overlap': min_overlap,
+                     'min_adapter': min_adapter, 'max_mismatch': max_mismatch},
+    }
+    if not any(adapters):
+        report['subset_caveat'] = (f'No adapter given: fragments below {min_overlap} bases are not recognised and '
+                                   'count as non_read_through, and an overlap is not checked against the adapter.')
+    return report | {'all': cohort.report(counts) | everything, 'strata': strata}
+
+
+# DNA placement
+
+
+DNA_PANELS = ('standard_dna', 'short_fragment_dna', 'short_read_dna')
+MAPQ_BINS = ((0, '0'), (9, '1-9'), (19, '10-19'), (29, '20-29'), (39, '30-39'), (49, '40-49'), (59, '50-59'),
+             (254, '60-254'), (255, 'unavailable'))
+QUANTILES = (1, 5, 25, 50, 75, 95, 99)
+
+Piece = namedtuple('Piece', 'contig reverse start end clip_left clip_right')
+PlacedRead = namedtuple('PlacedRead', 'kind mapq proper pieces')
+
+
+def piece(record):
+    """Aligned reference span of a record and the clipped bases on its left and right."""
+    span = sum(n for n, op in record.cigar if op in 'MDN=X')
+    aligned = [i for i, (_, op) in enumerate(record.cigar) if op not in 'SHP']
+    left, right = (sum(n for n, op in part if op in 'SH')
+                   for part in (record.cigar[:aligned[0]], record.cigar[aligned[-1] + 1:]))
+    return Piece(record.contig, bool(record.flag & 16), record.position, record.position + span, left, right)
+
+
+def placed_read(primary, supplementaries):
+    return PlacedRead(alignment_class(primary, supplementaries), primary.mapq, bool(primary.flag & 2),
+                      tuple(piece(record) for record in (primary, *supplementaries)))
+
+
+def pair_class(first, second):
+    """Class of a pair from the primary records of its mates. 0x2 follows the rule of the tool that set it."""
+    if first and second:
+        return 'properly_paired' if first.proper and second.proper else 'discordant'
+    return 'single_mate_mapped' if first or second else 'neither_mapped'
+
+
+def quantiles(sizes):
+    """Nearest-rank quantiles of a Counter of integers."""
+    total, ordered, result = sizes.total(), sorted(sizes), {}
+    ranks = list(accumulate(sizes[size] for size in ordered))
+    for percent in QUANTILES if total else ():
+        result[f'p{percent}'] = ordered[bisect_left(ranks, -(-percent * total // 100))]
+    return result
+
+
+def placement_agreement(a, b, tolerance):
+    """How two placements of one read relate. The first piece is the primary record."""
+    def same_position(x, y):
+        """Equal at either end once clipped bases are added back, so clipping, an indel or trimming is no conflict."""
+        return (x.contig, x.reverse) == (y.contig, y.reverse) and (
+            abs((x.start - x.clip_left) - (y.start - y.clip_left)) <= tolerance
+            or abs((x.end + x.clip_right) - (y.end + y.clip_right)) <= tolerance)
+
+    x, y = a.pieces[0], b.pieces[0]
+    if (x.contig, x.reverse) == (y.contig, y.reverse) and max(abs(x.start - y.start), abs(x.end - y.end)) <= tolerance:
+        return 'same_span'
+    if same_position(x, y):
+        return 'same_position_other_span'
+    if any(same_position(p, q) for p in a.pieces for q in b.pieces):
+        return 'only_another_piece_agrees'
+    if x.contig == y.contig and x.reverse != y.reverse and x.start < y.end and y.start < x.end:
+        return 'opposite_strand'
+    return 'different_locus'
+
+
+AGREEMENT = ('same_span', 'same_position_other_span', 'only_another_piece_agrees', 'opposite_strand',
+             'different_locus', 'only_citlali', 'only_baseline', 'neither')
+
+
+def dna_report(panel, citlali, baseline, baseline_name='baseline', tolerance=5, min_mapq=20, *, input_fastq, **fastqs):
+    """Placements of two DNA mappers on one fixed set of pairs. Neither is the truth."""
+    outputs = {'citlali': load_reads([citlali], placed_read), 'baseline': load_reads([baseline], placed_read)}
+    cohort = Cohort(*outputs.values(), input_fastq=input_fastq, **fastqs)
+    names = {name for name, _ in cohort.reads}
+    if len(cohort.reads) != 2 * len(names):
+        raise ValueError('the input FASTQ has reads without a mate')
+
+    tools = {}
+    for tool, reads in outputs.items():
+        trimmed = cohort.trimmed if tool == 'citlali' else cohort.baseline_trimmed
+        kinds = Counter(cohort.status(key, reads, read_kind, trimmed) for key in cohort.reads)
+        pairs, sizes, mapqs = Counter(), Counter(), Counter()
+        for name in names:
+            first, second = mates = [reads.get((name, mate)) for mate in (1, 2)]
+            kind = pair_class(first, second)
+            pairs[kind] += 1
+            for read in filter(None, mates):
+                mapqs[next(label for top, label in MAPQ_BINS if read.mapq <= top)] += 1
+            if kind == 'properly_paired' and first.pieces[0].contig == second.pieces[0].contig:
+                a, b = first.pieces[0], second.pieces[0]
+                sizes[max(a.end, b.end) - min(a.start, b.start)] += 1
+        tools[tool] = {
+            'reads': {kind: kinds[kind] for kind in ('full_length', 'soft_clipped', 'split', UNMAPPED, MISSING, REMOVED)},
+            'pairs': {kind: pairs[kind] for kind in ('properly_paired', 'discordant', 'single_mate_mapped',
+                                                     'neither_mapped')},
+            'insert_size': {'pairs': sizes.total(), 'quantiles': quantiles(sizes)},
+            'mapq': {label: mapqs[label] for _, label in MAPQ_BINS},
+        }
+    tools['baseline'] = {'name': baseline_name} | tools['baseline']
+
+    ours, theirs = outputs.values()
+    agreement, confident, reasons, pair_moves = Counter(), defaultdict(Counter), defaultdict(Counter), Counter()
+    for key in cohort.reads:
+        a, b = ours.get(key), theirs.get(key)
+        if a and b:
+            kind = placement_agreement(a, b, tolerance)
+            sides = [side for side, read in (('citlali', a), ('baseline', b)) if min_mapq <= read.mapq < 255]
+            confident[kind]['both' if len(sides) == 2 else f'only_{sides[0]}' if sides else 'neither'] += 1
+        elif a:
+            kind = 'only_citlali'
+            reasons[kind][cohort.status(key, theirs, read_kind, cohort.baseline_trimmed)] += 1
+        elif b:
+            kind = 'only_baseline'
+            reasons[kind][cohort.status(key, ours, read_kind, cohort.trimmed)] += 1
+        else:
+            kind = 'neither'
+        agreement[kind] += 1
+    for name in names:
+        before, after = (pair_class(*(reads.get((name, mate)) for mate in (1, 2))) for reads in (theirs, ours))
+        pair_moves[f'{before}->{after}'] += 1
+
+    accounting = cohort.report({})
+    del accounting['reads']
+    return {
+        'panel': panel,
+        'use': 'Comparison of two mappers. Neither is ground truth, and agreement does not confirm a placement.',
+        **accounting,
+        'denominator_pairs': len(names),
+        'tools': tools,
+        'agreement': {
+            'tolerance': tolerance,
+            'reads': {kind: agreement[kind] for kind in AGREEMENT},
+            'other_tool_status': {kind: dict(sorted(value.items())) for kind, value in sorted(reasons.items())},
+            f'reads_with_mapq_at_least_{min_mapq}': {kind: dict(sorted(confident[kind].items()))
+                                                     for kind in AGREEMENT if kind in confident},
+            'pairs_baseline_to_citlali': dict(sorted(pair_moves.items())),
+        },
+        'definitions': {
+            'properly_paired': 'Both mates have flag 0x2. Each tool sets it by its own rule, such as a maximum insert.',
+            'insert_size': 'Outer aligned span of the primary records of properly paired mates, without clipped bases.',
+            'mapq': 'Primary records of mapped reads. The scales of the tools are not the same.',
+        },
     }
 
 
@@ -590,8 +837,26 @@ def main():
     gains.add_argument('--citlali', nargs='+', required=True)
     gains.add_argument('--baseline', nargs='+', required=True)
 
-    for command in (recovery, gains):
-        command.add_argument('--input-fastq', nargs='+', default=[],
+    ends = commands.add_parser('endpoints', help="recovery of pairs that reach the true 3' end, found in the FASTQ")
+    ends.add_argument('--test', nargs='+', required=True, help='as in recovery')
+    ends.add_argument('--baseline', nargs='+', default=[])
+    ends.add_argument('--min-clip', type=int, default=1)
+    ends.add_argument('--adapter1', help="adapter at the 3' end of R1, such as AGATCGGAAGAGC")
+    ends.add_argument('--adapter2', help="adapter at the 3' end of R2")
+    ends.add_argument('--min-overlap', type=int, default=20)
+    ends.add_argument('--min-adapter', type=int, default=12)
+    ends.add_argument('--max-mismatch', type=float, default=0.1, help='fraction of the compared bases')
+
+    dna = commands.add_parser('dna', help='placements of CITLALI run dna and another DNA mapper; neither is the truth')
+    dna.add_argument('--panel', choices=DNA_PANELS, required=True)
+    dna.add_argument('--citlali', required=True, help='paired SAM or BAM')
+    dna.add_argument('--baseline', required=True, help='paired SAM or BAM of BWA-MEM2 or Bowtie 2')
+    dna.add_argument('--baseline-name', default='baseline')
+    dna.add_argument('--tolerance', type=int, default=5, help='bases between two starts or ends that still agree')
+    dna.add_argument('--min-mapq', type=int, default=20)
+
+    for command in (recovery, gains, ends, dna):
+        command.add_argument('--input-fastq', nargs='+', default=[], required=command in (ends, dna),
                              help='untrimmed R1 and R2, or 1=FILE and 2=FILE; fixes the denominator')
         command.add_argument('--trimmed-fastq', nargs='+', default=[], help='the FASTQ that the mappers read')
         command.add_argument('--baseline-trimmed-fastq', nargs='+', default=[],
@@ -603,7 +868,7 @@ def main():
     polyg.add_argument('--min-run', type=int, default=10)
     polyg.add_argument('--min-length', type=int, default=20)
     args = parser.parse_args()
-    if args.command in ('recovery', 'gains'):
+    if args.command in ('recovery', 'gains', 'endpoints', 'dna'):
         fastqs = {name: getattr(args, name) for name in ('input_fastq', 'trimmed_fastq', 'baseline_trimmed_fastq')}
 
     if args.command == 'sites':
@@ -625,6 +890,12 @@ def main():
         result = recovery_report(args.test, args.baseline, args.min_clip, **fastqs)
     elif args.command == 'gains':
         result = gains_report(args.citlali, args.baseline, **fastqs)
+    elif args.command == 'endpoints':
+        result = endpoints_report(args.test, args.baseline, args.min_clip, (args.adapter1, args.adapter2),
+                                  args.min_overlap, args.min_adapter, args.max_mismatch, **fastqs)
+    elif args.command == 'dna':
+        result = dna_report(args.panel, args.citlali, args.baseline, args.baseline_name, args.tolerance, args.min_mapq,
+                            **fastqs)
     else:
         if len(args.fastq) > 2:
             parser.error('give R1, or R1 and R2')
