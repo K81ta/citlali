@@ -1,11 +1,12 @@
 # Real-library validation
 
-Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper commit, the trim lengths and the PBAT orientation are not final. The runs wait until #70 and #71 freeze the mapper policy. Do not use these libraries to choose that policy.
+Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper under test is frozen at commit `5a5bbe90a9fe925a23914590b708f9b1c9182cf2`, which contains #70 and #71. The trim lengths and the PBAT orientation are still open until the calibration runs. Do not use these libraries to change the mapper policy.
 
 | File | Role |
 | --- | --- |
 | `manifest.json` | Accessions, sizes, MD5, protocols, preprocessing arms and command templates |
-| `evaluate.py` | Site, recovery, gain and poly-G reports |
+| `evaluate.py` | Site, recovery, gain, true 3′ end, DNA placement and poly-G reports |
+| `endpoints.py` | Finds pairs that reach the true 3′ end, from the FASTQ sequences |
 | `hairpin_proxy.py` | Two-strand reconstruction and origin score for hairpin reads |
 | `test_evaluate.py` | Tests on small synthetic input |
 
@@ -23,16 +24,24 @@ python3 -m unittest discover -s benchmarks/real_validation -v
 | Mouse PBAT 1 | GSE203292, NextSeq 500 | Low-input random priming, poly-G |
 | Mouse PBAT 2 | GSE76261, HiSeq X Ten | Independent random-priming study |
 | Hairpin BS-seq | GSE48229 | Origin of one converted strand, single-end only |
-| Standard DNA | SRR12898333, HG002 | Comparison with BWA-MEM2 |
-| Short paired-end DNA | PRJNA1338699, plasma cfDNA | Comparison with Bowtie 2 |
+| `standard_dna` | SRR12898333, HG002, 2×151 nt | Comparison with BWA-MEM2 |
+| `short_fragment_dna` | PRJNA1338699, plasma cfDNA, reads of about 148 nt | Short fragments and overlapping mates, against Bowtie 2 |
+| `short_read_dna` | GSM3536510, K562 CUT&Tag, 2×25 nt | Short reads, against Bowtie 2 |
 
 GSE248696 is not a random-priming replicate; the manifest gives the reason.
 
+The two short DNA panels answer different questions. The cfDNA reads are long, so they do not test the search with 25–50 nt reads, and their insert size is still to be measured. GSM3536510 (SRR8383503, HiSeq 2500) was sequenced as 2×25 nt:
+
+- CITLALI and Bowtie 2 get the same FASTQ, GRCh38 reference and preprocessing.
+- The original analysis used UCSC hg19 and Bowtie 2 2.2.5 with `--end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700`. These options drop unpaired and discordant alignments, so they are not used for the comparison.
+- The public BED only serves to check that the original analysis is reproduced. It never gives the true coordinates of a read.
+- The library is enriched for H3K27me3 regions and K562 is aneuploid, so its mapping rates do not carry over to whole-genome DNA.
+
 ## Before the first run
 
-1. Record the frozen CITLALI commit in the manifest.
-2. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
-3. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
+1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
+2. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
+3. Measure the insert size of `short_fragment_dna`.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
@@ -57,6 +66,12 @@ evaluate.py recovery --test alignments.bam --baseline swap=pair_pe.bam 1=single1
   --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz
 evaluate.py gains --citlali alignments.bam --baseline swap=pair_pe.bam 1=single1.bam 2=single2.bam
 evaluate.py polyg R1.fastq.gz R2.fastq.gz
+# The same as recovery, separately for pairs that reach the true 3′ end of their fragment
+evaluate.py endpoints --test alignments.bam --baseline pair_pe.bam --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz \
+  --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz --adapter1 AGATCGGAAGAGC --adapter2 AGATCGGAAGAGC
+# DNA placements of two mappers
+evaluate.py dna --panel short_read_dna --citlali alignments.bam --baseline bowtie2.bam --baseline-name "Bowtie 2" \
+  --input-fastq R1.fastq.gz R2.fastq.gz
 ```
 
 - **Sites:** an additional or missing site is *concordant* with an orthogonal assay when the levels differ by at most `--tolerance`, *discordant* when they differ by more, and *no_truth* when the assay does not cover it. Concordance does not confirm a rescued placement. ONT 5mC and 5hmC are summed, because bisulfite and EM-seq cannot separate them.
@@ -67,9 +82,45 @@ evaluate.py polyg R1.fastq.gz R2.fastq.gz
 - **Gains:** `ZT:i:1` or MAPQ 0 is ambiguous, MAPQ above 20 is clear, and MAPQ 1–20 is `search_limited_proxy`. The BAM does not flag a limited search, so this class also holds low score margins. Compare it with `counts.search` in `citlali.json`.
 - **Bismark PBAT pairs** flag R1 as the second mate. Give them as `swap=FILE`, and single-end files as `1=FILE` or `2=FILE`.
 
-### Denominator of recovery and gains
+### True 3′ ends
 
-With `--input-fastq`, the denominator is every read of the untrimmed FASTQ. Reads without a placement are
+`endpoints` sorts the pairs of the untrimmed FASTQ by sequence alone. It uses no alignment and nothing from CITLALI. R1 and the reverse complement of R2 come from the same molecule, so they match where they overlap, also after bisulfite conversion.
+
+| Class | Evidence |
+| --- | --- |
+| `true_3p_endpoint` | The overlap or an adapter shows a fragment no longer than the longer read |
+| `non_read_through` | The overlap shows a longer fragment, or there is neither overlap nor adapter |
+| `ambiguous` | Overlaps of different kinds fit, the adapters disagree with each other or with the overlap, there is no insert, or a read has too few bases |
+
+- `evidence` counts the reasons in each class. `no_overlap_or_adapter` is absence of evidence: poor reads and unrecognised short fragments also land there.
+- Give the adapters of the library protocol. Without them, fragments below `--min-overlap` (20) are not recognised. A wrong adapter shows up as many `overlap_adapter_conflict` pairs.
+- The class belongs to the pair. With mates of unequal length, only one of them may reach the end.
+- Raw reads that run into the adapter should be soft-clipped. `fragment_end` therefore splits the bases of the reads that reach the end into the insert and the part beyond it. Reads whose record is shorter than the raw read are counted but not assessed, because trimming may have moved the offsets.
+
+### DNA placement
+
+`dna` compares one paired BAM of each tool. **No aligner is the truth**, and agreement does not confirm a placement.
+
+- **Reads** are full-length, soft-clipped, split, or unplaced for one of the reasons below. **Pairs** are properly paired, discordant (both mates mapped, without flag 0x2), single-mate mapped or neither mapped. Each tool sets 0x2 by its own rule.
+- **Insert size** is the outer aligned span of properly paired mates, computed in the same way for both tools.
+- **MAPQ** bins cover the primary records. The scales of the tools differ.
+- **Agreement** is counted per read:
+
+| Stratum | Meaning |
+| --- | --- |
+| `same_span` | Same contig and strand; start and end within `--tolerance` (5) |
+| `same_position_other_span` | One end agrees after adding the clipped bases back, so only clipping, trimming or an indel differs |
+| `only_another_piece_agrees` | The primary records disagree, but a supplementary piece agrees |
+| `opposite_strand` | Overlapping places on opposite strands |
+| `different_locus` | Any other place, including a larger shift |
+| `only_citlali`, `only_baseline` | `other_tool_status` says why the other tool has no placement |
+| `neither` | No placement in either |
+
+Read the disagreements together with `reads_with_mapq_at_least_20`: in a repeat, two tools can pick different copies at random.
+
+### Denominator
+
+`endpoints` and `dna` need `--input-fastq`; for `recovery` and `gains` it is optional. With `--input-fastq`, the denominator is every read of the untrimmed FASTQ. Reads without a placement are
 
 - `removed_by_preprocessing`: absent from `--trimmed-fastq`;
 - `missing_from_output`: given to the mapper but without a record. Without `--trimmed-fastq` this also holds the reads removed by preprocessing;
@@ -79,7 +130,7 @@ With `--input-fastq`, the denominator is every read of the untrimmed FASTQ. Read
 
 Without `--input-fastq`, the report says `sam_union_only`: reads absent from every BAM are not counted.
 
-`recovery`, `gains` and `polyg --sam` keep the reads in memory. Use the same fixed subset for every tool on large libraries.
+`recovery`, `gains`, `endpoints`, `dna` and `polyg --sam` keep the reads in memory. Use the same fixed subset for every tool on large libraries.
 
 ## Hairpin proxy
 
@@ -100,7 +151,8 @@ This tests one strand of single-end reads. The selected reads are easier than th
 
 ## Remaining work for #72
 
-Not implemented:
+The evaluation code is complete. What remains needs real data:
 
-- The true-3′ endpoint subset from adapter and overlap evidence in the FASTQ.
-- A placement comparison for the two DNA panels, which have no per-read truth.
+- Resolve `manual_confirmation`, and record the trim lengths and the PBAT orientation from the calibration runs.
+- Measure the insert size of `short_fragment_dna`.
+- Run every panel with the frozen commit and report the results, including null and unfavourable ones.

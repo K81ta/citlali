@@ -2,13 +2,14 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "preparation; mapper commit, trim lengths, and PBAT orientation are not yet finalized",
-  "execution": "waits until #70 and #71 freeze the mapper policy",
+  "status": "preparation; the mapper commit is recorded, but trim lengths and PBAT orientation wait for the calibration runs",
+  "execution": "not started; #70 and #71 are merged, and the calibration runs come first",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
     "not_done": "No FASTQ was downloaded, so MD5 values, adapters, tails and read contents are unchecked.",
-    "read_pairs": "ENA read_count; mean_mate_length is base_count / read_count / 2"
+    "read_pairs": "ENA read_count; mean_mate_length is base_count / read_count / 2",
+    "later_checks": "2026-12-23: short_read_dna, by ENA filereport, GEO SOFT and HTTP HEAD (FASTQ and BED sizes)."
   },
   "manual_confirmation": [
     {
@@ -1413,7 +1414,7 @@
         "E14TG2a is a 129 line, so the reference differs from the sample."
       ]
     },
-    "dna_standard": {
+    "standard_dna": {
       "bioproject": "PRJNA200694",
       "reference": "human",
       "layout": "2 x 151 nt",
@@ -1447,7 +1448,8 @@
       ],
       "preprocessing": "none for either tool"
     },
-    "dna_short_pe": {
+    "short_fragment_dna": {
+      "role": "Short fragments and overlapping mates. The reads are long (mean about 148 nt), so this panel does not test the search with 25-50 nt reads.",
       "bioproject": "PRJNA1338699",
       "reference": "human",
       "layout": "paired-end, mates up to about 150 nt",
@@ -1554,6 +1556,61 @@
         "impact": "Map the matched arm twice, with --no_poly_g and with --poly_g, all other options equal. Compare evaluate.py sites, recovery and gains between the two, and add --sam to the prevalence report.",
         "note": "NextSeq 550 uses two-colour chemistry."
       }
+    },
+    "short_read_dna": {
+      "role": "Short reads: 2 x 25 nt as sequenced, not cut from longer reads.",
+      "geo": "GSE124557",
+      "bioproject": "PRJNA512492",
+      "reference": "human",
+      "layout": "2 x 25 nt",
+      "accessions_verified": true,
+      "comparator": "Bowtie 2",
+      "protocol": "CUT&Tag for H3K27me3 (pA-Tn5 tagmentation), library GSM3536510",
+      "specimen": "600 K562 cells",
+      "runs": [
+        {
+          "run": "SRR8383503",
+          "experiment": "SRX5193372",
+          "biosample": "SAMN10680045",
+          "geo_sample": "GSM3536510",
+          "title": "K562_H3K27me3_600_(20180919_HK_Hs_K5II_K27me7_600_0912)",
+          "instrument": "Illumina HiSeq 2500",
+          "read_pairs": 3982781,
+          "mean_mate_length": 25.0,
+          "compressed_bytes": 167253357,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR838/003/SRR8383503/SRR8383503_1.fastq.gz",
+              "bytes": 82537830,
+              "md5": "23099f955ccf7139f5d6d85b1d845103"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR838/003/SRR8383503/SRR8383503_2.fastq.gz",
+              "bytes": 84715527,
+              "md5": "814ca987d5d1ff701883be948e05ec96"
+            }
+          ]
+        }
+      ],
+      "comparison": "Same FASTQ, same GRCh38 reference and same preprocessing for CITLALI and Bowtie 2. Neither mapper is the truth.",
+      "preprocessing": "none for either tool",
+      "original_analysis": {
+        "assembly": "UCSC hg19",
+        "tool": "Bowtie 2 2.2.5",
+        "options": "--end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700",
+        "source": "GEO GSM3536510 data processing",
+        "processed_file": {
+          "url": "https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM3536nnn/GSM3536510/suppl/GSM3536510_K562_H3K27me3_600.bed.gz",
+          "bytes": 21170447,
+          "content": "fragments of properly paired reads, on hg19",
+          "use": "Only to check that the original analysis is reproduced, on hg19 with the options above. Never ground-truth read coordinates."
+        }
+      },
+      "caveats": [
+        "CUT&Tag enriches H3K27me3 regions, so mapping rates do not carry over to whole-genome DNA.",
+        "K562 is an aneuploid cancer line, so the reference differs from the sample.",
+        "The original options drop unpaired and discordant alignments. Do not use them for the comparison, which counts both."
+      ]
     }
   },
   "excluded_or_separate_panels": [
@@ -1599,7 +1656,10 @@
       "fastp": "0.20.1, as in EpiQC",
       "scBS-map": "https://github.com/wupengomics/scBS-map at 4aab67be46dc9a6228c376f4a140467e9f7d636b, with BS-Seeker2"
     },
-    "citlali": "the commit that freezes #70 and #71; record its hash here"
+    "citlali": {
+      "commit": "5a5bbe90a9fe925a23914590b708f9b1c9182cf2",
+      "state": "Frozen mapper under test: main after #70 and #71 (PR #77 and #78). Trim lengths and PBAT orientation are run settings and are still pending."
+    }
   },
   "commands": {
     "citlali_meth": [
@@ -1664,10 +1724,14 @@
     ],
     "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Check it against counts.search in citlali.json.",
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
-    "denominator": "Give recovery and gains the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
+    "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
     "remaining_issue_72_work": [
-      "true 3-prime endpoint subset from FASTQ adapter and overlap evidence",
-      "placement comparison for the two DNA panels, which have no per-read truth"
-    ]
+      "resolve manual_confirmation",
+      "measure trim lengths and PBAT orientation on the calibration runs, and record them",
+      "measure the insert size of short_fragment_dna",
+      "run every panel with the frozen commit and report the results"
+    ],
+    "true_3p_endpoints": "evaluate.py endpoints classifies pairs from the raw FASTQ alone. Take the adapter of each mate from the library protocol; an adapter in a CITLALI report is not independent evidence.",
+    "dna_placement": "evaluate.py dna compares CITLALI with BWA-MEM2 (standard_dna) or Bowtie 2 (short_fragment_dna, short_read_dna) on the pairs of the raw FASTQ. No aligner is the truth."
   }
 }
