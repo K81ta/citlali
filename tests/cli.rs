@@ -83,6 +83,28 @@ fn export(reference: &Path, artifact: &Path, output: &Path, options: &[&str]) ->
         .unwrap()
 }
 
+/// The command names every file in its output directory, the HTML report first.
+fn assert_lists_outputs(result: &Output, directory: &Path) {
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let listed: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("citlali: wrote "))
+        .map(std::path::PathBuf::from)
+        .collect();
+    assert_eq!(listed[0], directory.join("citlali.html"));
+    let written: std::collections::BTreeSet<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(listed.len(), written.len());
+    assert_eq!(
+        listed
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        written
+    );
+}
+
 fn failure(output: Output, code: i32, message: &str) {
     assert_eq!(
         output.status.code(),
@@ -1432,13 +1454,15 @@ fn pat_counts_physical_molecules_once_and_replays() {
         .unwrap();
     }
     let out = work.path().join("run");
-    cli::assert_success(&run_read(
+    let result = run_read(
         "meth",
         &reference,
         [&r1, &r2],
         &out,
         &["--direction", "pbat", "--emit", "coverage,pat"],
-    ));
+    );
+    cli::assert_success(&result);
+    assert_lists_outputs(&result, &out);
     let pat = out.join("methylation.pat.gz");
     let mut lines = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(&pat).unwrap())
@@ -1458,12 +1482,14 @@ fn pat_counts_physical_molecules_once_and_replays() {
     );
     assert_eq!(report["execution_summary"]["pat"]["molecules"], 1);
     let replay = work.path().join("export");
-    cli::assert_success(&export(
+    let result = export(
         &reference,
         &out.join("mapping.citlali-fragments"),
         &replay,
         &["--emit", "coverage,pat"],
-    ));
+    );
+    cli::assert_success(&result);
+    assert_lists_outputs(&result, &replay);
     for file in [
         "methylation.pat.gz",
         "methylation.pat.gz.csi",

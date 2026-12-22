@@ -2,7 +2,7 @@
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
-fn run(args: &[&str]) {
+fn run(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_citlali"))
         .args(args)
         .output()
@@ -13,6 +13,7 @@ fn run(args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).unwrap()
 }
 fn s(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -57,7 +58,7 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
     let mut outputs = vec![];
     for (threads, memory) in [("1", "96MiB"), ("2", "256MiB")] {
         let out = root.join(format!("screen-{threads}"));
-        run(&[
+        let status = run(&[
             "calibrate",
             "meth",
             "-r",
@@ -87,6 +88,8 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
             "--cases",
             s(&cases),
         ]);
+        let report = out.join("calibrate.html");
+        assert!(status.contains(&format!("citlali: wrote {}\n", report.display())));
         outputs.push(out);
     }
     let mut checked = 0;
