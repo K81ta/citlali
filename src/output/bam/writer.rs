@@ -6,7 +6,6 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use noodles_bam::{self as bam, bai};
-use noodles_bgzf as bgzf;
 use noodles_core::Position;
 use noodles_csi::{
     self as csi,
@@ -36,6 +35,7 @@ use noodles_sam::{
 
 use crate::fragment_record::MappingState;
 use crate::fragment_record::{ChemistryComparison, SourceCatalogEntry};
+use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::{hex_lower, Sha256Writer};
 
@@ -109,9 +109,10 @@ pub(super) fn hts_base_bytes(
 
 pub(super) struct BamWriter {
     path: PathBuf,
-    writer: bam::io::Writer<bgzf::io::Writer<BufWriter<Sha256Writer<File>>>>,
+    writer: bam::io::Writer<BgzfWriter<BufWriter<Sha256Writer<File>>>>,
     header: sam::Header,
     index: NoodlesIndexBuilder,
+    pending_index: PendingIndexQueue<Option<(usize, Position, Position, bool)>>,
     reference_sequence_count: usize,
     records: u64,
     mapped_records: u64,
@@ -219,20 +220,24 @@ impl BamWriter {
         reference: &CanonicalReference,
         sources: &[SourceCatalogEntry],
         compression_level: u32,
+        worker_count: usize,
         index_kind: BamIndexKind,
         platform: Option<SamPlatform>,
     ) -> Result<Self, BamOutputError> {
         let header = build_sam_header(reference, sources, platform)?;
-        let level = u8::try_from(compression_level)
-            .ok()
-            .and_then(bgzf::io::writer::CompressionLevel::new)
-            .ok_or_else(|| {
-                BamOutputError::Configuration("compression_level must be in 0..=9".to_owned())
-            })?;
+        if compression_level > 9 {
+            return Err(BamOutputError::Configuration(
+                "compression_level must be in 0..=9".to_owned(),
+            ));
+        }
         let file = File::create(path).map_err(|source| io_error("create BAM", path, source))?;
-        let bgzf = bgzf::io::writer::Builder::default()
-            .set_compression_level(level)
-            .build_from_writer(buffered_hts_file(file));
+        let bgzf = BgzfWriter::new(
+            buffered_hts_file(file),
+            compression_level,
+            worker_count,
+            true,
+        )
+        .map_err(|source| io_error("create BAM BGZF", path, source))?;
         let mut writer = bam::io::Writer::from(bgzf);
         writer
             .write_header(&header)
@@ -242,6 +247,7 @@ impl BamWriter {
             writer,
             header,
             index: NoodlesIndexBuilder::new(index_kind),
+            pending_index: PendingIndexQueue::new(),
             reference_sequence_count: reference.contigs().len(),
             records: 0,
             mapped_records: 0,
@@ -256,16 +262,22 @@ impl BamWriter {
         &mut self,
         projected: BamProjectedRecord,
     ) -> Result<(), BamOutputError> {
-        let start = self.writer.get_ref().virtual_position();
+        let start = self.writer.get_ref().position();
         let alignment_context = index_alignment_context(&projected.record)?;
         let read_group = &self.read_groups[&projected.source_id];
         let sam_record = projected_to_sam_record(projected, read_group)?;
         self.writer
             .write_alignment_record(&self.header, &sam_record)
             .map_err(|source| io_error("write BAM record", &self.path, source))?;
-        let end = self.writer.get_ref().virtual_position();
-        self.index
-            .add_record(alignment_context, Chunk::new(start, end))?;
+        let end = self.writer.get_ref().position();
+        let index = &mut self.index;
+        self.pending_index.push(
+            self.writer.get_mut(),
+            alignment_context,
+            start,
+            end,
+            |context, chunk| index.add_record(context, chunk),
+        )?;
         self.records = self
             .records
             .checked_add(1)
@@ -278,16 +290,19 @@ impl BamWriter {
         Ok(())
     }
 
-    pub(super) fn finish(self, index_path: &Path) -> Result<BamWriterStats, BamOutputError> {
-        let output = self
-            .writer
-            .into_inner()
-            .finish()
+    pub(super) fn finish(mut self, index_path: &Path) -> Result<BamWriterStats, BamOutputError> {
+        let mut bgzf = self.writer.into_inner();
+        bgzf.try_finish()
             .map_err(|source| io_error("finish BAM BGZF", &self.path, source))?;
+        let mut index = self.index;
+        self.pending_index.drain_all(
+            &mut bgzf,
+            |context, chunk| index.add_record(context, chunk),
+            || BamOutputError::Projection("failed to resolve final BAM index positions".to_owned()),
+        )?;
+        let output = bgzf.into_inner();
         let bam_sha256 = finish_hts_file(output, "sync BAM", &self.path)?;
-        let index_sha256 = self
-            .index
-            .write(index_path, self.reference_sequence_count)?;
+        let index_sha256 = index.write(index_path, self.reference_sequence_count)?;
         Ok(BamWriterStats {
             records: self.records,
             mapped_records: self.mapped_records,
@@ -552,5 +567,123 @@ mod tests {
         index.write(&path, 1).unwrap();
         let reopened = csi::fs::read(path).unwrap();
         assert_eq!(reopened.query(0, (loc..=loc).into()).unwrap(), [chunk]);
+    }
+
+    #[test]
+    fn multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries() {
+        use crate::fragment_record::EvidenceRole;
+        use crate::output::bam::sort_record::{BamDuplicateState, ChemistryTag};
+        use crate::reference::CanonicalReference;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fasta = tmp.path().join("ref.fa");
+        // Small reference for CanonicalReference; we write records directly past 2^29
+        // via BamWriter::create with CSI index kind.
+        std::fs::write(&fasta, b">chr1\nACGTACGTACGTACGT\n").unwrap();
+        let ref_dir = tmp.path().join("ref");
+        crate::reference::test_support::prepare_reference_base(&fasta, &ref_dir).unwrap();
+        let reference = CanonicalReference::open(&ref_dir).unwrap();
+
+        let sources = vec![SourceCatalogEntry {
+            source_id: 1,
+            sample_id: 1,
+            sample_label: Some("sample1".to_owned()),
+            library_id: 1,
+            library_label: Some("lib1".to_owned()),
+            read_group: Some("rg1".to_owned()),
+            roles: vec![EvidenceRole::R1],
+            end_intervals: Default::default(),
+            molecule_grouping: Default::default(),
+            adapter_candidates: Vec::new(),
+        }];
+
+        let high_pos: i32 = (1 << 29) + 100;
+        let make_records = || -> Vec<BamProjectedRecord> {
+            // Write 2,500 records so the BGZF stream spans multiple 64 KiB blocks.
+            (0..2500_i32)
+                .map(|i| BamProjectedRecord {
+                    source_id: 1,
+                    chemistry: ChemistryTag::default(),
+                    conversion: None,
+                    duplicate_state: BamDuplicateState::Singleton,
+                    molecular_observation: None,
+                    equal_best: false,
+                    multi_source: false,
+                    record: ProjectedRecord {
+                        qname: format!("read-{i:05}").into_bytes(),
+                        flag: 0,
+                        ref_id: 0,
+                        pos: high_pos + i * 10,
+                        mapq: 60,
+                        cigar: vec![CigarOp {
+                            code: CigarCode::M,
+                            len: 60,
+                        }],
+                        next_ref_id: -1,
+                        next_pos: -1,
+                        tlen: 0,
+                        seq: vec![b'A'; 60],
+                        qual: vec![30; 60],
+                        nm: Some(0),
+                        md: Some("60".to_owned()),
+                        sa: None,
+                        mate_cigar: None,
+                        component_primary: false,
+                        segment_rank: 0,
+                        global_ordinal: i as u64,
+                        mate_rank: 0,
+                        piece_rank: 0,
+                        state: MappingState::Mapped,
+                    },
+                })
+                .collect()
+        };
+
+        let kind = BamIndexKind::Csi {
+            min_shift: CSI_MIN_SHIFT,
+            depth: CSI_DEPTH,
+        };
+        let mut outputs = Vec::new();
+        for workers in [0_usize, 4] {
+            let bam_path = tmp.path().join(format!("w{workers}.bam"));
+            let csi_path = tmp.path().join(format!("w{workers}.bam.csi"));
+            let mut writer =
+                BamWriter::create(&bam_path, &reference, &sources, 6, workers, kind, None).unwrap();
+            for rec in make_records() {
+                writer.write_record(rec).unwrap();
+            }
+            let stats = writer.finish(&csi_path).unwrap();
+            assert_eq!(stats.records, 2500);
+            assert_eq!(stats.mapped_records, 2500);
+            outputs.push((
+                std::fs::read(&bam_path).unwrap(),
+                std::fs::read(&csi_path).unwrap(),
+                bam_path,
+                csi_path,
+            ));
+        }
+
+        // Compressed BAM and CSI bytes must be identical between single and multithreaded.
+        assert_eq!(outputs[0].0, outputs[1].0);
+        assert_eq!(outputs[0].1, outputs[1].1);
+
+        // Verify CSI region query past 2^29 bp using noodles_bam::io::IndexedReader.
+        let index = csi::fs::read(&outputs[1].3).unwrap();
+        let mut reader = bam::io::indexed_reader::Builder::default()
+            .set_index(index)
+            .build_from_path(&outputs[1].2)
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let query_start = Position::new((high_pos as usize) + 1 + 1000 * 10).unwrap();
+        let query_end = Position::new((high_pos as usize) + 1 + 1005 * 10).unwrap();
+        let region = noodles_core::Region::new("chr1", query_start..=query_end);
+        let hits: Vec<_> = reader
+            .query(&header, &region)
+            .unwrap()
+            .records()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().any(|r| r.name().unwrap() == "read-01000"));
     }
 }

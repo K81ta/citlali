@@ -74,6 +74,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
             bam_sort: sort.clone(),
             meth_sort: sort,
             compression_level: 6,
+            output_threads: 1,
             memory_bytes,
             outputs: Default::default(),
             save_fragments: false,
@@ -143,9 +144,11 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
             );
         }
         let mut coverage = String::new();
-        flate2::read::GzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
-            .read_to_string(&mut coverage)
-            .unwrap();
+        flate2::read::MultiGzDecoder::new(
+            fs::File::open(output.join("methylation.cov.gz")).unwrap(),
+        )
+        .read_to_string(&mut coverage)
+        .unwrap();
         for row in coverage.lines() {
             let fields: Vec<_> = row.split('\t').collect();
             assert_eq!(fields[4], "1");
@@ -216,6 +219,7 @@ fn export_fixture(
         bam_sort: sort.clone(),
         meth_sort: sort,
         compression_level: 6,
+        output_threads: 1,
         outputs: Default::default(),
         save_fragments: false,
         memory_bytes: if in_memory { 16 << 20 } else { 2 << 20 },
@@ -229,7 +233,7 @@ fn export_fixture(
     )
     .unwrap();
     let mut coverage = String::new();
-    flate2::read::GzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
+    flate2::read::MultiGzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
         .unwrap();
     let mut bam = noodles_bam::io::reader::Builder
@@ -498,6 +502,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             bam_sort: sort.clone(),
             meth_sort: sort,
             compression_level: 6,
+            output_threads: 1,
             memory_bytes,
             outputs: Default::default(),
             save_fragments: false,
@@ -518,9 +523,11 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             Some(0)
         );
         let mut coverage = String::new();
-        flate2::read::GzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
-            .read_to_string(&mut coverage)
-            .unwrap();
+        flate2::read::MultiGzDecoder::new(
+            fs::File::open(output.join("methylation.cov.gz")).unwrap(),
+        )
+        .read_to_string(&mut coverage)
+        .unwrap();
         let count = if grouping == MoleculeGroupingPolicy::None {
             3
         } else {
@@ -670,6 +677,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 meth_sort: sort,
                 memory_bytes,
                 compression_level: 6,
+                output_threads: 1,
                 outputs: citlali::workflow::command::OutputRequest {
                     pat: mode == AnalysisMode::Meth,
                     cx_report: mode == AnalysisMode::Meth,
@@ -756,7 +764,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                     prior_mbias = Some(mbias);
                 }
                 let mut decoded = String::new();
-                flate2::read::GzDecoder::new(
+                flate2::read::MultiGzDecoder::new(
                     fs::File::open(root.join("methylation.cov.gz")).unwrap(),
                 )
                 .read_to_string(&mut decoded)

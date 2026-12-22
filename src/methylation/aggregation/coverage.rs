@@ -1,17 +1,21 @@
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-
-use flate2::write::GzEncoder;
-use flate2::Compression;
 
 use super::cytosine_report::{CpgReportWriter, CxReportWriter};
 use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggregationError};
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
+use crate::output::bgzf::{
+    acquire_worker_memory, desired_workers_for_budget, partition_table_threads, BgzfWriter,
+};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::Sha256Writer;
+use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+
+const TABLE_ROW_BUFFER_BYTES: usize = 64 * 1024;
+const TABLE_IO_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TableStats {
@@ -20,34 +24,109 @@ pub(crate) struct TableStats {
     pub(crate) rows: u64,
 }
 
-/// A gzip table and the statistics of what it holds.
+fn partial_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    path.with_file_name(name)
+}
+
+/// Removes an unpublished `.partial` file on drop.
+struct PartialFileGuard(Option<PathBuf>);
+
+impl PartialFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// A BGZF-compressed gzip table and the statistics of what it holds.
 pub(super) struct TableWriter {
     path: PathBuf,
-    encoder: GzEncoder<Sha256Writer<File>>,
+    partial_path: PathBuf,
+    encoder: BgzfWriter<BufWriter<Sha256Writer<File>>>,
+    row_buf: Vec<u8>,
     rows: u64,
+    _worker_credit: Option<MemoryCredit>,
+    // Declared last so `encoder` is dropped (joining background threads and
+    // closing the file) before `partial_path` is removed on error.
+    partial_guard: PartialFileGuard,
 }
 
 impl TableWriter {
     pub(super) fn create(
         path: &Path,
-        compression: Compression,
+        compression_level: u32,
+        thread_budget: usize,
+        memory: &MemoryBudget,
+        headroom_bytes: usize,
     ) -> Result<Self, SiteAggregationError> {
-        let file = File::create_new(path)
-            .map_err(|source| io_error("create cytosine output", path, source))?;
-        let encoder = GzEncoder::new(Sha256Writer::new(file), compression);
+        if path.exists() {
+            return Err(io_error(
+                "create cytosine output",
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "output file already exists",
+                ),
+            ));
+        }
+        let partial = partial_path(path);
+        let file = File::create_new(&partial)
+            .map_err(|source| io_error("create cytosine output", &partial, source))?;
+        let partial_guard = PartialFileGuard::new(partial.clone());
+        let desired_workers = desired_workers_for_budget(thread_budget);
+        let (worker_count, worker_credit) =
+            acquire_worker_memory(memory, desired_workers, false, headroom_bytes);
+        let encoder = BgzfWriter::new(
+            BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, Sha256Writer::new(file)),
+            compression_level.min(9),
+            worker_count,
+            false,
+        )
+        .map_err(|source| io_error("create cytosine BGZF", &partial, source))?;
         Ok(Self {
             path: path.to_owned(),
+            partial_path: partial,
             encoder,
+            row_buf: Vec::with_capacity(TABLE_ROW_BUFFER_BYTES + 256),
             rows: 0,
+            _worker_credit: worker_credit,
+            partial_guard,
         })
     }
 
     pub(super) fn write_row(&mut self, row: std::fmt::Arguments<'_>) -> Result<(), String> {
-        self.encoder
+        self.row_buf
             .write_fmt(row)
-            .and_then(|()| self.encoder.write_all(b"\n"))
-            .map_err(|error| format!("write cytosine output {}: {error}", self.path.display()))?;
+            .map_err(|error| format!("format cytosine output {}: {error}", self.path.display()))?;
+        self.row_buf.push(b'\n');
         self.rows += 1;
+        if self.row_buf.len() >= TABLE_ROW_BUFFER_BYTES {
+            self.flush_row_buf()?;
+        }
+        Ok(())
+    }
+
+    fn flush_row_buf(&mut self) -> Result<(), String> {
+        if self.row_buf.is_empty() {
+            return Ok(());
+        }
+        self.encoder
+            .write_all(&self.row_buf)
+            .map_err(|error| format!("write cytosine output {}: {error}", self.path.display()))?;
+        self.row_buf.clear();
         Ok(())
     }
 
@@ -55,18 +134,36 @@ impl TableWriter {
         &self.path
     }
 
-    pub(super) fn finish(self) -> Result<TableStats, SiteAggregationError> {
-        let writer = self
+    pub(super) fn finish(mut self) -> Result<TableStats, SiteAggregationError> {
+        if !self.row_buf.is_empty() {
+            self.encoder
+                .write_all(&self.row_buf)
+                .map_err(|source| io_error("write cytosine output", &self.partial_path, source))?;
+            self.row_buf.clear();
+        }
+        let output = self
             .encoder
             .finish()
-            .map_err(|source| io_error("finish cytosine output", &self.path, source))?;
+            .map_err(|source| io_error("finish cytosine output", &self.partial_path, source))?;
+        let writer = output.into_inner().map_err(|error| {
+            io_error(
+                "flush cytosine output",
+                &self.partial_path,
+                error.into_error(),
+            )
+        })?;
         writer
             .get_ref()
             .sync_all()
-            .map_err(|source| io_error("sync cytosine output", &self.path, source))?;
+            .map_err(|source| io_error("sync cytosine output", &self.partial_path, source))?;
+        let sha256 = writer.digest();
+        drop(writer);
+        fs::rename(&self.partial_path, &self.path)
+            .map_err(|source| io_error("publish cytosine output", &self.path, source))?;
+        self.partial_guard.disarm();
         Ok(TableStats {
             path: self.path,
-            sha256: writer.digest(),
+            sha256,
             rows: self.rows,
         })
     }
@@ -140,13 +237,12 @@ pub(super) struct CoverageStats {
 }
 
 pub(super) struct CoverageWriter<'a> {
-    encoder: Option<GzEncoder<Sha256Writer<File>>>,
+    coverage: Option<TableWriter>,
     cx_report: Option<CxReportWriter<'a>>,
     cpg_report: Option<CpgReportWriter<'a>>,
     merged_coverage: Option<MergedCoverageWriter<'a>>,
     reference: &'a CanonicalReference,
     target: CoverageTarget,
-    path: PathBuf,
     records_written: u64,
 }
 
@@ -155,51 +251,63 @@ impl<'a> CoverageWriter<'a> {
         path: &Path,
         reference: &'a CanonicalReference,
         config: &BismarkCoverageConfig,
+        output_threads: usize,
+        memory: &MemoryBudget,
+        headroom_bytes: usize,
     ) -> Result<Self, SiteAggregationError> {
-        let encoder = config
-            .write_coverage
-            .then(|| {
-                let file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(path)
-                    .map_err(|source| io_error("create partial coverage", path, source))?;
-                Ok::<_, SiteAggregationError>(GzEncoder::new(
-                    Sha256Writer::new(file),
-                    Compression::new(config.compression_level.min(9)),
-                ))
-            })
-            .transpose()?;
+        let [cx_threads, cpg_threads, cov_threads, merged_threads] = partition_table_threads(
+            output_threads,
+            [
+                config.cx_report_path.is_some(),
+                config.cpg_report_path.is_some(),
+                config.write_coverage,
+                config.merged_coverage_path.is_some(),
+            ],
+        );
+        let level = config.compression_level.min(9);
         let cx_report = config
             .cx_report_path
             .as_deref()
-            .map(|path| {
+            .map(|report_path| {
                 CxReportWriter::create(
-                    path,
+                    report_path,
                     reference,
-                    Compression::new(config.compression_level.min(9)),
+                    level,
+                    cx_threads,
+                    memory,
+                    headroom_bytes,
                 )
             })
             .transpose()?;
         let cpg_report = config
             .cpg_report_path
             .as_deref()
-            .map(|path| {
+            .map(|report_path| {
                 CpgReportWriter::create(
-                    path,
+                    report_path,
                     reference,
-                    Compression::new(config.compression_level.min(9)),
+                    level,
+                    cpg_threads,
+                    memory,
+                    headroom_bytes,
                 )
             })
+            .transpose()?;
+        let coverage = config
+            .write_coverage
+            .then(|| TableWriter::create(path, level, cov_threads, memory, headroom_bytes))
             .transpose()?;
         let merged_coverage = config
             .merged_coverage_path
             .as_deref()
-            .map(|path| {
+            .map(|report_path| {
                 Ok::<_, SiteAggregationError>(MergedCoverageWriter {
                     table: TableWriter::create(
-                        path,
-                        Compression::new(config.compression_level.min(9)),
+                        report_path,
+                        level,
+                        merged_threads,
+                        memory,
+                        headroom_bytes,
                     )?,
                     reference,
                     pending: None,
@@ -207,30 +315,20 @@ impl<'a> CoverageWriter<'a> {
             })
             .transpose()?;
         Ok(Self {
+            coverage,
             cx_report,
             cpg_report,
             merged_coverage,
-            encoder,
             reference,
             target: config.target,
-            path: path.to_owned(),
             records_written: 0,
         })
     }
 
     pub(super) fn finish(self) -> Result<CoverageStats, SiteAggregationError> {
         let digest = self
-            .encoder
-            .map(|encoder| {
-                let writer = encoder
-                    .finish()
-                    .map_err(|source| io_error("finish gzip stream", &self.path, source))?;
-                writer
-                    .get_ref()
-                    .sync_all()
-                    .map_err(|source| io_error("sync partial coverage", &self.path, source))?;
-                Ok::<_, SiteAggregationError>(writer.digest())
-            })
+            .coverage
+            .map(|table| table.finish().map(|stats| stats.sha256))
             .transpose()?;
         let cx_report = self.cx_report.map(CxReportWriter::finish).transpose()?;
         let cpg_report = self.cpg_report.map(CpgReportWriter::finish).transpose()?;
@@ -278,7 +376,7 @@ impl<'a> CoverageWriter<'a> {
             return Ok(());
         };
         self.records_written += 1;
-        let Some(encoder) = &mut self.encoder else {
+        let Some(coverage) = &mut self.coverage else {
             return Ok(());
         };
         let contig = self
@@ -288,12 +386,10 @@ impl<'a> CoverageWriter<'a> {
         // Evidence construction bounds the coordinate to this contig.
         let coordinate = key.reference_coordinate + 1;
         let percent = percent_text(methylated, denominator);
-        writeln!(
-            encoder,
+        coverage.write_row(format_args!(
             "{}\t{}\t{}\t{}\t{}\t{}",
             contig.name, coordinate, coordinate, percent, methylated, unmethylated
-        )
-        .map_err(|error| error.to_string())
+        ))
     }
 }
 
@@ -312,5 +408,37 @@ pub(super) fn io_error(
         operation,
         path: path.to_owned(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multithreaded_table_writer_drops_cleanly_and_removes_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("methylation.CX_report.txt.gz");
+        let partial = partial_path(&path);
+        let memory = MemoryBudget::new(32 * 1024 * 1024).unwrap();
+
+        {
+            let mut writer = TableWriter::create(&path, 6, 4, &memory, 0).unwrap();
+            assert!(partial.exists());
+            for i in 0..5000_u64 {
+                writer
+                    .write_row(format_args!("chr1\t{}\t+\t1\t0\tCG\tCGA", i + 1))
+                    .unwrap();
+            }
+            // Drop without calling finish() to simulate a mid-stream failure.
+        }
+
+        assert!(
+            !partial.exists(),
+            "partial file must be removed after writer drop"
+        );
+        assert!(!path.exists(), "final file must not exist on failure");
+        assert_eq!(memory.snapshot().current_bytes, 0);
+        assert!(memory.snapshot().peak_bytes <= memory.limit_bytes());
     }
 }

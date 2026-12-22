@@ -82,6 +82,7 @@ pub struct BamOutputConfig {
     pub bam_path: PathBuf,
     pub external_sort: ExternalSortConfig,
     pub compression_level: u32,
+    pub output_threads: usize,
 }
 
 #[derive(Debug)]

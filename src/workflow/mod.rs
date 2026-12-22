@@ -36,6 +36,7 @@ pub struct WorkflowOutputConfig {
     pub bam_sort: ExternalSortConfig,
     pub meth_sort: ExternalSortConfig,
     pub compression_level: u32,
+    pub output_threads: usize,
     pub memory_bytes: usize,
     pub outputs: OutputRequest,
     pub save_fragments: bool,
@@ -49,6 +50,7 @@ fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputCo
         bam_path: config.root.join(options.projection.filename()),
         external_sort: config.bam_sort.clone(),
         compression_level: config.compression_level,
+        output_threads: config.output_threads.max(1),
     }
 }
 fn coverage_config(
@@ -76,6 +78,8 @@ fn coverage_config(
         .merged_coverage
         .then(|| config.root.join("methylation.merged_CpG.cov.gz"));
     coverage.mbias_report = config.outputs.mbias_report;
+    coverage.compression_level = config.compression_level;
+    coverage.output_threads = config.output_threads.max(1);
     coverage
 }
 struct DownstreamConsumers<'a> {
@@ -205,6 +209,7 @@ fn timed<T, E>(finish: impl FnOnce() -> Result<T, E>) -> Result<(T, u64), E> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize(
     run: Option<&RuntimeStats>,
     artifact: Option<PathBuf>,
@@ -212,6 +217,7 @@ fn finalize(
     consumers: DownstreamConsumers<'_>,
     memory: &MemoryBudget,
     spill_tracker: &SpillDiskTracker,
+    output_threads: usize,
     started: Instant,
 ) -> Result<WorkflowSummary, String> {
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -232,17 +238,18 @@ fn finalize(
     let grouped_ms = elapsed_ms();
     let methylation_settings = meth.as_ref().map(MolecularMethylationConsumer::settings);
     const OUTPUT_STACK_BYTES: usize = 1024 * 1024;
-    let parallel = run.map_or_else(
-        || thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 1),
-        |stats| stats.active_worker_count > 1,
-    );
+    let output_threads = run
+        .map_or(output_threads, |stats| stats.active_worker_count)
+        .max(1);
+    let parallel = output_threads > 1;
     // With both sorts in memory, only the BAM sink can still request
     // additional credit. Leave it room when admitting the extra stack.
+    let bam_in_memory_bytes = bam.as_ref().and_then(BamConsumer::in_memory_finish_bytes);
     let stack = if parallel
         && meth
             .as_ref()
             .is_some_and(MolecularMethylationConsumer::finishes_in_memory)
-        && let Some(bytes) = bam.as_ref().and_then(BamConsumer::in_memory_finish_bytes)
+        && let Some(bytes) = bam_in_memory_bytes
         && bytes.saturating_add(OUTPUT_STACK_BYTES) <= memory.limit_bytes()
     {
         memory
@@ -251,12 +258,30 @@ fn finalize(
     } else {
         None
     };
+    let (meth_threads, bam_threads, meth_headroom_bytes) = if stack.is_some() {
+        // BAM and methylation finalize concurrently: split the thread budget so
+        // combined active threads stay within `output_threads`.
+        let bam_share = (output_threads / 2).max(1);
+        let meth_share = (output_threads - bam_share).max(1);
+        (meth_share, bam_share, bam_in_memory_bytes.unwrap_or(0))
+    } else {
+        // Sequential finalization: each stage gets the full thread budget.
+        (output_threads, output_threads, 0)
+    };
     let finish_meth = || {
-        meth.map(|meth| timed(|| meth.finish_with_contigs(contigs.context_calls.as_deref_mut())))
-            .transpose()
+        meth.map(|meth| {
+            timed(|| {
+                meth.finish_with_contigs_and_threads(
+                    contigs.context_calls.as_deref_mut(),
+                    meth_threads,
+                    meth_headroom_bytes,
+                )
+            })
+        })
+        .transpose()
     };
     let finish_bam = || {
-        bam.map(|bam| timed(|| bam.finish()))
+        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads)))
             .transpose()
             .map_err(|error| error.to_string())
     };
@@ -474,6 +499,7 @@ fn run(
         downstream,
         &memory,
         spill_tracker,
+        config.output_threads,
         started,
     )
 }
@@ -506,6 +532,7 @@ pub fn export(
         downstream,
         &memory,
         spill_tracker,
+        config.output_threads,
         started,
     )
 }

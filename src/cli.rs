@@ -369,6 +369,13 @@ pub struct ExportArgs {
         help = "New directory for results and reports"
     )]
     pub output: PathBuf,
+    #[arg(
+        short = 't',
+        long,
+        value_name = "N",
+        help = THREADS_HELP
+    )]
+    pub threads: Option<usize>,
     #[arg(short = 'm', long = "mem", value_name = "SIZE", value_parser = parse_memory_size,
         help = MEMORY_HELP)]
     pub memory: Option<u64>,
@@ -625,6 +632,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         &args.reference,
         &args.artifact,
         args.output.clone(),
+        args.threads,
         args.memory,
         args.temp_dir.as_deref(),
         outputs,

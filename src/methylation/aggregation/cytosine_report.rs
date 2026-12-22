@@ -2,12 +2,11 @@
 
 use std::path::Path;
 
-use flate2::Compression;
-
 use super::coverage::{io_error, TableStats, TableWriter};
 use super::{MethylationSiteKey, SiteAggregationError};
 use crate::methylation::CytosineContext;
 use crate::reference::CanonicalReference;
+use crate::runtime::memory::MemoryBudget;
 
 const WINDOW: u64 = 1 << 16;
 /// Bases needed on either side of a cytosine to read its trinucleotide.
@@ -104,10 +103,19 @@ impl<'a> CxReportWriter<'a> {
     pub(super) fn create(
         path: &Path,
         reference: &'a CanonicalReference,
-        compression: Compression,
+        compression_level: u32,
+        thread_budget: usize,
+        memory: &MemoryBudget,
+        headroom_bytes: usize,
     ) -> Result<Self, SiteAggregationError> {
         Ok(Self {
-            output: TableWriter::create(path, compression)?,
+            output: TableWriter::create(
+                path,
+                compression_level,
+                thread_budget,
+                memory,
+                headroom_bytes,
+            )?,
             bases: Trinucleotides::new(reference),
         })
     }
@@ -163,10 +171,19 @@ impl<'a> CpgReportWriter<'a> {
     pub(super) fn create(
         path: &Path,
         reference: &'a CanonicalReference,
-        compression: Compression,
+        compression_level: u32,
+        thread_budget: usize,
+        memory: &MemoryBudget,
+        headroom_bytes: usize,
     ) -> Result<Self, SiteAggregationError> {
         Ok(Self {
-            output: TableWriter::create(path, compression)?,
+            output: TableWriter::create(
+                path,
+                compression_level,
+                thread_budget,
+                memory,
+                headroom_bytes,
+            )?,
             bases: Trinucleotides::new(reference),
             contig: 0,
             position: 0,
