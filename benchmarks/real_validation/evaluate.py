@@ -80,18 +80,21 @@ def read_length(record):
     return sum(n for n, op in record.cigar if op in 'MIS=XH')
 
 
-def template_positions(record):
-    """{offset from the 5' end of the original read: (contig, reverse, reference position)}"""
-    length, reverse = read_length(record), bool(record.flag & 16)
-    query, reference, places = 0, record.position, {}
-    for n, op in record.cigar:
+def cigar_positions(contig, reverse, position, cigar, length):
+    """{offset from the 5' end of the original read of `length` bases: (contig, reverse, reference position)}"""
+    query, reference, places = 0, position, {}
+    for n, op in cigar:
         if op in 'M=X':
             for i in range(n):
                 offset = query + i
-                places[length - 1 - offset if reverse else offset] = record.contig, reverse, reference + i
+                places[length - 1 - offset if reverse else offset] = contig, reverse, reference + i
         query += n if op in 'MIS=XH' else 0
         reference += n if op in 'MDN=X' else 0
     return places
+
+
+def template_positions(record):
+    return cigar_positions(record.contig, bool(record.flag & 16), record.position, record.cigar, read_length(record))
 
 
 def query_masks(record):
@@ -387,7 +390,8 @@ def endpoints_report(test, baseline=(), min_clip=1, adapters=(None, None), min_o
     }
     if not any(adapters):
         report['subset_caveat'] = (f'No adapter given: fragments below {min_overlap} bases are not recognised and '
-                                   'count as non_read_through, and an overlap is not checked against the adapter.')
+                                   'count as ambiguous (no_overlap_or_adapter), and an overlap is not checked '
+                                   'against the adapter.')
     return report | {'all': cohort.report(counts) | everything, 'strata': strata}
 
 
@@ -399,21 +403,25 @@ MAPQ_BINS = ((0, '0'), (9, '1-9'), (19, '10-19'), (29, '20-29'), (39, '30-39'), 
              (254, '60-254'), (255, 'unavailable'))
 QUANTILES = (1, 5, 25, 50, 75, 95, 99)
 
-Piece = namedtuple('Piece', 'contig reverse start end clip_left clip_right')
-PlacedRead = namedtuple('PlacedRead', 'kind mapq proper pieces')
+Piece = namedtuple('Piece', 'contig reverse start end clip_left clip_right cigar')
+PlacedRead = namedtuple('PlacedRead', 'kind mapq proper length pieces')
 
 
 def piece(record):
-    """Aligned reference span of a record and the clipped bases on its left and right."""
+    """Aligned reference span of a record, the clipped bases on its left and right, and its CIGAR."""
     span = sum(n for n, op in record.cigar if op in 'MDN=X')
     aligned = [i for i, (_, op) in enumerate(record.cigar) if op not in 'SHP']
     left, right = (sum(n for n, op in part if op in 'SH')
                    for part in (record.cigar[:aligned[0]], record.cigar[aligned[-1] + 1:]))
-    return Piece(record.contig, bool(record.flag & 16), record.position, record.position + span, left, right)
+    return Piece(record.contig, bool(record.flag & 16), record.position, record.position + span, left, right,
+                 tuple(record.cigar))
 
 
 def placed_read(primary, supplementaries):
-    return PlacedRead(alignment_class(primary, supplementaries), primary.mapq, bool(primary.flag & 2),
+    length = read_length(primary)
+    if any(read_length(record) != length for record in supplementaries):
+        raise ValueError(f'{primary.name}: CIGARs of one read describe different read lengths')
+    return PlacedRead(alignment_class(primary, supplementaries), primary.mapq, bool(primary.flag & 2), length,
                       tuple(piece(record) for record in (primary, *supplementaries)))
 
 
@@ -435,8 +443,9 @@ def quantiles(sizes):
 
 def placement_agreement(a, b, tolerance):
     """How two placements of one read relate. The first piece is the primary record."""
-    def same_position(x, y):
-        """Equal at either end once clipped bases are added back, so clipping, an indel or trimming is no conflict."""
+    def one_end_agrees(x, y):
+        """Equal at either end once clipped bases are added back. The bases in between may still be placed apart or
+        by one tool only, which base_agreement counts."""
         return (x.contig, x.reverse) == (y.contig, y.reverse) and (
             abs((x.start - x.clip_left) - (y.start - y.clip_left)) <= tolerance
             or abs((x.end + x.clip_right) - (y.end + y.clip_right)) <= tolerance)
@@ -444,17 +453,51 @@ def placement_agreement(a, b, tolerance):
     x, y = a.pieces[0], b.pieces[0]
     if (x.contig, x.reverse) == (y.contig, y.reverse) and max(abs(x.start - y.start), abs(x.end - y.end)) <= tolerance:
         return 'same_span'
-    if same_position(x, y):
-        return 'same_position_other_span'
-    if any(same_position(p, q) for p in a.pieces for q in b.pieces):
+    if one_end_agrees(x, y):
+        return 'one_end_agrees'
+    if any(one_end_agrees(p, q) for p in a.pieces for q in b.pieces):
         return 'only_another_piece_agrees'
     if x.contig == y.contig and x.reverse != y.reverse and x.start < y.end and y.start < x.end:
         return 'opposite_strand'
     return 'different_locus'
 
 
-AGREEMENT = ('same_span', 'same_position_other_span', 'only_another_piece_agrees', 'opposite_strand',
-             'different_locus', 'only_citlali', 'only_baseline', 'neither')
+AGREEMENT = ('same_span', 'one_end_agrees', 'only_another_piece_agrees', 'opposite_strand', 'different_locus',
+             'only_citlali', 'only_baseline', 'neither')
+CONFLICT = 'conflict'
+ALIGNED_BASES = ('same_coordinate', 'different_coordinate', 'only_citlali', 'only_baseline')
+BASE_AGREEMENT = (*ALIGNED_BASES, 'neither_aligned')
+
+
+def base_places(read):
+    """{offset from the 5' end of the original read: place, or CONFLICT where pieces of the read disagree}"""
+    places = {}
+    for part in read.pieces:
+        for offset, place in cigar_positions(part.contig, part.reverse, part.start, part.cigar, read.length).items():
+            if places.setdefault(offset, place) != place:
+                places[offset] = CONFLICT
+    return places
+
+
+def base_agreement(a, b):
+    """Counter of BASE_AGREEMENT over every base of a read of equal length in both tools. There is no tolerance."""
+    ours, theirs, counts = base_places(a), base_places(b), Counter()
+    for offset in range(a.length):
+        x, y = ours.get(offset), theirs.get(offset)
+        if x is None or y is None:
+            counts['only_citlali' if x else 'only_baseline' if y else 'neither_aligned'] += 1
+        else:
+            counts['same_coordinate' if x == y != CONFLICT else 'different_coordinate'] += 1
+    return counts
+
+
+def base_agreement_summary(counts):
+    same = counts['same_coordinate']
+    keys = 'assessed_both_mapped_reads', 'uncomparable_length_reads', *BASE_AGREEMENT
+    return {key: counts[key] for key in keys} | {
+        'same_coordinate_fraction_of_read_bases': ratio(same, sum(counts[key] for key in BASE_AGREEMENT)),
+        'same_coordinate_fraction_of_union_aligned': ratio(same, sum(counts[key] for key in ALIGNED_BASES)),
+    }
 
 
 def dna_report(panel, citlali, baseline, baseline_name='baseline', tolerance=5, min_mapq=20, *, input_fastq, **fastqs):
@@ -490,12 +533,18 @@ def dna_report(panel, citlali, baseline, baseline_name='baseline', tolerance=5, 
 
     ours, theirs = outputs.values()
     agreement, confident, reasons, pair_moves = Counter(), defaultdict(Counter), defaultdict(Counter), Counter()
+    bases = defaultdict(Counter)
     for key in cohort.reads:
         a, b = ours.get(key), theirs.get(key)
         if a and b:
             kind = placement_agreement(a, b, tolerance)
             sides = [side for side, read in (('citlali', a), ('baseline', b)) if min_mapq <= read.mapq < 255]
             confident[kind]['both' if len(sides) == 2 else f'only_{sides[0]}' if sides else 'neither'] += 1
+            if a.length == b.length:
+                bases[kind]['assessed_both_mapped_reads'] += 1
+                bases[kind].update(base_agreement(a, b))
+            else:
+                bases[kind]['uncomparable_length_reads'] += 1
         elif a:
             kind = 'only_citlali'
             reasons[kind][cohort.status(key, theirs, read_kind, cohort.baseline_trimmed)] += 1
@@ -520,6 +569,8 @@ def dna_report(panel, citlali, baseline, baseline_name='baseline', tolerance=5, 
         'agreement': {
             'tolerance': tolerance,
             'reads': {kind: agreement[kind] for kind in AGREEMENT},
+            'bases': base_agreement_summary(sum(bases.values(), Counter())),
+            'bases_by_stratum': {kind: base_agreement_summary(bases[kind]) for kind in AGREEMENT if kind in bases},
             'other_tool_status': {kind: dict(sorted(value.items())) for kind, value in sorted(reasons.items())},
             f'reads_with_mapq_at_least_{min_mapq}': {kind: dict(sorted(confident[kind].items()))
                                                      for kind in AGREEMENT if kind in confident},

@@ -375,6 +375,7 @@ class Hairpin(Files):
             hairpin_proxy.score(truth, self.write('pair.sam', sam('x', 99), sam('x', 147)))
 
 
+NO_EVIDENCE = 'ambiguous', 'no_overlap_or_adapter', None
 ADAPTERS = 'AGATCGGAAGAGCACACGTCTGAAC', 'AGATCGGAAGAGCGTCGTGTAGGGA'
 
 
@@ -397,10 +398,26 @@ class Endpoints(Files):
         for size in (20, 35, 49, 50):
             with self.subTest(size):
                 self.assertEqual(self.classify(size), ('true_3p_endpoint', 'overlap', size))
-        for size, evidence in ((51, 'overlap_of_longer_fragment'), (80, 'overlap_of_longer_fragment'),
-                               (81, 'no_overlap_or_adapter'), (300, 'no_overlap_or_adapter')):
+        for size, expected in ((51, ('non_read_through', 'overlap_of_longer_fragment', None)),
+                               (80, ('non_read_through', 'overlap_of_longer_fragment', None)),
+                               (81, NO_EVIDENCE), (300, NO_EVIDENCE)):
             with self.subTest(size):
-                self.assertEqual(self.classify(size), ('non_read_through', evidence, None))
+                self.assertEqual(self.classify(size), expected)
+
+    def test_absent_evidence_is_ambiguous(self):
+        swap = str.maketrans('ACGT', 'CATG')
+        for size in (10, 12, 19):
+            r1, r2 = mates(self.genome[:size], 50)
+            wrong_ends = [bases[:30] + bases[30:].translate(swap) for bases in (r1, r2)]
+            no_calls = [bases[:30] + 'N' * 20 for bases in (r1, r2)]
+            for name, pair in (('clean', (r1, r2)), ('mismatched', wrong_ends), ('low quality', no_calls)):
+                with self.subTest(name, size=size):
+                    self.assertEqual(endpoints.classify(*pair), NO_EVIDENCE)
+        # The same poor ends hide the overlap of fragments that are long enough for the rule.
+        for size in (25, 60):
+            r1, r2 = mates(self.genome[:size], 50)
+            with self.subTest('mismatched overlap', size=size):
+                self.assertEqual(endpoints.classify(r1.translate(swap), r2), NO_EVIDENCE)
 
     def test_bisulfite_reads_overlap_without_a_conversion_rule(self):
         converted = self.genome[:40].replace('C', 'T')
@@ -414,12 +431,12 @@ class Endpoints(Files):
     def test_adapter_read_through(self):
         self.assertEqual(self.classify(30, adapters=ADAPTERS), ('true_3p_endpoint', 'overlap_and_adapter', 30))
         # Too short for the overlap rule: only the adapter shows the end.
-        self.assertEqual(self.classify(12), ('non_read_through', 'no_overlap_or_adapter', None))
+        self.assertEqual(self.classify(12), NO_EVIDENCE)
         self.assertEqual(self.classify(12, adapters=ADAPTERS), ('true_3p_endpoint', 'adapter', 12))
         self.assertEqual(self.classify(12, adapters=(ADAPTERS[0], None)), ('true_3p_endpoint', 'adapter', 12))
         # A tail below min_adapter cannot be checked and does not contradict the overlap.
         self.assertEqual(self.classify(45, adapters=ADAPTERS), ('true_3p_endpoint', 'overlap', 45))
-        self.assertEqual(self.classify(300, adapters=ADAPTERS).kind, 'non_read_through')
+        self.assertEqual(self.classify(300, adapters=ADAPTERS), NO_EVIDENCE)
 
     def test_ambiguous_evidence(self):
         r1, r2 = mates(self.genome[:30], 50)
@@ -440,13 +457,15 @@ class Endpoints(Files):
     def test_mismatches_and_n(self):
         r1, r2 = mates(self.genome[:40], 50)
         swap = str.maketrans('ACGT', 'CATG')
-        for changed, kind in ((4, 'true_3p_endpoint'), (5, 'non_read_through')):
-            self.assertEqual(endpoints.classify(r1[:changed].translate(swap) + r1[changed:], r2).kind, kind)
+        for changed, expected in ((4, ('true_3p_endpoint', 'overlap', 40)), (5, NO_EVIDENCE)):
+            self.assertEqual(endpoints.classify(r1[:changed].translate(swap) + r1[changed:], r2), expected)
         self.assertEqual(endpoints.classify('N' * 10 + r1[10:], r2).length, 40)
 
     def library(self):
-        """end: 60 bp read by 2 x 100, long: 300 bp, repeat: ambiguous, lost: 60 bp and absent from the BAM."""
-        pairs = {'end': mates(self.genome[:60], 100), 'long': mates(self.genome[:300], 100),
+        """2 x 100 reads. end: 60 bp, long: 150 bp with a 50 bp overlap, apart: 300 bp without evidence,
+        repeat: several overlaps, lost: 60 bp and absent from the BAM."""
+        pairs = {'end': mates(self.genome[:60], 100), 'long': mates(self.genome[:150], 100),
+                 'apart': mates(self.genome[:300], 100),
                  'repeat': ('AC' * 50, 'GT' * 50), 'lost': mates(self.genome[100:160], 100)}
         return [self.fastq(f'raw{m + 1}.fq', [(f'{n}/{m + 1}', reads[m], 'I') for n, reads in pairs.items()])
                 for m in (0, 1)]
@@ -457,12 +476,13 @@ class Endpoints(Files):
         test = self.write(
             't.sam', sam('end', 99, cigar='60M40S'), sam('end', 147, cigar='30S70M'),
             sam('long', 99, 101, 40, '50M50S', tag), sam('long', 2147, 5, 40, '40H60M', contig='chr2'),
-            sam('long', 147, cigar='100M'), sam('repeat', 77, 0, 0, '*'), sam('repeat', 141, 0, 0, '*'))
+            sam('long', 147, cigar='100M'), sam('repeat', 77, 0, 0, '*'), sam('repeat', 141, 0, 0, '*'),
+            sam('apart', 99, cigar='100M'), sam('apart', 147, 301, cigar='100M'))
         base = self.write('b.sam', sam('end', 99, cigar='60M'), sam('long', 147, cigar='100M'))
         report = evaluate.endpoints_report([test], [base], adapters=ADAPTERS, input_fastq=raw)
         strata = report['strata']
         self.assertEqual({kind: value['pairs'] for kind, value in strata.items()},
-                         {'true_3p_endpoint': 2, 'non_read_through': 1, 'ambiguous': 1})
+                         {'true_3p_endpoint': 2, 'non_read_through': 1, 'ambiguous': 2})
         end, longer = strata['true_3p_endpoint'], strata['non_read_through']
         self.assertEqual(end['evidence'], {'overlap_and_adapter': 2})
         self.assertEqual(end['reads'], {'soft_clipped': 2, 'missing_from_output': 2})
@@ -474,21 +494,24 @@ class Endpoints(Files):
             'insert_bases': {'aligned': 120, 'inserted': 0, 'clipped': 0},
             'beyond_end_bases': {'aligned': 10, 'inserted': 0, 'clipped': 70}})
         self.assertEqual(end['fragment_end']['baseline']['not_assessed_trimmed_reads'], 1)
+        self.assertEqual(longer['evidence'], {'overlap_of_longer_fragment': 1})
         self.assertEqual(longer['reads'], {'split': 1, 'full_length': 1})
         # The two pieces share offsets 40-49, which count once.
         self.assertEqual(longer['bases']['split'], {'aligned': 100, 'inserted': 0, 'clipped': 0})
-        self.assertEqual(strata['ambiguous']['reads'], {'unmapped_by_mapper': 2})
+        self.assertEqual(strata['ambiguous']['evidence'], {'no_overlap_or_adapter': 1, 'several_overlaps': 1})
+        self.assertEqual(strata['ambiguous']['reads'], {'unmapped_by_mapper': 2, 'full_length': 2})
         self.assertEqual((report['all']['denominator_source'], report['all']['denominator_reads']),
-                         ('input_fastq_cohort', 8))
-        for kind in {kind for value in strata.values() for kind in value['reads']}:
+                         ('input_fastq_cohort', 10))
+        for kind in report['all']['reads'].keys() | {kind for value in strata.values() for kind in value['reads']}:
             self.assertEqual(sum(value['reads'].get(kind, 0) for value in strata.values()), report['all']['reads'][kind])
-        self.assertEqual(sum(value['denominator_reads'] for value in strata.values()), 8)
+        self.assertEqual(sum(value['denominator_reads'] for value in strata.values()), 10)
         self.assertNotIn('subset_caveat', report)
 
     def test_without_adapter_or_baseline(self):
         raw = self.library()
         report = evaluate.endpoints_report([self.write('t.sam', sam('end', 99))], input_fastq=raw)
-        self.assertIn('below 20 bases', report['subset_caveat'])
+        self.assertRegex(report['subset_caveat'], r'below 20 bases .* count as ambiguous \(no_overlap_or_adapter\)')
+        self.assertNotIn('non_read_through', report['subset_caveat'])
         self.assertEqual(report['strata']['true_3p_endpoint']['evidence'], {'overlap': 2})
         self.assertNotIn('gained', report['all'])
         self.assertNotIn('baseline', report['strata']['true_3p_endpoint']['fragment_end'])
@@ -553,8 +576,8 @@ class Dna(Files):
         for expected, ours, theirs in (
                 ('same_span', [sam('x', 99, 106)], plain),
                 ('different_locus', [sam('x', 99, 107)], plain),
-                ('same_position_other_span', [sam('x', 99, 121, 40, '20S30M')], plain),
-                ('same_position_other_span', [sam('x', 99, 101, 40, '25M20D25M')], plain),
+                ('one_end_agrees', [sam('x', 99, 121, 40, '20S30M')], plain),
+                ('one_end_agrees', [sam('x', 99, 101, 40, '25M20D25M')], plain),
                 ('only_another_piece_agrees', [sam('x', 99, 101, 40, '30M20S', tag),
                                                sam('x', 2147, 5, 40, '30H20M', contig='chr2')],
                  [sam('x', 99, 5, 40, '30S20M', contig='chr2')]),
@@ -569,6 +592,69 @@ class Dna(Files):
                 self.assertEqual({k: n for k, n in reads.items() if n and k != 'neither'},
                                  {} if expected == 'neither' else {expected: 1})
                 self.assertEqual(sum(reads.values()), 2)
+
+    def bases(self, ours, theirs, stratum='one_end_agrees'):
+        """The base counts of one read in the order of BASE_AGREEMENT, and the whole `bases` report."""
+        agreement = self.report(['x'], ours, theirs)['agreement']
+        self.assertEqual(agreement['bases_by_stratum'], {stratum: agreement['bases']})
+        return [agreement['bases'][key] for key in evaluate.BASE_AGREEMENT], agreement['bases']
+
+    def test_base_agreement(self):
+        full = [sam('x', 99, 101, 40, '100M')]
+        for name, ours, theirs, expected in (
+                ('clipped', [sam('x', 99, 101, 40, '10M90S')], full, [10, 0, 0, 90, 0]),
+                ('clipped baseline', full, [sam('x', 99, 101, 40, '10M90S')], [10, 0, 90, 0, 0]),
+                ('split', [sam('x', 99, 101, 40, '10M90S'), sam('x', 2147, 5001, 40, '10H90M', contig='chr2')], full,
+                 [10, 90, 0, 0, 0]),
+                ('reverse', [sam('x', 83, 191, 40, '90S10M')], [sam('x', 83, 101, 40, '100M')], [10, 0, 0, 90, 0]),
+                # Reverse strand: 90M10H holds offsets 10-99 of the read.
+                ('reverse split', [sam('x', 83, 191, 40, '90S10M'), sam('x', 2131, 101, 40, '90M10H')],
+                 [sam('x', 83, 101, 40, '100M')], [100, 0, 0, 0, 0]),
+                ('deletion', [sam('x', 99, 101, 40, '25M20D25M')], [sam('x', 99, 101, 40, '50M')], [25, 25, 0, 0, 0]),
+                ('insertion', [sam('x', 99, 101, 40, '50M10I30M10S')], [sam('x', 99, 101, 40, '90M10S')],
+                 [50, 30, 0, 10, 10])):
+            with self.subTest(name):
+                counts, report = self.bases(ours, theirs)
+                self.assertEqual(counts, expected)
+                self.assertEqual((report['assessed_both_mapped_reads'], report['uncomparable_length_reads']), (1, 0))
+                self.assertEqual(report['same_coordinate_fraction_of_read_bases'], expected[0] / sum(expected))
+                self.assertEqual(report['same_coordinate_fraction_of_union_aligned'], expected[0] / sum(expected[:4]))
+
+    def test_conflicting_pieces_never_agree(self):
+        # The pieces share offsets 40-59 but put them at different places.
+        first, second = sam('x', 99, 101, 40, '60M40S'), sam('x', 2147, 5001, 40, '40H60M')
+        for theirs, expected in (('100M', [40, 60, 0, 0, 0]), ('40M60S', [40, 0, 60, 0, 0])):
+            with self.subTest(theirs):
+                other = [sam('x', 99, 101, 40, theirs)]
+                self.assertEqual(self.bases([first, second], other)[0], expected)
+                swapped = [expected[i] for i in (0, 1, 3, 2, 4)]
+                self.assertEqual(self.bases(other, [first, second])[0], swapped)
+        self.assertEqual(self.bases([first, second], [first, second], 'same_span')[0], [80, 20, 0, 0, 0])
+        # Pieces that agree on the shared offsets are no conflict.
+        agreeing = [first, sam('x', 2147, 141, 40, '40H60M')]
+        self.assertEqual(self.bases(agreeing, [sam('x', 99, 101, 40, '100M')])[0], [100, 0, 0, 0, 0])
+
+    def test_reads_of_different_length_have_no_base_comparison(self):
+        counts, report = self.bases([sam('x', 99, 101, 40, '100M')], [sam('x', 99, 101, 40, '90M')])
+        self.assertEqual(counts, [0] * 5)
+        self.assertEqual((report['assessed_both_mapped_reads'], report['uncomparable_length_reads']), (0, 1))
+        self.assertIsNone(report['same_coordinate_fraction_of_read_bases'])
+        self.assertIsNone(report['same_coordinate_fraction_of_union_aligned'])
+        with self.assertRaisesRegex(ValueError, 'different read lengths'):
+            self.bases([sam('x', 99, 101, 40, '10M90S'), sam('x', 2147, 5001, 40, '10H80M')], [])
+
+    def test_base_agreement_by_stratum(self):
+        agreement = self.report(
+            ['x', 'y'], [sam('x', 99), sam('x', 147, 201, 40, '10M40S'), sam('y', 99), sam('y', 147, 301)],
+            [sam('x', 99), sam('x', 147, 201), sam('y', 99, 9001), sam('y', 147, 301, 40, '40M')])['agreement']
+        strata = agreement['bases_by_stratum']
+        self.assertEqual({kind: [value[key] for key in evaluate.BASE_AGREEMENT] for kind, value in strata.items()},
+                         {'same_span': [50, 0, 0, 0, 0], 'one_end_agrees': [10, 0, 0, 40, 0],
+                          'different_locus': [0, 50, 0, 0, 0]})
+        self.assertEqual(strata['one_end_agrees']['uncomparable_length_reads'], 1)
+        for key in ('assessed_both_mapped_reads', 'uncomparable_length_reads', *evaluate.BASE_AGREEMENT):
+            self.assertEqual(agreement['bases'][key], sum(value[key] for value in strata.values()))
+        self.assertEqual(agreement['bases']['same_coordinate_fraction_of_read_bases'], 60 / 150)
 
     def test_mapq_of_disagreements(self):
         report = self.report(['x'], [sam('x', 99, 101, 60), sam('x', 147, 201, 0)],
@@ -595,7 +681,11 @@ class Manifest(unittest.TestCase):
     def test_status_and_remaining_work(self):
         self.assertTrue(self.manifest['status'].startswith('preparation'))
         self.assertIn('prepared_on', self.manifest)
-        self.assertEqual(self.manifest['tools']['citlali']['commit'], '5a5bbe90a9fe925a23914590b708f9b1c9182cf2')
+        citlali = self.manifest['tools']['citlali']
+        self.assertIsNone(citlali['commit'])
+        for text in (self.manifest['status'], self.manifest['execution'], citlali['state'],
+                     self.manifest['evaluation']['remaining_issue_72_work'][0]):
+            self.assertIn('#71 state.rs follow-up fix', text)
         self.assertIn('trim lengths and PBAT orientation wait', self.manifest['status'])
         remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
         self.assertIn('calibration runs', remaining)

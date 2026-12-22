@@ -2,8 +2,8 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "preparation; the mapper commit is recorded, but trim lengths and PBAT orientation wait for the calibration runs",
-  "execution": "not started; #70 and #71 are merged, and the calibration runs come first",
+  "status": "preparation; the mapper commit will be frozen after the #71 state.rs follow-up fix merges, and trim lengths and PBAT orientation wait for the calibration runs",
+  "execution": "not started; the #71 state.rs follow-up fix has to merge first, then the mapper commit is frozen and the calibration runs start",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
@@ -1657,8 +1657,8 @@
       "scBS-map": "https://github.com/wupengomics/scBS-map at 4aab67be46dc9a6228c376f4a140467e9f7d636b, with BS-Seeker2"
     },
     "citlali": {
-      "commit": "5a5bbe90a9fe925a23914590b708f9b1c9182cf2",
-      "state": "Frozen mapper under test: main after #70 and #71 (PR #77 and #78). Trim lengths and PBAT orientation are run settings and are still pending."
+      "commit": null,
+      "state": "Not frozen yet. The commit will be pinned immediately after the #71 state.rs follow-up fix merges. Trim lengths and PBAT orientation are run settings and are still pending."
     }
   },
   "commands": {
@@ -1726,6 +1726,7 @@
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
     "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
     "remaining_issue_72_work": [
+      "pin tools.citlali.commit once the #71 state.rs follow-up fix merges",
       "resolve manual_confirmation",
       "measure trim lengths and PBAT orientation on the calibration runs, and record them",
       "measure the insert size of short_fragment_dna",
