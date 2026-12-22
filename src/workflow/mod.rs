@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
 
-use command::OutputRequest;
+use command::{OutputKind, OutputRequest, Outputs};
 use contigs::ContigTally;
 
 mod contigs;
@@ -55,27 +55,28 @@ fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputCo
 }
 fn coverage_config(
     config: &WorkflowOutputConfig,
+    products: Outputs,
     catalog: &RunSemanticCatalog,
 ) -> BismarkCoverageConfig {
     let mut coverage = BismarkCoverageConfig::cpg(
-        config.root.join("methylation.cov.gz"),
+        products
+            .contains(OutputKind::Coverage)
+            .then(|| config.root.join("methylation.cov.gz")),
         crate::methylation::aggregation::CoverageTarget::Sample(crate::input::SampleId::new(
             catalog.sources()[0].sample_id,
         )),
     );
-    coverage.write_coverage = config.outputs.emit.coverage();
-    coverage.pat_root = config.outputs.pat.then(|| config.root.clone());
-    coverage.cx_report_path = config
-        .outputs
-        .cx_report
+    coverage.pat_root = products
+        .contains(OutputKind::Pat)
+        .then(|| config.root.clone());
+    coverage.cx_report_path = products
+        .contains(OutputKind::CxReport)
         .then(|| config.root.join("methylation.CX_report.txt.gz"));
-    coverage.cpg_report_path = config
-        .outputs
-        .cpg_report
+    coverage.cpg_report_path = products
+        .contains(OutputKind::CpgReport)
         .then(|| config.root.join("methylation.CpG_report.txt.gz"));
-    coverage.merged_coverage_path = config
-        .outputs
-        .merged_coverage
+    coverage.merged_coverage_path = products
+        .contains(OutputKind::MergedCoverage)
         .then(|| config.root.join("methylation.merged_CpG.cov.gz"));
     coverage.mbias_report = config.outputs.mbias_report;
     coverage.compression_level = config.compression_level;
@@ -120,16 +121,14 @@ fn make_consumers<'a>(
     reference: &'a CanonicalReference,
     catalog: &RunSemanticCatalog,
     config: &WorkflowOutputConfig,
-    options: BamOptions,
+    (options, products): (BamOptions, Outputs),
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
 ) -> Result<DownstreamConsumers<'a>, String> {
     if catalog.sources().len() != 1 {
         return Err("one run requires exactly one input source and library".to_owned());
     }
-    let is_methylation = catalog.analysis_mode() != AnalysisMode::Dna;
     let requested = &config.outputs;
-    requested.validate(catalog.analysis_mode())?;
     let source = &catalog.sources()[0];
     let saved = source.end_intervals;
     let apply = |flag: &str, requested: Option<crate::fragment_record::EndLengthArg>, saved| {
@@ -143,14 +142,9 @@ fn make_consumers<'a>(
         ignore_3p: apply("--ignore-3p", requested.ignore_3p, saved.ignore_3p)?,
         ..saved
     };
-    let meth = is_methylation
-        && (requested.emit.coverage()
-            || requested.pat
-            || requested.cx_report
-            || requested.cpg_report
-            || requested.merged_coverage);
+    let meth = products.has_methylation();
     let contigs = ContigTally::new(reference, meth, memory)?;
-    let bam = if !requested.emit.bam() {
+    let bam = if !products.contains(OutputKind::Bam) {
         None
     } else {
         Some(
@@ -165,7 +159,7 @@ fn make_consumers<'a>(
         )
     };
     let meth = if meth {
-        let coverage = coverage_config(config, catalog);
+        let coverage = coverage_config(config, products, catalog);
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
@@ -218,6 +212,7 @@ fn finalize(
     memory: &MemoryBudget,
     spill_tracker: &SpillDiskTracker,
     output_threads: usize,
+    staged: bool,
     started: Instant,
 ) -> Result<WorkflowSummary, String> {
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -281,7 +276,7 @@ fn finalize(
         .transpose()
     };
     let finish_bam = || {
-        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads)))
+        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads, staged)))
             .transpose()
             .map_err(|error| error.to_string())
     };
@@ -452,7 +447,7 @@ fn run(
     reference: &CanonicalReference,
     catalog: &RunSemanticCatalog,
     config: &WorkflowOutputConfig,
-    options: BamOptions,
+    output: (BamOptions, Outputs),
     spill_tracker: &SpillDiskTracker,
     streaming_bytes: usize,
     map: impl FnOnce(
@@ -465,7 +460,7 @@ fn run(
         .save_fragments
         .then(|| config.root.join(format!("mapping.{EXTENSION}")));
     let mut downstream =
-        make_consumers(reference, catalog, config, options, &memory, spill_tracker)?;
+        make_consumers(reference, catalog, config, output, &memory, spill_tracker)?;
     // Both routes stream records directly to consumers. The archive, when
     // requested, accounts for the same input and mapping statistics itself.
     let (mapping, stats) = if let Some(path) = &path {
@@ -500,6 +495,7 @@ fn run(
         &memory,
         spill_tracker,
         config.output_threads,
+        true,
         started,
     )
 }
@@ -511,6 +507,17 @@ pub fn export(
     options: BamOptions,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
+    export_inner(artifact, reference, config, options, spill_tracker, false)
+}
+
+fn export_inner(
+    artifact: &std::path::Path,
+    reference: &CanonicalReference,
+    config: &WorkflowOutputConfig,
+    options: BamOptions,
+    spill_tracker: &SpillDiskTracker,
+    staged: bool,
+) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
     fs::create_dir_all(&config.root).map_err(|error| error.to_string())?;
     let memory = MemoryBudget::new(config.memory_bytes).map_err(|error| error.to_string())?;
@@ -519,8 +526,15 @@ pub fn export(
         .reserve_now(reader.metadata().catalog.owned_bytes())
         .map_err(|error| error.to_string())?;
     let catalog = reader.metadata().catalog.clone();
-    let mut downstream =
-        make_consumers(reference, &catalog, config, options, &memory, spill_tracker)?;
+    let products = config.outputs.resolve(catalog.analysis_mode())?;
+    let mut downstream = make_consumers(
+        reference,
+        &catalog,
+        config,
+        (options, products),
+        &memory,
+        spill_tracker,
+    )?;
     while let Some((record, derivability)) = reader.next_record_with_molecule_key()? {
         downstream.push(&record, derivability)?;
     }
@@ -533,6 +547,7 @@ pub fn export(
         &memory,
         spill_tracker,
         config.output_threads,
+        staged,
         started,
     )
 }

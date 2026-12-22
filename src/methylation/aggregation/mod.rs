@@ -42,9 +42,8 @@ pub enum CoverageTarget {
 
 #[derive(Debug, Clone)]
 pub struct BismarkCoverageConfig {
-    pub path: PathBuf,
-    pub(crate) write_coverage: bool,
-    pub(crate) calibration_only: bool,
+    pub(crate) coverage_path: Option<PathBuf>,
+    pub(crate) cpg_only: bool,
     pub(crate) calibration_calls: Option<PathBuf>,
     pub(crate) pat_root: Option<PathBuf>,
     pub(crate) cx_report_path: Option<PathBuf>,
@@ -57,11 +56,25 @@ pub struct BismarkCoverageConfig {
 }
 
 impl BismarkCoverageConfig {
-    pub fn cpg(path: impl Into<PathBuf>, target: CoverageTarget) -> Self {
+    pub(crate) fn cpg(coverage_path: Option<PathBuf>, target: CoverageTarget) -> Self {
         Self {
-            path: path.into(),
-            write_coverage: true,
-            calibration_only: false,
+            coverage_path,
+            ..Self::new(target)
+        }
+    }
+
+    pub(crate) fn calibration(target: CoverageTarget, comparison: Option<PathBuf>) -> Self {
+        Self {
+            cpg_only: true,
+            calibration_calls: comparison,
+            ..Self::new(target)
+        }
+    }
+
+    fn new(target: CoverageTarget) -> Self {
+        Self {
+            coverage_path: None,
+            cpg_only: false,
             calibration_calls: None,
             pat_root: None,
             cx_report_path: None,

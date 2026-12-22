@@ -1,7 +1,6 @@
 //! Shared raw likelihoods and owner-derived physical relation projections.
 use super::*;
-use crate::mapper::alignment_semantics::prepare_likelihoods;
-use crate::mapper::evidence::{raw_observation, RawObservationId};
+use crate::mapper::evidence::{raw_likelihood, raw_likelihood_upper, RawObservationId};
 struct RawProfile {
     id: RawObservationId,
     likelihood: [i64; 4],
@@ -9,17 +8,12 @@ struct RawProfile {
 impl RawProfile {
     fn new(evidence: FragmentEvidenceView<'_, '_>, role: ReadRole, offset: usize) -> Self {
         let id = RawObservationId::new(role, offset);
-        let likelihood = if evidence.mapping_eligible(role, offset) {
-            let observation = raw_observation(evidence, id, GenomicOrientation::Forward);
-            prepare_likelihoods(&[observation])
-        } else {
-            [0; 4]
-        };
+        let likelihood = raw_likelihood(evidence, id);
         Self { id, likelihood }
     }
 
     fn upper(&self) -> Cost {
-        Cost::from(*self.likelihood.iter().max().unwrap()).max(0)
+        raw_likelihood_upper(self.likelihood)
     }
 }
 
@@ -58,23 +52,6 @@ impl Relation {
     pub(super) fn observed_junction(&self, start: usize, end: usize) -> bool {
         start > 0 && end < self.length && !self.boundary.is_some_and(|b| (start..=end).contains(&b))
     }
-}
-/// Test the same optimistic per-observation bound used by placement.
-/// Each term is nonnegative, so ordinary fragments need only a short prefix.
-pub(in crate::mapper) fn can_exceed_floor(
-    evidence: FragmentEvidenceView<'_, '_>,
-    floor: i64,
-) -> bool {
-    let mut maximum: Cost = 0;
-    for role in ReadRole::ALL {
-        for offset in evidence.template_offsets(role) {
-            maximum += RawProfile::new(evidence, role, offset).upper();
-            if maximum > Cost::from(floor) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 impl<'a> Profiles<'a> {
@@ -359,6 +336,7 @@ mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
     use crate::input::{InputReader, InputSource};
+    use crate::mapper::evidence::can_exceed_floor;
 
     #[test]
     fn candidate_and_finalized_trim_remove_both_observations_of_the_same_insert_position() {
@@ -540,6 +518,7 @@ mod tests {
         let limit = i64::try_from(profiles.maximum).unwrap();
         assert!(can_exceed_floor(profiles.evidence, limit - 1));
         assert!(!can_exceed_floor(profiles.evidence, limit));
+        assert!(!can_exceed_floor(profiles.evidence, limit + 1));
         let lengths = |delta, slack| {
             profiles
                 .overlap_lengths(2, 3, delta, slack)

@@ -2,7 +2,40 @@
 use crate::fragment::FragmentEvidenceView;
 use crate::input::ReadRole;
 use crate::mapper::align::{ObservationOrientation, RawBaseObservation};
+use crate::mapper::alignment_semantics::prepare_likelihoods;
 use crate::mapper::model::GenomicOrientation;
+
+pub(super) fn raw_likelihood(
+    evidence: FragmentEvidenceView<'_, '_>,
+    id: RawObservationId,
+) -> [i64; 4] {
+    if evidence.mapping_eligible(id.mate(), id.raw_offset()) {
+        prepare_likelihoods(&[raw_observation(evidence, id, GenomicOrientation::Forward)])
+    } else {
+        [0; 4]
+    }
+}
+
+pub(super) fn raw_likelihood_upper(likelihood: [i64; 4]) -> i128 {
+    i128::from(*likelihood.iter().max().unwrap()).max(0)
+}
+
+/// The optimistic placement bound can be checked without allocating a profile.
+pub(super) fn can_exceed_floor(evidence: FragmentEvidenceView<'_, '_>, floor: i64) -> bool {
+    let mut maximum = 0_i128;
+    for role in ReadRole::ALL {
+        for offset in evidence.template_offsets(role) {
+            maximum += raw_likelihood_upper(raw_likelihood(
+                evidence,
+                RawObservationId::new(role, offset),
+            ));
+            if maximum > i128::from(floor) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub(crate) fn raw_observation(
     evidence: FragmentEvidenceView<'_, '_>,

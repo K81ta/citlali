@@ -22,34 +22,51 @@ use crate::runtime::publish::StagedDir;
 use crate::search::{SearchError, SearchIndex, SearchSpace};
 const DEFAULT_COMPRESSION_LEVEL: u32 = 6;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum OutputSet {
-    #[default]
-    All,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OutputKind {
     Bam,
     Coverage,
-    None,
+    Pat,
+    MergedCoverage,
+    CpgReport,
+    CxReport,
 }
 
-impl OutputSet {
-    pub(crate) fn bam(self) -> bool {
-        matches!(self, Self::All | Self::Bam)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Outputs(u8);
+
+impl Outputs {
+    pub fn insert(&mut self, kind: OutputKind) -> bool {
+        let bit = 1 << (kind as u8);
+        let inserted = self.0 & bit == 0;
+        self.0 |= bit;
+        inserted
     }
-    pub(crate) fn coverage(self) -> bool {
-        matches!(self, Self::All | Self::Coverage)
+
+    pub fn contains(self, kind: OutputKind) -> bool {
+        self.0 & (1 << (kind as u8)) != 0
+    }
+
+    pub(crate) fn has_methylation(self) -> bool {
+        self.0 & !(1 << (OutputKind::Bam as u8)) != 0
+    }
+}
+
+impl FromIterator<OutputKind> for Outputs {
+    fn from_iter<T: IntoIterator<Item = OutputKind>>(iter: T) -> Self {
+        let mut outputs = Self::default();
+        for kind in iter {
+            outputs.insert(kind);
+        }
+        outputs
     }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutputRequest {
-    pub emit: OutputSet,
+    pub emit: Option<Outputs>,
     pub ignore: Option<crate::fragment_record::EndLengthArg>,
     pub ignore_3p: Option<crate::fragment_record::EndLengthArg>,
-    pub require_methylation: bool,
-    pub pat: bool,
-    pub cx_report: bool,
-    pub cpg_report: bool,
-    pub merged_coverage: bool,
     pub mbias_report: bool,
     pub no_dedup: bool,
 }
@@ -63,23 +80,30 @@ impl OutputRequest {
         }
     }
 
-    pub(crate) fn validate(self, mode: AnalysisMode) -> Result<(), String> {
-        if mode == AnalysisMode::Dna && (self.ignore.is_some() || self.ignore_3p.is_some()) {
+    pub(crate) fn wants_bam(self) -> bool {
+        self.emit
+            .is_none_or(|outputs| outputs.contains(OutputKind::Bam))
+    }
+
+    pub(super) fn resolve(self, mode: AnalysisMode) -> Result<Outputs, String> {
+        let dna = mode == AnalysisMode::Dna;
+        if dna && (self.ignore.is_some() || self.ignore_3p.is_some()) {
             return Err(
                 "--ignore and --ignore-3p require a methylation fragment artifact".to_owned(),
             );
         }
-        if mode == AnalysisMode::Dna
-            && (self.require_methylation
-                || self.emit == OutputSet::Coverage
-                || self.pat
-                || self.cx_report
-                || self.cpg_report
-                || self.merged_coverage)
-        {
-            return Err("only bam can be written for a DNA library".to_owned());
+        if let Some(outputs) = self.emit {
+            if dna && outputs.has_methylation() {
+                return Err("only bam can be written for a DNA library".to_owned());
+            }
+            return Ok(outputs);
         }
-        Ok(())
+        let mut outputs = Outputs::default();
+        outputs.insert(OutputKind::Bam);
+        if !dna {
+            outputs.insert(OutputKind::Coverage);
+        }
+        Ok(outputs)
     }
 }
 
@@ -99,11 +123,8 @@ pub struct AnalysisRunRequest {
     pub threads: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub temp_dir: Option<PathBuf>,
-    pub primer_length: EndLengths,
+    pub end_intervals: FragmentEndIntervals,
     pub max_mate_gap: u64,
-    pub mbias_length: EndLengths,
-    pub primer_length_3p: EndLengths,
-    pub mbias_length_3p: EndLengths,
     pub outputs: OutputRequest,
     pub bam: BamOptions,
     pub save_fragments: bool,
@@ -264,6 +285,15 @@ pub(super) fn make_catalog(
     RunSemanticCatalog::new(reference.reference_id(), mode, vec![entry]).map_err(|e| e.to_string())
 }
 
+pub(super) fn fragment_interpreter(
+    adapters: AdapterCandidateSource<'_>,
+    ends: FragmentEndIntervals,
+) -> FragmentInterpreter<'_> {
+    FragmentInterpreter::new_with_source(adapters)
+        .with_primer_lengths(ends.trim.0)
+        .with_trim_lengths_3p(ends.trim_3p.0)
+}
+
 pub fn execute_run(
     request: AnalysisRunRequest,
 ) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
@@ -273,7 +303,7 @@ pub fn execute_run(
 fn execute_run_inner(
     request: AnalysisRunRequest,
 ) -> Result<crate::workflow::WorkflowSummary, String> {
-    request.outputs.validate(request.mode)?;
+    let products = request.outputs.resolve(request.mode)?;
     let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
     let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;
     let adapters =
@@ -293,12 +323,7 @@ fn execute_run_inner(
         memory.budget_bytes,
         request.max_mate_gap,
     )?;
-    let end_intervals = FragmentEndIntervals {
-        trim: request.primer_length,
-        ignore: request.mbias_length,
-        trim_3p: request.primer_length_3p,
-        ignore_3p: request.mbias_length_3p,
-    };
+    let end_intervals = request.end_intervals;
     let mut assignment = SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1));
     if let Some(sample) = request.sample {
         assignment = assignment.with_sample_label(sample);
@@ -317,9 +342,7 @@ fn execute_run_inner(
         adapters,
     )?
     .with_max_mate_gap(request.max_mate_gap);
-    let interpreter = FragmentInterpreter::new_with_source(adapters)
-        .with_primer_lengths(end_intervals.trim.0)
-        .with_trim_lengths_3p(end_intervals.trim_3p.0);
+    let interpreter = fragment_interpreter(adapters, end_intervals);
     let output_threads = runtime.worker_count.max(1);
     publish(
         &request.output,
@@ -335,7 +358,7 @@ fn execute_run_inner(
                 reference,
                 &catalog,
                 config,
-                request.bam,
+                (request.bam, products),
                 spill_tracker,
                 streaming_bytes,
                 move |sink| {
@@ -456,7 +479,9 @@ pub fn execute_export(
         output_threads,
         outputs,
         false,
-        |config, spill_tracker| super::export(artifact, &reference, config, options, spill_tracker),
+        |config, spill_tracker| {
+            super::export_inner(artifact, &reference, config, options, spill_tracker, true)
+        },
     )
     .map_err(AnalysisRunError::new)
 }

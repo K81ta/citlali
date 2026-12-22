@@ -4,10 +4,12 @@ use super::*;
 use crate::fragment::FragmentEvidenceView;
 use crate::fragment_record::ObservationAnnotation;
 use crate::input::FragmentView;
-use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
-use crate::mapper::placement::{
-    admit_candidate_discovery, discover_candidate_windows_admitted, CandidateWindows, Mapper,
+use crate::mapper::discovery::{
+    admit_candidate_discovery, discover_candidate_windows_admitted, CandidateWindows,
 };
+use crate::mapper::evidence::can_exceed_floor;
+use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
+use crate::mapper::placement::{Mapper, MappingResult};
 use crate::runtime::memory::MemoryCredit;
 
 /// Only successfully admitted transient discoveries can wake a waiting worker.
@@ -145,28 +147,34 @@ impl MappingWorkers<'_> {
                 .map_err(RuntimeError::Mapper)?
         };
         let evidence = FragmentEvidenceView::new(fragment, &interpretation);
-        let Some((credit, lease)) = self.discovery_admission.admit(
-            evidence,
-            self.context.mode,
-            self.memory,
-            self.progress_reserve_bytes,
-            self.cancelled,
-        )?
-        else {
-            return Ok(());
-        };
-        let incumbent = discover_candidate_windows_admitted(
-            evidence,
-            self.context.reference,
-            self.context.index,
-            self.context.mode,
-            self.config.search_policy,
-            credit,
-        )?;
-        drop(lease);
+        let candidates =
+            if can_exceed_floor(evidence, self.config.search_policy.validity_floor.score()) {
+                let Some((credit, lease)) = self.discovery_admission.admit(
+                    evidence,
+                    self.context.mode,
+                    self.memory,
+                    self.progress_reserve_bytes,
+                    self.cancelled,
+                )?
+                else {
+                    return Ok(());
+                };
+                let incumbent = discover_candidate_windows_admitted(
+                    evidence,
+                    self.context.reference,
+                    self.context.index,
+                    self.context.mode,
+                    self.config.search_policy,
+                    credit,
+                )?;
+                drop(lease);
+                Some(incumbent)
+            } else {
+                None
+            };
         let mapped = map_fragment(
             evidence,
-            incumbent,
+            candidates,
             self.context,
             self.config,
             scratch,
@@ -224,7 +232,7 @@ struct MappedFragmentWork {
 #[allow(clippy::too_many_arguments)]
 fn map_fragment(
     evidence: FragmentEvidenceView<'_, '_>,
-    incumbent: CandidateWindows,
+    candidates: Option<CandidateWindows>,
     context: MapperRunContext<'_>,
     config: RuntimeConfig,
     scratch: &mut FinalizerScratch,
@@ -232,20 +240,20 @@ fn map_fragment(
     progress_reserve_bytes: usize,
 ) -> Result<MappedFragmentWork, RuntimeError> {
     let policy = config.score_policy;
-    let mut mapper = Mapper::new(
-        incumbent,
-        evidence,
-        context.reference,
-        policy,
-        config.search_policy.validity_floor.score(),
-        memory,
-        progress_reserve_bytes,
-    )
-    .map_err(RuntimeError::from)?;
-
-    let placement = mapper.map()?;
-    drop(mapper);
-    let mapq_evidence = placement.mapq_evidence;
+    let placement = if let Some(windows) = candidates {
+        Mapper::new(
+            windows,
+            evidence,
+            context.reference,
+            policy,
+            config.search_policy.validity_floor.score(),
+            memory,
+            progress_reserve_bytes,
+        )?
+        .map()?
+    } else {
+        MappingResult::unmapped(Default::default())
+    };
     let record_bytes = record_memory_upper_bound(evidence)?;
     let record_memory = memory
         .try_acquire_now(record_bytes, progress_reserve_bytes)?
@@ -260,14 +268,7 @@ fn map_fragment(
             }
         })?;
     scratch.admit_for(&placement, memory, progress_reserve_bytes)?;
-    let finalized = finalize_fragment(
-        evidence,
-        placement,
-        context.reference,
-        policy,
-        mapq_evidence,
-        scratch,
-    );
+    let finalized = finalize_fragment(evidence, placement, context.reference, policy, scratch);
     scratch.retain_capacity_credit()?;
     let (record, common_memory) = finalized?;
     let mut record_memory_account = MemoryAccount::new(memory, progress_reserve_bytes);
@@ -376,7 +377,7 @@ mod tests {
         let _peer = memory.reserve_now(available - 4096).unwrap();
         let result = map_fragment(
             evidence,
-            windows,
+            Some(windows),
             context,
             super::super::tests::config(memory.limit_bytes()),
             &mut FinalizerScratch::new(),

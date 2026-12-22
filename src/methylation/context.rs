@@ -9,6 +9,15 @@ pub(crate) enum Conversion {
     G2A,
 }
 
+impl Conversion {
+    pub(crate) fn bases(self) -> (u8, u8) {
+        match self {
+            Self::C2T => (b'C', b'T'),
+            Self::G2A => (b'G', b'A'),
+        }
+    }
+}
+
 /// Express a canonical raw observation on the reference strand used for chemistry.
 pub(crate) fn reference_strand_base(
     raw: &crate::fragment_record::RawObservation,
@@ -40,10 +49,12 @@ pub(crate) fn reference_context(
     }
     let decode = |position| reference.base_at(contig.base_offset + position);
     let canonical = decode(coordinate)?;
-    let length = match (chemistry, canonical.to_ascii_uppercase()) {
-        (Conversion::C2T, b'C') => (contig.base_length - coordinate).min(3),
-        (Conversion::G2A, b'G') => coordinate.min(2) + 1,
-        _ => return Ok(None),
+    if canonical.to_ascii_uppercase() != chemistry.bases().0 {
+        return Ok(None);
+    }
+    let length = match chemistry {
+        Conversion::C2T => (contig.base_length - coordinate).min(3),
+        Conversion::G2A => coordinate.min(2) + 1,
     };
     let mut oriented = [b'C', 0, 0];
     for (offset, slot) in (1..length).zip(&mut oriented[1..]) {

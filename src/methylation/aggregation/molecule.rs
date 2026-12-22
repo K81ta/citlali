@@ -263,10 +263,13 @@ fn observation_direction(
     chemistry: Conversion,
 ) -> Option<EvidenceDirection> {
     let base = crate::methylation::context::reference_strand_base(raw, orientation)?;
-    match (chemistry, base) {
-        (Conversion::C2T, b'C') | (Conversion::G2A, b'G') => Some(EvidenceDirection::Methylated),
-        (Conversion::C2T, b'T') | (Conversion::G2A, b'A') => Some(EvidenceDirection::Unmethylated),
-        _ => None,
+    let (unconverted, converted) = chemistry.bases();
+    if base == unconverted {
+        Some(EvidenceDirection::Methylated)
+    } else if base == converted {
+        Some(EvidenceDirection::Unmethylated)
+    } else {
+        None
     }
 }
 
@@ -843,7 +846,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
 
             // A calibration reports native CpG calls only. Different contexts
             // cannot contribute to the same site or partial-site collision.
-            if self.coverage.calibration_only && context != CytosineContext::Cg {
+            if self.coverage.cpg_only && context != CytosineContext::Cg {
                 continue;
             }
 
@@ -959,7 +962,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     else {
                         continue;
                     };
-                    if !self.coverage.calibration_only {
+                    if !self.coverage.cpg_only {
                         self.metrics
                             .details
                             .chemistry_evidence
@@ -1137,7 +1140,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .map_err(|error| error.to_string())?;
         let sort_headroom = self.sorter.spilled_finish_headroom_bytes();
         let writer = CoverageWriter::create(
-            &coverage.path,
             self.reference,
             &coverage,
             output_threads,
@@ -1226,7 +1228,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.metrics.cx_report = coverage_stats.cx_report;
         self.metrics.cpg_report = coverage_stats.cpg_report;
         self.metrics.merged_coverage = coverage_stats.merged_coverage;
-        self.metrics.path = coverage.write_coverage.then_some(coverage.path);
+        self.metrics.path = coverage.coverage_path;
         self.metrics.no_calls = no_calls;
         self.metrics.sites = coverage_stats.records_written;
         if let Some(calibration) = self.calibration {
@@ -1583,11 +1585,11 @@ mod tests {
         let reference = CanonicalReference::open(&root).unwrap();
         let path = temp.path().join("calls.gz");
         let config = BismarkCoverageConfig::cpg(
-            &path,
+            Some(path.clone()),
             super::super::CoverageTarget::Sample(SampleId::new(1)),
         );
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let writer = CoverageWriter::create(&path, &reference, &config, 1, &memory, 0).unwrap();
+        let writer = CoverageWriter::create(&reference, &config, 1, &memory, 0).unwrap();
         let mut per_contig = [ContextBreakdown::default()];
         let mut reducer = Reducer::new(writer, Some(&mut per_contig));
         // Two molecules independently contribute a completed call at the
@@ -1707,7 +1709,7 @@ mod tests {
         };
         let path = temp.path().join("calls.gz");
         let coverage = BismarkCoverageConfig::cpg(
-            &path,
+            Some(path.clone()),
             super::super::CoverageTarget::Sample(SampleId::new(1)),
         );
         let spill_tracker = SpillDiskTracker::new();
