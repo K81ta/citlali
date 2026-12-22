@@ -1394,7 +1394,9 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         asymmetric_run["execution_summary"]["methylation_settings"],
         serde_json::json!({
             "coverage_target": {"sample": 1},
-            "end_excluded_bases": [23, 7]
+            "end_excluded_bases": [23, 7],
+            "ignore": [17, 4],
+            "ignore_3p": [0, 0]
         })
     );
     assert_eq!(
@@ -1411,7 +1413,8 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     );
     let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
     assert!(html.contains("Methylation library, directional"));
-    assert!(html.contains("Ignored at the read start (5′)</th><td>R1 17, R2 4 bases"));
+    assert!(html.contains("Original ignore at the read start (5′)</th><td>R1 17, R2 4 bases"));
+    assert!(html.contains("Applied ignore at the read start (5′)</th><td>R1 17, R2 4 bases"));
     let saved = fs::read(asymmetric.join("methylation.cov.gz")).unwrap();
     assert_eq!(saved, fs::read(replay.join("methylation.cov.gz")).unwrap());
     let mut adjusted = String::new();

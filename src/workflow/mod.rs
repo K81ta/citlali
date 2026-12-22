@@ -143,12 +143,16 @@ fn make_consumers<'a>(
     };
     let meth = if meth {
         let coverage = coverage_config(config, catalog);
-        let intervals = catalog.sources()[0].end_intervals;
+        let saved = catalog.sources()[0].end_intervals;
+        let applied = crate::fragment_record::FragmentEndIntervals {
+            ignore: requested.ignore.unwrap_or(saved.ignore),
+            ignore_3p: requested.ignore_3p.unwrap_or(saved.ignore_3p),
+            ..saved
+        };
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
-            intervals.methylation_exclusion(),
-            intervals.methylation_exclusion_3p(),
+            applied,
             &config.meth_sort,
             memory,
             spill_tracker,

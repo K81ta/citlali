@@ -12,7 +12,7 @@
 
 Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
-Export applies the saved trim and ignore lengths to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
+Export applies the saved trim lengths and the requested ignore lengths (saved values by default) to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
 
 ## Framing
 

@@ -43,6 +43,8 @@ impl OutputSet {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutputRequest {
     pub emit: OutputSet,
+    pub ignore: Option<EndLengths>,
+    pub ignore_3p: Option<EndLengths>,
     pub require_methylation: bool,
     pub pat: bool,
     pub cx_report: bool,
@@ -53,6 +55,11 @@ pub struct OutputRequest {
 
 impl OutputRequest {
     pub(crate) fn validate(self, mode: AnalysisMode) -> Result<(), String> {
+        if mode == AnalysisMode::Dna && (self.ignore.is_some() || self.ignore_3p.is_some()) {
+            return Err(
+                "--ignore and --ignore-3p require a methylation fragment artifact".to_owned(),
+            );
+        }
         if mode == AnalysisMode::Dna
             && (self.require_methylation
                 || self.emit == OutputSet::Coverage

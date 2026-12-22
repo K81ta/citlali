@@ -104,8 +104,7 @@ fn quantify(
     let mut meth = MolecularMethylationConsumer::new(
         reference,
         coverage,
-        ends.methylation_exclusion(),
-        ends.methylation_exclusion_3p(),
+        ends,
         &external_sort_config(scratch.join("quant-sort")),
         &memory,
         spill,
