@@ -555,6 +555,13 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     assert_eq!(mate.sequence, fasta_reads[1]);
     assert_eq!(mate.quality, qualities[1]);
     assert_eq!(record.physical.fragment_length, Some(46));
+    assert_eq!(
+        report["mapping_summary"]["fragment_lengths"],
+        serde_json::json!({"histogram": {"46": 1}, "resolved": 1, "p25_bp": 46, "median_bp": 46, "p75_bp": 46})
+    );
+    let html = fs::read_to_string(output.join("citlali.html")).unwrap();
+    assert!(html.contains("aria-label=\"Mapped fragments by physical length\""));
+
     assert_eq!(record.physical.same_physical_observations, 16);
     assert!(reader.next_record().unwrap().is_none());
 
@@ -1193,6 +1200,12 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
         execution["methylation_details"],
         original["execution_summary"]["methylation_details"]
     );
+    let lengths = &report["mapping_summary"]["fragment_lengths"];
+    assert_eq!(
+        lengths,
+        &export_report["mapping_summary"]["fragment_lengths"]
+    );
+    assert_eq!(lengths["histogram"], serde_json::json!({"46": 2}));
     assert_eq!(execution["molecule_summary"]["duplicates"], 1);
     assert_eq!(
         execution["methylation_settings"]["end_excluded_bases"],

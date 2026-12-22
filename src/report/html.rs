@@ -155,6 +155,20 @@ fn histogram(
     for (&key, &value) in counts.range(1..) {
         columns[key.min(last) as usize - 1] += value;
     }
+    draw_columns(html, columns, title, x_title, unit, |key| {
+        (key, key, key == last && largest > last)
+    });
+}
+
+fn draw_columns(
+    html: &mut String,
+    columns: Vec<u64>,
+    title: &str,
+    x_title: &str,
+    unit: &str,
+    bounds: impl Fn(u64) -> (u64, u64, bool),
+) {
+    let last = columns.len() as u64;
     let plot = 140.0;
     let top = round_up(columns.iter().copied().max().unwrap_or(0).max(2));
     let ticks = [0, top / 2, top].map(|tick| (tick as f64 / top as f64, short_count(tick)));
@@ -164,8 +178,13 @@ fn histogram(
     let every = round_up(last.div_ceil(12));
     for (key, value) in (1..=last).zip(columns) {
         let middle = LEFT + step * (key as f64 - 0.5);
-        let pooled = key == last && largest > last;
-        let label = format!("{key}{}", if pooled { "+" } else { "" });
+        let (low, high, pooled) = bounds(key);
+        let tick = format!("{low}{}", if pooled { "+" } else { "" });
+        let label = if high > low {
+            format!("{low}–{high}")
+        } else {
+            tick.clone()
+        };
         if value > 0 {
             let height = (plot * value as f64 / top as f64).max(1.5);
             let radius = height.min(width / 2.0).min(4.0);
@@ -196,7 +215,7 @@ fn histogram(
             _ => key == 1 || key.is_multiple_of(every),
         };
         if labelled || pooled {
-            x_label(html, middle, plot, &label);
+            x_label(html, middle, plot, &tick);
         }
     }
     html.push_str("</svg>");
@@ -541,6 +560,39 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         html.push_str("</section>");
     }
     html.push_str("</div>");
+
+    let lengths = &mapping.fragment_lengths;
+    html.push_str("<h2>Physical fragment length</h2><section class=\"card\">");
+    if let Some(median) = lengths.median_bp {
+        put!(
+            &mut html,
+            "<p>{} of {} mapped fragments have a resolved physical length. Median: {} bp.</p>",
+            count(lengths.resolved),
+            count(mapping.mapped),
+            count(median)
+        );
+        let largest = *lengths.histogram.last_key_value().unwrap().0;
+        // Unlike depth or family size, a whole size distribution can lie above 100 bp.
+        let width = round_up(largest.div_ceil(60));
+        let mut columns = vec![0_u64; (largest / width + 1) as usize];
+        for (&bp, &n) in &lengths.histogram {
+            columns[(bp / width) as usize] += n;
+        }
+        draw_columns(
+            &mut html,
+            columns,
+            "Mapped fragments by physical length",
+            "Physical fragment length (bp)",
+            "fragments",
+            |i| {
+                let low = (i - 1) * width;
+                (low, low.saturating_add(width - 1), false)
+            },
+        );
+    } else {
+        html.push_str("<p>No mapped fragments have a resolved physical length.</p>");
+    }
+    html.push_str("</section>");
 
     if let Some(details) = details {
         html.push_str("<h2>Methylation</h2><div class=\"two\"><section class=\"card\"><h3>By context</h3><p class=\"soft\">Each molecule counts once at a cytosine.</p>");
