@@ -1,5 +1,6 @@
 mod calibrate;
-use clap::{builder::PossibleValue, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,6 +17,15 @@ use crate::workflow::command::{
 };
 use crate::workflow::WorkflowSummary;
 
+const EMIT_HELP: &str = "\
+Outputs to write, comma-separated. A selection replaces the default,
+which is bam,coverage for methylation and bam for DNA
+bam              alignments
+coverage         CpG counts, one row per strand
+merged-coverage  CpG counts, both strands in one row
+cpg-report       every CpG in the reference, Bismark layout
+cx-report        covered CG, CHG and CHH cytosines, Bismark layout
+pat              CpG patterns of single molecules, for wgbstools";
 const PLATFORM_HELP: &str = "Sequencing platform for this BAM read group (SAM PL, e.g. ILLUMINA)";
 
 #[derive(Debug, Parser)]
@@ -104,7 +114,13 @@ pub enum PrepareIndex {
 
 #[derive(Debug, Subcommand)]
 pub enum RunCommand {
-    #[command(about = "Map paired-end DNA reads")]
+    #[command(
+        about = "Map paired-end DNA reads",
+        mut_arg("emit", |arg| {
+            arg.value_parser(PossibleValuesParser::new(["bam"]).map(|_| Emit::Bam))
+                .help("Outputs to write. DNA libraries have only bam, the default")
+        })
+    )]
     Dna(RunArgs),
     #[command(about = "Map paired-end methylation reads and count CpG methylation")]
     Meth(MethRunArgs),
@@ -316,9 +332,9 @@ enum Emit {
     Bam,
     Coverage,
     Pat,
-    Cytosines,
-    CpgReport,
     MergedCoverage,
+    CpgReport,
+    CxReport,
 }
 
 #[derive(Debug, Default, Args)]
@@ -329,7 +345,8 @@ pub struct OutputSelection {
         value_enum,
         value_delimiter = ',',
         value_name = "NAME",
-        help = "Outputs: bam,coverage,merged-coverage,pat,cytosines,cpg-report (comma-separated; default: BAM and CpG coverage for methylation, BAM for DNA)"
+        hide_possible_values = true,
+        help = EMIT_HELP
     )]
     emit: Vec<Emit>,
 }
@@ -355,7 +372,7 @@ impl OutputSelection {
             emit,
             require_methylation: has(Emit::Coverage),
             pat: has(Emit::Pat),
-            cytosine_report: has(Emit::Cytosines),
+            cx_report: has(Emit::CxReport),
             cpg_report: has(Emit::CpgReport),
             merged_coverage: has(Emit::MergedCoverage),
             mbias_report,

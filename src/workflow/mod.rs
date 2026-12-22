@@ -59,10 +59,10 @@ fn coverage_config(
     );
     coverage.write_coverage = config.outputs.emit.coverage();
     coverage.pat_root = config.outputs.pat.then(|| config.root.clone());
-    coverage.cytosine_path = config
+    coverage.cx_report_path = config
         .outputs
-        .cytosine_report
-        .then(|| config.root.join("methylation.cytosines.tsv.gz"));
+        .cx_report
+        .then(|| config.root.join("methylation.CX_report.txt.gz"));
     coverage.cpg_report_path = config
         .outputs
         .cpg_report
@@ -117,7 +117,7 @@ fn make_consumers<'a>(
     let meth = is_methylation
         && (requested.emit.coverage()
             || requested.pat
-            || requested.cytosine_report
+            || requested.cx_report
             || requested.cpg_report
             || requested.merged_coverage);
     let bam = if !requested.emit.bam() {
@@ -292,9 +292,9 @@ fn finalize(
                 patterns: pat.patterns,
                 overlong: pat.skipped_long,
             }),
-        cytosines: meth
+        cx_report: meth
             .as_ref()
-            .and_then(|m| m.cytosines.as_ref())
+            .and_then(|m| m.cx_report.as_ref())
             .map(|report| crate::report::CytosineReport {
                 path: report.path.clone(),
                 sha256: hex_lower(&report.sha256),

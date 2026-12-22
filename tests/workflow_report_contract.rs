@@ -70,7 +70,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     let incompatible = dir.path().join("coverage");
     let invalid = export_to(&incompatible, "coverage");
     assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("methylation library"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("DNA library"));
     assert!(!incompatible.exists());
     cli::assert_success(&export_to(&output, "bam"));
     let original = fs::read(output.join("citlali.json")).unwrap();

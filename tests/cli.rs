@@ -322,8 +322,8 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
     ));
     failure(
         run_read("dna", dir.path(), [&r1, &r2], &dna, &["-e", "bam,pat"]),
-        1,
-        "methylation library",
+        2,
+        "possible values: bam",
     );
     for (ordinal, opts, expect_r2) in [
         ("automatic-r2", &["--adapter1", "ACGTACGT"][..], true),
@@ -1505,7 +1505,7 @@ fn pat_counts_physical_molecules_once_and_replays() {
 }
 
 #[test]
-fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
+fn cx_report_matches_stranded_callable_totals_and_saved_export() {
     use std::collections::BTreeMap;
     use std::io::Read;
 
@@ -1527,25 +1527,20 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
         &reference,
         [&r1, &r2],
         &out,
-        &["--direction", "pbat", "--emit", "coverage,cytosines"],
+        &["--direction", "pbat", "--emit", "coverage,cx-report"],
     ));
-    let site_table = out.join("methylation.cytosines.tsv.gz");
+    let site_table = out.join("methylation.CX_report.txt.gz");
     let mut text = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(&site_table).unwrap())
         .read_to_string(&mut text)
         .unwrap();
     let report = read_report(&out, "run");
     let execution = &report["execution_summary"];
-    assert_eq!(execution["cytosines"]["path"], site_table.to_str().unwrap());
+    assert_eq!(execution["cx_report"]["path"], site_table.to_str().unwrap());
     let mut totals = BTreeMap::<String, [u64; 3]>::new();
-    let mut lines = text.lines();
-    assert_eq!(
-        lines.next(),
-        Some("contig\tposition\tstrand\tcontext\tmethylated\tunmethylated\tdepth\tpercent")
-    );
-    for line in lines {
+    for line in text.lines() {
         let x: Vec<_> = line.split('\t').collect();
-        assert_eq!(x.len(), 8);
+        assert_eq!(x.len(), 7);
         let pos = x[1].parse::<usize>().unwrap();
         let bases = sequence.as_bytes();
         let context = if x[2] == "+" {
@@ -1568,11 +1563,16 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
                 "CHH"
             }
         };
-        assert_eq!(x[3], context);
-        let nums: Vec<_> = x[4..7].iter().map(|x| x.parse::<u64>().unwrap()).collect();
-        assert!(nums[2] > 0);
-        assert_eq!(nums[0] + nums[1], nums[2]);
-        let total = totals.entry(x[3].to_ascii_lowercase()).or_default();
+        assert_eq!(x[5], context);
+        let trinucleotide = if x[2] == "+" {
+            sequence[pos - 1..pos + 2].to_owned()
+        } else {
+            String::from_utf8(reverse_complement(&bases[pos - 3..pos])).unwrap()
+        };
+        assert_eq!(x[6], trinucleotide);
+        let nums: Vec<_> = x[3..5].iter().map(|x| x.parse::<u64>().unwrap()).collect();
+        assert!(nums[0] + nums[1] > 0);
+        let total = totals.entry(x[5].to_ascii_lowercase()).or_default();
         total[0] += nums[0];
         total[1] += nums[1];
         total[2] += 1;
@@ -1592,11 +1592,11 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
         &reference,
         &artifact,
         &replay,
-        &["--emit", "cytosines"],
+        &["--emit", "cx-report"],
     ));
     assert_eq!(
         fs::read(&site_table).unwrap(),
-        fs::read(replay.join("methylation.cytosines.tsv.gz")).unwrap()
+        fs::read(replay.join("methylation.CX_report.txt.gz")).unwrap()
     );
     assert!(!replay.join("methylation.cov.gz").exists());
     let merged = work.path().join("merged");
@@ -1611,11 +1611,11 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
         .lines()
         .map(|line| line.split('\t').collect::<Vec<_>>())
     {
-        if x[3] == "CG" {
+        if x[5] == "CG" {
             let start = x[1].parse::<usize>().unwrap() - usize::from(x[2] == "-");
             let sum = sums.entry(start).or_default();
-            sum[0] += x[4].parse::<u64>().unwrap();
-            sum[1] += x[5].parse::<u64>().unwrap();
+            sum[0] += x[3].parse::<u64>().unwrap();
+            sum[1] += x[4].parse::<u64>().unwrap();
         }
     }
     let expected: String = sums
@@ -1643,11 +1643,11 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
     let called: BTreeMap<_, _> = text
         .lines()
         .map(|line| line.split('\t').collect::<Vec<_>>())
-        .filter(|x| x[3] == "CG")
+        .filter(|x| x[5] == "CG")
         .map(|x| {
             (
                 x[1].parse::<usize>().unwrap(),
-                format!("{}\t{}", x[4], x[5]),
+                format!("{}\t{}", x[3], x[4]),
             )
         })
         .collect();
@@ -1693,7 +1693,7 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
     assert!(replay_report["execution_summary"]["coverage_sha256"].is_null());
     let plain = work.path().join("plain");
     cli::assert_success(&export(&reference, &artifact, &plain, &[]));
-    assert!(!plain.join("methylation.cytosines.tsv.gz").exists());
+    assert!(!plain.join("methylation.CX_report.txt.gz").exists());
     assert_eq!(
         fs::read(out.join("methylation.cov.gz")).unwrap(),
         fs::read(plain.join("methylation.cov.gz")).unwrap()

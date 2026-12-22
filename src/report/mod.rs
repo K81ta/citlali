@@ -85,7 +85,7 @@ pub struct ExecutionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pat: Option<PatReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cytosines: Option<CytosineReport>,
+    pub cx_report: Option<CytosineReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpg_report: Option<CytosineReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -613,14 +613,10 @@ fn render_html(summary: &WorkflowSummary) -> String {
         row(&mut html, "Distinct PAT patterns", pat.patterns);
         row(&mut html, "PAT molecules omitted for span", pat.overlong);
     }
-    if let Some(report) = &execution.cytosines {
-        row(
-            &mut html,
-            "Stranded CG/CHG/CHH cytosine table",
-            report.path.display(),
-        );
-        row(&mut html, "Cytosine table SHA-256", &report.sha256);
-        row(&mut html, "Callable cytosine sites", report.sites);
+    if let Some(report) = &execution.cx_report {
+        row(&mut html, "CX report", report.path.display());
+        row(&mut html, "CX report SHA-256", &report.sha256);
+        row(&mut html, "Covered cytosines", report.sites);
     }
     if let Some(report) = &execution.merged_coverage {
         row(
@@ -694,7 +690,7 @@ mod tests {
                 bam_index: None,
                 coverage: None,
                 pat: None,
-                cytosines: None,
+                cx_report: None,
                 cpg_report: None,
                 merged_coverage: None,
                 mbias: None,

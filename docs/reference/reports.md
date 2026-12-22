@@ -122,7 +122,7 @@ The settings are null when coverage processing is skipped. When coverage runs an
 
 When `pat` is selected, `execution_summary.pat` records the pattern and index paths and SHA-256 digests, the number of contributing molecules, the number of distinct pattern rows, and `overlong` (molecules omitted because the CpG span exceeds the PAT limit). Otherwise the field is absent.
 
-When `cytosines` is selected, `execution_summary.cytosines` gives the stranded site table path, SHA-256 digest, and number of callable sites. This optional field is absent otherwise.
+When `cx-report` is selected, `execution_summary.cx_report` gives the path of the CX report, its SHA-256 digest, and the number of covered cytosines. This optional field is absent otherwise.
 
 When `merged-coverage` is selected, `execution_summary.merged_coverage` gives the same fields for the strand-merged coverage. Its `sites` counts covered CpGs.
 
