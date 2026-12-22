@@ -10,4 +10,4 @@ Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page
 
 `--pairs`, `--seed`, `--conditions` and `--tools` change what is run. Run the comparison by hand before a release that changes mapping or methylation calling, then update the page.
 
-`tests/accuracy.rs` checks a small set from the same simulator on every pull request, without the other tools.
+`tests/accuracy.rs` checks a small set from the same simulator on every pull request, without the other tools. The same simulator made the reads in [`example/`](../example/README.md).

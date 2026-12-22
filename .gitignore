@@ -10,6 +10,7 @@ Thumbs.db
 *.swp
 
 # Local measurement artifacts
+/refs/
 /results/
 /logs/
 

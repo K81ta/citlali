@@ -4,6 +4,8 @@
 Writes R1.fastq.gz, R2.fastq.gz and truth.tsv.gz. Only the Python standard
 library is needed, and the same arguments always give the same files.
 
+`--example` writes the reads shipped in example/ instead.
+
 Truth columns:
   name      read name
   original  name of the original molecule (differs from `name` for a PCR copy)
@@ -31,6 +33,9 @@ CONDITIONS = {
     'pbat': ('pbat', [(110, 300)], 6, 0.0),
     'chimera': ('pbat', [(55, 150), (55, 150)], 6, 0.0),
 }
+# The library shipped in example/. Its fragment ends are also filled in.
+EXAMPLE = ('directional', [(120, 350)], 0, 0.15)
+EXAMPLE_PAIRS = 5000
 
 COMPLEMENT = str.maketrans('ACGTN', 'TGCAN')
 
@@ -87,6 +92,13 @@ def convert(rng, genome, segments):
     return ''.join(bases), states
 
 
+def fill_in(rng, converted, states):
+    """Make up to 12 bases at the 3' end unmethylated, as end repair does."""
+    start = len(converted) - min(rng.randint(0, 12), rng.randint(0, 12))
+    states = states[:start] + [state and (*state[:2], 'U') for state in states[start:]]
+    return converted[:start] + converted[start:].replace('C', 'T'), states
+
+
 def substitute(rng, base):
     return rng.choice('ACGT'.replace(base, ''))
 
@@ -105,7 +117,7 @@ def sequence_read(rng, template, adapter):
 
 
 def simulate(genome, condition, pairs, seed):
-    direction, lengths, clip, copies = CONDITIONS[condition]
+    direction, lengths, clip, copies = EXAMPLE if condition == 'example' else CONDITIONS[condition]
     rng = random.Random(f'{condition}:{seed}')
     contigs = [name for name in genome if len(genome[name]) > 1000]
     weights = [len(genome[name]) for name in contigs]
@@ -117,6 +129,8 @@ def simulate(genome, condition, pairs, seed):
         else:
             segments = [sample_segment(rng, genome, contigs, weights, rng.randint(*size)) for size in lengths]
             converted, states = convert(rng, genome, segments)
+            if condition == 'example':
+                converted, states = fill_in(rng, converted, states)
             size = len(converted)
             covered = [i for i in range(size)
                        if clip <= i < READ_LENGTH or size - READ_LENGTH <= i < size - clip]
@@ -139,7 +153,7 @@ def write_gzip(path, text):
     path.write_bytes(gzip.compress(text.encode(), 9, mtime=0))
 
 
-def write_panel(genome, condition, pairs, seed, out):
+def write_panel(genome, condition, pairs, seed, out, prefix=''):
     out.mkdir(parents=True, exist_ok=True)
     fastqs, truth = ([], []), ['name\toriginal\tclip\tsegments\tcpgs\n']
     for name, reads, row in simulate(genome, condition, pairs, seed):
@@ -147,18 +161,23 @@ def write_panel(genome, condition, pairs, seed, out):
             fastq.append(f'@{name}\n{bases}\n+\n{qualities}\n')
         truth.append('\t'.join(row) + '\n')
     for mate, fastq in enumerate(fastqs, 1):
-        write_gzip(out / f'R{mate}.fastq.gz', ''.join(fastq))
-    write_gzip(out / 'truth.tsv.gz', ''.join(truth))
+        write_gzip(out / f'{prefix}R{mate}.fastq.gz', ''.join(fastq))
+    if condition != 'example':
+        write_gzip(out / 'truth.tsv.gz', ''.join(truth))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('reference', type=Path, help='FASTA, plain or gzip')
     parser.add_argument('out', type=Path, help='output directory; one subdirectory per condition')
+    parser.add_argument('--example', action='store_true', help='write the reads of example/ straight into `out`')
     parser.add_argument('--conditions', nargs='+', choices=CONDITIONS, default=list(CONDITIONS))
     parser.add_argument('--pairs', type=int, default=10000)
     parser.add_argument('--seed', type=int, default=1)
     args = parser.parse_args()
     genome = load_fasta(args.reference)
-    for condition in args.conditions:
-        write_panel(genome, condition, args.pairs, args.seed, args.out / condition)
+    if args.example:
+        write_panel(genome, 'example', EXAMPLE_PAIRS, 1, args.out, 'sample_')
+    else:
+        for condition in args.conditions:
+            write_panel(genome, condition, args.pairs, args.seed, args.out / condition)
