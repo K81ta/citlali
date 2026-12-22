@@ -170,19 +170,6 @@ fn export_fixture(
     BTreeMap<String, bool>,
     citlali::workflow::WorkflowSummary,
 ) {
-    export_fixture_with_trace(records, grouping, in_memory, None)
-}
-
-fn export_fixture_with_trace(
-    records: &[FragmentRecord],
-    grouping: MoleculeGroupingPolicy,
-    in_memory: bool,
-    trace: Option<&mut String>,
-) -> (
-    String,
-    BTreeMap<String, bool>,
-    citlali::workflow::WorkflowSummary,
-) {
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("ref.fa");
     fs::write(&fasta, b">chr1\nCGCGCGCGCGCG\n").unwrap();
@@ -229,10 +216,7 @@ fn export_fixture_with_trace(
         bam_sort: sort.clone(),
         meth_sort: sort,
         compression_level: 6,
-        outputs: citlali::workflow::command::OutputRequest {
-            cpg_trace: trace.is_some(),
-            ..Default::default()
-        },
+        outputs: Default::default(),
         save_fragments: false,
         memory_bytes: if in_memory { 16 << 20 } else { 2 << 20 },
     };
@@ -248,13 +232,6 @@ fn export_fixture_with_trace(
     flate2::read::GzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
         .unwrap();
-    if let Some(trace) = trace {
-        flate2::read::GzDecoder::new(
-            fs::File::open(output.join("methylation.contrib.tsv.gz")).unwrap(),
-        )
-        .read_to_string(trace)
-        .unwrap();
-    }
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(output.join("alignments.bam"))
         .unwrap();
@@ -694,7 +671,6 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 memory_bytes,
                 compression_level: 6,
                 outputs: citlali::workflow::command::OutputRequest {
-                    cpg_trace: mode == AnalysisMode::Meth,
                     pat: mode == AnalysisMode::Meth,
                     cytosine_report: mode == AnalysisMode::Meth,
                     mbias_report: mode == AnalysisMode::Meth,
@@ -779,16 +755,17 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 } else {
                     prior_mbias = Some(mbias);
                 }
-                for (file, expected) in [
-                    ("methylation.cov.gz", "chr1\t4\t4\t100.000000\t1\t0\nchr2\t1\t1\t0.000000\t0\t1\n"),
-                    ("methylation.contrib.tsv.gz", "qname\tmate\traw_offset\tcontig\tpos0\tstrand\tstate\nfragment-0\t1\t3\tchr1\t3\t+\tM\nfragment-0\t1\t6\tchr2\t0\t+\tU\n"),
-                ] {
-                    let mut decoded = String::new();
-                    flate2::read::GzDecoder::new(fs::File::open(root.join(file)).unwrap())
-                        .read_to_string(&mut decoded).unwrap();
-                    assert_eq!(decoded, expected);
-                    files.push(file);
-                }
+                let mut decoded = String::new();
+                flate2::read::GzDecoder::new(
+                    fs::File::open(root.join("methylation.cov.gz")).unwrap(),
+                )
+                .read_to_string(&mut decoded)
+                .unwrap();
+                assert_eq!(
+                    decoded,
+                    "chr1\t4\t4\t100.000000\t1\t0\nchr2\t1\t1\t0.000000\t0\t1\n"
+                );
+                files.push("methylation.cov.gz");
             } else {
                 assert!(summary.execution_summary.coverage.is_none());
                 assert!(!root.join("methylation.cov.gz").exists());
@@ -1000,7 +977,7 @@ fn overlapping_record(ordinal: u64) -> FragmentRecord {
 }
 
 #[test]
-fn mate_overlap_is_joint_physical_evidence_and_primer_copy_blocks_calling() {
+fn mate_overlap_is_joint_physical_evidence() {
     let mut paired = overlapping_record(2);
     paired.r1.quality.fill(b'&');
     paired.r2.as_mut().unwrap().quality.fill(b'&');
@@ -1018,34 +995,6 @@ fn mate_overlap_is_joint_physical_evidence_and_primer_copy_blocks_calling() {
             .lines()
             .all(|row| row.split('\t').nth(4) == Some("1")));
         assert_eq!(summary.execution_summary.molecule_site_calls, Some(6));
-        let mut primer = paired.clone();
-        primer.annotations.push(ObservationAnnotation {
-            role: ReadRole::R2,
-            raw_start: 11,
-            raw_end: 12,
-            primer: true,
-            technical: false,
-            terminal_technical: false,
-        });
-        primer
-            .all_best
-            .as_mut()
-            .unwrap()
-            .raw_reference
-            .iter_mut()
-            .find(|raw| {
-                raw.raw
-                    == RawObservationKey {
-                        role: ReadRole::R2,
-                        raw_offset: 11,
-                    }
-            })
-            .unwrap()
-            .primer = true;
-        let (coverage, _, summary) = export_fixture(&[primer], policy, false);
-        assert_eq!(coverage.lines().count(), 5);
-        assert!(!coverage.starts_with("chr1\t1\t"));
-        assert_eq!(summary.execution_summary.methylation_no_calls, Some(1));
     }
 }
 
@@ -1179,14 +1128,9 @@ fn coordinate_counts_one_partial_copy_with_the_existing_representative_rank() {
     let (expected, _, _) = export_fixture(&[strongest], MoleculeGroupingPolicy::Coordinate, true);
     assert_eq!(expected.lines().count(), 6);
     let (coverage, _, _) = export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, true);
-    let mut trace = String::new();
-    let (coverage_with_trace, flags, summary) = export_fixture_with_trace(
-        &copies,
-        MoleculeGroupingPolicy::Coordinate,
-        false,
-        Some(&mut trace),
-    );
-    assert_eq!(coverage_with_trace, expected);
+    let (spilled, flags, summary) =
+        export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, false);
+    assert_eq!(spilled, expected);
     assert_eq!(coverage, expected);
     assert_eq!(summary.execution_summary.molecule_site_calls, Some(6));
     assert_eq!(
@@ -1198,11 +1142,6 @@ fn coordinate_counts_one_partial_copy_with_the_existing_representative_rank() {
         0
     );
     assert!(flags.values().all(|&duplicate| !duplicate));
-    assert_eq!(trace.lines().skip(1).count(), 6);
-    assert!(trace
-        .lines()
-        .skip(1)
-        .all(|row| row.starts_with("partial-winner\t")));
 }
 
 #[test]
@@ -1218,13 +1157,8 @@ fn separated_partial_copies_require_a_confident_read_with_a_known_endpoint() {
     second.qname = b"second".to_vec();
     second.r2.as_mut().unwrap().sequence[4] = b'A';
     let copies = [first.clone(), second];
-    let mut trace = String::new();
-    let (coverage, flags, summary) = export_fixture_with_trace(
-        &copies,
-        MoleculeGroupingPolicy::Coordinate,
-        false,
-        Some(&mut trace),
-    );
+    let (coverage, flags, summary) =
+        export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, false);
     assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(2));
     assert_eq!(
         summary.execution_summary.molecule_summary.unwrap().groups,
@@ -1235,11 +1169,6 @@ fn separated_partial_copies_require_a_confident_read_with_a_known_endpoint() {
     assert!(coverage
         .lines()
         .all(|row| row.ends_with("\t100.000000\t1\t0")));
-    assert_eq!(trace.lines().skip(1).count(), 6);
-    assert!(trace
-        .lines()
-        .skip(1)
-        .all(|row| row.starts_with("fragment-1\t")));
 
     // A complete molecule at the known endpoint takes precedence.
     let mut complete = overlapping_record(3);

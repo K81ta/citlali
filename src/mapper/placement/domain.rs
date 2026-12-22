@@ -348,7 +348,7 @@ mod tests {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);

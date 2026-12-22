@@ -134,11 +134,8 @@ impl<'a> MoleculeConsumer<'a> {
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
         bam: Option<&mut BamConsumer<'a>>,
-        mut meth: Option<&mut MolecularMethylationConsumer<'a>>,
+        meth: Option<&mut MolecularMethylationConsumer<'a>>,
     ) -> Result<(), String> {
-        if let Some(meth) = meth.as_deref_mut() {
-            meth.observe_annotations(record, self.sample)?;
-        }
         let Some(sorter) = self.sorter.as_mut() else {
             if let Some(bam) = bam {
                 bam.push_unresolved(record)

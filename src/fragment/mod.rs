@@ -5,7 +5,6 @@
 
 use std::cmp::min;
 use std::ops::Range;
-use std::str::FromStr;
 
 use crate::input::{FragmentView, ReadRole};
 
@@ -84,17 +83,11 @@ impl FragmentEndMask {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProvenanceKind {
-    Primer,
-    Technical,
-}
-
+/// Bases past the physical end of the fragment: adapter read-through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawProvenanceInterval {
     pub role: ReadRole,
     pub raw_range: Range<usize>,
-    pub kind: ProvenanceKind,
 }
 
 impl RawProvenanceInterval {
@@ -106,39 +99,7 @@ impl RawProvenanceInterval {
         (start < read_len).then_some(Self {
             role,
             raw_range: start..read_len,
-            kind: ProvenanceKind::Technical,
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrimerInterval {
-    pub role: ReadRole,
-    pub start: u32,
-    pub end: u32,
-}
-
-impl FromStr for PrimerInterval {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (role, range) = value
-            .split_once(':')
-            .ok_or("Primer interval must use ROLE:START-END syntax")?;
-        let role = match role.to_ascii_lowercase().as_str() {
-            "r1" => ReadRole::R1,
-            "r2" => ReadRole::R2,
-            _ => return Err("Primer interval role must be r1 or r2".to_owned()),
-        };
-        let (start, end) = range
-            .split_once('-')
-            .ok_or("Primer interval must use ROLE:START-END syntax")?;
-        let start = start.parse::<u32>().map_err(|_| "invalid Primer START")?;
-        let end = end.parse::<u32>().map_err(|_| "invalid Primer END")?;
-        if start >= end {
-            return Err("Primer interval must have START < END".to_owned());
-        }
-        Ok(Self { role, start, end })
     }
 }
 
@@ -176,12 +137,11 @@ impl FragmentInterpretation {
 pub struct FragmentInterpreter<'a> {
     adapters: AdapterCandidateSource<'a>,
     primer_lengths: [usize; 2],
-    primer_intervals: &'a [PrimerInterval],
     trim_lengths_3p: [usize; 2],
 }
 
 impl<'a> FragmentInterpreter<'a> {
-    pub(crate) fn workspace_bytes(fragment: FragmentView<'_>, annotation_capacity: usize) -> usize {
+    pub(crate) fn workspace_bytes(fragment: FragmentView<'_>) -> usize {
         let observations = fragment.r1().sequence().len().saturating_add(
             fragment
                 .read(ReadRole::R2)
@@ -191,9 +151,6 @@ impl<'a> FragmentInterpreter<'a> {
         observations
             .saturating_mul(
                 4 * std::mem::size_of::<usize>() + std::mem::size_of::<physical::OverlapBase>(),
-            )
-            .saturating_add(
-                annotation_capacity.saturating_mul(std::mem::size_of::<RawProvenanceInterval>()),
             )
             .saturating_add(512)
     }
@@ -207,7 +164,6 @@ impl<'a> FragmentInterpreter<'a> {
         Self {
             adapters,
             primer_lengths: [0; 2],
-            primer_intervals: &[],
             trim_lengths_3p: [0; 2],
         }
     }
@@ -222,36 +178,11 @@ impl<'a> FragmentInterpreter<'a> {
         self
     }
 
-    pub fn with_primer_intervals(mut self, primer_intervals: &'a [PrimerInterval]) -> Self {
-        self.primer_intervals = primer_intervals;
-        self
-    }
-
-    pub(crate) const fn primer_intervals(&self) -> &'a [PrimerInterval] {
-        self.primer_intervals
-    }
-
     pub(crate) fn interpret(
         &self,
         fragment: FragmentView<'_>,
-        mut annotations: Vec<RawProvenanceInterval>,
     ) -> Result<FragmentInterpretation, String> {
-        if !self.primer_intervals.is_empty() {
-            annotations.reserve_exact(self.primer_intervals.len());
-            for interval in self.primer_intervals {
-                let read = fragment
-                    .read(interval.role)
-                    .ok_or("Primer interval read is absent")?;
-                if interval.end as usize > read.sequence().len() {
-                    return Err("Primer interval exceeds read length".to_owned());
-                }
-                annotations.push(RawProvenanceInterval {
-                    role: interval.role,
-                    raw_range: interval.start as usize..interval.end as usize,
-                    kind: ProvenanceKind::Primer,
-                });
-            }
-        }
+        let mut annotations = Vec::new();
         let (physical_overlap, terminal_starts, physical_origin, overlap_adapter_conflict) =
             physical::infer(fragment, self.adapters, self.primer_lengths);
         for role in ReadRole::ALL {
@@ -378,8 +309,6 @@ fn definite_base(base: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{InputReader, InputSource};
-    use std::fs;
 
     #[test]
     fn end_masks_project_only_via_resolved_fragment_coordinates() {
@@ -430,48 +359,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn configured_primer_intervals_are_validated_on_interpreter() {
-        let dir = tempfile::tempdir().unwrap();
-        let r1 = dir.path().join("r1.fq");
-        fs::write(&r1, b"@frag\nAACCGGTT\n+\nIIIIIIII\n").unwrap();
-        let batch = InputReader::new(vec![InputSource::single(1, &r1)], 4096)
-            .unwrap()
-            .next_batch()
-            .unwrap()
-            .unwrap();
-        let raw = batch.fragment(0).unwrap();
-
-        let valid = ["r1:1-4".parse::<PrimerInterval>().unwrap()];
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .with_primer_intervals(&valid)
-            .interpret(raw, Vec::new())
-            .unwrap();
-        assert_eq!(
-            interpretation.annotations,
-            vec![RawProvenanceInterval {
-                role: ReadRole::R1,
-                raw_range: 1..4,
-                kind: ProvenanceKind::Primer,
-            }]
-        );
-
-        let too_long = ["r1:0-9".parse::<PrimerInterval>().unwrap()];
-        let error = FragmentInterpreter::new(AdapterProfile::none())
-            .with_primer_intervals(&too_long)
-            .interpret(raw, Vec::new())
-            .err()
-            .unwrap();
-        assert_eq!(error, "Primer interval exceeds read length");
-
-        let absent_mate = ["r2:0-4".parse::<PrimerInterval>().unwrap()];
-        let error = FragmentInterpreter::new(AdapterProfile::none())
-            .with_primer_intervals(&absent_mate)
-            .interpret(raw, Vec::new())
-            .err()
-            .unwrap();
-        assert_eq!(error, "Primer interval read is absent");
     }
 }

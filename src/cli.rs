@@ -359,7 +359,6 @@ impl OutputSelection {
             cpg_report: has(Emit::CpgReport),
             merged_coverage: has(Emit::MergedCoverage),
             mbias_report,
-            ..OutputRequest::default()
         })
     }
 }
@@ -502,7 +501,6 @@ fn analysis_request(
         threads: args.input.threads,
         memory_bytes: args.input.memory,
         temp_dir: args.input.temp_dir,
-        primer_intervals: Vec::new(),
         primer_length: args.input.primer_length,
         mbias_length,
         primer_length_3p: args.input.primer_length_3p,

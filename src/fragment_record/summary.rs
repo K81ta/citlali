@@ -29,7 +29,6 @@ pub struct PhysicalCounts {
     pub short_insert: u64,
     pub adapter_read_through: u64,
     pub overlap_adapter_conflict: u64,
-    pub primer_observations: u64,
     pub technical_observations: u64,
     pub same_physical_observations: u64,
 }
@@ -95,12 +94,11 @@ fn covered_observations(
     annotations: &[ObservationAnnotation],
     role: ReadRole,
     read_len: u64,
-    predicate: impl Fn(&ObservationAnnotation) -> bool,
 ) -> u64 {
     let mut first: Option<(u64, u64)> = None;
     let mut intervals: Vec<(u64, u64)> = Vec::new();
     for annotation in annotations {
-        if annotation.role != role || !predicate(annotation) {
+        if annotation.role != role {
             continue;
         }
         let start = annotation.raw_start.min(read_len);
@@ -204,10 +202,8 @@ fn count_record(
     ] {
         if let Some(read) = read {
             let read_len = read.sequence.len() as u64;
-            counts.physical.primer_observations +=
-                covered_observations(&record.annotations, role, read_len, |a| a.primer);
             counts.physical.technical_observations +=
-                covered_observations(&record.annotations, role, read_len, |a| a.technical);
+                covered_observations(&record.annotations, role, read_len);
         }
     }
     let search = record.search;
@@ -347,73 +343,44 @@ mod tests {
                 role: ReadRole::R1,
                 raw_start: 5,
                 raw_end: 10,
-                primer: true,
-                technical: false,
-                terminal_technical: false,
             },
             ObservationAnnotation {
                 role: ReadRole::R1,
                 raw_start: 0,
                 raw_end: 6,
-                primer: true,
-                technical: true,
-                terminal_technical: false,
             },
             ObservationAnnotation {
                 role: ReadRole::R1,
                 raw_start: 2,
                 raw_end: 4,
-                primer: true,
-                technical: false,
-                terminal_technical: false,
             },
             ObservationAnnotation {
                 role: ReadRole::R1,
                 raw_start: 10,
                 raw_end: 13,
-                primer: true,
-                technical: true,
-                terminal_technical: true,
             },
             ObservationAnnotation {
                 role: ReadRole::R1,
                 raw_start: 15,
                 raw_end: 20,
-                primer: false,
-                technical: true,
-                terminal_technical: true,
             },
             ObservationAnnotation {
                 role: ReadRole::R2,
                 raw_start: 0,
                 raw_end: 8,
-                primer: true,
-                technical: true,
-                terminal_technical: false,
             },
         ];
         for role in [ReadRole::R1, ReadRole::R2] {
             let read_len = 18_u64;
-            let brute_primer = (0..read_len)
-                .filter(|&offset| {
-                    annotations.iter().any(|a| {
-                        a.role == role && a.primer && a.raw_start <= offset && offset < a.raw_end
-                    })
-                })
-                .count() as u64;
             let brute_technical = (0..read_len)
                 .filter(|&offset| {
-                    annotations.iter().any(|a| {
-                        a.role == role && a.technical && a.raw_start <= offset && offset < a.raw_end
-                    })
+                    annotations
+                        .iter()
+                        .any(|a| a.role == role && a.raw_start <= offset && offset < a.raw_end)
                 })
                 .count() as u64;
             assert_eq!(
-                covered_observations(&annotations, role, read_len, |a| a.primer),
-                brute_primer
-            );
-            assert_eq!(
-                covered_observations(&annotations, role, read_len, |a| a.technical),
+                covered_observations(&annotations, role, read_len),
                 brute_technical
             );
         }

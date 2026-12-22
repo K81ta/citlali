@@ -395,12 +395,11 @@ pub(super) fn invalidate_atom(common: &mut AllBestInvariant, atom: EvidenceAtom)
 }
 
 fn provenance_flags(evidence: FragmentEvidenceView<'_, '_>, raw: RawObservationId) -> (bool, bool) {
-    let mut primer = evidence.primer_position(raw.mate(), raw.raw_offset());
+    let primer = evidence.primer_position(raw.mate(), raw.raw_offset());
     let mut technical = false;
     for interval in evidence.annotations() {
         if interval.role == raw.mate() && interval.raw_range.contains(&raw.raw_offset()) {
-            primer |= interval.kind == ProvenanceKind::Primer;
-            technical |= interval.kind == ProvenanceKind::Technical;
+            technical = true;
         }
     }
     (primer, technical)

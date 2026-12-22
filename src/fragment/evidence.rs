@@ -194,12 +194,12 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{AdapterProfile, FragmentInterpreter, ProvenanceKind};
+    use crate::fragment::{AdapterProfile, FragmentInterpreter};
     use crate::input::{InputReader, InputSource};
     use std::fs;
 
     #[test]
-    fn borrowed_evidence_retains_raw_read_identity_and_primer_provenance() {
+    fn borrowed_evidence_retains_raw_read_identity() {
         let dir = tempfile::tempdir().unwrap();
         let r1 = dir.path().join("r1.fq");
         let r2 = dir.path().join("r2.fq");
@@ -211,19 +211,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let annotations = vec![RawProvenanceInterval {
-            role: ReadRole::R1,
-            raw_range: 4..6,
-            kind: ProvenanceKind::Primer,
-        }];
-        let annotation_pointer = annotations.as_ptr();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, annotations)
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.fragment_id(), raw.id());
         assert_eq!(evidence.global_ordinal(), raw.global_ordinal());
-        assert_eq!(evidence.annotations().as_ptr(), annotation_pointer);
+        assert!(evidence.annotations().is_empty());
         for role in ReadRole::ALL {
             let observed = evidence.read(role).unwrap();
             let original = raw.read(observed.role()).unwrap();

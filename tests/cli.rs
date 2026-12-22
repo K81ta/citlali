@@ -2,9 +2,12 @@
 mod bam;
 #[path = "support/cli.rs"]
 mod cli;
+#[path = "support/sequence.rs"]
+mod sequence;
 
 use citlali::reference::CanonicalReference;
 use citlali::search::SearchIndex;
+use sequence::reverse_complement;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -411,20 +414,6 @@ fn incompatible_index_reports_how_to_rebuild_the_reference() {
         "citlali prepare",
     );
     assert!(!output.exists());
-}
-
-fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
-    sequence
-        .iter()
-        .rev()
-        .map(|base| match base {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            _ => unreachable!(),
-        })
-        .collect()
 }
 
 fn write_pair(paths: [&Path; 2], reads: [&[u8]; 2]) -> [Vec<u8>; 2] {
@@ -1063,7 +1052,6 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
         &without_trace,
         &["--emit", "coverage"],
     ));
-    assert!(!without_trace.join("methylation.contrib.tsv.gz").exists());
     let report = read_report(&run, "run");
     let export_report = read_report(&replay, "export");
     assert_eq!(
@@ -1187,7 +1175,6 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         asymmetric_run["execution_summary"]["methylation_settings"],
         serde_json::json!({
             "coverage_target": {"sample": 1},
-            "coverage_contexts": {"cg": true, "chg": false, "chh": false},
             "end_excluded_bases": [23, 7]
         })
     );
@@ -1222,7 +1209,6 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
             .collect::<Vec<_>>(),
         ["38", "46"]
     );
-    assert!(!output.join("methylation.contrib.tsv.gz").exists());
     let regenerated = dir.path().join("export");
     cli::assert_success(&export(
         &reference,

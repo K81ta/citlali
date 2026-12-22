@@ -71,10 +71,6 @@ fn coverage_config(
         .outputs
         .merged_coverage
         .then(|| config.root.join("methylation.merged_CpG.cov.gz"));
-    coverage.trace_path = config
-        .outputs
-        .cpg_trace
-        .then(|| config.root.join("methylation.contrib.tsv.gz"));
     coverage.mbias_report = config.outputs.mbias_report;
     coverage
 }
@@ -123,8 +119,7 @@ fn make_consumers<'a>(
             || requested.pat
             || requested.cytosine_report
             || requested.cpg_report
-            || requested.merged_coverage
-            || requested.cpg_trace);
+            || requested.merged_coverage);
     let bam = if !requested.emit.bam() {
         None
     } else {
@@ -285,7 +280,6 @@ fn finalize(
         bam: bam_stats.as_ref().map(|bam| bam.path.clone()),
         bam_index: bam_stats.as_ref().map(|bam| bam.index_path.clone()),
         coverage: meth.as_ref().and_then(|m| m.path.clone()),
-        cpg_trace: meth.as_ref().and_then(|m| m.trace_path.clone()),
         pat: meth
             .as_ref()
             .and_then(|m| m.pat.as_ref())
@@ -330,10 +324,8 @@ fn finalize(
         methylation_details: meth.map(|m| m.details),
         mbias,
         downstream_memory_budget_high_water_bytes: memory.snapshot().peak_bytes as u64,
-        temporary_disk_high_water_bytes: None,
         reported_sort_spill_high_water_bytes: Some(spill_tracker.high_water_bytes()),
         wall_time_ms,
-        cpu_time_ms: None,
     };
     Ok(WorkflowSummary {
         mode: if mapping_summary.methylation_directionality.is_some() {

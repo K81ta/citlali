@@ -66,7 +66,7 @@ fn fixture(
 
 fn interpretation(batch: &crate::input::InputBatch) -> FragmentInterpretation {
     FragmentInterpreter::new(AdapterProfile::none())
-        .interpret(batch.fragment(0).unwrap(), Vec::new())
+        .interpret(batch.fragment(0).unwrap())
         .unwrap()
 }
 

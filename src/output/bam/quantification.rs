@@ -38,9 +38,7 @@ impl Quantification {
                 .second
                 .map(|raw| record.raw_observation(raw).expect("validated raw atom"));
             let adjusted = if let Some(second) = second {
-                if first.primer
-                    || second.primer
-                    || first.technical
+                if first.technical
                     || second.technical
                     || !first
                         .base
@@ -50,7 +48,7 @@ impl Quantification {
                 } else {
                     first.quality.max(second.quality)
                 }
-            } else if first.primer || first.technical {
+            } else if first.technical {
                 b'!'
             } else {
                 continue;

@@ -1,7 +1,7 @@
 //! Worker-side discovery and mapping with memory and queue admission.
 
 use super::*;
-use crate::fragment::{FragmentEvidenceView, RawProvenanceInterval};
+use crate::fragment::FragmentEvidenceView;
 use crate::fragment_record::ObservationAnnotation;
 use crate::input::FragmentView;
 use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
@@ -132,21 +132,16 @@ impl MappingWorkers<'_> {
         result_tx: &mpsc::SyncSender<RuntimeMessage>,
         scratch: &mut FinalizerScratch,
     ) -> Result<(), RuntimeError> {
-        let annotation_capacity = self.context.interpreter.primer_intervals().len();
-        let metadata_bytes = 512usize.saturating_add(
-            annotation_capacity.saturating_mul(std::mem::size_of::<RawProvenanceInterval>()),
-        );
         let mut metadata = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
-        metadata.ensure(metadata_bytes)?;
+        metadata.ensure(512)?;
         let interpretation = {
             let mut workspace = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
             workspace.ensure(crate::fragment::FragmentInterpreter::workspace_bytes(
                 fragment,
-                annotation_capacity,
             ))?;
             self.context
                 .interpreter
-                .interpret(fragment, Vec::new())
+                .interpret(fragment)
                 .map_err(RuntimeError::Mapper)?
         };
         let evidence = FragmentEvidenceView::new(fragment, &interpretation);
@@ -307,7 +302,7 @@ fn record_memory_upper_bound(
                 .annotations()
                 .len()
                 // Reference-supported raw overlap can add one terminal
-                // Technical annotation per mate before owned capture.
+                // annotation per mate before owned capture.
                 .checked_add(2)
                 .and_then(|count| count.checked_mul(std::mem::size_of::<ObservationAnnotation>()))
                 .and_then(|annotations| n.checked_add(annotations))
@@ -362,7 +357,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = context.interpreter.interpret(raw, Vec::new()).unwrap();
+        let interpretation = context.interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let memory = MemoryBudget::new(1 << 20).unwrap();
         let windows = discover_candidate_windows(

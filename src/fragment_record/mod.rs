@@ -100,10 +100,6 @@ impl RawAtom {
     pub fn observations(self) -> impl Iterator<Item = RawObservationKey> {
         [Some(self.first), self.second].into_iter().flatten()
     }
-
-    pub fn contains(self, raw: RawObservationKey) -> bool {
-        self.first == raw || self.second == Some(raw)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -182,14 +178,12 @@ pub struct AllBestInvariant {
     pub boundaries: Vec<BoundaryInvariant>,
 }
 
+/// Technical bases past the physical end of the fragment (adapter read-through).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObservationAnnotation {
     pub role: ReadRole,
     pub raw_start: u64,
     pub raw_end: u64,
-    pub primer: bool,
-    pub technical: bool,
-    pub terminal_technical: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,9 +193,7 @@ pub struct RawObservation {
     pub base: u8,
     pub quality: u8,
     pub complement_to_fragment: bool,
-    pub primer: bool,
     pub technical: bool,
-    pub terminal_technical: bool,
 }
 
 /// Exact first/last aligned endpoints and assigned query evidence of a source.
@@ -477,27 +469,18 @@ impl FragmentRecord {
             return None;
         }
         let (&base, &quality) = read.sequence.get(offset).zip(read.quality.get(offset))?;
-        let mut observation = RawObservation {
+        Some(RawObservation {
             role: key.role,
             raw_offset: offset,
             base,
             quality,
             complement_to_fragment: key.role == ReadRole::R2,
-            primer: false,
-            technical: false,
-            terminal_technical: false,
-        };
-        for annotation in &self.annotations {
-            if annotation.role == key.role
-                && annotation.raw_start <= key.raw_offset
-                && key.raw_offset < annotation.raw_end
-            {
-                observation.primer |= annotation.primer;
-                observation.technical |= annotation.technical;
-                observation.terminal_technical |= annotation.terminal_technical;
-            }
-        }
-        Some(observation)
+            technical: self.annotations.iter().any(|annotation| {
+                annotation.role == key.role
+                    && annotation.raw_start <= key.raw_offset
+                    && key.raw_offset < annotation.raw_end
+            }),
+        })
     }
 
     pub(crate) fn mapping_observation(&self, key: RawObservationKey) -> Option<RawObservation> {

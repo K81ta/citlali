@@ -39,7 +39,7 @@ Physical counts describe the original observations and inferred geometry of each
 | `short_insert` | Physical fragment shorter than both original read lengths |
 | `adapter_read_through` | Fragments whose physical interpretation used adapter evidence to establish a read-through boundary |
 | `overlap_adapter_conflict` | Adapter evidence incompatible or non-unique under the overlap rules |
-| `primer_observations`, `technical_observations` | Raw observations annotated with each provenance. Overlapping annotations contribute to both categories. |
+| `technical_observations` | Read bases past the end of the fragment, such as adapter |
 | `same_physical_observations` | R1/R2 pairs sampling the same physical nucleotide under a resolved fragment length |
 
 `counts.reads_by_role` reports raw read counts for `r1` and `r2`.
@@ -67,7 +67,7 @@ Execution data describes the invocation that wrote the report. Re-exporting the 
 
 Execution wall time begins after opening the prepared reference and, for `run`, the required search indexes. It covers FASTQ input, mapping, optional artifact writing, and downstream output generation for `run`. For `export` it covers artifact reading, verification, and downstream output generation. It ends after output finalization and before report serialization and publication.
 
-Fields for stages and outputs that were skipped are null. In particular, `--emit coverage` leaves BAM paths, digests, and record counts null, and `--emit bam` leaves coverage paths, digest, trace, and methylation metrics null. A stage that ran and observed no events reports zero counts or empty collections.
+Fields for stages and outputs that were skipped are null. In particular, `--emit coverage` leaves BAM paths, digests, and record counts null, and `--emit bam` leaves coverage paths, digest, and methylation metrics null. A stage that ran and observed no events reports zero counts or empty collections.
 
 | Field | Meaning |
 | --- | --- |
@@ -77,7 +77,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |
-| `mbias` | Optional cycle summaries and primer intervals; present when quantifying methylation unless `--no-mbias` is given |
+| `mbias` | Optional cycle summaries; present when quantifying methylation unless `--no-mbias` is given |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file |
 | `unavailable_molecule_keys` | Fragments considered unavailable by the WGBS grouping policy, including partial-endpoint candidates |
 | `methylation_confidence_rejected_fragments` | Eligible fragments rejected by the methylation correspondence confidence checks |
@@ -92,13 +92,11 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `mapper_memory_budget_bytes`, `mapper_memory_budget_high_water_bytes` | Managed working memory limit and peak for the mapping runtime, excluding worker stacks and reference data. Null on export. |
 | `downstream_memory_budget_bytes` | Memory available to output stages after streaming has ended and any search indexes have closed |
 | `downstream_memory_budget_high_water_bytes` | Managed downstream memory peak |
-| `temporary_disk_high_water_bytes` | Whole-execution temporary-file peak. Currently null. |
 | `reported_sort_spill_high_water_bytes` | Peak reported for completed external-sort spills when available |
 | `streaming_wall_time_ms` | Input through delivery to the output stages, including mapping and any fragment archive writing, or artifact reading on export |
 | `molecule_finish_wall_time_ms` | Time to finish grouping molecules and sending the results to the selected outputs |
 | `methylation_finish_wall_time_ms`, `bam_finish_wall_time_ms` | Time to finish methylation output and indexed BAM output, respectively |
 | `wall_time_ms` | Elapsed workflow milliseconds through output finalization |
-| `cpu_time_ms` | Execution CPU time in milliseconds. Currently null. |
 
 The output stages also perform work during streaming and molecule grouping. The finish times cover only the work remaining at each stage. BAM and methylation can finish concurrently, so their finish times can overlap. The managed memory peaks can occur at different times and exclude operating-system caches. Do not add them to estimate process memory. See [memory budgeting](../guide/results.md#memory-budget).
 
@@ -108,7 +106,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `methylation_settings`
 
-`coverage_target.sample` is the sample ID used for coverage aggregation. `coverage_contexts` records whether each of `cg`, `chg`, and `chh` is emitted to the coverage file. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The individual settings are in `mapping_summary.end_intervals`; `export` reuses them.
+`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The individual settings are in `mapping_summary.end_intervals`; `export` reuses them.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
 
@@ -116,7 +114,7 @@ The settings are null when coverage processing is skipped. When coverage runs an
 
 `context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. The report includes all processed context categories. The coverage file contains CpG sites.
 
-`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. `chemistry_evidence` counts accepted raw C2T/G2A methylated and unmethylated observations before duplicate selection. `raw_cycle_evidence` indexes accepted raw observations by 1-based sequencing cycle **after** terminal and primer exclusions, but before molecule-site reduction. Its definition is unchanged by `--no-mbias`. Each R1 and R2 array has CG, CHG, and CHH entries with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` counts.
+`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. `chemistry_evidence` counts accepted raw C2T/G2A methylated and unmethylated observations before duplicate selection. `raw_cycle_evidence` indexes accepted raw observations by 1-based sequencing cycle **after** end exclusions, but before molecule-site reduction. Its definition is unchanged by `--no-mbias`. Each R1 and R2 array has CG, CHG, and CHH entries with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` counts.
 
 `whole_confidence_rejected_fragments` and `component_confidence_rejected_fragments` partition confidence-only exclusions by fragment topology. Structural ineligibility is accounted separately by `unavailable_molecule_keys`.
 
@@ -134,9 +132,10 @@ When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fie
 
 The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains two cycle maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.
 
-- `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths, primer annotations, and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
+- `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
-- `primer_intervals` lists explicit saved primer annotations by mate and zero-based half-open interval (`start`, `end`), with the number of recorded annotations. The combined `--trim` plus `--ignore` for each end is in `methylation_settings.end_excluded_bases`. Both 5′ and 3′ exclusions apply to either mate observing the same fragment interval.
+
+The combined `--trim` plus `--ignore` for each end is in `methylation_settings.end_excluded_bases`. Both 5′ and 3′ exclusions apply to either mate observing the same fragment interval.
 
 The two percentages use different denominators and should not be read as estimates from the same set of observations. Neither stage requests or applies automatic trimming. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 

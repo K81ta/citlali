@@ -102,15 +102,10 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
             let mut reader = InputReader::new(vec![source], 4096).unwrap();
             let batch = reader.next_batch().unwrap().unwrap();
             let raw = batch.fragment(0).unwrap();
-            // Cover the seed and likelihood rules for annotated bases on every
-            // legal chemistry/orientation channel, including primer-only SE.
-            let annotations = vec![crate::fragment::RawProvenanceInterval {
-                role: ReadRole::R1,
-                raw_range: 0..24,
-                kind: crate::fragment::ProvenanceKind::Primer,
-            }];
+            // Cover the seed and likelihood rules on every legal
+            // chemistry/orientation channel.
             let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                .interpret(raw, annotations)
+                .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             let memory = MemoryBudget::new(64 << 20).unwrap();
@@ -259,7 +254,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
             let batch = reader.next_batch().unwrap().unwrap();
             let raw = batch.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                .interpret(raw, Vec::new())
+                .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             let memory = MemoryBudget::new(64 << 20).unwrap();
@@ -433,7 +428,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let memory = MemoryBudget::new(64 << 20).unwrap();
@@ -657,8 +652,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
 }
 
 #[test]
-fn primer_annotation_preserves_seed_discovery_scoring_and_traceback() {
-    use crate::fragment::{ProvenanceKind, RawProvenanceInterval};
+fn complete_overlaps_score_every_informative_observation() {
     use crate::mapper::align::BaseEvent;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
     let temp = tempfile::tempdir().unwrap();
@@ -683,138 +677,114 @@ fn primer_annotation_preserves_seed_discovery_scoring_and_traceback() {
     let r1_path = temp.path().join("a.fq");
     let r2_path = temp.path().join("b.fq");
     for unresolved in [false, true] {
-        let mut baseline = None;
-        for annotated in [false, true] {
-            let reads = [genome[32..96].to_vec(), reverse_complement(&genome[32..96])];
-            let mut qualities = [vec![b'I'; 64], vec![b'I'; 64]];
-            let annotations = if annotated {
-                vec![RawProvenanceInterval {
-                    role: ReadRole::R1,
-                    raw_range: 0..64,
-                    kind: ProvenanceKind::Primer,
-                }]
-            } else {
-                Vec::new()
-            };
-            if unresolved {
-                // Fewer than twelve jointly informative pairs leave raw
-                // correspondence unresolved for reference-supported mapping.
-                qualities[0][..54].fill(b'!');
-            }
-            for (index, path) in [&r1_path, &r2_path].into_iter().enumerate() {
-                std::fs::write(
-                    path,
-                    [
-                        b"@primer\n".as_slice(),
-                        &reads[index],
-                        b"\n+\n",
-                        &qualities[index],
-                        b"\n",
-                    ]
-                    .concat(),
-                )
-                .unwrap();
-            }
-            let mut reader =
-                InputReader::new(vec![InputSource::paired(1, &r1_path, &r2_path)], 8192).unwrap();
-            let batch = reader.next_batch().unwrap().unwrap();
-            let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                .interpret(raw, annotations)
-                .unwrap();
-            let evidence = FragmentEvidenceView::new(raw, &interpretation);
-            if unresolved {
-                assert!(evidence.physical_overlap().is_none());
-            } else {
-                assert_eq!(evidence.physical_overlap(), Some(64));
-            }
-            let memory = MemoryBudget::new(64 << 20).unwrap();
-            let windows = discover_candidate_windows(
-                evidence,
-                &reference,
-                std::slice::from_ref(&index),
-                AnalysisMode::Dna,
-                &memory,
-                0,
-            )
-            .unwrap();
-            let seed_observations = windows.seed_observations().clone();
-            assert!(seed_observations.iter().flatten().any(|&set| set));
-            let policy = ProductionMappingPolicy::for_reference(
-                AnalysisMode::Dna,
-                reference.contigs()[0].base_length,
-            );
-            let mut mapper = Mapper::new(
-                windows,
-                evidence,
-                &reference,
-                policy.score,
-                policy.validity_floor.score(),
-                &memory,
-                0,
-            )
-            .unwrap();
-            let result = mapper.map().unwrap();
-            assert_eq!(result.mapq_evidence.unwrap().seed_supported_atoms, 64);
-            let mapq_evidence = result.mapq_evidence;
-            let (captured, _) = finalize_fragment(
-                evidence,
-                result,
-                &reference,
-                policy.score,
-                mapq_evidence,
-                &mut FinalizerScratch::new(),
-            )
-            .unwrap();
-            let record = captured.into_record();
-            let placement = record.representative.unwrap();
-            assert_eq!(
-                placement.relation,
-                FragmentRelation::Overlap {
-                    r2_start_r1_index: 0
-                }
-            );
-            assert_eq!(placement.segments.len(), 1);
-            let segment = &placement.segments[0];
-            assert_eq!(
-                (
-                    segment.reference_range.start,
-                    segment.reference_range.end,
-                    segment.orientation
-                ),
-                (32, 96, GenomicOrientation::Forward)
-            );
-            assert_eq!(segment.columns.len(), 64);
-            assert_eq!(
-                segment.edit_runs,
-                vec![crate::fragment_record::EditRun {
-                    event: BaseEvent::Exact,
-                    length: 64,
-                }]
-            );
-            let informative_observations = if unresolved { 74 } else { 128 };
-            let one = ((1u64 << 32) as f64 * ((1.0f64 - 1e-4) / 0.25).ln()).round() as i64;
-            assert_eq!(placement.objective_score, one * informative_observations);
-            let summary = (
-                placement,
-                record.equal_best_distinct_identity,
-                seed_observations,
-                record.search,
-                record.mapq_evidence,
-                record.component_confidence,
-            );
-            if let Some(expected) = &baseline {
-                assert_eq!(&summary, expected);
-            } else {
-                baseline = Some(summary);
-            }
-            assert_eq!(raw.r1().sequence(), reads[0]);
-            assert_eq!(raw.r1().quality(), qualities[0]);
-            assert_eq!(
-                raw.read(crate::input::ReadRole::R2).unwrap().sequence(),
-                reads[1]
-            );
+        let reads = [genome[32..96].to_vec(), reverse_complement(&genome[32..96])];
+        let mut qualities = [vec![b'I'; 64], vec![b'I'; 64]];
+        if unresolved {
+            // Fewer than twelve jointly informative pairs leave raw
+            // correspondence unresolved for reference-supported mapping.
+            qualities[0][..54].fill(b'!');
         }
+        for (index, path) in [&r1_path, &r2_path].into_iter().enumerate() {
+            std::fs::write(
+                path,
+                [
+                    b"@primer\n".as_slice(),
+                    &reads[index],
+                    b"\n+\n",
+                    &qualities[index],
+                    b"\n",
+                ]
+                .concat(),
+            )
+            .unwrap();
+        }
+        let mut reader =
+            InputReader::new(vec![InputSource::paired(1, &r1_path, &r2_path)], 8192).unwrap();
+        let batch = reader.next_batch().unwrap().unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            .interpret(raw)
+            .unwrap();
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        if unresolved {
+            assert!(evidence.physical_overlap().is_none());
+        } else {
+            assert_eq!(evidence.physical_overlap(), Some(64));
+        }
+        let memory = MemoryBudget::new(64 << 20).unwrap();
+        let windows = discover_candidate_windows(
+            evidence,
+            &reference,
+            std::slice::from_ref(&index),
+            AnalysisMode::Dna,
+            &memory,
+            0,
+        )
+        .unwrap();
+        let seed_observations = windows.seed_observations().clone();
+        assert!(seed_observations.iter().flatten().any(|&set| set));
+        let policy = ProductionMappingPolicy::for_reference(
+            AnalysisMode::Dna,
+            reference.contigs()[0].base_length,
+        );
+        let mut mapper = Mapper::new(
+            windows,
+            evidence,
+            &reference,
+            policy.score,
+            policy.validity_floor.score(),
+            &memory,
+            0,
+        )
+        .unwrap();
+        let result = mapper.map().unwrap();
+        assert_eq!(result.mapq_evidence.unwrap().seed_supported_atoms, 64);
+        let mapq_evidence = result.mapq_evidence;
+        let (captured, _) = finalize_fragment(
+            evidence,
+            result,
+            &reference,
+            policy.score,
+            mapq_evidence,
+            &mut FinalizerScratch::new(),
+        )
+        .unwrap();
+        let record = captured.into_record();
+        let placement = record.representative.unwrap();
+        assert_eq!(
+            placement.relation,
+            FragmentRelation::Overlap {
+                r2_start_r1_index: 0
+            }
+        );
+        assert_eq!(placement.segments.len(), 1);
+        let segment = &placement.segments[0];
+        assert_eq!(
+            (
+                segment.reference_range.start,
+                segment.reference_range.end,
+                segment.orientation
+            ),
+            (32, 96, GenomicOrientation::Forward)
+        );
+        assert_eq!(segment.columns.len(), 64);
+        assert_eq!(
+            segment.edit_runs,
+            vec![crate::fragment_record::EditRun {
+                event: BaseEvent::Exact,
+                length: 64,
+            }]
+        );
+        let informative_observations = if unresolved { 74 } else { 128 };
+        let one = ((1u64 << 32) as f64 * ((1.0f64 - 1e-4) / 0.25).ln()).round() as i64;
+        assert_eq!(placement.objective_score, one * informative_observations);
+        assert!(!record.equal_best_distinct_identity);
+        assert_eq!(raw.r1().sequence(), reads[0]);
+        assert_eq!(raw.r1().quality(), qualities[0]);
+        assert_eq!(
+            raw.read(crate::input::ReadRole::R2).unwrap().sequence(),
+            reads[1]
+        );
     }
 }
 
@@ -906,7 +876,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
             .with_primer_lengths([6; 2])
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let windows =
@@ -1004,7 +974,7 @@ fn periodic_sequence_needs_independent_flanking_support() {
             .unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let windows = discover_candidate_windows(
@@ -1100,7 +1070,7 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let windows = discover_candidate_windows(
@@ -1197,7 +1167,7 @@ fn a_short_unseeded_flank_can_extend_the_seeded_mate_across_a_deletion() {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let memory = MemoryBudget::new(64 << 20).unwrap();

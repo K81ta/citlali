@@ -284,10 +284,7 @@ pub(super) fn infer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{
-        AdapterProfile, FragmentEvidenceView, FragmentInterpreter, ProvenanceKind,
-        RawProvenanceInterval,
-    };
+    use crate::fragment::{AdapterProfile, FragmentEvidenceView, FragmentInterpreter};
     use crate::input::{InputBatch, InputReader, InputSource};
     use std::fs;
 
@@ -324,14 +321,6 @@ mod tests {
             .unwrap()
     }
 
-    fn annotation(role: ReadRole, start: usize, end: usize) -> RawProvenanceInterval {
-        RawProvenanceInterval {
-            role,
-            raw_range: start..end,
-            kind: ProvenanceKind::Primer,
-        }
-    }
-
     #[test]
     fn only_short_untestable_tails_are_clipped_from_raw_overlap_alone() {
         let mut short_first = TEMPLATE[..16].to_vec();
@@ -341,7 +330,7 @@ mod tests {
         let unconfirmed = input(&short_first, &short_second, b'I');
         let raw = unconfirmed.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);
@@ -362,7 +351,7 @@ mod tests {
             let batch = input(&first, &second, b'I');
             let raw = batch.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                .interpret(raw, Vec::new())
+                .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             assert_eq!(evidence.physical_overlap(), Some(length));
@@ -394,13 +383,13 @@ mod tests {
         let raw = batch.fragment(0).unwrap();
         let interpreter = FragmentInterpreter::new(AdapterProfile::none());
         assert!(interpreter
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap()
             .physical_overlap
             .is_none());
         let interpretation = interpreter
             .with_primer_lengths([6; 2])
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(48));
@@ -417,7 +406,7 @@ mod tests {
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
             .with_primer_lengths([9, 16])
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(48));
@@ -448,7 +437,7 @@ mod tests {
         let interpretation =
             FragmentInterpreter::new_with_source(AdapterCandidateSource::KnownIllumina)
                 .with_primer_lengths([6; 2])
-                .interpret(raw, Vec::new())
+                .interpret(raw)
                 .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(62));
@@ -476,7 +465,7 @@ mod tests {
             let batch = input(&first, &second, quality);
             let raw = batch.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                .interpret(raw, Vec::new())
+                .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             assert_eq!(evidence.physical_overlap(), None);
@@ -491,7 +480,7 @@ mod tests {
         let batch = input_qualities(repeat, &reverse_complement(repeat), &qualities);
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(24));
@@ -510,7 +499,7 @@ mod tests {
             r1: Some(adapter),
             r2: Some(adapter),
         });
-        let interpretation = interpreter.interpret(raw, Vec::new()).unwrap();
+        let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(8));
         assert_eq!(evidence.terminal_start(ReadRole::R1), Some(8));
@@ -522,7 +511,7 @@ mod tests {
         ];
         let batch = input_qualities(&first, &second, &qualities);
         let raw = batch.fragment(0).unwrap();
-        let interpretation = interpreter.interpret(raw, Vec::new()).unwrap();
+        let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(8));
 
@@ -533,7 +522,7 @@ mod tests {
         first.extend_from_slice(adapter);
         let batch = input(&first, &reverse_complement(&TEMPLATE[..16]), b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpretation = interpreter.interpret(raw, Vec::new()).unwrap();
+        let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);
         assert_eq!(evidence.terminal_start(ReadRole::R1), None);
@@ -554,7 +543,7 @@ mod tests {
         })
         .with_primer_lengths([0, 1])
         .with_trim_lengths_3p([3, 0]);
-        let interpretation = interpreter.interpret(raw, Vec::new()).unwrap();
+        let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_origin(), PhysicalOrigin::Adapter);
         assert_eq!(evidence.physical_overlap(), Some(8));
@@ -595,7 +584,7 @@ mod tests {
                 let batch = input_qualities(&first, &second, &qualities);
                 let raw = batch.fragment(0).unwrap();
                 let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                    .interpret(raw, Vec::new())
+                    .interpret(raw)
                     .unwrap();
                 let evidence = FragmentEvidenceView::new(raw, &interpretation);
                 assert_eq!(
@@ -614,7 +603,7 @@ mod tests {
             let batch = input(first, &second, b'I');
             let raw = batch.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-                .interpret(raw, Vec::new())
+                .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             assert_eq!(evidence.physical_overlap(), None, "length={length}");
@@ -622,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn copied_primer_participates_in_overlap_and_adapter_inference() {
+    fn adapter_sequence_at_the_template_start_does_not_hide_the_overlap() {
         let adapter = b"AGATCGGAAGAGCACA";
         let first = [reverse_complement(adapter), TEMPLATE[..32].to_vec()].concat();
         let second = reverse_complement(&first);
@@ -632,7 +621,7 @@ mod tests {
             r1: None,
             r2: Some(adapter),
         })
-        .interpret(raw, vec![annotation(ReadRole::R1, 0, 16)])
+        .interpret(raw)
         .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(48));
@@ -646,13 +635,7 @@ mod tests {
             r1: Some(adapter),
             r2: Some(adapter),
         })
-        .interpret(
-            raw,
-            vec![
-                annotation(ReadRole::R1, 0, adapter.len()),
-                annotation(ReadRole::R2, 0, adapter.len()),
-            ],
-        )
+        .interpret(raw)
         .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);

@@ -15,7 +15,7 @@ A mismatch elsewhere in the template does not suppress an agreed site. At a shar
 
 Quantification uses finalized cytosine correspondences. The confidence check normally requires MAPQ of at least 20 at the fragment level for a single source or for the relevant component of a multi-source fragment. A shared interval supported by nearby retained competitors can also contribute when the selected component has sufficient aligned and seed-supported positions and no flagged unresolved competitor.
 
-At an observed WGBS junction, a non-genomic insert can match a neighboring reference sequence. CITLALI checks each flank for a run of retained non-CpG cytosines concentrated at the junction. It uses the strand-specific conversion and the two reads' joint evidence at each physical position. It ignores primer and technical bases, requires local likelihood odds of at least 19 to 1 between retained and converted states, and stops at a gap, an uncertain correspondence or an incompatible substitution.
+At an observed WGBS junction, a non-genomic insert can match a neighboring reference sequence. CITLALI checks each flank for a run of retained non-CpG cytosines concentrated at the junction. It uses the strand-specific conversion and the two reads' joint evidence at each physical position. It ignores technical bases, requires local likelihood odds of at least 19 to 1 between retained and converted states, and stops at a gap, an uncertain correspondence or an incompatible substitution.
 
 The mapper withholds a correspondence if the run extends farther into the flank and remains unusual after leaving out the tested cytosine. For CpGs it uses only non-CpG evidence, discounting one retained observation. The cutoff is a conditional tail probability below 0.01 under random ordering of the observed retention states on that flank. This heuristic can withhold genuine calls where non-CpG methylation clusters near a junction. A converted insert can also be indistinguishable from a longer genomic flank. The representative BAM alignment stays visible. The saved fragment records which correspondences were retained, so exporting an existing artifact uses the mapping decision made when it was created.
 
@@ -86,7 +86,7 @@ For complete coordinate groups, `M_Q` and `U_Q` count raw observations from the 
 | --- | --- |
 | `T >= 12646269121` | Methylated |
 | `T <= -12646269121` | Unmethylated |
-| `abs(T) < 12646269121` or no informative non-primer observation | NoCall |
+| `abs(T) < 12646269121` or no informative observation | NoCall |
 
 Only bases consistent with the selected conversion's methylated or unmethylated state enter M and U counts. The threshold is round(Q32 ln 19), corresponding to 95% posterior probability under equal priors and the simplified sequencing-error model. The calculation assumes the given Phred qualities and applies no conversion-efficiency correction.
 

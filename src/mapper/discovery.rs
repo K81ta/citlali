@@ -526,7 +526,7 @@ mod tests {
             r1: Some(adapter),
             r2: Some(adapter),
         })
-        .interpret(raw, Vec::new())
+        .interpret(raw)
         .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(sequence.len()));
@@ -581,7 +581,7 @@ mod tests {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(first.len()));
@@ -655,7 +655,7 @@ mod tests {
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw, Vec::new())
+            .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let physical = evidence.physical_overlap().unwrap();
