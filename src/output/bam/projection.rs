@@ -145,6 +145,15 @@ fn project_fragment(
         &r2_sa,
         component_primary,
     )?;
+    // An unmapped mate takes the position of its mapped mate, so that sorting keeps them together.
+    if paired && let Some(mapped) = r1_primary.xor(r2_primary) {
+        for record in &mut output {
+            if !record.mapped() {
+                (record.ref_id, record.pos) = (mapped.ref_id, mapped.pos);
+            }
+            (record.next_ref_id, record.next_pos) = (mapped.ref_id, mapped.pos);
+        }
+    }
     Ok(output)
 }
 
@@ -959,7 +968,8 @@ pub(super) fn project_record_fragment(
                     .representative
                     .as_ref()
                     .is_some_and(|best| best.segments.len() > 1);
-            let conversion = (projection == BamProjection::Quantification && alignment.mapped())
+            let conversion = alignment
+                .mapped()
                 .then(|| {
                     record.component_confidence[alignment.segment_rank as usize]
                         .assignment

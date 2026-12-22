@@ -617,6 +617,112 @@ fn invalid_fastq_mates_prevent_publication() {
 }
 
 #[test]
+fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
+    use noodles_csi::binning_index::ReferenceSequence as _;
+    use noodles_csi::BinningIndex as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let top: Vec<_> = PAIRED_REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    let junk = [b'A'; 40];
+    let mut fastq = [Vec::new(), Vec::new()];
+    for (name, reads) in [
+        ("lost", [junk.to_vec(), junk.to_vec()]),
+        ("half", [junk.to_vec(), reverse_complement(&top[20..])]),
+        (
+            "whole",
+            [top[..30].to_vec(), reverse_complement(&top[30..])],
+        ),
+    ] {
+        for (output, read) in fastq.iter_mut().zip(reads) {
+            let quality = vec![b'I'; read.len()];
+            output.extend(
+                [
+                    b"@",
+                    name.as_bytes(),
+                    b"\n",
+                    &read,
+                    b"\n+\n",
+                    &quality,
+                    b"\n",
+                ]
+                .concat(),
+            );
+        }
+    }
+    let paths = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
+    for (path, fastq) in paths.iter().zip(fastq) {
+        fs::write(path, fastq).unwrap();
+    }
+    let run = dir.path().join("run");
+    let options = ["--direction", "directional"];
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        [&paths[0], &paths[1]],
+        &run,
+        &options,
+    ));
+    let quantification = dir.path().join("quantification");
+    cli::assert_success(&export(
+        &reference,
+        &run.join("mapping.citlali-fragments"),
+        &quantification,
+        &["--emit", "bam", "--projection", "quantification"],
+    ));
+
+    for bam in [
+        run.join("alignments.bam"),
+        quantification.join("quantification.bam"),
+    ] {
+        let mut reader = noodles_bam::io::reader::Builder
+            .build_from_path(&bam)
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let rows: Vec<_> = reader
+            .record_bufs(&header)
+            .map(|record| {
+                let record = record.unwrap();
+                let tag = |name: &[u8; 2]| match record.data().get(name) {
+                    Some(noodles_sam::alignment::record_buf::data::field::Value::String(value)) => {
+                        value.to_string()
+                    }
+                    _ => "-".to_owned(),
+                };
+                format!(
+                    "{} {} {} {} {} {}",
+                    record.name().unwrap(),
+                    record.flags().bits(),
+                    record.alignment_start().map_or(0, usize::from),
+                    record.mate_alignment_start().map_or(0, usize::from),
+                    tag(b"XG"),
+                    tag(b"XR"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "whole 99 1 31 CT CT",
+                "half 101 21 21 - -",
+                "half 153 21 21 CT GA",
+                "whole 147 31 1 CT GA",
+                "lost 77 0 0 - -",
+                "lost 141 0 0 - -",
+            ]
+        );
+        let index = noodles_bam::bai::fs::read(bam.with_extension("bam.bai")).unwrap();
+        let counts = index.reference_sequences()[0].metadata().unwrap();
+        assert_eq!(counts.mapped_record_count(), 3);
+        assert_eq!(counts.unmapped_record_count(), 1);
+        assert_eq!(index.unplaced_unmapped_record_count(), Some(2));
+    }
+}
+
+#[test]
 fn repetitive_mates_find_the_joint_origin_and_its_competitor() {
     let root = tempfile::tempdir().unwrap();
     let r1 = root.path().join("r1.fq");

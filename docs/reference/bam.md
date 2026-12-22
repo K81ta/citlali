@@ -16,6 +16,8 @@ The option requires BAM output and applies to the current BAM header. Supply it 
 | Mapped with distinct equal-best | Deterministic mapped representative, MAPQ 0 and `ZT:i:1` |
 | Unmapped | Unmapped record with MAPQ 0 |
 
+When only one mate is mapped, the unmapped mate takes the reference name and position of its mate's primary alignment, as the SAM specification recommends. Sorting keeps the two together and a region query returns both. When neither mate is mapped, both records have no position and come last in the file.
+
 Reverse-strand records emit reverse-complemented SEQ and reversed QUAL as required by SAM. Additional mapped pieces from one read are supplementary and connected with `SA`. The BAM contains the deterministic representative of any equal-best placements.
 
 Each mapped record soft-clips bases outside its displayed genomic alignment, including unassigned bases at read ends and between genomic sources. A retained insertion assigned to the displayed genomic source uses an `I` operation. Both projections calculate `NM`, `MD`, and `SA` from the displayed alignments.
@@ -57,7 +59,7 @@ For artifacts with grouping set to `none`, export leaves duplicate status unreso
 
 ## CITLALI-specific fields
 
-CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer (`i`) tie flag `ZT`. `RG` is a standard SAM tag used by CITLALI.
+CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer (`i`) tie flag `ZT`. `RG` is a standard SAM tag used by CITLALI. `XG` and `XR` follow Bismark.
 
 | Tag | Presence | Current value |
 | --- | --- | --- |
@@ -69,6 +71,8 @@ CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer
 | `ZM` | Every projected record | Lowercase SHA-256 digest of the complete group identity under the CITLALI domain prefix, or `unavailable` |
 | `ZK` | Mapped multi-source projections | Selected component, such as `component=0`. The zero-based index follows the ordered selected placement. |
 | `ZE` | Quantification projection when an original mate origin disappears | `component` (see [Quantification projection](#quantification-projection)) |
+| `XG` | Mapped methylation records | Genome conversion `CT` or `GA` (see [Conversion tags](#conversion-tags)) |
+| `XR` | Mapped methylation records | Read conversion `CT` or `GA` |
 | `RG` | Every projected record | Explicit read-group ID or generated `citlali-source-<source_id>` |
 
 `NM`, `MD`, `SA`, and `MC` are emitted when applicable with their standard SAM meanings. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
@@ -76,6 +80,10 @@ CITLALI-specific fields below are SAM/BAM string (`Z`) values except the integer
 The `@PG` header line records the CITLALI version (`VN`) and the command that wrote the file (`CL`). `CL` contains the paths given on the command line, so check it before sharing a BAM file publicly. It is also the only difference between BAM files written by equivalent commands.
 
 A query-only mate is emitted unmapped with its raw SEQ/QUAL, even when the fragment has a mapped anchor in the other mate. Query-only insertions create no mapped position, reference correspondence or methylation evidence. The molecule key remains unavailable when the required physical endpoint is not established.
+
+### Conversion tags
+
+In both projections, mapped methylation records carry Bismark-compatible `XG:Z` (genome conversion) and `XR:Z` (read conversion) from the displayed component. For R1, the `(XG, XR)` values are `(CT, CT)` for OT, `(GA, CT)` for OB, `(CT, GA)` for CTOT, and `(GA, GA)` for CTOB. R2 has its mate’s XG and the opposite XR. DNA records and unmapped records omit these fields.
 
 ## Quantification projection
 
@@ -86,7 +94,5 @@ For partial overlap, R1 retains the shared sequence when R2 has a separate align
 Both mates keep their original sequence, read identity and orientation. An agreeing pair of observations contributes the greater Phred quality to the retained copy. A disagreement contributes quality zero with the retained base unchanged. Aligned technical observations also receive quality zero. An extractor with a positive minimum base quality excludes those positions. Soft-clipped observations retain their original qualities. Mate coordinates, TLEN, NM, MD, SA, MC and the coordinate index describe the exported pieces. The original pair geometry and molecule grouping determine proper-pair and duplicate eligibility.
 
 The exporter preserves each raw primary component and its strand-specific 5′ alignment coordinate when that origin survives clipping. If only another piece of the same component survives, it selects that component before considering other components. If an original mate origin disappears, both mapped primaries carry `ZE:Z:component`. Their MAPQ and the MAPQ in each corresponding SA entry then refer to the component actually displayed. A placement tie retains MAPQ 0.
-
-Mapped Meth records carry Bismark-compatible `XG:Z` (genome conversion) and `XR:Z` (read conversion) from the selected component. For R1, the `(XG, XR)` values are `(CT, CT)` for OT, `(GA, CT)` for OB, `(CT, GA)` for CTOT, and `(GA, GA)` for CTOB. R2 has its mate’s XG and the opposite XR. DNA records and unmapped mates omit these fields.
 
 Both BAM projections omit the per-read `XM` methylation string required by the Bismark methylation extractor. For molecular counts, use CITLALI’s [CpG coverage](methylation.md) from `run meth` or `export --emit coverage`.
