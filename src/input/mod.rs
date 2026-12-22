@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 mod fastq;
 mod metadata;
-pub(crate) use self::fastq::{is_iupac_dna, paired_prefix};
+pub(crate) use self::fastq::{fastq_prefix, is_iupac_dna};
 use self::fastq::{read_identity, FragmentRecords, RawRecord, SourceReader};
 pub use self::metadata::{IdentifiedInputSource, LibraryId, SampleId, SampleLibraryAssignment};
 
@@ -61,20 +61,16 @@ pub struct InputSource {
 }
 
 impl InputSource {
+    pub(crate) fn from_paths(id: u64, r1: PathBuf, r2: Option<PathBuf>) -> Self {
+        Self { id, r1, r2 }
+    }
+
     pub fn single(id: u64, r1: impl Into<PathBuf>) -> Self {
-        Self {
-            id,
-            r1: r1.into(),
-            r2: None,
-        }
+        Self::from_paths(id, r1.into(), None)
     }
 
     pub fn paired(id: u64, r1: impl Into<PathBuf>, r2: impl Into<PathBuf>) -> Self {
-        Self {
-            id,
-            r1: r1.into(),
-            r2: Some(r2.into()),
-        }
+        Self::from_paths(id, r1.into(), Some(r2.into()))
     }
 
     pub fn id(&self) -> u64 {

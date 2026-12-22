@@ -43,8 +43,8 @@ impl OutputSet {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OutputRequest {
     pub emit: OutputSet,
-    pub ignore: Option<EndLengths>,
-    pub ignore_3p: Option<EndLengths>,
+    pub ignore: Option<crate::fragment_record::EndLengthArg>,
+    pub ignore_3p: Option<crate::fragment_record::EndLengthArg>,
     pub require_methylation: bool,
     pub pat: bool,
     pub cx_report: bool,
@@ -89,7 +89,7 @@ pub struct AnalysisRunRequest {
     pub mode: AnalysisMode,
     pub reference: PathBuf,
     pub r1: PathBuf,
-    pub r2: PathBuf,
+    pub r2: Option<PathBuf>,
     pub output: PathBuf,
     pub adapter_r1: Option<String>,
     pub adapter_r2: Option<String>,
@@ -250,6 +250,9 @@ pub(super) fn make_catalog(
     entry.read_group = read_group;
     entry.molecule_grouping = molecule_grouping;
     for role in ReadRole::ALL {
+        if role == ReadRole::R2 && !source.input_source().has_r2() {
+            continue;
+        }
         adapters.for_each_candidate(role, |name, sequence| {
             entry.adapter_candidates.push(AdapterCandidateSummary {
                 role: EvidenceRole::from(role),
@@ -303,7 +306,7 @@ fn execute_run_inner(
     if let Some(library) = request.library {
         assignment = assignment.with_library_label(library);
     }
-    let source = InputSource::paired(1, request.r1, request.r2).with_sample_library(assignment);
+    let source = InputSource::from_paths(1, request.r1, request.r2).with_sample_library(assignment);
     let catalog = make_catalog(
         request.mode,
         &reference,

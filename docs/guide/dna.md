@@ -1,4 +1,4 @@
-# Map ordinary paired-end DNA
+# Map ordinary DNA
 
 Use `run dna` for reads that do not encode methylation by conversion. It writes a standard coordinate-sorted BAM for downstream tools; it does not perform assay-specific peak calling.
 
@@ -8,6 +8,8 @@ With your reference FASTA and untrimmed paired FASTQs:
 citlali prepare genome.fa.gz -i dna -o refs/dna
 citlali run dna -r refs/dna -1 dna_R1.fastq.gz -2 dna_R2.fastq.gz -o results/dna
 ```
+
+For single-end DNA, pass only the R1 FASTQ: `citlali run dna -r refs/dna -1 dna.fastq.gz -o results/dna`.
 
 Open `results/dna/citlali.html` to see mapped fragments; open `alignments.bam` with its index to inspect mate alignments and duplicate flags. DNA mode does not write a methylation table. A BAM from a DNA assay such as CUT&Tag can be passed to the appropriate downstream software.
 

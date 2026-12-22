@@ -401,7 +401,7 @@ fn end_plot(html: &mut String, end: &ReadEnd, last: u64) {
     html.push_str("</svg>");
 }
 
-fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2]) {
+fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], single_end: bool) {
     let ends = [0, 1].map(|mate| {
         [
             ReadEnd {
@@ -421,7 +421,11 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2]) {
             },
         ]
     });
-    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there. It is the place where the other mate starts, so R1 at its actual 3′ end and R2 at its 5′ end show the same bias. The lines should be flat. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same bases in R1.");
+    let ends = &ends[..if single_end { 1 } else { 2 }];
+    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there.");
+    if !single_end {
+        html.push_str(" It is the place where the other mate starts, so R1 at its actual 3′ end and R2 at its 5′ end show the same bias. The lines should be flat. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same bases in R1.");
+    }
     if [five, three] != [[0; 2]; 2] {
         html.push_str(" Shaded bases were left out of the calls.");
     }
@@ -485,7 +489,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2]) {
 }
 
 /// The pairs that duplicate marking had to leave out, and why.
-fn unchecked_pairs(keys: &MoleculeKeyCounts) -> Option<String> {
+fn unchecked_pairs(keys: &MoleculeKeyCounts, unit: &str) -> Option<String> {
     let reasons: Vec<_> = [
         (keys.endpoint_unresolved, "with an uncertain fragment end"),
         (keys.equal_best, "with several equally good positions"),
@@ -497,7 +501,7 @@ fn unchecked_pairs(keys: &MoleculeKeyCounts) -> Option<String> {
     .map(|(pairs, reason)| format!("{} {reason}", count(pairs)))
     .collect();
     (!reasons.is_empty())
-        .then(|| format!("Pairs not checked for duplicates: {}.", reasons.join(", ")))
+        .then(|| format!("{unit} not checked for duplicates: {}.", reasons.join(", ")))
 }
 
 fn median(histogram: &BTreeMap<u64, u64>) -> Option<u64> {
@@ -541,13 +545,18 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     }
     html.push_str("</p><dl class=\"stats\">");
 
+    let (label, unit, column, heading) = if mapping.single_end {
+        ("Reads", "reads", "Reads", "reads")
+    } else {
+        ("Read pairs", "pairs", "Pairs", "read pairs")
+    };
     let pairs = mapping.fragments;
     let mut stats = vec![
-        ("Read pairs", count(pairs), String::new()),
+        (label, count(pairs), String::new()),
         (
             "Mapped",
             percent(mapping.mapped, pairs, 1),
-            format!("{} pairs", count(mapping.mapped)),
+            format!("{} {unit}", count(mapping.mapped)),
         ),
     ];
     if let Some((molecules, _)) = grouped {
@@ -555,7 +564,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         stats.push((
             "Duplicates",
             percent(duplicates, eligible, 1),
-            format!("{} of {} pairs", count(duplicates), count(eligible)),
+            format!("{} of {} {unit}", count(duplicates), count(eligible)),
         ));
     }
     if let Some(details) = details {
@@ -580,7 +589,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     }
     html.push_str("</dl>");
 
-    html.push_str("<h2>Mapping and duplicates</h2><div class=\"two\"><section class=\"card\"><h3>Where the read pairs went</h3><div class=\"bar\" aria-hidden=\"true\">");
+    put!(html, "<h2>Mapping and duplicates</h2><div class=\"two\"><section class=\"card\"><h3>Where the {heading} went</h3><div class=\"bar\" aria-hidden=\"true\">");
     let tied = mapping.equal_best_distinct_identity;
     let outcomes = [
         ("One best position", mapping.mapped - tied, BLUE),
@@ -598,9 +607,9 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             percent(value, pairs, 1),
         ]
     });
-    number_table(&mut html, &["", "Pairs", "Share"], &rows);
+    number_table(&mut html, &["", column, "Share"], &rows);
     if grouped.is_some()
-        && let Some(note) = unchecked_pairs(&mapping.counts.molecule_keys)
+        && let Some(note) = unchecked_pairs(&mapping.counts.molecule_keys, column)
     {
         put!(html, "<p class=\"soft note\">{note}</p>");
     }
@@ -608,16 +617,16 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     if let Some((molecules, sizes)) = grouped {
         put!(
             html,
-            "<section class=\"card\"><h3>Copies per molecule</h3><p class=\"soft\">{} pairs come from {} molecules.</p>",
+            "<section class=\"card\"><h3>Copies per molecule</h3><p class=\"soft\">{} {unit} come from {} molecules.</p>",
             count(molecules.eligible_fragments),
             count(molecules.groups)
         );
-        let title = "Molecules by number of read pairs";
+        let title = format!("Molecules by number of {heading}");
         histogram(
             &mut html,
             sizes,
-            title,
-            "Read pairs per molecule",
+            &title,
+            &format!("{label} per molecule"),
             "molecules",
         );
         html.push_str("</section>");
@@ -705,7 +714,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             .map_or_else(Default::default, |settings| {
                 (settings.end_excluded_bases, settings.end_excluded_bases_3p)
             });
-        mbias(&mut html, data, five, three);
+        mbias(&mut html, data, five, three, mapping.single_end);
     }
 
     per_contig(&mut html, &run.per_contig);
@@ -792,10 +801,9 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     } else {
         add("Command", format!("citlali run {}", summary.mode));
     }
-    add(
-        "Maximum unsequenced mate gap",
-        format!("{} bp", mapping.max_mate_gap),
-    );
+    if let Some(gap) = mapping.max_mate_gap {
+        add("Maximum unsequenced mate gap", format!("{gap} bp"));
+    }
     let ends = &mapping.end_intervals;
     let export = run.invocation == "export";
     for (label, lengths, applies) in [

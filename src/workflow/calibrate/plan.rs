@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::report::SweepPoint;
-use crate::fragment_record::{EndLengths, FragmentEndIntervals};
+use crate::fragment_record::{EndLengthArg, EndLengths, FragmentEndIntervals};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum Axis {
@@ -70,7 +70,7 @@ impl Condition {
             ignore_3p: EndLengths([i3, i4]),
         }
     }
-    pub(super) fn native_args(self) -> Vec<String> {
+    pub(super) fn native_args(self, paired: bool) -> Vec<String> {
         let e = self.intervals();
         [
             ("--trim", e.trim),
@@ -79,7 +79,16 @@ impl Condition {
             ("--ignore-3p", e.ignore_3p),
         ]
         .into_iter()
-        .flat_map(|(flag, v)| [flag.to_owned(), v.to_string()])
+        .flat_map(|(flag, v)| {
+            [
+                flag.to_owned(),
+                if paired {
+                    v.to_string()
+                } else {
+                    v.0[0].to_string()
+                },
+            ]
+        })
         .collect()
     }
 }
@@ -107,6 +116,7 @@ impl Plan {
         trim: SweepRange,
         ignore: SweepRange,
         cases: Option<&Path>,
+        paired: bool,
         memory: u64,
     ) -> Result<Self, String> {
         if ends.iter().collect::<BTreeSet<_>>().len() != ends.len() {
@@ -174,7 +184,10 @@ impl Plan {
                     if v.is_empty() {
                         continue;
                     }
-                    let n: EndLengths = v.parse().map_err(bad)?;
+                    let n = v
+                        .parse::<EndLengthArg>()
+                        .and_then(|arg| arg.for_input(paired))
+                        .map_err(bad)?;
                     let a = if j.is_multiple_of(2) {
                         &mut c.trim
                     } else {
@@ -266,6 +279,7 @@ mod tests {
             r,
             r,
             None,
+            true,
             10_000_000,
         )
         .unwrap();

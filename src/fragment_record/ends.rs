@@ -23,6 +23,36 @@ impl FromStr for EndLengths {
     }
 }
 
+/// Preserve the presence of an explicit R2 value until the input layout is known.
+#[derive(Debug, Clone, Copy)]
+pub struct EndLengthArg {
+    lengths: EndLengths,
+    explicit_r2: bool,
+}
+
+impl FromStr for EndLengthArg {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            lengths: value.parse()?,
+            explicit_r2: value.contains(','),
+        })
+    }
+}
+
+impl EndLengthArg {
+    pub(crate) fn for_input(self, paired: bool) -> Result<EndLengths, &'static str> {
+        if paired {
+            Ok(self.lengths)
+        } else if self.explicit_r2 {
+            Err("R1,R2 lengths require paired input (-2); specify one length for single-end input")
+        } else {
+            Ok(EndLengths([self.lengths.0[0], 0]))
+        }
+    }
+}
+
 impl fmt::Display for EndLengths {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [r1, r2] = self.0;

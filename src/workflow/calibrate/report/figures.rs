@@ -92,15 +92,25 @@ impl Frame {
 fn trim_label(t: [u32; 4]) -> String {
     format!("5′ {},{}; 3′ {},{} bp (R1,R2)", t[0], t[1], t[2], t[3])
 }
-pub(super) fn diagnostic(p: &PlacementRow) -> String {
+pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
     let mut out = svg(
         900,
         795,
         "A. End-position CpG methylation",
         &format!(
-            "{} input pairs. Trim: {}. Before additional ignore; separate mate observations.",
+            "{} input {}. Trim: {}. Before additional ignore{}.",
             p.diagnostics.pairs,
-            trim_label(p.trim)
+            if paired { "pairs" } else { "reads" },
+            if paired {
+                trim_label(p.trim)
+            } else {
+                format!("5′ {}; 3′ {} bp", p.trim[0], p.trim[2])
+            },
+            if paired {
+                "; separate mate observations"
+            } else {
+                ""
+            }
         ),
     );
     let max_bp = p
@@ -129,7 +139,11 @@ pub(super) fn diagnostic(p: &PlacementRow) -> String {
     .into_iter()
     .enumerate()
     {
-        for (col, mate) in ["R1", "R2"].into_iter().enumerate() {
+        for (col, mate) in ["R1", "R2"]
+            .into_iter()
+            .take(if paired { 2 } else { 1 })
+            .enumerate()
+        {
             let mut bins = p
                 .diagnostics
                 .cycles
@@ -140,7 +154,7 @@ pub(super) fn diagnostic(p: &PlacementRow) -> String {
             let rate = Frame {
                 x: 61. + 435. * col as f64,
                 y: 100. + 219. * r as f64,
-                w: 355.,
+                w: if paired { 355. } else { 755. },
                 h: 86.,
             };
             rate.label(&mut out, &format!("{mate} • {title}"));
@@ -263,7 +277,16 @@ pub(super) fn comparison(r: &Report) -> String {
         .filter(|&a| r.sweep.iter().any(|s| s.axis == a))
         .collect();
     let h = 135 + axes.len() * 195;
-    let mut out=svg(1150,h,"B. Placement and molecular quantification",&format!("{} input pairs. Gains, losses and moves are measured against the same series at trim=0.",r.actual_pairs));
+    let mut out = svg(
+        1150,
+        h,
+        "B. Placement and molecular quantification",
+        &format!(
+            "{} input {}. Gains, losses and moves are measured against the same series at trim=0.",
+            r.actual_pairs,
+            r.units()
+        ),
+    );
     for (row, &axis) in axes.iter().enumerate() {
         let s: Vec<_> = r.sweep.iter().filter(|s| s.axis == axis).collect();
         let xs: Vec<_> = s
@@ -291,6 +314,7 @@ pub(super) fn comparison(r: &Report) -> String {
         let fixed_values = |vals: [u32; 4]| {
             vals.into_iter()
                 .enumerate()
+                .filter(|(end, _)| r.paired || end.is_multiple_of(2))
                 .map(|(end, n)| {
                     if end == axis {
                         "·".into()
@@ -301,7 +325,7 @@ pub(super) fn comparison(r: &Report) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        write!(out,r#"<text x="105" y="{}" font-size="12">Other ends fixed • trim [{}]; ignore [{}] • order: R1 5′, R2 5′, R1 3′, R2 3′</text>"#,y-33.,fixed_values(fixed.trim),fixed_values(fixed.ignore)).unwrap();
+        write!(out,r#"<text x="105" y="{}" font-size="12">Other ends fixed • trim [{}]; ignore [{}] • order: {}</text>"#,y-33.,fixed_values(fixed.trim),fixed_values(fixed.ignore),if r.paired {"R1 5′, R2 5′, R1 3′, R2 3′"} else {"R1 5′, R1 3′"}).unwrap();
         let mut changes = BTreeMap::new();
         if xs.contains(&0) {
             changes.insert(0, [0, 0, 0]);
@@ -374,7 +398,11 @@ pub(super) fn comparison(r: &Report) -> String {
         let labels = ["&lt;50", "50–99", "100–149", "150–199", "200–299", "≥300"];
         let ceiling = lengths.values().copied().fold(0., f64::max);
         Heat {
-            title: "Mapped pairs by length (bp)",
+            title: if r.paired {
+                "Mapped pairs by length (bp)"
+            } else {
+                "Known lengths (bp)"
+            },
             xs: &xs,
             ys: &[0, 1, 2, 3, 4, 5],
             row_labels: Some(&labels),

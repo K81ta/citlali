@@ -8,6 +8,8 @@ The `@PG` line records the CITLALI version (`VN`) and the command (`CL`) that wr
 
 `--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. Some validators, including [HTSJDK's SamFileValidator](https://github.com/samtools/htsjdk/blob/master/src/main/java/htsjdk/samtools/SamFileValidator.java#L640-L648), require it. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
 
+Single-end records have no paired, proper-pair, mate or read-number flags, no mate position or `MC` tag, and a template length of zero. Supplementary alignments of split reads retain these single-end conventions.
+
 ## Placement projection
 
 | Fragment | Records |

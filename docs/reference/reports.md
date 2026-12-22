@@ -20,7 +20,8 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
 | `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order |
 | `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
-| `adapter_candidates` | Adapter sequences considered for each mate |
+| `adapter_candidates` | Adapter sequences considered for each input read role |
+| `single_end` | True for single-end input; omitted for paired-end libraries. R2 lengths in the fixed-width end arrays are zero for single-end input. |
 | `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
 
 The IDs identify the sample and library within the run. Both reports include the labels supplied by `--sample` and `--library` verbatim as text. Leave those options unset if the reports will be shared without those labels. Unset labels are null in JSON.
@@ -33,7 +34,7 @@ Physical counts describe the original observations and inferred geometry of each
 | --- | --- |
 | `paired_fragments` | Fragments with R1 and R2 |
 | `direct_overlap_resolved` | R1/R2 physical length resolved directly from raw overlap |
-| `adapter_resolved` | Physical length resolved using adapter evidence |
+| `adapter_resolved` | Pairs whose physical length was resolved using adapter evidence |
 | `reference_resolved` | Length established with reference-supported placement, after reference-free interpretation |
 | `unresolved_pairs` | Paired fragments with unresolved physical length |
 | `short_insert` | Physical fragment shorter than both original read lengths |

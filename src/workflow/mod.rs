@@ -126,6 +126,19 @@ fn make_consumers<'a>(
     let is_methylation = catalog.analysis_mode() != AnalysisMode::Dna;
     let requested = &config.outputs;
     requested.validate(catalog.analysis_mode())?;
+    let source = &catalog.sources()[0];
+    let saved = source.end_intervals;
+    let apply = |flag: &str, requested: Option<crate::fragment_record::EndLengthArg>, saved| {
+        requested.map_or(Ok(saved), |v| {
+            v.for_input(source.is_paired())
+                .map_err(|e| format!("{flag}: {e}"))
+        })
+    };
+    let applied = crate::fragment_record::FragmentEndIntervals {
+        ignore: apply("--ignore", requested.ignore, saved.ignore)?,
+        ignore_3p: apply("--ignore-3p", requested.ignore_3p, saved.ignore_3p)?,
+        ..saved
+    };
     let meth = is_methylation
         && (requested.emit.coverage()
             || requested.pat
@@ -149,12 +162,6 @@ fn make_consumers<'a>(
     };
     let meth = if meth {
         let coverage = coverage_config(config, catalog);
-        let saved = catalog.sources()[0].end_intervals;
-        let applied = crate::fragment_record::FragmentEndIntervals {
-            ignore: requested.ignore.unwrap_or(saved.ignore),
-            ignore_3p: requested.ignore_3p.unwrap_or(saved.ignore_3p),
-            ..saved
-        };
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
@@ -166,7 +173,6 @@ fn make_consumers<'a>(
     } else {
         None
     };
-    let source = &catalog.sources()[0];
     let policy = requested.grouping(source.molecule_grouping);
     let molecule = if meth.is_some() || policy == MoleculeGroupingPolicy::Coordinate {
         let mut grouping_sort = config.bam_sort.clone();
@@ -384,7 +390,9 @@ impl MappingReport {
         integrity: Option<[u8; 32]>,
     ) -> Self {
         let source = &catalog.sources()[0];
+        let single_end = !source.is_paired();
         Self {
+            single_end,
             citlali_version: catalog.producer_version().to_owned(),
             methylation_directionality: match catalog.analysis_mode() {
                 AnalysisMode::Dna => None,
@@ -403,7 +411,7 @@ impl MappingReport {
             fragment_lengths: Default::default(),
             end_intervals: source.end_intervals,
             molecule_grouping: source.molecule_grouping,
-            max_mate_gap: catalog.max_mate_gap(),
+            max_mate_gap: (!single_end).then(|| catalog.max_mate_gap()),
             adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {
                 sample_id: source.sample_id,

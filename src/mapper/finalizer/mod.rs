@@ -301,7 +301,13 @@ fn build_record_shell(
     let raw = evidence.raw();
     let r1 = raw.r1();
     let physical_origin = evidence.physical_origin();
-    let physical_length = evidence.physical_overlap();
+    // A single read proves the fragment length only if it reaches a unique adapter boundary.
+    let physical_length =
+        if raw.read(ReadRole::R2).is_none() && physical_origin == PhysicalOrigin::Adapter {
+            Some(evidence.template_offsets(ReadRole::R1).end)
+        } else {
+            evidence.physical_overlap()
+        };
     let resolution = if raw.read(ReadRole::R2).is_none() {
         PhysicalResolution::SingleEnd
     } else {

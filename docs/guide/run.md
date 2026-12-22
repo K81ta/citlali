@@ -1,12 +1,12 @@
 # Choose a library orientation and read-end settings
 
-Supply the original, untrimmed R1 and R2 FASTQ files from one library, with matching identifiers and in the same order. If a header labels a mate (`/1`, `/2`, or an Illumina read-number comment), it must agree with the file's role.
+For a single-end library, supply its original FASTQ with `-1` and omit `-2`. The paired-only options `--adapter2` and `--max-mate-gap` do not apply. For a paired-end library, supply the original, untrimmed R1 and R2 FASTQ files, with matching identifiers and in the same order. If a header labels a mate (`/1`, `/2`, or an Illumina read-number comment), it must agree with the file's role.
 
 ## Library settings
 
 | Reads from… | Use | Strand orientations considered |
 | --- | --- | --- |
-| Ordinary paired-end DNA | [`run dna`](dna.md) | No conversion model |
+| Ordinary DNA | [`run dna`](dna.md) | No conversion model |
 | Directional WGBS or EM-seq with the same conversion readout | [`run meth -d directional`](../get-started.md) | OT and OB |
 | A library retaining CTOT/CTOB rather than OT/OB | [`run meth -d pbat`](pbat.md) | CTOT and CTOB |
 | A library that retains both sets of orientations | `run meth -d non-directional` | Both sets |
@@ -24,7 +24,7 @@ R1 and R2 start at the two opposite ends of the fragment and read toward each ot
 | Alignment **and** methylation counting | `--trim` | `--trim-3p` |
 | Methylation counting only; alignment does not change | `--ignore` | `--ignore-3p` |
 
-- Values are bases. Give one number for both mates, or `R1,R2`: `--ignore 0,10` leaves out the first 10 bases of R2. All four are zero by default.
+- Values are bases. Give a single number for single-end input. For paired input, give one number for both mates, or `R1,R2`: `--ignore 0,10` leaves out the first 10 bases of R2. All four are zero by default.
 - `ignore` starts after `trim`: `--trim 6 --ignore 4` leaves 6 bases out of alignment and 10 out of methylation counting.
 - When a read runs into the adapter, the last bases are counted back from the last base before the adapter.
 - An excluded position is excluded for both mates. If the start of R2 is left out and R1 also reads those positions, the R1 bases do not count either. This needs a known fragment length; otherwise only the named read is cut.

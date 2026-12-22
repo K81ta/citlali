@@ -36,7 +36,7 @@ pub(crate) use plan::{Axis, SweepRange};
 pub(crate) struct Request {
     pub reference: PathBuf,
     pub r1: PathBuf,
-    pub r2: PathBuf,
+    pub r2: Option<PathBuf>,
     pub output: PathBuf,
     pub temp_dir: Option<PathBuf>,
     pub mode: AnalysisMode,
@@ -68,11 +68,13 @@ fn native_args(request: &Request) -> Vec<String> {
         AnalysisMode::Meth => "non-directional",
         AnalysisMode::Dna => unreachable!(),
     };
-    let mut argv: Vec<_> = [
-        "citlali", "run", "meth", "-r", "REF", "-1", "R1", "-2", "R2", "-o", "OUT", "-d", direction,
-    ]
-    .map(str::to_owned)
-    .into();
+    let mut argv: Vec<_> = ["citlali", "run", "meth", "-r", "REF", "-1", "R1"]
+        .map(str::to_owned)
+        .into();
+    if request.r2.is_some() {
+        argv.extend(["-2", "R2"].map(str::to_owned));
+    }
+    argv.extend(["-o", "OUT", "-d", direction].map(str::to_owned));
     for (flag, value) in ["--adapter1", "--adapter2"]
         .into_iter()
         .zip(&request.adapters)
@@ -81,10 +83,12 @@ fn native_args(request: &Request) -> Vec<String> {
             argv.extend([flag.to_owned(), v.clone()]);
         }
     }
-    argv.extend([
-        "--max-mate-gap".to_owned(),
-        request.max_mate_gap.to_string(),
-    ]);
+    if request.r2.is_some() {
+        argv.extend([
+            "--max-mate-gap".to_owned(),
+            request.max_mate_gap.to_string(),
+        ]);
+    }
     argv
 }
 
@@ -137,6 +141,8 @@ fn quantify(
 
 pub(crate) fn execute(request: Request) -> Result<(), String> {
     let memory = resolve_memory_budget(request.memory)?;
+    let paired = request.r2.is_some();
+    let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
         Condition {
             trim: request.trim,
@@ -146,10 +152,11 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         request.trim_range,
         request.ignore_range,
         request.cases.as_deref(),
+        paired,
         memory.budget_bytes,
     )?;
     eprintln!(
-        "citlali: {} distinct placements, {} distinct quantifications on the same first {} pairs",
+        "citlali: {} distinct placements, {} distinct quantifications on the same first {} {unit}",
         plan.groups.len(),
         plan.conditions.len(),
         request.pairs
@@ -172,16 +179,21 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
         .map_err(|e| e.to_string())?;
     let scratch = temp.path();
-    let prefix = [scratch.join("prefix1.fq"), scratch.join("prefix2.fq")];
-    let (actual, prefix_id) = crate::input::paired_prefix(
-        InputSource::paired(1, &request.r1, &request.r2),
-        [&prefix[0], &prefix[1]],
+    let prefix = InputSource::from_paths(
+        1,
+        scratch.join("prefix1.fq"),
+        paired.then(|| scratch.join("prefix2.fq")),
+    );
+    let (actual, prefix_id) = crate::input::fastq_prefix(
+        InputSource::from_paths(1, request.r1, request.r2),
+        &prefix,
         request.pairs,
         opened.with_indexes / 4,
     )?;
-    let source = InputSource::paired(1, &prefix[0], &prefix[1]).with_sample_library(
-        SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-    );
+    let source = prefix.with_sample_library(SampleLibraryAssignment::new(
+        SampleId::new(1),
+        LibraryId::new(1),
+    ));
     let n = plan.conditions.len();
     let mut at = vec![0; n];
     let mut profiles: Vec<PlacementProfile> = Vec::new();
@@ -318,6 +330,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         })
         .collect();
     let report = Report {
+        paired,
         reference: opened.reference.reference_id().to_owned(),
         requested_pairs: request.pairs,
         actual_pairs: actual,
@@ -329,7 +342,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         comparisons,
     };
     report::write(staged.path(), &report)?;
-    eprintln!("citlali: {actual} pairs; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s; sort spill high-water {} bytes",map_elapsed.as_secs_f64(),quant_elapsed.as_secs_f64(),spill.high_water_bytes());
+    eprintln!("citlali: {actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s; sort spill high-water {} bytes",map_elapsed.as_secs_f64(),quant_elapsed.as_secs_f64(),spill.high_water_bytes());
     temp.close().map_err(|e| e.to_string())?;
     staged.publish().map_err(|e| e.to_string())
 }
