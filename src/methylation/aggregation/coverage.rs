@@ -99,11 +99,71 @@ impl TableWriter {
     }
 }
 
+/// CpG coverage summed over both strands, as in Bismark's merged CpG evidence.
+struct MergedCoverageWriter<'a> {
+    table: TableWriter,
+    reference: &'a CanonicalReference,
+    /// Contig, 0-based position of the C, and counts of the CpG being read.
+    pending: Option<(u64, u64, [u64; 2])>,
+}
+
+impl MergedCoverageWriter<'_> {
+    fn write_site(
+        &mut self,
+        key: MethylationSiteKey,
+        methylated: u64,
+        unmethylated: u64,
+    ) -> Result<(), String> {
+        let start = match key.genomic_orientation {
+            GenomicOrientation::Forward => key.reference_coordinate,
+            // The context check has established a C before this G.
+            GenomicOrientation::Reverse => key.reference_coordinate - 1,
+        };
+        if let Some((contig, position, counts)) = &mut self.pending
+            && (*contig, *position) == (key.contig_id, start)
+        {
+            counts[0] += methylated;
+            counts[1] += unmethylated;
+            return Ok(());
+        }
+        self.flush()?;
+        self.pending = Some((key.contig_id, start, [methylated, unmethylated]));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        let Some((contig, start, [methylated, unmethylated])) = self.pending.take() else {
+            return Ok(());
+        };
+        let Some(depth) = NonZeroU64::new(methylated + unmethylated) else {
+            return Ok(());
+        };
+        let contig = self
+            .reference
+            .contig_by_internal_id(contig)
+            .map_err(|error| error.to_string())?;
+        self.table.write_row(format_args!(
+            "{}\t{}\t{}\t{}\t{methylated}\t{unmethylated}",
+            contig.name,
+            start + 1,
+            start + 2,
+            percent_text(methylated, depth)
+        ))
+    }
+
+    fn finish(mut self) -> Result<TableStats, SiteAggregationError> {
+        self.flush()
+            .map_err(|error| io_error("write", self.table.path(), std::io::Error::other(error)))?;
+        self.table.finish()
+    }
+}
+
 pub(super) struct CoverageStats {
     pub(super) records_written: u64,
     pub(super) digest: Option<[u8; 32]>,
     pub(super) cytosines: Option<TableStats>,
     pub(super) cpg_report: Option<TableStats>,
+    pub(super) merged_coverage: Option<TableStats>,
 }
 
 pub(super) struct CoverageWriter<'a> {
@@ -111,6 +171,7 @@ pub(super) struct CoverageWriter<'a> {
     trace: Option<(PathBuf, GzEncoder<NamedTempFile>)>,
     cytosines: Option<TableWriter>,
     cpg_report: Option<CpgReportWriter<'a>>,
+    merged_coverage: Option<MergedCoverageWriter<'a>>,
     reference: &'a CanonicalReference,
     target: CoverageTarget,
     contexts: super::CoverageContextPolicy,
@@ -188,10 +249,25 @@ impl<'a> CoverageWriter<'a> {
                 )
             })
             .transpose()?;
+        let merged_coverage = config
+            .merged_coverage_path
+            .as_deref()
+            .map(|path| {
+                Ok::<_, SiteAggregationError>(MergedCoverageWriter {
+                    table: TableWriter::create(
+                        path,
+                        Compression::new(config.compression_level.min(9)),
+                    )?,
+                    reference,
+                    pending: None,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             trace,
             cytosines,
             cpg_report,
+            merged_coverage,
             encoder,
             reference,
             target: config.target,
@@ -227,11 +303,16 @@ impl<'a> CoverageWriter<'a> {
         }
         let cytosines = self.cytosines.map(TableWriter::finish).transpose()?;
         let cpg_report = self.cpg_report.map(CpgReportWriter::finish).transpose()?;
+        let merged_coverage = self
+            .merged_coverage
+            .map(MergedCoverageWriter::finish)
+            .transpose()?;
         Ok(CoverageStats {
             records_written: self.records_written,
             digest,
             cytosines,
             cpg_report,
+            merged_coverage,
         })
     }
 
@@ -281,10 +362,13 @@ impl<'a> CoverageWriter<'a> {
         if !self.matches_target(key) {
             return Ok(());
         }
-        if key.context == CytosineContext::Cg
-            && let Some(report) = &mut self.cpg_report
-        {
-            report.write_site(key, methylated, unmethylated)?;
+        if key.context == CytosineContext::Cg {
+            if let Some(report) = &mut self.cpg_report {
+                report.write_site(key, methylated, unmethylated)?;
+            }
+            if let Some(merged) = &mut self.merged_coverage {
+                merged.write_site(key, methylated, unmethylated)?;
+            }
         }
         let coverage = self.contexts.includes(key.context);
         let cytosine_context = match key.context {

@@ -129,6 +129,8 @@ When `pat` is selected, `execution_summary.pat` records the pattern and index pa
 
 When `cytosines` is selected, `execution_summary.cytosines` gives the stranded site table path, SHA-256 digest, and number of callable sites. This optional field is absent otherwise.
 
+When `merged-coverage` is selected, `execution_summary.merged_coverage` gives the same fields for the strand-merged coverage. Its `sites` counts covered CpGs.
+
 When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fields for the genome-wide CpG report. Its `sites` counts all rows, including uncovered CpGs.
 
 ### `mbias`

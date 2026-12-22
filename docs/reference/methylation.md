@@ -40,6 +40,21 @@ A row is emitted when it has one or more Methylated or Unmethylated molecular ca
 
 Coverage contains CpG calls. The [JSON report](reports.md#methylation_details) includes counts for CG, CHG, CHH, and unresolved sequence contexts.
 
+## Optional strand-merged coverage
+
+By default the two cytosines of a CpG have separate rows. Select `merged-coverage`
+in `--emit` on `run meth` or `export` to write `methylation.merged_CpG.cov.gz`,
+which has one row per covered CpG. Add `coverage` to the selection to keep the
+separate rows as well.
+
+The six columns are the same, but start is the C and end is the G of the CpG on
+the forward strand. The counts are summed over both strands and the percentage is
+recalculated from the sums. This matches the file from Bismark's
+`coverage2cytosine --merge_CpGs`, except that Bismark leaves out a CpG that ends a
+contig. Merging assumes that both strands
+have the same methylation. Keep the strands separate to study hemimethylation or
+to look for a C/T variant, which affects only one strand.
+
 ## Optional M-bias report
 
 When WGBS is quantified, the report compares two rates in the offline HTML report by physical mate, raw 1-based sequencing cycle, sequence context, and conversion chemistry. Use `--no-mbias` to omit this section. The before-exclusion rate uses confidently placed, interpretable raw observations; its depth is raw M + U. The final-support rate uses one representative observation for each final M or U molecule-site call; its depth is molecular M + U. Overlaps can therefore count twice before exclusions but only once in final support.

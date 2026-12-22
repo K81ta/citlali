@@ -1614,6 +1614,40 @@ fn cytosine_report_matches_stranded_callable_totals_and_saved_export() {
         fs::read(replay.join("methylation.cytosines.tsv.gz")).unwrap()
     );
     assert!(!replay.join("methylation.cov.gz").exists());
+    let merged = work.path().join("merged");
+    cli::assert_success(&export(
+        &reference,
+        &artifact,
+        &merged,
+        &["--emit", "merged-coverage"],
+    ));
+    let mut sums = BTreeMap::<usize, [u64; 2]>::new();
+    for x in text
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+    {
+        if x[3] == "CG" {
+            let start = x[1].parse::<usize>().unwrap() - usize::from(x[2] == "-");
+            let sum = sums.entry(start).or_default();
+            sum[0] += x[4].parse::<u64>().unwrap();
+            sum[1] += x[5].parse::<u64>().unwrap();
+        }
+    }
+    let expected: String = sums
+        .iter()
+        .map(|(start, [m, u])| {
+            let percent = 100.0 * *m as f64 / (m + u) as f64;
+            format!("chr1\t{start}\t{}\t{percent:.6}\t{m}\t{u}\n", start + 1)
+        })
+        .collect();
+    let mut found = String::new();
+    let merged_table = merged.join("methylation.merged_CpG.cov.gz");
+    flate2::read::MultiGzDecoder::new(fs::File::open(merged_table).unwrap())
+        .read_to_string(&mut found)
+        .unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(found, expected);
+    assert!(!merged.join("methylation.cov.gz").exists());
     let genome_wide = work.path().join("genome-wide");
     cli::assert_success(&export(
         &reference,

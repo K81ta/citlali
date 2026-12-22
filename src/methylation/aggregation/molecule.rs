@@ -219,6 +219,7 @@ pub struct MolecularMethylationMetrics {
     pub(crate) pat: Option<PatStats>,
     pub(crate) cytosines: Option<TableStats>,
     pub(crate) cpg_report: Option<TableStats>,
+    pub(crate) merged_coverage: Option<TableStats>,
     pub mbias: Option<MbiasData>,
 }
 
@@ -1271,6 +1272,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.metrics.coverage_sha256 = coverage_stats.digest;
         self.metrics.cytosines = coverage_stats.cytosines;
         self.metrics.cpg_report = coverage_stats.cpg_report;
+        self.metrics.merged_coverage = coverage_stats.merged_coverage;
         self.metrics.path = coverage.write_coverage.then_some(coverage.path);
         self.metrics.trace_path = coverage.trace_path;
         self.metrics.no_calls = no_calls;
