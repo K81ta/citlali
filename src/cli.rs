@@ -2,7 +2,7 @@ mod calibrate;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::fragment_record::AnalysisMode;
@@ -26,7 +26,30 @@ merged-coverage  CpG counts, both strands in one row
 cpg-report       every CpG in the reference, Bismark layout
 cx-report        covered CG, CHG and CHH cytosines, Bismark layout
 pat              CpG patterns of single molecules, for wgbstools";
-const PLATFORM_HELP: &str = "Sequencing platform for this BAM read group (SAM PL, e.g. ILLUMINA)";
+const DIRECTION_HELP: &str = "\
+Strands that R1 comes from
+directional      original strands (OT/OB), the usual WGBS and EM-seq library
+pbat             complementary strands (CTOT/CTOB)
+non-directional  both";
+const TRIM_HELP: &str = "\
+Bases at the 5′ end to leave out of alignment and methylation counting:
+one value for both mates or R1,R2, counted inward from the fragment end";
+const TRIM_3P_HELP: &str = "\
+The same at the 3′ end of the fragment. A read that stops before
+that end is not cut where it stops";
+const IGNORE_HELP: &str = "\
+Further bases after --trim to leave out of methylation counting only:
+one value or R1,R2. Alignment does not change";
+const PROJECTION_HELP: &str = "\
+Form of the BAM (default: raw)
+raw             all aligned bases of both mates
+quantification  mate overlap counted once, for external base-counting tools";
+const PLATFORM_HELP: &str = "Sequencing platform for the BAM read group (SAM PL), e.g. ILLUMINA";
+const NO_MBIAS_HELP: &str = "Leave the M-bias profiles out of the reports";
+const THREADS_HELP: &str =
+    "Maximum CPU threads. Low memory can reduce the number used (default: available CPUs)";
+const MEMORY_HELP: &str = "Memory budget, e.g. 12GiB (default: most of the detected memory)";
+const TEMP_HELP: &str = "Existing directory for temporary files (default: beside --out)";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,7 +59,7 @@ const PLATFORM_HELP: &str = "Sequencing platform for this BAM read group (SAM PL
     disable_help_subcommand = true,
     propagate_version = true,
     color = clap::ColorChoice::Never,
-    after_help = "Results go to --out; status/errors to stderr. Successful commands leave stdout empty."
+    after_help = "Results are written to --out. Status and errors go to stderr."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -45,22 +68,25 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum TopLevelCommand {
-    #[command(about = "Prepare a reference for DNA and methylation")]
+    #[command(about = "Prepare a reference FASTA for mapping")]
     Prepare(PrepareArgs),
-    #[command(about = "Paired-end mapping workflows", disable_help_subcommand = true)]
+    #[command(
+        about = "Map paired-end reads and write the results",
+        disable_help_subcommand = true
+    )]
     Run {
         #[command(subcommand)]
         command: Box<RunCommand>,
     },
     #[command(
-        about = "Screen end settings on an input prefix",
+        about = "Compare trim and ignore lengths on the first read pairs",
         disable_help_subcommand = true
     )]
     Calibrate {
         #[command(subcommand)]
         command: Box<calibrate::CalibrateCommand>,
     },
-    #[command(about = "Regenerate outputs from a fragment artifact")]
+    #[command(about = "Write outputs again from a saved run, without mapping")]
     Export(ExportArgs),
 }
 #[derive(Debug, Args)]
@@ -77,7 +103,7 @@ pub struct PrepareArgs {
         short = 'o',
         long = "out",
         value_name = "DIR",
-        help = "New prepared-reference directory (must not already exist)"
+        help = "New directory for the prepared reference"
     )]
     pub output: PathBuf,
     #[arg(
@@ -86,14 +112,15 @@ pub struct PrepareArgs {
         value_delimiter = ',',
         value_name = "NAME",
         default_value = "dna,meth",
-        help = "Indexes to build (comma-separated: dna,meth)"
+        hide_possible_values = true,
+        help = "Indexes to build, comma-separated: dna for run dna, meth for run meth"
     )]
     pub indexes: Vec<PrepareIndex>,
     #[arg(
         short = 't',
         long,
         value_name = "N",
-        help = "CPU ceiling; memory may limit workers (default: available CPUs)"
+        help = THREADS_HELP
     )]
     pub threads: Option<usize>,
     #[arg(
@@ -101,7 +128,7 @@ pub struct PrepareArgs {
         long = "mem",
         value_name = "SIZE",
         value_parser = parse_memory_size,
-        help = "Memory budget, e.g. 12GiB (default: detected memory with headroom)"
+        help = MEMORY_HELP
     )]
     pub memory: Option<u64>,
 }
@@ -127,16 +154,16 @@ pub enum RunCommand {
 }
 
 #[derive(Debug, Args)]
-#[command(
-    next_display_order = 10,
-    after_help = "Default adapter candidates: known Illumina adapters. Fragment artifacts are saved unless --no-fragments is given."
-)]
+#[command(next_display_order = 10)]
 pub struct RunArgs {
     #[command(flatten)]
     pub input: MappingArgs,
     #[command(flatten)]
     pub emit: OutputSelection,
-    #[arg(long, help = "Do not save the fragment artifact for later export")]
+    #[arg(
+        long,
+        help = "Do not save mapping.citlali-fragments, the file that export reads"
+    )]
     pub no_fragments: bool,
     #[arg(
         long = "rg",
@@ -149,13 +176,13 @@ pub struct RunArgs {
     #[arg(
         long,
         value_name = "NAME",
-        help = "Sample metadata label (default BAM label: sample-1)"
+        help = "Sample name for the BAM and reports (default in BAM: sample-1)"
     )]
     pub sample: Option<String>,
     #[arg(
         long,
         value_name = "NAME",
-        help = "Library metadata label (default BAM label: library-1)"
+        help = "Library name for the BAM and reports (default in BAM: library-1)"
     )]
     pub library: Option<String>,
 }
@@ -168,7 +195,7 @@ pub struct MappingArgs {
         short = 'r',
         long = "ref",
         value_name = "DIR",
-        help = "Prepared reference directory"
+        help = "Reference directory made by citlali prepare"
     )]
     pub reference: PathBuf,
     #[arg(
@@ -180,6 +207,7 @@ pub struct MappingArgs {
     )]
     pub r1: PathBuf,
     #[arg(
+        display_order = 2,
         short = '2',
         long,
         value_name = "FASTQ",
@@ -187,7 +215,7 @@ pub struct MappingArgs {
     )]
     pub r2: PathBuf,
     #[arg(
-        display_order = 2,
+        display_order = 3,
         short = 'o',
         long = "out",
         value_name = "DIR",
@@ -197,20 +225,20 @@ pub struct MappingArgs {
     #[arg(
         long = "adapter1",
         value_name = "SEQUENCE",
-        help = "R1 adapter (A/C/G/T), or none to disable R1 adapter candidates"
+        help = "R1 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
     )]
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
         value_name = "SEQUENCE",
-        help = "R2 adapter (A/C/G/T), or none to disable R2 adapter candidates"
+        help = "R2 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
     )]
     pub adapter_r2: Option<String>,
     #[arg(
         short = 't',
         long,
         value_name = "N",
-        help = "CPU ceiling. Memory may limit workers (default: available CPUs)"
+        help = THREADS_HELP
     )]
     pub threads: Option<usize>,
     #[arg(
@@ -218,28 +246,30 @@ pub struct MappingArgs {
         long = "mem",
         value_name = "SIZE",
         value_parser = parse_memory_size,
-        help = "Memory budget in B/KiB/MiB/GiB/TiB (default: detected memory with headroom)"
+        help = MEMORY_HELP
     )]
     pub memory: Option<u64>,
     #[arg(
         short = 'T',
         long = "tmp",
         value_name = "DIR",
-        help = "Existing scratch directory (default: beside output)"
+        help = TEMP_HELP
     )]
     pub temp_dir: Option<PathBuf>,
     #[arg(
+        display_order = 5,
         long = "trim",
         value_name = "BP",
         default_value_t = EndLengths::default(),
-        help = "Exclude fragment positions inward from 5′ ends from alignment and quantification (one value or R1,R2)"
+        help = TRIM_HELP
     )]
     pub primer_length: EndLengths,
     #[arg(
+        display_order = 6,
         long = "trim-3p",
         value_name = "BP",
         default_value_t = EndLengths::default(),
-        help = "Exclude fragment positions inward from template 3′ ends from alignment and quantification (one value or R1,R2)"
+        help = TRIM_3P_HELP
     )]
     pub primer_length_3p: EndLengths,
 }
@@ -250,7 +280,7 @@ pub struct MethRunArgs {
     pub common: RunArgs,
     #[command(flatten)]
     pub settings: MethSettings,
-    #[arg(long, help = "Omit M-bias diagnosis from methylation reports")]
+    #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
 }
 #[derive(Debug, Args)]
@@ -259,23 +289,26 @@ pub struct MethSettings {
         short = 'd',
         long = "direction",
         value_name = "MODE",
-        display_order = 3,
+        display_order = 4,
         value_enum,
-        help = "Methylation library direction"
+        hide_possible_values = true,
+        help = DIRECTION_HELP
     )]
     pub directionality: MethDirectionality,
     #[arg(
+        display_order = 7,
         long = "ignore",
         value_name = "BP",
         default_value_t = EndLengths::default(),
-        help = "Additional fragment positions after 5′ trim excluded only from quantification (one value or R1,R2)"
+        help = IGNORE_HELP
     )]
     pub mbias_length: EndLengths,
     #[arg(
+        display_order = 8,
         long = "ignore-3p",
         value_name = "BP",
         default_value_t = EndLengths::default(),
-        help = "Additional fragment positions after 3′ trim excluded only from quantification (one value or R1,R2)"
+        help = "The same at the 3′ end of the fragment, after --trim-3p"
     )]
     pub mbias_length_3p: EndLengths,
 }
@@ -284,12 +317,14 @@ pub struct MethSettings {
 pub struct ExportArgs {
     #[command(flatten)]
     pub emit: OutputSelection,
-    #[arg(long, help = "Omit M-bias diagnosis from methylation reports")]
+    #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
     #[arg(
         long = "projection",
+        value_name = "NAME",
         value_enum,
-        help = "BAM projection for external tools (default raw)"
+        hide_possible_values = true,
+        help = PROJECTION_HELP
     )]
     pub bam_projection: Option<crate::output::bam::BamProjection>,
     #[arg(long, value_name = "NAME", help = PLATFORM_HELP)]
@@ -299,13 +334,13 @@ pub struct ExportArgs {
         short = 'r',
         long = "ref",
         value_name = "DIR",
-        help = "Prepared reference matching the fragment artifact"
+        help = "Reference directory that the run used"
     )]
     pub reference: PathBuf,
     #[arg(
         display_order = 1,
         value_name = "FILE",
-        help = "Completed mapping.citlali-fragments artifact (FASTQ is unnecessary)"
+        help = "mapping.citlali-fragments file saved by the run"
     )]
     pub artifact: PathBuf,
     #[arg(
@@ -313,17 +348,17 @@ pub struct ExportArgs {
         short = 'o',
         long = "out",
         value_name = "DIR",
-        help = "New directory for regenerated results and reports"
+        help = "New directory for results and reports"
     )]
     pub output: PathBuf,
     #[arg(short = 'm', long = "mem", value_name = "SIZE", value_parser = parse_memory_size,
-        help = "Memory budget in B/KiB/MiB/GiB/TiB (default: detected memory with headroom)")]
+        help = MEMORY_HELP)]
     pub memory: Option<u64>,
     #[arg(
         short = 'T',
         long = "tmp",
         value_name = "DIR",
-        help = "Existing scratch directory (default: beside output)"
+        help = TEMP_HELP
     )]
     pub temp_dir: Option<PathBuf>,
 }
@@ -447,8 +482,9 @@ fn dispatch_run(command: RunCommand) -> Result<(), String> {
         "mapping paired reads into {}",
         request.output.display()
     ))?;
+    let output = request.output.clone();
     let summary = execute_run(request).map_err(|error| error.to_string())?;
-    workflow_status(&summary)
+    workflow_status(&summary, &output)
 }
 
 impl TryFrom<MethRunArgs> for AnalysisRunRequest {
@@ -531,18 +567,22 @@ fn analysis_request(
 fn run_export(args: ExportArgs) -> Result<(), String> {
     let outputs = args.emit.request(!args.no_mbias)?;
     let bam = bam_options(outputs.emit, args.platform, args.bam_projection)?;
-    status("exporting outputs from the completed fragment artifact")?;
+    status(format_args!(
+        "exporting {} into {}",
+        args.artifact.display(),
+        args.output.display()
+    ))?;
     let summary = execute_export(
         &args.reference,
         &args.artifact,
-        args.output,
+        args.output.clone(),
         args.memory,
         args.temp_dir.as_deref(),
         outputs,
         bam,
     )
     .map_err(|error| error.to_string())?;
-    workflow_status(&summary)
+    workflow_status(&summary, &args.output)
 }
 fn run_prepare(args: PrepareArgs) -> Result<(), String> {
     status(format_args!(
@@ -582,7 +622,7 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn workflow_status(summary: &WorkflowSummary) -> Result<(), String> {
+fn workflow_status(summary: &WorkflowSummary, output: &Path) -> Result<(), String> {
     let mapping = &summary.mapping_summary;
     let results = &summary.execution_summary;
     status(format_args!(
@@ -593,30 +633,22 @@ fn workflow_status(summary: &WorkflowSummary) -> Result<(), String> {
         mapping.fragments,
         results.wall_time_ms as f64 / 1000.0
     ))?;
-    if let Some(workers) = results.mapping_workers {
-        status(format_args!("mapping workers: {workers}"))?;
-    }
-    if let Some(memory) = results.memory {
-        status(format_args!("memory budget: {} bytes", memory.budget_bytes))?;
-    }
-    if let Some(bam) = &results.bam {
-        status(format_args!("BAM: {}", bam.display()))?;
-    }
-    if let Some(coverage) = &results.coverage {
-        status(format_args!("CpG coverage: {}", coverage.display()))?;
-    }
-    if results.invocation == "run"
-        && let Some(artifact) = &results.artifact
-    {
-        if let Ok(info) = std::fs::metadata(artifact) {
-            status(format_args!(
-                "fragment artifact: {} ({} bytes)",
-                artifact.display(),
-                info.len()
-            ))?;
-        } else {
-            status(format_args!("fragment artifact: {}", artifact.display()))?;
-        }
+    list_outputs(output)
+}
+
+/// The directory is new, so it holds only what the command wrote.
+fn list_outputs(output: &Path) -> Result<(), String> {
+    let mut files = std::fs::read_dir(output)
+        .and_then(|entries| {
+            entries
+                .map(|entry| Ok(entry?.path()))
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .map_err(|error| format!("list {}: {error}", output.display()))?;
+    // The HTML report comes first: it is what a user opens next.
+    files.sort_by_key(|path| (path.extension() != Some("html".as_ref()), path.clone()));
+    for path in files {
+        status(format_args!("wrote {}", path.display()))?;
     }
     Ok(())
 }

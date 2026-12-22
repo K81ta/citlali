@@ -2,12 +2,14 @@ use std::{num::NonZeroU64, path::PathBuf};
 
 use clap::{Args, Subcommand};
 
-use super::{MappingArgs, MethSettings};
+use super::{list_outputs, MappingArgs, MethSettings};
 use crate::workflow::calibrate::{self, Axis, Request, SweepRange};
 
 #[derive(Debug, Subcommand)]
 pub enum CalibrateCommand {
-    #[command(about = "Measure trim and ignore settings on the same paired-read prefix")]
+    #[command(
+        about = "Compare trim and ignore lengths on the first pairs of a methylation library"
+    )]
     Meth(MethCalibration),
 }
 
@@ -21,7 +23,7 @@ pub struct MethCalibration {
         long,
         default_value = "1024",
         value_name = "N",
-        help = "Maximum number of pairs from the beginning of both FASTQs"
+        help = "Number of read pairs to use, from the start of the FASTQs"
     )]
     pairs: NonZeroU64,
     #[arg(
@@ -30,27 +32,27 @@ pub struct MethCalibration {
         value_delimiter = ',',
         default_value = "r1-5p,r2-5p,r1-3p,r2-3p",
         value_name = "END,...",
-        help = "Ends to sweep independently"
+        help = "Read ends to test, one at a time"
     )]
     ends: Vec<Axis>,
     #[arg(
         long,
         default_value = "0:15:1",
         value_name = "START:END:STEP",
-        help = "Trim lengths (bp; inclusive range)"
+        help = "--trim or --trim-3p lengths to test at each end, END included"
     )]
     trim_range: SweepRange,
     #[arg(
         long,
         default_value = "0:15:1",
         value_name = "START:END:STEP",
-        help = "Additional ignore lengths for each placement (bp; inclusive range)"
+        help = "--ignore or --ignore-3p lengths to test with each trim length, END included"
     )]
     ignore_range: SweepRange,
     #[arg(
         long,
         value_name = "TSV",
-        help = "Additional joint settings: name, trim, ignore, trim-3p, ignore-3p (tab-separated)"
+        help = "Table of further settings to test, with columns name, trim, ignore, trim-3p and ignore-3p"
     )]
     cases: Option<PathBuf>,
 }
@@ -58,6 +60,7 @@ pub struct MethCalibration {
 pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     let CalibrateCommand::Meth(args) = command;
     let m = args.mapping;
+    let output = m.output.clone();
     let [a, b] = m.primer_length.0;
     let [c, d] = m.primer_length_3p.0;
     let [e, f] = args.meth.mbias_length.0;
@@ -79,5 +82,6 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         trim_range: args.trim_range,
         ignore_range: args.ignore_range,
         cases: args.cases,
-    })
+    })?;
+    list_outputs(&output)
 }
