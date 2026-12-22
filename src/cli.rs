@@ -318,6 +318,7 @@ enum Emit {
     Pat,
     Cytosines,
     CpgReport,
+    MergedCoverage,
 }
 
 #[derive(Debug, Default, Args)]
@@ -328,7 +329,7 @@ pub struct OutputSelection {
         value_enum,
         value_delimiter = ',',
         value_name = "NAME",
-        help = "Outputs: bam,coverage,pat,cytosines,cpg-report (comma-separated; default: BAM and CpG coverage for methylation, BAM for DNA)"
+        help = "Outputs: bam,coverage,merged-coverage,pat,cytosines,cpg-report (comma-separated; default: BAM and CpG coverage for methylation, BAM for DNA)"
     )]
     emit: Vec<Emit>,
 }
@@ -356,6 +357,7 @@ impl OutputSelection {
             pat: has(Emit::Pat),
             cytosine_report: has(Emit::Cytosines),
             cpg_report: has(Emit::CpgReport),
+            merged_coverage: has(Emit::MergedCoverage),
             mbias_report,
             ..OutputRequest::default()
         })
