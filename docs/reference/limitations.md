@@ -20,6 +20,10 @@ When a fragment fits several places equally well, the BAM shows one of them with
 
 In a chimeric fragment, inserted bases can look like unconverted genomic cytosines. CITLALI withholds calls when retained non-CpG cytosines cluster at the junction. True non-CpG methylation there can be lost, together with nearby CpG calls. See [bases next to a junction](methylation.md#bases-next-to-a-junction).
 
+## CpGs that resemble TpG in another copy are not counted
+
+Where another copy of a sequence has TpG or CpA in place of a CpG, only methylated molecules may be placed with confidence. CITLALI withholds the CpG calls of such a source to avoid a bias toward methylation. Similar repeats and paralogs can therefore have little or no CpG coverage. See [CpGs that count only when methylated](methylation.md#cpgs-that-count-only-when-methylated).
+
 ## Outside the current scope
 
 CITLALI does not call variants, and it does not support TAPS or other chemistries that convert methylated cytosines.
