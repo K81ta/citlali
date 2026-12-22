@@ -73,7 +73,6 @@ impl BismarkCoverageConfig {
 
 #[derive(Debug)]
 pub enum SiteAggregationError {
-    Configuration(String),
     Io {
         operation: &'static str,
         path: PathBuf,
@@ -84,12 +83,6 @@ pub enum SiteAggregationError {
 impl fmt::Display for SiteAggregationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Configuration(message) => {
-                write!(
-                    f,
-                    "invalid methylation aggregation configuration: {message}"
-                )
-            }
             Self::Io {
                 operation,
                 path,
@@ -107,7 +100,6 @@ impl Error for SiteAggregationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            _ => None,
         }
     }
 }

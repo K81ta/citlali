@@ -41,7 +41,12 @@ impl StagedDir {
     // Called by prepare after it acquires the lock and verifies filesystem
     // support using its canonical parent and target paths.
     pub(crate) fn in_parent(target: PathBuf, parent: PathBuf, prefix: &str) -> io::Result<Self> {
-        let temp = Builder::new().prefix(prefix).tempdir_in(&parent)?;
+        let mut builder = Builder::new();
+        builder.prefix(prefix);
+        // The published directory keeps this mode; the umask still applies.
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o777));
+        let temp = builder.tempdir_in(&parent)?;
         Ok(Self {
             temp,
             parent,

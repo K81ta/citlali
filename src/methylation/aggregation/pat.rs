@@ -17,7 +17,6 @@ use noodles_csi::{
         Indexer,
     },
 };
-use tempfile::NamedTempFile;
 
 use crate::reference::{CanonicalReference, ContigRecord, CpgScan, RANK_BLOCK};
 use crate::runtime::digest::Sha256Writer;
@@ -127,16 +126,10 @@ impl<'a> PatOutput<'a> {
             .reserve_for_sink(sink_bytes)
             .map_err(|e| e.to_string())?;
 
-        let root = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or("missing PAT output directory")?;
         let index_path = path.with_extension("gz.csi");
-        let mut pat_file = NamedTempFile::new_in(root).map_err(|e| format!("create PAT: {e}"))?;
-        let mut csi_file =
-            NamedTempFile::new_in(root).map_err(|e| format!("create PAT CSI: {e}"))?;
-        let mut pat =
-            bgzf::io::Writer::new(BufWriter::new(Sha256Writer::new(pat_file.as_file_mut())));
+        let pat_file = File::create_new(&path).map_err(|e| format!("create PAT: {e}"))?;
+        let csi_file = File::create_new(&index_path).map_err(|e| format!("create PAT CSI: {e}"))?;
+        let mut pat = bgzf::io::Writer::new(BufWriter::new(Sha256Writer::new(pat_file)));
         let mut index = Indexer::<BinnedIndex>::new(INDEX_MIN_SHIFT, depth)
             .ok_or("invalid PAT CSI geometry")?;
         let mut names = ReferenceSequenceNames::new();
@@ -207,8 +200,7 @@ impl<'a> PatOutput<'a> {
             .set_reference_sequence_names(names)
             .build();
         let index = index.set_header(header).build(name_count);
-        let mut writer =
-            csi::io::Writer::new(BufWriter::new(Sha256Writer::new(csi_file.as_file_mut())));
+        let mut writer = csi::io::Writer::new(BufWriter::new(Sha256Writer::new(csi_file)));
         writer
             .write_index(&index)
             .map_err(|e| format!("write PAT CSI: {e}"))?;
@@ -218,17 +210,6 @@ impl<'a> PatOutput<'a> {
                 .finish()
                 .map_err(|e| format!("finish PAT CSI BGZF: {e}"))?,
         )?;
-
-        // The managed workflow stages the pair with the rest of the outputs.
-        // Never replace a preexisting file, including for library callers.
-        pat_file
-            .persist_noclobber(&path)
-            .map_err(|e| format!("publish PAT: {e}"))?;
-        if let Err(error) = csi_file.persist_noclobber(&index_path) {
-            std::fs::remove_file(&path)
-                .map_err(|e| format!("publish PAT CSI: {error}; clean up PAT: {e}"))?;
-            return Err(format!("publish PAT CSI: {error}"));
-        }
 
         Ok(PatStats {
             path,
@@ -288,7 +269,7 @@ fn pat_sink_bytes(
         .ok_or_else(|| "PAT output memory reservation overflow".to_owned())
 }
 
-fn finish_file(output: BufWriter<Sha256Writer<&mut File>>) -> Result<[u8; 32], String> {
+fn finish_file(output: BufWriter<Sha256Writer<File>>) -> Result<[u8; 32], String> {
     let output = output
         .into_inner()
         .map_err(|e| format!("flush PAT output: {e}"))?;

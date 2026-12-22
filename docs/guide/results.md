@@ -75,9 +75,9 @@ to add other metrics from the [CITLALI JSON report](../reference/reports.md).
 
 ## Temporary storage and publication
 
-`run` and `export` build their outputs in a private working directory beside the requested output path. External sorting uses a separate scratch directory. By default it is also beside the output path. Use `--tmp` to place the scratch directory under an existing directory.
+`run` and `export` build their outputs in a temporary working directory beside the requested output path. External sorting uses a separate scratch directory. By default it is also beside the output path. Use `--tmp` to place the scratch directory under an existing directory.
 
-After the selected outputs and reports are complete, CITLALI publishes the result directory with a single atomic rename to a path that must be new. If a command fails before publication, fix the error and rerun the command. A process killed during execution can leave private temporary files behind.
+After the selected outputs and reports are complete, CITLALI publishes the result directory with a single atomic rename to a path that must be new. If a command fails before publication, fix the error and rerun the command. A process killed during execution can leave temporary files behind.
 
 ## Memory budget
 

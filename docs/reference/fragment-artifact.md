@@ -27,7 +27,7 @@ Export applies the saved trim and ignore lengths to the original fragment interv
 | Trailer | 32-bit little-endian length, postcard summary of at most 1 MiB, then a 32-bit little-endian CRC32 of the encoded summary |
 | Whole-stream integrity | SHA-256 over the header and blocks as stored |
 
-The writer finishes and syncs the artifact in the private working directory after input EOF. The mapping command publishes it with the other requested outputs and reports. [Publication and scratch storage](../guide/results.md#temporary-storage-and-publication)
+The writer finishes and syncs the artifact in the temporary working directory after input EOF. The mapping command publishes it with the other requested outputs and reports. [Publication and scratch storage](../guide/results.md#temporary-storage-and-publication)
 
 ## Decoder contract
 
