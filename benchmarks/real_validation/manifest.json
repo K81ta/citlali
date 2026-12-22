@@ -1,0 +1,1673 @@
+{
+  "schema": 1,
+  "issue": 72,
+  "prepared_on": "2026-12-22",
+  "status": "preparation; mapper commit, trim lengths, and PBAT orientation are not yet finalized",
+  "execution": "waits until #70 and #71 freeze the mapper policy",
+  "verification": {
+    "date": "2026-12-22",
+    "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
+    "not_done": "No FASTQ was downloaded, so MD5 values, adapters, tails and read contents are unchecked.",
+    "read_pairs": "ENA read_count; mean_mate_length is base_count / read_count / 2"
+  },
+  "manual_confirmation": [
+    {
+      "item": "EpiQC PromethION data",
+      "reason": "The paper cites SRR13050956-SRR13051274 for all sequencing, but all 319 runs are Illumina NovaSeq 6000, and GSE186383 lists no ONT file. The ONT truth listed below is another data set, from a separate culture of the same cell lines."
+    },
+    {
+      "item": "GSE203292 clip length",
+      "reason": "GEO and the paper say that -clip removed the bases covered by the primer, without a number."
+    },
+    {
+      "item": "GSE76261 trimming and strand options",
+      "reason": "GEO gives no clip length and no Bismark strand option. The deposited reads were already filtered."
+    },
+    {
+      "item": "PRJNA1338699 adapter state",
+      "reason": "Mate lengths vary (mean 148, SD 7 to 12), so some trimming probably preceded deposition. No linked publication was found in the record."
+    },
+    {
+      "item": "matched trim lengths",
+      "reason": "Null until measured on the calibration runs."
+    }
+  ],
+  "references": {
+    "human": {
+      "assembly": "GRCh38 no-alt analysis set",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz",
+      "bytes": 872949833
+    },
+    "mouse": {
+      "assembly": "GRCm38.p3 no-alt analysis set",
+      "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/635/GCA_000001635.5_GRCm38.p3/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001635.5_GRCm38.p3_no_alt_analysis_set.fna.gz",
+      "bytes": 799638747
+    }
+  },
+  "panels": {
+    "epiqc": {
+      "doi": "10.1186/s13059-021-02529-2",
+      "geo": "GSE186383",
+      "bioproject": "PRJNA200694",
+      "reference": "human",
+      "direction": "directional",
+      "layout": "2 x 151 nt",
+      "accessions_verified": true,
+      "protocols": {
+        "wgbs": "Swift Accel-NGS Methyl-Seq",
+        "em_seq": "NEB Enzymatic Methyl-seq, 100 ng input"
+      },
+      "libraries": [
+        {
+          "specimen": "HG002",
+          "assay": "wgbs",
+          "library": "MethylSeq_HG002_LAB01_REP01",
+          "runs": [
+            {
+              "run": "SRR13051104",
+              "experiment": "SRX9500629",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649480",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 312782583,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 40762322948,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/004/SRR13051104/SRR13051104_1.fastq.gz",
+                  "bytes": 19595406995,
+                  "md5": "ca010b500edc55dfede32fd1df6e11b3"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/004/SRR13051104/SRR13051104_2.fastq.gz",
+                  "bytes": 21166915953,
+                  "md5": "5e3cdc8ce3d42e96bdbbe192ec9ba015"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051105",
+              "experiment": "SRX9500628",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649480",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 84360774,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 11591900484,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/005/SRR13051105/SRR13051105_1.fastq.gz",
+                  "bytes": 5575316293,
+                  "md5": "d7270f0828b95cff96bda29c37c9c124"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/005/SRR13051105/SRR13051105_2.fastq.gz",
+                  "bytes": 6016584191,
+                  "md5": "d63dfb04b39754e0ddbbb70003174819"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051106",
+              "experiment": "SRX9500627",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649480",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 83194515,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 11458904600,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/006/SRR13051106/SRR13051106_1.fastq.gz",
+                  "bytes": 5516722544,
+                  "md5": "2a097df1c96f83e4797097bea5abaadf"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/006/SRR13051106/SRR13051106_2.fastq.gz",
+                  "bytes": 5942182056,
+                  "md5": "3ed3c85a614f9b3bac6f287547390d81"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG002",
+          "assay": "wgbs",
+          "library": "MethylSeq_HG002_LAB01_REP02",
+          "runs": [
+            {
+              "run": "SRR13051101",
+              "experiment": "SRX9500632",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649479",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 209039571,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 27118898716,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/001/SRR13051101/SRR13051101_1.fastq.gz",
+                  "bytes": 13024907630,
+                  "md5": "6e5db00c981e9b5c6dcb8e58fff67f1b"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/001/SRR13051101/SRR13051101_2.fastq.gz",
+                  "bytes": 14093991086,
+                  "md5": "f03a5fbed027ec077a7c7a11160cf502"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051102",
+              "experiment": "SRX9500631",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649479",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 58340923,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 7959998989,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/002/SRR13051102/SRR13051102_1.fastq.gz",
+                  "bytes": 3831996734,
+                  "md5": "f706e4614b2a0e022438c46698de2140"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/002/SRR13051102/SRR13051102_2.fastq.gz",
+                  "bytes": 4128002255,
+                  "md5": "1d3d02044d9933bd7ac6653a818a3ff5"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051103",
+              "experiment": "SRX9500630",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649479",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 57642732,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 7881377113,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/003/SRR13051103/SRR13051103_1.fastq.gz",
+                  "bytes": 3797811079,
+                  "md5": "e55c5350bbbc618f49535dc3dea2b6b5"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/003/SRR13051103/SRR13051103_2.fastq.gz",
+                  "bytes": 4083566034,
+                  "md5": "41bcdb458a757361c67b351a9ca582bb"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG005",
+          "assay": "wgbs",
+          "library": "MethylSeq_HG005_LAB01_REP01",
+          "runs": [
+            {
+              "run": "SRR13051084",
+              "experiment": "SRX9500649",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649471",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 255312241,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 33277928012,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/084/SRR13051084/SRR13051084_1.fastq.gz",
+                  "bytes": 16007533279,
+                  "md5": "ae1066156cd2d87813830d37f43a5df5"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/084/SRR13051084/SRR13051084_2.fastq.gz",
+                  "bytes": 17270394733,
+                  "md5": "db5eeb14eb5069d0815dbbd3d2cca3b2"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051085",
+              "experiment": "SRX9500648",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649471",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 71923242,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 9893821273,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/085/SRR13051085/SRR13051085_1.fastq.gz",
+                  "bytes": 4755441257,
+                  "md5": "592fae535672f7e5c04851a1c37a3c66"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/085/SRR13051085/SRR13051085_2.fastq.gz",
+                  "bytes": 5138380016,
+                  "md5": "7be910558ac5f00ea3b649fcf1d17c43"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051087",
+              "experiment": "SRX9500646",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649471",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 70844655,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 9770134757,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/087/SRR13051087/SRR13051087_1.fastq.gz",
+                  "bytes": 4699819946,
+                  "md5": "e86a683d374a45415f42fc39b0f6ac42"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/087/SRR13051087/SRR13051087_2.fastq.gz",
+                  "bytes": 5070314811,
+                  "md5": "3f064e2e1fcacb0fa496267b516cc522"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG005",
+          "assay": "wgbs",
+          "library": "MethylSeq_HG005_LAB01_REP02",
+          "runs": [
+            {
+              "run": "SRR13051081",
+              "experiment": "SRX9500652",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649470",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 254259929,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 33944689581,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/081/SRR13051081/SRR13051081_1.fastq.gz",
+                  "bytes": 16474814381,
+                  "md5": "41105334947f691ac087bb431a5232f1"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/081/SRR13051081/SRR13051081_2.fastq.gz",
+                  "bytes": 17469875200,
+                  "md5": "1267dc5c4a289477fa5d82a07e685ffc"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051082",
+              "experiment": "SRX9500651",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649470",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 71204469,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 10013878998,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/082/SRR13051082/SRR13051082_1.fastq.gz",
+                  "bytes": 4864182399,
+                  "md5": "d476cbef7723dc2f7ed19ea8ef7242c0"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/082/SRR13051082/SRR13051082_2.fastq.gz",
+                  "bytes": 5149696599,
+                  "md5": "c3ba5fd6d280f41ff55f08942979c703"
+                }
+              ]
+            },
+            {
+              "run": "SRR13051083",
+              "experiment": "SRX9500650",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649470",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 70213427,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 9892668808,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/083/SRR13051083/SRR13051083_1.fastq.gz",
+                  "bytes": 4810254749,
+                  "md5": "bbd493469b46023bf375723d029a3a43"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/083/SRR13051083/SRR13051083_2.fastq.gz",
+                  "bytes": 5082414059,
+                  "md5": "b525ee5c2755c87cf9fe3f15de112004"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG002",
+          "assay": "em_seq",
+          "library": "EMSeq_HG002_LAB01_REP01_100ng",
+          "runs": [
+            {
+              "run": "SRR13051142",
+              "experiment": "SRX9500590",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649520",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 189637092,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 22524102787,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/042/SRR13051142/SRR13051142_1.fastq.gz",
+                  "bytes": 10387871386,
+                  "md5": "69c52ae35f91a2caf8ed8037df7afcd1"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/042/SRR13051142/SRR13051142_2.fastq.gz",
+                  "bytes": 12136231401,
+                  "md5": "7054585fdef8159f8ceab9501160f959"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG002",
+          "assay": "em_seq",
+          "library": "EMSeq_HG002_LAB01_REP02_100ng",
+          "runs": [
+            {
+              "run": "SRR13051141",
+              "experiment": "SRX9500591",
+              "biosample": "SAMN16727313",
+              "geo_sample": "GSM5649518",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 178905517,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 21407917059,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/041/SRR13051141/SRR13051141_1.fastq.gz",
+                  "bytes": 9888585282,
+                  "md5": "69caceaa5c5013dc37ee7889638c4aff"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/041/SRR13051141/SRR13051141_2.fastq.gz",
+                  "bytes": 11519331777,
+                  "md5": "b5a857f2b04f1f5e8703318fc276cc57"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG005",
+          "assay": "em_seq",
+          "library": "EMSeq_HG005_LAB01_REP01_100ng",
+          "runs": [
+            {
+              "run": "SRR13051264",
+              "experiment": "SRX9500468",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649575",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 226972592,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 26368659370,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/064/SRR13051264/SRR13051264_1.fastq.gz",
+                  "bytes": 12138869254,
+                  "md5": "02e73fb6117f3f65370c67313585d2ce"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/064/SRR13051264/SRR13051264_2.fastq.gz",
+                  "bytes": 14229790116,
+                  "md5": "032a86023370d52ce66ceb7ccbad7a11"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "specimen": "HG005",
+          "assay": "em_seq",
+          "library": "EMSeq_HG005_LAB02_REP01_100ng",
+          "runs": [
+            {
+              "run": "SRR13051260",
+              "experiment": "SRX9500472",
+              "biosample": "SAMN16727316",
+              "geo_sample": "GSM5649571",
+              "instrument": "Illumina NovaSeq 6000",
+              "read_pairs": 225339848,
+              "mean_mate_length": 151.0,
+              "compressed_bytes": 22984359003,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/060/SRR13051260/SRR13051260_1.fastq.gz",
+                  "bytes": 10601743086,
+                  "md5": "98e9e2fe78907d7e2e56482841074cc0"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/060/SRR13051260/SRR13051260_2.fastq.gz",
+                  "bytes": 12382615917,
+                  "md5": "06e149c175fd21e3e5e88fff61147811"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "Runs of one library are pooled before duplicate marking.",
+        "HG005 EM-seq has one replicate per laboratory, so its replicate pair also contains the laboratory effect.",
+        "The Accel-NGS kit adds an Adaptase tail. The EPIC_* runs are Methyl Capture bisulfite reads, not the array, and are no orthogonal truth."
+      ],
+      "preprocessing": {
+        "original_study": {
+          "source": "fastp with minimum length 2, no quality filter, forced poly-G trimming; Swift libraries lose a further 10 bp at the R1 3-prime and the R2 5-prime end",
+          "commands": [
+            "fastp -i {r1} -I {r2} -o {out}/a_1.fq.gz -O {out}/a_2.fq.gz --length_required 2 --disable_quality_filtering --trim_poly_g --detect_adapter_for_pe",
+            "WGBS only: fastp -i {out}/a_1.fq.gz -I {out}/a_2.fq.gz -o {out}/b_1.fq.gz -O {out}/b_2.fq.gz --disable_adapter_trimming --disable_quality_filtering --disable_trim_poly_g --length_required 2 --trim_tail1 10 --trim_front2 10"
+          ],
+          "note": "The paper does not say how fastp was called; the options reproduce its description."
+        },
+        "matched_5p_3p": {
+          "purpose": "mapper attribution: every tool reads the same FASTQ",
+          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
+          "citlali_options": "--trim 0 --trim-3p 0",
+          "lengths": null,
+          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
+        },
+        "documented_per_tool": {
+          "purpose": "user-facing comparison: each tool as its documentation describes",
+          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
+          "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
+        },
+        "calibration_runs": [
+          {
+            "run": "SRR13051113",
+            "experiment": "SRX9500620",
+            "biosample": "SAMN16786364",
+            "title": "HG001, MethylSeq_HG001_LAB01_REP01",
+            "instrument": "Illumina NovaSeq 6000",
+            "read_pairs": 57092887,
+            "mean_mate_length": 151.0,
+            "compressed_bytes": 7815219523,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/013/SRR13051113/SRR13051113_1.fastq.gz",
+                "bytes": 3763760342,
+                "md5": "b888fc12a5c0647e9d1b39714151681e"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/013/SRR13051113/SRR13051113_2.fastq.gz",
+                "bytes": 4051459181,
+                "md5": "3316c0a142314e0bd32cd47734b99d7e"
+              }
+            ]
+          },
+          {
+            "run": "SRR13051147",
+            "experiment": "SRX9500585",
+            "biosample": "SAMN16786364",
+            "title": "HG001, EMSeq_HG001_LAB01_REP01_100ng",
+            "instrument": "Illumina NovaSeq 6000",
+            "read_pairs": 170047747,
+            "mean_mate_length": 151.0,
+            "compressed_bytes": 20478827353,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/047/SRR13051147/SRR13051147_1.fastq.gz",
+                "bytes": 9490204820,
+                "md5": "1a6addc43d8427616d152c3168b313c5"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR130/047/SRR13051147/SRR13051147_2.fastq.gz",
+                "bytes": 10988622533,
+                "md5": "65437b34871fed84acbd4e7ba554fafd"
+              }
+            ]
+          }
+        ]
+      },
+      "truth": {
+        "ont": {
+          "verified": true,
+          "specimen_relation": "separate culture of the same cell line, sequenced independently; not same-specimen truth for EpiQC, so a difference can be biological",
+          "format": "modkit bedMethyl, both strands combined, GRCh38; sum the haplotype and ungrouped files. 5mC + 5hmC corresponds to bisulfite and EM-seq.",
+          "HG002": [
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG002/PAW70337/output/SAMPLE.wf_mods.1.bedmethyl.gz",
+              "bytes": 610668625
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG002/PAW70337/output/SAMPLE.wf_mods.2.bedmethyl.gz",
+              "bytes": 607044178
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG002/PAW70337/output/SAMPLE.wf_mods.ungrouped.bedmethyl.gz",
+              "bytes": 264743609
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG002/PAW71238/output/SAMPLE.wf_mods.1.bedmethyl.gz",
+              "bytes": 600751352
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG002/PAW71238/output/SAMPLE.wf_mods.2.bedmethyl.gz",
+              "bytes": 597014622
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG002/PAW71238/output/SAMPLE.wf_mods.ungrouped.bedmethyl.gz",
+              "bytes": 263052551
+            }
+          ],
+          "HG005": [
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG005/PAW87816/output/SAMPLE.wf_mods.1.bedmethyl.gz",
+              "bytes": 552030632
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG005/PAW87816/output/SAMPLE.wf_mods.2.bedmethyl.gz",
+              "bytes": 545622421
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG005/PAW87816/output/SAMPLE.wf_mods.ungrouped.bedmethyl.gz",
+              "bytes": 269052858
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG005/PAW88001/output/SAMPLE.wf_mods.1.bedmethyl.gz",
+              "bytes": 555717565
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG005/PAW88001/output/SAMPLE.wf_mods.2.bedmethyl.gz",
+              "bytes": 550308378
+            },
+            {
+              "url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/analysis/wf-human-variation/sup/HG005/PAW88001/output/SAMPLE.wf_mods.ungrouped.bedmethyl.gz",
+              "bytes": 258134034
+            }
+          ]
+        },
+        "epic_array": {
+          "verified": true,
+          "geo": "GSE230132",
+          "specimen_relation": "850k array data of the EpiQC study itself",
+          "beta_matrix": {
+            "url": "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE230nnn/GSE230132/suppl/GSE230132_funnorm.beta.txt.gz",
+            "bytes": 217716158
+          },
+          "probe_manifest": {
+            "url": "https://zhouserver.research.chop.edu/InfiniumAnnotation/20180909/EPIC/EPIC.hg38.manifest.tsv.gz",
+            "bytes": 49601148
+          },
+          "columns": {
+            "HG002": [
+              "203175700016_R07C01",
+              "203175700087_R07C01",
+              "201959750090_R04C01"
+            ],
+            "HG005": [
+              "203175700016_R04C01",
+              "203175700087_R04C01",
+              "201959750090_R05C01",
+              "202775690018_R01C01",
+              "202775690018_R03C01",
+              "202775690018_R06C01"
+            ]
+          }
+        },
+        "giab_v4.2.1": {
+          "verified": true,
+          "use": "stratification only (C/T, G/A, other SNP, non-SNP); not per-read coordinate truth",
+          "HG002": {
+            "vcf": {
+              "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+              "bytes": 156252944
+            },
+            "bed": {
+              "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed",
+              "bytes": 11494021
+            }
+          },
+          "HG005": {
+            "vcf": {
+              "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/ChineseTrio/HG005_NA24631_son/NISTv4.2.1/GRCh38/HG005_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+              "bytes": 139334496
+            },
+            "bed": {
+              "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/ChineseTrio/HG005_NA24631_son/NISTv4.2.1/GRCh38/HG005_GRCh38_1_22_v4.2.1_benchmark.bed",
+              "bytes": 18615340
+            }
+          }
+        }
+      }
+    },
+    "mouse_pbat_1": {
+      "geo": "GSE203292",
+      "pubmed": "36690623",
+      "bioproject": "PRJNA839373",
+      "reference": "mouse",
+      "direction": "pbat",
+      "layout": "paired-end; GEO says 75 bp, the archived mates have 76 cycles",
+      "accessions_verified": true,
+      "random_priming_verified": true,
+      "extract_protocol_quote": "Using a biotin-conjugated adaptor containing standard Illumina adaptor sequences and 9 bp of random sequences (9N), first-strand synthesis was performed using Klenow Exo- enzyme (New England Biolabs).",
+      "strain": "C57BL6",
+      "sample": "single E7.5 epiblast or extra-embryonic ectoderm",
+      "evaluation_runs": [
+        {
+          "run": "SRR19268567",
+          "experiment": "SRX15328910",
+          "biosample": "SAMN28527691",
+          "geo_sample": "GSM6166023",
+          "title": "Dnmt3ab WT, E7.5, Epi, 1",
+          "instrument": "NextSeq 500",
+          "read_pairs": 68110811,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 5676694093,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/067/SRR19268567/SRR19268567_1.fastq.gz",
+              "bytes": 2935055175,
+              "md5": "02efa2e3da3df0c4a28eb319b93b3ee0"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/067/SRR19268567/SRR19268567_2.fastq.gz",
+              "bytes": 2741638918,
+              "md5": "53eadf5ed5b9c20b96f851c0cd6a05cf"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268566",
+          "experiment": "SRX15328911",
+          "biosample": "SAMN28527690",
+          "geo_sample": "GSM6166024",
+          "title": "Dnmt3ab WT, E7.5, Epi, 2",
+          "instrument": "NextSeq 500",
+          "read_pairs": 58614059,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 4887582984,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/066/SRR19268566/SRR19268566_1.fastq.gz",
+              "bytes": 2507396022,
+              "md5": "9e7c77f547ed9fb7b54fd203a3386661"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/066/SRR19268566/SRR19268566_2.fastq.gz",
+              "bytes": 2380186962,
+              "md5": "b7af22cfcd86c0edf340aa8c7b8d475d"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268565",
+          "experiment": "SRX15328912",
+          "biosample": "SAMN28527689",
+          "geo_sample": "GSM6166025",
+          "title": "Dnmt3ab WT, E7.5, Epi, 3",
+          "instrument": "NextSeq 500",
+          "read_pairs": 86202031,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 7042578561,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/065/SRR19268565/SRR19268565_1.fastq.gz",
+              "bytes": 3648961875,
+              "md5": "c985726cee699ce4b791604fdbd9a07c"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/065/SRR19268565/SRR19268565_2.fastq.gz",
+              "bytes": 3393616686,
+              "md5": "769bc853dbc3c52ea2d28cd6f111b64f"
+            }
+          ]
+        }
+      ],
+      "reserve_runs": [
+        {
+          "run": "SRR19268563",
+          "experiment": "SRX15328914",
+          "biosample": "SAMN28527687",
+          "geo_sample": "GSM6166027",
+          "title": "Dnmt3l WT, E7.5, Epi, 2",
+          "instrument": "NextSeq 500",
+          "read_pairs": 45526610,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 3829937363,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/063/SRR19268563/SRR19268563_1.fastq.gz",
+              "bytes": 2020372265,
+              "md5": "971bd65cc58bfbd1d2446632d4beac99"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/063/SRR19268563/SRR19268563_2.fastq.gz",
+              "bytes": 1809565098,
+              "md5": "203b655b60c7017fa5e5e57160017067"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268536",
+          "experiment": "SRX15328941",
+          "biosample": "SAMN28527668",
+          "geo_sample": "GSM6166046",
+          "title": "Dnmt3ab WT, E7.5, ExE, 1",
+          "instrument": "NextSeq 500",
+          "read_pairs": 72202817,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 6048628414,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/036/SRR19268536/SRR19268536_1.fastq.gz",
+              "bytes": 3103337736,
+              "md5": "8854f9768581b3a0a1d4ac019d5eda76"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/036/SRR19268536/SRR19268536_2.fastq.gz",
+              "bytes": 2945290678,
+              "md5": "2b1fcbf03d67968b2f5fae1012c7dc4c"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268535",
+          "experiment": "SRX15328942",
+          "biosample": "SAMN28527667",
+          "geo_sample": "GSM6166047",
+          "title": "Dnmt3ab WT, E7.5, ExE, 2",
+          "instrument": "NextSeq 500",
+          "read_pairs": 62432585,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 5090678014,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/035/SRR19268535/SRR19268535_1.fastq.gz",
+              "bytes": 2633894325,
+              "md5": "99f8e680d14fedb50107835fe71ee7c4"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/035/SRR19268535/SRR19268535_2.fastq.gz",
+              "bytes": 2456783689,
+              "md5": "2f0416734fcab0413c958869f9f4504a"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268534",
+          "experiment": "SRX15328943",
+          "biosample": "SAMN28527666",
+          "geo_sample": "GSM6166048",
+          "title": "Dnmt3ab WT, E7.5, ExE, 3",
+          "instrument": "NextSeq 500",
+          "read_pairs": 57897010,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 5015587918,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/034/SRR19268534/SRR19268534_1.fastq.gz",
+              "bytes": 2624014676,
+              "md5": "216d224fad8f00e7394c75857a90252f"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/034/SRR19268534/SRR19268534_2.fastq.gz",
+              "bytes": 2391573242,
+              "md5": "bbd447fac293d388d9e091bb33a14f6c"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268533",
+          "experiment": "SRX15328944",
+          "biosample": "SAMN28527665",
+          "geo_sample": "GSM6166049",
+          "title": "Dnmt3l WT, E7.5, ExE, 1",
+          "instrument": "NextSeq 500",
+          "read_pairs": 101697969,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 8673456328,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/033/SRR19268533/SRR19268533_1.fastq.gz",
+              "bytes": 4539619159,
+              "md5": "e66ae9a019c01e5c50c98d024d64ef6c"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/033/SRR19268533/SRR19268533_2.fastq.gz",
+              "bytes": 4133837169,
+              "md5": "5a583051f33a9940c64a85f1314d7690"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268532",
+          "experiment": "SRX15328945",
+          "biosample": "SAMN28527664",
+          "geo_sample": "GSM6166050",
+          "title": "Dnmt3l WT, E7.5, ExE, 2",
+          "instrument": "NextSeq 500",
+          "read_pairs": 110066793,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 9395546461,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/032/SRR19268532/SRR19268532_1.fastq.gz",
+              "bytes": 4918254845,
+              "md5": "cdbb2ba79b8cf47b68e263663c90ec6b"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/032/SRR19268532/SRR19268532_2.fastq.gz",
+              "bytes": 4477291616,
+              "md5": "18c89492628d7b1218d84037077cae98"
+            }
+          ]
+        },
+        {
+          "run": "SRR19268531",
+          "experiment": "SRX15328946",
+          "biosample": "SAMN28527663",
+          "geo_sample": "GSM6166051",
+          "title": "Dnmt3l WT, E7.5, ExE, 3",
+          "instrument": "NextSeq 500",
+          "read_pairs": 109149388,
+          "mean_mate_length": 76.0,
+          "compressed_bytes": 9429636659,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/031/SRR19268531/SRR19268531_1.fastq.gz",
+              "bytes": 4874113157,
+              "md5": "909cec33e3d1305307462f124f50db27"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/031/SRR19268531/SRR19268531_2.fastq.gz",
+              "bytes": 4555523502,
+              "md5": "ac54b159fb851c382aa1c9101a3159f8"
+            }
+          ]
+        }
+      ],
+      "preprocessing": {
+        "original_study": {
+          "source": "Trim Galore 0.4.2 with default parameters; \"the -clip option was used to remove the bases covered by the PBAT primer\". Bismark 0.16.3 --pbat, paired-end, then unmapped R1 with --pbat and unmapped R2 with defaults.",
+          "command": "trim_galore --paired --no_poly_g --clip_R1 {ORIGINAL_CLIP} --clip_R2 {ORIGINAL_CLIP} --cores {threads} --basename {library} -o {out} {r1} {r2}",
+          "ORIGINAL_CLIP": null,
+          "candidate": {
+            "value": 9,
+            "basis": "GSE167986, a PBAT study with the same adaptor and pipeline text, states --clip_r1 9 and --clip_r2 9. Confirm for GSE203292 before use."
+          },
+          "note": "--no_poly_g reproduces version 0.4.2, which had no poly-G detection."
+        },
+        "matched_5p_3p": {
+          "purpose": "mapper attribution: every tool reads the same FASTQ",
+          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
+          "citlali_options": "--trim 0 --trim-3p 0",
+          "lengths": null,
+          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
+        },
+        "documented_per_tool": {
+          "purpose": "user-facing comparison: each tool as its documentation describes",
+          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
+          "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
+        },
+        "calibration_runs": [
+          {
+            "run": "SRR19268564",
+            "experiment": "SRX15328913",
+            "biosample": "SAMN28527688",
+            "geo_sample": "GSM6166026",
+            "title": "Dnmt3l WT, E7.5, Epi, 1",
+            "instrument": "NextSeq 500",
+            "read_pairs": 67880833,
+            "mean_mate_length": 76.0,
+            "compressed_bytes": 5739765499,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/064/SRR19268564/SRR19268564_1.fastq.gz",
+                "bytes": 3033778008,
+                "md5": "374d730ddb1875e67e40000a0fcf58c2"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR192/064/SRR19268564/SRR19268564_2.fastq.gz",
+                "bytes": 2705987491,
+                "md5": "4f358b21a72363fdd9cdce09978bc5c6"
+              }
+            ]
+          }
+        ]
+      },
+      "poly_g": {
+        "prevalence": "evaluate.py polyg {r1} {r2}, on raw FASTQ; the A, C and T tails give the background",
+        "impact": "Map the matched arm twice, with --no_poly_g and with --poly_g, all other options equal. Compare evaluate.py sites, recovery and gains between the two, and add --sam to the prevalence report.",
+        "note": "NextSeq 500 uses two-colour chemistry: no signal is called as G."
+      }
+    },
+    "mouse_pbat_2": {
+      "geo": "GSE76261",
+      "pubmed": "27760115",
+      "bioproject": "PRJNA306858",
+      "reference": "mouse",
+      "direction": "pbat",
+      "direction_basis": "Inferred: the first-strand primer carries the P5 adapter, so R1 is complementary to the converted strand. Confirm with a small subset.",
+      "layout": "2 x 150 nt sequenced; deposited mates average 147 nt",
+      "accessions_verified": true,
+      "random_priming_verified": true,
+      "extract_protocol_quote": "Then random nonamer primers with a 5’ biotin tag and a truncated Illumina P5 adaptor (5’-biotin-CTACACGACGCTCTTCCGATCTNNNNNNNNN-3’) and 50 units of Klenow polymerase (3’ to 5’ exo-, NEB) were used to amplify the bisulfite-converted templates linearly.",
+      "second_strand_quote": "The second strands were synthesized using 50 units Klenow polymerase with random nonamer primers containing a truncated P7 Illumina adaptor (5’-AGACGTGTGCTCTTCCGATCTNNNNNNNNN-3’).",
+      "independence": "Different laboratory (Peking University), instrument and read length from GSE203292.",
+      "strain": "C57BL/6J-129Sv",
+      "sample": "pooled E6.5 epiblasts, about 5 ng DNA",
+      "evaluation_runs": [
+        {
+          "run": "SRR3088017",
+          "experiment": "SRX1519761",
+          "biosample": "SAMN04386720",
+          "geo_sample": "GSM2028285",
+          "title": "WT1_E6.5_Epiblast_PBAT",
+          "instrument": "HiSeq X Ten",
+          "read_pairs": 86714111,
+          "mean_mate_length": 147.0,
+          "compressed_bytes": 16737500243,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR308/007/SRR3088017/SRR3088017_1.fastq.gz",
+              "bytes": 8371914358,
+              "md5": "e72ace784e7f69017a4a7969ea81d85e"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR308/007/SRR3088017/SRR3088017_2.fastq.gz",
+              "bytes": 8365585885,
+              "md5": "67e16407fac2f8fc9e46a4c6e109d0db"
+            }
+          ]
+        },
+        {
+          "run": "SRR3088018",
+          "experiment": "SRX1519762",
+          "biosample": "SAMN04386721",
+          "geo_sample": "GSM2028286",
+          "title": "WT2_E6.6_Epiblast_PBAT",
+          "instrument": "HiSeq X Ten",
+          "read_pairs": 136602122,
+          "mean_mate_length": 148.1,
+          "compressed_bytes": 26161342280,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR308/008/SRR3088018/SRR3088018_1.fastq.gz",
+              "bytes": 13001694972,
+              "md5": "da52142eb0239fada997c914e69118a9"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR308/008/SRR3088018/SRR3088018_2.fastq.gz",
+              "bytes": 13159647308,
+              "md5": "fe496447640e32762e8697f365175dd4"
+            }
+          ]
+        }
+      ],
+      "caveats": [
+        "GEO: \"Adaptor contamination and low-quality reads were discarded from the raw data.\" Read-through pairs are therefore under-represented, and the adapter-based endpoint subset may be empty.",
+        "The mixed background adds 129 variants relative to GRCm38. The reads were not SNP-masked.",
+        "The study mapped to mm9; this panel uses GRCm38 for all tools."
+      ],
+      "preprocessing": {
+        "original_study": {
+          "source": "Deposited reads as they are. GEO names Bismark 0.7.6 and no clipping.",
+          "command": null
+        },
+        "matched_5p_3p": {
+          "purpose": "mapper attribution: every tool reads the same FASTQ",
+          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
+          "citlali_options": "--trim 0 --trim-3p 0",
+          "lengths": null,
+          "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
+        },
+        "documented_per_tool": {
+          "purpose": "user-facing comparison: each tool as its documentation describes",
+          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
+          "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
+        },
+        "calibration_runs": [
+          {
+            "run": "SRR3088015",
+            "experiment": "SRX1519759",
+            "biosample": "SAMN04386718",
+            "geo_sample": "GSM2028283",
+            "title": "Tet_TKO1_E6.5_Epiblast_PBAT",
+            "instrument": "HiSeq X Ten",
+            "read_pairs": 114075591,
+            "mean_mate_length": 147.8,
+            "compressed_bytes": 21874099328,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR308/005/SRR3088015/SRR3088015_1.fastq.gz",
+                "bytes": 10871371479,
+                "md5": "fc3364257d207620002a567c9bd354a8"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR308/005/SRR3088015/SRR3088015_2.fastq.gz",
+                "bytes": 11002727849,
+                "md5": "27c5a2fbc0179fa0612166e3f4355292"
+              }
+            ]
+          }
+        ]
+      },
+      "poly_g": {
+        "prevalence": "evaluate.py polyg {r1} {r2}, on raw FASTQ; the A, C and T tails give the background",
+        "impact": "Map the matched arm twice, with --no_poly_g and with --poly_g, all other options equal. Compare evaluate.py sites, recovery and gains between the two, and add --sam to the prevalence report.",
+        "note": "HiSeq X Ten uses four-colour chemistry, so this panel is a negative control for the poly-G effect."
+      },
+      "fallback": {
+        "geo": "GSE167986",
+        "reason": "Random-priming PBAT with stated clip lengths on pure C57BL6, but from the same protocol lineage as GSE203292. Use only as an additional panel.",
+        "extract_protocol_quote": "First-strand synthesis was performed with Klenow Exo– enzyme (New England Biolabs) using a customized biotin-conjugated adaptor containing standard Illumina adaptor sequences and 9 bp of random sequences (9N), as previously described (Hanna et al., 2018).",
+        "original_trim": "Trim Galore 0.4.2 --clip_r1 9 --clip_r2 9",
+        "runs": [
+          {
+            "run": "SRR13817151",
+            "experiment": "SRX10197882",
+            "biosample": "SAMN18097055",
+            "geo_sample": "GSM5121212",
+            "title": "Oocytes_-_Setd1b_f_f_Lib_1",
+            "instrument": "Illumina HiSeq 2500",
+            "read_pairs": 65496468,
+            "mean_mate_length": 101.0,
+            "compressed_bytes": 9875893762,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR138/051/SRR13817151/SRR13817151_1.fastq.gz",
+                "bytes": 4830261743,
+                "md5": "92e960305075432fd79da92e226102ee"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR138/051/SRR13817151/SRR13817151_2.fastq.gz",
+                "bytes": 5045632019,
+                "md5": "2ec185146a6b01dd6ed170418f7c75fa"
+              }
+            ]
+          },
+          {
+            "run": "SRR13817152",
+            "experiment": "SRX10197883",
+            "biosample": "SAMN18097043",
+            "geo_sample": "GSM5121213",
+            "title": "Oocytes_-_Setd1b_f_f_Lib_2",
+            "instrument": "Illumina HiSeq 2500",
+            "read_pairs": 49773592,
+            "mean_mate_length": 101.0,
+            "compressed_bytes": 7733412670,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR138/052/SRR13817152/SRR13817152_1.fastq.gz",
+                "bytes": 3656458874,
+                "md5": "ecefe5c487bb3928e36597f94ade690d"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR138/052/SRR13817152/SRR13817152_2.fastq.gz",
+                "bytes": 4076953796,
+                "md5": "c75dcc3bfabd6e410f09b2d131ca8316"
+              }
+            ]
+          },
+          {
+            "run": "SRR13817153",
+            "experiment": "SRX10197884",
+            "biosample": "SAMN18097054",
+            "geo_sample": "GSM5121214",
+            "title": "Oocytes_-_Setd1b_f_f_Lib_3",
+            "instrument": "Illumina HiSeq 2500",
+            "read_pairs": 60201429,
+            "mean_mate_length": 101.0,
+            "compressed_bytes": 9327941171,
+            "fastq": [
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR138/053/SRR13817153/SRR13817153_1.fastq.gz",
+                "bytes": 4435610603,
+                "md5": "757e1c25ef18f01b6c4f36e0dca27d8b"
+              },
+              {
+                "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR138/053/SRR13817153/SRR13817153_2.fastq.gz",
+                "bytes": 4892330568,
+                "md5": "a8c7bb1ba1fc8ca6622188efc8f10360"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "hairpin_bs": {
+      "doi": "10.1186/1471-2164-16-S11-S2",
+      "geo": "GSE48229",
+      "bioproject": "PRJNA209308",
+      "sra_study": "SRP026255",
+      "reference": "mouse",
+      "direction": "directional",
+      "layout": "2 x 101 nt",
+      "accessions_verified": true,
+      "scope": "Strictly a single-end, single-strand origin proxy on real reads. Report it apart from PE and PBAT.",
+      "accession_basis": "The paper names mouse E14TG2a day 0 and day 6 hairpin data and cites the GSE48229 study; GSE48229 lists the paper (PubMed 26576456).",
+      "hairpin": {
+        "sequence": "CGCCGGCGGCAAGTGAAGCCGCCGGCGT",
+        "source": "GSM1173118 extract_protocol: \"Biotin-modified hairpin adapter (P-CGCCGGCGGCAAG/iBiodT/GAAGCCGCCGGCGT)\"; iBiodT is read as T"
+      },
+      "libraries": [
+        {
+          "library": "E14-d0_hairpin-BS",
+          "runs": [
+            {
+              "run": "SRR919302",
+              "experiment": "SRX313699",
+              "biosample": "SAMN02212427",
+              "geo_sample": "GSM1173118",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 200816337,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 33051126808,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919302/SRR919302_1.fastq.gz",
+                  "bytes": 16873178198,
+                  "md5": "741c7dd0f92223369ad7a82f94aef7cc"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919302/SRR919302_2.fastq.gz",
+                  "bytes": 16177948610,
+                  "md5": "ec93af19f0e99203e1b8259e38949149"
+                }
+              ]
+            },
+            {
+              "run": "SRR919303",
+              "experiment": "SRX313699",
+              "biosample": "SAMN02212427",
+              "geo_sample": "GSM1173118",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 32416178,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 4499272859,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919303/SRR919303_1.fastq.gz",
+                  "bytes": 2383505322,
+                  "md5": "13dc30629d81453f7a24adf570692442"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919303/SRR919303_2.fastq.gz",
+                  "bytes": 2115767537,
+                  "md5": "710ad5ffd3450e49005baaf1399086d1"
+                }
+              ]
+            },
+            {
+              "run": "SRR919304",
+              "experiment": "SRX313699",
+              "biosample": "SAMN02212427",
+              "geo_sample": "GSM1173118",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 32867736,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 4792973138,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919304/SRR919304_1.fastq.gz",
+                  "bytes": 2540345390,
+                  "md5": "b3fcff2bf6086e673bb84b71a4a106b1"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919304/SRR919304_2.fastq.gz",
+                  "bytes": 2252627748,
+                  "md5": "d7b02ddbed6258bffce85cc89406baa2"
+                }
+              ]
+            },
+            {
+              "run": "SRR919305",
+              "experiment": "SRX313699",
+              "biosample": "SAMN02212427",
+              "geo_sample": "GSM1173118",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 32787060,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 4778906770,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919305/SRR919305_1.fastq.gz",
+                  "bytes": 2516897319,
+                  "md5": "823825142ce46faec6caf0c20bf5edcf"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919305/SRR919305_2.fastq.gz",
+                  "bytes": 2262009451,
+                  "md5": "0be6f447b0fb26abbd762facf4041a4b"
+                }
+              ]
+            },
+            {
+              "run": "SRR919306",
+              "experiment": "SRX313699",
+              "biosample": "SAMN02212427",
+              "geo_sample": "GSM1173118",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 32783944,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 4737379801,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919306/SRR919306_1.fastq.gz",
+                  "bytes": 2495509373,
+                  "md5": "a3da5f88c95ba0c46e31ae8560f833ff"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919306/SRR919306_2.fastq.gz",
+                  "bytes": 2241870428,
+                  "md5": "c4ea66e2cb38a3f87634f27550b9a281"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "library": "E14-d6_hairpin-BS",
+          "runs": [
+            {
+              "run": "SRR919308",
+              "experiment": "SRX313701",
+              "biosample": "SAMN02212425",
+              "geo_sample": "GSM1173120",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 128501515,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 18722858103,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919308/SRR919308_1.fastq.gz",
+                  "bytes": 9822888807,
+                  "md5": "9badf56a947bd8110fba8f0263e6e715"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919308/SRR919308_2.fastq.gz",
+                  "bytes": 8899969296,
+                  "md5": "2953febef7c9e0ff2edaa0e7b1d0484f"
+                }
+              ]
+            },
+            {
+              "run": "SRR919309",
+              "experiment": "SRX313701",
+              "biosample": "SAMN02212425",
+              "geo_sample": "GSM1173120",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 57611755,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 8289068659,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919309/SRR919309_1.fastq.gz",
+                  "bytes": 4370902266,
+                  "md5": "97b831fdfe4b0b30449a3480fdc8a747"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919309/SRR919309_2.fastq.gz",
+                  "bytes": 3918166393,
+                  "md5": "3fcd9eb06e26659411dfa3d7a38793c3"
+                }
+              ]
+            },
+            {
+              "run": "SRR919310",
+              "experiment": "SRX313701",
+              "biosample": "SAMN02212425",
+              "geo_sample": "GSM1173120",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 58435267,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 8299281315,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919310/SRR919310_1.fastq.gz",
+                  "bytes": 4390639094,
+                  "md5": "95aa89b1c87bd02fdc70a40c8f990d79"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919310/SRR919310_2.fastq.gz",
+                  "bytes": 3908642221,
+                  "md5": "297d633522a1d729ec70a13f268b92ae"
+                }
+              ]
+            },
+            {
+              "run": "SRR919311",
+              "experiment": "SRX313701",
+              "biosample": "SAMN02212425",
+              "geo_sample": "GSM1173120",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 58319943,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 8281227988,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919311/SRR919311_1.fastq.gz",
+                  "bytes": 4352571379,
+                  "md5": "93a3342dcb2395cf7ff34d61f1431570"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919311/SRR919311_2.fastq.gz",
+                  "bytes": 3928656609,
+                  "md5": "4d5dbd05ba020807adaeabf4f3c4bfd5"
+                }
+              ]
+            },
+            {
+              "run": "SRR919312",
+              "experiment": "SRX313701",
+              "biosample": "SAMN02212425",
+              "geo_sample": "GSM1173120",
+              "instrument": "Illumina HiSeq 2000",
+              "read_pairs": 58298761,
+              "mean_mate_length": 101.0,
+              "compressed_bytes": 8205817707,
+              "fastq": [
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919312/SRR919312_1.fastq.gz",
+                  "bytes": 4313011707,
+                  "md5": "2e670b4c8d91754349d94fc11b648883"
+                },
+                {
+                  "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR919/SRR919312/SRR919312_2.fastq.gz",
+                  "bytes": 3892806000,
+                  "md5": "191fcd4133db287d8371fd6fa506a150"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "filters": {
+        "min_length": 40,
+        "min_identity": 0.9,
+        "max_non_cpg": 3,
+        "source": "GSM1173118 data_processing; hairpin_proxy.py compares the strands without gaps instead of Needleman-Wunsch"
+      },
+      "commands": [
+        "hairpin_proxy.py reconstruct {r1} {r2} {out}/recovered.fq.gz {out}/converted_R1.fq.gz",
+        "bwa-mem2 mem -t {threads} {fasta} {out}/recovered.fq.gz > {out}/recovered.sam",
+        "citlali run meth -r {citlali_ref} -1 {out}/converted_R1.fq.gz -d directional -t {threads} -e bam -o {out}/citlali",
+        "bismark --genome {bismark_genome} -p {threads} -o {out}/bismark --basename hairpin {out}/converted_R1.fq.gz",
+        "biscuit align -@ {threads} -b 1 {fasta} {out}/converted_R1.fq.gz > {out}/biscuit.sam",
+        "hairpin_proxy.py score {out}/recovered.sam {test_bam}"
+      ],
+      "caveats": [
+        "The proxy-selected reads depend on BWA-MEM2 and are easier than the library. The selection is not independent ground truth.",
+        "E14TG2a is a 129 line, so the reference differs from the sample."
+      ]
+    },
+    "dna_standard": {
+      "bioproject": "PRJNA200694",
+      "reference": "human",
+      "layout": "2 x 151 nt",
+      "accessions_verified": true,
+      "comparator": "BWA-MEM2",
+      "protocol": "SRA: \"TruSeq PCR-Free libraries were prepared and sequenced with Xp loading according to manufacturers protocols.\"",
+      "specimen": "HG002",
+      "runs": [
+        {
+          "run": "SRR12898333",
+          "experiment": "SRX9363358",
+          "biosample": "SAMN03283347",
+          "title": "HiSeqX10_LAB03_Son1_REP01",
+          "instrument": "HiSeq X Ten",
+          "read_pairs": 466680639,
+          "mean_mate_length": 151.0,
+          "compressed_bytes": 75329053196,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR128/033/SRR12898333/SRR12898333_1.fastq.gz",
+              "bytes": 35496039985,
+              "md5": "0ac3cf436595d061d937275ae9427ef9"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR128/033/SRR12898333/SRR12898333_2.fastq.gz",
+              "bytes": 39833013211,
+              "md5": "015a4141eaa7b1351e91de7cc13f58a2"
+            }
+          ]
+        }
+      ],
+      "preprocessing": "none for either tool"
+    },
+    "dna_short_pe": {
+      "bioproject": "PRJNA1338699",
+      "reference": "human",
+      "layout": "paired-end, mates up to about 150 nt",
+      "accessions_verified": true,
+      "comparator": "Bowtie 2",
+      "protocol": "SRA: \"NEBNext Ultra II DNA Library prep for illumina, performed on cfDNA isolates from plasma or serum\"",
+      "specimen": "plasma cfDNA of healthy controls",
+      "runs": [
+        {
+          "run": "SRR35758676",
+          "experiment": "SRX30807951",
+          "biosample": "SAMN52483638",
+          "title": "control 1, plasma",
+          "instrument": "NextSeq 550",
+          "read_pairs": 9297907,
+          "mean_mate_length": 148.8,
+          "compressed_bytes": 1966622185,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/076/SRR35758676/SRR35758676_1.fastq.gz",
+              "bytes": 976860342,
+              "md5": "5d9d2736eca50ad5f08d8ea1c9f61d2c"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/076/SRR35758676/SRR35758676_2.fastq.gz",
+              "bytes": 989761843,
+              "md5": "bdee3b78c2c582ff408fcfa0b109970f"
+            }
+          ]
+        },
+        {
+          "run": "SRR35758675",
+          "experiment": "SRX30807952",
+          "biosample": "SAMN52483639",
+          "title": "control 2, plasma",
+          "instrument": "NextSeq 550",
+          "read_pairs": 19397639,
+          "mean_mate_length": 148.0,
+          "compressed_bytes": 4088396062,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/075/SRR35758675/SRR35758675_1.fastq.gz",
+              "bytes": 2028632923,
+              "md5": "28657f69c60a1c7d99765bd7e7eb90a5"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/075/SRR35758675/SRR35758675_2.fastq.gz",
+              "bytes": 2059763139,
+              "md5": "6512e0dfacd003b59e262e69b7fe0aef"
+            }
+          ]
+        }
+      ],
+      "reserve_runs": [
+        {
+          "run": "SRR35758668",
+          "experiment": "SRX30807959",
+          "biosample": "SAMN52483640",
+          "title": "control 3, serum",
+          "instrument": "NextSeq 550",
+          "read_pairs": 13994771,
+          "mean_mate_length": 148.2,
+          "compressed_bytes": 2963301004,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/068/SRR35758668/SRR35758668_1.fastq.gz",
+              "bytes": 1470743659,
+              "md5": "596c5f139c12ea751f22a9567a7c6d5c"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/068/SRR35758668/SRR35758668_2.fastq.gz",
+              "bytes": 1492557345,
+              "md5": "daf24a4099a6e3383a2b469f991b1967"
+            }
+          ]
+        },
+        {
+          "run": "SRR35758667",
+          "experiment": "SRX30807960",
+          "biosample": "SAMN52483641",
+          "title": "control 4, serum",
+          "instrument": "NextSeq 550",
+          "read_pairs": 14387855,
+          "mean_mate_length": 148.4,
+          "compressed_bytes": 3049085994,
+          "fastq": [
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/067/SRR35758667/SRR35758667_1.fastq.gz",
+              "bytes": 1515165783,
+              "md5": "c05a8ca02d1b9e1d5b3ea55985aca99a"
+            },
+            {
+              "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR357/067/SRR35758667/SRR35758667_2.fastq.gz",
+              "bytes": 1533920211,
+              "md5": "d5d95cfbb5588cb5bf9d48471354c042"
+            }
+          ]
+        }
+      ],
+      "insert_evidence": "Expected near 167 bp from cfDNA biology. The record states no insert size; measure it before calling the library short.",
+      "preprocessing": "matched: trim_galore --paired --no_poly_g for both tools; documented: raw reads for CITLALI",
+      "poly_g": {
+        "prevalence": "evaluate.py polyg {r1} {r2}, on raw FASTQ; the A, C and T tails give the background",
+        "impact": "Map the matched arm twice, with --no_poly_g and with --poly_g, all other options equal. Compare evaluate.py sites, recovery and gains between the two, and add --sam to the prevalence report.",
+        "note": "NextSeq 550 uses two-colour chemistry."
+      }
+    }
+  },
+  "excluded_or_separate_panels": [
+    {
+      "accession": "GSE248696",
+      "runs": [
+        "SRR26962139",
+        "SRR26962138"
+      ],
+      "verified": true,
+      "reason": "Not a random-priming PBAT replicate. The kit builds the library by ligation to single-stranded converted DNA, the study mapped non-directionally, and its hybrid embryos were read on an SNP-masked genome with only PWK-informative pairs kept.",
+      "quotes": [
+        "The bisulfite-converted templates were then used to prepare the sequencing library through EpiArt DNA Methylation Library Kit following the manufacturer’s instructions.",
+        "reads were mapped to SNP-masked mm10 genome using Bismark (version 0.22.1) with parameters: -N 1 --non_directional -un.",
+        "only read pairs containing PWK SNPs were retained for downstream analysis."
+      ],
+      "quote_note": "GEO names the kit, not its chemistry; single-strand ligation follows from the kit, not from the GEO text.",
+      "use": "If tested, a separate non-directional ligation and divergence panel."
+    },
+    {
+      "accession": "GSE71378",
+      "runs": [
+        "SRR2129993",
+        "SRR2130050",
+        "SRR2130052"
+      ],
+      "verified": true,
+      "reason": "cfDNA, but fragments no longer than the read were merged into single reads before deposition, which removes the short pairs."
+    },
+    {
+      "accession": "PRJNA386569",
+      "runs": [
+        "SRR5557231"
+      ],
+      "verified": true,
+      "reason": "Healthy plasma cfDNA, 2 x 75 nt, but a TGIRT template-switching library, not an ordinary short-insert one."
+    }
+  ],
+  "tools": {
+    "pinned_in": "benchmarks/pixi.toml (Bismark 3.6.0, Bowtie 2 2.5.5, BISCUIT 1.11.0, Dupsifter 1.4.0, samtools 1.25, Trim Galore 2.7.0)",
+    "to_install": {
+      "bwa-mem2": "2.3",
+      "fastp": "0.20.1, as in EpiQC",
+      "scBS-map": "https://github.com/wupengomics/scBS-map at 4aab67be46dc9a6228c376f4a140467e9f7d636b, with BS-Seeker2"
+    },
+    "citlali": "the commit that freezes #70 and #71; record its hash here"
+  },
+  "commands": {
+    "citlali_meth": [
+      "citlali prepare {fasta} -i meth -t {threads} -o {citlali_ref}",
+      "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d {direction} --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}"
+    ],
+    "bismark_pe_se_rescue": {
+      "note": "Three separate alignments, each deduplicated alone, then one coverage file. {MODE} is empty here and --local in the next arm. Directional: PE_STRAND empty, R1_STRAND empty, R2_STRAND --pbat. PBAT: PE_STRAND --pbat, R1_STRAND --pbat, R2_STRAND empty.",
+      "steps": [
+        "bismark prepare {bismark_genome}",
+        "bismark --genome {bismark_genome} -p {threads} {MODE} {PE_STRAND} --unmapped --basename pair -o {out}/pair --temp_dir {out}/pair -1 {r1} -2 {r2}",
+        "bismark --genome {bismark_genome} -p {threads} {MODE} {R1_STRAND} --basename single1 -o {out}/single1 --temp_dir {out}/single1 {out}/pair/pair_unmapped_reads_1.fq.gz",
+        "bismark --genome {bismark_genome} -p {threads} {MODE} {R2_STRAND} --basename single2 -o {out}/single2 --temp_dir {out}/single2 {out}/pair/pair_unmapped_reads_2.fq.gz",
+        "in each folder: bismark dedup {-p for pair, -s for singles} --bam --outfile dedup {bam} && bismark extract {-p or -s} --gzip dedup.deduplicated.bam",
+        "bismark bedgraph -o merged.bedGraph.gz --dir {out} {out}/*/CpG_*.txt.gz",
+        "bismark cov2cyt --merge_CpGs --gzip -g {bismark_genome} --dir {out} -o cpg {out}/merged.bismark.cov.gz"
+      ],
+      "evaluate_sam_note": "PBAT: write swap={out}/pair/pair_pe.bam, because Bismark flags R1 of a PBAT pair as the second mate.",
+      "evaluate_sam": "{out}/pair/pair_pe.bam 1={out}/single1/single1.bam 2={out}/single2/single2.bam"
+    },
+    "bismark_local": "The same steps with MODE = --local. Report soft-clipped recovery against bismark_pe_se_rescue with evaluate.py recovery; Bismark reports no split placement.",
+    "biscuit_dupsifter": {
+      "note": "For PBAT, give R2 before R1 and add -p to pileup. BISCUIT then flags R2 as the first mate, so give evaluate.py swap={out}/marked.bam.",
+      "steps": [
+        "samtools faidx {fasta} && biscuit index {fasta}",
+        "biscuit align -@ {threads} -b 1 {fasta} {r1} {r2} | dupsifter -O {out}/dupsifter.stat {fasta} - | samtools sort -@ {threads} --write-index -o {out}/marked.bam##idx##{out}/marked.bam.bai -",
+        "biscuit pileup -@ {threads} -5 0 -3 0 -o {out}/calls.vcf {fasta} {out}/marked.bam",
+        "biscuit vcf2bed -t cg {out}/calls.vcf > {out}/calls.bed",
+        "biscuit mergecg {fasta} {out}/calls.bed > {out}/merged.bed"
+      ],
+      "documented_arm": "use the default end filters of biscuit pileup"
+    },
+    "scbs_map": {
+      "optional": true,
+      "compatible_panels": [
+        "mouse_pbat_1",
+        "mouse_pbat_2"
+      ],
+      "use": "split-recovery claim only; each mate is mapped as single-end",
+      "step": "perl scBS-map.pl -l {CLIP5} -n 10 -p {threads} -f {mate}.fastq.gz -g {fasta} -o {out}/{mate}.bam",
+      "note": "-l 0 for matched FASTQ, which is already clipped. The tool remaps unaligned reads with local alignment; it does not write SA tags."
+    },
+    "citlali_dna": [
+      "citlali prepare {fasta} -i dna -t {threads} -o {citlali_ref}",
+      "citlali run dna -r {citlali_ref} -1 {r1} -2 {r2} -t {threads} -o {out}"
+    ],
+    "bwa_mem2": [
+      "bwa-mem2 index {fasta}",
+      "bwa-mem2 mem -t {threads} {fasta} {r1} {r2} | samtools sort -@ {threads} --write-index -o {out}/bwa.bam##idx##{out}/bwa.bam.bai -"
+    ],
+    "bowtie2": [
+      "bowtie2-build --threads {threads} {fasta} {bowtie2_index}",
+      "bowtie2 -p {threads} -x {bowtie2_index} -1 {r1} -2 {r2} | samtools sort -@ {threads} --write-index -o {out}/bowtie2.bam##idx##{out}/bowtie2.bam.bai -",
+      "as a second arm, the same with --local"
+    ]
+  },
+  "evaluation": {
+    "rules": [
+      "Give every tool the same input fragments. If a subset is needed, draw it once by a fixed seed and record its SHA-256 before mapping.",
+      "Mapping rate, agreement between tools and replicate concordance are not per-read truth.",
+      "Report null and unfavourable results."
+    ],
+    "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Check it against counts.search in citlali.json.",
+    "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
+    "denominator": "Give recovery and gains the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
+    "remaining_issue_72_work": [
+      "true 3-prime endpoint subset from FASTQ adapter and overlap evidence",
+      "placement comparison for the two DNA panels, which have no per-read truth"
+    ]
+  }
+}
