@@ -3,7 +3,7 @@ use crate::fragment::FragmentEvidenceView;
 use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
 use crate::mapper::error::MapperError;
-use crate::mapper::evidence::EvidenceAtom;
+use crate::mapper::evidence::{EvidenceAtom, RawObservationId};
 #[cfg(test)]
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::model::GenomicOrientation;
@@ -22,6 +22,7 @@ mod domain;
 mod periodic;
 mod profiles;
 mod refine;
+mod state;
 #[cfg(feature = "diagnostics")]
 mod trace;
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
 use periodic::JunctionBackground;
 use profiles::{Profiles, Relation, RelationKey};
+pub(crate) use state::is_cpg;
 type Cost = i128;
 
 pub(crate) use crate::fragment_record::FragmentRelation;
@@ -65,6 +67,8 @@ pub(crate) struct MappingResult {
     pub search: crate::mapper::mapq::SearchDiagnostics,
     pub mapq_evidence: Option<crate::mapper::mapq::MapqEvidence>,
     pub component_confidence: Vec<crate::fragment_record::ComponentConfidence>,
+    /// Sources of the best placement that hold only for methylated CpGs.
+    pub state_dependent: Vec<bool>,
     pub(crate) _memory: Option<MemoryCredit>,
 }
 impl MappingResult {
@@ -75,6 +79,7 @@ impl MappingResult {
             search,
             mapq_evidence: None,
             component_confidence: Vec::new(),
+            state_dependent: Vec::new(),
             _memory: None,
         }
     }
@@ -363,7 +368,8 @@ impl<'a> Mapper<'a> {
             + atoms * std::mem::size_of::<EvidenceAtom>()
             + sources * std::mem::size_of::<crate::fragment_record::ComponentConfidence>()
             + components * std::mem::size_of::<crate::fragment_record::ComponentAssignmentPiece>()
-            + 2 * components * std::mem::size_of::<crate::fragment_record::ComponentRawInterval>();
+            + 2 * components * std::mem::size_of::<crate::fragment_record::ComponentRawInterval>()
+            + sources * std::mem::size_of::<bool>();
         result._memory = self
             .memory
             .budget
@@ -396,6 +402,8 @@ impl<'a> Mapper<'a> {
                         .unwrap_or(0))
                     * std::mem::size_of::<std::ops::Range<usize>>()
                 + sources * std::mem::size_of::<bool>()
+                // Up to two mate observations per CpG, with Vec growth.
+                + 4 * atoms * std::mem::size_of::<RawObservationId>()
                 + JunctionBackground::workspace_bytes(self.floor, largest_junction),
         )?;
         let mut segments = Vec::with_capacity(sources);
@@ -435,7 +443,10 @@ impl<'a> Mapper<'a> {
         features.seed_supported_atoms = (0..relation.length)
             .filter(|&q| self.profiles.seed_supported(&self.windows, &relation, q))
             .count() as u64;
-        result.component_confidence = self.component_confidence(&candidates, &relation, &groups);
+        result.component_confidence =
+            self.component_confidence(&candidates, &relation, &groups, result.search);
+        result.state_dependent =
+            self.state_dependent(&candidates, &relation, &groups, result.search)?;
         #[cfg(feature = "diagnostics")]
         self.trace_components(
             &result.component_confidence,

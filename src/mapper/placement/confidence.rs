@@ -1,7 +1,7 @@
 //! Assignment and coordinate support among the retained fragment placements.
 use super::*;
 use crate::mapper::discovery::SeedAnchor;
-use crate::mapper::mapq::{margin_phred, MIN_CORRESPONDENCE_QUALITY};
+use crate::mapper::mapq::{margin_phred, SearchDiagnostics};
 
 impl Mapper<'_> {
     pub(super) fn component_confidence(
@@ -9,6 +9,7 @@ impl Mapper<'_> {
         candidates: &[Ranked],
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
+        search: SearchDiagnostics,
     ) -> Vec<crate::fragment_record::ComponentConfidence> {
         use crate::fragment_record::{
             ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
@@ -153,9 +154,10 @@ impl Mapper<'_> {
                 }
             }
         }
-        let close = candidates[1..].partition_point(|p| {
-            margin_phred(selected.score, p.score) < i128::from(MIN_CORRESPONDENCE_QUALITY)
-        });
+        // Every competitor that keeps the source below the correspondence
+        // threshold must share the range.
+        let close = candidates[1..]
+            .partition_point(|p| !search.sufficient(margin_phred(selected.score, p.score)));
         if close > 0
             && selected.score != candidates[1].score
             && candidates[1..=close]

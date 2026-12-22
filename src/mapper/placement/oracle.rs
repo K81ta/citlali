@@ -459,7 +459,8 @@ fn assert_confidence(
         .chain(distinct.into_values())
         .collect();
     let selected_groups = groups(selected, relation);
-    let actual = mapper.component_confidence(&retained, relation, &selected_groups);
+    let actual =
+        mapper.component_confidence(&retained, relation, &selected_groups, Default::default());
     assert_eq!(actual.len(), selected_groups.len());
     for (group_index, group) in selected_groups.iter().enumerate() {
         let mut preserved = 0;

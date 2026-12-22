@@ -3,7 +3,8 @@
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
 /// Allowance for competitors that a limited search may have left unexamined,
-/// equal to a tenfold higher error probability.
+/// equal to a tenfold higher error probability. A single substitution then no
+/// longer supports a placement when another copy may have gone unseen.
 const LIMITED_SEARCH_PENALTY: i128 = 10;
 
 // Convert fixed-point natural-log scores to Phred units.
@@ -25,6 +26,20 @@ pub struct SearchDiagnostics {
 impl SearchDiagnostics {
     pub(crate) fn limited(&self) -> bool {
         self.anchor_budget_reached || self.unlocated_occurrences > 0
+    }
+
+    fn allowance(&self) -> i128 {
+        if self.limited() {
+            LIMITED_SEARCH_PENALTY
+        } else {
+            0
+        }
+    }
+
+    /// Whether a competitor is far enough behind, in Phred units, to accept
+    /// the correspondences of the selected placement.
+    pub(crate) fn sufficient(&self, margin: i128) -> bool {
+        margin - self.allowance() >= i128::from(MIN_CORRESPONDENCE_QUALITY)
     }
 
     /// Add the search of the same reads under another physical relation.
@@ -94,14 +109,8 @@ impl MapqEvidence {
             (margin, 19)
         } else if self.competitor_absent_censored {
             (margin, if search.limited() { 20 } else { 30 })
-        } else if search.limited() {
-            // The allowance ranks accepted placements. It does not change
-            // which placements reach the correspondence threshold.
-            let threshold = i128::from(MIN_CORRESPONDENCE_QUALITY);
-            let discounted = (margin - LIMITED_SEARCH_PENALTY).max(margin.min(threshold));
-            (discounted, 60)
         } else {
-            (margin, 60)
+            (margin - search.allowance(), 60)
         };
         margin.clamp(1, support.min(cap)) as u8
     }
@@ -143,14 +152,20 @@ mod tests {
             };
             evidence.mapq(repeat_search, false)
         };
-        // Margins of 4, 6, 10 and 40 nats are 17, 26, 43 and 173 Phred.
-        assert_eq!(limited(Some(96 * NAT), 80), 17);
-        assert_eq!(limited(Some(94 * NAT), 80), 20);
+        // Margins of 4, 6, 7 and 10 nats are 17, 26, 30 and 43 Phred. One
+        // substitution does not reach the correspondence threshold.
+        assert_eq!(limited(Some(96 * NAT), 80), 7);
+        assert_eq!(limited(Some(94 * NAT), 80), 16);
+        assert_eq!(limited(Some(93 * NAT), 80), 20);
         assert_eq!(limited(Some(90 * NAT), 80), 33);
         assert_eq!(limited(Some(60 * NAT), 80), 60);
         assert_eq!(limited(Some(60 * NAT), 40), 40);
         assert_eq!(limited(None, 80), 20);
         assert_eq!(unresolved.mapq(repeat_search, false), 19);
         assert_eq!(unresolved.mapq(repeat_search, true), 0);
+        for (search, accepted) in [(search, 20), (repeat_search, 30)] {
+            assert!(!search.sufficient(accepted - 1));
+            assert!(search.sufficient(accepted));
+        }
     }
 }
