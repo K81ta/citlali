@@ -1,0 +1,463 @@
+//! Exercise the user-facing workflows without a second FASTQ.
+#[path = "support/bam.rs"]
+mod bam;
+#[path = "support/sequence.rs"]
+mod sequence;
+use std::{fs, io::Read, path::Path, process::Command};
+
+fn command(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_citlali"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn run(root: &Path, args: &[&str]) {
+    let o = command(root, args);
+    assert!(
+        o.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+fn bases(seed: u32, n: usize) -> String {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            char::from(b"ACGT"[(x >> 30) as usize])
+        })
+        .collect()
+}
+fn fq(id: &str, bases: &str) -> String {
+    format!("@{id}\n{bases}\n+\n{}\n", "I".repeat(bases.len()))
+}
+fn gunzip(p: &Path) -> String {
+    let mut s = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(p).unwrap())
+        .read_to_string(&mut s)
+        .unwrap();
+    s
+}
+fn read_bam(p: &Path) -> Vec<noodles_bam::Record> {
+    let mut reader = noodles_bam::io::Reader::new(fs::File::open(p).unwrap());
+    reader.read_header().unwrap();
+    reader
+        .records()
+        .map(Result::unwrap)
+        .inspect(|r| {
+            // SAM: PAIRED, PROPER_PAIR, MUNMAP, MREVERSE, READ1, READ2
+            assert_eq!(r.flags().bits() & 0xeb, 0);
+            assert!(r.mate_reference_sequence_id().is_none());
+            assert!(r.mate_alignment_start().is_none());
+            assert_eq!(r.template_length(), 0);
+            assert!(r
+                .data()
+                .get(&noodles_sam::alignment::record::data::field::Tag::MATE_CIGAR)
+                .is_none());
+        })
+        .collect()
+}
+fn report(root: &Path, dir: &str) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(root.join(dir).join("citlali.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let chr = bases(2873301, 412);
+    let chr2 = bases(98312345, 412);
+    fs::write(
+        root.join("ref.fa"),
+        format!(">chr1\n{chr}\n>chr2\n{chr2}\n"),
+    )
+    .unwrap();
+    run(
+        root,
+        &["prepare", "ref.fa", "-o", "ref", "-m", "512MiB", "-t", "1"],
+    );
+    // Anchor the final base at a CpG to test physical 3′ indexing from a
+    // confirmed adapter, not from the last sequenced base or an absent mate.
+    let start = 24;
+    let end = chr[120..].find("CG").unwrap() + 121;
+    let source = &chr[start..end];
+    let mut dna = fq("unique", source);
+    dna += &fq("split", &format!("{}{}", &chr[190..252], &chr2[20..84]));
+    dna += &fq("unmapped", &"N".repeat(40));
+    fs::write(root.join("dna.fq"), dna).unwrap();
+    run(
+        root,
+        &[
+            "run", "dna", "-r", "ref", "-1", "dna.fq", "-o", "dna", "-m", "512MiB", "-t", "1",
+        ],
+    );
+    let alignments = read_bam(&root.join("dna/alignments.bam"));
+    assert!(alignments.iter().any(|r| r.flags().is_unmapped()));
+    assert!(alignments
+        .iter()
+        .any(|r| r.flags().is_supplementary() && r.name().unwrap() == b"split".as_slice()));
+    assert_eq!(
+        alignments
+            .iter()
+            .filter(|r| !r.flags().is_supplementary())
+            .count(),
+        3
+    );
+
+    let expected: Vec<_> = (start..end).filter(|&i| &chr[i..i + 2] == "CG").collect();
+    assert!(expected.len() >= 3);
+    let mut converted: Vec<_> = source
+        .bytes()
+        .map(|b| if b == b'C' { b'T' } else { b })
+        .collect();
+    // Retain exactly the last CpG as methylated.
+    *converted.last_mut().unwrap() = b'C';
+    const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
+    for mode in ["directional", "pbat", "non-directional"] {
+        let template = if mode == "pbat" {
+            sequence::reverse_complement(&converted)
+        } else {
+            converted.clone()
+        };
+        let read = format!("{}{ADAPTER}", std::str::from_utf8(&template).unwrap());
+        fs::write(
+            root.join("meth.fq"),
+            fq("first", &read) + &fq("copy", &read),
+        )
+        .unwrap();
+        run(
+            root,
+            &[
+                "run",
+                "meth",
+                "-r",
+                "ref",
+                "-1",
+                "meth.fq",
+                "-o",
+                mode,
+                "-d",
+                mode,
+                "--adapter1",
+                ADAPTER,
+                "-e",
+                "bam,coverage,pat",
+                "-t",
+                "1",
+                "-m",
+                "512MiB",
+            ],
+        );
+        let dir = root.join(mode);
+        let reads = read_bam(&dir.join("alignments.bam"));
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|r| !r.flags().is_unmapped()));
+        assert_eq!(reads.iter().filter(|r| r.flags().is_duplicate()).count(), 1);
+        let observed: Vec<_> = gunzip(&dir.join("methylation.cov.gz"))
+            .lines()
+            .map(|line| {
+                let cols: Vec<_> = line.split('\t').collect();
+                (
+                    cols[1].parse::<usize>().unwrap(),
+                    cols[4].parse::<u64>().unwrap(),
+                    cols[5].parse::<u64>().unwrap(),
+                )
+            })
+            .collect();
+        let truth: Vec<_> = expected
+            .iter()
+            .map(|&i| (i + 1, u64::from(i + 1 == end), u64::from(i + 1 != end)))
+            .collect();
+        assert_eq!(observed, truth, "{mode}");
+        let pat = gunzip(&dir.join("methylation.pat.gz"));
+        let pattern = format!("{}C", "T".repeat(expected.len() - 1));
+        assert!(pat.contains(&format!("\t{pattern}\t1")), "{pat}");
+        let summary = report(root, mode);
+        assert_eq!(summary["mapping_summary"]["single_end"], true);
+        assert!(summary["mapping_summary"].get("max_mate_gap").is_none());
+        assert_eq!(
+            summary["mapping_summary"]["fragment_lengths"]["median_bp"],
+            end - start
+        );
+        assert_eq!(
+            summary["mapping_summary"]["fragment_lengths"]["resolved"],
+            2
+        );
+        let html = fs::read_to_string(dir.join("citlali.html")).unwrap();
+        assert!(html.contains("<dt>Reads</dt>") && !html.contains("<h3>R2,"));
+        assert_eq!(
+            summary["execution_summary"]["molecule_summary"]["duplicates"],
+            1
+        );
+        assert!(!summary["execution_summary"]["mbias"]["far_end"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+        let replay = format!("replay-{mode}");
+        run(
+            root,
+            &[
+                "export",
+                &format!("{mode}/mapping.citlali-fragments"),
+                "-r",
+                "ref",
+                "-o",
+                &replay,
+                "-m",
+                "512MiB",
+                "-e",
+                "bam,coverage,pat",
+            ],
+        );
+        for name in ["methylation.cov.gz", "methylation.pat.gz"] {
+            assert_eq!(
+                fs::read(dir.join(name)).unwrap(),
+                fs::read(root.join(&replay).join(name)).unwrap()
+            );
+        }
+        assert_eq!(
+            bam::content(&dir.join("alignments.bam")),
+            bam::content(&root.join(&replay).join("alignments.bam"))
+        );
+        assert_eq!(
+            summary["execution_summary"]["mbias"],
+            report(root, &replay)["execution_summary"]["mbias"]
+        );
+    }
+    // Replay with an override uses the saved layout; the missing mate cannot
+    // restore a base or receive an implicit second end mask.
+    let artifact = "non-directional/mapping.citlali-fragments";
+    run(
+        root,
+        &[
+            "export",
+            artifact,
+            "-r",
+            "ref",
+            "-o",
+            "recount",
+            "--ignore-3p",
+            "1",
+            "-e",
+            "coverage,pat",
+            "-m",
+            "512MiB",
+        ],
+    );
+    run(
+        root,
+        &[
+            "run",
+            "meth",
+            "-d",
+            "non-directional",
+            "-r",
+            "ref",
+            "-1",
+            "meth.fq",
+            "-o",
+            "direct-ignore",
+            "--adapter1",
+            ADAPTER,
+            "--ignore-3p",
+            "1",
+            "-e",
+            "coverage,pat",
+            "-m",
+            "512MiB",
+            "-t",
+            "2",
+        ],
+    );
+    for name in ["methylation.cov.gz", "methylation.pat.gz"] {
+        assert_eq!(
+            fs::read(root.join("recount").join(name)).unwrap(),
+            fs::read(root.join("direct-ignore").join(name)).unwrap()
+        );
+    }
+    assert_eq!(
+        gunzip(&root.join("recount/methylation.cov.gz"))
+            .lines()
+            .count(),
+        expected.len() - 1
+    );
+    // Replaying fixed-end libraries independently counts both observed molecules.
+    run(
+        root,
+        &[
+            "export",
+            artifact,
+            "-r",
+            "ref",
+            "-o",
+            "independent",
+            "-e",
+            "bam,coverage,pat",
+            "--no-dedup",
+            "-m",
+            "512MiB",
+        ],
+    );
+    assert!(read_bam(&root.join("independent/alignments.bam"))
+        .iter()
+        .all(|r| !r.flags().is_duplicate()));
+    for line in gunzip(&root.join("independent/methylation.cov.gz")).lines() {
+        let count: u64 = line
+            .split('\t')
+            .skip(4)
+            .map(|n| n.parse::<u64>().unwrap())
+            .sum();
+        assert_eq!(count, 2);
+    }
+    assert!(gunzip(&root.join("independent/methylation.pat.gz"))
+        .contains(&format!("\t{}C\t2", "T".repeat(expected.len() - 1))));
+    for emit in ["bam", "coverage"] {
+        let o = command(
+            root,
+            &[
+                "export", artifact, "-r", "ref", "-o", "invalid", "--ignore", "1,1", "-e", emit,
+                "-m", "512MiB",
+            ],
+        );
+        assert!(
+            !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--ignore: R1,R2")
+        );
+        assert!(!root.join("invalid").exists());
+    }
+    // Compare measured settings against independent native runs on the exact prefix.
+    let prefix = fq(
+        "first",
+        &format!("{}{ADAPTER}", std::str::from_utf8(&converted).unwrap()),
+    );
+    fs::write(root.join("prefix.fq"), &prefix).unwrap();
+    fs::write(root.join("meth.fq"), prefix + "invalid trailing record\n").unwrap();
+    fs::write(
+        root.join("cases.tsv"),
+        "name\ttrim\tignore\ttrim-3p\tignore-3p\nasymmetric\t1\t2\t3\t1\n",
+    )
+    .unwrap();
+    run(
+        root,
+        &[
+            "calibrate",
+            "meth",
+            "-r",
+            "ref",
+            "-1",
+            "meth.fq",
+            "-d",
+            "directional",
+            "--adapter1",
+            ADAPTER,
+            "--pairs",
+            "1",
+            "--cases",
+            "cases.tsv",
+            "--trim-range",
+            "0:1:1",
+            "--ignore-range",
+            "0:1:1",
+            "-t",
+            "2",
+            "-m",
+            "512MiB",
+            "-o",
+            "cal",
+        ],
+    );
+    let sweep = fs::read_to_string(root.join("cal/calibrate-sweep.tsv")).unwrap();
+    assert_eq!(sweep.lines().count(), 1 + 2 * 2 * 2);
+    assert!(sweep.contains("r1-3p") && !sweep.contains("r2-"));
+    let rows = fs::read_to_string(root.join("cal/calibrate.tsv")).unwrap();
+    let zero: Vec<_> = rows.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(
+        (zero[12], zero[13].parse::<usize>().unwrap()),
+        ("1", expected.len() - 1)
+    );
+    for line in rows.lines().skip(1) {
+        let args: Vec<String> =
+            serde_json::from_str(line.split('\t').next_back().unwrap()).unwrap();
+        assert!(!args.iter().any(|v| v == "-2" || v.contains(',')));
+        let cols: Vec<_> = line.split('\t').collect();
+        let output = format!("condition-{}", cols[0]);
+        let mut args: Vec<_> = args
+            .iter()
+            .skip(1)
+            .map(|v| match v.as_str() {
+                "REF" => "ref",
+                "R1" => "prefix.fq",
+                "OUT" => &output,
+                arg => arg,
+            })
+            .collect();
+        args.extend([
+            "-e",
+            "coverage",
+            "--no-fragments",
+            "-t",
+            "1",
+            "-m",
+            "320MiB",
+        ]);
+        run(root, &args);
+        let native = report(root, &output);
+        let cg = &native["execution_summary"]["methylation_details"]["context_calls"]["cg"];
+        for (col, key) in [
+            (12, "methylated"),
+            (13, "unmethylated"),
+            (14, "no_call"),
+            (15, "callable_sites"),
+        ] {
+            assert_eq!(cg[key].as_u64().unwrap(), cols[col].parse::<u64>().unwrap());
+        }
+    }
+    let cycles = fs::read_to_string(root.join("cal/calibrate-cycles.tsv")).unwrap();
+    assert!(cycles
+        .lines()
+        .any(|l| l.starts_with("0\tR1\tread-through-3p\t1\t1\t0\t")));
+    assert!(!cycles.contains("\tR2\t"));
+}
+
+#[test]
+fn reject_absent_mate_in_flags_and_candidate_tables() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("cases.tsv"),
+        "name\ttrim\tignore\ttrim-3p\tignore-3p\nbad\t\t2,2\t\t\n",
+    )
+    .unwrap();
+    for (cmd, flags, reason) in [
+        ("run", vec!["--adapter2", "none"], "--r2"),
+        ("run", vec!["--max-mate-gap", "5000"], "--r2"),
+        ("run", vec!["--trim", "0,0"], "R1,R2"),
+        ("run", vec!["--ignore-3p", "3,0"], "R1,R2"),
+        ("calibrate", vec!["--ends", "r2-3p"], "R2"),
+        ("calibrate", vec!["--cases", "cases.tsv"], "cases.tsv:2"),
+    ] {
+        let mut args = vec![
+            cmd,
+            "meth",
+            "-r",
+            "ref",
+            "-1",
+            "reads.fq",
+            "-d",
+            "directional",
+            "-o",
+            "out",
+        ];
+        args.extend(flags);
+        let out = command(root, &args);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!root.join("out").exists());
+    }
+}

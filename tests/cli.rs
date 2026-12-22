@@ -201,9 +201,6 @@ fn usage_errors_use_stderr_and_exit_two() {
         vec!["export"],
         vec!["ref", "prepare"],
         vec!["debug"],
-        vec!["run", "dna", "--ref", "ref", "--r1", "r1.fq", "-o", "out"],
-        vec!["run", "dna", "-r", "ref", "--r1", "r1.fq", "--out", "out"],
-        vec!["run", "dna", "-r", "ref", "--r1", "r1.fq", "-o", "out"],
         vec![
             "run",
             "dna",

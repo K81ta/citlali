@@ -8,7 +8,7 @@ use crate::workflow::calibrate::{self, Axis, Request, SweepRange};
 #[derive(Debug, Subcommand)]
 pub enum CalibrateCommand {
     #[command(
-        about = "Compare trim and ignore lengths on the first pairs of a methylation library"
+        about = "Compare trim and ignore lengths on the first fragments of a methylation library"
     )]
     Meth(MethCalibration),
 }
@@ -23,16 +23,15 @@ pub struct MethCalibration {
         long,
         default_value = "1024",
         value_name = "N",
-        help = "Number of read pairs to use, from the start of the FASTQs"
+        help = "Number of fragments (pairs or single reads) from the start of the input"
     )]
     pairs: NonZeroU64,
     #[arg(
         long,
         value_enum,
         value_delimiter = ',',
-        default_value = "r1-5p,r2-5p,r1-3p,r2-3p",
         value_name = "END,...",
-        help = "Read ends to test, one at a time"
+        help = "Read ends to test one at a time (default: all ends present)"
     )]
     ends: Vec<Axis>,
     #[arg(
@@ -61,10 +60,40 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     let CalibrateCommand::Meth(args) = command;
     let m = args.mapping;
     let output = m.output.clone();
-    let [a, b] = m.primer_length.0;
-    let [c, d] = m.primer_length_3p.0;
-    let [e, f] = args.meth.mbias_length.0;
-    let [g, h] = args.meth.mbias_length_3p.0;
+    let paired = m.r2.is_some();
+    let allowed = [Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three]
+        .into_iter()
+        .filter(|axis| paired || matches!(axis, Axis::R1Five | Axis::R1Three))
+        .collect::<Vec<_>>();
+    let ends = if args.ends.is_empty() {
+        allowed
+    } else if args.ends.iter().all(|e| allowed.contains(e)) {
+        args.ends
+    } else {
+        return Err("--ends: R2 requires paired input (-2)".into());
+    };
+    let [a, b] = m
+        .primer_length
+        .for_input(paired)
+        .map_err(|e| format!("--trim: {e}"))?
+        .0;
+    let [c, d] = m
+        .primer_length_3p
+        .for_input(paired)
+        .map_err(|e| format!("--trim-3p: {e}"))?
+        .0;
+    let [e, f] = args
+        .meth
+        .mbias_length
+        .for_input(paired)
+        .map_err(|e| format!("--ignore: {e}"))?
+        .0;
+    let [g, h] = args
+        .meth
+        .mbias_length_3p
+        .for_input(paired)
+        .map_err(|e| format!("--ignore-3p: {e}"))?
+        .0;
     calibrate::execute(Request {
         reference: m.reference,
         r1: m.r1,
@@ -79,7 +108,7 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         trim: [a, b, c, d],
         ignore: [e, f, g, h],
         pairs: args.pairs.get(),
-        ends: args.ends,
+        ends,
         trim_range: args.trim_range,
         ignore_range: args.ignore_range,
         cases: args.cases,

@@ -421,25 +421,29 @@ pub(crate) fn is_iupac_dna(base: u8) -> bool {
     )
 }
 
-/// Snapshot exactly the requested logical prefix; never parse the following pair.
-/// Replays use this scratch pair rather than reopening or inflating the source.
-pub(crate) fn paired_prefix(
+/// Snapshot only the requested fragments, preserving the input layout for replays.
+pub(crate) fn fastq_prefix(
     source: InputSource,
-    paths: [&std::path::Path; 2],
+    destination: &InputSource,
     pairs: u64,
     record_budget: usize,
 ) -> Result<(u64, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
     use std::io::{BufWriter, Write};
     let mut identity = Sha256::new();
-    identity.update(b"citlali-paired-prefix\0");
+    identity.update(if source.has_r2() {
+        b"citlali-paired-prefix\0".as_slice()
+    } else {
+        b"citlali-single-prefix\0"
+    });
     let mut reader = SourceReader::open(source).map_err(|e| e.to_string())?;
     let create = |p| {
         File::create(p)
             .map(BufWriter::new)
             .map_err(|e| e.to_string())
     };
-    let mut out = [create(paths[0])?, create(paths[1])?];
+    let mut r1 = create(&destination.r1)?;
+    let mut r2 = destination.r2.as_ref().map(create).transpose()?;
     let mut actual = 0;
     while actual < pairs
         && reader
@@ -452,7 +456,10 @@ pub(crate) fn paired_prefix(
                 identity.update((field.len() as u64).to_le_bytes());
                 identity.update(field);
             }
-            let file = &mut out[role.index()];
+            let file = match role {
+                ReadRole::R1 => &mut r1,
+                ReadRole::R2 => r2.as_mut().expect("prefix layout matches input"),
+            };
             for part in [
                 raw.header,
                 b"\n",
@@ -466,7 +473,7 @@ pub(crate) fn paired_prefix(
         }
         actual += 1;
     }
-    for w in &mut out {
+    for w in std::iter::once(&mut r1).chain(r2.as_mut()) {
         w.flush().map_err(|e| e.to_string())?;
     }
     Ok((actual, identity.finalize().into()))

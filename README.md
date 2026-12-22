@@ -1,6 +1,6 @@
 # CITLALI
 
-CITLALI maps untrimmed paired-end DNA and methylation reads to a linear reference. It places R1 and R2 as observations of one fragment, so overlapping mates and PCR copies need not count as separate molecules at a CpG.
+CITLALI maps untrimmed single-end and paired-end DNA and methylation reads to a linear reference. With paired input, it places R1 and R2 as observations of one fragment, so overlapping mates and PCR copies need not count as separate molecules at a CpG.
 
 CITLALI is under active development.
 

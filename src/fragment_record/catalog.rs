@@ -69,6 +69,10 @@ pub struct AdapterCandidateSummary {
 }
 
 impl SourceCatalogEntry {
+    pub(crate) fn is_paired(&self) -> bool {
+        self.roles.contains(&EvidenceRole::R2)
+    }
+
     pub fn from_identified_source(
         source: &IdentifiedInputSource,
         end_intervals: FragmentEndIntervals,

@@ -6,6 +6,8 @@ These limits affect how to interpret a finished run.
 
 CITLALI identifies PCR copies by their fragment ends, orientation and conversion strand. It does not use unique molecular identifiers (UMIs). Two different molecules with the same ends on the same strand are therefore merged and counted once. This matters most at very high depth and in fixed-end libraries such as RRBS or targeted amplicons. On these libraries, `--no-dedup` avoids collapsing independent fragments, at the cost of counting true PCR copies too. Molecules from opposite converted strands stay separate. See [duplicate marking](bam.md#duplicate-marking).
 
+Single-end reads have only one sequenced 5′ end for coordinate deduplication. Without read-through into a recognizable adapter, the opposite physical end and insert length are unknown.
+
 ## Mates far apart are not placed as one pair
 
 When the unsequenced gap between two mates exceeds `--max-mate-gap` (default: 1,000 bp) on the reference, CITLALI does not place them as one contiguous fragment. It can still map each mate, but as separate genomic sources of a split fragment and without the proper-pair flag. Raise the limit for a long-insert library; this also allows more distant, same-contig hits to compete as one source. Mates on different contigs cannot form a proper pair regardless of the limit.
@@ -20,4 +22,4 @@ In a chimeric fragment, inserted bases can look like unconverted genomic cytosin
 
 ## Outside the current scope
 
-CITLALI takes paired-end reads only. It does not call variants, and it does not support TAPS or other chemistries that convert methylated cytosines.
+CITLALI does not call variants, and it does not support TAPS or other chemistries that convert methylated cytosines.

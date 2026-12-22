@@ -24,6 +24,8 @@ pub struct WorkflowSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MappingReport {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub single_end: bool,
     pub citlali_version: String,
     pub methylation_directionality: Option<&'static str>,
     pub reference_identity: String,
@@ -38,7 +40,8 @@ pub struct MappingReport {
     pub fragment_lengths: FragmentLengthReport,
     pub end_intervals: FragmentEndIntervals,
     pub molecule_grouping: MoleculeGroupingPolicy,
-    pub max_mate_gap: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mate_gap: Option<u64>,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
 }
@@ -212,6 +215,7 @@ mod tests {
         let report = WorkflowSummary {
             mode: "dna",
             mapping_summary: MappingReport {
+                single_end: false,
                 citlali_version: "test".into(),
                 methylation_directionality: None,
                 reference_identity: "<script>alert('x')</script>".into(),
@@ -225,7 +229,7 @@ mod tests {
                 fragment_lengths: FragmentLengthReport::default(),
                 end_intervals: FragmentEndIntervals::default(),
                 molecule_grouping: MoleculeGroupingPolicy::Coordinate,
-                max_mate_gap: 1000,
+                max_mate_gap: Some(1000),
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
                     sample_id: 0,

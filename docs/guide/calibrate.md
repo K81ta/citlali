@@ -1,6 +1,6 @@
 # Compare methylation end settings
 
-Use `citlali calibrate meth` before mapping a large library when choosing how much of each read end to exclude. It runs the same mapper and molecule-level CpG caller as `run meth` on the same prefix of the paired FASTQs. It measures alternatives; it does not choose or apply a setting. Use the prepared reference and FASTQs from [your WGBS workflow](../get-started.md) and the **same direction as your production run** (for example `pbat` if your library retains CTOT/CTOB).
+Use `citlali calibrate meth` before mapping a large library when choosing how much of each read end to exclude. It runs the same mapper and molecule-level CpG caller as `run meth` on the same prefix of the input FASTQ(s). It measures alternatives; it does not choose or apply a setting. Use the prepared reference and FASTQs from [your WGBS workflow](../get-started.md) and the **same direction as your production run** (for example `pbat` if your library retains CTOT/CTOB).
 
 ```bash
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
@@ -8,7 +8,9 @@ citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz 
 
 The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The settings work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of a read, and 3′ lengths count back from its last base before any adapter. Once the fragment length is known, the other mate is excluded at the same positions.
 
-The original input is read through at most the first 1,024 pairs, in order. Increase `--pairs` for more observations, including at rare read-through ends, or reduce it for a shorter run. The per-position counts show exactly what each input prefix contributed. To focus on R2 3′ while leaving the other ends fixed:
+For single-end input, omit `-2`. Only R1 5′ and R1 3′ are swept (31 placements and 511 quantifications with the defaults). Use one length per option, including in a case file. An adapter-supported far end is profiled separately from the ordinary read end.
+
+The original input is read through at most the first 1,024 fragments (single reads or pairs), in order. Increase `--pairs` for more observations, including at rare read-through ends, or reduce it for a shorter run. The per-position counts show exactly what each input prefix contributed. To focus on R2 3′ while leaving the other ends fixed:
 
 ```bash
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-3p --trim-range 0:12:1 --ignore-range 0:15:1 --pairs 25000 -o results/sample-calibrate-r2-3p

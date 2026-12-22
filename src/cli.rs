@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::fragment_record::AnalysisMode;
+use crate::fragment_record::{AnalysisMode, EndLengthArg};
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
@@ -71,7 +71,7 @@ pub enum TopLevelCommand {
     #[command(about = "Prepare a reference FASTA for mapping")]
     Prepare(PrepareArgs),
     #[command(
-        about = "Map paired-end reads and write the results",
+        about = "Map single-end or paired-end reads and write the results",
         disable_help_subcommand = true
     )]
     Run {
@@ -79,7 +79,7 @@ pub enum TopLevelCommand {
         command: Box<RunCommand>,
     },
     #[command(
-        about = "Compare trim and ignore lengths on the first read pairs",
+        about = "Compare trim and ignore lengths on the first input fragments",
         disable_help_subcommand = true
     )]
     Calibrate {
@@ -142,14 +142,14 @@ pub enum PrepareIndex {
 #[derive(Debug, Subcommand)]
 pub enum RunCommand {
     #[command(
-        about = "Map paired-end DNA reads",
+        about = "Map DNA reads",
         mut_arg("emit", |arg| {
             arg.value_parser(PossibleValuesParser::new(["bam"]).map(|_| Emit::Bam))
                 .help("Outputs to write. DNA libraries have only bam, the default")
         })
     )]
     Dna(RunArgs),
-    #[command(about = "Map paired-end methylation reads and count CpG methylation")]
+    #[command(about = "Map methylation reads and count CpG methylation")]
     Meth(MethRunArgs),
 }
 
@@ -211,9 +211,9 @@ pub struct MappingArgs {
         short = '2',
         long,
         value_name = "FASTQ",
-        help = "R2 reads (plain or gzip FASTQ)"
+        help = "R2 reads (plain or gzip FASTQ); omit for single-end input"
     )]
-    pub r2: PathBuf,
+    pub r2: Option<PathBuf>,
     #[arg(
         display_order = 3,
         short = 'o',
@@ -230,6 +230,7 @@ pub struct MappingArgs {
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
+        requires = "r2",
         value_name = "SEQUENCE",
         help = "R2 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
     )]
@@ -260,19 +261,19 @@ pub struct MappingArgs {
         display_order = 5,
         long = "trim",
         value_name = "BP",
-        default_value_t = EndLengths::default(),
+        default_value = "0",
         help = TRIM_HELP
     )]
-    pub primer_length: EndLengths,
+    pub primer_length: EndLengthArg,
     #[arg(
         display_order = 6,
         long = "trim-3p",
         value_name = "BP",
-        default_value_t = EndLengths::default(),
+        default_value = "0",
         help = TRIM_3P_HELP
     )]
-    pub primer_length_3p: EndLengths,
-    #[arg(long, value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+    pub primer_length_3p: EndLengthArg,
+    #[arg(long, requires = "r2", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
         help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
     pub max_mate_gap: u64,
 }
@@ -302,18 +303,18 @@ pub struct MethSettings {
         display_order = 7,
         long = "ignore",
         value_name = "BP",
-        default_value_t = EndLengths::default(),
+        default_value = "0",
         help = IGNORE_HELP
     )]
-    pub mbias_length: EndLengths,
+    pub mbias_length: EndLengthArg,
     #[arg(
         display_order = 8,
         long = "ignore-3p",
         value_name = "BP",
-        default_value_t = EndLengths::default(),
+        default_value = "0",
         help = "The same at the end (3′ end) of each read, after --trim-3p"
     )]
-    pub mbias_length_3p: EndLengths,
+    pub mbias_length_3p: EndLengthArg,
 }
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
@@ -323,13 +324,13 @@ pub struct ExportArgs {
         value_name = "BP",
         help = "Override the saved 5′ methylation ignore length: one value or R1,R2"
     )]
-    pub ignore: Option<EndLengths>,
+    pub ignore: Option<EndLengthArg>,
     #[arg(
         long = "ignore-3p",
         value_name = "BP",
         help = "Override the saved 3′ methylation ignore length: one value or R1,R2"
     )]
-    pub ignore_3p: Option<EndLengths>,
+    pub ignore_3p: Option<EndLengthArg>,
     #[command(flatten)]
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
@@ -502,7 +503,12 @@ fn dispatch_run(command: RunCommand) -> Result<(), String> {
         RunCommand::Meth(args) => AnalysisRunRequest::try_from(args)?,
     };
     status(format_args!(
-        "mapping paired reads into {}",
+        "mapping {} reads into {}",
+        if request.r2.is_some() {
+            "paired"
+        } else {
+            "single-end"
+        },
         request.output.display()
     ))?;
     let output = request.output.clone();
@@ -514,13 +520,20 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
     type Error = String;
 
     fn try_from(args: MethRunArgs) -> Result<Self, Self::Error> {
+        let paired = args.common.input.r2.is_some();
         let mode = args.settings.directionality.mode();
         let outputs = args.common.emit.request(!args.no_mbias)?;
         analysis_request(
             args.common,
             mode,
-            args.settings.mbias_length,
-            args.settings.mbias_length_3p,
+            args.settings
+                .mbias_length
+                .for_input(paired)
+                .map_err(|e| format!("--ignore: {e}"))?,
+            args.settings
+                .mbias_length_3p
+                .for_input(paired)
+                .map_err(|e| format!("--ignore-3p: {e}"))?,
             outputs,
         )
     }
@@ -563,6 +576,7 @@ fn analysis_request(
     outputs: OutputRequest,
 ) -> Result<AnalysisRunRequest, String> {
     let bam = bam_options(outputs.emit, args.platform, None)?;
+    let paired = args.input.r2.is_some();
     Ok(AnalysisRunRequest {
         mode,
         reference: args.input.reference,
@@ -577,9 +591,17 @@ fn analysis_request(
         threads: args.input.threads,
         memory_bytes: args.input.memory,
         temp_dir: args.input.temp_dir,
-        primer_length: args.input.primer_length,
+        primer_length: args
+            .input
+            .primer_length
+            .for_input(paired)
+            .map_err(|e| format!("--trim: {e}"))?,
         mbias_length,
-        primer_length_3p: args.input.primer_length_3p,
+        primer_length_3p: args
+            .input
+            .primer_length_3p
+            .for_input(paired)
+            .map_err(|e| format!("--trim-3p: {e}"))?,
         max_mate_gap: args.input.max_mate_gap,
         mbias_length_3p,
         save_fragments: !args.no_fragments,

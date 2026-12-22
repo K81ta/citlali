@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 default-run = "citlali"
-description = "CITLALI: fragment-based alignment and methylation analysis for paired-end reads"
+description = "CITLALI: fragment-based alignment and methylation analysis for single-end and paired-end reads"
 license = "MIT"
 repository = "https://github.com/K81ta/citlali"
 

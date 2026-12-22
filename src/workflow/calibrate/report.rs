@@ -16,6 +16,7 @@ const AXES: [&str; 4] = ["R1 5′", "R2 5′", "R1 3′", "R2 3′"];
 const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 
 pub(super) struct Report {
+    pub paired: bool,
     pub reference: String,
     pub requested_pairs: u64,
     pub actual_pairs: u64,
@@ -25,6 +26,36 @@ pub(super) struct Report {
     pub sweep: Vec<SweepPoint>,
     pub placements: Vec<PlacementRow>,
     pub comparisons: Vec<Comparison>,
+}
+impl Report {
+    fn units(&self) -> &'static str {
+        if self.paired {
+            "pairs"
+        } else {
+            "reads"
+        }
+    }
+    fn end_labels(&self, v: [u32; 4]) -> String {
+        if self.paired {
+            format!("{},{} / {},{}", v[0], v[1], v[2], v[3])
+        } else {
+            format!("{} / {}", v[0], v[2])
+        }
+    }
+    fn placement_label(&self, v: [u32; 4]) -> String {
+        if self.paired {
+            format!("5′ {},{} / 3′ {},{}", v[0], v[1], v[2], v[3])
+        } else {
+            format!("5′ {} / 3′ {}", v[0], v[2])
+        }
+    }
+    fn unit_header(&self, paired_header: &str) -> String {
+        if self.paired {
+            paired_header.to_owned()
+        } else {
+            paired_header.replace("pairs", "reads")
+        }
+    }
 }
 pub(super) struct ConditionRow {
     pub setting: Condition,
@@ -69,9 +100,9 @@ fn table(
 fn text_json<T: serde::Serialize + ?Sized>(s: &T) -> String {
     serde_json::to_string(s).expect("calibration report fields are strings and integers")
 }
-fn arguments(common: &[String], condition: &Condition) -> Vec<String> {
+fn arguments(common: &[String], condition: &Condition, paired: bool) -> Vec<String> {
     let mut args = common.to_vec();
-    args.extend(condition.native_args());
+    args.extend(condition.native_args(paired));
     args
 }
 fn end_values(k: [u32; 4]) -> String {
@@ -86,12 +117,30 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         for (key, value) in [
             ("citlali_version", text_json(env!("CARGO_PKG_VERSION"))),
             ("reference_id", text_json(&r.reference)),
-            ("prefix_requested_pairs", r.requested_pairs.to_string()),
-            ("prefix_observed_pairs", r.actual_pairs.to_string()),
+            (
+                if r.paired {
+                    "prefix_requested_pairs"
+                } else {
+                    "prefix_requested_reads"
+                },
+                r.requested_pairs.to_string(),
+            ),
+            (
+                if r.paired {
+                    "prefix_observed_pairs"
+                } else {
+                    "prefix_observed_reads"
+                },
+                r.actual_pairs.to_string(),
+            ),
             ("prefix_id", text_json(&prefix_id)),
             (
                 "input_selection",
-                text_json("first consecutive paired FASTQ records"),
+                text_json(if r.paired {
+                    "first consecutive paired FASTQ records"
+                } else {
+                    "first consecutive single-end FASTQ records"
+                }),
             ),
             ("unique_placements", r.placements.len().to_string()),
             ("unique_conditions", r.conditions.len().to_string()),
@@ -100,10 +149,10 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         }
         Ok(())
     })?;
-    table(root,"calibrate.tsv","condition\tplacement\tnames_json\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tignore_r1_5p\tignore_r2_5p\tignore_r1_3p\tignore_r2_3p\tmapped_pairs\tcpg_m\tcpg_u\tcpg_no_call\tcpg_sites\trun_argv_json",|w|{
+    table(root,"calibrate.tsv",&r.unit_header("condition\tplacement\tnames_json\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tignore_r1_5p\tignore_r2_5p\tignore_r1_3p\tignore_r2_3p\tmapped_pairs\tcpg_m\tcpg_u\tcpg_no_call\tcpg_sites\trun_argv_json"),|w|{
         for (id,c) in r.conditions.iter().enumerate(){
             let n=&c.counts;
-            writeln!(w,"{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",c.placement,text_json(&c.names),end_values(c.setting.trim),end_values(c.setting.ignore),r.placements[c.placement].diagnostics.mapped,n.methylated,n.unmethylated,n.no_calls,n.sites,text_json(&arguments(&r.argv,&c.setting)))?;
+            writeln!(w,"{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",c.placement,text_json(&c.names),end_values(c.setting.trim),end_values(c.setting.ignore),r.placements[c.placement].diagnostics.mapped,n.methylated,n.unmethylated,n.no_calls,n.sites,text_json(&arguments(&r.argv,&c.setting,r.paired)))?;
         }
         Ok(())
     })?;
@@ -122,7 +171,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             Ok(())
         },
     )?;
-    table(root,"calibrate-placements.tsv","placement\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tpairs\tmapped\tunmapped\tno_template_reads",|w|{
+    table(root,"calibrate-placements.tsv",&r.unit_header("placement\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tpairs\tmapped\tunmapped\tno_template_reads"),|w|{
         for (i,p) in r.placements.iter().enumerate(){let d=&p.diagnostics;writeln!(w,"{i}\t{}\t{}\t{}\t{}\t{}",end_values(p.trim),d.pairs,d.mapped,d.unmapped,d.no_template_reads)?;}
         Ok(())
     })?;
@@ -153,7 +202,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         },
     )?;
     let core="from_condition\tto_condition\taxis\talong\tkind\tdelta_m\tdelta_u\tdelta_no_call\tdelta_sites\tgained_pairs\tlost_pairs\tmoved_pairs\tsame_anchor\tmixed_anchor\tunresolved\ttopology_changed\tboundary_changed_r1\tboundary_changed_r2\tmatched_groups\tleft_unmatched_groups\tright_unmatched_groups";
-    let mut header = core.to_owned();
+    let mut header = r.unit_header(core);
     for a in ["m", "u", "n"] {
         for b in ["m", "u", "n"] {
             write!(header, "\t{a}_to_{b}").unwrap();
@@ -240,7 +289,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         .iter()
         .position(|p| p.trim == [0; 4])
         .unwrap_or(0);
-    let diag = figures::diagnostic(&r.placements[default]);
+    let diag = figures::diagnostic(&r.placements[default], r.paired);
     let compare = figures::comparison(r);
     fs::write(root.join("calibrate-diagnostic.svg"), &diag)?;
     fs::write(root.join("calibrate-comparison.svg"), &compare)?;
@@ -270,23 +319,23 @@ fn write_html(
     comparison: &str,
 ) -> std::io::Result<()> {
     let mut w = file(root, "calibrate.html")?;
+    let units = r.units();
+    let unit = if r.paired { "pair" } else { "read" };
     w.write_all(include_bytes!("report/head.html"))?;
-    writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} paired FASTQ records ({} requested) · {} distinct placements · {} quantified settings.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,r.requested_pairs,r.placements.len(),r.conditions.len())?;
+    writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} {} FASTQ records ({} requested) · {} distinct placements · {} quantified settings.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,if r.paired {"paired"} else {"single-end"},r.requested_pairs,r.placements.len(),r.conditions.len())?;
     writeln!(
         w,
-        "<p>Paired FASTQ prefix identifier: <code>{}</code></p>",
+        "<p>{} FASTQ prefix identifier: <code>{}</code></p>",
+        if r.paired { "Paired" } else { "Single-end" },
         crate::runtime::digest::hex_lower(&r.prefix_id)
     )?;
-    write!(w,"<h2>End profiles before additional ignore</h2><p>Choose two placements to compare. Values come from the same input pairs. The two profiles can include different mapped fragments.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;
+    write!(w,"<h2>End profiles before additional ignore</h2><p>Choose two placements to compare. Values come from the same input {units}. The two profiles can include different mapped fragments.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;
     for (i, p) in r.placements.iter().enumerate() {
         write!(
             w,
-            "<option value=\"{i}\" {}>P{i}: 5′ {},{} / 3′ {},{}</option>",
+            "<option value=\"{i}\" {}>P{i}: {}</option>",
             if i == default { "selected" } else { "" },
-            p.trim[0],
-            p.trim[1],
-            p.trim[2],
-            p.trim[3]
+            r.placement_label(p.trim)
         )?;
     }
     write!(
@@ -296,8 +345,8 @@ fn write_html(
     for (i, p) in r.placements.iter().enumerate() {
         write!(
             w,
-            "<option value=\"{i}\">P{i}: 5′ {},{} / 3′ {},{}</option>",
-            p.trim[0], p.trim[1], p.trim[2], p.trim[3]
+            "<option value=\"{i}\">P{i}: {}</option>",
+            r.placement_label(p.trim)
         )?;
     }
     writeln!(w,"</select></label><button type=\"button\" id=\"save\">Save A as SVG</button></div><div id=\"charts\"><div id=\"chart-a\">{diag}</div><div id=\"chart-b\" hidden></div></div>")?;
@@ -308,14 +357,13 @@ fn write_html(
             writeln!(
                 w,
                 "<template id=\"plot-{i}\">{}</template>",
-                figures::diagnostic(p)
+                figures::diagnostic(p, r.paired)
             )?;
         }
     }
-    writeln!(w,"<h2>Placement and quantification</h2>{comparison}<h3>Measured settings</h3><p>Counts are molecule–CpG calls after grouping. Sites count distinct callable CpGs. A blank percentage means M+U = 0.</p><label>Filter by case, ID or setting <input id=\"filter\" type=\"search\"></label><div class=\"scroll\"><table id=\"settings\"><thead><tr><th>Setting</th><th>Names</th><th>Placement</th><th>Trim 5′/3′</th><th>Ignore 5′/3′</th><th>Mapped pairs</th><th>M</th><th>U</th><th>NoCall</th><th>CpG sites</th><th>M (%)</th><th>Production arguments (JSON argv)</th></tr></thead><tbody>")?;
+    writeln!(w,"<h2>Placement and quantification</h2>{comparison}<h3>Measured settings</h3><p>Counts are molecule–CpG calls after grouping. Sites count distinct callable CpGs. A blank percentage means M+U = 0.</p><label>Filter by case, ID or setting <input id=\"filter\" type=\"search\"></label><div class=\"scroll\"><table id=\"settings\"><thead><tr><th>Setting</th><th>Names</th><th>Placement</th><th>Trim 5′/3′</th><th>Ignore 5′/3′</th><th>Mapped {units}</th><th>M</th><th>U</th><th>NoCall</th><th>CpG sites</th><th>M (%)</th><th>Production arguments (JSON argv)</th></tr></thead><tbody>")?;
     for (i, c) in r.conditions.iter().enumerate() {
         let n = &c.counts;
-        let display = |v: [u32; 4]| format!("{},{} / {},{}", v[0], v[1], v[2], v[3]);
         writeln!(
             w,
             "{}",
@@ -323,20 +371,27 @@ fn write_html(
                 format!("C{i}"),
                 c.names.join("; "),
                 format!("P{}", c.placement),
-                display(c.setting.trim),
-                display(c.setting.ignore),
+                r.end_labels(c.setting.trim),
+                r.end_labels(c.setting.ignore),
                 r.placements[c.placement].diagnostics.mapped.to_string(),
                 n.methylated.to_string(),
                 n.unmethylated.to_string(),
                 n.no_calls.to_string(),
                 n.sites.to_string(),
                 percent(n.methylated, n.methylated + n.unmethylated),
-                text_json(&arguments(&r.argv, &c.setting))
+                text_json(&arguments(&r.argv, &c.setting, r.paired))
             ])
         )?;
     }
     w.write_all(b"</tbody></table></div>")?;
-    w.write_all(include_bytes!("report/details.html"))?;
+    w.write_all(
+        include_str!("report/details.html")
+            .replace(
+                "<!-- R2 option -->",
+                if r.paired { "<option>R2</option>" } else { "" },
+            )
+            .as_bytes(),
+    )?;
     for (i, p) in r.placements.iter().enumerate() {
         let d = &p.diagnostics;
         // Compact numeric arrays are decoded only for the currently selected placement.
@@ -382,7 +437,7 @@ fn write_html(
         }
         writeln!(w, "</tbody></table></template>")?;
     }
-    w.write_all("<h3>Matched-input comparisons</h3><p>For each measured comparison: pair placement changes; molecule calls at matching group/locus identities; unmatched and partial groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>.</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained pairs</th><th>Lost pairs</th><th>Moved pairs</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>".as_bytes())?;
+    write!(w,"<h3>Matched-input comparisons</h3><p>For each measured comparison: {unit} placement changes; molecule calls at matching group/locus identities; unmatched and partial groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>.</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
     for c in &r.comparisons {
         let p = c.placement.as_ref();
         let d = &c.molecular;
@@ -481,6 +536,7 @@ mod tests {
             },
         };
         let r = Report {
+            paired: true,
             reference: "ref&test".into(),
             requested_pairs: 4,
             actual_pairs: 3,
