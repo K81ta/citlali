@@ -40,6 +40,7 @@ pub(crate) struct Request {
     pub output: PathBuf,
     pub temp_dir: Option<PathBuf>,
     pub mode: AnalysisMode,
+    pub max_mate_gap: u64,
     pub adapters: [Option<String>; 2],
     pub threads: Option<usize>,
     pub memory: Option<u64>,
@@ -80,6 +81,10 @@ fn native_args(request: &Request) -> Vec<String> {
             argv.extend([flag.to_owned(), v.clone()]);
         }
     }
+    argv.extend([
+        "--max-mate-gap".to_owned(),
+        request.max_mate_gap.to_string(),
+    ]);
     argv
 }
 
@@ -158,6 +163,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         request.mode,
         request.threads,
         memory.budget_bytes,
+        request.max_mate_gap,
     )?;
     let staged =
         StagedDir::create(&request.output, ".citlali-calibrate-").map_err(|e| e.to_string())?;
@@ -209,7 +215,8 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             setting,
             MoleculeGroupingPolicy::Coordinate,
             adapters,
-        )?;
+        )?
+        .with_max_mate_gap(request.max_mate_gap);
         let interpreter = FragmentInterpreter::new_with_source(adapters)
             .with_primer_lengths(setting.trim.0)
             .with_trim_lengths_3p(setting.trim_3p.0);

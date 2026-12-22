@@ -272,6 +272,9 @@ pub struct MappingArgs {
         help = TRIM_3P_HELP
     )]
     pub primer_length_3p: EndLengths,
+    #[arg(long, value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+        help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
+    pub max_mate_gap: u64,
 }
 
 #[derive(Debug, Args)]
@@ -577,6 +580,7 @@ fn analysis_request(
         primer_length: args.input.primer_length,
         mbias_length,
         primer_length_3p: args.input.primer_length_3p,
+        max_mate_gap: args.input.max_mate_gap,
         mbias_length_3p,
         save_fragments: !args.no_fragments,
         bam,

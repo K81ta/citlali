@@ -38,6 +38,7 @@ pub struct MappingReport {
     pub fragment_lengths: FragmentLengthReport,
     pub end_intervals: FragmentEndIntervals,
     pub molecule_grouping: MoleculeGroupingPolicy,
+    pub max_mate_gap: u64,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
 }
@@ -224,6 +225,7 @@ mod tests {
                 fragment_lengths: FragmentLengthReport::default(),
                 end_intervals: FragmentEndIntervals::default(),
                 molecule_grouping: MoleculeGroupingPolicy::Coordinate,
+                max_mate_gap: 1000,
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
                     sample_id: 0,

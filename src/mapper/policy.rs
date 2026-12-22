@@ -6,13 +6,25 @@ use crate::mapper::score::WholeFragmentScorePolicy;
 /// Deterministic finite candidate and local extension limits. Reaching a limit
 /// completes this policy; it is not an execution failure or a completeness proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SearchPolicy;
+pub(crate) struct SearchPolicy {
+    pub(crate) max_mate_gap: u64,
+    pub(crate) validity_floor: ValidityFloorPolicy,
+}
+
+impl Default for SearchPolicy {
+    fn default() -> Self {
+        Self {
+            max_mate_gap: Self::DEFAULT_MAX_MATE_GAP,
+            validity_floor: ValidityFloorPolicy::default(),
+        }
+    }
+}
 impl SearchPolicy {
     pub(crate) const PRIMARY_ANCHORS: usize = 96;
     pub(crate) const RESCUE_ANCHORS: usize = 4;
     pub(crate) const ANCHORS: usize = Self::PRIMARY_ANCHORS + Self::RESCUE_ANCHORS;
     /// Maximum reference gap between aligned inner ends of a separated same-source pair.
-    pub(crate) const MAX_UNSEQUENCED_REF_GAP: u64 = 1000;
+    pub(crate) const DEFAULT_MAX_MATE_GAP: u64 = 1000;
     pub(crate) const MIN_SEED: usize = 8;
     pub(crate) const CORRIDOR_SLACK: usize = 24;
     /// Maximum number of ranked distinct placement witnesses retained at once.

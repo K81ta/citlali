@@ -100,6 +100,7 @@ pub struct AnalysisRunRequest {
     pub memory_bytes: Option<u64>,
     pub temp_dir: Option<PathBuf>,
     pub primer_length: EndLengths,
+    pub max_mate_gap: u64,
     pub mbias_length: EndLengths,
     pub primer_length_3p: EndLengths,
     pub mbias_length_3p: EndLengths,
@@ -196,6 +197,7 @@ pub(super) fn open_mapping(
     mode: AnalysisMode,
     threads: Option<usize>,
     budget: u64,
+    max_mate_gap: u64,
 ) -> Result<OpenedMapping, String> {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let workers = threads.unwrap_or(available).min(available);
@@ -223,7 +225,8 @@ pub(super) fn open_mapping(
         mode,
         reference.contigs().iter().map(|c| c.base_length).sum(),
     );
-    let (runtime, streaming_bytes) = runtime_config(production, workers, working.with_indexes)?;
+    let (runtime, streaming_bytes) =
+        runtime_config(production, max_mate_gap, workers, working.with_indexes)?;
     Ok(OpenedMapping {
         reference,
         indexes,
@@ -285,6 +288,7 @@ fn execute_run_inner(
         request.mode,
         request.threads,
         memory.budget_bytes,
+        request.max_mate_gap,
     )?;
     let end_intervals = FragmentEndIntervals {
         trim: request.primer_length,
@@ -308,7 +312,8 @@ fn execute_run_inner(
         end_intervals,
         request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
         adapters,
-    )?;
+    )?
+    .with_max_mate_gap(request.max_mate_gap);
     let interpreter = FragmentInterpreter::new_with_source(adapters)
         .with_primer_lengths(end_intervals.trim.0)
         .with_trim_lengths_3p(end_intervals.trim_3p.0);

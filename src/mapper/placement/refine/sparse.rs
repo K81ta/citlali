@@ -166,8 +166,9 @@ fn mate_joins(
     previous: &[End],
     cut: usize,
     length: usize,
+    max_mate_gap: u64,
 ) -> Vec<usize> {
-    let max_gap = i128::from(SearchPolicy::MAX_UNSEQUENCED_REF_GAP);
+    let max_gap = i128::from(max_mate_gap);
     let mut joins = vec![NONE; (lines.len() - left) * (length - cut)];
     let mut active = VecDeque::<usize>::with_capacity(cut);
     for (j, right) in lines[left..].iter().enumerate() {
@@ -280,7 +281,12 @@ impl<'a> Lattice<'a> {
         }
     }
 
-    fn paths(&self, excluded: Option<&Component>, periods: &[periodic::Period]) -> Vec<Ranked> {
+    fn paths(
+        &self,
+        max_mate_gap: u64,
+        excluded: Option<&Component>,
+        periods: &[periodic::Period],
+    ) -> Vec<Ranked> {
         let r = self.relation;
         let policy = self.policy;
         let restart = policy.segment_open_cost as i64;
@@ -313,7 +319,14 @@ impl<'a> Lattice<'a> {
                 continue;
             }
             if range.start > 0 && paired {
-                joins = mate_joins(&self.lines, self.left, &previous, cut, r.length);
+                joins = mate_joins(
+                    &self.lines,
+                    self.left,
+                    &previous,
+                    cut,
+                    r.length,
+                    max_mate_gap,
+                );
             }
             let mut peak = NONE;
             motif_ends.fill((i64::MIN, NONE));
@@ -548,7 +561,7 @@ pub(in crate::mapper::placement) fn solve(
             }
             false
         };
-        let mut paths = lattice.paths(excluded, &background.periods);
+        let mut paths = lattice.paths(mapper.windows.max_mate_gap, excluded, &background.periods);
         let mut shadowed = false;
         for p in &mut paths {
             shadowed |= refine(p);
@@ -557,7 +570,7 @@ pub(in crate::mapper::placement) fn solve(
         // support test. Revisit the same lattice with uniform inserts,
         // then compare all witnesses under the same full score.
         if shadowed {
-            for mut p in lattice.paths(excluded, &[]) {
+            for mut p in lattice.paths(mapper.windows.max_mate_gap, excluded, &[]) {
                 p.score += background.explained(&p, &prep.relation);
                 refine(&mut p);
                 paths.push(p);

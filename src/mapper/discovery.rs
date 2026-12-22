@@ -10,7 +10,7 @@ use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
 use crate::mapper::mapq::SearchDiagnostics;
 use crate::mapper::model::{AnalysisMode, GenomicOrientation};
-use crate::mapper::policy::{SearchPolicy, ValidityFloorPolicy};
+use crate::mapper::policy::SearchPolicy;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{MemoryBudget, MemoryCredit, MemoryError};
 use crate::search::{SearchIndex, SearchSpace};
@@ -113,6 +113,7 @@ pub(super) struct SeedAnchor {
 }
 
 pub(crate) struct CandidateWindows {
+    pub(super) max_mate_gap: u64,
     pub(super) mode: AnalysisMode,
     pub(super) diagnostics: SearchDiagnostics,
     pub(super) anchors: Vec<SeedAnchor>,
@@ -169,7 +170,7 @@ pub(crate) fn discover_candidate_windows(
         reference,
         indexes,
         mode,
-        ValidityFloorPolicy::default(),
+        SearchPolicy::default(),
         credit,
     )
 }
@@ -199,7 +200,7 @@ pub(crate) fn discover_candidate_windows_admitted(
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
     mode: AnalysisMode,
-    floor: ValidityFloorPolicy,
+    policy: SearchPolicy,
     mut credit: MemoryCredit,
 ) -> Result<CandidateWindows, MapperError> {
     let retained = credit
@@ -210,7 +211,7 @@ pub(crate) fn discover_candidate_windows_admitted(
         reference,
         indexes,
         mode,
-        floor,
+        policy,
         SearchPolicy::ANCHORS,
         Some(retained),
     )
@@ -267,18 +268,19 @@ pub(super) fn discover_one(
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
     mode: AnalysisMode,
-    floor: ValidityFloorPolicy,
+    policy: SearchPolicy,
     budget: usize,
     memory: Option<MemoryCredit>,
 ) -> Result<CandidateWindows, MapperError> {
     let mut result = CandidateWindows {
+        max_mate_gap: policy.max_mate_gap,
         mode,
         diagnostics: Default::default(),
         anchors: Vec::new(),
         seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
         _memory: memory,
     };
-    if !super::placement::can_exceed_floor(evidence, floor.score()) {
+    if !super::placement::can_exceed_floor(evidence, policy.validity_floor.score()) {
         return Ok(result);
     }
     let mut routes = Vec::new();
@@ -321,7 +323,8 @@ pub(super) fn discover_one(
             }
         }
     }
-    let (anchors, diagnostics) = candidate::discover(reference, indexes, &routes, budget)?;
+    let (anchors, diagnostics) =
+        candidate::discover(reference, indexes, &routes, budget, policy.max_mate_gap)?;
     result.diagnostics = diagnostics;
     result.anchors.reserve_exact(anchors.len());
     let template = ReadRole::ALL.map(|role| evidence.template_offsets(role).len());
@@ -470,6 +473,7 @@ fn physical_search_blocks(
 impl CandidateWindows {
     pub(super) fn empty(evidence: FragmentEvidenceView<'_, '_>, mode: AnalysisMode) -> Self {
         Self {
+            max_mate_gap: SearchPolicy::DEFAULT_MAX_MATE_GAP,
             mode,
             diagnostics: Default::default(),
             anchors: Vec::new(),

@@ -20,7 +20,7 @@ When fragment lengths are compared, a match within a class that conversion can m
 - **Overlapping mates:** the search uses the shared sequence of both reads. Base qualities from both reads count at each shared position.
 - **Separated or unresolved mates:** CITLALI combines compatible R1 and R2 hits to select places in the reference. It can compare separated placement with the overlap lengths that the hits and the reads support.
 
-The middle of a separated pair stays unsequenced. On one genomic source, the reference gap between the aligned inner ends of the mates can be at most 1,000 bp. See [mates far apart](limitations.md#mates-far-apart-are-not-placed-as-one-pair).
+The middle of a separated pair stays unsequenced. On one genomic source, the reference gap between the aligned inner ends of the mates must not exceed `--max-mate-gap` (default: 1,000 bp). For example, with two fully aligned 100 bp reads and 1,200 unsequenced bp between them, the inner gap is 1,200 bp and the outer fragment length is 1,400 bp. Set `--max-mate-gap 1200` or higher to allow this placement. See [mates far apart](limitations.md#mates-far-apart-are-not-placed-as-one-pair).
 
 ## Searching for candidates
 

@@ -5,6 +5,7 @@ use super::runtime::{RuntimeConfig, THREAD_STACK_BYTES};
 
 pub(crate) fn runtime_config(
     policy: ProductionMappingPolicy,
+    max_mate_gap: u64,
     worker_count: usize,
     working_bytes: usize,
 ) -> Result<(RuntimeConfig, usize), String> {
@@ -39,7 +40,10 @@ pub(crate) fn runtime_config(
         result_queue_item_limit: queue_items,
         result_queue_byte_limit: (memory_budget_bytes / 16).clamp(256 * 1024, 128 * MIB),
         score_policy: policy.score,
-        validity_floor_policy: policy.validity_floor,
+        search_policy: super::policy::SearchPolicy {
+            validity_floor: policy.validity_floor,
+            max_mate_gap,
+        },
     };
     Ok((runtime, working_bytes - total_bytes))
 }

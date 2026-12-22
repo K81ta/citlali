@@ -104,7 +104,7 @@ impl Mapper<'_> {
         }
         for competitor in candidates.iter().skip(1) {
             let competing_relation = self.profiles.relation(competitor.relation);
-            let competing_groups = source_groups(&competitor.components, &competing_relation);
+            let competing_groups = self.source_groups(&competitor.components, &competing_relation);
             let retained = groups
                 .iter()
                 .map(|group| {

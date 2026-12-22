@@ -243,7 +243,12 @@ pub(super) fn solve_witnesses(
     solve(mapper, prepared, windows, &diagonals)
 }
 
-pub(super) fn same_separated_source(a: &Component, b: &Component, r: &Relation) -> bool {
+pub(super) fn same_separated_source(
+    a: &Component,
+    b: &Component,
+    r: &Relation,
+    max_mate_gap: u64,
+) -> bool {
     r.boundary.is_some_and(|cut| a.end <= cut && b.first >= cut)
         && a.span.contig == b.span.contig
         && a.span.orientation == b.span.orientation
@@ -253,11 +258,11 @@ pub(super) fn same_separated_source(a: &Component, b: &Component, r: &Relation) 
                 .span
                 .start
                 .checked_sub(a.span.end)
-                .is_some_and(|gap| gap <= SearchPolicy::MAX_UNSEQUENCED_REF_GAP),
+                .is_some_and(|gap| gap <= max_mate_gap),
             GenomicOrientation::Reverse => a
                 .span
                 .start
                 .checked_sub(b.span.end)
-                .is_some_and(|gap| gap <= SearchPolicy::MAX_UNSEQUENCED_REF_GAP),
+                .is_some_and(|gap| gap <= max_mate_gap),
         }
 }

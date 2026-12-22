@@ -10,6 +10,8 @@
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
 | Final summary | Logical input identity, fragment/placement counts, whole-artifact integrity |
 
+The catalog records a nondefault `--max-mate-gap`. When absent, including in existing v0.3.0 fragment files, the value is 1,000 bp. Export reports the saved value without remapping. v0.3.0 readers do not recognize files written with a nondefault gap.
+
 Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
 Export applies the saved trim lengths and the requested ignore lengths (saved values by default) to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.

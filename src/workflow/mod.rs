@@ -403,6 +403,7 @@ impl MappingReport {
             fragment_lengths: Default::default(),
             end_intervals: source.end_intervals,
             molecule_grouping: source.molecule_grouping,
+            max_mate_gap: catalog.max_mate_gap(),
             adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {
                 sample_id: source.sample_id,

@@ -563,7 +563,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             let summary = mapper.component_confidence(
                 &[selected.clone(), local, multiple],
                 &relation,
-                &source_groups(&selected.components, &relation),
+                &mapper.source_groups(&selected.components, &relation),
             );
             assert_eq!(summary[0].evidence.preserved_competitors, 1);
             assert_eq!(summary[0].evidence.changed_alone_competitors, 0);
@@ -587,7 +587,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             let summary = mapper.component_confidence(
                 &[suffix.clone(), selected.clone()],
                 &relation,
-                &source_groups(&suffix.components, &relation),
+                &mapper.source_groups(&suffix.components, &relation),
             );
             assert!(summary
                 .iter()
@@ -602,7 +602,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 mapper.component_confidence(
                     &[primary.clone(), other],
                     &relation,
-                    &source_groups(&primary.components, &relation),
+                    &mapper.source_groups(&primary.components, &relation),
                 )[0]
                 .assignment
                 .pieces[0]
