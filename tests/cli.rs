@@ -463,7 +463,7 @@ fn read_report(output: &Path, invocation: &str) -> serde_json::Value {
         serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
     assert_eq!(report["execution_summary"]["invocation"], invocation);
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
-    assert!(html.contains(&format!("<td>{invocation}</td>")));
+    assert!(html.contains(&format!("<td>citlali {invocation}")));
     report
 }
 
@@ -1018,7 +1018,7 @@ fn converted_seed_decoys_cannot_hide_a_true_mapping_tie() {
             );
             let html = fs::read_to_string(output.join("citlali.html")).unwrap();
             assert_eq!(
-                html.contains("Coverage ran with no callable CpG sites."),
+                html.contains("No CpG has a methylated or unmethylated call."),
                 tied
             );
         }
@@ -1228,7 +1228,7 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
         .all(|c| c.parse::<u64>().unwrap() > 10));
 
     let html = fs::read_to_string(run.join("citlali.html")).unwrap();
-    assert!(html.contains("M-bias by raw sequencing cycle"));
+    assert!(html.contains("<h2 id=\"mbias\">"));
     assert!(!html.contains("<script") && !html.contains("src=\"http"));
 }
 
@@ -1319,9 +1319,8 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         asymmetric_export["mapping_summary"]
     );
     let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
-    assert!(html.contains("WGBS library directionality</th><td>directional</td>"));
-    assert!(html.contains("Bases from the R1 end</th><td>23"));
-    assert!(html.contains("Bases from the R2 end</th><td>7"));
+    assert!(html.contains("Methylation library, directional"));
+    assert!(html.contains("Ignored at the 5′ end</th><td>R1 17, R2 4 bases"));
     let saved = fs::read(asymmetric.join("methylation.cov.gz")).unwrap();
     assert_eq!(saved, fs::read(replay.join("methylation.cov.gz")).unwrap());
     let mut adjusted = String::new();

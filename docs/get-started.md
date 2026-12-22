@@ -15,11 +15,11 @@ Both commands together take a few seconds. Open **`results/example/citlali.html`
 
 | Result | Value | Meaning |
 | --- | --- | --- |
-| Mapped fragments | 5,000 of 5,000 | Each read pair is one fragment. All were placed, because the reads come from this very sequence. Real libraries map less completely. |
-| PCR duplicates | 744 | Fragments recognised as further copies of a molecule. They do not count again at a CpG. About 15% of the simulated pairs are copies. |
-| CpG methylation | 69.4% | Methylated share of the molecular CpG calls. The simulation methylated 70%. |
-| CHG and CHH methylation | 0.5% each | Cytosines outside CpG that stayed unconverted. The simulation left 0.5% unconverted. |
-| CpG methylation at the first base of R2 | 10% | Far below the 69.4% overall: the simulation fills in unmethylated bases at the fragment ends, as end repair does in the laboratory. The bias fades over the first 12 bases of R2. |
+| Mapped | 100.0% | Every read pair was placed, because the reads come from this very sequence. Real libraries map less completely. |
+| Duplicates | 14.9% | Pairs that are further copies of a molecule. They do not count again at a CpG. About 15% of the simulated pairs are copies. |
+| CpG methylation | 69.4% | Methylated share of the CpG calls. The simulation methylated 70%. |
+| CHH methylation | 0.53% | Cytosines outside CpG that stayed unconverted. The simulation left 0.5% unconverted. |
+| M-bias, CpG in R2 at cycle 1 | 10% | Far below the 69.4% overall: the simulation fills in unmethylated bases at the fragment ends, as end repair does in the laboratory. The bias fades over the first 12 bases of R2. |
 
 If your own library shows such a bias, [compare methylation end settings](guide/calibrate.md) to decide how many bases to exclude.
 
@@ -53,7 +53,7 @@ Use a new output directory for each sample. CITLALI places the two mates as obse
 
 ### Read the result
 
-Open **`results/sample/citlali.html`** directly in your browser; it is self-contained. Check **Mapping → Fragments** against the number of FASTQ pairs supplied, then inspect **Mapped**, **Molecule grouping**, and **Methylation processing → Coverage sites**. They count different things: an overlapping mate or PCR duplicate is not an additional independent molecule at a CpG. [See an example HTML report](assets/examples/directional-wgbs.html) without downloading or running a dataset. In a source-file browser, download the HTML and open it locally.
+Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs** is the number of pairs you supplied, then look at the same values as for the example. The two mates of a pair, and PCR copies of it, count as one molecule at a CpG. The report needs no network and can be sent as a single file. [See the report of the example](assets/examples/directional-wgbs.html).
 
 | File in `results/sample/` | What you can do with it |
 | --- | --- |

@@ -1,8 +1,6 @@
 # Single-sample JSON and HTML report
 
-Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands publish `citlali.json` and `citlali.html`. Its top-level fields are `mode`, `mapping_summary`, and `execution_summary`. The mode is `dna` or `meth`.
-
-The self-contained HTML report renders its metrics and tables from the same report summary written to JSON. Percentages and other display transformations are calculated for HTML presentation.
+Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands publish `citlali.json` and [`citlali.html`](#html). The top-level JSON fields are `mode`, `mapping_summary`, and `execution_summary`. The mode is `dna` or `meth`.
 
 ## `mapping_summary`
 
@@ -141,4 +139,4 @@ The two percentages use different denominators and should not be read as estimat
 
 ## HTML
 
-`citlali.html` is generated from the same completed report as `citlali.json` and displays its counts, histograms, identities, provenance and output metadata. Rates such as mapped fraction and per-context methylated fraction are calculated for presentation only. All metadata is HTML escaped. The file is standalone and requires no network connectivity.
+`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The search, physical-length and resource counts are only in `citlali.json`. The file is standalone and needs no network.

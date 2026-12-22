@@ -16,7 +16,7 @@ citlali prepare example/genome.fa.gz -i meth -o refs/example
 citlali run meth -r refs/example -1 example/sample_R1.fastq.gz -2 example/sample_R2.fastq.gz -d directional -o results/example
 ```
 
-Open `results/example/citlali.html`. Look at the mapped fragments, the PCR duplicates, the CpG methylation, and the low CpG methylation at the start of R2. The [tutorial](https://k81ta.github.io/citlali/get-started/) gives the expected numbers and explains them.
+Open `results/example/citlali.html`. Look at the mapped and duplicate pairs, the CpG methylation, and the low CpG methylation at the start of R2 under M-bias. The [tutorial](https://k81ta.github.io/citlali/get-started/) gives the expected numbers and explains them.
 
 `benchmarks/simulate.py` in the source repository made the reads:
 

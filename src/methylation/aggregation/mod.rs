@@ -19,8 +19,8 @@ mod molecule;
 mod pat;
 
 pub use mbias::MbiasData;
-pub(crate) use molecule::MolecularEvidence;
 pub use molecule::{MethylationDetails, MethylationSettings, MolecularMethylationConsumer};
+pub(crate) use molecule::{MolecularEvidence, RawCycleEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethylationSiteKey {

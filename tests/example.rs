@@ -36,40 +36,27 @@ fn tutorial_commands_give_the_documented_numbers() {
     }
 
     let results = root.path().join("results/example");
-    assert!(results.join("citlali.html").is_file());
+    let html = fs::read_to_string(results.join("citlali.html")).unwrap();
+    for name in ["Mapped", "Duplicates", "CpG methylation", "CHH methylation"] {
+        let row = tutorial
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("| {name} | ")))
+            .unwrap();
+        let value = row.split(" |").next().unwrap();
+        let shown = format!("<dt>{name}</dt><dd class=\"n\">{value}</dd>");
+        assert!(html.contains(&shown), "{shown}");
+    }
+
     let report: Value =
         serde_json::from_slice(&fs::read(results.join("citlali.json")).unwrap()).unwrap();
-    let mapping = &report["mapping_summary"];
-    assert_eq!(mapping["fragments"], 5000);
-    assert_eq!(mapping["mapped"], 5000);
-    let summary = &report["execution_summary"];
-    let duplicates = &summary["molecule_summary"]["duplicates"];
-    let details = &summary["methylation_details"];
-    let percent = |m: u64, u: u64| 100.0 * m as f64 / (m + u) as f64;
-    let context = |name: &str| {
-        let calls = &details["context_calls"][name];
-        let count = |state: &str| calls[state].as_u64().unwrap();
-        percent(count("methylated"), count("unmethylated"))
-    };
-    assert_eq!(format!("{:.1}", context("chg")), "0.5");
-    assert_eq!(format!("{:.1}", context("chh")), "0.5");
-    let first = &details["raw_cycle_evidence"]["1"]["r2"][0];
-    let count = |state: &str| {
+    let first = &report["execution_summary"]["mbias"]["pre_exclusion"]["1"]["r2"][0];
+    let count = |state: &str| -> u64 {
         ["c2t", "g2a"]
             .map(|kind| first[format!("{kind}_{state}")].as_u64().unwrap())
             .iter()
             .sum()
     };
-    for row in [
-        "| Mapped fragments | 5,000 of 5,000 |".to_owned(),
-        format!("| PCR duplicates | {duplicates} |"),
-        format!("| CpG methylation | {:.1}% |", context("cg")),
-        "| CHG and CHH methylation | 0.5% each |".to_owned(),
-        format!(
-            "| CpG methylation at the first base of R2 | {:.0}% |",
-            percent(count("m"), count("u"))
-        ),
-    ] {
-        assert!(tutorial.contains(&row), "{row}");
-    }
+    let (methylated, unmethylated) = (count("m") as f64, count("u") as f64);
+    let share = 100.0 * methylated / (methylated + unmethylated);
+    assert!(tutorial.contains(&format!("| M-bias, CpG in R2 at cycle 1 | {share:.0}% |")));
 }
