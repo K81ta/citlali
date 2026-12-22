@@ -285,16 +285,11 @@ fn separated_pe_keeps_observed_pieces_separate() {
     .unwrap();
     let mut proof = Mapper::new(hints, evidence, &reference, policy(), 0, &memory, 0).unwrap();
     let result = proof.map().unwrap();
-    let score = result
-        .best
-        .iter()
-        .find(|candidate| {
-            candidate.relation == FragmentRelation::Separated
-                && candidate.segments.len() == 1
-                && candidate.segments[0].pieces.len() == 2
-        })
-        .unwrap()
-        .score;
+    assert!(result.best.iter().any(|candidate| {
+        candidate.relation == FragmentRelation::Separated
+            && candidate.segments.len() == 1
+            && candidate.segments[0].pieces.len() == 2
+    }));
     assert_eq!(result.component_confidence.len(), 1);
     assert_eq!(result.component_confidence[0].assignment.pieces.len(), 2);
     assert_eq!(

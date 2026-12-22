@@ -1,6 +1,6 @@
 //! Mapper-specific search/route methods on result vocabulary types owned by `fragment_record`.
 
-pub use crate::fragment_record::{AnalysisMode, GenomicOrientation, MappingState};
+pub use crate::fragment_record::{AnalysisMode, GenomicOrientation};
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 
 impl AnalysisMode {

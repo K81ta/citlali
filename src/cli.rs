@@ -146,7 +146,7 @@ pub enum RunCommand {
     #[command(
         about = "Map DNA reads",
         mut_arg("emit", |arg| {
-            arg.value_parser(PossibleValuesParser::new(["bam"]).map(|_| Emit::Bam))
+            arg.value_parser(PossibleValuesParser::new(["bam"]).map(|_| OutputKind::Bam))
                 .help("Outputs to write. DNA libraries have only bam, the default")
         })
     )]

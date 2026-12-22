@@ -2280,8 +2280,8 @@ fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
     let bad = dir.path().join("invalid");
     failure(
         run_read("dna", &reference, reads, &bad, &["--emit", "bam,coverage"]),
-        1,
-        "only bam can be written for a DNA library",
+        2,
+        "invalid value",
     );
     assert!(!bad.exists());
 
