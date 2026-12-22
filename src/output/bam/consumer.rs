@@ -6,6 +6,7 @@ use noodles_sam::alignment::record::Flags;
 use sha2::{Digest, Sha256};
 
 use crate::fragment_record::{FragmentRecord, RunSemanticCatalog, SourceCatalogEntry};
+use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
@@ -30,6 +31,7 @@ pub struct BamConsumer<'a> {
     sources: Vec<SourceCatalogEntry>,
     config: BamOutputConfig,
     coordinate_sorter: ExternalSorter<'a, BamProjectedRecord, BamProjectedRecordCodec>,
+    memory: &'a MemoryBudget,
     index_kind: BamIndexKind,
     hts_bytes: usize,
 }
@@ -58,6 +60,7 @@ impl<'a> BamConsumer<'a> {
             sources,
             config,
             coordinate_sorter,
+            memory,
             index_kind,
             hts_bytes: hts_base_bytes(reference, index_kind)?,
         })
@@ -124,7 +127,11 @@ impl<'a> BamConsumer<'a> {
             .then_some(self.hts_bytes)
     }
 
-    pub fn finish(mut self) -> Result<BamOutputStats, BamOutputError> {
+    pub(crate) fn finish_with_threads(
+        mut self,
+        output_threads: usize,
+    ) -> Result<BamOutputStats, BamOutputError> {
+        let output_threads = output_threads.min(self.config.output_threads.max(1)).max(1);
         let index_path = index_path_for(&self.config.bam_path, self.index_kind);
         let bam_partial = partial_path(&self.config.bam_path);
         let index_partial = partial_path(&index_path);
@@ -135,14 +142,25 @@ impl<'a> BamConsumer<'a> {
             &index_partial,
         ])?;
         let _hts_credit = self.coordinate_sorter.reserve_for_sink(self.hts_bytes)?;
-        let mut writer = BamWriter::create(
+        let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
+        let sort_headroom = self.coordinate_sorter.spilled_finish_headroom_bytes();
+        let (worker_count, _worker_credit) =
+            acquire_worker_memory(self.memory, desired_workers, true, sort_headroom);
+        let mut writer = match BamWriter::create(
             &bam_partial,
             self.reference,
             &self.sources,
             self.config.compression_level,
+            worker_count,
             self.index_kind,
             self.config.options.platform,
-        )?;
+        ) {
+            Ok(writer) => writer,
+            Err(error) => {
+                cleanup_paths(&[&bam_partial]);
+                return Err(error);
+            }
+        };
         if let Err(error) = self.coordinate_sorter.finish(|record| {
             writer
                 .write_record(record)
@@ -159,10 +177,14 @@ impl<'a> BamConsumer<'a> {
                 return Err(error);
             }
         };
-        fs::rename(&bam_partial, &self.config.bam_path)
-            .map_err(|source| io_error("publish BAM", &self.config.bam_path, source))?;
-        fs::rename(&index_partial, &index_path)
-            .map_err(|source| io_error("publish BAM index", &index_path, source))?;
+        if let Err(source) = fs::rename(&bam_partial, &self.config.bam_path) {
+            cleanup_paths(&[&bam_partial, &index_partial]);
+            return Err(io_error("publish BAM", &self.config.bam_path, source));
+        }
+        if let Err(source) = fs::rename(&index_partial, &index_path) {
+            cleanup_paths(&[&index_partial]);
+            return Err(io_error("publish BAM index", &index_path, source));
+        }
         Ok(BamOutputStats {
             records: written.records,
             mapped_records: written.mapped_records,

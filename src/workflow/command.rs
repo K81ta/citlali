@@ -320,11 +320,13 @@ fn execute_run_inner(
     let interpreter = FragmentInterpreter::new_with_source(adapters)
         .with_primer_lengths(end_intervals.trim.0)
         .with_trim_lengths_3p(end_intervals.trim_3p.0);
+    let output_threads = runtime.worker_count.max(1);
     publish(
         &request.output,
         request.temp_dir.as_deref(),
         memory,
         without_indexes,
+        output_threads,
         request.outputs,
         request.save_fragments,
         |config, spill_tracker| {
@@ -353,11 +355,13 @@ fn execute_run_inner(
 
 // Both commands publish the same set of files together. A failed replay
 // leaves neither a partial result nor a path that prevents retrying it.
+#[allow(clippy::too_many_arguments)]
 fn publish(
     output: &Path,
     temp_dir: Option<&Path>,
     memory: MemoryPlan,
     memory_bytes: usize,
+    output_threads: usize,
     outputs: OutputRequest,
     save_fragments: bool,
     produce: impl FnOnce(
@@ -383,6 +387,7 @@ fn publish(
         root: staged.path().to_owned(),
         temp_root,
         compression_level: DEFAULT_COMPRESSION_LEVEL,
+        output_threads: output_threads.max(1),
         memory_bytes,
         outputs,
         save_fragments,
@@ -423,15 +428,22 @@ fn publish(
     Ok(summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute_export(
     reference_path: &Path,
     artifact: &Path,
     output: PathBuf,
+    threads: Option<usize>,
     memory: Option<u64>,
     temp_dir: Option<&Path>,
     outputs: OutputRequest,
     options: BamOptions,
 ) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let output_threads = threads.unwrap_or(available).min(available);
+    if output_threads == 0 {
+        return Err(AnalysisRunError::new("threads must be greater than zero"));
+    }
     let memory = resolve_memory_budget(memory).map_err(AnalysisRunError::new)?;
     let (reference, working) =
         CanonicalReference::open_budgeted(reference_path, &[], memory.budget_bytes)
@@ -441,6 +453,7 @@ pub fn execute_export(
         temp_dir,
         memory,
         working.without_indexes,
+        output_threads,
         outputs,
         false,
         |config, spill_tracker| super::export(artifact, &reference, config, options, spill_tracker),

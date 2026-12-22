@@ -53,6 +53,7 @@ pub struct BismarkCoverageConfig {
     pub mbias_report: bool,
     pub target: CoverageTarget,
     pub compression_level: u32,
+    pub output_threads: usize,
 }
 
 impl BismarkCoverageConfig {
@@ -69,6 +70,7 @@ impl BismarkCoverageConfig {
             mbias_report: false,
             target,
             compression_level: 6,
+            output_threads: 1,
         }
     }
 }

@@ -2182,3 +2182,81 @@ fn published_files_and_directories_follow_the_umask() {
         check(&output, expected);
     }
 }
+
+#[test]
+fn export_and_run_accept_threads_and_produce_identical_outputs_across_thread_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let top: Vec<_> = PAIRED_REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    write_pair([&r1, &r2], [&top[..40], &reverse_complement(&top[20..60])]);
+
+    let emit = [
+        "--emit",
+        "bam,coverage,merged-coverage,cpg-report,cx-report,pat",
+    ];
+    let run_t1 = dir.path().join("run-t1");
+    let run_t4 = dir.path().join("run-t4");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        [&r1, &r2],
+        &run_t1,
+        &[&["--direction", "directional", "--threads", "1"], &emit[..]].concat(),
+    ));
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        [&r1, &r2],
+        &run_t4,
+        &[&["--direction", "directional", "--threads", "4"], &emit[..]].concat(),
+    ));
+
+    let artifact = run_t1.join("mapping.citlali-fragments");
+    failure(
+        export(
+            &reference,
+            &artifact,
+            &dir.path().join("bad-t0"),
+            &["-t", "0"],
+        ),
+        1,
+        "threads",
+    );
+
+    let export_dirs: Vec<_> = [1, 2, 4, 8]
+        .into_iter()
+        .map(|t| {
+            let out = dir.path().join(format!("export-t{t}"));
+            let t_str = t.to_string();
+            let args = [&["-t", t_str.as_str()], &emit[..]].concat();
+            cli::assert_success(&export(&reference, &artifact, &out, &args));
+            out
+        })
+        .collect();
+
+    let byte_exact_files = [
+        "methylation.pat.gz",
+        "methylation.pat.gz.csi",
+        "methylation.cov.gz",
+        "methylation.merged_CpG.cov.gz",
+        "methylation.CpG_report.txt.gz",
+        "methylation.CX_report.txt.gz",
+    ];
+    for other in std::iter::once(&run_t4).chain(export_dirs.iter()) {
+        assert_same_file("alignments.bam", other, &run_t1);
+        assert_same_file("alignments.bam.bai", other, &run_t1);
+        for name in byte_exact_files {
+            assert_eq!(
+                fs::read(other.join(name)).unwrap(),
+                fs::read(run_t1.join(name)).unwrap(),
+                "{name} differed for {}",
+                other.display()
+            );
+        }
+    }
+}

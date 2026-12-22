@@ -1,6 +1,5 @@
 //! Direct FragmentRecord methylation evidence and site reduction.
 use std::collections::BTreeMap;
-use std::fs;
 
 use serde::{Deserialize, Serialize};
 
@@ -671,6 +670,7 @@ pub struct MolecularMethylationConsumer<'a> {
     coverage: BismarkCoverageConfig,
     settings: MethylationSettings,
     sorter: ExternalSorter<'a, SiteRow, EvidenceCodec>,
+    memory: &'a MemoryBudget,
     metrics: MolecularMethylationMetrics,
     calibration: Option<CallRecords<'a>>,
     pat: Option<PatOutput<'a>>,
@@ -697,6 +697,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 PatOutput::new(
                     reference,
                     root.join("methylation.pat.gz"),
+                    coverage.compression_level,
                     &config,
                     memory,
                     spill_tracker,
@@ -720,6 +721,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             },
             coverage,
             sorter,
+            memory,
             metrics: MolecularMethylationMetrics::default(),
             calibration,
             pat,
@@ -1113,24 +1115,18 @@ impl<'a> MolecularMethylationConsumer<'a> {
     }
 
     pub fn finish(self) -> Result<MolecularMethylationMetrics, String> {
-        self.finish_with_contigs(None)
+        let threads = self.coverage.output_threads.max(1);
+        self.finish_with_contigs_and_threads(None, threads, 0)
     }
 
-    pub(crate) fn finish_with_contigs(
+    pub(crate) fn finish_with_contigs_and_threads(
         mut self,
         contig_calls: Option<&mut [ContextBreakdown]>,
+        output_threads: usize,
+        headroom_bytes: usize,
     ) -> Result<MolecularMethylationMetrics, String> {
         let coverage = self.coverage;
-        if coverage.write_coverage && coverage.path.exists() {
-            return Err(format!(
-                "coverage already exists: {}",
-                coverage.path.display()
-            ));
-        }
-        let partial = std::path::PathBuf::from(format!("{}.partial", coverage.path.display()));
-        if coverage.write_coverage && partial.exists() {
-            fs::remove_file(&partial).map_err(|error| error.to_string())?;
-        }
+        let output_threads = output_threads.max(1);
         // The optional gzip encoder keeps a separate compressor state.
         const CX_REPORT_WRITER_BYTES: usize = 512 * 1024;
         let _cx_report_writer = coverage
@@ -1139,8 +1135,16 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .map(|_| self.sorter.reserve_for_sink(CX_REPORT_WRITER_BYTES))
             .transpose()
             .map_err(|error| error.to_string())?;
-        let writer = CoverageWriter::create(&partial, self.reference, &coverage)
-            .map_err(|error| error.to_string())?;
+        let sort_headroom = self.sorter.spilled_finish_headroom_bytes();
+        let writer = CoverageWriter::create(
+            &coverage.path,
+            self.reference,
+            &coverage,
+            output_threads,
+            self.memory,
+            headroom_bytes.saturating_add(sort_headroom),
+        )
+        .map_err(|error| error.to_string())?;
         let mut reducer = Reducer::new(writer, contig_calls);
         reducer.mbias = self.mbias.take().map(|report| {
             let super::CoverageTarget::Sample(sample) = coverage.target;
@@ -1202,10 +1206,9 @@ impl<'a> MolecularMethylationConsumer<'a> {
             Ok(())
         });
         if let Err(error) = result {
+            // Dropping `reducer` drops all open `TableWriter`s (joining their
+            // background threads and removing their `.partial` files).
             drop(reducer);
-            if coverage.write_coverage {
-                let _ = fs::remove_file(&partial);
-            }
             return Err(error.to_string());
         }
         if let Some((row, ordinal)) = pending
@@ -1217,9 +1220,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mbias = reducer.mbias.take();
         let (writer, calls, no_calls, context_calls, site_depth_histogram) = reducer.into_parts();
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
-        if coverage.write_coverage {
-            fs::rename(&partial, &coverage.path).map_err(|error| error.to_string())?;
-        }
+        drop(_cx_report_writer);
         self.metrics.molecule_site_calls = calls;
         self.metrics.coverage_sha256 = coverage_stats.digest;
         self.metrics.cx_report = coverage_stats.cx_report;
@@ -1239,7 +1240,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         }
         self.metrics.details.context_calls = context_calls;
         self.metrics.details.site_depth_histogram = site_depth_histogram;
-        self.metrics.pat = self.pat.map(PatOutput::finish).transpose()?;
+        self.metrics.pat = self.pat.map(|pat| pat.finish(output_threads)).transpose()?;
         self.metrics.mbias = mbias.map(|(_, report)| report.into_data());
         Ok(self.metrics)
     }
@@ -1585,7 +1586,8 @@ mod tests {
             &path,
             super::super::CoverageTarget::Sample(SampleId::new(1)),
         );
-        let writer = CoverageWriter::create(&path, &reference, &config).unwrap();
+        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let writer = CoverageWriter::create(&path, &reference, &config, 1, &memory, 0).unwrap();
         let mut per_contig = [ContextBreakdown::default()];
         let mut reducer = Reducer::new(writer, Some(&mut per_contig));
         // Two molecules independently contribute a completed call at the
@@ -1670,7 +1672,7 @@ mod tests {
             (3, 2, 2, 2)
         );
         let mut decoded = String::new();
-        flate2::read::GzDecoder::new(std::fs::File::open(&path).unwrap())
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(&path).unwrap())
             .read_to_string(&mut decoded)
             .unwrap();
         assert_eq!(
@@ -1693,7 +1695,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let fasta = temp.path().join("ref.fa");
-        fs::write(&fasta, b">chr1\nCG\n").unwrap();
+        std::fs::write(&fasta, b">chr1\nCG\n").unwrap();
         let root = temp.path().join("ref");
         crate::reference::prepare_reference(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
@@ -1787,7 +1789,7 @@ mod tests {
         let metrics = consumer.finish().unwrap();
         assert_eq!(metrics.molecule_site_calls, 7);
         let mut decoded = String::new();
-        flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
             .read_to_string(&mut decoded)
             .unwrap();
         assert_eq!(decoded, "chr1\t1\t1\t71.428571\t5\t2\n");

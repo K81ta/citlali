@@ -889,6 +889,47 @@ where
         self.runs.is_empty()
     }
 
+    /// Estimates the memory headroom needed for a spilled `finish()` pass so
+    /// optional sink workers scale down instead of starving external merging.
+    pub(crate) fn spilled_finish_headroom_bytes(&self) -> usize {
+        if self.is_in_memory() {
+            return 0;
+        }
+        let mut max_head = self
+            .runs
+            .iter()
+            .map(|run| run.max_head_bytes)
+            .max()
+            .unwrap_or(0);
+        let mut max_payload = self
+            .runs
+            .iter()
+            .map(|run| run.max_payload_bytes)
+            .max()
+            .unwrap_or(0);
+        let mut run_count = self.runs.len();
+        if !self.buffer.records.is_empty() {
+            run_count = run_count.saturating_add(1);
+            for record in &self.buffer.records {
+                let key_len = record.key_end - record.start;
+                let tie_len = record.tie_end - record.key_end;
+                let payload_len = record.end - record.tie_end;
+                max_head = max_head.max(head_memory_bytes(key_len, tie_len));
+                max_payload = max_payload.max(payload_len);
+            }
+        }
+        if run_count <= 1 {
+            max_head
+                .max(max_payload)
+                .saturating_add(MAX_IO_BUFFER_BYTES)
+        } else {
+            let fan_in = run_count.min(self.config.merge_fan_in);
+            let heads = fan_in.saturating_mul(max_head);
+            let io_buffers = fan_in.saturating_add(1).saturating_mul(MAX_IO_BUFFER_BYTES);
+            heads.saturating_add(max_payload).saturating_add(io_buffers)
+        }
+    }
+
     pub(crate) fn reserve_for_sink(
         &mut self,
         bytes: usize,
