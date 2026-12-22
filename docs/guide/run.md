@@ -15,16 +15,22 @@ Choose the direction from the strands retained by the library protocol. `-d` sel
 
 ## Read ends and fragment intervals
 
-A sequencing cycle is a position in a **read**. When a read ends inside a longer fragment, its ordinary 3′ end is not the fragment end. When it reads into an adapter, its template 3′ end is the last base before the adapter, not the last sequencing cycle. An end exclusion identifies a stretch of the **original fragment**. R1 and R2 name the viewpoint; they do not provide independent copies that can undo an exclusion. The arrows below show the direction of sequencing, not the strand of a methylation call.
+R1 and R2 start at the two opposite ends of the fragment and read toward each other. The first base (5′ end) of each read is therefore a fragment end. The last base (3′ end) usually is not: the read stops somewhere inside the fragment. Only when the fragment is shorter than the read does it reach the other end, where the other mate starts, and continue into the adapter.
 
 ![Two mates overlap inside a longer fragment, whereas a short insert lets R1 continue into an adapter beyond the physical end shared with R2’s 5′ end.](../assets/fragment-ends.svg)
 
-| What to exclude | Count from the 5′ template end | Count from the 3′ template end |
+| What to leave out | First bases of each read (5′) | Last bases of each read (3′) |
 | --- | --- | --- |
-| From placement **and** methylation evidence | `--trim` | `--trim-3p` |
-| From methylation only; placement stays fixed | `--ignore` | `--ignore-3p` |
+| Alignment **and** methylation counting | `--trim` | `--trim-3p` |
+| Methylation counting only; alignment does not change | `--ignore` | `--ignore-3p` |
 
-Values are base pairs: use one number for both mates, or `R1,R2`, e.g. `0,5`. With no exclusions all four lengths are zero. At a single end, ignore starts after trim: `--trim 6 --ignore 4` withholds 6 bp from placement and 10 bp from quantification. Across ends, intervals are combined by **union**. In the read-through diagram, `--trim-3p 3,0 --ignore 0,5` removes the last 3 bp of the fragment from placement and the last **5**, not 8, from quantification. Both mates' observations of those positions follow the same rule. If geometry is unresolved, known local exclusions still apply; the program does not guess a corresponding position in the opposite mate.
+- Values are bases. Give one number for both mates, or `R1,R2`: `--ignore 0,10` leaves out the first 10 bases of R2. All four are zero by default.
+- `ignore` starts after `trim`: `--trim 6 --ignore 4` leaves 6 bases out of alignment and 10 out of methylation counting.
+- When a read runs into the adapter, the last bases are counted back from the last base before the adapter.
+- An excluded position is excluded for both mates. If the start of R2 is left out and R1 also reads those positions, the R1 bases do not count either. This needs a known fragment length; otherwise only the named read is cut.
+- Lengths that overlap are not added. In the read-through diagram, the end of R1 and the start of R2 are the same place, so `--trim-3p 3,0 --ignore 0,5` leaves 3 bases out of alignment and 5, not 8, out of methylation counting.
+
+Bias at the start of R2, common after end repair, is therefore removed with `--ignore 0,N`, not with `--ignore-3p`.
 
 The ordinary BAM preserves the original reads. Bases withheld from placement can still have aligned coordinates inferred from the rest of the fragment. To inspect the calls after end masking, use the [molecular coverage table](../reference/methylation.md), not a pileup of every base in the standard BAM. To compare candidate settings, use [`calibrate meth`](calibrate.md).
 

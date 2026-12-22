@@ -57,9 +57,14 @@ to look for a C/T variant, which affects only one strand.
 
 ## Optional M-bias report
 
-When WGBS is quantified, the report compares two rates in the offline HTML report by physical mate, raw 1-based sequencing cycle, sequence context, and conversion chemistry. Use `--no-mbias` to omit this section. The before-exclusion rate uses confidently placed, interpretable raw observations; its depth is raw M + U. The final-support rate uses one representative observation for each final M or U molecule-site call; its depth is molecular M + U. Overlaps can therefore count twice before exclusions but only once in final support.
+The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit it. There are four charts:
 
-The table shows the configured end lengths. Correspondences removed during mapping cannot be recreated by the report. The report does not infer trim lengths, remap reads, or change methylation calls. See [the JSON fields and attribution rule](reports.md#mbias).
+- **R1 and R2, 5′ end** count from the first base of the read.
+- **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included. The other mate starts there, so a bias at the 5′ end of R2 also appears at the actual 3′ end of R1.
+
+The charts use every confidently placed observation before end exclusions, so both mates of an overlap and all PCR copies count. Excluded bases are shaded. Positions with less than a quarter of the calls of the deepest position are not drawn; the table below the charts has them all.
+
+The report does not infer trim lengths, remap reads or change methylation calls. Bases removed by `--trim` during mapping do not appear in it. See [the JSON fields and attribution rule](reports.md#mbias).
 
 ## Integer calling rule
 

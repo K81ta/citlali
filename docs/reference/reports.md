@@ -1,8 +1,6 @@
 # Single-sample JSON and HTML report
 
-Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands publish `citlali.json` and `citlali.html`. Its top-level fields are `mode`, `mapping_summary`, and `execution_summary`. The mode is `dna` or `meth`.
-
-The self-contained HTML report renders its metrics and tables from the same report summary written to JSON. Percentages and other display transformations are calculated for HTML presentation.
+Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands publish `citlali.json` and [`citlali.html`](#html). The top-level JSON fields are `mode`, `mapping_summary`, and `execution_summary`. The mode is `dna` or `meth`.
 
 ## `mapping_summary`
 
@@ -130,15 +128,16 @@ When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fie
 
 ### `mbias`
 
-The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains two cycle maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.
+The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.
 
 - `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
+- `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
 
 The combined `--trim` plus `--ignore` for each end is in `methylation_settings.end_excluded_bases`. Both 5′ and 3′ exclusions apply to either mate observing the same fragment interval.
 
-The two percentages use different denominators and should not be read as estimates from the same set of observations. Neither stage requests or applies automatic trimming. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
+The percentages use different denominators and should not be read as estimates from the same set of observations. Neither stage requests or applies automatic trimming. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 
 ## HTML
 
-`citlali.html` is generated from the same completed report as `citlali.json` and displays its counts, histograms, identities, provenance and output metadata. Rates such as mapped fraction and per-context methylated fraction are calculated for presentation only. All metadata is HTML escaped. The file is standalone and requires no network connectivity.
+`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The search, physical-length and resource counts are only in `citlali.json`. The file is standalone and needs no network.
