@@ -6,6 +6,7 @@ use crate::methylation::aggregation::{MbiasData, MethylationDetails, Methylation
 use crate::molecule::MoleculeSummary;
 use crate::runtime::budget::MemoryPlan;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,9 +31,41 @@ pub struct MappingReport {
 
     pub unmapped: u64,
     pub counts: MappingCounts,
+    pub fragment_lengths: FragmentLengthReport,
     pub end_intervals: FragmentEndIntervals,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
+}
+
+/// Exact physical lengths of mapped fragments, before molecule grouping.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FragmentLengthReport {
+    pub histogram: BTreeMap<u64, u64>,
+    pub resolved: u64,
+    pub p25_bp: Option<u64>,
+    pub median_bp: Option<u64>,
+    pub p75_bp: Option<u64>,
+}
+
+impl From<BTreeMap<u64, u64>> for FragmentLengthReport {
+    fn from(histogram: BTreeMap<u64, u64>) -> Self {
+        let resolved: u64 = histogram.values().sum();
+        let quartile = |quarter: u128| {
+            let rank = (u128::from(resolved) * quarter).div_ceil(4) as u64;
+            let mut seen = 0;
+            histogram.iter().find_map(|(&bp, &count)| {
+                seen += count;
+                (seen >= rank).then_some(bp)
+            })
+        };
+        Self {
+            resolved,
+            p25_bp: quartile(1),
+            median_bp: quartile(2),
+            p75_bp: quartile(3),
+            histogram,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +177,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fragment_length_quartiles_count_fragments_not_distinct_lengths() {
+        let report = FragmentLengthReport::from(BTreeMap::from([(40, 1), (110, 2), (166, 1)]));
+        assert_eq!(report.resolved, 4);
+        assert_eq!(
+            [report.p25_bp, report.median_bp, report.p75_bp],
+            [Some(40), Some(110), Some(110)]
+        );
+    }
+
+    #[test]
     fn html_renders_typed_values_and_escapes_untrusted_metadata() {
         let report = WorkflowSummary {
             mode: "dna",
@@ -158,6 +201,7 @@ mod tests {
                 equal_best_distinct_identity: 0,
                 unmapped: 1,
                 counts: MappingCounts::default(),
+                fragment_lengths: FragmentLengthReport::default(),
                 end_intervals: FragmentEndIntervals::default(),
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {

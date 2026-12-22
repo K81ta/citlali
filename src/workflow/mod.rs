@@ -1,4 +1,5 @@
 //! One-pass FragmentRecord workflow shared by normal runs and artifact export.
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -75,6 +76,7 @@ fn coverage_config(
     coverage
 }
 struct DownstreamConsumers<'a> {
+    fragment_lengths: BTreeMap<u64, u64>,
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
     meth: Option<MolecularMethylationConsumer<'a>>,
@@ -86,6 +88,11 @@ impl DownstreamConsumers<'_> {
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
     ) -> Result<(), String> {
+        if record.state == crate::fragment_record::MappingState::Mapped
+            && let Some(bp) = record.physical.fragment_length
+        {
+            *self.fragment_lengths.entry(bp).or_default() += 1;
+        }
         match self.molecule.as_mut() {
             Some(molecule) => {
                 molecule.push(record, derivability, self.bam.as_mut(), self.meth.as_mut())
@@ -165,6 +172,7 @@ fn make_consumers<'a>(
         None
     };
     Ok(DownstreamConsumers {
+        fragment_lengths: BTreeMap::new(),
         molecule,
         bam,
         meth,
@@ -183,7 +191,7 @@ fn timed<T, E>(finish: impl FnOnce() -> Result<T, E>) -> Result<(T, u64), E> {
 fn finalize(
     run: Option<&RuntimeStats>,
     artifact: Option<PathBuf>,
-    mapping_summary: MappingReport,
+    mut mapping_summary: MappingReport,
     consumers: DownstreamConsumers<'_>,
     memory: &MemoryBudget,
     spill_tracker: &SpillDiskTracker,
@@ -192,10 +200,12 @@ fn finalize(
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
+        fragment_lengths,
         molecule,
         mut bam,
         mut meth,
     } = consumers;
+    mapping_summary.fragment_lengths = fragment_lengths.into();
     let molecule_summary = if let Some(molecule) = molecule {
         Some(molecule.finish(bam.as_mut(), meth.as_mut())?)
     } else {
@@ -371,6 +381,7 @@ impl MappingReport {
             equal_best_distinct_identity: summary.counts.equal_best_distinct_identity,
             unmapped: summary.states[1],
             counts: summary.counts,
+            fragment_lengths: Default::default(),
             end_intervals: source.end_intervals,
             adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {

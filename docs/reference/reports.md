@@ -17,6 +17,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `counts` | Physical, search, component, and identity counts |
+| `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
 | `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths used for mapping, each in R1,R2 order |
 | `adapter_candidates` | Adapter sequences considered for each mate |
 | `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
@@ -41,6 +42,12 @@ Physical counts describe the original observations and inferred geometry of each
 | `same_physical_observations` | R1/R2 pairs sampling the same physical nucleotide under a resolved fragment length |
 
 `counts.reads_by_role` reports raw read counts for `r1` and `r2`.
+
+### `fragment_lengths`
+
+`histogram` maps each observed physical length in base pairs to its number of mapped fragments. Each mapped pair with a resolved length contributes once, including duplicate pairs. Fragments with unknown physical length are excluded, not assigned length zero or estimated from genomic span (BAM TLEN). The distribution therefore describes the **resolved subset**, not the entire library.
+
+`resolved` is the sum of the histogram counts; compare it with `mapping_summary.mapped` for the denominator. `p25_bp`, `median_bp`, and `p75_bp` are the observed lengths at the 25th, 50th, and 75th percentiles by nearest rank (the lower middle length for an even-sized median). With no resolved mapped fragments the histogram is empty and all three percentiles are null. The HTML chart groups adjacent lengths into equal-width bins for display; JSON retains the count at each individual length.
 
 ### Other counts
 
@@ -138,4 +145,4 @@ The percentages use different denominators and should not be read as estimates f
 
 ## HTML
 
-`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The search, physical-length and resource counts are only in `citlali.json`. The file is standalone and needs no network.
+`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.
