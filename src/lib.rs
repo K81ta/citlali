@@ -4,6 +4,8 @@
 //! FragmentRecord persistence, reference preparation, output generation, and runtime resources.
 
 pub mod cli;
+#[cfg(feature = "diagnostics")]
+pub mod diagnostics;
 mod fragment;
 pub mod fragment_record;
 pub mod input;

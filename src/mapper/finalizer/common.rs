@@ -196,12 +196,24 @@ fn mask_unconverted_edge(
     // CpGs never enter that calculation.
     if leading > 0 && unusual_run(total - 1, retained - 1, leading - 1) {
         for i in 0..last {
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::masked(
+                crate::diagnostics::Mask::UnconvertedEdge,
+                common,
+                edge(i).atom.unwrap(),
+            );
             invalidate_atom(common, edge(i).atom.unwrap());
         }
     }
     // Only the first conversion can lie inside such a run when its own
     // observation is left out. It joins the two flanking retained runs.
     if following > 0 && unusual_run(total - 1, retained, leading + following) {
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::masked(
+            crate::diagnostics::Mask::UnconvertedEdge,
+            common,
+            first_converted.unwrap(),
+        );
         invalidate_atom(common, first_converted.unwrap());
     }
     Ok(())
@@ -299,6 +311,12 @@ pub(super) fn mask_ambiguous_junctions(
                         alt_chemistry,
                     )
                 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::masked(
+                        crate::diagnostics::Mask::MicrohomologyShift,
+                        common,
+                        atom,
+                    );
                     invalidate_atom(common, atom);
                 }
                 alt_coordinate = if increase {
@@ -360,6 +378,12 @@ pub(super) fn mask_uncertain_extensions(
             }
         }
         for i in 0..uncertain {
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::masked(
+                crate::diagnostics::Mask::UncertainExtension,
+                common,
+                edge(i).atom.unwrap(),
+            );
             invalidate_atom(common, edge(i).atom.unwrap());
         }
     }

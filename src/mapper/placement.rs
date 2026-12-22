@@ -22,6 +22,8 @@ mod domain;
 mod periodic;
 mod profiles;
 mod refine;
+#[cfg(feature = "diagnostics")]
+mod trace;
 #[cfg(test)]
 pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
@@ -151,22 +153,24 @@ impl<'a> Mapper<'a> {
         let mut diagnostics = self.windows.diagnostics;
         diagnostics.genomic_candidates = domains.len() as u64
             + (schedule.len().saturating_sub(1) as u64) * (overlap_domains.len() as u64);
+        #[cfg(feature = "diagnostics")]
+        let (overlaps, relations) = (overlap_domains.len(), schedule.len());
         let reference_windows = refine::ReferenceWindows::new(self, &domains, &overlap_domains)?;
         let windows = reference_windows.windows(&domains, &overlap_domains);
         let mut witness_memory =
             MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes);
         witness_memory.ensure(
-            2 * SearchPolicy::WITNESSES
+            2 * SearchPolicy::witnesses()
                 * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
                 + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
-        let mut candidates = Vec::<Ranked>::with_capacity(2 * SearchPolicy::WITNESSES);
+        let mut candidates = Vec::<Ranked>::with_capacity(2 * SearchPolicy::witnesses());
         for (upper, key) in schedule {
             // An overlap has its own raw-to-physical correspondence. Even a
             // relation that cannot win can supply the closest competitor.
             // The schedule is ordered by decreasing raw emission bound.
             if upper <= Cost::from(self.floor)
-                || (candidates.len() == SearchPolicy::WITNESSES
+                || (candidates.len() == SearchPolicy::witnesses()
                     && upper < Cost::from(candidates.last().unwrap().score))
             {
                 break;
@@ -194,6 +198,8 @@ impl<'a> Mapper<'a> {
         }
         drop(windows);
         drop(reference_windows);
+        #[cfg(feature = "diagnostics")]
+        trace::candidates(&candidates, [domains.len(), overlaps, relations]);
         let Some(selected) = candidates.first() else {
             result.search = diagnostics;
             return Ok(result);
@@ -203,7 +209,7 @@ impl<'a> Mapper<'a> {
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);
         witness_memory.ensure(
-            2 * SearchPolicy::WITNESSES
+            2 * SearchPolicy::witnesses()
                 * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
                 + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
@@ -300,6 +306,13 @@ impl<'a> Mapper<'a> {
             .filter(|&q| self.profiles.seed_supported(&self.windows, &relation, q))
             .count() as u64;
         result.component_confidence = self.component_confidence(&candidates, &relation, &groups);
+        #[cfg(feature = "diagnostics")]
+        self.trace_components(
+            &result.component_confidence,
+            &candidates[0],
+            &relation,
+            &groups,
+        );
         features.unresolved_competitor = result
             .component_confidence
             .iter()
@@ -375,7 +388,7 @@ fn rank_witnesses(candidates: &mut Vec<Ranked>) {
     candidates.sort_unstable_by(|a, b| a.cmp_identity(b).then_with(|| b.score.cmp(&a.score)));
     candidates.dedup_by(|a, b| a.cmp_identity(b).is_eq());
     candidates.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.cmp_identity(b)));
-    candidates.truncate(SearchPolicy::WITNESSES);
+    candidates.truncate(SearchPolicy::witnesses());
 }
 
 impl Mapper<'_> {

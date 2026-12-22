@@ -276,6 +276,16 @@ pub struct FragmentRecord {
     pub component_confidence: Vec<ComponentConfidence>,
 }
 
+/// The rule that admits a correspondence to quantification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CorrespondenceAcceptance {
+    Mapq,
+    /// Every close competitor keeps this raw base at the same coordinate.
+    SharedRange,
+    /// The fragment ties, but no competitor changes this source.
+    TiedSingleSource,
+}
+
 /// An owned record constructed by the mapper and not mutated in delivery.
 pub(crate) struct CapturedFragmentRecord(FragmentRecord);
 
@@ -369,9 +379,14 @@ impl FragmentRecord {
     }
 
     pub(crate) fn confident_correspondence(&self, correspondence: &RawReferenceInvariant) -> bool {
-        let Some(index) = self.correspondence_component(correspondence) else {
-            return false;
-        };
+        self.correspondence_acceptance(correspondence).is_some()
+    }
+
+    pub(crate) fn correspondence_acceptance(
+        &self,
+        correspondence: &RawReferenceInvariant,
+    ) -> Option<CorrespondenceAcceptance> {
+        let index = self.correspondence_component(correspondence)?;
         let component = &self.component_confidence[index];
         let evidence = component.evidence.placement;
         if self.equal_best_distinct_identity {
@@ -380,16 +395,17 @@ impl FragmentRecord {
             let quality = evidence.mapq(self.search, evidence.equal_best_candidates > 1);
             // With truncated search, a short piece alone may look fixed
             // because the other copies of its seed were never located.
-            return quality >= MIN_CORRESPONDENCE_QUALITY
-                && (!self.search.limited() || self.covers_template_read(&component.assignment));
+            return (quality >= MIN_CORRESPONDENCE_QUALITY
+                && (!self.search.limited() || self.covers_template_read(&component.assignment)))
+            .then_some(CorrespondenceAcceptance::TiedSingleSource);
         }
         if self
             .projected_mapq(Some(index))
             .is_some_and(|q| q >= MIN_CORRESPONDENCE_QUALITY)
         {
-            return true;
+            return Some(CorrespondenceAcceptance::Mapq);
         }
-        !evidence.unresolved_competitor
+        let shared = !evidence.unresolved_competitor
             && evidence.aligned_atoms.min(evidence.seed_supported_atoms)
                 >= u64::from(MIN_CORRESPONDENCE_QUALITY)
             && component.assignment.pieces.iter().any(|piece| {
@@ -398,7 +414,8 @@ impl FragmentRecord {
                         .reference_coordinate
                         .is_some_and(|p| shared.contains(&p))
                 })
-            })
+            });
+        shared.then_some(CorrespondenceAcceptance::SharedRange)
     }
 
     fn correspondence_component(&self, correspondence: &RawReferenceInvariant) -> Option<usize> {

@@ -108,6 +108,8 @@ pub(super) fn mask_unanchored_tails(
                 }
             }
             if suspect && !supported {
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::masked(crate::diagnostics::Mask::UnanchoredTail, common, atom);
                 invalidate_atom(common, atom);
             }
         }

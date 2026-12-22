@@ -3,6 +3,14 @@
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::score::WholeFragmentScorePolicy;
 
+/// The limit itself. Only the benchmark's enlarged arm ever scales it.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) const fn scaled(limit: usize, _factor: usize) -> usize {
+    limit
+}
+#[cfg(feature = "diagnostics")]
+pub(crate) use crate::diagnostics::scaled;
+
 /// Deterministic finite candidate and local extension limits. Reaching a limit
 /// completes this policy; it is not an execution failure or a completeness proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,13 +30,24 @@ impl Default for SearchPolicy {
 impl SearchPolicy {
     pub(crate) const PRIMARY_ANCHORS: usize = 96;
     pub(crate) const RESCUE_ANCHORS: usize = 4;
-    pub(crate) const ANCHORS: usize = Self::PRIMARY_ANCHORS + Self::RESCUE_ANCHORS;
     /// Maximum reference gap between aligned inner ends of a separated same-source pair.
     pub(crate) const DEFAULT_MAX_MATE_GAP: u64 = 1000;
     pub(crate) const MIN_SEED: usize = 8;
     pub(crate) const CORRIDOR_SLACK: usize = 24;
     /// Maximum number of ranked distinct placement witnesses retained at once.
     pub(crate) const WITNESSES: usize = 32;
+    pub(crate) fn primary_anchors() -> usize {
+        scaled(Self::PRIMARY_ANCHORS, 4)
+    }
+    pub(crate) fn rescue_anchors() -> usize {
+        scaled(Self::RESCUE_ANCHORS, 16)
+    }
+    pub(crate) fn anchors() -> usize {
+        Self::primary_anchors() + Self::rescue_anchors()
+    }
+    pub(crate) fn witnesses() -> usize {
+        scaled(Self::WITNESSES, 4)
+    }
     /// Maximum loss of physical overlap agreement to consider a nearby length.
     pub(crate) const OVERLAP_DROP: i64 = 12 * (1_i64 << 32);
 }
