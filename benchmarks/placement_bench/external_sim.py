@@ -10,25 +10,27 @@ OUT/raw: their read names hold the true positions, so never map those.
 Tools come from PATH (`pixi run` in benchmarks/). Sherman has no conda package: give its script
 with --sherman. The truth follows these conventions.
 
-- Positions. The SAM files of ART and Mason2, and the read names and truth set of Sherman, count
-  from 1. truth.tsv.gz counts from 0, with half-open intervals.
+- Positions. The SAM files of ART and Mason2, and the read names and log of Sherman, count
+  from 1. truth.tsv.gz and BEGIN_POS of Mason2 count from 0. Intervals are half-open.
 - Strands. All three make inward-facing pairs. A segment holds the strand of R1. The original
   top strand converts C to T (C2T) and the bottom strand G to A (G2A), as seen on the forward
   reference: OT is R1 +/C2T, OB -/G2A, CTOT -/C2T and CTOB +/G2A.
-- Sherman names give neither the strand nor the swap of mates in a non-directional library.
-  Both follow from the reads. Its truth set lists conversions along the original strand, without
-  read names, so it is divided among the reads in order. Sherman converts each mate on its own,
-  so mates must not overlap: together they would not be one molecule.
+- Sherman records neither the strand nor the swap of mates in a non-directional library, and its
+  positional_changes.txt has no read names. So OUT/raw/Sherman, a copy of the given script, also
+  logs the strand, the swap and the converted positions of each pair before sequencing errors.
+  Only the pinned script is accepted. The copy draws the same random numbers and writes the same
+  FASTQ files. Sherman converts each mate on its own, so mates must not overlap: together they
+  would not be one molecule.
 - CIGAR. Indels are sequencing errors, not variants: the truth is the path of the reads. Mismatches
   are errors too, so aligned bases are always `=`. ART's own = and X are checked on the reference.
-  Mason2 realigns its SAM to the unconverted reference: an indel error at a read end becomes
-  mismatches, and conversions can move an indel. The path in the read name, which must explain
-  the read, replaces the SAM path where that one needs more edits.
+  Mason2 realigns its SAM, which can move an indel or turn it into mismatches. The truth is the
+  simulated path in the read name, BEGIN_POS and CIGAR. The SAM only has to agree on the contig,
+  the strands, the bases and the qualities.
 - CpG states are what the converted molecule shows before sequencing errors, as in generate.py:
-  M is an unconverted cytosine. Sherman's truth set and Mason2's SAMPLE_SEQUENCE hold them.
+  M is an unconverted cytosine. Sherman's log and Mason2's SAMPLE_SEQUENCE hold them.
 
 A pair is left out, and counted, when one path cannot describe both mates (an indel error where
-they overlap), when it touches a reference N, or when its bases fit two strands.
+they overlap), when it touches a reference N, or when a Mason2 template fits two strands.
 """
 
 import argparse
@@ -50,6 +52,26 @@ MODES = {'sherman': ('directional', 'non-directional'), 'art': ('dna',),
 PROTOCOLS = {(False, 'C2T'): 'OT', (True, 'G2A'): 'OB', (True, 'C2T'): 'CTOT', (False, 'G2A'): 'CTOB',
              (False, 'DNA'): 'DNA', (True, 'DNA'): 'DNA'}
 UNMETHYLATED = 0.5, 99.5  # percent of CpH that stays C, and that is converted
+
+SHERMAN_COMMIT = 'c6f1c9b33d49b69d74047c07b3a7d8387b36ea2a'
+SHERMAN_SHA256 = '31542bfbcb80d5789bb997d713ec5e15cf52a63f1e11dcdcb47092bce52f4197'
+# Perl added to Sherman: (anchor, occurrences, text before it, text after it).
+SHERMAN_LOG = (
+    ("my $sherman_version = '0.1.9';", 1, '', '\nmy ($log_strand, $log_swapped, @log_converted);'),
+    ("""open (FASTQ_R2,'>',"${output_dir}simulated_2.fastq") or die $!;""", 1, '',
+     """\n    open (PAIR_TRUTH,'>',"${output_dir}sherman_truth.tsv") or die $!;"""),
+    # A new pair, before conversion.
+    ('= generate_genomic_sequences_paired_end($conversion_rate);', 1, '',
+     ' ($log_strand, $log_swapped, @log_converted) = ($strand, 0);'),
+    # Every conversion, beside its line in positional_changes.txt.
+    ('print POS_CHANGE $g0 + $step * ($base_counter - 1);', 4,
+     'push @log_converted, $g0 + $step * ($base_counter - 1); ', ''),
+    ('if ($complemented == 1){', 1, '$log_swapped = $complemented; ', ''),
+    # The pair is complete, and has no sequencing errors yet.
+    ('\n    ++$count;\n', 1, '',
+     """    print PAIR_TRUTH join("\\t", $count, $genomic_coords, $log_strand, $log_swapped, """
+     """join(',', @log_converted)), "\\n";\n"""),
+)
 
 # `columns`: the reference position of each read base in forward orientation, None if inserted.
 Mate = namedtuple('Mate', 'columns bases quality')
@@ -149,12 +171,13 @@ def edits(columns, bases, contig, chemistry, fasta):
 
 def parse_mason(sam, first, second, fasta, mode):
     """Needs --embed-read-info: SAMPLE_SEQUENCE is the converted template before sequencing errors."""
+    contigs = list(fasta.contigs)
     for contig, reverse, mates, headers in sam_pairs(sam, first, second, fasta):
         name, templates, simulated = headers[0].split()[0], [], []
         for header, opposite in zip(headers, (reverse, not reverse)):
             info = dict(item.split('=', 1) for item in header.split()[1:])
-            if info['STRAND'] != 'FR'[opposite]:
-                raise ValueError(f'{name}: SAM and read name differ in strand')
+            if info['STRAND'] != 'FR'[opposite] or contigs[int(info['SEQUENCE'])] != contig:
+                raise ValueError(f'{name}: SAM and read name differ in contig or strand')
             template, start = info['SAMPLE_SEQUENCE'], int(info['BEGIN_POS'])
             templates.append((start, revcomp(template) if opposite else template))
             ops = re.findall(r'\d+[MXID]', info['CIGAR'])
@@ -169,103 +192,64 @@ def parse_mason(sam, first, second, fasta, mode):
             yield AMBIGUOUS
             continue
         [chemistry] = fits
-        chosen = []
+        placed = []
         for mate, opposite, (columns, errors) in zip(mates, (reverse, not reverse), simulated):
             bases = revcomp(mate.bases) if opposite else mate.bases
             cost = edits(columns, bases, contig, chemistry, fasta)
             if cost > errors:
                 raise ValueError(f'{name}: the read name lists {errors} errors, but its path needs {cost}')
-            realigned = edits(mate.columns, bases, contig, chemistry, fasta) <= cost
-            chosen.append(mate if realigned else mate._replace(columns=columns))
+            placed.append(mate._replace(columns=columns))
         converted = None if chemistry == 'DNA' else {
             start + i for (start, t), r in zip(templates, references) for i in range(len(t)) if t[i] != r[i]}
-        yield Pair(contig, reverse, chemistry, tuple(chosen), converted)
+        yield Pair(contig, reverse, chemistry, tuple(placed), converted)
 
 
 # ---- Sherman --------------------------------------------------------------------------------
 
 
-def read_changes(path):
-    """(contig, 0-based position) of every line of positional_changes.txt."""
-    with open(path) as lines:
-        return [(contig, int(position) - 1) for contig, position, *_ in (li.split() for li in lines)]
+def instrument(script):
+    """The text of Sherman, extended to log the truth of each pair. It draws no random number."""
+    data = Path(script).read_bytes()
+    if hashlib.sha256(data).hexdigest() != SHERMAN_SHA256:
+        raise ValueError(f'{script} is not Sherman at commit {SHERMAN_COMMIT}')
+    text = data.decode()
+    for anchor, count, before, after in SHERMAN_LOG:
+        if text.count(anchor) != count:
+            raise ValueError(f'{script}: expected {count} times: {anchor}')
+        text = text.replace(anchor, before + anchor + after)
+    return text
 
 
-def locate(first, second, contig, start, end, mode, fasta):
-    """The strands that explain both reads best, as (reverse, chemistry)."""
-    costs = {}
-    for reverse, chemistry in ROUTES[mode]:
-        left, right = (second, revcomp(first)) if reverse else (first, revcomp(second))
-        costs[reverse, chemistry] = (mismatches(left, fasta.fetch(contig, start, start + len(left)), chemistry)
-                                     + mismatches(right, fasta.fetch(contig, end - len(right), end), chemistry))
-    return [strand for strand, cost in costs.items() if cost == min(costs.values())]
-
-
-def owned(pair, changes, at):
-    """End of the longest run of changes from `at` that one fragment can have made.
-
-    They follow the original strand. Sherman also converts, and lists, one base past the 3' end
-    of each mate, which it then cuts off.
-    """
-    step = 1 if pair.chemistry == 'C2T' else -1
-    positions = {p + d for m in pair.mates for p in m.columns for d in (0, step)}
-    last = None
-    while at < len(changes):
-        contig, position = changes[at]
-        if contig != pair.contig or position not in positions or last is not None and (position - last) * step <= 0:
-            break
-        last = position
-        at += 1
-    return at
-
-
-def disagreements(pair, changes, fasta):
-    """Cytosines whose state in the reads is not the one in the truth set."""
-    changed, count = {p for _, p in changes}, 0
-    original, shown = ('C', 'T') if pair.chemistry == 'C2T' else ('G', 'A')
-    for reverse, mate in zip((pair.reverse, not pair.reverse), pair.mates):
-        bases = revcomp(mate.bases) if reverse else mate.bases
-        reference = fasta.fetch(pair.contig, mate.columns[0], mate.columns[-1] + 1)
-        count += sum((b == shown) != (p in changed)
-                     for p, b, r in zip(mate.columns, bases, reference, strict=True) if r == original)
-    return count
-
-
-def parse_sherman(first, second, truth_set, fasta, mode):
-    pairs, unclear = [], set()
-    for (header, one, quality1), (other, two, quality2) in read_pairs(first, second):
-        name = re.fullmatch(r'(\d+_(.+):(\d+)-(\d+))(?:_R1|/1)', header)
-        if not name or re.sub(r'(_R|/)2$', '', other) != name[1]:
-            raise ValueError(f'not a pair of Sherman: {header}, {other}')
-        contig, start, end = name[2], int(name[3]) - 1, int(name[4])
-        # Sherman reads one base more than it reports, so windows must be apart by one.
-        if end - start <= len(one) + len(two):
-            raise ValueError(f'{header}: Sherman converts overlapping mates independently')
-        strands = locate(one, two, contig, start, end, mode, fasta)
-        reverse, chemistry = strands[0]
-        if len(strands) > 1:
-            unclear.add(len(pairs))
-        left, right = (two, one) if reverse else (one, two)
-        left, right = range(start, start + len(left)), range(end - len(right), end)
-        columns = (right, left) if reverse else (left, right)
-        pairs.append(Pair(contig, reverse, chemistry, (Mate(list(columns[0]), one, quality1),
-                                                       Mate(list(columns[1]), two, quality2)), None))
-    changes, at = read_changes(truth_set), 0
-    for i, pair in enumerate(pairs):
-        end = owned(pair, changes, at)
-        if i + 1 < len(pairs):
-            # The next fragment may continue the run. The reads tell where it starts.
-            following = pairs[i + 1]
-            starts = [k for k in range(end, at - 1, -1) if k == end or owned(following, changes, k) > k]
-            if len(starts) > 1:
-                end = min(starts, key=lambda k: (
-                    disagreements(pair, changes[at:k], fasta)
-                    + disagreements(following, changes[k:owned(following, changes, k)], fasta)))
-        converted = {position for _, position in changes[at:end]}
-        at = end
-        yield AMBIGUOUS if i in unclear else pair._replace(converted=converted)
-    if at != len(changes):
-        raise ValueError(f'line {at + 1} of the truth set fits no read')
+def parse_sherman(first, second, truth, fasta, mode):
+    """Strand, mate swap and conversions come from the log alone, never from the reads."""
+    with open(truth) as lines:
+        for reads, line in zip(read_pairs(first, second), lines, strict=True):
+            number, place, strand, swapped, changes = line.rstrip('\n').split('\t')
+            (header, one, quality1), (other, two, quality2) = reads
+            if (header, other) != (f'{number}_{place}_R1', f'{number}_{place}_R2'):
+                raise ValueError(f'{header}, {other}: the log has pair {number} at {place}')
+            contig, interval = place.rsplit(':', 1)
+            start, end = map(int, interval.split('-'))
+            start -= 1
+            # Sherman reads one base more than it reports, so windows must be apart by one.
+            if end - start <= len(one) + len(two):
+                raise ValueError(f'{header}: Sherman converts overlapping mates independently')
+            # Reads of the original strand are swapped to stand for its complement.
+            chemistry = {'plus': 'C2T', 'minus': 'G2A'}[strand]
+            reverse = (strand == 'minus') != (swapped == '1')
+            if (reverse, chemistry) not in ROUTES[mode]:
+                raise ValueError(f'{header}: {PROTOCOLS[reverse, chemistry]} is not {mode}')
+            left, right = (two, one) if reverse else (one, two)
+            left, right = list(range(start, start + len(left))), list(range(end - len(right), end))
+            columns = (right, left) if reverse else (left, right)
+            converted = {int(p) - 1 for p in changes.split(',') if p}
+            # The extra base past the 3' end of each mate is converted and logged too, then cut off.
+            step = 1 if chemistry == 'C2T' else -1
+            if (converted - {p + d for p in left + right for d in (0, step)}
+                    or any(fasta.fetch(contig, p, p + 1) != chemistry[0] for p in converted)):
+                raise ValueError(f'{header}: the logged conversions contradict the reference')
+            yield Pair(contig, reverse, chemistry,
+                       (Mate(columns[0], one, quality1), Mate(columns[1], two, quality2)), converted)
 
 
 # ---- Truth --------------------------------------------------------------------------------------
@@ -391,11 +375,13 @@ def simulate(args, fasta, raw):
             raise SystemExit(f'Sherman needs fragments over {2 * length} bases: raise --fragment-mean')
         # Older versions of Perl ignore PERL_RAND_SEED, the only way to seed Sherman.
         run('perl', '-e', 'use 5.038')
-        run('perl', args.sherman.resolve(), '-l', length, '-n', count, '-pe', '-I', low + 1, '-X', high + 2,
+        script = raw / 'Sherman'
+        script.write_text(instrument(args.sherman))
+        run('perl', script.resolve(), '-l', length, '-n', count, '-pe', '-I', low + 1, '-X', high + 2,
             '-CG', 100 - args.methylated, '-CH', UNMETHYLATED[1], '-e', args.error_rate, '--truth_set',
             '--genome_folder', genome.parent.resolve(), '--output_dir', raw.resolve(),
             *(['--non_directional'] if args.mode == 'non-directional' else []))
-        return parse_sherman(raw / 'simulated_1.fastq', raw / 'simulated_2.fastq', raw / 'positional_changes.txt',
+        return parse_sherman(raw / 'simulated_1.fastq', raw / 'simulated_2.fastq', raw / 'sherman_truth.tsv',
                              fasta, args.mode), commands
     if args.simulator == 'art':
         rates = [] if args.indel_rate is None else [
@@ -436,7 +422,7 @@ def main():
     parser.add_argument('--error-rate', type=float, default=0.5, help='percent of bases (Sherman)')
     parser.add_argument('--indel-rate', type=float, help='insertions, and deletions, per base (ART, Mason2)')
     parser.add_argument('--art-system', default='HSXt', help='quality profile of ART, HiSeqX by default')
-    parser.add_argument('--sherman', type=Path, help='the Sherman script')
+    parser.add_argument('--sherman', type=Path, help='the Sherman script at the commit in README.md')
     args = parser.parse_args()
     args.mode = args.mode or MODES[args.simulator][0]
     if args.mode not in MODES[args.simulator]:

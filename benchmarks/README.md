@@ -53,7 +53,7 @@ For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces 
 
 | `--simulator` | `--mode` | Source |
 | --- | --- | --- |
-| `sherman` | `directional`, `non-directional` | [Script](https://github.com/FelixKrueger/Sherman), tested at commit `c6f1c9b`. It has no conda package. Version 0.1.9 does not have its later fix of the truth set. |
+| `sherman` | `directional`, `non-directional` | [Script](https://github.com/FelixKrueger/Sherman) at commit `c6f1c9b`, checked by SHA-256. It has no conda package. A copy that also logs the truth of each pair runs, and writes the same reads as the original for the same seed. |
 | `art` | `dna` | `pixi.toml` |
 | `mason` | `directional`, `non-directional`, `dna` | `pixi.toml` |
 

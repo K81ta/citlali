@@ -2,7 +2,7 @@
 """The adapters of external_sim.py on hand-made simulator files. No simulator is needed.
 
 The fixtures follow the real formats: SAM and headers of ART 2016.06.05 and Mason 2.0.13, and
-read names and `positional_changes.txt` of Sherman at commit c6f1c9b.
+read names of Sherman at commit c6f1c9b with the log that external_sim.py adds to it.
 """
 
 import gzip
@@ -39,6 +39,7 @@ class Case(unittest.TestCase):
         rng = random.Random(3)
         bases = rng.choices('ACGT', k=2000)
         bases[110:112] = bases[180:182] = 'CG'
+        bases[119:126] = bases[199:206] = 'TAAAAAT'
         self.genome = ''.join(bases)
         path = self.temp / 'ref.fa'
         path.write_text('>chr:1\n' + ''.join(self.genome[i:i + 60] + '\n' for i in range(0, 2000, 60))
@@ -264,7 +265,7 @@ class MasonTest(Case):
         _, [row], _ = self.write(ext.parse_mason(*paths, self.fasta, 'directional'), 'mason', 'directional')
         self.assertIn('chr:1:110:+:M', row['cpg_truth'].split(','))
 
-    def test_path_with_fewer_edits(self):
+    def test_simulated_path_is_kept(self):
         """The simulated path of R1 on the reverse strand, listed 5' to 3' in the read name."""
         def deletion(sam_cigar, shift):
             def change(fields, top):
@@ -280,6 +281,30 @@ class MasonTest(Case):
             self.assertEqual(row['segments'], 'chr:1:100-220:-:G2A:94=1D25=')
             self.check_scoring(truths)
 
+    def test_realignment_with_as_many_edits_is_ignored(self):
+        """A deletion in a run of A: the SAM reports another one of its bases, at the same cost."""
+        for reverse, chemistry, start, segment in ((False, 'C2T', 100, '+:C2T:20=1D99='),
+                                                   (True, 'G2A', 180, '-:G2A:100=1D20=')):
+            def change(_, top, at=start, reverse=reverse):
+                template = top[at - 100:at - 100 + READ + 1]
+                self.assertEqual(template[19:26], 'TAAAAAT')
+                bases = template[:20] + template[21:]
+                self.assertEqual(bases, template[:24] + template[25:])
+                return {'begin': at, 'position': at + 1, 'template': template, 'bases': bases,
+                        'cigar': '20M1D20M', 'sam_cigar': '24M1D16M'}
+
+            paths = self.files(100, 220 + reverse, reverse, chemistry, (), change)
+            [(_, _, mates, _)] = ext.sam_pairs(*paths, self.fasta)
+            [pair] = pairs = list(ext.parse_mason(*paths, self.fasta, 'directional'))
+            simulated, realigned = pair.mates[0].columns, mates[0].columns
+            self.assertEqual(simulated, [p for p in range(start, start + READ + 1) if p != start + 20])
+            self.assertEqual(realigned, [p for p in range(start, start + READ + 1) if p != start + 24])
+            bases = revcomp(mates[0].bases) if reverse else mates[0].bases
+            self.assertEqual(*(ext.edits(c, bases, 'chr:1', chemistry, self.fasta) for c in (simulated, realigned)))
+            truths, [row], _ = self.write(pairs, 'mason', 'directional')
+            self.assertEqual(row['segments'], f'chr:1:100-{220 + reverse}:{segment}')
+            self.check_scoring(truths)
+
     def test_contradictions(self):
         def silent(fields, _):
             return {'bases': fields['bases'].translate(str.maketrans('ACGT', 'CATG'))}
@@ -293,83 +318,102 @@ class MasonTest(Case):
 
 
 class ShermanTest(Case):
-    def files(self, fragments, bwa=False):
-        """Fragments as (start, end, original strand, swapped, {unconverted positions})."""
-        reads, changes = ([], []), []
-        for number, (start, end, strand, swapped, keep, *errors) in enumerate(fragments, 1):
-            step = 1 if strand == '+' else -1
-            bases = self.genome[start - 1:end + 1]
-            if strand == '-':
-                bases = revcomp(bases)
-            bases = bases[1:]  # 5' to 3' on the original strand, and one base more
-            positions = range(start, end + 1) if step > 0 else range(end - 1, start - 2, -1)
-            converted = []
-            size = end - start
-            for first in (0, size - READ):
-                window = range(first, first + READ + 1)
+    def files(self, fragments):
+        """Fragments as (start, end, original strand, swapped, {unconverted positions}, {offset in R1: read base})."""
+        reads, log = ([], []), []
+        for number, (start, end, strand, swapped, keep, errors) in enumerate(fragments, 1):
+            # 5' to 3' on the original strand, and one base more.
+            if strand == 'plus':
+                bases, positions = self.genome[start:end + 1], range(start, end + 1)
+            else:
+                bases, positions = revcomp(self.genome[start - 1:end]), range(end - 1, start - 2, -1)
+            converted, changes = [], []
+            for first in (0, end - start - READ):
                 shown = ''
-                for i in window:
+                for i in range(first, first + READ + 1):
                     change = bases[i] == 'C' and positions[i] not in keep
                     shown += 'T' if change else bases[i]
                     if change:
-                        changes.append(f'chr:1\t{positions[i] + 1}\tconverted_CH\n')
+                        changes.append(str(positions[i] + 1))
                 converted.append(shown[:-1])
-            one, two = converted[0], revcomp(converted[1])
-            if swapped:
-                one, two = two, one
-            for i in errors:
-                one = one[:i] + ('A' if one[i] != 'A' else 'G') + one[i + 1:]
-            for mate, read in enumerate((one, two), 1):
-                suffix = f'/{mate}' if bwa else f'_R{mate}'
-                reads[mate - 1].append((f'{number}_chr:1:{start + 1}-{end}{suffix}', read, 'I' * READ))
-        paths = self.temp / 's1.fq', self.temp / 's2.fq', self.temp / 'positional_changes.txt'
+            pair = [converted[0], revcomp(converted[1])][::-1 if swapped else 1]
+            pair[0] = ''.join(errors.get(i, b) for i, b in enumerate(pair[0]))
+            place = f'chr:1:{start + 1}-{end}'
+            for mate, read in enumerate(pair, 1):
+                reads[mate - 1].append((f'{number}_{place}_R{mate}', read, 'I' * READ))
+            log.append(f'{number}\t{place}\t{strand}\t{int(swapped)}\t{",".join(changes)}\n')
+        paths = self.temp / 's1.fq', self.temp / 's2.fq', self.temp / 'sherman_truth.tsv'
         for path, records in zip(paths, reads):
             fastq(path, records)
-        paths[2].write_text(''.join(changes))
+        paths[2].write_text(''.join(log))
         return paths
 
     def test_strand_protocols(self):
-        for bwa in (False, True):
-            for protocol, strand, swapped, segment in (('OT', '+', False, '+:C2T'), ('OB', '-', False, '-:G2A'),
-                                                       ('CTOT', '+', True, '-:C2T'), ('CTOB', '-', True, '+:G2A')):
-                cytosine = 110 if strand == '+' else 111
-                for state, keep in (('M', {cytosine}), ('U', set())):
-                    paths = self.files([(100, 220, strand, swapped, keep, 4)], bwa)
-                    truths, [row], _ = self.write(ext.parse_sherman(*paths, self.fasta, 'non-directional'),
-                                                  'sherman', 'non-directional')
-                    self.assertEqual((row['strand_protocol'], row['segments']),
-                                     (protocol, f'chr:1:100-220:{segment}:120='))
-                    self.assertIn(f'chr:1:{cytosine}:{strand}:{state}', row['cpg_truth'].split(','))
-                    self.check_scoring(truths)
+        for protocol, strand, swapped, segment in (('OT', 'plus', False, '+:C2T'), ('OB', 'minus', False, '-:G2A'),
+                                                   ('CTOT', 'plus', True, '-:C2T'), ('CTOB', 'minus', True, '+:G2A')):
+            cytosine, sign = (110, '+') if strand == 'plus' else (111, '-')
+            for state, keep in (('M', {cytosine}), ('U', set())):
+                paths = self.files([(100, 220, strand, swapped, keep, {4: 'N'})])
+                truths, [row], _ = self.write(ext.parse_sherman(*paths, self.fasta, 'non-directional'),
+                                              'sherman', 'non-directional')
+                self.assertEqual((row['strand_protocol'], row['segments']),
+                                 (protocol, f'chr:1:100-220:{segment}:120='))
+                self.assertIn(f'chr:1:{cytosine}:{sign}:{state}', row['cpg_truth'].split(','))
+                self.check_scoring(truths)
+
+    def test_reads_do_not_decide_the_strand(self):
+        """Reads without any information still get the strand of the log."""
+        paths = self.files([(100, 220, 'minus', True, set(), dict.fromkeys(range(READ), 'A'))])
+        [pair] = ext.parse_sherman(*paths, self.fasta, 'non-directional')
+        self.assertEqual((pair.reverse, pair.chemistry, pair.mates[0].bases), (False, 'G2A', 'A' * READ))
 
     def test_only_covered_cpgs_of_the_converted_strand(self):
-        paths = self.files([(100, 220, '+', False, {180})])
+        paths = self.files([(100, 220, 'plus', False, {180}, {})])
         _, [row], _ = self.write(ext.parse_sherman(*paths, self.fasta, 'directional'), 'sherman', 'directional')
         covered = [*range(100, 140), *range(180, 220)]
         expected = [f'chr:1:{p}:+:{"M" if p == 180 else "U"}' for p in covered if self.genome[p:p + 2] == 'CG']
         self.assertEqual(row['cpg_truth'].split(','), expected)
 
-    def test_truth_set_is_divided_among_adjacent_fragments(self):
-        """The second fragment continues the run of the first one inside its last window."""
-        for strand, second in (('+', (190, 330)), ('-', (1, 131))):
-            fragments = [(100, 220, strand, False, set(range(195, 220) if strand == '+' else range(100, 125))),
-                         (*second, strand, False, set()), (600, 720, '+', False, {610})]
-            pairs = list(ext.parse_sherman(*self.files(fragments), self.fasta, 'directional'))
-            for pair, (_, _, _, _, keep) in zip(pairs, fragments, strict=True):
-                reported = {p for m in pair.mates for p in m.columns}
-                original = 'C' if pair.chemistry == 'C2T' else 'G'
-                self.assertEqual(pair.converted & reported,
-                                 {p for p in reported if self.genome[p] == original and p not in keep})
+    def test_error_hides_opposite_states_of_adjacent_pairs(self):
+        """Neighbours cover one CpG, converted in the first and not in the second, and both reads show it converted."""
+        for strand, cytosine, first, second, shown in (('plus', 180, (100, 220), (150, 290), 'T'),
+                                                       ('minus', 181, (170, 290), (110, 215), 'A')):
+            offset = cytosine - second[0] if strand == 'plus' else second[1] - 1 - cytosine
+            fragments = [(*first, strand, False, set(), {}), (*second, strand, False, {cytosine}, {offset: 'T'})]
+            for order, states in ((fragments, 'UM'), (fragments[::-1], 'MU')):
+                pairs = list(ext.parse_sherman(*self.files(order), self.fasta, 'directional'))
+                for pair, state in zip(pairs, states, strict=True):
+                    observed = {p: b for m, reverse in zip(pair.mates, (pair.reverse, not pair.reverse))
+                                for p, b in zip(m.columns, revcomp(m.bases) if reverse else m.bases)}
+                    self.assertEqual(observed[cytosine], shown)
+                    cpgs = [c for c in ext.cpg_states(pair, self.fasta) if c.startswith(f'chr:1:{cytosine}:')]
+                    self.assertEqual(cpgs, [f'chr:1:{cytosine}:{"+" if strand == "plus" else "-"}:{state}'])
 
     def test_contradictions(self):
-        paths = self.files([(100, 220, '+', False, set())])
-        with open(paths[2], 'a') as changes:
-            changes.write('chr:1\t1500\tconverted_CH\n')
-        with self.assertRaisesRegex(ValueError, 'fits no read'):
-            list(ext.parse_sherman(*paths, self.fasta, 'directional'))
-        paths = self.files([(100, 100 + 2 * READ, '+', False, set())])
+        def parse(mode='directional'):
+            return list(ext.parse_sherman(*paths, self.fasta, mode))
+
+        paths = self.files([(100, 220, 'plus', False, set(), {})])
+        log = paths[2].read_text()
+        guanine = 1 + self.genome.index('G', 100)
+        for changed, message in ((log.replace('\t0\t', '\t1\t'), 'CTOT is not directional'),
+                                 (log.replace('plus', 'minus'), 'contradict the reference'),
+                                 (log.rstrip('\n') + f',{guanine}\n', 'contradict the reference'),
+                                 (log.rstrip('\n') + ',1500\n', 'contradict the reference'),
+                                 (log.replace('1\tchr', '2\tchr', 1), 'the log has pair 2'),
+                                 (log + log, 'longer')):
+            paths[2].write_text(changed)
+            with self.assertRaisesRegex(ValueError, message):
+                parse()
+        paths = self.files([(100, 100 + 2 * READ, 'plus', False, set(), {})])
         with self.assertRaisesRegex(ValueError, 'overlapping mates'):
-            list(ext.parse_sherman(*paths, self.fasta, 'directional'))
+            parse()
+
+    def test_only_the_pinned_script_is_instrumented(self):
+        script = self.temp / 'Sherman'
+        script.write_text("my $sherman_version = '0.1.9';\n")
+        with self.assertRaisesRegex(ValueError, 'is not Sherman at commit c6f1c9b'):
+            ext.instrument(script)
 
 
 if __name__ == '__main__':
