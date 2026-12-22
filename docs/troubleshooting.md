@@ -9,14 +9,14 @@ CITLALI reads R1 and R2 together; it does not repair or re-pair separate files. 
 Open `citlali.html` and check the number of input and mapped **pairs** and the library direction. Compare the direction with the library protocol using the [orientation table](guide/run.md#library-settings). A wrong direction can still produce mapped reads. If it was wrong, rerun the FASTQs with the correct `-d` in a **new** output directory; exporting the old placement does not fix it. Do not choose a protocol solely by the highest mapping rate.
 
 - **No coverage file:** check the mode and selected outputs. DNA and methylation BAM-only runs do not write coverage. [Export coverage](guide/results.md#export) from a saved methylation run if needed.
-- **Coverage file exists but is empty or smaller than expected:** look at mapped fragments, molecule groups and callable CpGs. A mapped base may not be eligible after grouping, end exclusions, correspondence or confidence checks. See the [counting rules](reference/methylation.md).
+- **Coverage file exists but is empty or smaller than expected:** look at mapped fragments, molecule groups and callable CpGs. A mapped base may not be eligible after grouping, end exclusions, correspondence or confidence checks. See the [counting rules](reference/methylation.md#counting-rules).
 - **An end looks biased:** check in the M-bias charts how many calls the biased positions have. The [calibration guide](guide/calibrate.md) explains how to compare alternative end settings and distinguish read-through 3′ ends.
 
 ## A job runs out of memory or temporary disk
 
 If the error names memory, check the physical RAM, the allocation for this job/container, and any explicit `-m` limit. The **16 GB machine minimum** is distinct from the [application budget](guide/results.md#memory-budget). Do not set the budget equal to all installed RAM. Select only the required indexes at preparation (`-i meth` or `-i dna`); if necessary increase the job allocation or, for preparation or mapping, reduce worker concurrency with `-t`. The reference and required indexes still have to fit.
 
-If a write fails for lack of disk space, check **both the output filesystem and scratch**. By default scratch is beside the output. For mapping or export, pass `-T` followed by an **existing writable directory** with enough free space to hold temporary sort files. The final BAM, saved fragments and reports still need space at `-o`. Moving scratch does not move final outputs. Retry after correcting the space or permissions; no completed output is overwritten.
+If a write fails for lack of disk space, check **both the output filesystem and scratch**. By default scratch is beside the output. For mapping or export, pass `-T` followed by an **existing writable directory** with enough free space to hold temporary sort files. The final BAM, saved fragments and reports still need space at `-o`. Moving scratch does not move final outputs. Correct the space or permissions, then retry.
 
 ## The reference or output cannot be opened
 

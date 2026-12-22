@@ -1,15 +1,53 @@
 # Fragment placement
 
-CITLALI uses mate overlap and terminal adapter evidence to infer the physical ends of a fragment. Matching sequences can also occur at opposite ends of a long fragment that contains two similar genomic copies. If a proposed overlap has substantial quality-weighted disagreements or would discard a suffix long enough to check for an adapter, the overlap alone cannot establish the ends. CITLALI checks adapter evidence and can use the reference to resolve the remaining pairs. When the physical end is resolved, read-through suffixes beyond that end are treated as technical sequence. The canonical placement uses the eligible template observations and keeps the original observations available for the BAM projection and optional fragment artifact.
+CITLALI places R1 and R2 together, as two observations of one fragment. DNA and WGBS use the same procedure. WGBS searches converted indexes and scores candidates against the original reference with strand-specific conversion rules.
 
-For resolved overlaps, the search uses shared physical sequence blocks linked to both reads. For separated or unresolved pairs, the mapper combines compatible R1 and R2 seed hits when selecting reference windows. It can compare separated placement with overlap lengths supported by retained reference hits and raw observations. For separated placements on one source, the mapper bounds the reference gap between the inner ends of the mates. Seed ranking projects those ends from the hits, and placement uses the aligned ends. The middle of a separated pair stays unsequenced. Base qualities from both reads inform placement at each shared physical position. When comparing possible fragment lengths, agreement within a C/T or G/A class that the library conversion can collapse contributes half the weight of a four-base match. Non-directional search averages the two orientation weights.
+## Finding the fragment ends
 
-The mapper looks up sampled words, joins compatible hits, and reserves candidate space for uncovered parts of a fragment. When the two ends need separate queries, they share a candidate pool. Repeated hits on the same stretch are merged to make room for other copies. A pair of compatible hits can distinguish a genomic copy even when each end alone is repetitive. Candidate selection gives priority to retaining both ends of such a pair.
+Mate overlap and adapter sequence show where the fragment ends. When the end is known, read bases beyond it are treated as technical sequence, such as adapter. The BAM and the fragment file still keep the original reads.
 
-A well-supported interval can trigger a bounded search for a shorter arm using exact words and words with one substitution. In a partially explained block, this extra search requires enough possible word starts to span two index sampling periods. A whole unexplained block requires one period. Shorter intervals can still be placed from initial hits or by extending a nearby alignment. DNA and WGBS share the placement procedure. WGBS searches converted indexes and scores candidates against the canonical reference with strand-specific conversion rules.
+An apparent overlap can be wrong: a long fragment with two similar genomic copies can have matching sequence at its opposite ends. The overlap alone is not enough when
 
-The mapper compares contiguous and split placement, considering insertions, deletions, unassigned bases, and the cost of starting another genomic source. A chimeric fragment can have several source intervals in fragment order, and each can be supported by either or both mates. The BAM shows a read's additional mapped pieces as supplementary alignments. A very short or repetitive arm can remain unassigned, and bases between reported pieces can appear soft-clipped. Interpret the split as a placement of the sequenced fragment.
+- the overlapping bases disagree substantially, weighted by quality; or
+- it would discard a read end long enough to check for an adapter.
 
-At an observed junction the mapper compares an unassigned sequence with a short periodic pattern and with additional genomic sequence. A periodic pattern can explain an insert, but the genomic placement must meet the reporting threshold without that contribution. A true repetitive source can be difficult to distinguish from an insert. Unique flanking bases help distinguish the two.
+CITLALI then checks for an adapter and can use the reference to decide between the remaining possibilities.
 
-The search is heuristic. It limits postings examined for repetitive words, retained anchors (96 per fragment, plus 4 for unexplained ends), and competing placements. An informative seeded alignment can suggest a nearby extension across a gap to an unseeded end. The mapper refines selected spans with affine-gap alignment and records the base correspondences common to the applicable optimal alignments. A competitor can lie outside the explored windows. Observed equal-best placements receive a deterministic representative with MAPQ 0. A search that reached a limit [lowers the estimated MAPQ](bam.md#estimated-mapq). Search diagnostics and confidence status are reported separately. [Report fields](reports.md)
+When fragment lengths are compared, a match within a class that conversion can merge (C/T or G/A) counts half as much as a four-base match. Non-directional libraries use the average of the two orientations.
+
+## Using both mates
+
+- **Overlapping mates:** the search uses the shared sequence of both reads. Base qualities from both reads count at each shared position.
+- **Separated or unresolved mates:** CITLALI combines compatible R1 and R2 hits to select places in the reference. It can compare separated placement with the overlap lengths that the hits and the reads support.
+
+The middle of a separated pair stays unsequenced. On one genomic source, the reference gap between the aligned inner ends of the mates can be at most 1,000 bp. See [mates far apart](limitations.md#mates-far-apart-are-not-placed-as-one-pair).
+
+## Searching for candidates
+
+CITLALI looks up short words from the reads in the index and joins compatible hits.
+
+- Space is reserved for parts of the fragment that have no hit yet.
+- Repeated hits on the same stretch are merged to make room for other copies.
+- When the two ends are searched separately, they share one pool of candidates. A pair of hits can identify a copy even when each end alone is repetitive, so CITLALI keeps both ends of such a pair first.
+
+A well-supported interval can start an extra search for a shorter piece of the fragment. This search uses exact words and words with one substitution. It needs enough unexplained sequence: two sampling periods of the index in a partly explained block, or one period in a wholly unexplained block. Shorter pieces can still be placed from the first hits or by extending a nearby alignment, also across a gap.
+
+The selected places are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
+
+## Split fragments
+
+CITLALI compares contiguous and split placements. The score includes insertions, deletions, unassigned bases and a cost for each additional genomic source.
+
+A chimeric fragment can have several sources, in fragment order. Either or both mates can support each one. The BAM shows additional pieces of a read as supplementary alignments. A very short or repetitive piece can stay unassigned, and bases between pieces can appear soft-clipped. A split describes how the sequenced fragment was placed.
+
+At a junction, inserted bases can come from a short periodic pattern or from another genomic place. CITLALI compares both explanations with leaving the bases unassigned. The genomic placement must reach the reporting threshold without help from a periodic pattern. A true repetitive source can be hard to tell from an insert. Unique flanking bases help.
+
+## Limits of the search
+
+The search is heuristic, so a better place can be missed. It limits
+
+- the index entries examined for repetitive words;
+- the hits kept: 96 per fragment, plus 4 for unexplained ends;
+- the competing placements kept.
+
+If a limit was reached, the [estimated MAPQ](bam.md#estimated-mapq) is lower. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.
