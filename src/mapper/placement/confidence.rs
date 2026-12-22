@@ -1,5 +1,6 @@
 //! Assignment and coordinate support among the retained fragment placements.
 use super::*;
+use crate::mapper::discovery::SeedAnchor;
 use crate::mapper::mapq::{margin_phred, MIN_CORRESPONDENCE_QUALITY};
 
 impl Mapper<'_> {
@@ -16,31 +17,39 @@ impl Mapper<'_> {
         use crate::mapper::mapq::MapqEvidence;
         let selected = &candidates[0];
         let basic = self.profiles.relation(self.profiles.basic_key());
-        let unresolved_competitor = |components: &[Component]| {
-            self.windows.anchors.iter().any(|anchor| {
-                if !anchor.subsampled {
-                    return false;
-                }
-                let query = &anchor.physical;
-                // Project the component back into discovery coordinates.
-                // R1 is left-aligned and R2 is right-aligned. A seed extending
-                // into a discarded terminal suffix cannot support this piece.
-                let shift = if anchor.mate == 1 {
-                    basic.length - relation.length
-                } else {
-                    0
-                };
-                components.iter().any(|component| {
-                    component.comparison == anchor.comparison
-                        && component.span.orientation == anchor.orientation
-                        && component.span.contig == anchor.contig_id
-                        && component.first + shift <= query.start
-                        && query.end <= component.end + shift
-                        && component.span.start <= anchor.support_reference_start
-                        && anchor.support_reference_end <= component.span.end
+        let subsampled_support =
+            |anchors: &[SeedAnchor], length: usize, components: &[Component]| {
+                anchors.iter().any(|anchor| {
+                    if !anchor.subsampled {
+                        return false;
+                    }
+                    let query = &anchor.physical;
+                    // Project the component back into discovery coordinates.
+                    // R1 is left-aligned and R2 is right-aligned. A seed extending
+                    // into a discarded terminal suffix cannot support this piece.
+                    let shift = if anchor.mate == 1 {
+                        length - relation.length
+                    } else {
+                        0
+                    };
+                    components.iter().any(|component| {
+                        component.comparison == anchor.comparison
+                            && component.span.orientation == anchor.orientation
+                            && component.span.contig == anchor.contig_id
+                            && component.first + shift <= query.start
+                            && query.end <= component.end + shift
+                            && component.span.start <= anchor.support_reference_start
+                            && anchor.support_reference_end <= component.span.end
+                    })
                 })
-            })
-        };
+            };
+        let unresolved_competitor =
+            |components: &[Component]| match self.confirmed_overlap(relation.identity) {
+                Some(overlap) => {
+                    subsampled_support(&overlap.windows.anchors, relation.length, components)
+                }
+                None => subsampled_support(&self.windows.anchors, basic.length, components),
+            };
         let mut confidence = Vec::with_capacity(groups.len());
         for group in groups {
             let first = &selected.components[group.start];

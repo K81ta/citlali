@@ -125,6 +125,8 @@ struct MappingTrace {
     thinned_hits: u64,
     seed_limit_reached: bool,
     rescue: RescueTrace,
+    /// A raw overlap was questioned and the separated mates were searched too.
+    separated_fallback: bool,
     anchors: Vec<AnchorTrace>,
     placement: Option<PlacementTrace>,
     masked_atoms: MaskCounts,
@@ -214,7 +216,13 @@ pub(crate) struct RescueTrace {
 }
 
 pub(crate) fn rescue(value: RescueTrace) {
-    mapping(|trace| trace.rescue = value);
+    mapping(|trace| {
+        let rescue = &mut trace.rescue;
+        rescue.eligible_primary_anchors += value.eligible_primary_anchors;
+        rescue.ran |= value.ran;
+        rescue.truncated |= value.truncated;
+        rescue.anchors_added += value.anchors_added;
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -243,7 +251,12 @@ pub(crate) struct AnchorTrace {
 pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize) {
     mapping(|trace| {
         let found = anchors.len() - injected;
-        let primary = found - trace.rescue.anchors_added as usize;
+        // Rescue counts add up over the searches of a fragment.
+        let known = trace
+            .anchors
+            .iter()
+            .filter(|a| a.origin == AnchorOrigin::Rescue);
+        let primary = found - (trace.rescue.anchors_added as usize - known.count());
         for (i, anchor) in anchors.iter_mut().enumerate() {
             anchor.origin = if i < primary {
                 AnchorOrigin::Primary
@@ -253,7 +266,7 @@ pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize) {
                 AnchorOrigin::Injected
             };
         }
-        trace.anchors = anchors;
+        trace.anchors.extend(anchors);
     });
 }
 
@@ -272,7 +285,7 @@ pub(crate) fn comparison_name(comparison: ComparisonPolicy) -> &'static str {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub(crate) struct PlacementTrace {
     pub(crate) domains: usize,
     pub(crate) overlap_domains: usize,
@@ -320,8 +333,28 @@ pub(crate) struct ComponentTrace {
     pub(crate) periodic_competitor: bool,
 }
 
+/// Search sizes of one physical interpretation. A fragment searched again
+/// with its mates separated adds them up.
+pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 3]) {
+    mapping(|trace| {
+        let placement = trace.placement.get_or_insert_default();
+        placement.domains += domains;
+        placement.overlap_domains += overlap_domains;
+        placement.scheduled_relations += scheduled_relations;
+    });
+}
+
+/// The witnesses that all searches of the fragment left.
 pub(crate) fn placement(value: PlacementTrace) {
-    mapping(|trace| trace.placement = Some(value));
+    mapping(|trace| {
+        let placement = trace.placement.get_or_insert_default();
+        placement.selected_relation = value.selected_relation;
+        placement.witnesses = value.witnesses;
+    });
+}
+
+pub(crate) fn separated_fallback() {
+    mapping(|trace| trace.separated_fallback = true);
 }
 
 pub(crate) fn components(value: Vec<ComponentTrace>) {

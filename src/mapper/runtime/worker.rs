@@ -31,6 +31,7 @@ impl DiscoveryAdmission {
         &'a self,
         evidence: FragmentEvidenceView<'_, '_>,
         mode: crate::mapper::model::AnalysisMode,
+        max_mate_gap: u64,
         memory: &MemoryBudget,
         progress_reserve_bytes: usize,
         cancelled: &AtomicBool,
@@ -43,7 +44,13 @@ impl DiscoveryAdmission {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            match admit_candidate_discovery(evidence, mode, memory, progress_reserve_bytes) {
+            match admit_candidate_discovery(
+                evidence,
+                mode,
+                max_mate_gap,
+                memory,
+                progress_reserve_bytes,
+            ) {
                 Ok(credit) => {
                     *active += 1;
                     return Ok(Some((credit, DiscoveryLease(self))));
@@ -127,6 +134,33 @@ impl MappingWorkers<'_> {
         }
     }
 
+    /// Search one interpretation of the fragment ends. `None` if the run was
+    /// cancelled while waiting for memory.
+    fn discover(
+        &self,
+        evidence: FragmentEvidenceView<'_, '_>,
+    ) -> Result<Option<CandidateWindows>, RuntimeError> {
+        let Some((credit, _lease)) = self.discovery_admission.admit(
+            evidence,
+            self.context.mode,
+            self.config.search_policy.max_mate_gap,
+            self.memory,
+            self.progress_reserve_bytes,
+            self.cancelled,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(discover_candidate_windows_admitted(
+            evidence,
+            self.context.reference,
+            self.context.index,
+            self.context.mode,
+            self.config.search_policy,
+            credit,
+        )?))
+    }
+
     fn process_fragment(
         &self,
         fragment: FragmentView<'_>,
@@ -151,38 +185,32 @@ impl MappingWorkers<'_> {
         let evidence = FragmentEvidenceView::new(fragment, &interpretation);
         let candidates =
             if can_exceed_floor(evidence, self.config.search_policy.validity_floor.score()) {
-                let Some((credit, lease)) = self.discovery_admission.admit(
-                    evidence,
-                    self.context.mode,
-                    self.memory,
-                    self.progress_reserve_bytes,
-                    self.cancelled,
-                )?
-                else {
+                let Some(windows) = self.discover(evidence)? else {
                     return Ok(());
                 };
-                let incumbent = discover_candidate_windows_admitted(
-                    evidence,
-                    self.context.reference,
-                    self.context.index,
-                    self.context.mode,
-                    self.config.search_policy,
-                    credit,
-                )?;
-                drop(lease);
-                Some(incumbent)
+                Some(windows)
             } else {
                 None
             };
-        let mapped = map_fragment(
+        // A homologous stretch at both inner ends also looks like an overlap.
+        let separated = interpretation.without_direct_overlap();
+        let separated = separated
+            .as_ref()
+            .map(|open| FragmentEvidenceView::new(fragment, open));
+        let mapped = match map_fragment(
             evidence,
             candidates,
+            separated,
+            |evidence| self.discover(evidence),
             self.context,
             self.config,
             scratch,
             self.memory,
             self.progress_reserve_bytes,
-        )?;
+        ) {
+            Err(RuntimeError::Cancelled) => return Ok(()),
+            mapped => mapped?,
+        };
 
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::finish_mapping(evidence.global_ordinal());
@@ -234,9 +262,11 @@ struct MappedFragmentWork {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn map_fragment(
-    evidence: FragmentEvidenceView<'_, '_>,
+fn map_fragment<'a, 'i>(
+    mut evidence: FragmentEvidenceView<'a, 'i>,
     candidates: Option<CandidateWindows>,
+    separated: Option<FragmentEvidenceView<'a, 'i>>,
+    discover: impl Fn(FragmentEvidenceView<'_, '_>) -> Result<Option<CandidateWindows>, RuntimeError>,
     context: MapperRunContext<'_>,
     config: RuntimeConfig,
     scratch: &mut FinalizerScratch,
@@ -244,7 +274,7 @@ fn map_fragment(
     progress_reserve_bytes: usize,
 ) -> Result<MappedFragmentWork, RuntimeError> {
     let policy = config.score_policy;
-    let placement = if let Some(windows) = candidates {
+    let prepare = |evidence, windows| {
         Mapper::new(
             windows,
             evidence,
@@ -253,11 +283,37 @@ fn map_fragment(
             config.search_policy.validity_floor.score(),
             memory,
             progress_reserve_bytes,
-        )?
-        .map()?
-    } else {
-        MappingResult::unmapped(Default::default())
+        )
     };
+    let placement =
+        if let Some(windows) = candidates {
+            let mut mapper = prepare(evidence, windows)?;
+            let mut found = mapper.search()?;
+            match separated {
+                Some(open) if !mapper.settled(&found) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::separated_fallback();
+                    let overlap = mapper.question(found)?;
+                    let Some(windows) = discover(open)? else {
+                        return Err(RuntimeError::Cancelled);
+                    };
+                    let mut mapper = prepare(open, windows)?;
+                    found = mapper.search()?;
+                    mapper.compete(&mut found, overlap)?;
+                    let result = mapper.conclude(found)?;
+                    // A confirmed overlap keeps its raw evidence.
+                    if result.best.as_ref().is_some_and(|best| {
+                        best.physical_overlap_length != evidence.physical_overlap()
+                    }) {
+                        evidence = open;
+                    }
+                    result
+                }
+                _ => mapper.conclude(found)?,
+            }
+        } else {
+            MappingResult::unmapped(Default::default())
+        };
     let record_bytes = record_memory_upper_bound(evidence)?;
     let record_memory = memory
         .try_acquire_now(record_bytes, progress_reserve_bytes)?
@@ -382,6 +438,8 @@ mod tests {
         let result = map_fragment(
             evidence,
             Some(windows),
+            None,
+            |_| unreachable!("no direct overlap"),
             context,
             super::super::tests::config(memory.limit_bytes()),
             &mut FinalizerScratch::new(),

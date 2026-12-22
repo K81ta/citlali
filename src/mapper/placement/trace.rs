@@ -12,14 +12,8 @@ fn relation_name(key: RelationKey) -> String {
     }
 }
 
-pub(super) fn candidates(
-    ranked: &[Ranked],
-    [domains, overlap_domains, scheduled_relations]: [usize; 3],
-) {
+pub(super) fn candidates(ranked: &[Ranked]) {
     crate::diagnostics::placement(PlacementTrace {
-        domains,
-        overlap_domains,
-        scheduled_relations,
         selected_relation: ranked.first().map(|r| relation_name(r.relation)),
         witnesses: ranked
             .iter()
@@ -33,7 +27,7 @@ pub(super) fn candidates(
                     .collect(),
             })
             .collect(),
-        components: Vec::new(),
+        ..Default::default()
     });
 }
 

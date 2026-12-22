@@ -30,6 +30,10 @@ impl Default for SearchPolicy {
 impl SearchPolicy {
     pub(crate) const PRIMARY_ANCHORS: usize = 96;
     pub(crate) const RESCUE_ANCHORS: usize = 4;
+    /// Anchored loci beside which a missing mate is searched, one anchor each.
+    pub(crate) const LOCAL_ANCHORS: usize = 8;
+    /// A wider allowed gap does not widen the search beside an anchor.
+    pub(crate) const MAX_LOCAL_GAP: u64 = 4096;
     /// Maximum reference gap between aligned inner ends of a separated same-source pair.
     pub(crate) const DEFAULT_MAX_MATE_GAP: u64 = 1000;
     pub(crate) const MIN_SEED: usize = 8;
@@ -42,8 +46,11 @@ impl SearchPolicy {
     pub(crate) fn rescue_anchors() -> usize {
         scaled(Self::RESCUE_ANCHORS, 16)
     }
+    pub(crate) fn local_anchors() -> usize {
+        scaled(Self::LOCAL_ANCHORS, 4)
+    }
     pub(crate) fn anchors() -> usize {
-        Self::primary_anchors() + Self::rescue_anchors()
+        Self::primary_anchors() + Self::rescue_anchors() + Self::local_anchors()
     }
     pub(crate) fn witnesses() -> usize {
         scaled(Self::WITNESSES, 4)

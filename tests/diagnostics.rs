@@ -224,6 +224,12 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert!(some(
         &|f| f["report"]["physical_resolution"] == "direct_overlap"
     ));
+    // A tied overlap is compared with the separated mates, a clear one is not.
+    assert!(some(&|f| f["mapping"]["separated_fallback"] == true));
+    assert!(some(&|f| {
+        f["mapping"]["separated_fallback"] == false
+            && f["report"]["physical_resolution"] == "direct_overlap"
+    }));
 }
 
 #[test]

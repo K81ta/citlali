@@ -98,6 +98,22 @@ impl Component {
     }
 }
 
+/// Ranked witnesses of one interpretation of the fragment ends, with the
+/// search that found them.
+pub(crate) struct Witnesses {
+    ranked: Vec<Ranked>,
+    diagnostics: crate::mapper::mapq::SearchDiagnostics,
+    _memory: MemoryAccount,
+}
+
+/// A raw overlap whose placement was questioned. Its witnesses compete with
+/// those of the separated mates.
+pub(crate) struct Incumbent {
+    relation: RelationKey,
+    windows: CandidateWindows,
+    found: Witnesses,
+}
+
 pub(crate) struct Mapper<'a> {
     reference: &'a CanonicalReference,
     policy: WholeFragmentScorePolicy,
@@ -105,6 +121,7 @@ pub(crate) struct Mapper<'a> {
     profiles: Profiles<'a>,
     memory: MemoryAccount,
     windows: CandidateWindows,
+    incumbent: Option<Incumbent>,
 }
 impl<'a> Mapper<'a> {
     pub(crate) fn new(
@@ -127,13 +144,118 @@ impl<'a> Mapper<'a> {
             profiles: Profiles::new(evidence),
             memory,
             windows,
+            incumbent: None,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn map(&mut self) -> Result<MappingResult, MapperError> {
-        let mut result = MappingResult::unmapped(self.windows.diagnostics);
+        let found = self.search()?;
+        self.conclude(found)
+    }
+
+    /// Whether a complete, ungapped and well separated single source leaves
+    /// no reason to doubt the physical relation that was searched.
+    pub(crate) fn settled(&self, found: &Witnesses) -> bool {
+        let Some(best) = found.ranked.first() else {
+            return false;
+        };
+        let [c] = best.components.as_slice() else {
+            return false;
+        };
+        let relation = self.profiles.relation(best.relation);
+        let margin = found
+            .ranked
+            .get(1)
+            .map(|second| crate::mapper::mapq::margin_phred(best.score, second.score));
+        (0..c.first)
+            .chain(c.end..relation.length)
+            .all(|q| !self.profiles.retained(&relation, q))
+            && (c.end - c.first) as u64 == c.span.end - c.span.start
+            && margin
+                .is_none_or(|m| m >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY))
+            && self.shortfall(&relation, c) < Cost::from(self.policy.substitution_cost)
+    }
+
+    /// Score a source lacks to a perfect match of its reads, on its own
+    /// strand and chemistry.
+    fn shortfall(&self, relation: &Relation, c: &Component) -> Cost {
+        let bases = b"ACGTN".map(crate::mapper::alignment_semantics::prepare_reference_base);
+        let upper: Cost = (c.first..c.end)
+            .map(|q| {
+                let likelihoods = self.profiles.genomic_likelihoods(
+                    relation,
+                    q,
+                    c.span.orientation,
+                    c.comparison,
+                );
+                bases
+                    .iter()
+                    .map(|b| b.score(likelihoods, c.comparison, self.policy.substitution_cost))
+                    .max()
+                    .map_or(0, Cost::from)
+            })
+            .sum();
+        upper - Cost::from(c.score)
+    }
+
+    /// Keep what a questioned overlap needs to compete, and release the
+    /// working storage before the separated mates are searched.
+    pub(crate) fn question(self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
+        for witness in &mut found.ranked {
+            witness.components.shrink_to_fit();
+        }
+        found.ranked.shrink_to_fit();
+        let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
+        found._memory.ensure(
+            found.ranked.len() * size_of::<Ranked>() + components * size_of::<Component>(),
+        )?;
+        Ok(Incumbent {
+            relation: self.profiles.basic_key(),
+            windows: self.windows,
+            found,
+        })
+    }
+
+    /// Compare a questioned overlap with the relations this mapper found for
+    /// the same two reads, under one score and with all witnesses retained.
+    pub(crate) fn compete(
+        &mut self,
+        found: &mut Witnesses,
+        mut incumbent: Incumbent,
+    ) -> Result<(), MapperError> {
+        found._memory.ensure(self.witness_bytes())?;
+        found.ranked.append(&mut incumbent.found.ranked);
+        rank_witnesses(&mut found.ranked);
+        found.diagnostics.absorb(incumbent.found.diagnostics);
+        self.windows.adopt_seeds(&incumbent.windows);
+        self.incumbent = Some(incumbent);
+        Ok(())
+    }
+
+    /// The questioned overlap, if it is the selected relation after all. Its
+    /// two mates were searched as one sequence, so that search decides what
+    /// is known about it. A search of either mate alone says less.
+    fn confirmed_overlap(&self, selected: RelationKey) -> Option<&Incumbent> {
+        self.incumbent
+            .as_ref()
+            .filter(|overlap| overlap.relation == selected)
+    }
+
+    /// Room for the retained witnesses and as many new ones.
+    fn witness_bytes(&self) -> usize {
+        2 * SearchPolicy::witnesses()
+            * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
+    }
+
+    pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
+        let mut found = Witnesses {
+            ranked: Vec::new(),
+            diagnostics: self.windows.diagnostics,
+            _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
+        };
         if self.profiles.maximum <= i128::from(self.floor) {
-            return Ok(result);
+            return Ok(found);
         }
         let allowance = (self.profiles.maximum - Cost::from(self.floor)).max(0);
         let drift = (allowance / Cost::from(self.policy.gap_extend_cost)) as usize;
@@ -150,21 +272,18 @@ impl<'a> Mapper<'a> {
         } else {
             Vec::new()
         };
-        let mut diagnostics = self.windows.diagnostics;
-        diagnostics.genomic_candidates = domains.len() as u64
+        found.diagnostics.genomic_candidates = domains.len() as u64
             + (schedule.len().saturating_sub(1) as u64) * (overlap_domains.len() as u64);
         #[cfg(feature = "diagnostics")]
         let (overlaps, relations) = (overlap_domains.len(), schedule.len());
         let reference_windows = refine::ReferenceWindows::new(self, &domains, &overlap_domains)?;
         let windows = reference_windows.windows(&domains, &overlap_domains);
-        let mut witness_memory =
-            MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes);
-        witness_memory.ensure(
-            2 * SearchPolicy::witnesses()
-                * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
+        found._memory.ensure(
+            self.witness_bytes()
                 + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
-        let mut candidates = Vec::<Ranked>::with_capacity(2 * SearchPolicy::witnesses());
+        let candidates = &mut found.ranked;
+        candidates.reserve(2 * SearchPolicy::witnesses());
         for (upper, key) in schedule {
             // An overlap has its own raw-to-physical correspondence. Even a
             // relation that cannot win can supply the closest competitor.
@@ -194,26 +313,37 @@ impl<'a> Mapper<'a> {
                     p
                 }));
             }
-            rank_witnesses(&mut candidates);
+            rank_witnesses(candidates);
         }
         drop(windows);
         drop(reference_windows);
         #[cfg(feature = "diagnostics")]
-        trace::candidates(&candidates, [domains.len(), overlaps, relations]);
+        crate::diagnostics::searched([domains.len(), overlaps, relations]);
+        Ok(found)
+    }
+
+    pub(crate) fn conclude(&mut self, found: Witnesses) -> Result<MappingResult, MapperError> {
+        let Witnesses {
+            ranked: candidates,
+            diagnostics,
+            _memory: mut witness_memory,
+        } = found;
+        let mut result = MappingResult::unmapped(diagnostics);
+        #[cfg(feature = "diagnostics")]
+        trace::candidates(&candidates);
         let Some(selected) = candidates.first() else {
-            result.search = diagnostics;
             return Ok(result);
         };
+        if let Some(overlap) = self.confirmed_overlap(selected.relation) {
+            result.search.limit_as(&overlap.found.diagnostics);
+        }
         let second = candidates.get(1).map(|c| c.score);
         let tied = second == Some(selected.score);
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);
         witness_memory.ensure(
-            2 * SearchPolicy::witnesses()
-                * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
-                + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
+            self.witness_bytes() + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
-        result.search = diagnostics;
         result.equal_best_distinct_identity = tied;
         let key = selected.relation;
         let mut features = crate::mapper::mapq::MapqEvidence::new(selected.score, second);

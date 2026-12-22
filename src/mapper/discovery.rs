@@ -127,6 +127,19 @@ impl CandidateWindows {
         &self.seed_observations
     }
 
+    /// Raw bases that seeded the same reads under another interpretation.
+    pub(super) fn adopt_seeds(&mut self, other: &Self) {
+        for (mine, theirs) in self
+            .seed_observations
+            .iter_mut()
+            .zip(&other.seed_observations)
+        {
+            for (mine, theirs) in mine.iter_mut().zip(theirs) {
+                *mine |= theirs;
+            }
+        }
+    }
+
     pub(super) fn supports(&self, id: crate::mapper::evidence::RawObservationId) -> bool {
         self.seed_observations[id.mate().index()][id.raw_offset()]
     }
@@ -143,14 +156,18 @@ fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>) -> usize {
         .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<SeedAnchor>())
 }
 
-fn discovery_scratch(evidence: FragmentEvidenceView<'_, '_>, mode: AnalysisMode) -> usize {
+fn discovery_scratch(
+    evidence: FragmentEvidenceView<'_, '_>,
+    mode: AnalysisMode,
+    max_mate_gap: u64,
+) -> usize {
     let raw = evidence.template_observation_count();
     let per_route = evidence.physical_overlap().unwrap_or(raw);
     let symbols = per_route.saturating_mul(if mode == AnalysisMode::Meth { 4 } else { 2 });
     let projection = 3 * std::mem::size_of::<PhysicalSearchObservation>()
         + 2 * std::mem::size_of::<SearchRoute>()
         + std::mem::size_of::<PhysicalBlock>();
-    candidate::workspace_bytes(symbols)
+    candidate::workspace_bytes(symbols, max_mate_gap)
         .saturating_add(symbols.saturating_mul(projection))
         .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<CandidateWindow>())
 }
@@ -164,24 +181,26 @@ pub(crate) fn discover_candidate_windows(
     memory: &MemoryBudget,
     progress_reserve_bytes: usize,
 ) -> Result<CandidateWindows, MapperError> {
-    let credit = admit_candidate_discovery(evidence, mode, memory, progress_reserve_bytes)?;
-    discover_candidate_windows_admitted(
+    let policy = SearchPolicy::default();
+    let credit = admit_candidate_discovery(
         evidence,
-        reference,
-        indexes,
         mode,
-        SearchPolicy::default(),
-        credit,
-    )
+        policy.max_mate_gap,
+        memory,
+        progress_reserve_bytes,
+    )?;
+    discover_candidate_windows_admitted(evidence, reference, indexes, mode, policy, credit)
 }
 
 pub(crate) fn admit_candidate_discovery(
     evidence: FragmentEvidenceView<'_, '_>,
     mode: AnalysisMode,
+    max_mate_gap: u64,
     memory: &MemoryBudget,
     progress_reserve_bytes: usize,
 ) -> Result<MemoryCredit, MemoryError> {
-    let bytes = retained_bytes(evidence).saturating_add(discovery_scratch(evidence, mode));
+    let bytes =
+        retained_bytes(evidence).saturating_add(discovery_scratch(evidence, mode, max_mate_gap));
     memory
         .try_acquire_now(bytes, progress_reserve_bytes)?
         .ok_or_else(|| {

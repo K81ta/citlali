@@ -33,9 +33,18 @@ pub(crate) struct WordHit {
 pub(crate) struct WordMatches<'a> {
     pub(crate) start: usize,
     pub(crate) occurrences: usize,
+    /// Occurrences left by the search on the right flank. The rest are
+    /// located well enough to know that they extend worse.
+    pub(crate) available: usize,
     pub(crate) examined: usize,
-    pub(crate) subsampled: bool,
     pub(crate) hits: &'a [WordHit],
+}
+
+impl WordMatches<'_> {
+    /// Occurrences that nothing is known about.
+    pub(crate) fn unexamined(&self) -> usize {
+        self.available - self.examined
+    }
 }
 
 impl SearchIndex {
@@ -236,8 +245,8 @@ impl SearchIndex {
                 consume(WordMatches {
                     start,
                     occurrences: bucket.len(),
+                    available,
                     examined,
-                    subsampled: available > examined,
                     hits,
                 })
             };
@@ -357,7 +366,7 @@ mod tests {
                         &mut scratch,
                         |word| {
                             assert_eq!(word.examined, word.occurrences);
-                            assert!(!word.subsampled);
+                            assert_eq!(word.unexamined(), 0);
                             let mut positions: Vec<_> = word
                                 .hits
                                 .iter()
@@ -382,6 +391,51 @@ mod tests {
                     .unwrap();
                 assert_eq!(actual, expected, "{space:?}, {changes} changes");
             }
+        }
+    }
+
+    #[test]
+    fn occurrences_with_a_worse_right_flank_are_not_unexamined() {
+        // Eight copies of a word share its right flank. Many others differ
+        // in the first flanking base.
+        let word = b"ACGTTGCA";
+        let mut fasta = Vec::new();
+        for i in 0..64 {
+            let flank: &[u8] = if i < 8 { b"CCGATTAC" } else { b"GCGATTAC" };
+            fasta.extend(format!(">r{i}\n").bytes());
+            fasta.extend([word.as_slice(), flank, b"\n"].concat());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (path, artifact) = (temp.path().join("r.fa"), temp.path().join("ref"));
+        std::fs::write(&path, fasta).unwrap();
+        crate::reference::prepare_reference(&path, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let index =
+            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        assert_eq!(index.key_len(), word.len());
+        for (limit, examined, unexamined) in [(8, 8, 0), (4, 4, 4)] {
+            let mut seen = Vec::new();
+            index
+                .matching_words(
+                    &reference,
+                    WordQuery {
+                        bases: b"ACGTTGCACCGATTAC",
+                        limit,
+                        min_flank: 0,
+                        substitution_starts: None,
+                    },
+                    &mut SearchScratch::default(),
+                    |word| {
+                        if word.start == 0 {
+                            seen.push((word.occurrences, word.examined, word.unexamined()));
+                            // Every examined copy of the best flank is kept.
+                            assert_eq!(word.hits.len(), examined);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(seen, [(64, examined, unexamined)]);
         }
     }
 }

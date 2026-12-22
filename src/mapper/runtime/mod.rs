@@ -846,6 +846,112 @@ mod tests {
     }
 
     #[test]
+    fn a_questioned_overlap_competes_with_the_separated_mates() {
+        use crate::fragment_record::{FragmentRecord, FragmentRelation};
+        let mut state = 70_u64;
+        let mut random = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b"ACGT"[(state >> 62) as usize]
+                })
+                .collect()
+        };
+        let reverse_complement = |bases: &[u8]| -> Vec<u8> {
+            let complement = |b: &u8| b"TGCA"[b"ACGT".iter().position(|x| x == b).unwrap()];
+            bases.iter().rev().map(complement).collect()
+        };
+        // The inner ends of two separated mates are copies of one repeat.
+        let repeat = random(30);
+        let genome = [
+            random(400),
+            repeat.clone(),
+            random(150),
+            repeat.clone(),
+            random(400),
+        ]
+        .concat();
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let artifact = dir.path().join("reference.ref");
+        fs::write(&fasta, [b">chr1\n", &genome[..], b"\n"].concat()).unwrap();
+        prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let index = SearchIndex::open(
+            &artifact,
+            crate::search::SearchSpace::Dna,
+            reference.reference_id(),
+        )
+        .unwrap();
+        let context = MapperRunContext {
+            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            mode: AnalysisMode::Dna,
+            reference: &reference,
+            index: std::slice::from_ref(&index),
+        };
+        let run = |r1: &[u8], r2: &[u8], budget: usize| {
+            let reads = [(r1, "r1.fq"), (r2, "r2.fq")].map(|(bases, name)| {
+                let path = dir.path().join(name);
+                let quality = vec![b'I'; bases.len()];
+                fs::write(&path, [b"@f\n", bases, b"\n+\n", &quality, b"\n"].concat()).unwrap();
+                path
+            });
+            let [r1, r2] = reads;
+            let source = InputSource::paired(1, r1, r2).with_sample_library(
+                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
+            );
+            let mut runtime = config(budget);
+            runtime.input_batch_byte_target = 4096;
+            let mut records: Vec<FragmentRecord> = Vec::new();
+            run_captured_records(vec![source], context, runtime, |record| {
+                records.push(record.into_record());
+                Ok::<(), String>(())
+            })
+            .map(|stats| {
+                assert_eq!(stats.memory.current_bytes, 0);
+                assert!(stats.memory.peak_bytes <= stats.memory.limit_bytes);
+                (records.remove(0), stats.memory.peak_bytes)
+            })
+        };
+        let budget = 16 << 20;
+
+        // R1 ends in the first copy and R2 in the second.
+        let r1 = &genome[350..430];
+        let r2 = reverse_complement(&genome[580..660]);
+        let (record, peak) = run(r1, &r2, budget).unwrap();
+        let placement = record.representative.as_ref().unwrap();
+        assert_eq!(placement.relation, FragmentRelation::Separated);
+        assert_eq!(placement.segments.len(), 1);
+        assert_eq!(placement.segments[0].reference_range, 350..660);
+        // The overlap remains as a competitor for the confidence.
+        assert!(record.mapq_evidence.unwrap().observed_competitors > 0);
+
+        // The second search is charged with the first one still held.
+        // A budget without room for both beside the scheduler's reserve fails.
+        let enough = peak + super::SCHEDULER_PROGRESS_RESERVE_BYTES + (64 << 10);
+        assert_eq!(run(r1, &r2, enough).unwrap().0, record);
+        assert!(run(r1, &r2, peak - 1).is_err());
+
+        // A true overlap that is questioned for its errors is confirmed.
+        let mut r1 = genome[700..780].to_vec();
+        for i in [5, 20, 35] {
+            r1[i] = reverse_complement(&r1[i..=i])[0];
+        }
+        let r2 = reverse_complement(&genome[740..820]);
+        let (record, _) = run(&r1, &r2, budget).unwrap();
+        let placement = record.representative.as_ref().unwrap();
+        assert_eq!(
+            placement.relation,
+            FragmentRelation::Overlap {
+                r2_start_r1_index: 40
+            }
+        );
+        assert_eq!(placement.segments[0].reference_range, 700..820);
+        assert_eq!(record.physical.fragment_length, Some(120));
+        assert!(!record.search.limited());
+    }
+
+    #[test]
     fn small_and_medium_reads_release_their_managed_memory() {
         for (label, reference_bases, read_bases) in [
             ("small", "CCAACACCAACCCC", "AACACCAA"),
