@@ -7,7 +7,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use tempfile::NamedTempFile;
 
-use super::cpg_report::CpgReportWriter;
+use super::cytosine_report::{CpgReportWriter, CxReportWriter};
 use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggregationError};
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
@@ -56,11 +56,6 @@ impl TableWriter {
             encoder,
             rows: 0,
         })
-    }
-
-    fn write_header(&mut self, header: &str) -> Result<(), SiteAggregationError> {
-        writeln!(self.encoder, "{header}")
-            .map_err(|source| io_error("write cytosine header", &self.path, source))
     }
 
     pub(super) fn write_row(&mut self, row: std::fmt::Arguments<'_>) -> Result<(), String> {
@@ -160,14 +155,14 @@ impl MergedCoverageWriter<'_> {
 pub(super) struct CoverageStats {
     pub(super) records_written: u64,
     pub(super) digest: Option<[u8; 32]>,
-    pub(super) cytosines: Option<TableStats>,
+    pub(super) cx_report: Option<TableStats>,
     pub(super) cpg_report: Option<TableStats>,
     pub(super) merged_coverage: Option<TableStats>,
 }
 
 pub(super) struct CoverageWriter<'a> {
     encoder: Option<GzEncoder<Sha256Writer<File>>>,
-    cytosines: Option<TableWriter>,
+    cx_report: Option<CxReportWriter<'a>>,
     cpg_report: Option<CpgReportWriter<'a>>,
     merged_coverage: Option<MergedCoverageWriter<'a>>,
     reference: &'a CanonicalReference,
@@ -196,16 +191,15 @@ impl<'a> CoverageWriter<'a> {
                 ))
             })
             .transpose()?;
-        let cytosines = config
-            .cytosine_path
+        let cx_report = config
+            .cx_report_path
             .as_deref()
             .map(|path| {
-                let mut table =
-                    TableWriter::create(path, Compression::new(config.compression_level.min(9)))?;
-                table.write_header(
-                    "contig\tposition\tstrand\tcontext\tmethylated\tunmethylated\tdepth\tpercent",
-                )?;
-                Ok::<_, SiteAggregationError>(table)
+                CxReportWriter::create(
+                    path,
+                    reference,
+                    Compression::new(config.compression_level.min(9)),
+                )
             })
             .transpose()?;
         let cpg_report = config
@@ -234,7 +228,7 @@ impl<'a> CoverageWriter<'a> {
             })
             .transpose()?;
         Ok(Self {
-            cytosines,
+            cx_report,
             cpg_report,
             merged_coverage,
             encoder,
@@ -259,7 +253,7 @@ impl<'a> CoverageWriter<'a> {
                 Ok::<_, SiteAggregationError>(writer.digest())
             })
             .transpose()?;
-        let cytosines = self.cytosines.map(TableWriter::finish).transpose()?;
+        let cx_report = self.cx_report.map(CxReportWriter::finish).transpose()?;
         let cpg_report = self.cpg_report.map(CpgReportWriter::finish).transpose()?;
         let merged_coverage = self
             .merged_coverage
@@ -268,7 +262,7 @@ impl<'a> CoverageWriter<'a> {
         Ok(CoverageStats {
             records_written: self.records_written,
             digest,
-            cytosines,
+            cx_report,
             cpg_report,
             merged_coverage,
         })
@@ -288,36 +282,26 @@ impl<'a> CoverageWriter<'a> {
         if !self.matches_target(key) {
             return Ok(());
         }
-        if key.context == CytosineContext::Cg {
-            if let Some(report) = &mut self.cpg_report {
-                report.write_site(key, methylated, unmethylated)?;
-            }
-            if let Some(merged) = &mut self.merged_coverage {
-                merged.write_site(key, methylated, unmethylated)?;
-            }
+        if let Some(report) = &mut self.cx_report {
+            report.write_site(key, methylated, unmethylated)?;
         }
-        let coverage = key.context == CytosineContext::Cg;
-        let cytosine_context = match key.context {
-            CytosineContext::Cg => Some("CG"),
-            CytosineContext::Chg => Some("CHG"),
-            CytosineContext::Chh => Some("CHH"),
-            CytosineContext::Unresolved => None,
-        };
-        let cytosine = self.cytosines.as_mut().zip(cytosine_context);
-        if !coverage && cytosine.is_none() {
+        if key.context != CytosineContext::Cg {
             return Ok(());
+        }
+        if let Some(report) = &mut self.cpg_report {
+            report.write_site(key, methylated, unmethylated)?;
+        }
+        if let Some(merged) = &mut self.merged_coverage {
+            merged.write_site(key, methylated, unmethylated)?;
         }
         let denominator = methylated + unmethylated;
         let Some(denominator) = NonZeroU64::new(denominator) else {
             return Ok(());
         };
-        if coverage {
-            self.records_written += 1;
-        }
-        let encoder = self.encoder.as_mut().filter(|_| coverage);
-        if encoder.is_none() && cytosine.is_none() {
+        self.records_written += 1;
+        let Some(encoder) = &mut self.encoder else {
             return Ok(());
-        }
+        };
         let contig = self
             .reference
             .contig_by_internal_id(key.contig_id)
@@ -325,27 +309,12 @@ impl<'a> CoverageWriter<'a> {
         // Evidence construction bounds the coordinate to this contig.
         let coordinate = key.reference_coordinate + 1;
         let percent = percent_text(methylated, denominator);
-        if let Some(encoder) = encoder {
-            writeln!(
-                encoder,
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                contig.name, coordinate, coordinate, percent, methylated, unmethylated
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        if let Some((writer, context)) = cytosine {
-            let strand = if key.genomic_orientation == GenomicOrientation::Forward {
-                '+'
-            } else {
-                '-'
-            };
-            writer.write_row(format_args!(
-                "{}\t{coordinate}\t{strand}\t{context}\t{methylated}\t{unmethylated}\t{}\t{percent}",
-                contig.name,
-                denominator.get()
-            ))?;
-        }
-        Ok(())
+        writeln!(
+            encoder,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            contig.name, coordinate, coordinate, percent, methylated, unmethylated
+        )
+        .map_err(|error| error.to_string())
     }
 }
 

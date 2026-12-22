@@ -214,7 +214,7 @@ pub struct MolecularMethylationMetrics {
     pub path: Option<std::path::PathBuf>,
     pub coverage_sha256: Option<[u8; 32]>,
     pub(crate) pat: Option<PatStats>,
-    pub(crate) cytosines: Option<TableStats>,
+    pub(crate) cx_report: Option<TableStats>,
     pub(crate) cpg_report: Option<TableStats>,
     pub(crate) merged_coverage: Option<TableStats>,
     pub mbias: Option<MbiasData>,
@@ -1081,7 +1081,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
     pub(crate) fn finishes_in_memory(&self) -> bool {
         // M-bias reserves its final-support bins when staging observations, so
         // completing the report does not request more pipeline memory.
-        self.pat.is_none() && self.coverage.cytosine_path.is_none() && self.sorter.is_in_memory()
+        self.pat.is_none() && self.coverage.cx_report_path.is_none() && self.sorter.is_in_memory()
     }
 
     pub fn finish(mut self) -> Result<MolecularMethylationMetrics, String> {
@@ -1097,11 +1097,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
             fs::remove_file(&partial).map_err(|error| error.to_string())?;
         }
         // The optional gzip encoder keeps a separate compressor state.
-        const CYTOSINE_WRITER_BYTES: usize = 512 * 1024;
-        let _cytosine_writer = coverage
-            .cytosine_path
+        const CX_REPORT_WRITER_BYTES: usize = 512 * 1024;
+        let _cx_report_writer = coverage
+            .cx_report_path
             .as_ref()
-            .map(|_| self.sorter.reserve_for_sink(CYTOSINE_WRITER_BYTES))
+            .map(|_| self.sorter.reserve_for_sink(CX_REPORT_WRITER_BYTES))
             .transpose()
             .map_err(|error| error.to_string())?;
         let writer = CoverageWriter::create(&partial, self.reference, &coverage)
@@ -1187,7 +1187,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         }
         self.metrics.molecule_site_calls = calls;
         self.metrics.coverage_sha256 = coverage_stats.digest;
-        self.metrics.cytosines = coverage_stats.cytosines;
+        self.metrics.cx_report = coverage_stats.cx_report;
         self.metrics.cpg_report = coverage_stats.cpg_report;
         self.metrics.merged_coverage = coverage_stats.merged_coverage;
         self.metrics.path = coverage.write_coverage.then_some(coverage.path);

@@ -672,7 +672,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 compression_level: 6,
                 outputs: citlali::workflow::command::OutputRequest {
                     pat: mode == AnalysisMode::Meth,
-                    cytosine_report: mode == AnalysisMode::Meth,
+                    cx_report: mode == AnalysisMode::Meth,
                     mbias_report: mode == AnalysisMode::Meth,
                     ..Default::default()
                 },
@@ -735,7 +735,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 .all(|row| row.reference_sequence_id().unwrap().unwrap() == 1));
             let mut files = vec!["alignments.bam", "alignments.bam.bai"];
             if mode == AnalysisMode::Meth {
-                assert!(summary.execution_summary.cytosines.as_ref().unwrap().sites > 0);
+                assert!(summary.execution_summary.cx_report.as_ref().unwrap().sites > 0);
                 if label == "spill" {
                     assert!(
                         summary
@@ -745,7 +745,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                             > 0
                     );
                 }
-                files.push("methylation.cytosines.tsv.gz");
+                files.push("methylation.CX_report.txt.gz");
                 let mbias = serde_json::to_value(summary.execution_summary.mbias.as_ref().unwrap())
                     .unwrap();
                 assert!(!mbias["pre_exclusion"].as_object().unwrap().is_empty());

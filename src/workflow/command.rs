@@ -45,7 +45,7 @@ pub struct OutputRequest {
     pub emit: OutputSet,
     pub require_methylation: bool,
     pub pat: bool,
-    pub cytosine_report: bool,
+    pub cx_report: bool,
     pub cpg_report: bool,
     pub merged_coverage: bool,
     pub mbias_report: bool,
@@ -57,13 +57,11 @@ impl OutputRequest {
             && (self.require_methylation
                 || self.emit == OutputSet::Coverage
                 || self.pat
-                || self.cytosine_report
+                || self.cx_report
                 || self.cpg_report
                 || self.merged_coverage)
         {
-            return Err(
-                "coverage, merged-coverage, pat, cytosines and cpg-report require a methylation library".to_owned(),
-            );
+            return Err("only bam can be written for a DNA library".to_owned());
         }
         Ok(())
     }
@@ -383,7 +381,7 @@ fn publish(
         pat.index_path = output.join(pat.index_path.file_name().expect("staged CSI filename"));
     }
     for table in [
-        &mut execution.cytosines,
+        &mut execution.cx_report,
         &mut execution.cpg_report,
         &mut execution.merged_coverage,
     ]

@@ -136,22 +136,6 @@ PAT preserves contiguous molecule patterns. The optional
 [beta format](https://github.com/nloyfer/wgbs_tools/blob/master/docs/beta_format.md)
 contains per-site methylated and covered counts rather than patterns.
 
-## Optional stranded cytosine table
-
-For WGBS, select `cytosines` in `--emit` on `run meth` or
-`export`. It adds `methylation.cytosines.tsv.gz` without changing the
-default six-column CpG-only `methylation.cov.gz`.
-
-The tab-separated header is `contig position strand context methylated unmethylated depth percent`.
-Each row represents one callable cytosine: its 1-based reference coordinate
-is a C on the forward strand (`+`) or the complementary G on the reverse
-strand (`-`). The two strands are not merged. Context is `CG`, `CHG` or
-`CHH`; ambiguous contexts and sites with no methylated or unmethylated call
-are omitted. Counts are molecular calls after grouping and exclusions.
-Depth is methylated plus unmethylated calls, and percent is the methylated
-percentage rounded to six decimal places. Summing counts and callable
-rows by context reproduces the corresponding report counts.
-
 ## Optional genome-wide CpG report
 
 For WGBS, select `cpg-report` in `--emit` on `run meth` or `export` to write
@@ -174,3 +158,13 @@ whose trinucleotide would cross a contig end is omitted, and so are both
 cytosines of a CpG that ends a contig. The counts equal those in
 `methylation.cov.gz`. A human genome gives nearly 60 million rows, so the file is
 not written by default.
+
+## Optional CX report
+
+For WGBS, select `cx-report` in `--emit` on `run meth` or `export` to write
+`methylation.CX_report.txt.gz`. It has the same seven columns as the CpG report,
+but lists every covered cytosine in the `CG`, `CHG` and `CHH` contexts and leaves
+out uncovered ones. This matches Bismark's
+`coverage2cytosine --CX_context --coverage_threshold 1`. The two strands are not
+merged. Cytosines with an ambiguous context, or without a methylated or
+unmethylated call, are omitted.
