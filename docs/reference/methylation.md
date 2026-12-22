@@ -121,6 +121,8 @@ A molecule gives at most one call per site: methylated, unmethylated or NoCall.
 
 Copies are grouped as in [BAM duplicate marking](bam.md#duplicate-marking). One representative fragment supplies the calls of the group, and it is the same fragment that the BAM leaves unmarked. Qualities from different copies are never added together to reach a call.
 
+With `--no-dedup`, each independently placed fragment contributes separately even if another has identical ends. Two mates covering the same cytosine still supply a single call per fragment.
+
 ### Both mates at one position
 
 Where R1 and R2 cover the same base of the fragment, their bases and qualities are combined into one call. Primer and adapter bases give no methylation evidence.
@@ -137,13 +139,13 @@ A base counts only when its position in the reference is certain enough. Normall
 
 **Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. The source must have enough aligned, seed-supported positions and no unresolved competitor.
 
-**Tied placements.** Fragments with equally good placements have MAPQ 0 in the BAM. One source of such a fragment can still count when exactly one fragment end is known and all of these hold:
+**Tied placements.** Fragments with equally good placements have MAPQ 0 in the BAM. With coordinate grouping, one source of such a fragment can still count when exactly one fragment end is known and all of these hold:
 
 - The source has the same span, strand, chemistry and read bases in every best placement.
 - Its quality against competitors that change this source reaches 20.
 - If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read.
 
-A source that is itself tied between genomic copies never counts.
+A source that is itself tied between genomic copies never counts. With `--no-dedup`, fragments tied between placements do not contribute.
 
 ### Fragments with one known end
 

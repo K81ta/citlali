@@ -1216,6 +1216,99 @@ fn a_conversion_change_at_a_junction_does_not_create_a_false_cpg() {
 }
 
 #[test]
+fn fixed_end_fragments_disable_coordinate_grouping_on_run_and_replay() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
+    let paths = reads.each_ref().map(|p| p.as_path());
+    for mode in ["dna", "meth"] {
+        let sequence: Vec<_> = PAIRED_REFERENCE
+            .iter()
+            .map(|&b| if mode == "meth" && b == b'C' { b'T' } else { b })
+            .collect();
+        write_pair(
+            paths,
+            [&sequence[8..40], &reverse_complement(&sequence[24..54])],
+        );
+        for (mate, path) in paths.iter().enumerate() {
+            let first = fs::read_to_string(path).unwrap();
+            let (_, tail) = first.split_once('\n').unwrap();
+            fs::write(path, format!("{first}@independent/{}\n{tail}", mate + 1)).unwrap();
+        }
+
+        let baseline = dir.path().join(format!("{mode}-coordinate"));
+        let separate = dir.path().join(format!("{mode}-separate"));
+        let mut flags = vec![];
+        if mode == "meth" {
+            flags.extend(["--direction", "directional"]);
+        }
+        cli::assert_success(&run_read(mode, &reference, paths, &baseline, &flags));
+        flags.push("--no-dedup");
+        cli::assert_success(&run_read(mode, &reference, paths, &separate, &flags));
+        for (directory, copies, policy) in [(&baseline, 1, "coordinate"), (&separate, 2, "none")] {
+            let report = read_report(directory, "run");
+            assert_eq!(report["mapping_summary"]["molecule_grouping"], policy);
+            assert_eq!(report["execution_summary"]["molecule_grouping"], policy);
+            let mut reader = noodles_bam::io::reader::Builder
+                .build_from_path(directory.join("alignments.bam"))
+                .unwrap();
+            reader.read_header().unwrap();
+            let flags: Vec<_> = reader.records().map(|r| r.unwrap().flags()).collect();
+            assert_eq!(flags.len(), 4);
+            assert_eq!(
+                flags.iter().filter(|f| f.is_duplicate()).count(),
+                if copies == 1 { 2 } else { 0 }
+            );
+            if mode == "meth" {
+                let mut coverage = String::new();
+                flate2::read::MultiGzDecoder::new(
+                    fs::File::open(directory.join("methylation.cov.gz")).unwrap(),
+                )
+                .read_to_string(&mut coverage)
+                .unwrap();
+                // The mates overlap at CpGs 31 and 38: count once per input fragment, never twice.
+                let expected: String = [21, 31, 38, 46]
+                    .iter()
+                    .map(|pos| format!("chr1\t{pos}\t{pos}\t0.000000\t0\t{copies}\n"))
+                    .collect();
+                assert_eq!(coverage, expected);
+            }
+        }
+
+        for (original, export_flags, expect_override) in [
+            (&baseline, ["--no-dedup"].as_slice(), true),
+            (&separate, [].as_slice(), false),
+        ] {
+            let replay = original.join("replay");
+            cli::assert_success(&export(
+                &reference,
+                &original.join("mapping.citlali-fragments"),
+                &replay,
+                export_flags,
+            ));
+            let report = read_report(&replay, "export");
+            assert_eq!(
+                report["mapping_summary"],
+                read_report(original, "run")["mapping_summary"]
+            );
+            assert_eq!(report["execution_summary"]["molecule_grouping"], "none");
+            let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
+            assert!(html.contains("Off (fragments counted separately)"));
+            assert_eq!(
+                html.contains("Original duplicate grouping"),
+                expect_override
+            );
+            assert_same_file("alignments.bam", &replay, &separate);
+            if mode == "meth" {
+                assert_same_file("methylation.cov.gz", &replay, &separate);
+            }
+        }
+    }
+}
+
+#[test]
 fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
     let dir = tempfile::tempdir().unwrap();
     let reference = sample_reference(dir.path());

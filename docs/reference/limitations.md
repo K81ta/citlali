@@ -4,7 +4,7 @@ These limits affect how to interpret a finished run.
 
 ## Distinct molecules can be counted as one
 
-CITLALI identifies PCR copies by their fragment ends, orientation and conversion strand. It does not use unique molecular identifiers (UMIs). Two different molecules with the same ends on the same strand are therefore merged and counted once. This matters most at very high depth and in libraries cut at fixed positions. Molecules from opposite converted strands stay separate. See [duplicate marking](bam.md#duplicate-marking).
+CITLALI identifies PCR copies by their fragment ends, orientation and conversion strand. It does not use unique molecular identifiers (UMIs). Two different molecules with the same ends on the same strand are therefore merged and counted once. This matters most at very high depth and in fixed-end libraries such as RRBS or targeted amplicons. On these libraries, `--no-dedup` avoids collapsing independent fragments, at the cost of counting true PCR copies too. Molecules from opposite converted strands stay separate. See [duplicate marking](bam.md#duplicate-marking).
 
 ## Mates far apart are not placed as one pair
 

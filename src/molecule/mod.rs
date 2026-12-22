@@ -111,6 +111,7 @@ pub(crate) struct MoleculeConsumer<'a> {
 impl<'a> MoleculeConsumer<'a> {
     pub(crate) fn new(
         source: &SourceCatalogEntry,
+        policy: MoleculeGroupingPolicy,
         config: ExternalSortConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
@@ -118,7 +119,7 @@ impl<'a> MoleculeConsumer<'a> {
         Ok(Self {
             sample: source.sample_id,
             library: source.library_id,
-            sorter: (source.molecule_grouping == MoleculeGroupingPolicy::Coordinate)
+            sorter: (policy == MoleculeGroupingPolicy::Coordinate)
                 .then(|| ExternalSorter::new(CandidateCodec, &config, memory, spill_tracker))
                 .transpose()
                 .map_err(|error| error.to_string())?,

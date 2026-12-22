@@ -19,6 +19,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `counts` | Physical, search, component, and identity counts |
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
 | `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order |
+| `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
 | `adapter_candidates` | Adapter sequences considered for each mate |
 | `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
 
@@ -80,6 +81,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `citlali_version` | CITLALI software version that wrote this report |
 | `methylation_settings` | Effective coverage settings when coverage ran |
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
+| `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--no-dedup` disables grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |
 | `mbias` | Optional cycle summaries; present when quantifying methylation unless `--no-mbias` is given |
@@ -107,7 +109,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-`policy` is `coordinate`. `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count.
+With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. With `policy: none`, each eligible fragment forms its own group, duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
 
 ### `methylation_settings`
 

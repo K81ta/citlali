@@ -1,7 +1,9 @@
 //! JSON and HTML views of a completed workflow.
 mod html;
 
-use crate::fragment_record::{AdapterCandidateSummary, FragmentEndIntervals, MappingCounts};
+use crate::fragment_record::{
+    AdapterCandidateSummary, FragmentEndIntervals, MappingCounts, MoleculeGroupingPolicy,
+};
 use crate::methylation::aggregation::{MbiasData, MethylationDetails, MethylationSettings};
 use crate::molecule::MoleculeSummary;
 use crate::runtime::budget::MemoryPlan;
@@ -33,6 +35,7 @@ pub struct MappingReport {
     pub counts: MappingCounts,
     pub fragment_lengths: FragmentLengthReport,
     pub end_intervals: FragmentEndIntervals,
+    pub molecule_grouping: MoleculeGroupingPolicy,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
 }
@@ -108,6 +111,7 @@ pub struct ExecutionReport {
     pub molecule_site_calls: Option<u64>,
     pub methylation_no_calls: Option<u64>,
     pub molecule_summary: Option<MoleculeSummary>,
+    pub molecule_grouping: MoleculeGroupingPolicy,
     pub methylation_details: Option<MethylationDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbias: Option<MbiasData>,
@@ -203,6 +207,7 @@ mod tests {
                 counts: MappingCounts::default(),
                 fragment_lengths: FragmentLengthReport::default(),
                 end_intervals: FragmentEndIntervals::default(),
+                molecule_grouping: MoleculeGroupingPolicy::Coordinate,
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
                     sample_id: 0,
@@ -224,6 +229,7 @@ mod tests {
                 molecule_site_calls: None,
                 methylation_no_calls: None,
                 molecule_summary: None,
+                molecule_grouping: MoleculeGroupingPolicy::None,
                 methylation_details: None,
                 artifact: None,
                 bam: None,
