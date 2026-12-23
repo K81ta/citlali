@@ -133,7 +133,7 @@ fn beside_within(
 ) -> Vec<CandidateWindow> {
     let lengths = [queries[0].bases.len(), queries[1].bases.len(), 0];
     let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
-    let limits = Selection::complete();
+    let limits = Selection::default();
     let mut ranking =
         Ranking::new(&genome.reference, queries, seeds, lengths, gap, limits).unwrap();
     mate::rescue(&mut ranking, gap, limit).unwrap()
@@ -282,7 +282,7 @@ fn bases_between_seeds_decide_among_more_copies_than_anchors() {
     let others = (0..origin)
         .filter(|&c| on(&anchors, 0, c as u64, 0).is_some())
         .count();
-    assert_eq!(others, Selection::complete().ungated);
+    assert_eq!(others, Selection::default().ungated);
     assert!(!diagnostics.anchor_budget_reached);
 }
 
@@ -303,11 +303,11 @@ fn copies(count: u64, seed: u64, shared: &[u8], after: usize) -> Vec<Vec<u8>> {
 #[test]
 fn every_competitor_within_the_gate_is_retained() {
     let read = random(110, 90);
-    let gate = Selection::complete().gate;
+    let gate = Selection::default().gate;
     // A substitution costs its two matched bits and the mismatch.
     let cost = 2 + packed::MISMATCH;
     let near = (gate / cost) as usize;
-    let ungated = Selection::complete().ungated;
+    let ungated = Selection::default().ungated;
     for (substitutions, retained) in [(near, 3 * ungated), (near + 1, ungated)] {
         let mut copy = read.clone();
         // Within the first half, so that the second half is one seed.
@@ -337,7 +337,7 @@ fn chains_beyond_the_compared_ones_limit_the_search() {
         let limits = Selection {
             anchors: seeds.len(),
             compared,
-            ..Selection::complete()
+            ..Selection::default()
         };
         let lengths = observed_lengths(&queries);
         let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
@@ -365,7 +365,7 @@ fn a_locus_of_one_mate_passes_the_gate_for_what_the_other_may_add() {
     let bases = random(120, 600);
     let (r1, r2) = (&bases[100..160], &bases[300..360]);
     // Exact copies of R1 without any trace of R2.
-    let count = 3 * Selection::complete().ungated as u64;
+    let count = 3 * Selection::default().ungated as u64;
     let mut contigs = vec![bases.clone()];
     contigs.extend(copies(count, 2000, r1, 400));
     let genome = genome(&contigs);
@@ -420,7 +420,7 @@ fn a_well_explained_pair_needs_no_neighbourhood_search() {
     let identified = |queries: &[SearchRoute], seeds: &[CandidateWindow]| {
         let lengths = observed_lengths(queries);
         let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
-        let limits = Selection::complete();
+        let limits = Selection::default();
         let mut ranking =
             Ranking::new(&genome.reference, queries, seeds, lengths, gap, limits).unwrap();
         pair_identified(&mut ranking).unwrap()
@@ -436,41 +436,6 @@ fn a_well_explained_pair_needs_no_neighbourhood_search() {
     let single = [route(ReadRole::R1, &bases[100..200])];
     assert!(!identified(&single, &[exact(0, 0, 100, 100)]));
     assert!(!identified(&single, &[]));
-}
-
-#[test]
-fn windows_avoid_bases_whose_errors_cost_little() {
-    let mut quality = vec![40; 60];
-    assert_eq!(windows::place(&quality, 20), [40, 20, 0]);
-    // Two windows fit around an unreliable base in the middle.
-    quality[30] = 2;
-    let starts = windows::place(&quality[..59], 20);
-    assert_eq!(starts.len(), 2);
-    assert!(starts.iter().all(|&s| !(s..s + 20).contains(&30)));
-    // Without reliable bases there are still windows to find a locus.
-    assert_eq!(windows::place(&[2; 40], 20), [20, 0]);
-    assert!(windows::place(&[40; 19], 20).is_empty());
-}
-
-#[test]
-fn the_search_for_a_challenge_finds_the_close_loci() {
-    let bases = random(150, 800);
-    let mut copy = bases[100..200].to_vec();
-    mutate(&mut copy, 50..60, 5);
-    let genome = genome(&[bases.clone(), [random(151, 30), copy].concat()]);
-    let (anchors, diagnostics) = discover_challenge(
-        &genome.reference,
-        std::slice::from_ref(&genome.index),
-        &pair(&bases[100..200], &bases[400..500]),
-        SearchPolicy::anchors(),
-        SearchPolicy::DEFAULT_MAX_MATE_GAP,
-    )
-    .unwrap();
-    for (query, contig, start) in [(0, 0, 100), (1, 0, 400), (0, 1, 30)] {
-        assert!(on(&anchors, query, contig, start).is_some());
-    }
-    assert_eq!(diagnostics.retained_anchors, anchors.len() as u64);
-    assert!(anchors.len() <= Selection::CHALLENGE.anchors);
 }
 
 #[test]
@@ -561,11 +526,6 @@ fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     let selection = 300 * std::mem::size_of::<i32>()
         + COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>();
     assert!(at(0) >= seeds * (std::mem::size_of::<CandidateWindow>() + remembered) + selection);
-    // The windows of a challenge are disjoint, so their words never exceed
-    // the seeds admitted for each base.
-    for (k, stride) in [(8, 1), (12, 5), (15, 6)] {
-        assert!(windows::MAX_OCCURRENCES * stride <= ANCHORS_PER_BASE * windows::width(k, stride));
-    }
 }
 
 #[cfg(feature = "diagnostics")]

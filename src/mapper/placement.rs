@@ -27,7 +27,7 @@ mod state;
 mod trace;
 #[cfg(test)]
 pub(crate) use super::discovery::discover_candidate_windows;
-use super::discovery::{CandidateWindows, Search};
+use super::discovery::CandidateWindows;
 use periodic::JunctionBackground;
 use profiles::{Profiles, Relation, RelationKey};
 pub(crate) use state::is_cpg;
@@ -111,28 +111,6 @@ pub(crate) struct Witnesses {
     _memory: MemoryAccount,
 }
 
-impl Witnesses {
-    /// Keep no more than the ranked witnesses.
-    fn compact(&mut self) -> Result<(), MapperError> {
-        for witness in &mut self.ranked {
-            witness.components.shrink_to_fit();
-        }
-        self.ranked.shrink_to_fit();
-        let components: usize = self.ranked.iter().map(|w| w.components.len()).sum();
-        self._memory.ensure(
-            self.ranked.len() * size_of::<Ranked>() + components * size_of::<Component>(),
-        )?;
-        Ok(())
-    }
-}
-
-/// Placements of the separated mates that challenged an overlap, kept for the
-/// complete search of the same mates, which may miss them.
-pub(crate) struct Challengers {
-    windows: CandidateWindows,
-    found: Witnesses,
-}
-
 /// A raw overlap whose placement was questioned. Its witnesses compete with
 /// those of the separated mates.
 pub(crate) struct Incumbent {
@@ -140,42 +118,6 @@ pub(crate) struct Incumbent {
     windows: CandidateWindows,
     found: Witnesses,
 }
-
-impl Incumbent {
-    /// The search for separated mates that challenge this overlap.
-    pub(crate) fn challenge<'b>(&'b self, overlap: FragmentEvidenceView<'b, 'b>) -> Search<'b> {
-        Search::Challenge {
-            overlap,
-            windows: &self.windows,
-        }
-    }
-
-    /// Whether every other relation stays clearly behind, in a search for a
-    /// challenge that was not cut off.
-    pub(crate) fn holds_against(&self, found: &Witnesses) -> bool {
-        let behind = |best: i64, other: i64| {
-            let margin = crate::mapper::mapq::margin_phred(best, other);
-            self.found.diagnostics.sufficient(margin)
-        };
-        !found.diagnostics.anchor_budget_reached
-            && self.found.ranked.first().is_some_and(|best| {
-                found
-                    .ranked
-                    .iter()
-                    .all(|w| w.relation == self.relation || behind(best.score, w.score))
-            })
-    }
-}
-
-fn clearly_ahead(best: i64, other: i64) -> bool {
-    crate::mapper::mapq::margin_phred(best, other)
-        >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY)
-}
-
-/// Clipped bases at each end, and the shortfall in substitutions, up to which
-/// a raw overlap needs only a search for a challenge.
-const PROBABLE_CLIP: usize = 12;
-const PROBABLE_SUBSTITUTIONS: u64 = 3;
 
 pub(crate) struct Mapper<'a> {
     reference: &'a CanonicalReference,
@@ -220,16 +162,6 @@ impl<'a> Mapper<'a> {
     /// Whether a complete, ungapped and well separated single source leaves
     /// no reason to doubt the physical relation that was searched.
     pub(crate) fn settled(&self, found: &Witnesses) -> bool {
-        self.settled_within(found, 0, 1)
-    }
-
-    /// The same with a few clipped bases and substitutions. The relation is
-    /// then probable, but a separated placement may still explain more.
-    pub(crate) fn nearly_settled(&self, found: &Witnesses) -> bool {
-        self.settled_within(found, PROBABLE_CLIP, PROBABLE_SUBSTITUTIONS)
-    }
-
-    fn settled_within(&self, found: &Witnesses, clip: usize, substitutions: u64) -> bool {
         let Some(best) = found.ranked.first() else {
             return false;
         };
@@ -237,17 +169,17 @@ impl<'a> Mapper<'a> {
             return false;
         };
         let relation = self.profiles.relation(best.relation);
-        [0..c.first, c.end..relation.length].into_iter().all(|end| {
-            end.filter(|&q| self.profiles.retained(&relation, q))
-                .count()
-                <= clip
-        }) && (c.end - c.first) as u64 == c.span.end - c.span.start
-            && found
-                .ranked
-                .get(1)
-                .is_none_or(|second| clearly_ahead(best.score, second.score))
-            && self.shortfall(&relation, c)
-                < Cost::from(substitutions * self.policy.substitution_cost)
+        let margin = found
+            .ranked
+            .get(1)
+            .map(|second| crate::mapper::mapq::margin_phred(best.score, second.score));
+        (0..c.first)
+            .chain(c.end..relation.length)
+            .all(|q| !self.profiles.retained(&relation, q))
+            && (c.end - c.first) as u64 == c.span.end - c.span.start
+            && margin
+                .is_none_or(|m| m >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY))
+            && self.shortfall(&relation, c) < Cost::from(self.policy.substitution_cost)
     }
 
     /// Score a source lacks to a perfect match of its reads, on its own
@@ -275,35 +207,19 @@ impl<'a> Mapper<'a> {
     /// Keep what a questioned overlap needs to compete, and release the
     /// working storage before the separated mates are searched.
     pub(crate) fn question(self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
-        found.compact()?;
+        for witness in &mut found.ranked {
+            witness.components.shrink_to_fit();
+        }
+        found.ranked.shrink_to_fit();
+        let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
+        found._memory.ensure(
+            found.ranked.len() * size_of::<Ranked>() + components * size_of::<Component>(),
+        )?;
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
             windows: self.windows,
             found,
         })
-    }
-
-    /// Keep what the search for a challenge found, and release its working
-    /// storage before the same mates are searched completely.
-    pub(crate) fn challengers(self, mut found: Witnesses) -> Result<Challengers, MapperError> {
-        found.compact()?;
-        let mut windows = self.windows;
-        windows.release_anchors();
-        Ok(Challengers { windows, found })
-    }
-
-    /// Add the challengers to the witnesses of the complete search. What that
-    /// search left unexamined still follows from its own, larger limits.
-    pub(crate) fn admit_challengers(
-        &mut self,
-        found: &mut Witnesses,
-        mut challengers: Challengers,
-    ) -> Result<(), MapperError> {
-        found._memory.ensure(self.witness_bytes())?;
-        found.ranked.append(&mut challengers.found.ranked);
-        rank_witnesses(&mut found.ranked);
-        self.windows.adopt_seeds(&challengers.windows);
-        Ok(())
     }
 
     /// Compare a questioned overlap with the relations this mapper found for

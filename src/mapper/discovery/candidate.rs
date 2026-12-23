@@ -4,7 +4,6 @@ mod packed;
 mod rescue;
 #[cfg(test)]
 mod tests;
-mod windows;
 
 use self::packed::{Conserved, PackedQuery};
 use super::SearchRoute;
@@ -104,9 +103,8 @@ struct Selection {
     ungated: usize,
 }
 
-impl Selection {
-    /// The search that proposes the placements.
-    fn complete() -> Self {
+impl Default for Selection {
+    fn default() -> Self {
         Self {
             anchors: SearchPolicy::primary_anchors(),
             compared: COMPARED_CHAINS,
@@ -114,14 +112,6 @@ impl Selection {
             ungated: 4,
         }
     }
-
-    /// The search for a challenge to a known placement.
-    const CHALLENGE: Self = Self {
-        anchors: 32,
-        compared: 128,
-        gate: 30,
-        ungated: 0,
-    };
 }
 
 /// Matched bits of each mate that identify a locus without a search for
@@ -671,12 +661,6 @@ fn select(
     Ok(selected)
 }
 
-/// Merge the seeds and put them in the order of the chains.
-fn arrange(seeds: &mut Vec<CandidateWindow>) {
-    merge(seeds);
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
-}
-
 /// Observed positions of each mate and of a resolved fragment.
 fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
     let mut lengths = [0; 3];
@@ -685,44 +669,6 @@ fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
         *length = (*length).max(query.offset() + query.bases.len());
     }
     lengths
-}
-
-fn index_for<'a>(indexes: &'a [SearchIndex], query: &SearchRoute) -> &'a SearchIndex {
-    indexes
-        .iter()
-        .find(|index| index.space() == query.space())
-        .expect("validated search components")
-}
-
-/// Find the loci that share an exact stretch with the reads. This does not
-/// propose placements. It only tells whether a known one has a competitor.
-pub(super) fn discover_challenge(
-    reference: &CanonicalReference,
-    indexes: &[SearchIndex],
-    queries: &[SearchRoute],
-    budget: usize,
-    max_mate_gap: u64,
-) -> Result<(Vec<CandidateWindow>, SearchDiagnostics), MapperError> {
-    let limits = Selection::CHALLENGE;
-    let mut diagnostics = SearchDiagnostics::default();
-    let mut seeds = Vec::new();
-    for (id, query) in queries.iter().enumerate() {
-        windows::collect(reference, index_for(indexes, query), id, query, &mut seeds)?;
-    }
-    arrange(&mut seeds);
-    let lengths = observed_lengths(queries);
-    let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
-    let selected = select(
-        &seeds,
-        queries,
-        &mut ranking,
-        lengths,
-        budget,
-        limits,
-        &mut diagnostics,
-    )?;
-    diagnostics.retained_anchors = selected.len() as u64;
-    Ok((selected, diagnostics))
 }
 
 /// Whether the leading chain already explains both mates, or the fragment
@@ -754,10 +700,16 @@ pub(super) fn discover(
     let capacity = if paired { seed_capacity(count) } else { limit };
     let mut seeds = Vec::with_capacity(capacity);
     let mut truncated = false;
+    let index_for = |query: &SearchRoute| {
+        indexes
+            .iter()
+            .find(|index| index.space() == query.space())
+            .expect("validated search components")
+    };
     for (id, query) in queries.iter().enumerate() {
         collect(
             reference,
-            index_for(indexes, query),
+            index_for(query),
             id,
             query,
             if paired {
@@ -788,7 +740,7 @@ pub(super) fn discover(
             },
         )?;
     }
-    arrange(&mut seeds);
+    merge(&mut seeds);
     if truncated {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::seed_limit_reached();
@@ -796,8 +748,9 @@ pub(super) fn discover(
             seed.subsampled = true;
         }
     }
+    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
     let lengths = observed_lengths(queries);
-    let limits = Selection::complete();
+    let limits = Selection::default();
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
     let mut selected = select(
         &seeds,
@@ -821,7 +774,7 @@ pub(super) fn discover(
     if extra > 0 && !pair_identified(&mut ranking)? {
         for &seed in &selected {
             let query = &queries[seed.query];
-            let k = index_for(indexes, query).key_len();
+            let k = index_for(query).key_len();
             explained.extend(
                 rescue::explained(reference, query, &ranking.packed[seed.query], seed, k)
                     .map_err(MapperError::Search)?,
@@ -836,7 +789,7 @@ pub(super) fn discover(
     if !explained.is_empty() {
         let mut rescue = rescue::Rescue::new(reference, &selected, extra);
         for (id, query) in queries.iter().enumerate() {
-            let index = index_for(indexes, query);
+            let index = index_for(query);
             let starts = rescue::targets(query, &ranking.packed[id], index, &explained);
             if !starts.iter().any(|&x| x) {
                 continue;

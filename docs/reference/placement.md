@@ -19,8 +19,6 @@ An overlap accepted without adapter evidence is still checked after placement. C
 - is less than 20 Phred ahead of a competitor; or
 - scores at least one substitution below a perfect match.
 
-If the overlap is on one source without a gap, is at least 20 Phred ahead of its competitors, has at most 12 clipped bases at each end and lies less than three substitutions below a perfect match, a quick search comes first. It looks up only words from separate windows of the reads that occur at most 64 times with their next six bases, and adds the places that the overlap search found. The overlap is confirmed if this search was not cut off and every other relation that it finds is at least 20 Phred behind, or 30 if the overlap search was limited. Otherwise the complete search of the separated mates follows, and the placements from the quick search compete with its own. The quick search can miss a competitor that shares no such word with the reads.
-
 The placements from both searches then compete under the same score. If the overlap wins, only the limits reached by its own search affect its confidence.
 
 When fragment lengths are compared, a match within a class that conversion can merge (C/T or G/A) counts half as much as a four-base match. Non-directional libraries use the average of the two orientations.
