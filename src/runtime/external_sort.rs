@@ -505,19 +505,19 @@ impl SpillWriter {
 
     fn write_from_reader(
         &mut self,
-        head: &RecordHead,
+        node: &HeapNode,
         reader: &mut SpillReader,
         buffer: &mut [u8; COPY_BUFFER_BYTES],
     ) -> Result<(), ExternalSortError> {
         let mut hasher = Hasher::new();
         self.write_header(
             &mut hasher,
-            &head.key,
-            &head.tie,
-            head.payload_len,
-            head.ordinal,
+            node.key(),
+            node.tie(),
+            node.frame.payload_len,
+            node.frame.ordinal,
         )?;
-        let mut remaining = head.payload_len;
+        let mut remaining = node.frame.payload_len;
         while remaining != 0 {
             let take = remaining.min(buffer.len());
             reader.read_payload_chunk(&mut buffer[..take])?;
@@ -526,7 +526,7 @@ impl SpillWriter {
         }
         reader.verify_record_crc()?;
         self.write_raw(&hasher.finalize().to_le_bytes())?;
-        self.record_written(head.key.len(), head.tie.len(), head.payload_len);
+        self.record_written(node.key().len(), node.tie().len(), node.frame.payload_len);
         Ok(())
     }
 
@@ -553,11 +553,44 @@ impl Drop for SpillWriter {
     }
 }
 
-struct RecordHead {
-    key: Vec<u8>,
-    tie: Vec<u8>,
+#[derive(Default)]
+struct Frame {
+    key_len: usize,
+    head_len: usize,
     ordinal: u64,
     payload_len: usize,
+}
+
+// A sink may use every byte outside the live rows. Exact-width slots make
+// that contract independent of the allocator and never retain a large outlier.
+struct RowBytes {
+    data: Box<[u8]>,
+    credit: MemoryAccount,
+}
+
+impl RowBytes {
+    fn new(budget: &MemoryBudget) -> Self {
+        Self {
+            data: Box::default(),
+            credit: MemoryAccount::new(budget, 0),
+        }
+    }
+
+    fn resize(&mut self, len: usize, overhead: usize) -> Result<(), ExternalSortError> {
+        if self.data.len() != len {
+            self.data = Box::default();
+            self.credit.ensure(overhead + len)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(ExternalSortError::Allocation)?;
+            bytes.resize(len, 0);
+            self.data = bytes.into_boxed_slice();
+        } else {
+            self.credit.ensure(overhead + len)?;
+        }
+        Ok(())
+    }
 }
 
 struct SpillReader {
@@ -625,10 +658,7 @@ impl SpillReader {
         Ok(())
     }
 
-    fn next_head(
-        &mut self,
-        memory_budget: &MemoryBudget,
-    ) -> Result<Option<(RecordHead, MemoryCredit)>, ExternalSortError> {
+    fn next_frame(&mut self) -> Result<Option<Frame>, ExternalSortError> {
         debug_assert_eq!(self.pending_payload, 0);
         debug_assert!(!self.pending_crc);
         if self.records_read == self.meta.record_count {
@@ -673,23 +703,25 @@ impl SpillReader {
                 "record payload exceeds run maximum",
             ));
         }
-        let credit = memory_budget.reserve_now(head_bytes)?;
-        let mut key = vec![0_u8; key_len];
-        let mut tie = vec![0_u8; tie_len];
-        self.read_exact_hashed(&mut key, "sort key")?;
-        self.read_exact_hashed(&mut tie, "tie key")?;
         self.records_read += 1;
         self.pending_payload = payload_len;
         self.pending_crc = true;
-        Ok(Some((
-            RecordHead {
-                key,
-                tie,
-                ordinal,
-                payload_len,
-            },
-            credit,
-        )))
+        Ok(Some(Frame {
+            key_len,
+            head_len: key_len + tie_len,
+            payload_len,
+            ordinal,
+        }))
+    }
+
+    fn refill_head(&mut self, node: &mut HeapNode) -> Result<bool, ExternalSortError> {
+        let Some(frame) = self.next_frame()? else {
+            return Ok(false);
+        };
+        node.bytes.resize(frame.head_len, size_of::<HeapNode>())?;
+        self.read_exact_hashed(&mut node.bytes.data, "sort and tie keys")?;
+        node.frame = frame;
+        Ok(true)
     }
 
     fn read_payload_chunk(&mut self, output: &mut [u8]) -> Result<(), ExternalSortError> {
@@ -713,31 +745,30 @@ impl SpillReader {
         Ok(())
     }
 
-    fn read_payload(&mut self, payload_len: usize) -> Result<Vec<u8>, ExternalSortError> {
-        debug_assert_eq!(self.pending_payload, payload_len);
-        let mut payload = vec![0_u8; payload_len];
-        self.read_payload_chunk(&mut payload)?;
-        self.verify_record_crc()?;
-        Ok(payload)
+    fn read_payload(&mut self, bytes: &mut [u8]) -> Result<(), ExternalSortError> {
+        self.read_payload_chunk(bytes)?;
+        self.verify_record_crc()
     }
 }
 
 struct HeapNode {
     run_index: usize,
-    head: RecordHead,
-    head_credit: MemoryCredit,
+    frame: Frame,
+    bytes: RowBytes,
+}
+
+impl HeapNode {
+    fn key(&self) -> &[u8] {
+        &self.bytes.data[..self.frame.key_len]
+    }
+    fn tie(&self) -> &[u8] {
+        &self.bytes.data[self.frame.key_len..]
+    }
 }
 
 impl PartialEq for HeapNode {
     fn eq(&self, other: &Self) -> bool {
-        compare_order(
-            &self.head.key,
-            &self.head.tie,
-            self.head.ordinal,
-            &other.head.key,
-            &other.head.tie,
-            other.head.ordinal,
-        ) == Ordering::Equal
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -752,12 +783,12 @@ impl PartialOrd for HeapNode {
 impl Ord for HeapNode {
     fn cmp(&self, other: &Self) -> Ordering {
         compare_order(
-            &other.head.key,
-            &other.head.tie,
-            other.head.ordinal,
-            &self.head.key,
-            &self.head.tie,
-            self.head.ordinal,
+            other.key(),
+            other.tie(),
+            other.frame.ordinal,
+            self.key(),
+            self.tie(),
+            self.frame.ordinal,
         )
     }
 }
@@ -1162,7 +1193,7 @@ fn merge_to_run(
     let mut copy_buffer = [0_u8; COPY_BUFFER_BYTES];
     merge_heads(&mut readers, memory_budget, |node, reader| {
         // The spill-to-spill copy needs the key and tie bytes to stay live.
-        writer.write_from_reader(&node.head, reader, &mut copy_buffer)
+        writer.write_from_reader(node, reader, &mut copy_buffer)
     })?;
     let output = writer.finish()?;
     debug_assert_eq!(
@@ -1183,13 +1214,17 @@ fn merge_to_sink(
     let _io_credit = memory_budget.reserve_now(checked_io_bytes(runs.len(), io_buf)?)?;
     let mut readers = open_readers(runs, io_buf)?;
     merge_heads(&mut readers, memory_budget, |node, reader| {
-        emit_spilled(
-            reader,
-            (node.head, node.head_credit),
-            record_is_sort_key,
-            emit,
-            memory_budget,
-        )
+        if record_is_sort_key {
+            reader.verify_record_crc()?;
+            emit(node.key())
+        } else {
+            // Release the winning head (including its node charge) before
+            // the sink competes for memory. Its allocation can serve as the
+            // payload, but no spare bytes may be retained during the callback.
+            node.bytes.resize(node.frame.payload_len, 0)?;
+            reader.read_payload(&mut node.bytes.data)?;
+            emit(&node.bytes.data)
+        }
     })
 }
 
@@ -1205,29 +1240,25 @@ fn drain_one(
     let _io_credit = memory_budget.reserve_now(io_buf)?;
     let mut reader = SpillReader::open(run.clone(), io_buf)?;
     let mut output_records = 0_u64;
-    while let Some(record) = reader.next_head(memory_budget)? {
-        emit_spilled(&mut reader, record, record_is_sort_key, emit, memory_budget)?;
+    let mut row = RowBytes::new(memory_budget);
+    while let Some(frame) = reader.next_frame()? {
+        // No competing runs: overwrite the keys with the payload in the
+        // same allocation. The tight drain needs max(head, payload), not both.
+        row.resize(frame.head_len.max(frame.payload_len), 0)?;
+        reader.read_exact_hashed(&mut row.data[..frame.head_len], "sort and tie keys")?;
+        if !record_is_sort_key {
+            row.resize(frame.payload_len, 0)?;
+        }
+        reader.read_payload(&mut row.data[..frame.payload_len])?;
+        let len = if record_is_sort_key {
+            frame.key_len
+        } else {
+            frame.payload_len
+        };
+        emit(&row.data[..len])?;
         output_records += 1;
     }
     Ok(output_records)
-}
-
-fn emit_spilled(
-    reader: &mut SpillReader,
-    (head, head_credit): (RecordHead, MemoryCredit),
-    record_is_sort_key: bool,
-    emit: &mut impl FnMut(&[u8]) -> Result<(), ExternalSortError>,
-    memory_budget: &MemoryBudget,
-) -> Result<(), ExternalSortError> {
-    if record_is_sort_key {
-        reader.verify_record_crc()?;
-        return emit(&head.key);
-    }
-    let payload_len = head.payload_len;
-    drop(head);
-    drop(head_credit);
-    let _payload_credit = memory_budget.reserve_now(payload_len)?;
-    emit(&reader.read_payload(payload_len)?)
 }
 
 fn emit_encoded<R>(
@@ -1244,17 +1275,26 @@ fn emit_encoded<R>(
 fn merge_heads(
     readers: &mut [SpillReader],
     memory_budget: &MemoryBudget,
-    mut emit: impl FnMut(HeapNode, &mut SpillReader) -> Result<(), ExternalSortError>,
+    mut emit: impl FnMut(&mut HeapNode, &mut SpillReader) -> Result<(), ExternalSortError>,
 ) -> Result<u64, ExternalSortError> {
-    let mut heap = initial_heap(readers, memory_budget)?;
+    let mut heap = BinaryHeap::with_capacity(readers.len());
+    for (run_index, reader) in readers.iter_mut().enumerate() {
+        let mut node = HeapNode {
+            run_index,
+            frame: Frame::default(),
+            bytes: RowBytes::new(memory_budget),
+        };
+        if reader.refill_head(&mut node)? {
+            heap.push(node);
+        }
+    }
     let mut count = 0;
-    while let Some(node) = heap.pop() {
-        let index = node.run_index;
-        let reader = &mut readers[index];
-        emit(node, reader)?;
+    while let Some(mut node) = heap.pop() {
+        let reader = &mut readers[node.run_index];
+        emit(&mut node, reader)?;
         count += 1;
-        if let Some(next) = load_head(index, reader, memory_budget)? {
-            heap.push(next);
+        if reader.refill_head(&mut node)? {
+            heap.push(node);
         }
     }
     Ok(count)
@@ -1269,34 +1309,6 @@ fn open_readers(runs: &[RunMeta], io_buf: usize) -> Result<Vec<SpillReader>, Ext
     runs.iter()
         .map(|run| SpillReader::open(run.clone(), io_buf))
         .collect()
-}
-
-fn initial_heap(
-    readers: &mut [SpillReader],
-    memory_budget: &MemoryBudget,
-) -> Result<BinaryHeap<HeapNode>, ExternalSortError> {
-    let mut heap = BinaryHeap::with_capacity(readers.len());
-    for (run_index, reader) in readers.iter_mut().enumerate() {
-        if let Some(node) = load_head(run_index, reader, memory_budget)? {
-            heap.push(node);
-        }
-    }
-    Ok(heap)
-}
-
-fn load_head(
-    run_index: usize,
-    reader: &mut SpillReader,
-    memory_budget: &MemoryBudget,
-) -> Result<Option<HeapNode>, ExternalSortError> {
-    let Some((head, credit)) = reader.next_head(memory_budget)? else {
-        return Ok(None);
-    };
-    Ok(Some(HeapNode {
-        run_index,
-        head,
-        head_credit: credit,
-    }))
 }
 
 fn head_memory_bytes(key_len: usize, tie_len: usize) -> usize {
@@ -1450,11 +1462,16 @@ mod tests {
 
     fn read_and_verify(meta: RunMeta) -> Result<Vec<Vec<u8>>, ExternalSortError> {
         let budget = MemoryBudget::new(4096).unwrap();
-        let mut reader = SpillReader::open(meta, 0)?;
         let mut payloads = Vec::new();
-        while let Some((head, _credit)) = reader.next_head(&budget)? {
-            payloads.push(reader.read_payload(head.payload_len)?);
-        }
+        drain_one(
+            &meta,
+            false,
+            &mut |payload| {
+                payloads.push(payload.to_vec());
+                Ok(())
+            },
+            &budget,
+        )?;
         Ok(payloads)
     }
 
@@ -1589,6 +1606,121 @@ mod tests {
         assert_eq!(large_tracker.high_water_bytes(), 0);
         assert!(small_budget.snapshot().peak_bytes <= small_budget.snapshot().limit_bytes);
         assert!(large_budget.snapshot().peak_bytes <= large_budget.snapshot().limit_bytes);
+    }
+
+    #[test]
+    fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
+        let root = tempfile::tempdir().unwrap();
+        let seed_run = |name: &str, ids: [u8; 2]| {
+            let mut writer = SpillWriter::create(root.path().join(name), 0).unwrap();
+            for id in ids {
+                // The longest key and tie never coincide in one record.
+                let key = vec![id; [700, 175, 1, 66][usize::from(id)]];
+                let tie = vec![0; if id == 2 { 680 } else { 1 }];
+                let payload = vec![id; [1900, 140, 130, 120][usize::from(id)]];
+                writer
+                    .write_record(&key, &tie, id.into(), &payload)
+                    .unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let runs = [seed_run("even", [0, 2]), seed_run("odd", [1, 3])];
+        let budget = MemoryBudget::new(1950).unwrap();
+        assert!(runs[0].max_head_bytes + runs[0].max_payload_bytes > budget.limit_bytes());
+        let check = |payload: &[u8]| {
+            let id = payload[0];
+            assert_eq!(payload.len(), [1900, 140, 130, 120][usize::from(id)]);
+            assert!(payload.iter().all(|&byte| byte == id));
+            id
+        };
+        // The callback can still reserve everything except the I/O buffers,
+        // other live heap heads and its own exact payload.
+        let reserve_remainder = |budget: &MemoryBudget, used: usize| {
+            budget.reserve_now(budget.limit_bytes() - used).unwrap()
+        };
+        let single_io = io_buffer_bytes(budget.limit_bytes())
+            .min(budget.limit_bytes() - runs[0].max_head_bytes.max(runs[0].max_payload_bytes));
+        let mut ids = Vec::new();
+        drain_one(
+            &runs[0],
+            false,
+            &mut |p| {
+                let _sink_credit = reserve_remainder(&budget, single_io + p.len());
+                ids.push(check(p));
+                Ok(())
+            },
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(ids, [0, 2]);
+
+        // Too little space for all heap heads AND the sink payload: the
+        // existing plan must still progress via an intermediate merged run.
+        let io = io_buffer_bytes(budget.limit_bytes());
+        assert!(!can_merge_to_sink(&runs, 2, budget.limit_bytes(), io));
+        let tracker = SpillDiskTracker::new();
+        let mut workspace = Workspace::create(root.path(), &tracker).unwrap();
+        let merged = merge_to_run(&runs, &budget, &mut workspace, &mut 0, 1).unwrap();
+        ids.clear();
+        drain_one(
+            &merged,
+            false,
+            &mut |p| {
+                ids.push(check(p));
+                Ok(())
+            },
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        assert_eq!(budget.snapshot().current_bytes, 0);
+
+        // At the normal direct-merge budget the large payload is released
+        // before the last row, rather than carried through the entire merge.
+        let budget = MemoryBudget::new(4096).unwrap();
+        ids.clear();
+        merge_to_sink(
+            &runs,
+            false,
+            &mut |p| {
+                let id = check(p);
+                let other_head = match id {
+                    0 => head_memory_bytes(175, 1),
+                    1 => head_memory_bytes(1, 680),
+                    2 => head_memory_bytes(66, 1),
+                    3 => 0,
+                    _ => unreachable!(),
+                };
+                let _sink_credit = reserve_remainder(
+                    &budget,
+                    2 * io_buffer_bytes(budget.limit_bytes()) + other_head + p.len(),
+                );
+                ids.push(id);
+                Ok(())
+            },
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(ids, [0, 1, 2, 3]);
+        assert_eq!(budget.snapshot().current_bytes, 0);
+
+        // When a sink stops, the popped node contains a payload, not keys.
+        // It must not be compared with the remaining run while propagating Err.
+        let error = merge_to_sink(
+            &runs,
+            false,
+            &mut |p| {
+                if p[0] == 1 {
+                    Err(ExternalSortError::Sink("stop".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            &budget,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ExternalSortError::Sink(message) if message == "stop"));
+        assert_eq!(budget.snapshot().current_bytes, 0);
     }
 
     #[test]
