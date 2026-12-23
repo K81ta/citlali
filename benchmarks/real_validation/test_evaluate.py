@@ -863,9 +863,9 @@ class Manifest(unittest.TestCase):
         self.assertNotIn('pin tools.citlali.commit', remaining)
         for done in ('trim lengths', 'insert size'):
             self.assertNotIn(done, remaining)
-        for text in ('sort order', 'uniformly across the full file', 'none has been started',
-                     'provisional mirrored 3-prime clips'):
+        for text in ('sort order', 'uniformly across the full file', 'none has been started'):
             self.assertIn(text, remaining)
+        self.assertNotIn('3-prime clips', remaining)
         self.assertNotIn('endpoint', remaining)
         ont = self.manifest['panels']['epiqc']['truth']['ont']
         self.assertIn('separate culture', ont['specimen_relation'])
@@ -902,7 +902,7 @@ class Manifest(unittest.TestCase):
     def test_random_priming_is_quoted_and_exclusions_stay_out(self):
         for panel in ('mouse_pbat_1', 'mouse_pbat_2'):
             self.assertIn('random', self.manifest['panels'][panel]['extract_protocol_quote'])
-            self.assertLessEqual({'original_study', 'matched_5p_3p'}, self.manifest['panels'][panel]['preprocessing'].keys())
+            self.assertLessEqual({'original_study', 'matched'}, self.manifest['panels'][panel]['preprocessing'].keys())
         used = {run['run'] for run in self.runs(self.manifest['panels'])}
         excluded = self.manifest['excluded_or_separate_panels']
         self.assertIn('GSE248696', {entry['accession'] for entry in excluded})
@@ -1016,56 +1016,61 @@ class Manifest(unittest.TestCase):
 
         preprocessing = {name: self.manifest['panels'][name]['preprocessing']
                          for name in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2')}
-        matched = {name: arms['matched_5p_3p'] for name, arms in preprocessing.items()}
+        matched = {name: arms['matched'] for name, arms in preprocessing.items()}
         self.assertEqual(matched['epiqc']['lengths'], {
-            'wgbs': lengths(3, 20, 20, 3, extra_trim_galore=''),
-            'em_seq': lengths(0, 3, 3, 1, extra_trim_galore='--trim-n')})
+            'wgbs': lengths(3, 20, 0, 0, extra_trim_galore=''),
+            'em_seq': lengths(0, 3, 0, 0, extra_trim_galore='--trim-n')})
         self.assertIn(' {EXTRA_TRIM_GALORE} ', matched['epiqc']['command'])
         for panel in ('mouse_pbat_1', 'mouse_pbat_2'):
-            self.assertEqual(matched[panel]['lengths'], lengths(10, 10, 10, 10))
+            self.assertEqual(matched[panel]['lengths'], lengths(10, 10, 0, 0))
             self.assertNotIn('EXTRA_TRIM_GALORE', matched[panel]['command'])
         expected = {
             'epiqc': ('500,000 pairs', 'full GRCh38', '50f4aed', 'Bismark 3.6.0', 'after inspecting the curves',
-                      'does not recommend lengths', '2.3% CHH', '0.4% plateau', '0.8%', '52.3% to 81.5%',
+                      'does not recommend lengths', '2.3% CHH', '0.4% plateau', '0.8%', '52.3% to 77.0%',
                       '3,881', '343,956 to 347,837', 'coordinate-sorted', 'chr1:0.8-9.9 Mb', '3 holds genome-wide'),
-            'mouse_pbat_1': ('500,000 pairs', 'full GRCm38.p3', 'after cycle 9', 'borderline', '25.2% to 45.1%',
+            'mouse_pbat_1': ('500,000 pairs', 'full GRCm38.p3', 'after cycle 9', 'borderline', '25.1% to 43.0%',
                              '9 points', 'sensitivity check with 15'),
-            'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '16.0% to 25.5%', '19% (whole processing',
-                             'sensitivity check with 15')}
+            'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '15.6% to 22.1%', 'sensitivity check with 15')}
         for panel, texts in expected.items():
             basis = ' '.join(self.strings(matched[panel]['lengths_basis']))
             for text in texts:
                 self.assertIn(text, basis)
 
-        # Only the 5-prime clips are measured; the 3-prime clips mirror them
-        for arm in matched.values():
-            basis = arm['lengths_basis']
-            for text in ('Provisional', 'mirrored',
+        # No 3-prime clips; the mirrored ones are only an optional sensitivity analysis
+        rates = {'epiqc': ('0.8%', '2.8%', '77.0% against 81.4%', '72.8% against 72.6%'),
+                 'mouse_pbat_1': ('12.7%', '43.0% against 44.2%'), 'mouse_pbat_2': ('3.9%', '22.1% against 24.1%')}
+        for panel, arm in matched.items():
+            for text in ('No 3-prime clips', 'never measured', 'from calibration runs only, before any evaluation run',
+                         'on the pairs that survive trimming in both arms', 'of the same 500,000 raw pairs',
+                         'limited to the condition without 3-prime clips',
                          'no bias as long as the 5-prime one', 'last base left after trimming',
-                         'do not show that a bias at the physical fragment end was removed'):
-                self.assertIn(text, basis['clip3_provisional'])
-            self.assertIn('not a measurement', arm['lengths_rule'])
-        values = [*matched['epiqc']['lengths'].values(),
-                  matched['mouse_pbat_1']['lengths'], matched['mouse_pbat_2']['lengths']]
-        for clip in values:
-            self.assertEqual((clip['clip3_r1'], clip['clip3_r2']), (max(1, clip['clip5_r2']), max(1, clip['clip5_r1'])))
+                         'do not show that a bias at the physical fragment end was removed', *rates[panel]):
+                self.assertIn(text, arm['lengths_basis']['clip3_decision'])
+            self.assertIn('CLIP3_R1 and CLIP3_R2 are 0', arm['lengths_rule'])
+            sensitivity = arm['optional_sensitivity_mirrored_3p']
+            for text in ('Optional sensitivity analysis', 'same trimmed FASTQ for all tools', 'not a measurement'):
+                self.assertIn(text, sensitivity['use'])
+            pairs = ([(arm['lengths'][assay], sensitivity['lengths'][assay]) for assay in ('wgbs', 'em_seq')]
+                     if panel == 'epiqc' else [(arm['lengths'], sensitivity['lengths'])])
+            for clip, mirrored in pairs:
+                self.assertEqual((clip['clip3_r1'], clip['clip3_r2']), (0, 0))
+                self.assertEqual(mirrored, {'clip3_r1': max(1, clip['clip5_r2']), 'clip3_r2': max(1, clip['clip5_r1'])})
 
-        # The documented arm gives CITLALI the same lengths as options
+        # The documented arm gives CITLALI the same 5-prime lengths and no 3-prime clip
         def options(values):
-            return '--trim {clip5_r1},{clip5_r2} --trim-3p {clip3_r1},{clip3_r2}'.format(**values)
+            return '--trim {clip5_r1},{clip5_r2} --trim-3p 0'.format(**values)
 
         documented = {name: arms['documented_per_tool'] for name, arms in preprocessing.items()}
         for assay, values in matched['epiqc']['lengths'].items():
             self.assertIn(options(values), documented['epiqc']['citlali'][assay])
             self.assertIn('without --no_poly_g', documented['epiqc']['bismark_biscuit_scbsmap'][assay])
-        self.assertIn('mate overlap', documented['epiqc']['citlali']['em_seq'])
         self.assertIn('--trim-n', documented['epiqc']['bismark_biscuit_scbsmap']['em_seq'])
         self.assertNotIn('--trim-n', documented['epiqc']['bismark_biscuit_scbsmap']['wgbs'])
         for panel in ('mouse_pbat_1', 'mouse_pbat_2'):
             self.assertIn(options(matched[panel]['lengths']), documented[panel]['citlali'])
 
     def test_clip3_check(self):
-        basis = {name: self.manifest['panels'][name]['preprocessing']['matched_5p_3p']['lengths_basis']['clip3_check']
+        basis = {name: self.manifest['panels'][name]['preprocessing']['matched']['lengths_basis']['clip3_check']
                  for name in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2')}
         checks = {'wgbs': basis['epiqc']['wgbs'], 'em_seq': basis['epiqc']['em_seq'],
                   'pbat_1': basis['mouse_pbat_1'], 'pbat_2': basis['mouse_pbat_2']}
@@ -1083,6 +1088,8 @@ class Manifest(unittest.TestCase):
                 self.assertEqual((found['lengths'], found['bismark_unique_pairs']), numbers)
                 self.assertFalse([key for key in found if key.startswith('citlali')])
                 self.assertIn(f'{numbers[1]:,}', readme)
+                self.assertEqual(found['bismark_unique_percent_of_raw_pairs'], round(numbers[1] / 5000, 1))
+                self.assertGreaterEqual(found['bismark_unique_percent_of_pairs_left'], found['bismark_unique_percent_of_raw_pairs'])
         # Same raw pairs: raw, dropped in each arm, dropped only when mirrored, in both arms, CpG calls there, one-arm calls
         expected = {
             'wgbs': (100000, 48, 54, 6, 99946, 147507, 143445, -2.8, 6),
@@ -1134,16 +1141,17 @@ class Manifest(unittest.TestCase):
         self.assertIn(self.manifest['tools']['citlali']['commit'], readme)
         self.assertIn(self.manifest['tools']['citlali']['binary_sha256'], readme)
         panels = self.manifest['panels']
-        epiqc = panels['epiqc']['preprocessing']['matched_5p_3p']['lengths']
+        epiqc = panels['epiqc']['preprocessing']['matched']['lengths']
         rows = {'EpiQC WGBS': epiqc['wgbs'], 'EpiQC EM-seq': epiqc['em_seq'],
-                'Mouse PBAT 1': panels['mouse_pbat_1']['preprocessing']['matched_5p_3p']['lengths'],
-                'Mouse PBAT 2': panels['mouse_pbat_2']['preprocessing']['matched_5p_3p']['lengths']}
+                'Mouse PBAT 1': panels['mouse_pbat_1']['preprocessing']['matched']['lengths'],
+                'Mouse PBAT 2': panels['mouse_pbat_2']['preprocessing']['matched']['lengths']}
         for name, values in rows.items():
             cells = ' | '.join(str(values[key]) for key in ('clip5_r1', 'clip5_r2', 'clip3_r1', 'clip3_r2'))
             self.assertIn(f'| {name} | {cells} |', readme)
         for text in ('--trim-n', 'sorted by coordinate', 'uniformly', '3.38%', '99.40%', '0.67%', '67.69%', '20,258',
                      '63.0%', '62.8%', '65.4%', '51–56%', '34–39%', 'do not rebuild',
-                     '0.28%', 'seed 72', 'SRA, not ENA', 'provisional', 'not a measurement'):
+                     '0.28%', 'seed 72', 'SRA, not ENA', 'no 3′ clips', 'not a measurement',
+                     'Optional sensitivity analysis', 'before any evaluation run'):
             self.assertIn(text, readme)
 
     def test_hairpin_sequence(self):
