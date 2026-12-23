@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 use super::summary::MappingTally;
 use crate::fragment_record::{
     AllBestInvariant, CapturedFragmentRecord, ComponentConfidence, FragmentRecord, MappingState,
-    MappingSummary, MapqEvidence, MoleculeKeyDerivability, ObservationAnnotation,
-    PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment, RunSemanticCatalog,
-    SearchDiagnostics,
+    MappingSummary, MapqEvidence, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+    ObservationAnnotation, PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment,
+    RunSemanticCatalog, SearchDiagnostics,
 };
 use crate::input::FragmentId;
 use crate::reference::CanonicalReference;
@@ -761,12 +761,13 @@ impl ArtifactReader {
     }
     pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
         Ok(self
-            .next_record_with_molecule_key()?
+            .next_record_with_molecule_key(None)?
             .map(|(record, _)| record))
     }
 
     pub(crate) fn next_record_with_molecule_key(
         &mut self,
+        rekey: Option<MoleculeGroupingPolicy>,
     ) -> Result<Option<(AdmittedFragmentRecord, MoleculeKeyDerivability)>> {
         if self.summary.is_some() {
             return Ok(None);
@@ -899,7 +900,10 @@ impl ArtifactReader {
         if self.block_remaining == 0 && self.cursor != self.block.len() {
             return Err(err("artifact block has trailing bytes"));
         }
-        let derivability = self.tally.push(&record, &self.metadata.catalog)?;
+        // Verify the saved tally under the original policy. If export changes it,
+        // derive the output key while the per-record scratch credit is still held.
+        let key = self.tally.push(&record, &self.metadata.catalog)?;
+        let key = rekey.map_or(key, |policy| record.molecule_key(policy));
         drop(
             credit
                 .split_off_bytes(record_bytes - owned_bytes)
@@ -910,7 +914,7 @@ impl ArtifactReader {
                 record,
                 _memory: credit,
             },
-            derivability,
+            key,
         )))
     }
 }

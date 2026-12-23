@@ -28,7 +28,7 @@ jobs:
       - run: cargo test --all-targets --locked
 
   diagnostics:
-    name: Diagnostics and interoperability
+    name: Diagnostics, interoperability, and documentation
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -56,16 +56,6 @@ jobs:
         run: CITLALI_BIN="$PWD/target/debug" python3 -m unittest discover -s benchmarks/placement_bench -v
       - name: Test the real-data validation scripts
         run: python3 -m unittest discover -s benchmarks/real_validation -v
-
-  docs:
-    name: Documentation
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
       - name: Generate CLI reference
         run: cargo run --quiet --locked -p citlali-maintenance --bin generate-cli-reference > docs/reference/cli.md
       - name: Build documentation
@@ -88,7 +78,7 @@ jobs:
 
   # Keep the existing required check. A skipped or cancelled job must not pass it.
   test:
-    needs: [rust, diagnostics, docs, minimum-rust]
+    needs: [rust, diagnostics, minimum-rust]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -99,11 +89,10 @@ jobs:
         env:
           RUST: ${{ needs.rust.result }}
           DIAGNOSTICS: ${{ needs.diagnostics.result }}
-          DOCS: ${{ needs.docs.result }}
           MINIMUM_RUST: ${{ needs.minimum-rust.result }}
         run: |
           failed=0
-          for job in RUST DIAGNOSTICS DOCS MINIMUM_RUST; do
+          for job in RUST DIAGNOSTICS MINIMUM_RUST; do
             if [[ "${!job}" != success ]]; then
               printf "%s: %s\n" "$job" "${!job}" >&2
               failed=1

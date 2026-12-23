@@ -46,7 +46,7 @@ impl EndLengthArg {
         if paired {
             Ok(self.lengths)
         } else if self.explicit_r2 {
-            Err("R1,R2 lengths require paired input (-2); specify one length for single-end input")
+            Err("R1,R2 lengths require paired input; specify one length for single-end input")
         } else {
             Ok(EndLengths([self.lengths.0[0], 0]))
         }

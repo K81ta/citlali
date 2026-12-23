@@ -609,6 +609,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     });
     number_table(&mut html, &["", column, "Share"], &rows);
     if grouped.is_some()
+        && mapping.molecule_grouping == run.molecule_grouping
         && let Some(note) = unchecked_pairs(&mapping.counts.molecule_keys, column)
     {
         put!(html, "<p class=\"soft note\">{note}</p>");
