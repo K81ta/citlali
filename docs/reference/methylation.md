@@ -99,12 +99,13 @@ Compare the dictionaries **before converting PAT**. Set `CITLALI_REF` to the pre
 ```bash
 wgbstools init_genome my_reference --fasta_path reference.fa --no_sort --no_default
 awk 'NR > 1 {print $1 "\t" $2}' "$CITLALI_REF/reference/cpg-dictionary.tsv" > citlali-cpg-counts.tsv
-diff -u "$WGBS_REF/CpG.chrome.size" citlali-cpg-counts.tsv
+head -n "$(wc -l < "$WGBS_REF/CpG.chrome.size")" citlali-cpg-counts.tsv |
+    diff -u "$WGBS_REF/CpG.chrome.size" -
 ```
 
-An empty diff means the contig order, counts and cumulative offsets match. Counts alone do not prove that the CpGs occur at the same genomic coordinates in **different FASTAs**. If an older prepared reference lacks the TSV, run `prepare` on the same FASTA in a new output directory to obtain it.
+An empty diff means the wgbstools contigs match the start of the CITLALI dictionary in order and CpG count. Extra contigs after that matching prefix do not shift any retained CpG ordinal. For `pat2beta`, those trailing contigs are left out of the beta file; no new CITLALI reference or PAT is needed. This check requires the same FASTA, since counts alone do not prove that CpGs occur at the same positions in different FASTAs.
 
-If the dictionaries differ, do not convert this PAT with that wgbstools reference. Deleting scaffold rows from the PAT leaves later CpG numbers unchanged. If the analysis is meant to use only the supported chromosomes, prepare **both** tools from that FASTA and regenerate the PAT; otherwise use a downstream dictionary that retains the full reference.
+If the prefix differs, check the omitted contigs and the order before converting. An omitted contig with CpGs before a retained contig shifts later ordinals; deleting its PAT rows does not renumber those later sites. Use a downstream dictionary that retains the full reference, or prepare both tools from the same filtered FASTA and regenerate PAT. If an older prepared reference lacks the TSV, run `prepare` on the same FASTA in a new output directory to obtain it.
 
 ```bash
 wgbstools view --genome my_reference methylation.pat.gz
