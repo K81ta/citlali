@@ -16,7 +16,7 @@ Open `citlali.html` and check the number of input and mapped **pairs** and the l
 
 If the error names memory, check the physical RAM, the allocation for this job/container, and any explicit `-m` limit. The **16 GB machine minimum** is distinct from the [application budget](guide/results.md#memory-budget). Do not set the budget equal to all installed RAM. Select only the required indexes at preparation (`-i meth` or `-i dna`); if necessary increase the job allocation or, for preparation or mapping, reduce worker concurrency with `-t`. The reference and required indexes still have to fit.
 
-If a write fails for lack of disk space, check **both the output filesystem and scratch**. By default scratch is beside the output. For mapping or export, pass `-T` followed by an **existing writable directory** with enough free space to hold temporary sort files. The final BAM, saved fragments and reports still need space at `-o`. Moving scratch does not move final outputs. Correct the space or permissions, then retry.
+If a write fails for lack of disk space, check **both the output filesystem and scratch**. By default scratch is beside the output. For mapping or export, pass `-T` followed by an **existing writable directory** with enough free space to hold temporary sort files. The final BAM, saved fragments and reports still need space at `-o`. Moving scratch does not move final outputs. Correct the space or permissions, then retry. If the error names a [recovered fragment archive](reference/fragment-artifact.md), use `citlali export` to regenerate the outputs without remapping.
 
 ## The reference or output cannot be opened
 
