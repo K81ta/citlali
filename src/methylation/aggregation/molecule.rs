@@ -1373,11 +1373,65 @@ fn observe_final_support(
     report.observe(true, raw, site.context, chemistry, direction)
 }
 
+// The index is reused across tiles. A slot is current only if its resident
+// row has the same site, so an empty/sparse tile need not clear the index.
+struct TileCounts {
+    slots: Box<[u16]>,
+    rows: Vec<(Site, [u64; 3])>,
+}
+
+impl TileCounts {
+    const ORIENTATIONS: usize = 2;
+    const CONTEXTS: usize = 4;
+    const KEYS: usize = TILE_SIZE as usize * Self::ORIENTATIONS * Self::CONTEXTS;
+
+    fn slot(site: Site) -> usize {
+        let strand = match site.orientation {
+            GenomicOrientation::Forward => 0,
+            GenomicOrientation::Reverse => 1,
+        };
+        let context = match site.context {
+            CytosineContext::Cg => 0,
+            CytosineContext::Chg => 1,
+            CytosineContext::Chh => 2,
+            CytosineContext::Unresolved => 3,
+        };
+        (usize::from(site.offset) * Self::ORIENTATIONS + strand) * Self::CONTEXTS + context
+    }
+
+    fn new() -> Self {
+        Self {
+            slots: vec![0; Self::KEYS].into_boxed_slice(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, site: Site, call: MolecularState) {
+        const { assert!(TileCounts::KEYS <= u16::MAX as usize + 1) };
+        let slot = &mut self.slots[Self::slot(site)];
+        let i = usize::from(*slot);
+        if i < self.rows.len() && self.rows[i].0 == site {
+            self.rows[i].1[call as usize] += 1;
+        } else {
+            // Every tile has at most 1,024 offsets x 2 orientations x 4 contexts.
+            *slot = self.rows.len() as u16;
+            let mut counts = [0; 3];
+            counts[call as usize] = 1;
+            self.rows.push((site, counts));
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = (Site, [u64; 3])> {
+        self.rows.sort_unstable_by_key(|row| row.0);
+        self.rows.drain(..)
+    }
+}
+
 struct Reducer<'a, 'stats> {
     contig_calls: Option<&'stats mut [ContextBreakdown]>,
     writer: CoverageWriter<'a>,
     tile: Option<Tile>,
-    counts: BTreeMap<Site, [u64; 3]>,
+    counts: TileCounts,
     pending: Option<(Site, u64)>,
     /// The next pushed row stands for rows of several fragments.
     #[cfg(feature = "diagnostics")]
@@ -1402,7 +1456,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             contig_calls,
             writer,
             tile: None,
-            counts: BTreeMap::new(),
+            counts: TileCounts::new(),
             pending: None,
             #[cfg(feature = "diagnostics")]
             collapsed: false,
@@ -1439,7 +1493,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
                 site,
                 crate::diagnostics::Attribution::Complete,
             );
-            self.counts.entry(site).or_default()[call as usize] += 1;
+            self.counts.add(site, call);
         }
         Ok(())
     }
@@ -1481,7 +1535,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             site,
             std::mem::take(&mut self.attribution),
         );
-        self.counts.entry(site).or_default()[call as usize] += 1;
+        self.counts.add(site, call);
         if let Some((sample, report)) = &mut self.length_cpg
             && site.context == CytosineContext::Cg
             && crate::input::SampleId::new(self.tile.expect("the molecule has a tile").sample)
@@ -1521,7 +1575,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             .contig_calls
             .as_deref_mut()
             .map(|calls| &mut calls[tile.contig as usize]);
-        for (site, [methylated, unmethylated, no_call]) in std::mem::take(&mut self.counts) {
+        for (site, [methylated, unmethylated, no_call]) in self.counts.drain() {
             self.context_calls
                 .get_mut(site.context)
                 .add_site(methylated, unmethylated, no_call);
@@ -1576,6 +1630,47 @@ fn select_support(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_counts_reuse_slots_without_losing_distinct_sites() {
+        use CytosineContext::{Cg, Chg, Chh, Unresolved};
+        use GenomicOrientation::{Forward, Reverse};
+        use MolecularState::{Methylated, NoCall, Unmethylated};
+        let mut dense = TileCounts::new();
+        for tile in 0..12 {
+            let mut oracle = BTreeMap::<Site, [u64; 3]>::new();
+            let offsets: Vec<u16> = match tile % 4 {
+                0 => vec![],
+                1 => vec![1023, 0, 1],
+                2 => (0..1024).rev().collect(),
+                _ => vec![1023, 0],
+            };
+            for o in offsets {
+                for c in [Unresolved, Chh, Cg, Chg] {
+                    for strand in [Reverse, Forward] {
+                        let site = Site {
+                            offset: o,
+                            orientation: strand,
+                            context: c,
+                        };
+                        for i in 0..4 {
+                            let state = if tile % 4 == 3 {
+                                NoCall
+                            } else {
+                                [NoCall, Unmethylated, Methylated][(o as usize + i) % 3]
+                            };
+                            dense.add(site, state);
+                            oracle.entry(site).or_default()[state as usize] += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                dense.drain().collect::<Vec<_>>(),
+                oracle.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
 
     #[test]
     fn complete_call_uses_the_best_agreeing_cycle_not_the_strongest_opponent() {
