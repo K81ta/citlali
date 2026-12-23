@@ -90,12 +90,23 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 
 ### Using PAT with wgbstools
 
-Use the same FASTA as for `citlali prepare`. Both tools need the same contigs in the same order. Otherwise the CpG numbers mean different sites. The wgbstools initializer drops contigs whose names it does not support, so check that its CpG dictionary matches before you convert.
+Use the same FASTA for both tools. A reference prepared with the methylation indexes includes `reference/cpg-dictionary.tsv`, with one row per FASTA contig in input order. Its columns are contig name, CpG count and the 1-based ordinal of the first CpG. A contig with no CpGs has count `0` and first ordinal `.`; it occupies no ordinals.
 
-Initializing a reference also makes it the wgbstools default. The commands below still name it explicitly.
+[The wgbstools initializer](https://github.com/nloyfer/wgbs_tools/blob/6f24bed05ea3d5f0a2121a50e1abee2bf35edf9d/src/python/init_genome.py#L111-L161) writes the contig names and counts to `CpG.chrome.size`. Its `--no_sort` retains FASTA order **only among supported names**. For example, if `chr1` contains three CpGs and a scaffold between `chr1` and `chr2` contains one, the first CpG on `chr2` is number 5 in CITLALI but number 4 if wgbstools drops the scaffold.
+
+Compare the dictionaries **before converting PAT**. Set `CITLALI_REF` to the prepared reference directory and `WGBS_REF` to the `references/my_reference` directory printed by wgbstools. Do not sort either table.
 
 ```bash
-wgbstools init_genome my_reference --fasta_path /path/to/reference.fa --no_sort
+wgbstools init_genome my_reference --fasta_path reference.fa --no_sort --no_default
+awk 'NR > 1 {print $1 "\t" $2}' "$CITLALI_REF/reference/cpg-dictionary.tsv" > citlali-cpg-counts.tsv
+diff -u "$WGBS_REF/CpG.chrome.size" citlali-cpg-counts.tsv
+```
+
+An empty diff means the contig order, counts and cumulative offsets match. Counts alone do not prove that the CpGs occur at the same genomic coordinates in **different FASTAs**. If an older prepared reference lacks the TSV, run `prepare` on the same FASTA in a new output directory to obtain it.
+
+If the dictionaries differ, do not convert this PAT with that wgbstools reference. Deleting scaffold rows from the PAT leaves later CpG numbers unchanged. If the analysis is meant to use only the supported chromosomes, prepare **both** tools from that FASTA and regenerate the PAT; otherwise use a downstream dictionary that retains the full reference.
+
+```bash
 wgbstools view --genome my_reference methylation.pat.gz
 wgbstools pat2beta --genome my_reference methylation.pat.gz
 ```
