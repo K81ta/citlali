@@ -504,7 +504,7 @@ fn recover_completed_archive(
             Ok(()) => {
                 let _ = crate::runtime::publish::sync_directory(parent);
                 return format!(
-                    "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE",
+                    "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform.",
                     destination.display()
                 );
             }

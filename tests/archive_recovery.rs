@@ -39,6 +39,9 @@ fn run(root: &Path, out: &str, save: bool, fastq: &str, inject: impl FnOnce(&Pat
         "1",
         "--emit",
         "bam,coverage,pat",
+        "--no-mbias",
+        "--platform",
+        "ILLUMINA",
         "-o",
         out,
     ]);
@@ -126,7 +129,12 @@ fn replay_sealed_archive_after_late_errors_only() {
             .lines()
             .find_map(|line| line.strip_prefix("Recovered completed fragment archive: "))
             .unwrap_or_else(|| panic!("{stderr}"));
-        assert!(stderr.contains("citlali export"));
+        assert!(stderr.contains("citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE"));
+        assert!(
+            stderr.contains(
+                "To match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform."
+            )
+        );
         if file.is_some() {
             assert!(!root.join(out).exists());
         } else {
@@ -147,6 +155,9 @@ fn replay_sealed_archive_after_late_errors_only() {
                     "ref",
                     "--emit",
                     "bam,coverage,pat",
+                    "--no-mbias",
+                    "--platform",
+                    "ILLUMINA",
                     "-t",
                     "1",
                     "-o",
@@ -178,6 +189,7 @@ fn replay_sealed_archive_after_late_errors_only() {
             let json: serde_json::Value =
                 serde_json::from_slice(&fs::read(dir.join("citlali.json")).unwrap()).unwrap();
             assert_eq!(json["mapping_summary"]["mapped"], 1);
+            assert!(json["execution_summary"]["mbias"].is_null());
             json["mapping_summary"].clone()
         };
         assert_eq!(mapping(root.join("control")), mapping(root.join(replay)));

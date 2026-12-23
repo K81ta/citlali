@@ -6,7 +6,9 @@ If mapping finishes but a later output step fails, the command still exits with 
 error. When it can preserve the completed archive, it prints its path next to the
 requested output directory (for example, `sample.recovered.citlali-fragments`).
 Use that file with `citlali export` and the same prepared reference to regenerate
-outputs in a new directory without remapping. No partial output directory is
+outputs in a new directory without remapping. To match the original outputs,
+repeat any options supported by `export`, such as `--emit bam,coverage,pat`,
+`--no-mbias` or `--platform ILLUMINA`. No partial output directory is
 published. Interrupted runs, incomplete archives and runs with `--no-fragments`
 do not create a recovery file.
 
