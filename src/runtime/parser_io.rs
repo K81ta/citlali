@@ -1,14 +1,13 @@
 use flate2::read::MultiGzDecoder;
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 pub(crate) const MAX_PARSER_UNIT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Buffer an already opened sequence file, detecting gzip by magic bytes.
-pub(crate) fn buffer_sequence_file(
-    mut file: File,
+/// Detect gzip without seeking, returning the signature bytes to the stream.
+pub(crate) fn buffer_sequence(
+    mut source: impl Read + 'static,
     capacity: Option<usize>,
 ) -> io::Result<Box<dyn BufRead>> {
     fn buffered(reader: impl Read + 'static, capacity: Option<usize>) -> Box<dyn BufRead> {
@@ -18,14 +17,39 @@ pub(crate) fn buffer_sequence_file(
         }
     }
 
-    let mut magic = [0_u8; 2];
-    let count = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(if count == 2 && magic == [0x1f, 0x8b] {
-        buffered(MultiGzDecoder::new(file), capacity)
+    let mut prefix = [0_u8; 2];
+    let mut len = 0;
+    while len < prefix.len() {
+        match source.read(&mut prefix[len..]) {
+            Ok(0) => break,
+            Ok(count) => len += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let gzip = len == 2 && prefix == [0x1f, 0x8b];
+    let stream = Cursor::new(prefix).take(len as u64).chain(source);
+    Ok(if gzip {
+        buffered(GzipStream(MultiGzDecoder::new(stream)), capacity)
     } else {
-        buffered(file, capacity)
+        buffered(stream, capacity)
     })
+}
+
+struct GzipStream<R>(MultiGzDecoder<R>);
+
+impl<R: Read> Read for GzipStream<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.0.read(output).map_err(|error| {
+            // noodles-fastq treats UnexpectedEof at the start of a record as
+            // normal end of input. A missing gzip trailer is invalid data.
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated gzip stream")
+            } else {
+                error
+            }
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -160,6 +184,37 @@ where
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn compression_sniff_replays_a_signature_split_across_reads() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        struct OneByte(Cursor<Vec<u8>>);
+        impl Read for OneByte {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let len = buf.len().min(1);
+                self.0.read(&mut buf[..len])
+            }
+        }
+
+        let data = b"@read\nACGT\n+\nIIII\n";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).unwrap();
+        let gzip = encoder.finish().unwrap();
+
+        for (contents, expected) in [
+            (gzip, data.as_slice()),
+            (data.to_vec(), data.as_slice()),
+            (vec![0x1f], [0x1f].as_slice()),
+            (Vec::new(), [].as_slice()),
+        ] {
+            let mut reader = buffer_sequence(OneByte(Cursor::new(contents)), None).unwrap();
+            let mut observed = Vec::new();
+            reader.read_to_end(&mut observed).unwrap();
+            assert_eq!(observed, expected);
+        }
+    }
 
     #[test]
     fn captures_exact_first_line_and_tracks_unit_bytes() {
