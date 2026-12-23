@@ -62,10 +62,13 @@ cat sample_R1.fastq.gz | citlali run meth -r refs/meth -1 - -2 sample_R2.fastq.g
 
 Use `-1 -` by itself for single-end input. For paired-end input, pass `-` for at most
 one mate and keep the two streams in the same pairing order. On platforms with
-named pipes (FIFOs), pass the FIFO paths as you would file paths. Producers must
-make both mate streams available concurrently; do not finish writing one stream
-before opening the other. Concatenated gzip members are supported; interleaved
-mates in one stream are not.
+named pipes (FIFOs), pass the FIFO paths as you would file paths. Start the mate
+producers independently, or have a single producer open R1 first and R2 second
+before it starts writing. Keep both streams moving; do not write an entire mate
+stream before starting the other. If an upstream producer stalls after a
+downstream error, stop the producer so CITLALI can finish shutting down.
+
+Concatenated gzip members are supported; interleaved mates in one stream are not.
 
 ### Read the result
 
