@@ -25,6 +25,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
+      - run: cargo clippy --all-targets --locked --features diagnostics -- -D warnings
+      - run: cargo test --locked --features diagnostics --test diagnostics
+      - name: Build the benchmark binaries
+        run: CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo build --locked --features diagnostics --bin citlali --bin citlali-bench-diag
+      - name: Test the placement benchmark
+        run: CITLALI_BIN="$PWD/target/debug" python3 -m unittest discover -s benchmarks/placement_bench -v
+      - name: Test the real-data validation scripts
+        run: python3 -m unittest discover -s benchmarks/real_validation -v
       - name: Generate CLI reference
         run: cargo run --quiet --locked -p citlali-maintenance --bin generate-cli-reference > docs/reference/cli.md
       - name: Build documentation

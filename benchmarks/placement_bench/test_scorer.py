@@ -2,8 +2,8 @@
 """Planted failures: each kind of error must be reported as itself, with nothing else.
 
 `python3 -m unittest discover -s benchmarks/placement_bench` runs everything. The end-to-end
-test needs `citlali` and `citlali-bench-diag` in target/release or target/debug, or in the
-directory named by CITLALI_BIN, and is skipped without them.
+test needs `citlali` and `citlali-bench-diag` in target/release or target/debug, and is skipped
+without them. If CITLALI_BIN names their directory, a missing binary is an error instead.
 """
 
 import gzip
@@ -451,9 +451,14 @@ class ParserTest(Bench):
 
 
 def binaries():
-    folders = [os.environ['CITLALI_BIN']] if 'CITLALI_BIN' in os.environ else [
-        ROOT / 'target/release', ROOT / 'target/debug']
-    for folder in map(Path, folders):
+    if 'CITLALI_BIN' in os.environ:
+        folder = Path(os.environ['CITLALI_BIN'])
+        paths = folder / 'citlali', folder / 'citlali-bench-diag'
+        missing = [str(path) for path in paths if not path.exists()]
+        if missing:
+            raise FileNotFoundError(f"CITLALI_BIN is set, but missing: {', '.join(missing)}")
+        return paths
+    for folder in (ROOT / 'target/release', ROOT / 'target/debug'):
         if (folder / 'citlali-bench-diag').exists() and (folder / 'citlali').exists():
             return folder / 'citlali', folder / 'citlali-bench-diag'
     return None
