@@ -41,26 +41,22 @@ fn convert(top: &[u8], methylated: bool) -> Vec<u8> {
         .collect()
 }
 
-/// Sites of `original` counted as (position, methylated, unmethylated).
-fn calls(copy: &[u8], original: &[u8], methylated: bool, bottom: bool) -> Vec<(usize, u64, u64)> {
+type Site = (String, usize, u64, u64);
+
+/// Sites counted for one read as (contig, position, methylated, unmethylated).
+fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
-    fs::write(
-        root.join("ref.fa"),
-        format!(">original\n{}\n>copy\n{}\n", text(original), text(copy)),
-    )
-    .unwrap();
+    let fasta: String = contigs
+        .iter()
+        .map(|(name, s)| format!(">{name}\n{}\n", text(s)))
+        .collect();
+    fs::write(root.join("ref.fa"), fasta).unwrap();
     run(root, &["prepare", "ref.fa", "-o", "ref"]);
-    let source = &original[100..220];
-    let read = if bottom {
-        convert(&sequence::reverse_complement(source), methylated)
-    } else {
-        convert(source, methylated)
-    };
     fs::write(
         root.join("r.fq"),
-        format!("@r\n{}\n+\n{}\n", text(&read), "I".repeat(read.len())),
+        format!("@r\n{}\n+\n{}\n", text(read), "I".repeat(read.len())),
     )
     .unwrap();
     run(
@@ -88,27 +84,108 @@ fn calls(copy: &[u8], original: &[u8], methylated: bool, bottom: bool) -> Vec<(u
         .lines()
         .map(|line| {
             let cols: Vec<_> = line.split('\t').collect();
-            assert_eq!(cols[0], "original");
             let number = |i: usize| cols[i].parse::<u64>().unwrap();
-            (number(1) as usize - 1, number(4), number(5))
+            (
+                cols[0].to_owned(),
+                number(1) as usize - 1,
+                number(4),
+                number(5),
+            )
         })
         .collect()
+}
+
+/// Sites of `original` counted as (position, methylated, unmethylated).
+fn calls(copy: &[u8], original: &[u8], methylated: bool, bottom: bool) -> Vec<(usize, u64, u64)> {
+    let source = &original[100..220];
+    let read = if bottom {
+        convert(&sequence::reverse_complement(source), methylated)
+    } else {
+        convert(source, methylated)
+    };
+    on_original(coverage(&[("original", original), ("copy", copy)], &read))
+}
+
+fn on_original(sites: Vec<Site>) -> Vec<(usize, u64, u64)> {
+    sites
+        .into_iter()
+        .map(|(contig, position, m, u)| {
+            assert_eq!(contig, "original");
+            (position, m, u)
+        })
+        .collect()
+}
+
+/// Sequence whose only CpGs start at the given positions.
+fn with_cpgs(seed: u32, n: usize, sites: &[usize]) -> Vec<u8> {
+    let mut s = bases(seed, n);
+    for i in 1..n {
+        if s[i - 1] == b'C' && s[i] == b'G' {
+            s[i] = b'A';
+        }
+    }
+    for &i in sites {
+        s[i - 1] = b'A';
+        s[i..i + 2].copy_from_slice(b"CG");
+        s[i + 2] = b'A';
+    }
+    s
+}
+
+/// Check the calls of a molecule of the top strand of `original`, and of the
+/// bottom strand of the reverse complements. `sites` is what must be counted.
+fn check_molecule(
+    original: &[u8],
+    copy: Option<&[u8]>,
+    molecule: &[u8],
+    sites: &[usize],
+    label: &str,
+) {
+    for bottom in [false, true] {
+        let oriented = |s: &[u8]| {
+            if bottom {
+                sequence::reverse_complement(s)
+            } else {
+                s.to_vec()
+            }
+        };
+        let (original, copy) = (oriented(original), copy.map(oriented));
+        let mut contigs = vec![("original", original.as_slice())];
+        contigs.extend(copy.as_deref().map(|copy| ("copy", copy)));
+        for methylated in [false, true] {
+            let mut expected: Vec<_> = sites
+                .iter()
+                .map(|&i| {
+                    (
+                        if bottom { original.len() - 1 - i } else { i },
+                        u64::from(methylated),
+                        u64::from(!methylated),
+                    )
+                })
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(
+                on_original(coverage(&contigs, &convert(molecule, methylated))),
+                expected,
+                "{label}: methylated {methylated}, bottom {bottom}"
+            );
+        }
+    }
+}
+
+/// A base that differs from `base` in every methylation state.
+fn unlike(base: u8) -> u8 {
+    if matches!(base, b'A' | b'G') {
+        b'T'
+    } else {
+        b'A'
+    }
 }
 
 #[test]
 fn a_copy_without_the_cpg_does_not_favour_methylated_reads() {
     // CpGs at 130, 160 and 190 only.
-    let mut original = bases(98312345, 320);
-    for i in 1..original.len() {
-        if original[i - 1] == b'C' && original[i] == b'G' {
-            original[i] = b'A';
-        }
-    }
-    for i in [130, 160, 190] {
-        original[i - 1] = b'A';
-        original[i..i + 2].copy_from_slice(b"CG");
-        original[i + 2] = b'A';
-    }
+    let original = with_cpgs(98312345, 320, &[130, 160, 190]);
     for bottom in [false, true] {
         let sites = |methylated: bool| {
             [130, 160, 190].map(|i| {
@@ -139,11 +216,7 @@ fn a_copy_without_the_cpg_does_not_favour_methylated_reads() {
             assert_eq!(read.len(), 3, "{methylated} {bottom}");
         }
         // One more difference, independent of methylation, identifies the source.
-        twin[145] = if matches!(original[145], b'A' | b'G') {
-            b'T'
-        } else {
-            b'A'
-        };
+        twin[145] = unlike(original[145]);
         for methylated in [false, true] {
             assert_eq!(
                 calls(&twin, &original, methylated, bottom),
@@ -152,4 +225,95 @@ fn a_copy_without_the_cpg_does_not_favour_methylated_reads() {
             );
         }
     }
+}
+
+#[test]
+fn a_shifted_tandem_copy_without_the_cpg_withholds_both_states() {
+    // 140 bases of period 40. The copy of the read overlaps it by 60 bases.
+    let mut original = with_cpgs(98312345, 400, &[150, 170]);
+    for i in 180..280 {
+        original[i] = original[i - 40];
+    }
+    let molecule = |s: &[u8]| s[140..240].to_vec();
+    // CpGs at 150, 170, 190, 210 and 230, and past the read at 250 and 270.
+    // Only the copy sees the last two.
+    original[270] = b'T';
+    check_molecule(&original, None, &molecule(&original), &[], "tandem");
+    original[262] = unlike(original[262]);
+    check_molecule(
+        &original,
+        None,
+        &molecule(&original),
+        &[150, 170, 190, 210, 230],
+        "tandem with another difference",
+    );
+}
+
+#[test]
+fn gapped_copies_are_compared_along_their_own_path() {
+    // The molecule lacks base 150, which both copies have.
+    let sites = [130, 190];
+    let mut original = with_cpgs(98312345, 320, &sites);
+    let deleted = |s: &[u8]| [&s[90..150], &s[151..230]].concat();
+
+    // Past the gap the copy has A for the C, a difference in both states.
+    // The base before it is a T, but no path reads the C there.
+    original[189] = b'T';
+    let mut copy = original.clone();
+    copy[190] = b'A';
+    check_molecule(
+        &original,
+        Some(&copy),
+        &deleted(&original),
+        &sites,
+        "T on the wrong diagonal",
+    );
+
+    // Here the copy has TpG, and the C before it must not hide that.
+    original[189] = b'C';
+    let mut copy = original.clone();
+    copy[190] = b'T';
+    check_molecule(
+        &original,
+        Some(&copy),
+        &deleted(&original),
+        &[],
+        "C on the wrong diagonal",
+    );
+
+    // The same before the gap.
+    let mut copy = original.clone();
+    copy[130] = b'T';
+    check_molecule(
+        &original,
+        Some(&copy),
+        &deleted(&original),
+        &[],
+        "TpG before the gap",
+    );
+}
+
+#[test]
+fn compensating_gaps_shift_the_compared_bases() {
+    // Without base 130 and with another one before 190, the ends of the
+    // molecule are on one diagonal and the CpG at 160 on the next.
+    let original = with_cpgs(98312345, 320, &[160]);
+    let molecule = |s: &[u8]| [&s[70..130], &s[131..190], b"A", &s[190..250]].concat();
+    let mut copy = original.clone();
+    copy[160] = b'T';
+    check_molecule(
+        &original,
+        Some(&copy),
+        &molecule(&original),
+        &[],
+        "TpG between the gaps",
+    );
+    copy[170] = unlike(original[170]);
+    check_molecule(
+        &original,
+        Some(&copy),
+        &molecule(&original),
+        &[160],
+        "TpG and another difference",
+    );
 }

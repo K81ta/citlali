@@ -478,7 +478,13 @@ class EndToEndTest(unittest.TestCase):
                                check=True, capture_output=True)
                 calls = Counter((r['contig'], int(r['pos_0based']), r['state'])
                                 for r in rows(run / 'molecule_cpg_calls.tsv.gz'))
-                self.assertGreater(calls.total(), 0)
+                states = Counter(state for *_, state in calls.elements())
+                if panel == 'paralog_mu':
+                    # The copies differ only by a CpG that is TpG, so no state may be counted.
+                    self.assertEqual(calls.total(), 0)
+                else:
+                    self.assertGreater(states['M'], 0)
+                    self.assertGreater(states['U'], 0)
                 expected = Counter()
                 with gzip.open(run / 'methylation.cov.gz', 'rt') as lines:
                     for line in lines:
@@ -504,7 +510,16 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual(set(result) - {'focus', 'notes'}, set(score.SECTIONS) - {'focus'})
                 self.assertEqual(result['sites']['wrong_state'][0], 0)
                 self.assertEqual(result['calls']['correct'][1], calls.total())
-                self.assertIn('| `correct` |', score.markdown({panel: result}))
+                table = score.markdown({panel: result})
+                if panel == 'paralog_mu':
+                    self.assertTrue(any(f['mapping']['masked_atoms']['state_dependent_cpg'] > 0 for f in trace))
+                    for recovered in ('M_recovered', 'U_recovered'):
+                        self.assertEqual(result['focus'][recovered][0], 0)
+                        self.assertGreater(result['focus'][recovered][1], 0)
+                    self.assertEqual(result['focus']['sites_called'][0], 0)
+                    self.assertIn(panel, table)
+                else:
+                    self.assertIn('| `correct` |', table)
 
 
 if __name__ == '__main__':

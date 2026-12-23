@@ -1,5 +1,6 @@
 //! Shared raw likelihoods and owner-derived physical relation projections.
 use super::*;
+use crate::mapper::align::MethConversion;
 use crate::mapper::evidence::{raw_likelihood, raw_likelihood_upper, RawObservationId};
 struct RawProfile {
     id: RawObservationId,
@@ -214,6 +215,36 @@ impl<'a> Profiles<'a> {
                 for (out, x) in p.iter_mut().zip(self.placement_likelihood(r, m, i)) {
                     *out += x;
                 }
+            }
+        }
+        if orientation == GenomicOrientation::Reverse {
+            p.reverse();
+        }
+        p
+    }
+    /// The likelihood of an atom if the observations in `swapped`, which is
+    /// sorted, had been read in the other state of a convertible base. The
+    /// conversion is that of the fragment strand.
+    pub fn likelihood_swapping(
+        &self,
+        r: &Relation,
+        q: usize,
+        orientation: GenomicOrientation,
+        fragment_conversion: MethConversion,
+        swapped: &[RawObservationId],
+    ) -> [i64; 4] {
+        let mut p = [0; 4];
+        for (m, index) in self.indices(r, q).into_iter().enumerate() {
+            let Some(i) = index else { continue };
+            let mut read = self.placement_likelihood(r, m, i);
+            if swapped.binary_search(&self.raw[m][i].id).is_ok() {
+                match fragment_conversion {
+                    MethConversion::C2T => read.swap(1, 3),
+                    MethConversion::G2A => read.swap(0, 2),
+                }
+            }
+            for (out, x) in p.iter_mut().zip(read) {
+                *out += x;
             }
         }
         if orientation == GenomicOrientation::Reverse {

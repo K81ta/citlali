@@ -3,7 +3,7 @@ use crate::fragment::FragmentEvidenceView;
 use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
 use crate::mapper::error::MapperError;
-use crate::mapper::evidence::{EvidenceAtom, RawObservationId};
+use crate::mapper::evidence::EvidenceAtom;
 #[cfg(test)]
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::model::GenomicOrientation;
@@ -402,8 +402,6 @@ impl<'a> Mapper<'a> {
                         .unwrap_or(0))
                     * std::mem::size_of::<std::ops::Range<usize>>()
                 + sources * std::mem::size_of::<bool>()
-                // Up to two mate observations per CpG, with Vec growth.
-                + 4 * atoms * std::mem::size_of::<RawObservationId>()
                 + JunctionBackground::workspace_bytes(self.floor, largest_junction),
         )?;
         let mut segments = Vec::with_capacity(sources);
