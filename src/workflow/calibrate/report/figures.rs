@@ -97,7 +97,7 @@ pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
     let mut out = svg(
         900,
         795,
-        "A. End-position CpG methylation",
+        "A. End-position methylation by context",
         &format!(
             "{} input {}. Trim: {}. Before additional ignore{}.",
             p.diagnostics.pairs,
@@ -128,7 +128,7 @@ pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
         .cycles
         .iter()
         .filter(|c| c.end != "raw-3p")
-        .map(|c| c.methylated + c.unmethylated)
+        .flat_map(|c| c.methylation.map(|[m, u]| m + u))
         .max()
         .unwrap_or(0)
         .max(1);
@@ -160,33 +160,44 @@ pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
             };
             rate.label(&mut out, &format!("{mate} • {title}"));
             rate.axes(&mut out, 1, max_bp, "0%", "100%");
-            rate.points(
-                &mut out,
-                bins.iter().filter_map(|c| {
-                    let n = c.methylated + c.unmethylated;
-                    (n != 0).then(|| (c.bp, 100. * c.methylated as f64 / n as f64))
-                }),
-                (1, max_bp),
-                100.,
-                BLUE,
-            );
             let counts = Frame {
                 y: rate.y + 121.,
                 h: 41.,
                 ..rate
             };
             counts.axes(&mut out, 1, max_bp, "0", &max_n.to_string());
-            counts.points(
-                &mut out,
-                bins.iter()
-                    .map(|c| (c.bp, (c.methylated + c.unmethylated) as f64)),
-                (1, max_bp),
-                max_n as f64,
-                GREEN,
-            );
+            for (context, color) in [BLUE, ORANGE, GREEN].into_iter().enumerate() {
+                rate.points(
+                    &mut out,
+                    bins.iter().filter_map(|c| {
+                        let [m, u] = c.methylation[context];
+                        (m + u != 0).then(|| (c.bp, 100. * m as f64 / (m + u) as f64))
+                    }),
+                    (1, max_bp),
+                    100.,
+                    color,
+                );
+                counts.points(
+                    &mut out,
+                    bins.iter().map(|c| {
+                        let [m, u] = c.methylation[context];
+                        (c.bp, (m + u) as f64)
+                    }),
+                    (1, max_bp),
+                    max_n as f64,
+                    color,
+                );
+            }
         }
     }
-    out.push_str(r##"<text x="23" y="742" font-size="13">Distance from the specified end (bp); 1 = end base. Upper: M/(M+U). Lower: raw CpG observations (M+U).</text><text x="23" y="766" font-size="13">A missing fraction means no eligible observations at that position. Read-through panels use a resolved template boundary.</text></g></svg>"##);
+    for (x, label, color) in [(23, "CpG", BLUE), (112, "CHG", ORANGE), (201, "CHH", GREEN)] {
+        write!(
+            out,
+            r#"<text x="{x}" y="720" fill="{color}" font-weight="bold">{label}</text>"#
+        )
+        .unwrap();
+    }
+    out.push_str(r##"<text x="23" y="742" font-size="13">Distance from the specified end (bp); 1 = end base. Upper: M/(M+U). Lower: raw observations (M+U) per context.</text><text x="23" y="766" font-size="13">A missing fraction means no eligible observations at that position. Read-through panels use a resolved template boundary.</text></g></svg>"##);
     out
 }
 
