@@ -1,64 +1,17 @@
 //! Confidence that depends on the methylation state of the read.
 use super::confidence::same_component_assignment;
+use super::refine::{affine_score, RefinementScratch};
 use super::*;
-use crate::mapper::align::{MethConversion, UNREACHABLE};
+use crate::mapper::align::{AlignmentPolicy, MethConversion};
 use crate::mapper::alignment_semantics::{
-    gap_band, genomic_likelihoods, prepare_reference_base, EmissionUpper,
+    emission_upper, gap_band, genomic_likelihoods, prepare_reference_base, EmissionUpper,
 };
 use crate::mapper::evidence::RawObservationId;
+use crate::mapper::finalizer::{representative_coordinates, FinalizerScratch};
 use crate::mapper::mapq::{margin_phred, SearchDiagnostics};
-use crate::runtime::temp_arena::TempArray;
 
 /// Scores of one atom against A, C, G, T and an unresolved reference base.
 type Row = [i64; 5];
-
-/// Best scores of the paths that end in a match, an insertion or a deletion.
-type Cell = [i64; 3];
-const ALIGNED: usize = 0;
-const INSERTION: usize = 1;
-const DELETION: usize = 2;
-const UNREACHED: Cell = [UNREACHABLE; 3];
-
-/// The cells that an optimal affine path between two spans can visit.
-struct Band {
-    insertions: usize,
-    deletions: usize,
-    atoms: usize,
-    bases: usize,
-}
-impl Band {
-    fn start(&self, q: usize) -> usize {
-        q.saturating_sub(self.insertions)
-    }
-    fn range(&self, q: usize) -> std::ops::RangeInclusive<usize> {
-        self.start(q)..=(q + self.deletions).min(self.bases)
-    }
-    fn stride(&self) -> usize {
-        (self.insertions + self.deletions + 1).min(self.bases + 1)
-    }
-    fn is_diagonal(&self) -> bool {
-        (self.insertions, self.deletions) == (0, 0)
-    }
-}
-
-/// The best predecessor of a cell and its position in `prior`. Ties follow
-/// the representative path of the finalizer: match, insertion, deletion.
-fn best_parent(prior: Cell, costs: Cell) -> (i64, u8) {
-    let mut best = (UNREACHABLE, 0);
-    for (parent, (score, cost)) in prior.into_iter().zip(costs).enumerate() {
-        if score != UNREACHABLE && score - cost > best.0 {
-            best = (score - cost, parent as u8);
-        }
-    }
-    best
-}
-
-fn reference_coordinate(span: CanonicalSpan, offset: usize) -> u64 {
-    match span.orientation {
-        GenomicOrientation::Forward => span.start + offset as u64,
-        GenomicOrientation::Reverse => span.end - 1 - offset as u64,
-    }
-}
 
 fn span_length(c: &Component) -> usize {
     (c.span.end - c.span.start) as usize
@@ -66,19 +19,11 @@ fn span_length(c: &Component) -> usize {
 
 /// Atoms of a component in ascending reference order. The finalizer aligns in
 /// this order too, so tied gaps fall on the same bases on either strand.
-fn atoms_along_reference(c: &Component) -> impl Iterator<Item = usize> + '_ {
+fn atoms_along_reference(c: &Component) -> impl ExactSizeIterator<Item = usize> + '_ {
     (0..c.end - c.first).map(|k| match c.span.orientation {
         GenomicOrientation::Forward => c.first + k,
         GenomicOrientation::Reverse => c.end - 1 - k,
     })
-}
-
-fn upper(rows: impl Iterator<Item = Row>) -> EmissionUpper {
-    let mut upper = EmissionUpper::default();
-    for row in rows {
-        upper.include(row.into_iter().max().unwrap());
-    }
-    upper
 }
 
 impl Mapper<'_> {
@@ -174,11 +119,11 @@ impl Mapper<'_> {
                 + source.len() * size_of::<i64>(),
         )?;
         let mut observations = Vec::with_capacity(2 * atoms);
-        let mut coordinates = Vec::with_capacity(longest);
+        let mut scratch = FinalizerScratch::new();
         for s in source {
-            self.aligned_coordinates(relation, s, &mut coordinates)?;
-            for (q, coordinate) in (s.first..s.end).zip(&coordinates) {
-                let Some(coordinate) = *coordinate else {
+            let coordinates = self.aligned_coordinates(relation, s, &mut scratch)?;
+            for (q, coordinate) in (s.first..s.end).zip(coordinates) {
+                let Some(coordinate) = coordinate else {
                     continue;
                 };
                 let [a, cytosine, g, t] = self.profiles.likelihood(relation, q, s.span.orientation);
@@ -202,55 +147,57 @@ impl Mapper<'_> {
         &self,
         relation: &Relation,
         s: &Component,
-        out: &mut Vec<Option<u64>>,
-    ) -> Result<(), MapperError> {
-        let row = |q| {
-            self.row(
-                self.profiles.likelihood(relation, q, s.span.orientation),
-                s.comparison,
-            )
+        scratch: &mut FinalizerScratch,
+    ) -> Result<Vec<Option<u64>>, MapperError> {
+        let likelihoods = |q| {
+            self.profiles
+                .genomic_likelihoods(relation, q, s.span.orientation, s.comparison)
         };
-        let n = s.end - s.first;
-        out.clear();
-        let band = self.band(s, upper((s.first..s.end).map(row)), s.score);
-        if band.is_diagonal() {
-            out.extend((0..n).map(|i| Some(reference_coordinate(s.span, i))));
-            return Ok(());
+        let (n, m) = (s.end - s.first, span_length(s));
+        // Most sources have no gap and need neither the reference nor a table.
+        if n == m
+            && gap_band(
+                n,
+                m,
+                emission_upper((s.first..s.end).map(likelihoods)),
+                s.score,
+                self.policy.gap_open_cost,
+                self.policy.gap_extend_cost,
+            ) == (0, 0)
+        {
+            return Ok((0..n as u64)
+                .map(|i| {
+                    Some(match s.span.orientation {
+                        GenomicOrientation::Forward => s.span.start + i,
+                        GenomicOrientation::Reverse => s.span.end - 1 - i,
+                    })
+                })
+                .collect());
         }
         let mut memory = self.scratch_account();
-        memory.ensure(n * size_of::<Row>() + band.bases)?;
-        let mut rows = Vec::with_capacity(n);
-        rows.extend(atoms_along_reference(s).map(row));
-        let classes = self.reference_classes(s.span)?;
-        let failed = |error: std::io::Error| MapperError::Invalid(error.to_string());
-        let stride = band.stride();
-        let mut parents = TempArray::new((n + 1) * stride, Some(&memory)).map_err(failed)?;
-        let score = self.affine_score(&rows, &classes, &band, Some(&mut parents))?;
-        debug_assert_eq!(score, s.score);
-
-        out.resize(n, None);
-        let (mut q, mut r, mut state) = (n, band.bases, ALIGNED);
-        while q > 0 {
-            let mut code = [0];
-            parents
-                .read(q * stride + r - band.start(q), &mut code)
-                .map_err(failed)?;
-            match state {
-                ALIGNED => {
-                    let offset = match s.span.orientation {
-                        GenomicOrientation::Forward => q - 1,
-                        GenomicOrientation::Reverse => n - q,
-                    };
-                    out[offset] = Some(s.span.start + (r - 1) as u64);
-                    q -= 1;
-                    r -= 1;
-                }
-                INSERTION => q -= 1,
-                _ => r -= 1,
-            }
-            state = usize::from(code[0] >> (2 * state) & 3);
+        memory.ensure(m)?;
+        let reference = self.reference_bases(s.span)?;
+        let atoms =
+            atoms_along_reference(s).map(|q| (self.profiles.atom(relation, q), likelihoods(q)));
+        let policy = AlignmentPolicy {
+            substitution_cost: self.policy.substitution_cost,
+            comparison: s.comparison,
+            gap_open_cost: self.policy.gap_open_cost,
+            gap_extend_cost: self.policy.gap_extend_cost,
+        };
+        let mut coordinates = representative_coordinates(
+            scratch,
+            atoms,
+            &reference,
+            s.span.start,
+            policy,
+            s.score,
+            &memory,
+        )?;
+        if s.span.orientation == GenomicOrientation::Reverse {
+            coordinates.reverse();
         }
-        Ok(())
+        Ok(coordinates)
     }
 
     /// The optimal score of a component between its fixed ends if the given
@@ -315,11 +262,30 @@ impl Mapper<'_> {
                 .sum();
             lower = lower.max(diagonal);
         }
-        let band = self.band(c, upper(rows.iter().copied()), lower);
-        if band.is_diagonal() {
+        let mut upper = EmissionUpper::default();
+        for row in &rows {
+            upper.include(row.iter().copied().max().unwrap());
+        }
+        let band = gap_band(
+            n,
+            m,
+            upper,
+            lower,
+            self.policy.gap_open_cost,
+            self.policy.gap_extend_cost,
+        );
+        if band == (0, 0) {
             return Ok(lower);
         }
-        self.affine_score(&rows, &classes, &band, None)
+        memory.ensure(n * size_of::<Row>() + m + RefinementScratch::bytes(m))?;
+        Ok(affine_score(
+            &mut RefinementScratch::new(m),
+            &rows,
+            m,
+            |r| usize::from(classes[r]),
+            band,
+            self.policy,
+        ))
     }
 
     fn row(&self, likelihoods: [i64; 4], comparison: ComparisonPolicy) -> Row {
@@ -333,97 +299,22 @@ impl Mapper<'_> {
         })
     }
 
-    fn band(&self, c: &Component, upper: EmissionUpper, score: i64) -> Band {
-        let (atoms, bases) = (c.end - c.first, span_length(c));
-        let (insertions, deletions) = gap_band(
-            atoms,
-            bases,
-            upper,
-            score,
-            self.policy.gap_open_cost,
-            self.policy.gap_extend_cost,
-        );
-        Band {
-            insertions,
-            deletions,
-            atoms,
-            bases,
-        }
+    fn reference_bases(&self, span: CanonicalSpan) -> Result<Vec<u8>, MapperError> {
+        Ok(self.reference.sequence_by_internal_id(
+            span.contig,
+            span.start,
+            span.end - span.start,
+        )?)
     }
 
     /// Reference classes of a span in ascending order. The scores are oriented
     /// instead of the bases, so nothing is complemented.
     fn reference_classes(&self, span: CanonicalSpan) -> Result<Vec<u8>, MapperError> {
-        let mut bases = self.reference.sequence_by_internal_id(
-            span.contig,
-            span.start,
-            span.end - span.start,
-        )?;
+        let mut bases = self.reference_bases(span)?;
         for base in &mut bases {
             *base = prepare_reference_base(*base).score_class();
         }
         Ok(bases)
-    }
-
-    /// The exact affine optimum in a band. Both ends of the path are matches.
-    /// Each byte of `parents` holds the best predecessor of all three states.
-    fn affine_score(
-        &self,
-        rows: &[Row],
-        classes: &[u8],
-        band: &Band,
-        mut parents: Option<&mut TempArray>,
-    ) -> Result<i64, MapperError> {
-        let stride = band.stride();
-        let traced = if parents.is_some() { stride } else { 0 };
-        let mut memory = self.scratch_account();
-        memory.ensure(2 * stride * size_of::<Cell>() + traced)?;
-        let mut last = vec![UNREACHED; stride];
-        let mut row = vec![UNREACHED; stride];
-        let mut codes = vec![0_u8; traced];
-        let open = self.policy.gap_open_cost as i64;
-        let extend = self.policy.gap_extend_cost as i64;
-        last[0][ALIGNED] = 0;
-        for q in 1..=band.atoms {
-            row.fill(UNREACHED);
-            let (start, previous) = (band.start(q), band.start(q - 1));
-            let prior = |r: usize| {
-                r.checked_sub(previous)
-                    .and_then(|i| last.get(i))
-                    .copied()
-                    .unwrap_or(UNREACHED)
-            };
-            for r in band.range(q) {
-                let i = r - start;
-                let mut code = 0;
-                if r > 0 {
-                    let emission = rows[q - 1][usize::from(classes[r - 1])];
-                    let (score, parent) = best_parent(prior(r - 1), [-emission; 3]);
-                    row[i][ALIGNED] = score;
-                    code |= parent;
-                    let (score, parent) = best_parent(prior(r), [open, extend, open]);
-                    row[i][INSERTION] = score;
-                    code |= parent << (2 * INSERTION);
-                }
-                if r > start {
-                    let (score, parent) = best_parent(row[i - 1], [open, open, extend]);
-                    row[i][DELETION] = score;
-                    code |= parent << (2 * DELETION);
-                }
-                if let Some(slot) = codes.get_mut(i) {
-                    *slot = code;
-                }
-            }
-            if let Some(parents) = &mut parents {
-                parents
-                    .write(q * stride, &codes)
-                    .map_err(|error| MapperError::Invalid(error.to_string()))?;
-            }
-            std::mem::swap(&mut last, &mut row);
-        }
-        let score = last[band.bases - band.start(band.atoms)][ALIGNED];
-        debug_assert_ne!(score, UNREACHABLE);
-        Ok(score)
     }
 }
 
@@ -454,6 +345,10 @@ mod tests {
     use crate::input::{InputReader, InputSource};
     use GenomicOrientation::{Forward, Reverse};
     use MethConversion::{C2T, G2A};
+
+    const ALIGNED: usize = 0;
+    const INSERTION: usize = 1;
+    const DELETION: usize = 2;
 
     /// Cheap gaps, so that short alignments use them.
     const CHEAP_GAPS: WholeFragmentScorePolicy = WholeFragmentScorePolicy {
@@ -723,9 +618,8 @@ mod tests {
                 let relation = mapper.profiles.relation(key);
                 let (score, operations, coordinates) = Paths::best(mapper, &relation, component);
                 component.score = score;
-                let mut actual = Vec::new();
-                mapper
-                    .aligned_coordinates(&relation, &component, &mut actual)
+                let actual = mapper
+                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
                     .unwrap();
                 assert_eq!(actual, coordinates, "{round}");
                 assert_eq!(
@@ -769,7 +663,7 @@ mod tests {
     /// the path of the finalizer, so both must break ties alike.
     #[test]
     fn reverse_strand_tied_deletion_matches_finalizer_representative_path() {
-        use crate::mapper::finalizer::{finalize_fragment, raw_atom, FinalizerScratch};
+        use crate::mapper::finalizer::{finalize_fragment, raw_atom};
         // The molecule lacks one of the two equal bases. Only one of them
         // belongs to the CpG.
         for (contig, comparison, cpg) in [
@@ -811,9 +705,8 @@ mod tests {
                         );
                     }
                     component.score = score;
-                    let mut coordinates = Vec::new();
-                    mapper
-                        .aligned_coordinates(&relation, &component, &mut coordinates)
+                    let coordinates = mapper
+                        .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
                         .unwrap();
                     assert_eq!(coordinates, expected, "{comparison:?} {orientation:?}");
                     let actual: Vec<_> = (0..6)
@@ -896,45 +789,152 @@ mod tests {
                 })
                 .collect();
             let classes = mapper.reference_classes(component.span).unwrap();
-            let whole = Band {
-                insertions: n,
-                deletions: m,
-                atoms: n,
-                bases: m,
+            component.score = affine_score(
+                &mut RefinementScratch::new(m),
+                &rows,
+                m,
+                |r| usize::from(classes[r]),
+                (n, m),
+                policy,
+            );
+            let coordinates = || {
+                mapper
+                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                    .unwrap()
             };
-            component.score = mapper.affine_score(&rows, &classes, &whole, None).unwrap();
-            let mut resident = Vec::new();
-            mapper
-                .aligned_coordinates(&relation, &component, &mut resident)
-                .unwrap();
+            let before = budget.snapshot();
+            let resident = coordinates();
             assert_eq!(resident[0], Some(40));
             assert_eq!(resident[n - 1], Some(239));
             assert_eq!(resident.iter().filter(|c| c.is_none()).count(), 3);
             assert_eq!(resident[80], Some(125));
 
-            let stride = mapper
-                .band(&component, upper(rows.iter().copied()), component.score)
-                .stride();
-            let table = (n + 1) * stride;
-            let spans = n * size_of::<Row>() + m;
-            let search = 2 * stride * size_of::<Cell>() + stride;
-            assert!(search < table);
-            let before = budget.snapshot();
+            let after = budget.snapshot();
+            assert_eq!(after.current_bytes, before.current_bytes);
+            assert!(after.peak_bytes > before.peak_bytes);
             // Leave room for everything but the table.
+            let needed = after.peak_bytes - before.current_bytes;
             let held = budget
-                .reserve(before.limit_bytes - before.current_bytes - spans - table + 1)
+                .reserve(before.limit_bytes - before.current_bytes - needed + 1)
                 .unwrap();
             let filled = budget.snapshot().current_bytes;
-            let mut spilled = Vec::new();
-            mapper
-                .aligned_coordinates(&relation, &component, &mut spilled)
-                .unwrap();
-            assert_eq!(spilled, resident);
+            assert_eq!(coordinates(), resident);
             let after = budget.snapshot();
             assert_eq!(after.current_bytes, filled);
-            assert_eq!(after.peak_bytes, filled + spans + search);
+            // Only the table is spilled: two bytes per cell.
+            let (insertions, deletions) = gap_band(
+                n,
+                m,
+                emission_upper((0..n).map(|q| {
+                    mapper
+                        .profiles
+                        .genomic_likelihoods(&relation, q, Forward, component.comparison)
+                })),
+                component.score,
+                policy.gap_open_cost,
+                policy.gap_extend_cost,
+            );
+            let table = 2 * (n + 1) * (insertions + deletions + 1);
+            assert_eq!(after.peak_bytes - filled, needed - table);
+            // The rest holds the atoms, the reference and two score rows. It
+            // has no columns or common facts, as the finalizer would keep.
+            let rows = RefinementScratch::bytes(m);
+            assert!(needed - table <= 80 * n + 2 * m + rows, "{needed} {table}");
             drop(held);
         });
+    }
+
+    #[test]
+    fn a_source_without_gaps_needs_no_table_for_the_same_coordinates() {
+        let mut state = 80;
+        let contig: Vec<u8> = (0..80).map(|_| b"ACGT"[random(&mut state, 4)]).collect();
+        let reference = open_reference(&[&contig]);
+        let forward = contig[20..60].to_vec();
+        let reverse = forward
+            .iter()
+            .rev()
+            .map(|base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let budget = budget();
+        for (orientation, read) in [(Forward, forward), (Reverse, reverse)] {
+            let reads = [(read, vec![b'I'; 40])];
+            with_mapper(&reference, &reads, CHEAP_GAPS, &budget, |mapper| {
+                let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+                let comparison = ComparisonPolicy::Meth(C2T);
+                let span = CanonicalSpan {
+                    contig: 0,
+                    start: 20,
+                    end: 60,
+                    orientation,
+                };
+                let mut component = Component {
+                    first: 0,
+                    end: 40,
+                    span,
+                    comparison,
+                    score: 0,
+                };
+                let bases = mapper.reference_bases(span).unwrap();
+                let atoms: Vec<_> = atoms_along_reference(&component)
+                    .map(|q| {
+                        let likelihoods = mapper.profiles.genomic_likelihoods(
+                            &relation,
+                            q,
+                            orientation,
+                            comparison,
+                        );
+                        (mapper.profiles.atom(&relation, q), likelihoods)
+                    })
+                    .collect();
+                component.score = atoms
+                    .iter()
+                    .zip(&bases)
+                    .map(|(&(_, likelihoods), &base)| {
+                        prepare_reference_base(base).score(
+                            likelihoods,
+                            comparison,
+                            CHEAP_GAPS.substitution_cost,
+                        )
+                    })
+                    .sum();
+                let before = budget.snapshot();
+                let held = budget
+                    .reserve(before.limit_bytes - before.current_bytes)
+                    .unwrap();
+                let actual = mapper
+                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                    .unwrap();
+                drop(held);
+                let mut expected = representative_coordinates(
+                    &mut FinalizerScratch::new(),
+                    atoms.into_iter(),
+                    &bases,
+                    span.start,
+                    AlignmentPolicy {
+                        substitution_cost: CHEAP_GAPS.substitution_cost,
+                        comparison,
+                        gap_open_cost: CHEAP_GAPS.gap_open_cost,
+                        gap_extend_cost: CHEAP_GAPS.gap_extend_cost,
+                    },
+                    component.score,
+                    &mapper.scratch_account(),
+                )
+                .unwrap();
+                if orientation == Reverse {
+                    expected.reverse();
+                }
+                assert_eq!(actual, expected, "{orientation:?}");
+                assert_eq!(
+                    actual[0],
+                    Some(if orientation == Forward { 20 } else { 59 })
+                );
+            });
+        }
     }
 
     /// Two copies that differ by TpG for the CpG at 20.

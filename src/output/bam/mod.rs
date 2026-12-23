@@ -17,7 +17,6 @@ mod writer;
 
 pub(crate) use consumer::BamConsumer;
 use index::{choose_index_kind, BamIndexKind};
-pub(crate) use projection::raw_aligned_spans;
 pub(crate) use sort_record::{BamDuplicateState, BamProjectedRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

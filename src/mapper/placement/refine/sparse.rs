@@ -531,7 +531,7 @@ pub(in crate::mapper::placement) fn solve(
             + joins
             + JunctionBackground::workspace_bytes(mapper.floor, n)
             + (n + 1) * (size_of::<usize>() + size_of::<(i64, usize)>())
-            + (width + 1) * 2 * size_of::<[i64; 3]>()
+            + RefinementScratch::bytes(width)
             + n * size_of::<(i64, usize, Component)>()
             + 2 * count * size_of::<(Component, i64)>()
             + 4 * count * (size_of::<Ranked>() + n * size_of::<Component>()),

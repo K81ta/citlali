@@ -8,6 +8,7 @@ use domain::Domain;
 mod exact;
 mod proposals;
 mod sparse;
+pub(super) use exact::{affine_score, RefinementScratch};
 pub(super) use sparse::solve;
 
 pub(super) struct PreparedWindow<'a> {

@@ -133,7 +133,7 @@ The HTML table shows at most 40 contigs, in descending mapped fragment count, br
 
 `context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. The report includes all processed context categories. The coverage file contains CpG sites.
 
-`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. `chemistry_evidence` counts accepted raw C2T/G2A methylated and unmethylated observations before duplicate selection. `raw_cycle_evidence` indexes accepted raw observations by 1-based sequencing cycle **after** end exclusions, but before molecule-site reduction. Its definition is unchanged by `--no-mbias`. Each R1 and R2 array has CG, CHG, and CHH entries with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` counts.
+`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations.
 
 `whole_confidence_rejected_fragments` and `component_confidence_rejected_fragments` partition confidence-only exclusions by fragment topology. Structural ineligibility is accounted separately by `unavailable_molecule_keys`.
 
@@ -147,7 +147,7 @@ When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fie
 
 ### `mbias`
 
-The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps with the same R1/R2, CG/CHG/CHH, and C2T/G2A layout as `raw_cycle_evidence`.
+The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps from a 1-based position to counts of raw observations. Each entry has `r1` and `r2` arrays of CG, CHG, and CHH counts, in this order, with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` fields.
 
 - `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.

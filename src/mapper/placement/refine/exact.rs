@@ -4,18 +4,73 @@ use crate::mapper::align::UNREACHABLE;
 use crate::mapper::alignment_semantics::gap_band;
 
 #[derive(Default)]
-pub(super) struct RefinementScratch {
+pub(in crate::mapper::placement) struct RefinementScratch {
     previous: Vec<[i64; 3]>,
     current: Vec<[i64; 3]>,
 }
 
 impl RefinementScratch {
-    pub(super) fn new(width: usize) -> Self {
+    pub(in crate::mapper::placement) fn bytes(width: usize) -> usize {
+        2 * (width + 1) * size_of::<[i64; 3]>()
+    }
+
+    pub(in crate::mapper::placement) fn new(width: usize) -> Self {
         Self {
             previous: Vec::with_capacity(width + 1),
             current: Vec::with_capacity(width + 1),
         }
     }
+}
+
+/// The exact affine optimum of `rows` against `bases` reference classes in a
+/// band of (insertions, deletions). Both ends of the path are matches.
+pub(in crate::mapper::placement) fn affine_score(
+    scratch: &mut RefinementScratch,
+    rows: &[[i64; 5]],
+    bases: usize,
+    class: impl Fn(usize) -> usize,
+    (ins, del): (usize, usize),
+    policy: WholeFragmentScorePolicy,
+) -> i64 {
+    let (n, m) = (rows.len(), bases);
+    let unreachable = [UNREACHABLE; 3];
+    // Reset the active prefix before scoring, keeping the allocated rows
+    // for the next span or competitor.
+    scratch.previous.resize(m + 1, unreachable);
+    scratch.current.resize(m + 1, unreachable);
+    let mut last = scratch.previous.as_mut_slice();
+    let mut row = scratch.current.as_mut_slice();
+    last.fill(unreachable);
+    row.fill(unreachable);
+    last[0][0] = 0;
+    let open = policy.gap_open_cost as i64;
+    let extend = policy.gap_extend_cost as i64;
+    for i in 1..n {
+        let begin = i.saturating_sub(ins).max(1);
+        let end = m.min(i + del);
+        row[begin - 1] = unreachable;
+        if end < m {
+            row[end + 1] = unreachable;
+        }
+        let emission = &rows[i - 1];
+        let mut left = unreachable;
+        for ((cell, diagonal), (j, above)) in row[begin..=end]
+            .iter_mut()
+            .zip(&last[begin - 1..end])
+            .zip((begin..=end).zip(&last[begin..=end]))
+        {
+            let matched = diagonal[0] + emission[class(j - 1)];
+            let inserted = (above[0] - open).max(above[1] - extend);
+            let deleted = (left[0] - open).max(left[2] - extend);
+            // A successor uses the best score or extends the same gap.
+            left = [matched.max(inserted).max(deleted), inserted, deleted];
+            *cell = left;
+        }
+        std::mem::swap(&mut last, &mut row);
+    }
+    // The chosen span must end with a match. The final row's other states
+    // cannot contribute to it.
+    last[m - 1][0] + rows[n - 1][class(m - 1)]
 }
 
 /// Recompute the exact affine optimum inside one retained pair of spans.
@@ -58,44 +113,14 @@ fn refine_span(
     if let Some(&(_, score)) = scores.iter().find(|(c, _)| c == component) {
         return score;
     }
-    let unreachable = [UNREACHABLE; 3];
-    // Reset the active prefix before scoring, keeping the allocated rows
-    // for the next span or competitor.
-    scratch.previous.resize(m + 1, unreachable);
-    scratch.current.resize(m + 1, unreachable);
-    let mut last = scratch.previous.as_mut_slice();
-    let mut row = scratch.current.as_mut_slice();
-    last.fill(unreachable);
-    row.fill(unreachable);
-    last[0][0] = 0;
-    let open = policy.gap_open_cost as i64;
-    let extend = policy.gap_extend_cost as i64;
-    for i in 1..n {
-        let begin = i.saturating_sub(ins).max(1);
-        let end = m.min(i + del);
-        row[begin - 1] = unreachable;
-        if end < m {
-            row[end + 1] = unreachable;
-        }
-        let emission = &emissions[component.first + i - 1];
-        let mut left = unreachable;
-        for ((cell, diagonal), (j, above)) in row[begin..=end]
-            .iter_mut()
-            .zip(&last[begin - 1..end])
-            .zip((begin..=end).zip(&last[begin..=end]))
-        {
-            let matched = diagonal[0] + emission[window.class(start + j - 1)];
-            let inserted = (above[0] - open).max(above[1] - extend);
-            let deleted = (left[0] - open).max(left[2] - extend);
-            // A successor uses the best score or extends the same gap.
-            left = [matched.max(inserted).max(deleted), inserted, deleted];
-            *cell = left;
-        }
-        std::mem::swap(&mut last, &mut row);
-    }
-    // The chosen span must end with a match. The final row's other states
-    // cannot contribute to it.
-    let score = last[m - 1][0] + emissions[component.end - 1][window.class(start + m - 1)];
+    let score = affine_score(
+        scratch,
+        &emissions[component.first..component.end],
+        m,
+        |r| window.class(start + r),
+        (ins, del),
+        policy,
+    );
     if scores.len() < scores.capacity() {
         scores.push((*component, score));
     }
