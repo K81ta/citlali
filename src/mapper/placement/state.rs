@@ -724,6 +724,7 @@ mod tests {
                             components: vec![component],
                         }],
                         diagnostics: SearchDiagnostics::default(),
+                        unsolved: Unsolved::default(),
                         _memory: mapper.scratch_account(),
                     };
                     let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();

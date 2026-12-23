@@ -9,7 +9,7 @@ mod exact;
 mod proposals;
 mod sparse;
 pub(super) use exact::{affine_score, RefinementScratch};
-pub(super) use sparse::solve;
+pub(super) use sparse::{solve, Solution};
 
 pub(super) struct PreparedWindow<'a> {
     domain: Domain,
@@ -219,7 +219,7 @@ pub(super) fn solve_witnesses(
     mapper: &Mapper<'_>,
     prepared: &PreparedRelation,
     windows: &[PreparedWindow<'_>],
-) -> Result<Vec<Ranked>, MapperError> {
+) -> Result<Solution, MapperError> {
     let anchor_count = mapper.windows.anchors.len();
     let radius = SearchPolicy::CORRIDOR_SLACK.min(mapper.policy.competitive_gap());
     // Each seed belongs to one merged window and can contribute tied
