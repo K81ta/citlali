@@ -77,6 +77,20 @@ with `--interleaved pairs.fastq.gz` or `--interleaved -` (stdin). This works
 with `run dna`, `run meth`, and `calibrate meth`. No layout is inferred;
 `-1 -` alone still means single-end. Concatenated gzip members are supported.
 
+In a POSIX shell, if you only have a read-name-collated BAM, use `samtools fastq`
+to write complete pairs to one FASTQ. It writes R1 then R2; `-N` adds the mate
+suffix, and `-s /dev/null` and `-0 /dev/null` discard singletons and records
+without an unambiguous mate flag.
+
+```sh
+samtools fastq -N -s /dev/null -0 /dev/null name-collated.bam > pairs.fastq &&
+  citlali run meth -r refs/meth --interleaved pairs.fastq -d directional -o results/sample
+```
+
+If your BAM is not already grouped by read name, first use
+`samtools collate -o name-collated.bam sample.bam`. This cannot recover bases
+that were hard-clipped in the BAM; use the original FASTQ when available.
+
 ### Read the result
 
 Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs** is the number of pairs you supplied, then look at the same values as for the example. The two mates of a pair, and PCR copies of it, count as one molecule at a CpG. The report needs no network and can be sent as a single file. [See the report of the example](assets/examples/directional-wgbs.html).

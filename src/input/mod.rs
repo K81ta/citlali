@@ -307,11 +307,17 @@ pub enum InputError {
         source_id: u64,
         left_role: ReadRole,
         right_role: ReadRole,
-        record: u64,
+        pair: u64,
         left_header_bytes: usize,
         right_header_bytes: usize,
         left_preview: Vec<u8>,
         right_preview: Vec<u8>,
+    },
+    PairRoleMismatch {
+        source_id: u64,
+        pair: u64,
+        expected: ReadRole,
+        declared: ReadRole,
     },
     ManagedBufferLimit {
         requested_bytes: usize,
@@ -370,16 +376,25 @@ impl fmt::Display for InputError {
                 source_id,
                 left_role,
                 right_role,
-                record,
+                pair,
                 left_header_bytes,
                 right_header_bytes,
                 left_preview,
                 right_preview,
             } => write!(
                 f,
-                "input source {source_id} record {record}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
+                "input source {source_id} pair {pair}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
                 String::from_utf8_lossy(left_preview),
                 String::from_utf8_lossy(right_preview)
+            ),
+            Self::PairRoleMismatch {
+                source_id,
+                pair,
+                expected,
+                declared,
+            } => write!(
+                f,
+                "input source {source_id} pair {pair}: header declares {declared} but expected {expected}. Check mate order."
             ),
             Self::ManagedBufferLimit { requested_bytes, maximum_bytes } => write!(
                 f,

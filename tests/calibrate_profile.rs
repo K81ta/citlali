@@ -111,6 +111,7 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
 
     let text = fs::read_to_string(root.join("out/calibrate-cycles.tsv")).unwrap();
     let headers: Vec<_> = text.lines().next().unwrap().split('\t').collect();
+    assert_eq!(&headers[4..8], &["cpg_m", "cpg_u", "cpg_n", "compared"]);
     let value = |placement: &str, mate: &str, end: &str, bp: &str, column: &str| {
         let row = text
             .lines()

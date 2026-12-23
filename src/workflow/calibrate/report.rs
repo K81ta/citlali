@@ -178,10 +178,10 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         for (i,p) in r.placements.iter().enumerate(){let d=&p.diagnostics;writeln!(w,"{i}\t{}\t{}\t{}\t{}\t{}",end_values(p.trim),d.pairs,d.mapped,d.unmapped,d.no_template_reads)?;}
         Ok(())
     })?;
-    table(root,"calibrate-cycles.tsv","placement\tmate\tend\tdistance_bp\tcpg_m\tcpg_u\tcompared\tnonconversion_mismatches\tclip_eligible\tclipped\traw_bases\tbase_a\tbase_c\tbase_g\tbase_t\tbase_other\tq_sum\tcpg_n\tchg_m\tchg_u\tchg_n\tchh_m\tchh_u\tchh_n",|w|{
+    table(root,"calibrate-cycles.tsv","placement\tmate\tend\tdistance_bp\tcpg_m\tcpg_u\tcpg_n\tcompared\tnonconversion_mismatches\tclip_eligible\tclipped\traw_bases\tbase_a\tbase_c\tbase_g\tbase_t\tbase_other\tq_sum\tchg_m\tchg_u\tchg_n\tchh_m\tchh_u\tchh_n",|w|{
         for (i,p) in r.placements.iter().enumerate(){for c in &p.diagnostics.cycles{
             let [[cm,cu], [gm,gu], [hm,hu]] = c.methylation;
-            writeln!(w,"{i}\t{}\t{}\t{}\t{cm}\t{cu}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{gm}\t{gu}\t{}\t{hm}\t{hu}\t{}",c.mate,c.end,c.bp,c.compared,c.mismatches,c.clip_eligible,c.clipped,c.raw_bases,c.bases[0],c.bases[1],c.bases[2],c.bases[3],c.bases[4],c.phred_sum,cm+cu,gm+gu,hm+hu)?;
+            writeln!(w,"{i}\t{}\t{}\t{}\t{cm}\t{cu}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{gm}\t{gu}\t{}\t{hm}\t{hu}\t{}",c.mate,c.end,c.bp,cm+cu,c.compared,c.mismatches,c.clip_eligible,c.clipped,c.raw_bases,c.bases[0],c.bases[1],c.bases[2],c.bases[3],c.bases[4],c.phred_sum,gm+gu,hm+hu)?;
         }}
         Ok(())
     })?;
@@ -600,7 +600,7 @@ mod tests {
             .lines()
             .all(|l| columns(l) == columns(rows.lines().next().unwrap())));
         let raw = read("calibrate-cycles.tsv");
-        assert!(raw.contains("0\tR1\tread-through-3p\t1\t1\t3\t"));
+        assert!(raw.contains("0\tR1\tread-through-3p\t1\t1\t3\t4\t"));
         let diffs = read("calibrate-changes.tsv");
         let mut diff_lines = diffs.lines();
         let head = diff_lines.next().unwrap().split('\t').collect::<Vec<_>>();
