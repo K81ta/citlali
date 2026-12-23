@@ -7,6 +7,8 @@ use super::runtime::PostingList;
 use super::{Result, SearchIndex, SearchSpace};
 use crate::reference::{packed_base_at, CanonicalReference, ContigRecord, BASE_CODE_T};
 
+mod window;
+
 /// Marks the end of a query word with an ambiguous base. No key is as large.
 const NO_KEY: u32 = u32::MAX;
 /// Index lookups miss the caches. Announce the directory entry of a key this
@@ -19,6 +21,32 @@ pub(crate) struct SearchScratch {
     letters: Vec<u8>,
     keys: Vec<u32>,
     hits: Vec<WordHit>,
+}
+
+impl SearchScratch {
+    /// The digits of a query and the key of the word that ends at each base.
+    fn encode(&mut self, space: SearchSpace, k: usize, query: &[u8]) {
+        let radix = space.radix();
+        let modulus = radix.pow(k as u32);
+        self.letters.clear();
+        self.letters
+            .extend(query.iter().map(|&b| space.digit(b).unwrap_or(AMBIGUOUS)));
+        let (mut key, mut run) = (0_u32, 0);
+        self.keys.clear();
+        self.keys.extend(self.letters.iter().map(|&base| {
+            if base == AMBIGUOUS {
+                (key, run) = (0, 0);
+                return NO_KEY;
+            }
+            key = (key * radix + u32::from(base)) % modulus;
+            run += 1;
+            if run < k {
+                NO_KEY
+            } else {
+                key
+            }
+        }));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -383,33 +411,13 @@ impl SearchIndex {
         }
         let space = self.space();
         let radix = space.radix();
-        let modulus = radix.pow(k as u32);
-        scratch.letters.clear();
-        scratch
-            .letters
-            .extend(query.iter().map(|&b| space.digit(b).unwrap_or(AMBIGUOUS)));
+        scratch.encode(space, k, query);
         let letters = scratch.letters.as_slice();
         let hits = &mut scratch.hits;
         if hits.capacity() < limit {
             hits.reserve(limit - hits.len());
         }
         let mut cursor = ContigCursor::new(reference);
-        // The key of the word that ends at each base.
-        let (mut key, mut run) = (0_u32, 0);
-        scratch.keys.clear();
-        scratch.keys.extend(letters.iter().map(|&base| {
-            if base == AMBIGUOUS {
-                (key, run) = (0, 0);
-                return NO_KEY;
-            }
-            key = (key * radix + u32::from(base)) % modulus;
-            run += 1;
-            if run < k {
-                NO_KEY
-            } else {
-                key
-            }
-        }));
         let keys = scratch.keys.as_slice();
         let announce = |keys: &[u32], i: usize| {
             if let Some(&key) = keys.get(i + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {

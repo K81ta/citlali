@@ -2,6 +2,7 @@
 mod mate;
 mod packed;
 mod rescue;
+mod staged;
 #[cfg(test)]
 mod tests;
 
@@ -153,6 +154,7 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     contexts
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
+        .saturating_add(staged::workspace_bytes(symbols))
         .saturating_add(
             SearchPolicy::anchors() * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
         )
@@ -322,6 +324,10 @@ fn merge(seeds: &mut Vec<CandidateWindow>) {
         count += 1;
     }
     seeds.truncate(count);
+}
+
+fn sort_for_chains(seeds: &mut [CandidateWindow]) {
+    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
 }
 
 /// Chain compatible words using newly covered bases, never scoring their
@@ -706,7 +712,41 @@ pub(super) fn discover(
             .find(|index| index.space() == query.space())
             .expect("validated search components")
     };
+    let lengths = observed_lengths(queries);
+    let limits = Selection::default();
+    let mut settled = [false; 3];
+    let bound = staged::collect(reference, index_for, queries, &mut state, &mut seeds)?;
+    if !seeds.is_empty() {
+        merge(&mut seeds);
+        sort_for_chains(&mut seeds);
+        // Compare all of them base by base.
+        let compared = Selection {
+            anchors: 0,
+            ..limits
+        };
+        let mut ranking =
+            Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, compared)?;
+        settled = staged::settled(bound, &mut ranking)?;
+        if settled == [true; 3] {
+            let diagnostics = &mut state.diagnostics;
+            let selected = select(
+                &seeds,
+                queries,
+                &mut ranking,
+                lengths,
+                budget,
+                limits,
+                diagnostics,
+            )?;
+            diagnostics.retained_anchors = selected.len() as u64;
+            return Ok((selected, state.diagnostics));
+        }
+        seeds.retain(|s| settled[queries[s.query].owner()]);
+    }
     for (id, query) in queries.iter().enumerate() {
+        if settled[query.owner()] {
+            continue;
+        }
         collect(
             reference,
             index_for(query),
@@ -748,9 +788,7 @@ pub(super) fn discover(
             seed.subsampled = true;
         }
     }
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
-    let lengths = observed_lengths(queries);
-    let limits = Selection::default();
+    sort_for_chains(&mut seeds);
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
     let mut selected = select(
         &seeds,

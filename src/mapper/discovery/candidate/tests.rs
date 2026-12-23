@@ -315,7 +315,10 @@ fn every_competitor_within_the_gate_is_retained() {
         let mut contigs = vec![[random(111, 20), read.clone(), random(112, 20)].concat()];
         contigs.extend(copies(3 * ungated as u64, 1000, &copy, 20));
         let genome = genome(&contigs);
-        let (anchors, diagnostics) = search(&genome, &[route(ReadRole::R1, &read)]);
+        // Poor bases, so that no few windows end the search before.
+        let mut query = route(ReadRole::R1, &read);
+        query.quality.fill(8);
+        let (anchors, diagnostics) = search(&genome, &[query]);
         assert!(on(&anchors, 0, 0, 20).is_some());
         let found = (1..contigs.len() as u64)
             .filter(|&c| on(&anchors, 0, c, 20).is_some())
@@ -593,4 +596,224 @@ fn thinned_hits_are_counted_without_resolving_them() {
     assert!(thinned > 1000);
     assert_eq!(crate::diagnostics::search_counts().thinned, thinned as u64);
     assert_eq!(emitted, found);
+}
+
+/// What a few windows of each mate show, and the mates that they settle.
+fn stage(genome: &Genome, queries: &[SearchRoute]) -> (Vec<CandidateWindow>, [f64; 3], [bool; 3]) {
+    let (mut seeds, mut state) = (Vec::new(), DiscoverState::default());
+    let index = |_: &SearchRoute| &genome.index;
+    let bound = staged::collect(&genome.reference, index, queries, &mut state, &mut seeds).unwrap();
+    merge(&mut seeds);
+    sort_for_chains(&mut seeds);
+    let limits = Selection {
+        anchors: 0,
+        ..Selection::default()
+    };
+    let lengths = observed_lengths(queries);
+    let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
+    let mut ranking =
+        Ranking::new(&genome.reference, queries, &seeds, lengths, gap, limits).unwrap();
+    let settled = staged::settled(bound, &mut ranking).unwrap();
+    (seeds, bound, settled)
+}
+
+fn settled(genome: &Genome, queries: &[SearchRoute]) -> [bool; 3] {
+    let (_, bound, mut settled) = stage(genome, queries);
+    // Leave out what the fragment does not have.
+    for (settled, bound) in settled.iter_mut().zip(bound) {
+        *settled &= bound != f64::INFINITY;
+    }
+    settled
+}
+
+#[test]
+fn a_mate_is_settled_by_itself_if_it_fits_one_place() {
+    let bases = random(150, 3000);
+    let genome = genome(std::slice::from_ref(&bases));
+    let (r1, r2) = (&bases[1000..1100], &bases[1300..1400]);
+    assert_eq!(settled(&genome, &pair(r1, r2)), [true, true, false]);
+    assert_eq!(
+        settled(&genome, &[route(ReadRole::R1, r1)]),
+        [true, false, false]
+    );
+    // The unexplained mate is still searched, and found by its exact words.
+    let mut damaged = r2.to_vec();
+    mutate(&mut damaged, 5..100, 14);
+    for queries in [pair(r1, &damaged), pair(r1, &random(151, 100))] {
+        assert_eq!(settled(&genome, &queries), [true, false, false]);
+    }
+    let (anchors, _) = search(&genome, &pair(r1, &damaged));
+    assert!(on(&anchors, 0, 0, 1000).is_some() && on(&anchors, 1, 0, 1300).is_some());
+    // The overlap of two mates is one query.
+    let mut shared = route(ReadRole::R1, r1);
+    shared.evidence = RouteEvidence::Physical {
+        first: 0,
+        observations: Vec::new(),
+    };
+    assert_eq!(settled(&genome, &[shared]), [false, false, true]);
+    // The blocks of a mate in pieces are not added up.
+    let blocks = [
+        route(ReadRole::R1, r1),
+        route(ReadRole::R1, &bases[1100..1200]),
+    ];
+    assert_eq!(settled(&genome, &blocks), [false; 3]);
+}
+
+#[test]
+fn windows_without_room_for_a_mismatch_settle_nothing() {
+    let bases = random(152, 3000);
+    let genome = genome(std::slice::from_ref(&bases));
+    let width = genome.index.window_len();
+    for (length, expected) in [(4 * width, true), (4 * width - 1, false), (5, false)] {
+        let queries = [route(ReadRole::R1, &bases[500..500 + length])];
+        let (seeds, _, found) = stage(&genome, &queries);
+        assert_eq!(
+            (found[0], !seeds.is_empty()),
+            (expected, expected),
+            "{length}"
+        );
+    }
+    // A mismatch at a poor base costs an unseen place too little.
+    let mut query = route(ReadRole::R1, &bases[500..600]);
+    query.quality.fill(8);
+    assert_eq!(settled(&genome, &[query]), [false; 3]);
+    // Good windows do not help if the rest is so poor that even the true
+    // place is likely to lose more than they show.
+    for (tail, expected) in [(50, true), (75, false)] {
+        let mut query = route(ReadRole::R1, &bases[500..570 + tail]);
+        query.quality[70..].fill(10);
+        assert_eq!(!stage(&genome, &[query]).0.is_empty(), expected, "{tail}");
+    }
+    // Ambiguous bases leave no room for enough windows.
+    let mut read = bases[500..600].to_vec();
+    for i in (10..100).step_by(width) {
+        read[i] = b'N';
+    }
+    assert_eq!(settled(&genome, &[route(ReadRole::R1, &read)]), [false; 3]);
+}
+
+#[test]
+fn repeats_and_close_competitors_are_read_in_full() {
+    let bases = random(153, 3000);
+    let read = &bases[1000..1100];
+    let mate = &bases[1300..1400];
+    let with_copy = |substitutions: usize| {
+        let mut copy = bases[900..1500].to_vec();
+        mutate(&mut copy, 105..105 + 30 * substitutions, 30);
+        genome(&[bases.clone(), copy])
+    };
+    for (substitutions, expected) in [(0, false), (1, false), (2, true), (3, true)] {
+        let genome = with_copy(substitutions);
+        let expected = [expected, expected, false];
+        assert_eq!(
+            settled(&genome, &pair(read, mate)),
+            expected,
+            "{substitutions}"
+        );
+    }
+    // More copies of one mate than can be compared leave the other settled.
+    let mut contigs = vec![bases.clone()];
+    contigs.extend((0..COMPARED_CHAINS as u64).map(|i| [&random(9000 + i, 20), read].concat()));
+    let genome = genome(&contigs);
+    assert_eq!(settled(&genome, &pair(read, mate)), [false, true, false]);
+}
+
+#[test]
+fn many_good_mismatches_of_the_leader_do_not_end_the_search() {
+    let bases = random(154, 3000);
+    let genome = genome(std::slice::from_ref(&bases));
+    let with = |substitutions: usize, tail: u8| {
+        // Four windows fit before the substitutions.
+        let mut read = bases[500..650].to_vec();
+        mutate(&mut read, 70..70 + 10 * substitutions, 10);
+        let mut query = route(ReadRole::R1, &read);
+        query.quality[110..].fill(tail);
+        settled(&genome, &[query])[0]
+    };
+    assert!(with(1, 40));
+    assert!(!with(2, 40) && !with(4, 40));
+    // The errors that a poor tail announces excuse one of them at most.
+    assert!(with(2, 10));
+    assert!(!with(3, 10) && !with(4, 10));
+}
+
+#[test]
+fn a_leader_with_many_poor_mismatches_does_not_hide_a_better_place() {
+    let bases = random(155, 3000);
+    let read = bases[500..650].to_vec();
+    // The true place has one substitution in each window, a copy none there
+    // but many at the poor bases.
+    let mut origin = bases.clone();
+    mutate(&mut origin, 510..580, 18);
+    let copy = |poor: usize| {
+        let mut copy = bases[400..750].to_vec();
+        mutate(&mut copy, 100 + 80..100 + 80 + 7 * poor, 7);
+        copy
+    };
+    let mut query = route(ReadRole::R1, &read);
+    query.quality[80..].fill(11);
+    let stopped = |genome: &Genome| settled(genome, std::slice::from_ref(&query))[0];
+    // Each of them costs 3.5 units, and the windows bound the rest at 20.
+    assert!(stopped(&genome(&[origin.clone(), copy(5)])));
+    let genome = genome(&[origin, copy(9)]);
+    assert!(!stopped(&genome));
+    let (anchors, _) = search(&genome, std::slice::from_ref(&query));
+    assert!(on(&anchors, 0, 0, 500).is_some());
+}
+
+#[test]
+fn an_unseen_place_loses_the_bound() {
+    let mut seen = [0; 2];
+    for round in 0..20 {
+        let read = random(1600 + round, 130);
+        // Copies with one to twelve substitutions.
+        let contigs: Vec<_> = (0..100_u64)
+            .map(|i| {
+                let mut copy = read.clone();
+                let mut state = 2000 + 200 * round + i;
+                for _ in 0..1 + i % 12 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let at = (state >> 33) as usize % copy.len();
+                    copy[at] = complement(read[at]);
+                }
+                [&random(i, 15)[..], &copy, &random(i + 7, 15)].concat()
+            })
+            .collect();
+        let genome = genome(&contigs);
+        let mut query = route(ReadRole::R1, &read);
+        query.quality[..20].fill(12);
+        let quality = query.quality.clone();
+        let (seeds, bound, _) = stage(&genome, &[query]);
+        assert!(bound[0] > 0.0);
+        for (c, contig) in contigs.iter().enumerate() {
+            let shown = on(&seeds, 0, c as u64, 15).is_some();
+            seen[usize::from(shown)] += 1;
+            // Phred 12 costs 3.8 units, a good base 5.
+            let lost: f64 = (0..130)
+                .filter(|&i| contig[15 + i] != read[i])
+                .map(|i| if quality[i] == 12 { 3.79 } else { 5.0 })
+                .sum();
+            assert!(shown || lost >= bound[0] - 0.1, "{lost} {bound:?}");
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 50), "{seen:?}");
+}
+
+// Alpha satellite: the windows showed more copies than can be compared, and
+// an equal one among them was dropped in silence.
+#[test]
+fn a_tie_among_more_copies_than_compared_stays_a_tie() {
+    let read = random(160, 100);
+    // Most copies differ where no window needs to be.
+    let mut contigs = vec![read.clone(), read.clone()];
+    for i in 0..COMPARED_CHAINS as u64 + 100 {
+        let mut copy = read.clone();
+        mutate(&mut copy, 66 + i as usize % 8..100, 7);
+        contigs.push(copy);
+    }
+    let genome = genome(&contigs);
+    let queries = [route(ReadRole::R1, &read)];
+    assert_eq!(settled(&genome, &queries), [false; 3]);
+    let (anchors, _) = search(&genome, &queries);
+    assert!((0..2).all(|c| on(&anchors, 0, c, 0).is_some()));
 }

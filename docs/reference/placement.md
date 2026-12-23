@@ -40,6 +40,25 @@ CITLALI looks up short words from the reads in the index and joins compatible hi
 - If there are more than 48 chains of compatible hits, the leading 512 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits. Competitors beyond these 512 are not examined, and the search then counts as limited.
 - Once every part of the fragment has its best hits, four more competitors are kept in any case. Further ones must come within 20 bits of the best kept chain on the same bases. A match counts two bits, or one if conversion merges the base, and a mismatch costs five. If only one mate has a hit at a place, the other mate counts as a perfect match.
 
+### Stopping early
+
+CITLALI first looks up only a few short windows of each mate, or of a resolved fragment: up to four that do not overlap, of 20 bases for DNA and 23 for WGBS with a large genome. It reads every index entry that can match a whole window. A place that does not appear must therefore differ from the read in each of these windows.
+
+A mate needs no further search if all of these hold:
+
+- **The windows show enough.** A window does not count if one of its words has more than 256 similar entries. A mate with more than 512 different hits is always searched in full.
+- **No unseen place can score better.** The mismatches of the best place, weighted by their base qualities, cost no more than one mismatch in each window.
+- **None is likely to come close.** The best place leads by 60 Phred, where MAPQ ends. Here its mismatches below base quality 20 do not count, and the errors that the base qualities predict excuse at most one more.
+- **No place that was seen comes close.** Every other one is at least two mismatches behind.
+
+If only one mate meets these conditions, the other is still searched in full. If both do, the searches described below are skipped.
+
+Some mates are searched in full from the start: those too short for the windows to allow a mismatch (below 80 bases for DNA and 92 for WGBS), those with a gap in their usable bases, and those of such low quality that even the true place is likely to fail the second condition.
+
+An unseen place differs in every window, except where the reference itself has ambiguous bases. The 60 Phred are an estimate, because they leave out mismatches at poor bases. An unseen place can therefore be closer than the MAPQ suggests.
+
+### Finding mates and short pieces
+
 When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
 
 - more placements compete at that place;
@@ -74,6 +93,6 @@ The search is heuristic, so a better place can be missed. It limits
 - the hits kept: 48 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
 - the competing placements kept.
 
-The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48 or 4. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
+The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48 or 4. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined. The words left out by a search that [stopped early](#stopping-early) do not make it limited either.
 
 After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. This allowance is a fixed 10 Phred. An equally good copy beyond the 512 compared chains can therefore stay unseen while the next copy that was seen lies far behind, and the fragment then gets a high MAPQ although its origin is ambiguous. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.

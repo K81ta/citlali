@@ -14,7 +14,7 @@ When the unsequenced gap between two mates exceeds `--max-mate-gap` (default: 1,
 
 ## A repeat can hide the true origin
 
-When a fragment fits several places equally well, the BAM shows one of them with MAPQ 0 and `ZT:i:1`. That place may not be the true origin. The candidate search is also limited in repetitive sequence, so a better or an equally good place can be missed. MAPQ allows for this only by a [fixed reduction](bam.md#estimated-mapq), so a fragment from a large repeat family can occasionally have a high MAPQ at the wrong copy. MAPQ ranks confidence but is not a calibrated error probability. Filter by MAPQ before treating a BAM position as unique. CpG counting applies its own [confidence check](methylation.md#confidence-of-the-placement).
+When a fragment fits several places equally well, the BAM shows one of them with MAPQ 0 and `ZT:i:1`. That place may not be the true origin. The candidate search is also limited in repetitive sequence, so a better or an equally good place can be missed. MAPQ allows for this only by a [fixed reduction](bam.md#estimated-mapq), so a fragment from a large repeat family can occasionally have a high MAPQ at the wrong copy. The search also [stops early](placement.md#stopping-early) when a few windows of a read already single out one place. MAPQ ranks confidence but is not a calibrated error probability. Filter by MAPQ before treating a BAM position as unique. CpG counting applies its own [confidence check](methylation.md#confidence-of-the-placement).
 
 ## Calls next to a junction can be withheld
 
