@@ -6,6 +6,8 @@
 
 The `@PG` line records the CITLALI version (`VN`) and the command (`CL`) that wrote the BAM. `CL` contains the paths from the command line, so check it before you share a BAM publicly. It is also the only difference between BAM files written by equivalent commands. The version that mapped the fragments is in the [mapping summary](reports.md#mapping_summary).
 
+The `@RG` line includes `SM` only if you supplied `--sample`, and `LB` only if you supplied `--library`. Each name is preserved when you export the saved fragments. The read group and the record-level `RG` tag are present even when both names are omitted. Tools such as [bcftools mpileup](https://samtools.github.io/bcftools/bcftools.html#mpileup) use `SM` to identify samples, so use the same name across files only when they belong to the same biological sample.
+
 `--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. Some validators, including [HTSJDK's SamFileValidator](https://github.com/samtools/htsjdk/blob/master/src/main/java/htsjdk/samtools/SamFileValidator.java#L640-L648), require it. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
 
 Single-end records have no paired, proper-pair, mate or read-number flags, no mate position or `MC` tag, and a template length of zero. Supplementary alignments of split reads retain these single-end conventions.

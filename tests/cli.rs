@@ -1521,6 +1521,86 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
 }
 
 #[test]
+fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
+    use noodles_sam::alignment::record_buf::data::field::Value;
+    use noodles_sam::header::record::value::map::read_group::tag::{LIBRARY, SAMPLE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let reads = [r1.as_path(), r2.as_path()];
+    let converted: Vec<_> = PAIRED_REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    write_pair(
+        reads,
+        [&converted[8..40], &reverse_complement(&converted[24..54])],
+    );
+
+    let mut unlabeled_records = None;
+    for (case, sample, library, read_group) in [
+        ("none", None, None, None),
+        ("sample", Some("specimen-A"), None, None),
+        ("library", None, Some("library-B"), None),
+        ("both", Some("specimen-A"), Some("library-B"), Some("run-C")),
+    ] {
+        let mut args = vec!["--direction", "directional"];
+        for (flag, value) in [
+            ("--sample", sample),
+            ("--library", library),
+            ("--rg", read_group),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag, value]);
+            }
+        }
+        let mapped = dir.path().join(case);
+        let replay = dir.path().join(format!("{case}-export"));
+        cli::assert_success(&run_read("meth", &reference, reads, &mapped, &args));
+        cli::assert_success(&export(
+            &reference,
+            &mapped.join("mapping.citlali-fragments"),
+            &replay,
+            &[],
+        ));
+
+        let id = read_group.unwrap_or("citlali-source-1");
+        for output in [&mapped, &replay] {
+            let mut reader = noodles_bam::io::reader::Builder
+                .build_from_path(output.join("alignments.bam"))
+                .unwrap();
+            let header = reader.read_header().unwrap();
+            assert_eq!(header.read_groups().len(), 1);
+            let rg = &header.read_groups()[id.as_bytes()];
+            let fields = rg.other_fields();
+            assert_eq!(
+                fields.get(&SAMPLE).map(|s| &s[..]),
+                sample.map(str::as_bytes)
+            );
+            assert_eq!(
+                fields.get(&LIBRARY).map(|s| &s[..]),
+                library.map(str::as_bytes)
+            );
+
+            let mut records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+            assert_eq!(records.len(), 2);
+            for record in &mut records {
+                assert!(record.flags().is_properly_segmented());
+                let (_, tag) = record.data_mut().remove(b"RG").expect("missing BAM RG tag");
+                assert_eq!(tag, Value::from(id));
+            }
+            assert_eq!(
+                unlabeled_records.get_or_insert_with(|| records.clone()),
+                &records
+            );
+            assert_same_file("methylation.cov.gz", output, &dir.path().join("none"));
+        }
+    }
+}
+
+#[test]
 fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     use std::io::Read;
 
