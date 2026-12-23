@@ -977,7 +977,7 @@
           "biscuit pileup -@ {threads} -5 0 -3 0 -o {out}/calls.vcf {fasta} {out}/marked.bam"
         ],
         "biscuit_evaluate_sam": "{out}/marked.bam",
-        "note": "Bismark flags R1 of the PBAT-like pairs as the second mate and R1 of the others as the first, so neither a plain path nor swap= is right for the whole file. nondir= finds the mate from SEQ and needs the exact FASTQ that Bismark read. BISCUIT keeps R1 as the first mate."
+        "note": "Bismark flags R1 of the PBAT-like pairs as the second mate and R1 of the others as the first, so neither a plain path nor swap= is right for the whole file. nondir= takes the unsorted Bismark output, which holds R1 and then R2 of every pair, and refuses sorted files. BISCUIT keeps R1 as the first mate."
       },
       "layout": "2 x 150 nt sequenced; deposited mates average 147 nt",
       "accessions_verified": true,

@@ -84,7 +84,7 @@ evaluate.py sites --calls methylation.merged_CpG.cov.gz --comparator cpg.CpG_rep
 evaluate.py recovery --test alignments.bam --baseline swap=pair_pe.bam 1=single1.bam 2=single2.bam \
   --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz
 evaluate.py gains --citlali alignments.bam --baseline swap=pair_pe.bam 1=single1.bam 2=single2.bam
-# Bismark --non_directional pairs: the mate comes from the bases, so give the FASTQ that Bismark read
+# Bismark --non_directional pairs: give the unsorted output of Bismark
 evaluate.py gains --citlali alignments.bam --baseline nondir=pair_pe.bam 1=single1.bam 2=single2.bam \
   --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz
 evaluate.py polyg R1.fastq.gz R2.fastq.gz --sam alignments.bam
@@ -103,7 +103,7 @@ evaluate.py dna --panel short_read_dna --citlali alignments.bam --baseline bowti
 - **Several files:** the first file with a mapped primary is adopted for each read and mate, with the supplementary records of that file only.
 - **Gains:** `ZT:i:1` or MAPQ 0 is ambiguous, MAPQ above 20 is clear, and MAPQ 1–20 is `search_limited_proxy`. The BAM does not flag a limited search, so this class also holds low score margins. Compare it with the search totals under `mapping_summary.counts.search` in `citlali.json`, which has no count of limited searches either.
 - **Bismark PBAT pairs** flag R1 as the second mate. Give them as `swap=FILE`, and single-end files as `1=FILE` or `2=FILE`.
-- **Bismark `--non_directional` pairs** mix both kinds, so give them as `nondir=FILE`. The sequence of each record is compared with R1 and R2 of the FASTQ that the tool read: `--baseline-trimmed-fastq` for the baseline, else `--trimmed-fastq`, else `--input-fastq`. A record that matches neither mate is an error. If R1 and R2 are identical, the mate flag is kept. The FASTQ is held in memory.
+- **Bismark `--non_directional` pairs** mix both kinds, so give them as `nondir=FILE`. The file must be the unsorted output of Bismark, which writes R1 and then R2 of every pair. The mates come from this order, because the mate flags are exchanged in some of the pairs. Files sorted by coordinate or name are refused, and so are records without their mate next to them.
 - **Bismark single-end strand:** with `--pbat` or `--non_directional`, the strand flag of a G>A converted read (`XR:Z:GA`) is the opposite of the strand the read aligns to. `endpoints` and `hairpin_proxy.py` correct the strand and the read offsets from `XR` and `XG`. CITLALI writes the same tags with the right flag, so its records do not change.
 - **Poly-G:** with `--sam`, `mapped_fraction` counts every mapped read and `confident_mapped_fraction` only those with MAPQ at least 20 and not `ZT:i:1`. Read them together: reads with a tail often map at MAPQ 0 only. On the GSE203292 slice, CITLALI mapped 665 of 689 such R2 reads, 646 of them at MAPQ 0 and none above 20.
 

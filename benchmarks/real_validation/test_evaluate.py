@@ -226,66 +226,61 @@ class BismarkStrand(Files):
 
 
 class NonDirectional(Files):
-    """Bismark --non_directional files hold pairs whose first mate is R1 and pairs whose first mate is R2."""
-    R1, R2 = 'TTGATTAGTTAGGTTTAGAT', 'CCAATACAACTTACAATCCA'
+    """Bismark --non_directional files hold R1, then R2, but flag R1 of CTOT and CTOB pairs as the second mate."""
+    STRANDS = {'OT': (99, 147), 'OB': (83, 163), 'CTOT': (147, 99), 'CTOB': (163, 83)}
 
-    def pair(self, first, second, flags, name='x'):
-        for flag, bases, cigar in ((flags[0], first, '20M'), (flags[1], second, '15M5S')):
-            fields = sam(name, flag, 101, 40, cigar).split('\t')
-            fields[9] = revcomp(bases) if flag & 16 else bases
-            yield '\t'.join(fields)
+    def source(self, *lines):
+        return 'nondir=' + self.write('nd=x.sam', *lines)
 
-    def raw(self, r1=R1, r2=R2, name='raw'):
-        return [self.fastq(f'{name}{m}.fq', [('x', bases, 'I')]) for m, bases in ((1, r1), (2, r2))]
+    def test_four_strands(self):
+        for strand, (r1, r2) in self.STRANDS.items():
+            with self.subTest(strand):
+                source = self.source('@HD\tVN:1.0\tSO:unsorted', sam('x', r1, 101), sam('x', r2, 201))
+                reads = evaluate.load_reads([source], lambda primary, extra: (primary.flag, primary.position))
+                self.assertEqual(reads, {('x', 1): (r1, 100), ('x', 2): (r2, 200)})
 
-    def test_four_orientations(self):
-        raw = self.raw()
-        for name, flags, swapped in (('OT', (99, 147), False), ('OB', (83, 163), False),
-                                     ('CTOT', (99, 147), True), ('CTOB', (83, 163), True)):
-            with self.subTest(name):
-                reads = (self.R2, self.R1) if swapped else (self.R1, self.R2)
-                source = 'nondir=' + self.write('nd=x.sam', *self.pair(*reads, flags))
-                expected = {('x', 1): 'full_length', ('x', 2): 'soft_clipped'}
-                if swapped:
-                    expected = {('x', 1): 'soft_clipped', ('x', 2): 'full_length'}
-                self.assertEqual(evaluate.load_reads([source], evaluate.alignment_class, raw), expected)
+    def test_identical_mates_with_one_clipped(self):
+        bases = 'TTGATTAGTTAGGTTTAGATGGATTTGTATTAGGATAGTTTAGGATTTGA'
+        raw = [self.fastq(f'raw{m}.fq', [('x', bases, 'I')]) for m in (1, 2)]
+        r1_only = '1=' + self.write('r1.sam', sam('x'))
+        for strand, flags in self.STRANDS.items():
+            for clipped in (1, 2):
+                with self.subTest(strand, clipped=clipped):
+                    source = self.source(*(
+                        sam('x', flag, 101, 0 if mate == clipped else 40, '30M20S' if mate == clipped else '50M')
+                        for mate, flag in enumerate(flags, 1)))
+                    kinds = {1: 'full_length', 2: 'full_length', clipped: 'soft_clipped'}
+                    self.assertEqual(evaluate.load_reads([source], evaluate.alignment_class),
+                                     {('x', mate): kind for mate, kind in kinds.items()})
+                    for report in (evaluate.recovery_report, evaluate.endpoints_report):
+                        result = report([source], [r1_only], input_fastq=raw)
+                        result = result.get('all', result)
+                        self.assertEqual(result['both_mapped'], {f'full_length->{kinds[1]}': 1})
+                        self.assertEqual(result['gained'], {kinds[2]: 1})
+                    report = evaluate.polyg_report(raw, [source])
+                    self.assertEqual([report[f'R{mate}']['confident_mapped_fraction']['without_tail']
+                                      for mate in (1, 2)], [int(mate != clipped) for mate in (1, 2)])
 
-    def test_every_report_that_loads_methylation_alignments(self):
-        raw, cut = self.raw('A' + self.R1, self.R2), self.raw(name='cut')
-        source = 'nondir=' + self.write('nd.sam', *self.pair(self.R2, self.R1, (99, 147)))
-        citlali = self.write('c.sam', sam('x', 99))
-        for options in ({'trimmed_fastq': cut}, {'baseline_trimmed_fastq': cut},
-                        {'trimmed_fastq': raw, 'baseline_trimmed_fastq': cut}):
-            for report in (evaluate.recovery_report, evaluate.endpoints_report):
-                result = report([citlali], [source], input_fastq=raw, **options)
-                result = result.get('all', result)
-                self.assertEqual(result['both_mapped'], {'soft_clipped->full_length': 1})
-                self.assertEqual(result['lost'], {'full_length': 1})
-            self.assertEqual(evaluate.gains_report([citlali], [source], input_fastq=raw, **options)['lost'], 1)
-        with self.assertRaisesRegex(ValueError, 'neither R1 nor R2'):
-            evaluate.recovery_report([citlali], [source], input_fastq=raw)
-        self.assertEqual(evaluate.recovery_report([source], input_fastq=raw, trimmed_fastq=cut)['reads'],
-                         {'full_length': 1, 'soft_clipped': 1})
-        report = evaluate.polyg_report(raw, [source], trimmed_fastq=cut)
-        self.assertEqual([report[mate]['mapped_fraction']['without_tail'] for mate in ('R1', 'R2')], [1, 1])
+    def test_refused_files(self):
+        x, y = [sam('x', 99), sam('x', 147)], [sam('y', 147), sam('y', 99)]
+        for message, lines in (
+                ('unsorted', ['@HD\tVN:1.6\tSO:coordinate', *x]), ('unsorted', ['@HD\tVN:1.6\tSO:queryname', *x]),
+                ('unsorted', ['@HD\tVN:1.6\tSO:unsorted\tGO:query', *x]),
+                ('x is not followed by its mate', [x[0], y[0], x[1], y[1]]),
+                ('x occurs in more than one pair', [*x, *y, *x]),
+                ('y is not followed by its mate', [*x, y[0]]),
+                ('mate flags of x', [x[0], x[0]]), ('mate flags of x', [sam('x', 65 | 128), x[1]]),
+                ('unpaired or supplementary', [sam('x'), sam('x', 16)]),
+                ('unpaired or supplementary', [x[0], sam('x', 2147), x[1]])):
+            with self.subTest(message, lines=len(lines)), self.assertRaisesRegex(ValueError, message):
+                evaluate.load_reads([self.source(*lines)], evaluate.alignment_class)
 
-    def test_identical_mates_keep_the_flag(self):
-        raw = self.raw(self.R1, self.R1)
-        source = 'nondir=' + self.write('nd.sam', *self.pair(self.R1, self.R1, (99, 147)))
-        self.assertEqual(evaluate.load_reads([source], evaluate.alignment_class, raw),
-                         {('x', 1): 'full_length', ('x', 2): 'soft_clipped'})
-
-    def test_errors(self):
-        raw = self.raw()
-        good = 'nondir=' + self.write('nd.sam', *self.pair(self.R1, self.R2, (99, 147)))
-        for message, source, fastqs in (
-                ('needs the paired FASTQ', good, ()), ('needs an R2 file', good, raw[:1]),
-                ('neither R1 nor R2', 'nondir=' + self.write('a.sam', *self.pair(self.R1[1:], self.R2, (99, 147))), raw),
-                ('neither R1 nor R2', 'nondir=' + self.write('b.sam', sam('x', 99)), raw),
-                ('is for paired files', 'nondir=' + self.write('c.sam', sam('x')), raw),
-                ('--icpc', 'nondir=' + self.write('d.sam', *self.pair(self.R1, self.R2, (99, 147), 'x_12')), raw)):
-            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
-                evaluate.load_reads([source], evaluate.alignment_class, fastqs)
+    def test_command_line(self):
+        source = self.source(sam('x', 147), sam('x', 99))
+        r1 = self.fastq('r1.fq', [('x', 'ACGT', 'I')])
+        run = subprocess.run([sys.executable, HERE / 'evaluate.py', 'polyg', r1, r1, '--sam', source],
+                             capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(run.stdout)['R2']['mapped_fraction']['without_tail'], 1)
 
 
 class PolyG(Files):
@@ -933,6 +928,7 @@ class Manifest(unittest.TestCase):
         bismark = [step for step in commands['bismark'] if step.startswith('bismark --genome')]
         self.assertEqual(len(bismark), 3)
         self.assertTrue(all(' --non_directional --icpc ' in step for step in bismark))
+        self.assertIn('unsorted', commands['note'])
         self.assertTrue(commands['bismark_evaluate_sam'].startswith('nondir={out}/pair/pair_pe.bam 1='))
         align, pileup = commands['biscuit']
         self.assertIn(' -b 0 {fasta} {r1} {r2} ', align)
