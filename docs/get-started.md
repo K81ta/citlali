@@ -72,7 +72,10 @@ before it starts writing. Keep both streams moving; do not write an entire mate
 stream before starting the other. If an upstream producer stalls after a
 downstream error, stop the producer so CITLALI can finish shutting down.
 
-Concatenated gzip members are supported; interleaved mates in one stream are not.
+For a single stream of alternating R1 and R2 records, replace both mate options
+with `--interleaved pairs.fastq.gz` or `--interleaved -` (stdin). This works
+with `run dna`, `run meth`, and `calibrate meth`. No layout is inferred;
+`-1 -` alone still means single-end. Concatenated gzip members are supported.
 
 ### Read the result
 

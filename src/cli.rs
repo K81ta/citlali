@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use crate::fragment_record::{
     AnalysisMode, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
 };
+use crate::input::FastqInput;
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
@@ -202,22 +203,8 @@ pub struct MappingArgs {
         help = "Reference directory made by citlali prepare"
     )]
     pub reference: PathBuf,
-    #[arg(
-        display_order = 1,
-        short = '1',
-        long,
-        value_name = "FASTQ",
-        help = "R1 reads (plain or gzip FASTQ, or - for stdin)"
-    )]
-    pub r1: PathBuf,
-    #[arg(
-        display_order = 2,
-        short = '2',
-        long,
-        value_name = "FASTQ",
-        help = "R2 reads (plain or gzip FASTQ, or - if R1 is not stdin); omit for single-end input"
-    )]
-    pub r2: Option<PathBuf>,
+    #[command(flatten)]
+    fastq: FastqArgs,
     #[arg(
         display_order = 3,
         short = 'o',
@@ -234,7 +221,7 @@ pub struct MappingArgs {
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
-        requires = "r2",
+        requires = "paired_input",
         value_name = "SEQUENCE",
         help = "R2 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
     )]
@@ -277,9 +264,57 @@ pub struct MappingArgs {
         help = TRIM_3P_HELP
     )]
     pub primer_length_3p: EndLengthArg,
-    #[arg(long, requires = "r2", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+    #[arg(long, requires = "paired_input", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
         help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
     pub max_mate_gap: u64,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("fastq_source").required(true).args(["r1", "interleaved"])))]
+struct FastqArgs {
+    #[arg(
+        display_order = 1,
+        short = '1',
+        long,
+        value_name = "FASTQ",
+        help = "R1 reads (plain or gzip FASTQ, or - for stdin)"
+    )]
+    r1: Option<PathBuf>,
+    #[arg(
+        display_order = 2,
+        short = '2',
+        requires = "r1",
+        group = "paired_input",
+        long,
+        value_name = "FASTQ",
+        help = "R2 reads (plain or gzip FASTQ, or - if R1 is not stdin); omit for single-end input"
+    )]
+    r2: Option<PathBuf>,
+    #[arg(
+        long,
+        group = "paired_input",
+        display_order = 2,
+        value_name = "FASTQ",
+        help = "Alternating R1/R2 pairs in one plain or gzip FASTQ, or - for stdin"
+    )]
+    interleaved: Option<PathBuf>,
+}
+
+impl FastqArgs {
+    fn is_paired(&self) -> bool {
+        self.r2.is_some() || self.interleaved.is_some()
+    }
+
+    fn into_input(self) -> FastqInput {
+        if let Some(path) = self.interleaved {
+            return FastqInput::Interleaved(path);
+        }
+        let r1 = self.r1.expect("clap requires -1 or --interleaved");
+        match self.r2 {
+            Some(r2) => FastqInput::Paired { r1, r2 },
+            None => FastqInput::Single(r1),
+        }
+    }
 }
 
 impl MappingArgs {
@@ -287,7 +322,7 @@ impl MappingArgs {
         &self,
         [ignore, ignore_3p]: [EndLengths; 2],
     ) -> Result<FragmentEndIntervals, String> {
-        let paired = self.r2.is_some();
+        let paired = self.fastq.is_paired();
         Ok(FragmentEndIntervals {
             trim: self
                 .primer_length
@@ -536,7 +571,7 @@ fn dispatch_run(command: RunCommand) -> Result<(), String> {
     };
     status(format_args!(
         "mapping {} reads into {}",
-        if request.r2.is_some() {
+        if request.input.is_paired() {
             "paired"
         } else {
             "single-end"
@@ -552,7 +587,7 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
     type Error = String;
 
     fn try_from(args: MethRunArgs) -> Result<Self, Self::Error> {
-        let paired = args.common.input.r2.is_some();
+        let paired = args.common.input.fastq.is_paired();
         let mode = args.settings.directionality.mode();
         let outputs = args.common.emit.request(!args.no_mbias)?;
         let ignore = args.settings.ignore_lengths(paired)?;
@@ -600,8 +635,7 @@ fn analysis_request(
     Ok(AnalysisRunRequest {
         mode,
         reference: args.input.reference,
-        r1: args.input.r1,
-        r2: args.input.r2,
+        input: args.input.fastq.into_input(),
         output: args.input.output,
         adapter_r1: args.input.adapter_r1,
         adapter_r2: args.input.adapter_r2,

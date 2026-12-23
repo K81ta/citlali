@@ -10,7 +10,7 @@ use crate::fragment_record::{
     AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, MoleculeGroupingPolicy,
     RunSemanticCatalog, SourceCatalogEntry,
 };
-use crate::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
+use crate::input::{FastqInput, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
 use crate::mapper::policy::ProductionMappingPolicy;
 use crate::mapper::production::runtime_config;
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
@@ -108,8 +108,7 @@ pub use crate::fragment_record::EndLengths;
 pub struct AnalysisRunRequest {
     pub mode: AnalysisMode,
     pub reference: PathBuf,
-    pub r1: PathBuf,
-    pub r2: Option<PathBuf>,
+    pub input: FastqInput,
     pub output: PathBuf,
     pub adapter_r1: Option<String>,
     pub adapter_r2: Option<String>,
@@ -332,7 +331,7 @@ fn execute_run_inner(
     if let Some(library) = request.library {
         assignment = assignment.with_library_label(library);
     }
-    let source = InputSource::from_paths(1, request.r1, request.r2).with_sample_library(assignment);
+    let source = request.input.source(1).with_sample_library(assignment);
     let catalog = make_catalog(
         request.mode,
         &reference,
