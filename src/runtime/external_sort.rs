@@ -1540,7 +1540,7 @@ mod tests {
         };
         let budget = MemoryBudget::new(4096).unwrap();
         let input = [4, 3, 2, 2, 3, 1, 4, 1];
-        for run_len in [0, input.len(), 1] {
+        for (run_len, expected_runs) in [(0, 0), (input.len(), 1), (1, input.len())] {
             let tracker = SpillDiskTracker::new();
             let mut sorter = ExternalSorter::new(KeyCodec, &config, &budget, &tracker).unwrap();
             for (i, key) in input.into_iter().enumerate() {
@@ -1549,11 +1549,11 @@ mod tests {
                     sorter.spill_buffer().unwrap();
                 }
             }
-            if run_len == 0 {
+            assert_eq!(sorter.runs.len(), expected_runs);
+            if expected_runs == 0 {
                 assert!(sorter.is_in_memory());
                 assert_eq!(sorter.buffer.data.len(), size_of::<u32>() * input.len());
             } else {
-                assert_eq!(sorter.runs.len(), input.len() / run_len);
                 assert!(sorter.runs.iter().all(|run| run.max_payload_bytes == 0));
                 assert_eq!(
                     sorter.runs.iter().map(|run| run.byte_len).sum::<u64>(),
