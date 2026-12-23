@@ -178,13 +178,13 @@ pub struct RunArgs {
     #[arg(
         long,
         value_name = "NAME",
-        help = "Sample name for the BAM and reports (default in BAM: sample-1)"
+        help = "Sample name for reports and the optional BAM SM field"
     )]
     pub sample: Option<String>,
     #[arg(
         long,
         value_name = "NAME",
-        help = "Library name for the BAM and reports (default in BAM: library-1)"
+        help = "Library name for reports and the optional BAM LB field"
     )]
     pub library: Option<String>,
 }
