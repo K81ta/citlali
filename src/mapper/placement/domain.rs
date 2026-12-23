@@ -359,6 +359,7 @@ mod tests {
         for budget in 0..=16 {
             let windows = crate::mapper::discovery::discover_one(
                 evidence,
+                crate::mapper::discovery::Search::Complete,
                 &reference,
                 std::slice::from_ref(&index),
                 AnalysisMode::Dna,

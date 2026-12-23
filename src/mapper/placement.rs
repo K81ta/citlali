@@ -27,7 +27,7 @@ mod state;
 mod trace;
 #[cfg(test)]
 pub(crate) use super::discovery::discover_candidate_windows;
-use super::discovery::CandidateWindows;
+use super::discovery::{CandidateWindows, Search};
 use periodic::JunctionBackground;
 use profiles::{Profiles, Relation, RelationKey};
 pub(crate) use state::is_cpg;
@@ -119,6 +119,36 @@ pub(crate) struct Incumbent {
     found: Witnesses,
 }
 
+impl Incumbent {
+    /// The search for separated mates that challenge this overlap.
+    pub(crate) fn challenge<'b>(&'b self, overlap: FragmentEvidenceView<'b, 'b>) -> Search<'b> {
+        Search::Challenge {
+            overlap,
+            windows: &self.windows,
+        }
+    }
+
+    /// Whether every other relation that was found stays clearly behind.
+    pub(crate) fn holds_against(&self, found: &Witnesses) -> bool {
+        self.found.ranked.first().is_some_and(|best| {
+            found
+                .ranked
+                .iter()
+                .all(|w| w.relation == self.relation || clearly_ahead(best.score, w.score))
+        })
+    }
+}
+
+fn clearly_ahead(best: i64, other: i64) -> bool {
+    crate::mapper::mapq::margin_phred(best, other)
+        >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY)
+}
+
+/// Clipped bases at each end, and the shortfall in substitutions, up to which
+/// a raw overlap needs only a search for a challenge.
+const PROBABLE_CLIP: usize = 12;
+const PROBABLE_SUBSTITUTIONS: u64 = 3;
+
 pub(crate) struct Mapper<'a> {
     reference: &'a CanonicalReference,
     policy: WholeFragmentScorePolicy,
@@ -162,6 +192,16 @@ impl<'a> Mapper<'a> {
     /// Whether a complete, ungapped and well separated single source leaves
     /// no reason to doubt the physical relation that was searched.
     pub(crate) fn settled(&self, found: &Witnesses) -> bool {
+        self.settled_within(found, 0, 1)
+    }
+
+    /// The same with a few clipped bases and substitutions. The relation is
+    /// then probable, but a separated placement may still explain more.
+    pub(crate) fn nearly_settled(&self, found: &Witnesses) -> bool {
+        self.settled_within(found, PROBABLE_CLIP, PROBABLE_SUBSTITUTIONS)
+    }
+
+    fn settled_within(&self, found: &Witnesses, clip: usize, substitutions: u64) -> bool {
         let Some(best) = found.ranked.first() else {
             return false;
         };
@@ -169,17 +209,17 @@ impl<'a> Mapper<'a> {
             return false;
         };
         let relation = self.profiles.relation(best.relation);
-        let margin = found
-            .ranked
-            .get(1)
-            .map(|second| crate::mapper::mapq::margin_phred(best.score, second.score));
-        (0..c.first)
-            .chain(c.end..relation.length)
-            .all(|q| !self.profiles.retained(&relation, q))
-            && (c.end - c.first) as u64 == c.span.end - c.span.start
-            && margin
-                .is_none_or(|m| m >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY))
-            && self.shortfall(&relation, c) < Cost::from(self.policy.substitution_cost)
+        [0..c.first, c.end..relation.length].into_iter().all(|end| {
+            end.filter(|&q| self.profiles.retained(&relation, q))
+                .count()
+                <= clip
+        }) && (c.end - c.first) as u64 == c.span.end - c.span.start
+            && found
+                .ranked
+                .get(1)
+                .is_none_or(|second| clearly_ahead(best.score, second.score))
+            && self.shortfall(&relation, c)
+                < Cost::from(substitutions * self.policy.substitution_cost)
     }
 
     /// Score a source lacks to a perfect match of its reads, on its own

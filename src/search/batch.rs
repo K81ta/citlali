@@ -94,6 +94,23 @@ struct Flanks {
 }
 
 impl Flanks {
+    /// The flanks of the word of `k` bases at `start`.
+    fn around(letters: &[u8], start: usize, k: usize) -> Self {
+        // The base next to the word has the highest bits of the right flank
+        // and the lowest bits of the left one.
+        let usable = |&&base: &&u8| base != AMBIGUOUS;
+        let (mut code, mut left, mut right) = (0, 0, 0);
+        for &base in letters[start + k..].iter().take(8).take_while(usable) {
+            code |= u32::from(base) << (30 - 2 * right);
+            right += 1;
+        }
+        for &base in letters[..start].iter().rev().take(8).take_while(usable) {
+            code |= u32::from(base) << (2 * left);
+            left += 1;
+        }
+        Self { code, left, right }
+    }
+
     /// Matching bases next to the word, at most eight on either side. The
     /// added bit marks the end of the usable flank.
     #[inline]
@@ -358,6 +375,88 @@ impl Lookup<'_> {
 }
 
 impl SearchIndex {
+    /// Every occurrence of the words at these starts that also matches the
+    /// `flank` bases after the word, at most eight. Words with more than
+    /// `limit` such occurrences and words with an ambiguity are left out.
+    pub(crate) fn rare_words(
+        &self,
+        reference: &CanonicalReference,
+        query: &[u8],
+        starts: &[usize],
+        flank: usize,
+        limit: usize,
+        mut consume: impl FnMut(usize, WordHit) -> Result<()>,
+    ) -> Result<()> {
+        let k = self.key_len();
+        let space = self.space();
+        let letters: Vec<_> = query
+            .iter()
+            .map(|&b| space.digit(b).unwrap_or(AMBIGUOUS))
+            .collect();
+        let mut words = Vec::with_capacity(starts.len());
+        for &start in starts {
+            let word = &letters[start..start + k + flank];
+            if word.contains(&AMBIGUOUS) {
+                continue;
+            }
+            let key = word[..k]
+                .iter()
+                .fold(0, |key, &digit| key * space.radix() + u32::from(digit));
+            self.prefetch(key);
+            words.push((start, key));
+        }
+        let mut cursor = ContigCursor::new(reference);
+        for (i, &(start, key)) in words.iter().enumerate() {
+            if let Some(&(_, later)) = words.get(i + POSTINGS_LEAD) {
+                self.bucket(later).prefetch(limit);
+            }
+            let bucket = self.bucket(key);
+            let flanks = Flanks::around(&letters, start, k);
+            let differs = |i: usize| (bucket.context(i) ^ flanks.code) >> (32 - 2 * flank) != 0;
+            let target = flanks.code & (u32::MAX << (32 - 2 * flank));
+            let first = partition(
+                0..bucket.len(),
+                |i| bucket.context(i) < target,
+                |i| bucket.prefetch_at(i),
+            );
+            let count = (first..bucket.len())
+                .take(limit + 1)
+                .take_while(|&i| !differs(i))
+                .count();
+            if count > limit {
+                continue;
+            }
+            let lookup = Lookup {
+                reference,
+                space,
+                letters: &letters,
+                start,
+                k,
+                flanks,
+                min_flank: flank,
+                bucket,
+                range: first..first + count,
+                examined: count,
+            };
+            for i in lookup.range.clone() {
+                let (context, global) = bucket.get(i);
+                let (left, right) = flanks.compare(context);
+                let mut hit = WordHit {
+                    global,
+                    left: left as u8,
+                    right: right as u8,
+                };
+                if space == SearchSpace::Dna && lookup.may_shorten(&hit) {
+                    hit = lookup.confirm(&mut cursor, hit)?;
+                }
+                if usize::from(hit.right) >= flank {
+                    consume(start, hit)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A rolling code visits all query offsets, so a run of k + stride - 1
     /// definite matching bases necessarily contains an indexed word. The
     /// optional mask selects starts where only the single-digit neighbours
@@ -790,6 +889,89 @@ mod tests {
         }
     }
 
+    /// Every occurrence by position, compared base by base.
+    #[test]
+    fn rare_words_are_complete_up_to_their_limit() {
+        let mut state = 11_u64;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        // Few letters give repeated words, also next to T and ambiguous bases.
+        let contigs: Vec<Vec<u8>> = (0..30)
+            .map(|_| {
+                (0..60 + random(60))
+                    .map(|_| b"TTTTTTTTACGN"[random(12)])
+                    .collect()
+            })
+            .collect();
+        let query = [&contigs[0][..], &contigs[1][..40], b"TNTT", &contigs[2]].concat();
+        for space in SearchSpace::ALL {
+            let fixture = fixture(&contigs, space);
+            let (k, stride) = (fixture.index.key_len(), fixture.index.stride());
+            let flank = 2;
+            let starts: Vec<_> = (0..=query.len() - k - flank).step_by(3).collect();
+            let digits =
+                |bases: &[u8]| -> Vec<_> { bases.iter().map(|&b| space.digit(b)).collect() };
+            let wanted = digits(&query);
+            let same = |a: Option<u8>, b: Option<u8>| a.is_some() && a == b;
+            let mut expected = Vec::new();
+            for &start in &starts {
+                let mut hits = Vec::new();
+                for (c, contig) in contigs.iter().enumerate() {
+                    let bases = digits(contig);
+                    for r in (0..(bases.len() + 1).saturating_sub(k + flank)).step_by(stride) {
+                        if !(0..k + flank).all(|i| same(wanted[start + i], bases[r + i])) {
+                            continue;
+                        }
+                        let left = (1..=8.min(start).min(r))
+                            .take_while(|&i| same(wanted[start - i], bases[r - i]))
+                            .count();
+                        let (q, r_end) = (start + k, r + k);
+                        let right = (0..8.min(query.len() - q).min(bases.len() - r_end))
+                            .take_while(|&i| same(wanted[q + i], bases[r_end + i]))
+                            .count();
+                        hits.push((start, c as u64, r as u64, left as u8, right as u8));
+                    }
+                }
+                hits.sort_unstable();
+                expected.push(hits);
+            }
+            let most = expected.iter().map(Vec::len).max().unwrap();
+            assert!(most > 1);
+            for limit in [1, most - 1, usize::MAX - 1] {
+                let mut found = Vec::new();
+                let mut cursor = ContigCursor::new(&fixture.reference);
+                fixture
+                    .index
+                    .rare_words(
+                        &fixture.reference,
+                        &query,
+                        &starts,
+                        flank,
+                        limit,
+                        |start, hit| {
+                            let (contig, position) = cursor.locate(hit.global, k)?;
+                            found.push((start, contig, position, hit.left, hit.right));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                found.sort_unstable();
+                // Padding looks like T in a list of DNA contexts, so a word can
+                // also exceed the limit with occurrences that are no hits.
+                let complete = expected.iter().filter(|hits| hits.len() <= limit);
+                if space == SearchSpace::Dna && limit < most {
+                    assert!(found
+                        .iter()
+                        .all(|hit| complete.clone().flatten().any(|h| h == hit)));
+                } else {
+                    assert_eq!(found, complete.flatten().copied().collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
     struct Fixture {
         _directory: tempfile::TempDir,
         reference: CanonicalReference,
@@ -797,6 +979,10 @@ mod tests {
     }
 
     fn dna(contigs: &[Vec<u8>]) -> Fixture {
+        fixture(contigs, SearchSpace::Dna)
+    }
+
+    fn fixture(contigs: &[Vec<u8>], space: SearchSpace) -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         let (path, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
         let mut fasta = Vec::new();
@@ -806,8 +992,7 @@ mod tests {
         std::fs::write(&path, fasta).unwrap();
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index =
-            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&artifact, space, reference.reference_id()).unwrap();
         Fixture {
             _directory: directory,
             reference,

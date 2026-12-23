@@ -28,6 +28,8 @@ struct SearchRoute {
     // The original observations are retained by the input batch. These
     // oriented bases are a temporary selection for discovery only.
     bases: Vec<u8>,
+    /// Phred quality of each base, only to choose where to search.
+    quality: Vec<u8>,
     evidence: RouteEvidence,
     orientation: GenomicOrientation,
     comparison: ComparisonPolicy,
@@ -112,6 +114,18 @@ pub(super) struct SeedAnchor {
     pub(super) subsampled: bool,
 }
 
+/// How much of a fragment to search.
+#[derive(Clone, Copy)]
+pub(crate) enum Search<'a> {
+    Complete,
+    /// Only look for a placement of the separated mates that challenges the
+    /// overlap placed from these windows.
+    Challenge {
+        overlap: FragmentEvidenceView<'a, 'a>,
+        windows: &'a CandidateWindows,
+    },
+}
+
 pub(crate) struct CandidateWindows {
     pub(super) max_mate_gap: u64,
     pub(super) mode: AnalysisMode,
@@ -140,6 +154,48 @@ impl CandidateWindows {
         }
     }
 
+    /// The loci of an overlap search as anchors of the two separated mates.
+    fn separated(
+        &self,
+        overlap: FragmentEvidenceView<'_, '_>,
+        open: FragmentEvidenceView<'_, '_>,
+    ) -> impl Iterator<Item = SeedAnchor> {
+        let length = overlap.physical_overlap().expect("an overlap search");
+        let r2_mate = u8::from(!open.template_offsets(ReadRole::R1).is_empty());
+        let total = open.template_observation_count();
+        self.anchors.iter().flat_map(move |a| {
+            ReadRole::ALL.into_iter().filter_map(move |role| {
+                let raw = overlap.observation_interval(role, a.physical.clone(), length)?;
+                if raw.len() < SearchPolicy::MIN_SEED {
+                    return None;
+                }
+                // The same raw bases in the overlap and in the separated pair.
+                let (shared, physical, mate) = match role {
+                    ReadRole::R1 => (raw.clone(), raw, 0),
+                    ReadRole::R2 => (
+                        length - raw.end..length - raw.start,
+                        total - raw.end..total - raw.start,
+                        r2_mate,
+                    ),
+                };
+                let before = (shared.start - a.physical.start) as u64;
+                let after = (a.physical.end - shared.end) as u64;
+                let (before, after) = match a.orientation {
+                    GenomicOrientation::Forward => (before, after),
+                    GenomicOrientation::Reverse => (after, before),
+                };
+                Some(SeedAnchor {
+                    physical,
+                    raw_role: Some(role),
+                    mate,
+                    support_reference_start: a.support_reference_start + before,
+                    support_reference_end: a.support_reference_end - after,
+                    ..*a
+                })
+            })
+        })
+    }
+
     pub(super) fn supports(&self, id: crate::mapper::evidence::RawObservationId) -> bool {
         self.seed_observations[id.mate().index()][id.raw_offset()]
     }
@@ -149,11 +205,15 @@ fn read_lengths(evidence: FragmentEvidenceView<'_, '_>) -> [usize; 2] {
     ReadRole::ALL.map(|role| evidence.read(role).map_or(0, |r| r.sequence().len()))
 }
 
-fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>) -> usize {
+fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>, search: Search<'_>) -> usize {
+    let separated = match search {
+        Search::Complete => 0,
+        Search::Challenge { windows, .. } => 2 * windows.anchors.len(),
+    };
     read_lengths(evidence)
         .into_iter()
         .sum::<usize>()
-        .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<SeedAnchor>())
+        .saturating_add((SearchPolicy::anchors() + separated) * std::mem::size_of::<SeedAnchor>())
 }
 
 fn discovery_scratch(
@@ -184,23 +244,37 @@ pub(crate) fn discover_candidate_windows(
     let policy = SearchPolicy::default();
     let credit = admit_candidate_discovery(
         evidence,
+        Search::Complete,
         mode,
         policy.max_mate_gap,
         memory,
         progress_reserve_bytes,
     )?;
-    discover_candidate_windows_admitted(evidence, reference, indexes, mode, policy, credit)
+    discover_candidate_windows_admitted(
+        evidence,
+        Search::Complete,
+        reference,
+        indexes,
+        mode,
+        policy,
+        credit,
+    )
 }
 
 pub(crate) fn admit_candidate_discovery(
     evidence: FragmentEvidenceView<'_, '_>,
+    search: Search<'_>,
     mode: AnalysisMode,
     max_mate_gap: u64,
     memory: &MemoryBudget,
     progress_reserve_bytes: usize,
 ) -> Result<MemoryCredit, MemoryError> {
-    let bytes =
-        retained_bytes(evidence).saturating_add(discovery_scratch(evidence, mode, max_mate_gap));
+    // A search for a challenge needs less working storage than a complete one.
+    let bytes = retained_bytes(evidence, search).saturating_add(discovery_scratch(
+        evidence,
+        mode,
+        max_mate_gap,
+    ));
     memory
         .try_acquire_now(bytes, progress_reserve_bytes)?
         .ok_or_else(|| {
@@ -216,6 +290,7 @@ pub(crate) fn admit_candidate_discovery(
 
 pub(crate) fn discover_candidate_windows_admitted(
     evidence: FragmentEvidenceView<'_, '_>,
+    search: Search<'_>,
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
     mode: AnalysisMode,
@@ -223,10 +298,11 @@ pub(crate) fn discover_candidate_windows_admitted(
     mut credit: MemoryCredit,
 ) -> Result<CandidateWindows, MapperError> {
     let retained = credit
-        .split_off_bytes(retained_bytes(evidence))
+        .split_off_bytes(retained_bytes(evidence, search))
         .expect("discovery reserves the retained windows and transient workspace");
     discover_one(
         evidence,
+        search,
         reference,
         indexes,
         mode,
@@ -251,6 +327,10 @@ fn oriented_search_symbol(raw: u8, reverse: bool, space: SearchSpace) -> Option<
     space.digit(oriented_base(raw, reverse))
 }
 
+fn phred(symbol: u8) -> u8 {
+    symbol.saturating_sub(b'!')
+}
+
 impl PhysicalBlock {
     fn into_route(self, evidence: FragmentEvidenceView<'_, '_>) -> SearchRoute {
         let reverse = self.orientation == GenomicOrientation::Reverse;
@@ -267,11 +347,23 @@ impl PhysicalBlock {
                 }
             })
             .collect();
+        let q1 = evidence.raw().r1().quality();
+        let q2 = evidence.read(ReadRole::R2).unwrap().quality();
+        let mut quality: Vec<_> = self
+            .observations
+            .iter()
+            .map(|o| {
+                let q1 = o.r1.map_or(0, |i| phred(q1[i]));
+                q1.max(o.r2.map_or(0, |i| phred(q2[i])))
+            })
+            .collect();
         if reverse {
             bases.reverse();
+            quality.reverse();
         }
         SearchRoute {
             bases,
+            quality,
             evidence: RouteEvidence::Physical {
                 first: self.first,
                 observations: self.observations,
@@ -282,8 +374,10 @@ impl PhysicalBlock {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn discover_one(
     evidence: FragmentEvidenceView<'_, '_>,
+    search: Search<'_>,
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
     mode: AnalysisMode,
@@ -325,11 +419,17 @@ pub(super) fn discover_one(
                             .iter()
                             .map(|&b| oriented_base(b, reverse))
                             .collect();
+                        let mut quality: Vec<_> = read.quality()[block.start..block.end]
+                            .iter()
+                            .map(|&q| phred(q))
+                            .collect();
                         if reverse {
                             bases.reverse();
+                            quality.reverse();
                         }
                         routes.push(SearchRoute {
                             bases,
+                            quality,
                             evidence: RouteEvidence::Raw(block),
                             orientation,
                             comparison,
@@ -339,8 +439,12 @@ pub(super) fn discover_one(
             }
         }
     }
+    let discover = match search {
+        Search::Complete => candidate::discover,
+        Search::Challenge { .. } => candidate::discover_challenge,
+    };
     let (anchors, diagnostics) =
-        candidate::discover(reference, indexes, &routes, budget, policy.max_mate_gap)?;
+        discover(reference, indexes, &routes, budget, policy.max_mate_gap)?;
     #[cfg(feature = "diagnostics")]
     let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
     result.diagnostics = diagnostics;
@@ -370,6 +474,10 @@ pub(super) fn discover_one(
     }
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::anchors(result.anchors.iter().map(trace_anchor).collect(), injected);
+    if let Search::Challenge { overlap, windows } = search {
+        result.anchors.reserve_exact(2 * windows.anchors.len());
+        result.anchors.extend(windows.separated(overlap, evidence));
+    }
     Ok(result)
 }
 
@@ -598,6 +706,96 @@ mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
     use crate::input::{InputReader, InputSource};
+
+    #[test]
+    fn the_loci_of_an_overlap_anchor_the_separated_mates() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = 584_u64;
+        let genome: Vec<_> = (0..600)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 62) as usize]
+            })
+            .collect();
+        let reversed = |bases: &[u8]| -> Vec<_> {
+            bases
+                .iter()
+                .rev()
+                .map(|&b| oriented_base(b, true))
+                .collect()
+        };
+        let (fasta, artifact) = (temp.path().join("r.fa"), temp.path().join("ref"));
+        std::fs::write(&fasta, [b">r\n", &genome[..], b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let index =
+            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let memory = MemoryBudget::new(64 << 20).unwrap();
+        for reverse in [false, true] {
+            // Reads of 60 and 50 bases over a fragment of 80.
+            let fragment = &genome[200..280];
+            let fragment = if reverse {
+                reversed(fragment)
+            } else {
+                fragment.to_vec()
+            };
+            let paths = ["r1.fq", "r2.fq"].map(|name| temp.path().join(name));
+            for (path, read) in paths
+                .iter()
+                .zip([fragment[..60].to_vec(), reversed(&fragment[30..])])
+            {
+                let quality = vec![b'I'; read.len()];
+                let record = [b"@f\n", &read[..], b"\n+\n", &quality, b"\n"].concat();
+                std::fs::write(path, record).unwrap();
+            }
+            let [r1, r2] = paths;
+            let batch = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096)
+                .unwrap()
+                .next_batch()
+                .unwrap()
+                .unwrap();
+            let raw = batch.fragment(0).unwrap();
+            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+                .interpret(raw)
+                .unwrap();
+            let open = interpretation.without_direct_overlap().unwrap();
+            let overlap = FragmentEvidenceView::new(raw, &interpretation);
+            let open = FragmentEvidenceView::new(raw, &open);
+            assert_eq!(overlap.physical_overlap(), Some(80));
+            let windows = discover_candidate_windows(
+                overlap,
+                &reference,
+                std::slice::from_ref(&index),
+                AnalysisMode::Dna,
+                &memory,
+                0,
+            )
+            .unwrap();
+            // Both mates of the separated pair, 110 bases in a row.
+            let bases = [&fragment[..60], &fragment[30..]].concat();
+            let anchors: Vec<_> = windows.separated(overlap, open).collect();
+            assert_eq!(anchors.iter().map(|a| a.mate).max(), Some(1));
+            for a in &anchors {
+                assert_eq!(a.raw_role.unwrap().index(), usize::from(a.mate));
+                let span = a.support_reference_start as usize..a.support_reference_end as usize;
+                let mut expected = genome[span].to_vec();
+                if a.orientation == GenomicOrientation::Reverse {
+                    expected = reversed(&expected);
+                }
+                assert_eq!(bases[a.physical.clone()], expected);
+            }
+            // The admitted memory holds both projections of every anchor.
+            assert!(anchors.len() <= 2 * windows.anchors.len());
+            let challenge = Search::Challenge {
+                overlap,
+                windows: &windows,
+            };
+            assert_eq!(
+                retained_bytes(open, challenge) - retained_bytes(open, Search::Complete),
+                2 * windows.anchors.len() * std::mem::size_of::<SeedAnchor>()
+            );
+        }
+    }
 
     #[test]
     fn raw_disagreement_uses_one_quality_selected_physical_query() {
