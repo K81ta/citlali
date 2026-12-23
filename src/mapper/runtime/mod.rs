@@ -571,12 +571,18 @@ impl OrderedDelivery {
         drop(envelope.queued_item.take());
         drop(envelope.queued_bytes.take());
         let ordinal = envelope.record.as_record().global_ordinal;
-        self.reorder.insert(ordinal, envelope);
-        while let Some(envelope) = self.reorder.remove(&self.next_ordinal) {
+        if ordinal != self.next_ordinal {
+            self.reorder.insert(ordinal, envelope);
+            return Ok(());
+        }
+        loop {
             sink(envelope.record).map_err(RuntimeError::Sink)?;
             self.next_ordinal += 1;
+            let Some(next) = self.reorder.remove(&self.next_ordinal) else {
+                return Ok(());
+            };
+            envelope = next;
         }
-        Ok(())
     }
 }
 
@@ -1543,6 +1549,53 @@ mod tests {
                     expected = Some(records);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn delayed_heads_drain_in_order_and_release_credits_after_the_sink() {
+        let (template, _) = Pairs::new(b"CCAACACCAACCCC")
+            .run(b"AACACC", b"GGTGTT", 16 << 20)
+            .unwrap();
+        let memory = super::MemoryBudget::new(3).unwrap();
+        let in_flight = super::CapacityGate::new(3, "in flight").unwrap();
+        let queue = super::CapacityGate::new(1, "queued").unwrap();
+        let mut delivery = super::OrderedDelivery::default();
+        let mut emitted = 0;
+        // Reuse the same three credits over successive admission windows.
+        for start in (0..24).step_by(3) {
+            for ordinal in [start + 2, start + 1, start] {
+                let mut record = template.clone();
+                record.global_ordinal = ordinal;
+                let mut account = super::MemoryAccount::new(&memory, 0);
+                account.ensure(1).unwrap();
+                let envelope = super::ResultEnvelope {
+                    record: crate::fragment_record::CapturedFragmentRecord::from_mapper(record),
+                    _record_memory: account,
+                    _in_flight: in_flight.try_acquire(1).unwrap().unwrap(),
+                    queued_bytes: Some(queue.try_acquire(1).unwrap().unwrap()),
+                    queued_item: None,
+                };
+                delivery
+                    .accept(Box::new(envelope), &mut |record| {
+                        assert_eq!(record.as_record().global_ordinal, emitted);
+                        assert_eq!(
+                            memory.snapshot().current_bytes,
+                            (start + 3 - emitted) as usize
+                        );
+                        assert_eq!(
+                            *in_flight.current.lock().unwrap(),
+                            memory.snapshot().current_bytes
+                        );
+                        emitted += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(queue.try_acquire(1).unwrap().is_some());
+                assert_eq!(emitted, if ordinal == start { start + 3 } else { start });
+            }
+            assert_eq!(memory.snapshot().current_bytes, 0);
+            assert!(in_flight.try_acquire(3).unwrap().is_some());
         }
     }
 
