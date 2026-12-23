@@ -104,28 +104,75 @@ pub(super) fn detail_exact_span(
     })
 }
 
-fn replay_banded(
+/// The representative path alone: its score, and the coordinate of each atom or
+/// `None` for an insertion. The facts common to all optimal paths need a second
+/// pass over the table, which this omits.
+pub(super) fn representative_exact_span(
     scratch: &mut FinalizerScratch,
     canonical_start: u64,
     policy: AlignmentPolicy,
+    selected_score: i64,
+) -> io::Result<(i64, Vec<Option<u64>>)> {
+    let query_len = scratch.atoms.len();
+    let band = crate::mapper::alignment_semantics::gap_band(
+        query_len,
+        scratch.reference.len(),
+        emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods)),
+        selected_score,
+        policy.gap_open_cost,
+        policy.gap_extend_cost,
+    );
+    if band == (0, 0) {
+        debug_assert_eq!(
+            selected_score,
+            scratch
+                .atoms
+                .iter()
+                .zip(&scratch.reference)
+                .map(|(atom, &base)| emission_at(atom.likelihoods, base, policy).score)
+                .sum::<i64>()
+        );
+        let coordinates = (0..query_len).map(|i| Some(canonical_start + i as u64));
+        return Ok((selected_score, coordinates.collect()));
+    }
+    let (score, mut transitions) = banded_predecessors(scratch, policy, band)?;
+    let mut coordinates = Vec::with_capacity(query_len);
+    walk_representative(
+        scratch,
+        &mut transitions,
+        State::Aligned,
+        |state, _, r| match state {
+            State::Aligned => coordinates.push(Some(canonical_start + (r - 1) as u64)),
+            State::Insertion => coordinates.push(None),
+            State::Deletion => {}
+        },
+    )?;
+    coordinates.reverse();
+    Ok((score, coordinates))
+}
+
+/// The reference offsets inside a band of (insertions, deletions).
+fn band_range(
+    q: usize,
     (max_insertions, max_deletions): (usize, usize),
-) -> io::Result<ExactDetail> {
+    reference_len: usize,
+) -> std::ops::RangeInclusive<usize> {
+    q.saturating_sub(max_insertions)..=q.saturating_add(max_deletions).min(reference_len)
+}
+
+/// The best score of the paths in a band that start and end with a match, and
+/// the predecessors of every cell on an optimal path to it.
+fn banded_predecessors(
+    scratch: &mut FinalizerScratch,
+    policy: AlignmentPolicy,
+    band: (usize, usize),
+) -> io::Result<(i64, PredecessorMatrix)> {
     let query_len = scratch.atoms.len();
     let reference_len = scratch.reference.len();
     let rows = query_len + 1;
-    let columns = reference_len + 1;
-    let stride = columns.min(
-        max_insertions
-            .saturating_add(max_deletions)
-            .saturating_add(1),
-    );
-    let range = |q: usize| {
-        q.saturating_sub(max_insertions)..=q.saturating_add(max_deletions).min(reference_len)
-    };
-    let cells = rows * stride;
-
+    let stride = (reference_len + 1).min(band.0.saturating_add(band.1).saturating_add(1));
     let mut transitions =
-        PredecessorMatrix::new(cells, scratch.memory.as_ref(), stride, max_insertions)?;
+        PredecessorMatrix::new(rows * stride, scratch.memory.as_ref(), stride, band.0)?;
     scratch
         .row_current
         .resize(stride, [UNREACHABLE; STATE_COUNT]);
@@ -134,14 +181,6 @@ fn replay_banded(
         .resize(stride, [UNREACHABLE; STATE_COUNT]);
     scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
     scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
-    scratch
-        .reference_common
-        .resize(query_len, CommonValue::Unset);
-    scratch.reference_common.fill(CommonValue::Unset);
-    scratch
-        .boundary_common
-        .resize(query_len, [CommonValue::Unset; 2]);
-    scratch.boundary_common.fill([CommonValue::Unset; 2]);
 
     let gap_open = -(policy.gap_open_cost as i64);
     let gap_extend = -(policy.gap_extend_cost as i64);
@@ -155,9 +194,9 @@ fn replay_banded(
     scratch.row_previous[0][State::Aligned.index()] = 0;
     for query_index in 1..rows {
         scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
-        let start = *range(query_index).start();
-        let previous_start = query_index.saturating_sub(1).saturating_sub(max_insertions);
-        let end = *range(query_index).end();
+        let start = *band_range(query_index, band, reference_len).start();
+        let previous_start = query_index.saturating_sub(1).saturating_sub(band.0);
+        let end = *band_range(query_index, band, reference_len).end();
         for first in (start..=end).step_by(MASKS_PER_WRITE) {
             let stop = (first + MASKS_PER_WRITE - 1).min(end);
             for (reference_offset, mask_bytes) in (first..=stop).zip(&mut masks) {
@@ -213,9 +252,31 @@ fn replay_banded(
         std::mem::swap(&mut scratch.row_current, &mut scratch.row_previous);
     }
 
-    let endpoint = scratch.row_previous[reference_len - *range(query_len).start()];
+    let endpoint =
+        scratch.row_previous[reference_len - *band_range(query_len, band, reference_len).start()];
     let best_score = endpoint[State::Aligned.index()];
     debug_assert_ne!(best_score, UNREACHABLE);
+    Ok((best_score, transitions))
+}
+
+fn replay_banded(
+    scratch: &mut FinalizerScratch,
+    canonical_start: u64,
+    policy: AlignmentPolicy,
+    band: (usize, usize),
+) -> io::Result<ExactDetail> {
+    let query_len = scratch.atoms.len();
+    let reference_len = scratch.reference.len();
+    let (best_score, mut transitions) = banded_predecessors(scratch, policy, band)?;
+    let stride = transitions.stride;
+    scratch
+        .reference_common
+        .resize(query_len, CommonValue::Unset);
+    scratch.reference_common.fill(CommonValue::Unset);
+    scratch
+        .boundary_common
+        .resize(query_len, [CommonValue::Unset; 2]);
+    scratch.boundary_common.fill([CommonValue::Unset; 2]);
 
     let traceback_columns = representative_traceback(
         scratch,
@@ -230,13 +291,13 @@ fn replay_banded(
     // visits exactly the global all-best subgraph.
     scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
     scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
-    scratch.row_current[reference_len - query_len.saturating_sub(max_insertions)]
-        [State::Aligned.index()] = 0;
+    scratch.row_current[reference_len - query_len.saturating_sub(band.0)][State::Aligned.index()] =
+        0;
 
-    for query_index in (1..rows).rev() {
-        let start = *range(query_index).start();
-        let previous_start = query_index.saturating_sub(1).saturating_sub(max_insertions);
-        for reference_offset in range(query_index).rev() {
+    for query_index in (1..=query_len).rev() {
+        let start = *band_range(query_index, band, reference_len).start();
+        let previous_start = query_index.saturating_sub(1).saturating_sub(band.0);
+        for reference_offset in band_range(query_index, band, reference_len).rev() {
             let index = reference_offset - start;
             let reachable = scratch.row_current[index];
             if reachable == [UNREACHABLE; STATE_COUNT] {
@@ -323,59 +384,60 @@ fn representative_traceback(
     transitions: &mut PredecessorMatrix,
     canonical_start: u64,
     policy: AlignmentPolicy,
-    mut state: State,
+    state: State,
 ) -> io::Result<Vec<FinalizedColumn>> {
-    let stride = transitions.stride;
+    let mut output = Vec::with_capacity(scratch.atoms.len() + scratch.reference.len());
+    walk_representative(scratch, transitions, state, |state, q, r| {
+        let coordinate = |r: usize| Some(canonical_start + (r - 1) as u64);
+        output.push(match state {
+            State::Aligned => {
+                let atom = scratch.atoms[q - 1];
+                FinalizedColumn {
+                    atom: Some(atom.atom),
+                    reference_coordinate: coordinate(r),
+                    event: emission_at(atom.likelihoods, scratch.reference[r - 1], policy).event,
+                }
+            }
+            State::Insertion => FinalizedColumn {
+                atom: Some(scratch.atoms[q - 1].atom),
+                reference_coordinate: None,
+                event: BaseEvent::Insertion,
+            },
+            State::Deletion => FinalizedColumn {
+                atom: None,
+                reference_coordinate: coordinate(r),
+                event: BaseEvent::Deletion,
+            },
+        });
+    })?;
+    output.reverse();
+    Ok(output)
+}
+
+/// Visit the operations of the representative path from the last to the first,
+/// each with the numbers of atoms and reference bases up to and including it.
+/// Ties prefer a match, then an insertion, then a deletion.
+fn walk_representative(
+    scratch: &FinalizerScratch,
+    transitions: &mut PredecessorMatrix,
+    mut state: State,
+    mut visit: impl FnMut(State, usize, usize),
+) -> io::Result<()> {
     let mut query_index = scratch.atoms.len();
     let mut reference_offset = scratch.reference.len();
-    let mut output = Vec::with_capacity(query_index + reference_offset);
-
     while query_index > 0 || reference_offset > 0 {
         let index = reference_offset - query_index.saturating_sub(transitions.max_insertions);
-        let mask = transitions.read(query_index * stride + index)?;
+        let mask = transitions.read(query_index * transitions.stride + index)?;
         let previous = State::ALL
             .into_iter()
             .find(|parent| mask & transition_bit(state, *parent) != 0)
             .expect("reachable DP cell has an optimal predecessor");
-
-        match state {
-            State::Aligned => {
-                let atom = scratch.atoms[query_index - 1];
-                let emission = emission_at(
-                    atom.likelihoods,
-                    scratch.reference[reference_offset - 1],
-                    policy,
-                );
-                output.push(FinalizedColumn {
-                    atom: Some(atom.atom),
-                    reference_coordinate: Some(canonical_start + (reference_offset - 1) as u64),
-                    event: emission.event,
-                });
-                query_index -= 1;
-                reference_offset -= 1;
-            }
-            State::Insertion => {
-                output.push(FinalizedColumn {
-                    atom: Some(scratch.atoms[query_index - 1].atom),
-                    reference_coordinate: None,
-                    event: BaseEvent::Insertion,
-                });
-                query_index -= 1;
-            }
-            State::Deletion => {
-                output.push(FinalizedColumn {
-                    atom: None,
-                    reference_coordinate: Some(canonical_start + (reference_offset - 1) as u64),
-                    event: BaseEvent::Deletion,
-                });
-                reference_offset -= 1;
-            }
-        }
+        visit(state, query_index, reference_offset);
+        query_index -= usize::from(state != State::Deletion);
+        reference_offset -= usize::from(state != State::Insertion);
         state = previous;
     }
-
-    output.reverse();
-    Ok(output)
+    Ok(())
 }
 
 fn emission_at(
@@ -675,6 +737,10 @@ mod tests {
                 .map(|c| c.reference_coordinate)
                 .collect();
             assert!(paths.iter().any(|p| p.coordinates == representative));
+            assert_eq!(
+                representative_exact_span(&mut scratch, 0, p, selected_score).unwrap(),
+                (best, representative)
+            );
             for q in 0..n {
                 let expected = paths
                     .iter()

@@ -31,7 +31,7 @@ mod common;
 mod detail;
 mod terminal;
 
-use detail::detail_exact_span;
+use detail::{detail_exact_span, representative_exact_span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FinalizedColumn {
@@ -120,6 +120,15 @@ pub(crate) struct FinalizerScratch {
     memory: Option<MemoryAccount>,
 }
 
+/// The capacity of a vector after it grows to hold `required` values.
+fn grown(capacity: usize, required: usize) -> usize {
+    if capacity >= required {
+        capacity
+    } else {
+        capacity.saturating_mul(2).max(required).max(4)
+    }
+}
+
 impl FinalizerScratch {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -168,13 +177,6 @@ impl FinalizerScratch {
         budget: &MemoryBudget,
         progress_reserve_bytes: usize,
     ) -> Result<(), MapperError> {
-        fn grown(capacity: usize, required: usize) -> usize {
-            if capacity >= required {
-                capacity
-            } else {
-                capacity.saturating_mul(2).max(required).max(4)
-            }
-        }
         let width = reference.saturating_add(1);
         let bytes = grown(self.atoms.capacity(), query)
             .saturating_mul(std::mem::size_of::<PreparedAtom>())
@@ -208,6 +210,26 @@ impl FinalizerScratch {
             .saturating_add(4096);
         self.memory
             .get_or_insert_with(|| MemoryAccount::new(budget, progress_reserve_bytes))
+            .ensure(bytes)?;
+        Ok(())
+    }
+
+    /// Admit only what the representative path of one piece uses.
+    fn admit_representative_lengths(
+        &mut self,
+        query: usize,
+        reference: usize,
+        memory: &MemoryAccount,
+    ) -> Result<(), MapperError> {
+        let bytes = grown(self.atoms.capacity(), query) * size_of::<PreparedAtom>()
+            + grown(self.reference.capacity(), reference) * size_of::<PreparedReferenceBase>()
+            + (grown(self.row_current.capacity(), reference + 1)
+                + grown(self.row_previous.capacity(), reference + 1))
+                * size_of::<[i64; 3]>();
+        self.memory
+            .get_or_insert_with(|| {
+                MemoryAccount::new(&memory.budget, memory.progress_reserve_bytes)
+            })
             .ensure(bytes)?;
         Ok(())
     }
@@ -699,14 +721,7 @@ pub(super) fn representative_coordinates(
     score: i64,
     memory: &MemoryAccount,
 ) -> Result<Vec<Option<u64>>, MapperError> {
-    let (n, m) = (atoms.len(), reference.len());
-    let reserve = memory.progress_reserve_bytes;
-    scratch.admit_lengths(n, m, 0, &memory.budget, reserve)?;
-    let mut detail_memory = MemoryAccount::new(&memory.budget, reserve);
-    detail_memory.ensure(
-        (n + m) * size_of::<FinalizedColumn>()
-            + n * (size_of::<(EvidenceAtom, Option<u64>)>() + size_of::<[Option<u64>; 2]>()),
-    )?;
+    scratch.admit_representative_lengths(atoms.len(), reference.len(), memory)?;
     scratch.atoms.clear();
     scratch
         .atoms
@@ -715,17 +730,9 @@ pub(super) fn representative_coordinates(
     scratch
         .reference
         .extend(reference.iter().map(|&base| prepare_reference_base(base)));
-    let detail = detail_exact_span(scratch, start, policy, score)
+    let (found, coordinates) = representative_exact_span(scratch, start, policy, score)
         .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    debug_assert_eq!(detail.score, score);
-    let mut coordinates = Vec::with_capacity(n);
-    coordinates.extend(
-        detail
-            .columns
-            .iter()
-            .filter(|column| column.atom.is_some())
-            .map(|column| column.reference_coordinate),
-    );
+    debug_assert_eq!(found, score);
     Ok(coordinates)
 }
 

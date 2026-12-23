@@ -4,7 +4,7 @@ use super::refine::{affine_score, RefinementScratch};
 use super::*;
 use crate::mapper::align::{AlignmentPolicy, MethConversion};
 use crate::mapper::alignment_semantics::{
-    gap_band, genomic_likelihoods, prepare_reference_base, EmissionUpper,
+    emission_upper, gap_band, genomic_likelihoods, prepare_reference_base, EmissionUpper,
 };
 use crate::mapper::evidence::RawObservationId;
 use crate::mapper::finalizer::{representative_coordinates, FinalizerScratch};
@@ -149,15 +149,36 @@ impl Mapper<'_> {
         s: &Component,
         scratch: &mut FinalizerScratch,
     ) -> Result<Vec<Option<u64>>, MapperError> {
+        let likelihoods = |q| {
+            self.profiles
+                .genomic_likelihoods(relation, q, s.span.orientation, s.comparison)
+        };
+        let (n, m) = (s.end - s.first, span_length(s));
+        // Most sources have no gap and need neither the reference nor a table.
+        if n == m
+            && gap_band(
+                n,
+                m,
+                emission_upper((s.first..s.end).map(likelihoods)),
+                s.score,
+                self.policy.gap_open_cost,
+                self.policy.gap_extend_cost,
+            ) == (0, 0)
+        {
+            return Ok((0..n as u64)
+                .map(|i| {
+                    Some(match s.span.orientation {
+                        GenomicOrientation::Forward => s.span.start + i,
+                        GenomicOrientation::Reverse => s.span.end - 1 - i,
+                    })
+                })
+                .collect());
+        }
         let mut memory = self.scratch_account();
-        memory.ensure(span_length(s))?;
+        memory.ensure(m)?;
         let reference = self.reference_bases(s.span)?;
-        let atoms = atoms_along_reference(s).map(|q| {
-            let likelihoods =
-                self.profiles
-                    .genomic_likelihoods(relation, q, s.span.orientation, s.comparison);
-            (self.profiles.atom(relation, q), likelihoods)
-        });
+        let atoms =
+            atoms_along_reference(s).map(|q| (self.profiles.atom(relation, q), likelihoods(q)));
         let policy = AlignmentPolicy {
             substitution_cost: self.policy.substitution_cost,
             comparison: s.comparison,
@@ -800,10 +821,120 @@ mod tests {
             assert_eq!(coordinates(), resident);
             let after = budget.snapshot();
             assert_eq!(after.current_bytes, filled);
-            // At least the two bytes of each cell on the shortest path.
-            assert!(after.peak_bytes + 2 * n <= before.limit_bytes);
+            // Only the table is spilled: two bytes per cell.
+            let (insertions, deletions) = gap_band(
+                n,
+                m,
+                emission_upper((0..n).map(|q| {
+                    mapper
+                        .profiles
+                        .genomic_likelihoods(&relation, q, Forward, component.comparison)
+                })),
+                component.score,
+                policy.gap_open_cost,
+                policy.gap_extend_cost,
+            );
+            let table = 2 * (n + 1) * (insertions + deletions + 1);
+            assert_eq!(after.peak_bytes - filled, needed - table);
+            // The rest holds the atoms, the reference and two score rows. It
+            // has no columns or common facts, as the finalizer would keep.
+            let rows = RefinementScratch::bytes(m);
+            assert!(needed - table <= 80 * n + 2 * m + rows, "{needed} {table}");
             drop(held);
         });
+    }
+
+    #[test]
+    fn a_source_without_gaps_needs_no_table_for_the_same_coordinates() {
+        let mut state = 80;
+        let contig: Vec<u8> = (0..80).map(|_| b"ACGT"[random(&mut state, 4)]).collect();
+        let reference = open_reference(&[&contig]);
+        let forward = contig[20..60].to_vec();
+        let reverse = forward
+            .iter()
+            .rev()
+            .map(|base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let budget = budget();
+        for (orientation, read) in [(Forward, forward), (Reverse, reverse)] {
+            let reads = [(read, vec![b'I'; 40])];
+            with_mapper(&reference, &reads, CHEAP_GAPS, &budget, |mapper| {
+                let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+                let comparison = ComparisonPolicy::Meth(C2T);
+                let span = CanonicalSpan {
+                    contig: 0,
+                    start: 20,
+                    end: 60,
+                    orientation,
+                };
+                let mut component = Component {
+                    first: 0,
+                    end: 40,
+                    span,
+                    comparison,
+                    score: 0,
+                };
+                let bases = mapper.reference_bases(span).unwrap();
+                let atoms: Vec<_> = atoms_along_reference(&component)
+                    .map(|q| {
+                        let likelihoods = mapper.profiles.genomic_likelihoods(
+                            &relation,
+                            q,
+                            orientation,
+                            comparison,
+                        );
+                        (mapper.profiles.atom(&relation, q), likelihoods)
+                    })
+                    .collect();
+                component.score = atoms
+                    .iter()
+                    .zip(&bases)
+                    .map(|(&(_, likelihoods), &base)| {
+                        prepare_reference_base(base).score(
+                            likelihoods,
+                            comparison,
+                            CHEAP_GAPS.substitution_cost,
+                        )
+                    })
+                    .sum();
+                let before = budget.snapshot();
+                let held = budget
+                    .reserve(before.limit_bytes - before.current_bytes)
+                    .unwrap();
+                let actual = mapper
+                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                    .unwrap();
+                drop(held);
+                let mut expected = representative_coordinates(
+                    &mut FinalizerScratch::new(),
+                    atoms.into_iter(),
+                    &bases,
+                    span.start,
+                    AlignmentPolicy {
+                        substitution_cost: CHEAP_GAPS.substitution_cost,
+                        comparison,
+                        gap_open_cost: CHEAP_GAPS.gap_open_cost,
+                        gap_extend_cost: CHEAP_GAPS.gap_extend_cost,
+                    },
+                    component.score,
+                    &mapper.scratch_account(),
+                )
+                .unwrap();
+                if orientation == Reverse {
+                    expected.reverse();
+                }
+                assert_eq!(actual, expected, "{orientation:?}");
+                assert_eq!(
+                    actual[0],
+                    Some(if orientation == Forward { 20 } else { 59 })
+                );
+            });
+        }
     }
 
     /// Two copies that differ by TpG for the CpG at 20.
