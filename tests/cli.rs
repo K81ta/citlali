@@ -2199,22 +2199,17 @@ fn export_and_run_accept_threads_and_produce_identical_outputs_across_thread_cou
         "--emit",
         "bam,coverage,merged-coverage,cpg-report,cx-report,pat",
     ];
-    let run_t1 = dir.path().join("run-t1");
-    let run_t4 = dir.path().join("run-t4");
-    cli::assert_success(&run_read(
-        "meth",
-        &reference,
-        [&r1, &r2],
-        &run_t1,
-        &[&["--direction", "directional", "--threads", "1"], &emit[..]].concat(),
-    ));
-    cli::assert_success(&run_read(
-        "meth",
-        &reference,
-        [&r1, &r2],
-        &run_t4,
-        &[&["--direction", "directional", "--threads", "4"], &emit[..]].concat(),
-    ));
+    let [run_t1, run_t2, run_t4] = ["1", "2", "4"].map(|t| {
+        let out = dir.path().join(format!("run-t{t}"));
+        cli::assert_success(&run_read(
+            "meth",
+            &reference,
+            [&r1, &r2],
+            &out,
+            &[&["--direction", "directional", "--threads", t], &emit[..]].concat(),
+        ));
+        out
+    });
 
     let artifact = run_t1.join("mapping.citlali-fragments");
     failure(
@@ -2247,7 +2242,10 @@ fn export_and_run_accept_threads_and_produce_identical_outputs_across_thread_cou
         "methylation.CpG_report.txt.gz",
         "methylation.CX_report.txt.gz",
     ];
-    for other in std::iter::once(&run_t4).chain(export_dirs.iter()) {
+    for other in [&run_t2, &run_t4] {
+        assert_same_file("mapping.citlali-fragments", other, &run_t1);
+    }
+    for other in [&run_t2, &run_t4].into_iter().chain(export_dirs.iter()) {
         assert_same_file("alignments.bam", other, &run_t1);
         assert_same_file("alignments.bam.bai", other, &run_t1);
         for name in byte_exact_files {

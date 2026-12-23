@@ -208,6 +208,7 @@ pub(super) struct OpenedMapping {
     pub reference: CanonicalReference,
     pub indexes: Vec<SearchIndex>,
     pub runtime: crate::mapper::runtime::RuntimeConfig,
+    pub threads: usize,
     pub streaming_bytes: usize,
     pub with_indexes: usize,
     pub without_indexes: usize,
@@ -221,8 +222,8 @@ pub(super) fn open_mapping(
     max_mate_gap: u64,
 ) -> Result<OpenedMapping, String> {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let workers = threads.unwrap_or(available).min(available);
-    if workers == 0 {
+    let threads = threads.unwrap_or(available).min(available);
+    if threads == 0 {
         return Err("threads must be greater than zero".to_owned());
     }
     let selected: &[SearchSpace] = if mode == AnalysisMode::Dna {
@@ -247,11 +248,12 @@ pub(super) fn open_mapping(
         reference.contigs().iter().map(|c| c.base_length).sum(),
     );
     let (runtime, streaming_bytes) =
-        runtime_config(production, max_mate_gap, workers, working.with_indexes)?;
+        runtime_config(production, max_mate_gap, threads, working.with_indexes)?;
     Ok(OpenedMapping {
         reference,
         indexes,
         runtime,
+        threads,
         streaming_bytes,
         with_indexes: working.with_indexes,
         without_indexes: working.without_indexes,
@@ -313,6 +315,7 @@ fn execute_run_inner(
         reference,
         indexes,
         runtime,
+        threads,
         streaming_bytes,
         without_indexes,
         ..
@@ -345,13 +348,12 @@ fn execute_run_inner(
     )?
     .with_max_mate_gap(request.max_mate_gap);
     let interpreter = fragment_interpreter(adapters, end_intervals);
-    let output_threads = runtime.worker_count.max(1);
     publish(
         &request.output,
         request.temp_dir.as_deref(),
         memory,
         without_indexes,
-        output_threads,
+        threads,
         request.outputs,
         request.save_fragments,
         |config, spill_tracker| {
