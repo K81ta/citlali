@@ -78,8 +78,7 @@ The EM-seq lengths were therefore checked again on 500,000 pairs drawn uniformly
 
 1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, and the clip length of GSE203292.
 2. Check the sort order of the EM-seq evaluation runs (above).
-3. Confirm or drop the provisional 3′ clips (below).
-4. Use the frozen binary, and check its SHA-256.
+3. Use the frozen binary, and check its SHA-256.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
@@ -93,25 +92,32 @@ The ONT levels come from a **separate culture** of the same cell lines (HG002 an
 ## Preprocessing arms
 
 - **Original study:** the published settings.
-- **Matched 5′/3′:** one trimmed FASTQ for every tool. Use it to attribute a difference to the mapper.
+- **Matched:** one trimmed FASTQ for every tool. Use it to attribute a difference to the mapper.
 - **Documented per tool:** each tool as its own documentation describes. Use it for user-facing claims.
 
-Matched lengths. The 5′ clips are **measured** on `calibration_runs`. The 3′ clips are **provisional**: they mirror the 5′ clip of the other mate (at least 1) and are not a measurement. The 9N primer length was not used as evidence.
+Matched lengths. The 5′ clips are **measured** on `calibration_runs`. There are **no 3′ clips** (see [below](#why-there-are-no-3-clips)). The 9N primer length was not used as evidence.
 
-| Library | R1 5′ | R2 5′ | R1 3′ (mirrored) | R2 3′ (mirrored) | Extra option | Bismark unique pairs, no clips → all four clips |
+| Library | R1 5′ | R2 5′ | R1 3′ | R2 3′ | Extra option | Bismark unique pairs, no clips → these clips |
 | --- | --- | --- | --- | --- | --- | --- |
-| EpiQC WGBS | 3 | 20 | 20 | 3 | | 52.3% → 81.5% |
-| EpiQC EM-seq | 0 | 3 | 3 | 1 | `--trim-n` | 73.5% → 72.7% (genome-wide sample) |
-| Mouse PBAT 1 | 10 | 10 | 10 | 10 | | 25.2% → 45.1% |
-| Mouse PBAT 2 | 10 | 10 | 10 | 10 | | 16.0% → 25.5% |
+| EpiQC WGBS | 3 | 20 | 0 | 0 | | 52.3% → 77.1% |
+| EpiQC EM-seq | 0 | 3 | 0 | 0 | `--trim-n` | 73.5% → 72.9% (genome-wide sample) |
+| Mouse PBAT 1 | 10 | 10 | 0 | 0 | | 25.2% → 43.4% |
+| Mouse PBAT 2 | 10 | 10 | 0 | 0 | | 16.0% → 23.0% |
 
 - **Basis:** 500,000 pairs of one run per library, on full GRCh38 or GRCm38.p3, with the frozen CITLALI and Bismark 3.6.0. The thresholds were set after inspecting the curves, and `citlali calibrate meth` does not recommend lengths.
 - **WGBS R2:** 15 left 2.3% CHH at the first remaining cycle, against a plateau of 0.4%. With 20 it is 0.8%.
 - **EM-seq R2:** the CpG level is low at the first cycles. At cycle 3 it is 8.5–8.8 points below the plateau in the first 500,000 pairs and 5.4–5.8 points genome-wide, so 3 holds genome-wide.
-- **EM-seq `--trim-n`:** with the same clips it gains 3,881 Bismark unique pairs on the first 500,000 pairs (343,956 → 347,837).
-- **Mouse PBAT:** the break is after cycle 9, and cycle 10 is borderline. On PBAT 2, the four clips raise the CITLALI CpG calls by 19% against no clips (whole processing: 100,000 trimmed pairs per arm, not the same pairs). CpG stays up to 9 points low for about 5 more cycles in both libraries; a run with 15 is an optional sensitivity check.
+- **EM-seq `--trim-n`:** it gains 3,881 Bismark unique pairs on the first 500,000 pairs (343,956 → 347,837, both with the mirrored 3′ clips).
+- **Mouse PBAT:** the break is after cycle 9, and cycle 10 is borderline. CpG stays up to 9 points low for about 5 more cycles in both libraries; a run with 15 is an optional sensitivity check.
 
-### Are the 3′ clips needed?
+### Why there are no 3′ clips
+
+The alternative was to mirror the 5′ clip of the other mate (at least 1): 20,3 for WGBS, 3,1 for EM-seq and 10,10 for PBAT. The choice came from the calibration runs only, before any evaluation run.
+
+- **Reason:** the mirrored values are not a measurement, and on the same raw pairs they cost CITLALI CpG calls on every library: 12.7% on PBAT 1, 3.9% on PBAT 2, 2.8% on WGBS and 0.8% on EM-seq. With them, it also maps 368 and 121 fewer pairs on PBAT 1 and 2.
+- **Cost:** without them, Bismark, which aligns end to end, gets a lower unique-pair rate on WGBS (77.1% against 81.5%), PBAT 1 (43.4% against 45.1%) and PBAT 2 (23.0% against 25.5%). On EM-seq it is higher (72.9% against 72.7%).
+- **Not known:** these data have no truth for the lost calls, so they do not show how many of them were wrong. The CpG level moves by at most 0.03 points, except on PBAT 1 (−0.46).
+- **Optional sensitivity analysis:** the matched arm with the mirrored clips, with the same trimmed FASTQ for all tools (`optional_sensitivity_mirrored_3p` in the manifest).
 
 A read that reaches the fragment end is expected to carry the 5′ bias of the other mate at its 3′ end; a read that stops inside the fragment is not. With `CLIP3 = 0`, the interior 3′ ends show no bias as long as the 5′ one, but mainly a shift at the last base: Trim Galore removes a final `A` of G>A reads as possible adapter. A global 3′ clip also removes these interior bases.
 
@@ -151,24 +157,17 @@ Bismark level at the last base **that is left after trimming**, `CLIP3 = 0` → 
 | Mouse PBAT 1 | R1 CHH 11.9% → 2.4%; R2 CHH 15.2% → 1.9% | R1 CpG 89.8% → 73.2% |
 | Mouse PBAT 2 | R1 CHH 17.8% → 3.6%; R2 CHH 17.6% → 4.2% | R1 CpG 83.5% → 66.7% |
 
-Evidence for the decision, which is still open:
-
-- **For the clips:** Bismark, which aligns end to end, gets more unique pairs on WGBS and both PBAT libraries. The level at the last remaining base also comes closer to the plateau, with the caveat above.
-- **Against them:** on the same pairs, CITLALI loses CpG calls on every library: 12.7% on PBAT 1, 3.9% on PBAT 2, 2.8% on WGBS and 0.8% on EM-seq. It maps no more pairs, and 368 and 121 fewer on PBAT 1 and 2. On EM-seq, Bismark does not gain either.
-- **CpG level:** it moves by at most 0.03 points, except on PBAT 1 (−0.46). These data have no truth for the lost calls, so they do not show how many of them were wrong.
-- The clips stay in the matched arm as provisional values, to be confirmed or dropped before the first evaluation run.
-
 ### Documented arm
 
-In the documented arm, CITLALI reads the raw FASTQ with the same lengths:
+In the documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `--trim-3p` also cuts reads that end inside the fragment, so it stays 0:
 
 | Library | CITLALI options |
 | --- | --- |
-| EpiQC WGBS | `--trim 3,20 --trim-3p 20,3` |
-| EpiQC EM-seq | `--trim 0,3 --trim-3p 3,1` |
-| Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 10,10` |
+| EpiQC WGBS | `--trim 3,20 --trim-3p 0` |
+| EpiQC EM-seq | `--trim 0,3 --trim-3p 0` |
+| Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 0` |
 
-On the raw EM-seq reads, `--trim-3p` relies on the mate overlap to find the fragment end, because most adapters are masked. The other tools read Trim Galore output without `--no_poly_g`, and with `--trim-n` for EM-seq.
+The other tools read Trim Galore output with the matched clips, without `--no_poly_g`, and with `--trim-n` for EM-seq.
 
 Poly-G trimming is a separate on/off comparison within the matched arm. In the documented arm of GSE203292, give Trim Galore `--poly_g` explicitly, because its automatic detection depends on the sample size. On SRR19268564 it stayed off with 20,000 pairs and turned on with 500,000 (320 reads detected). There the output is byte-identical to that of `--poly_g`: both drop 20,258 pairs, against 1,506 with `--no_poly_g`.
 
@@ -323,6 +322,5 @@ In the smoke test, 91.2% of the first 20,000 pairs of GSE48229 were recovered.
 The evaluation code and the calibration (trim lengths and cfDNA insert size) are complete. What remains needs real data:
 
 - Resolve `manual_confirmation`.
-- Confirm or drop the provisional 3′ clips.
 - Check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file.
 - Run every evaluation panel with the frozen commit and report the results, including null and unfavourable ones. None has been started.
