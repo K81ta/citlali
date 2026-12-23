@@ -422,28 +422,17 @@ impl SupportCandidates {
         }
     }
 
-    fn select(self, call: MolecularState) -> Option<SelectedSupport> {
-        let direction = match call {
-            MolecularState::Methylated => EvidenceDirection::Methylated,
-            MolecularState::Unmethylated => EvidenceDirection::Unmethylated,
-            MolecularState::NoCall => return None,
-        };
-        let (_, raw) = self.by_direction[direction as usize]?;
-        Some(SelectedSupport { direction, raw })
+    fn select(self, direction: EvidenceDirection) -> Option<RawObservationKey> {
+        self.by_direction[direction as usize].map(|(_, raw)| raw)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SelectedSupport {
-    direction: EvidenceDirection,
-    raw: RawObservationKey,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum SiteDetails {
     #[default]
     None,
-    Contributors(Vec<(Tile, Site, SelectedSupport)>),
+    // One raw position for each resolved M/U call, in tile/call order.
+    Contributors(Vec<RawObservationKey>),
     Partial(Vec<EvidenceRow>),
 }
 
@@ -491,6 +480,14 @@ impl MolecularState {
             Self::Unmethylated
         } else {
             Self::NoCall
+        }
+    }
+
+    fn support_direction(self, site: Site) -> Option<EvidenceDirection> {
+        match (site.context, self) {
+            (CytosineContext::Unresolved, _) | (_, Self::NoCall) => None,
+            (_, Self::Methylated) => Some(EvidenceDirection::Methylated),
+            (_, Self::Unmethylated) => Some(EvidenceDirection::Unmethylated),
         }
     }
 
@@ -551,6 +548,7 @@ impl MolecularEvidence {
         // correspondences to a single cytosine always belong in the same call.
         weights.sort_unstable_by_key(|&(tile, site, _)| (tile.contig, tile.start, site));
         let mut tiles = Vec::new();
+        let collect_support = !supporters.is_empty();
         let mut contributors = Vec::new();
         for chunk in weights.chunk_by(|a, b| a.0 == b.0) {
             let tile = chunk[0].0;
@@ -560,10 +558,15 @@ impl MolecularEvidence {
                     let weight = rows.iter().map(|&(_, _, weight)| weight).sum();
                     let site = rows[0].1;
                     let call = MolecularState::from_weight(weight);
-                    if let Some(candidates) = supporters.remove(&(tile, site))
-                        && let Some(support) = candidates.select(call)
-                    {
-                        contributors.push((tile, site, support));
+                    if collect_support && let Some(direction) = call.support_direction(site) {
+                        // A positive (negative) sum requires at least one M (U)
+                        // observation. Raw keys were collected for every resolved site.
+                        contributors.push(
+                            supporters
+                                .remove(&(tile, site))
+                                .and_then(|candidates| candidates.select(direction))
+                                .expect("called site has an agreeing observation"),
+                        );
                     }
                     (site, call)
                 })
@@ -1078,16 +1081,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
             pat.push_molecule(window.contig, &evidence.pat_calls(window))?;
         }
         self.metrics.evidence_rows += evidence.complete_rows;
-        for batch in evidence.tiles {
-            #[cfg(feature = "diagnostics")]
-            let batch = TileCalls {
-                group: group_ordinal,
-                ..batch
-            };
-            self.sorter
-                .push(SiteRow::Calls(batch))
-                .map_err(|error| error.to_string())?;
-        }
         match evidence.details {
             SiteDetails::None => {}
             SiteDetails::Partial(rows) => {
@@ -1100,13 +1093,19 @@ impl<'a> MolecularMethylationConsumer<'a> {
             }
             SiteDetails::Contributors(rows) => {
                 if let Some(report) = &mut self.mbias {
-                    // The duplicate representative is already selected. Its
-                    // cycle support counts need no reference-coordinate sort.
-                    for (tile, site, support) in rows {
-                        observe_final_support(report, self.coverage.target, tile, site, &support)?;
-                    }
+                    observe_complete_support(report, self.coverage.target, &evidence.tiles, rows)?;
                 }
             }
+        }
+        for batch in evidence.tiles {
+            #[cfg(feature = "diagnostics")]
+            let batch = TileCalls {
+                group: group_ordinal,
+                ..batch
+            };
+            self.sorter
+                .push(SiteRow::Calls(batch))
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -1270,12 +1269,32 @@ impl<'a> MolecularMethylationConsumer<'a> {
     }
 }
 
+fn observe_complete_support(
+    report: &mut MbiasAccumulator,
+    target: super::CoverageTarget,
+    tiles: &[TileCalls],
+    rows: Vec<RawObservationKey>,
+) -> Result<(), String> {
+    let mut rows = rows.into_iter();
+    for batch in tiles {
+        for &(site, call) in &batch.calls {
+            if let Some(direction) = call.support_direction(site) {
+                let raw = rows.next().expect("called site has a saved supporter");
+                observe_final_support(report, target, batch.tile, site, raw, direction)?;
+            }
+        }
+    }
+    debug_assert!(rows.next().is_none());
+    Ok(())
+}
+
 fn observe_final_support(
     report: &mut MbiasAccumulator,
     target: super::CoverageTarget,
     tile: Tile,
     site: Site,
-    support: &SelectedSupport,
+    raw: RawObservationKey,
+    direction: EvidenceDirection,
 ) -> Result<(), String> {
     let super::CoverageTarget::Sample(sample) = target;
     if sample != crate::input::SampleId::new(tile.sample) {
@@ -1285,13 +1304,7 @@ fn observe_final_support(
         GenomicOrientation::Forward => Conversion::C2T,
         GenomicOrientation::Reverse => Conversion::G2A,
     };
-    report.observe(
-        true,
-        support.raw,
-        site.context,
-        chemistry,
-        support.direction,
-    )
+    report.observe(true, raw, site.context, chemistry, direction)
 }
 
 struct Reducer<'a, 'stats> {
@@ -1401,25 +1414,18 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             std::mem::take(&mut self.attribution),
         );
         self.counts.entry(site).or_default()[call as usize] += 1;
-        if let Some(support) = std::mem::take(&mut self.support).select(call) {
-            self.emit_support(self.tile.expect("the molecule has a tile"), site, support)?;
-        }
-        Ok(())
-    }
-
-    fn emit_support(
-        &mut self,
-        tile: Tile,
-        site: Site,
-        support: SelectedSupport,
-    ) -> Result<(), String> {
-        if let Some((sample, report)) = &mut self.mbias {
+        let candidates = std::mem::take(&mut self.support);
+        if let Some((sample, report)) = &mut self.mbias
+            && let Some(direction) = call.support_direction(site)
+            && let Some(raw) = candidates.select(direction)
+        {
             observe_final_support(
                 report,
                 super::CoverageTarget::Sample(*sample),
-                tile,
+                self.tile.expect("the molecule has a tile"),
                 site,
-                &support,
+                raw,
+                direction,
             )?;
         }
         Ok(())
@@ -1532,17 +1538,81 @@ mod tests {
         let SiteDetails::Contributors(rows) = evidence.details else {
             panic!("missing selected support")
         };
-        assert_eq!(rows.len(), 1);
         assert_eq!(
-            (rows[0].2.direction, rows[0].2.raw),
-            (
-                M,
-                RawObservationKey {
-                    role: R1,
-                    raw_offset: 3
-                }
-            )
+            rows,
+            [RawObservationKey {
+                role: R1,
+                raw_offset: 3
+            }]
         );
+    }
+
+    #[test]
+    fn encoded_support_follows_called_sites_across_tiles() {
+        use crate::input::SampleId;
+        use CytosineContext::{Cg, Chg, Chh, Unresolved};
+        use EvidenceDirection::{Methylated as M, Unmethylated as U};
+        use GenomicOrientation::{Forward, Reverse};
+        use ReadRole::{R1, R2};
+        let mut weights = Vec::new();
+        let mut candidates = BTreeMap::<_, SupportCandidates>::new();
+        let memory = MemoryBudget::new(1 << 20).unwrap();
+        let mut report = MbiasAccumulator::new(&memory);
+        // Unsorted input, two tiles, a no-call and a called but unresolved context.
+        for (start, offset, orientation, context, direction, role, raw_offset, quality) in [
+            (TILE_SIZE, 1, Reverse, Chh, U, R2, 70_000, 40),
+            (0, 3, Forward, Unresolved, M, R1, 2, 40),
+            (0, 1, Forward, Cg, M, R1, 3, 40),
+            (0, 2, Reverse, Chg, U, R2, 1, 2),
+        ] {
+            let tile = Tile {
+                sample: 4,
+                library: 7,
+                contig: 1,
+                start,
+            };
+            let site = Site {
+                offset,
+                orientation,
+                context,
+            };
+            let observations = [Some(RawMethylationEvidence { quality, direction }), None];
+            let raw = RawObservationKey { role, raw_offset };
+            weights.push((tile, site, signed_weight(&observations)));
+            if context != Unresolved {
+                let chemistry = if orientation == Forward {
+                    Conversion::C2T
+                } else {
+                    Conversion::G2A
+                };
+                report
+                    .observe(false, raw, context, chemistry, direction)
+                    .unwrap();
+                candidates
+                    .entry((tile, site))
+                    .or_default()
+                    .observe(&observations, [Some(raw), None]);
+            }
+        }
+        let packed = postcard::to_allocvec(&MolecularEvidence::new(weights, candidates)).unwrap();
+        let evidence: MolecularEvidence = postcard::from_bytes(&packed).unwrap();
+        let SiteDetails::Contributors(rows) = evidence.details else {
+            panic!("missing supporters")
+        };
+        assert_eq!(rows.len(), 2);
+        let target = |id| super::super::CoverageTarget::Sample(SampleId::new(id));
+        observe_complete_support(&mut report, target(5), &evidence.tiles, rows.clone()).unwrap();
+        assert!(report.data.final_support.is_empty());
+        observe_complete_support(&mut report, target(4), &evidence.tiles, rows.clone()).unwrap();
+        // A representative from another library contributes independently.
+        let mut second_library = evidence.tiles;
+        for batch in &mut second_library {
+            batch.tile.library += 1;
+        }
+        observe_complete_support(&mut report, target(4), &second_library, rows).unwrap();
+        assert_eq!(report.data.final_support.len(), 2);
+        assert_eq!(report.data.final_support[&4].r1[0].c2t_m, 2);
+        assert_eq!(report.data.final_support[&70_001].r2[2].g2a_u, 2);
     }
 
     #[test]
