@@ -502,6 +502,17 @@ impl FragmentRecord {
             (ReadRole::R2, self.r2.as_ref()),
         ] {
             let Some(read) = read else { continue };
+            if self.annotations.is_empty() {
+                let length = read.sequence.len().min(read.quality.len()) as u64;
+                for interval in &read.template_intervals {
+                    let end = interval.end.min(length);
+                    let start = interval.start.min(end);
+                    let qualities = &read.quality[start as usize..end as usize];
+                    count += end - start;
+                    quality += qualities.iter().map(|q| u64::from(q - 33)).sum::<u64>();
+                }
+                continue;
+            }
             for raw_offset in read
                 .template_intervals
                 .iter()

@@ -675,6 +675,48 @@ mod tests {
     }
 
     #[test]
+    fn quality_summary_matches_per_base_lookup_across_raw_intervals() {
+        for paired in [false, true] {
+            let mut record = record(
+                ChemistryComparison::C2T,
+                GenomicOrientation::Forward,
+                paired,
+            );
+            record.r1.sequence = b"ACGTAC".to_vec();
+            record.r1.quality = b"!#5I~".to_vec();
+            record.r1.template_intervals = [(1, 3), (4, 4), (4, 7), (8, 9)]
+                .map(|(start, end)| RawInterval { start, end })
+                .to_vec();
+            if let Some(read) = &mut record.r2 {
+                read.quality = b"5I~".to_vec();
+                read.template_intervals[0].end = 3;
+            }
+            for technical in [false, true] {
+                if technical {
+                    record
+                        .annotations
+                        .push(crate::fragment_record::ObservationAnnotation {
+                            role: ReadRole::R1,
+                            raw_start: 2,
+                            raw_end: 3,
+                        });
+                }
+                // Check each raw position independently of the interval-based traversal.
+                let expected = ReadRole::ALL
+                    .into_iter()
+                    .flat_map(|role| {
+                        (0..9).map(move |raw_offset| RawObservationKey { role, raw_offset })
+                    })
+                    .filter_map(|key| record.mapping_observation(key))
+                    .fold((0, 0), |(n, q), obs| {
+                        (n + 1, q + u64::from(obs.quality - 33))
+                    });
+                assert_eq!(record.mapping_quality_summary(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn mapping_quality_includes_primer_and_its_copy() {
         let mut record = copied_primer_record();
         assert_eq!(record.mapping_quality_summary(), (4, 160));
