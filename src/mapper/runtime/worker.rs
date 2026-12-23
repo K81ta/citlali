@@ -320,6 +320,10 @@ fn map_fragment<'a, 'i>(
     let placement =
         if let Some(windows) = candidates {
             let mut mapper = prepare(evidence, windows)?;
+            if separated.is_some() {
+                // The limits of the second search are not known yet.
+                mapper.expect_limit();
+            }
             let mut found = mapper.search()?;
             match separated {
                 Some(open) if !mapper.settled(&found) => {
@@ -330,6 +334,9 @@ fn map_fragment<'a, 'i>(
                         return Err(RuntimeError::Cancelled);
                     };
                     let mut mapper = prepare(open, windows)?;
+                    if overlap.limited() {
+                        mapper.expect_limit();
+                    }
                     found = mapper.search()?;
                     mapper.compete(&mut found, overlap)?;
                     let result = mapper.conclude(found)?;
@@ -423,6 +430,7 @@ mod tests {
     use super::*;
     use crate::fragment::AdapterProfile;
     use crate::mapper::placement::discover_candidate_windows;
+    use crate::mapper::policy::ProductionMappingPolicy;
     use crate::reference::prepare_reference;
     use crate::search::SearchSpace;
 
@@ -489,5 +497,168 @@ mod tests {
             "unexpected error: {:?}",
             result.err()
         );
+    }
+
+    fn random_bases(state: &mut u64, n: usize) -> Vec<u8> {
+        let mut next = || {
+            *state = (*state)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b"ACGT"[(*state >> 33) as usize % 4]
+        };
+        (0..n).map(|_| next()).collect()
+    }
+
+    fn complement(base: u8) -> u8 {
+        b"TGCA"[b"ACGT".iter().position(|&b| b == base).unwrap()]
+    }
+
+    /// Map a pair on a reference with a second copy that differs at the given
+    /// positions of R1. `limited` tells which of the searches of the overlap
+    /// and of the separated mates reports that it left something unexamined.
+    /// Returns the margin of the competitor, the number of solved ones, and
+    /// the MAPQ.
+    fn map_near_copy(
+        [locus, r1, r2]: [&[u8]; 3],
+        differences: &[(usize, u8)],
+        limited: [bool; 2],
+        separate: bool,
+    ) -> (i128, u64, u8) {
+        let mut state = 5;
+        let mut copy = locus.to_vec();
+        let mut quality = vec![b'I'; r1.len()];
+        for &(at, phred) in differences {
+            copy[at] = complement(copy[at]);
+            quality[at] = b'!' + phred;
+        }
+        // Domains are dropped only if there are at least three.
+        let mut distant = copy.clone();
+        for at in [12, 30, 48] {
+            distant[at] = complement(distant[at]);
+        }
+        let mut bases = random_bases(&mut state, 1500);
+        for copy in [locus, &copy, &distant] {
+            bases.extend(copy);
+            bases.extend(random_bases(&mut state, 1500));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("ref.fa"), [b">chr1\n", &bases[..], b"\n"].concat()).unwrap();
+        let record = |bases: &[u8], quality: &[u8]| {
+            [b"@fragment\n", bases, b"\n+\n", quality, b"\n"].concat()
+        };
+        std::fs::write(path("1.fq"), record(r1, &quality)).unwrap();
+        std::fs::write(path("2.fq"), record(r2, &vec![b'I'; r2.len()])).unwrap();
+        prepare_reference(&path("ref.fa"), &path("ref")).unwrap();
+        let reference = CanonicalReference::open(&path("ref")).unwrap();
+        let index =
+            SearchIndex::open(&path("ref"), SearchSpace::Dna, reference.reference_id()).unwrap();
+        let context = MapperRunContext {
+            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            mode: AnalysisMode::Dna,
+            reference: &reference,
+            index: std::slice::from_ref(&index),
+        };
+        let source = InputSource::paired(1, path("1.fq"), path("2.fq"));
+        let batch = InputReader::new(vec![source], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let open = interpretation.without_direct_overlap().unwrap();
+        let memory = MemoryBudget::new(64 << 20).unwrap();
+        let discover = |evidence: FragmentEvidenceView<'_, '_>, limited: bool| {
+            let (index, mode) = (context.index, context.mode);
+            let mut windows =
+                discover_candidate_windows(evidence, &reference, index, mode, &memory, 0).unwrap();
+            assert!(!windows.diagnostics.limited());
+            windows.diagnostics.anchor_budget_reached = limited;
+            windows
+        };
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let mut config = super::super::tests::config(memory.limit_bytes());
+        config.score_policy =
+            ProductionMappingPolicy::for_reference(context.mode, bases.len() as u64).score;
+        let searched_apart = std::cell::Cell::new(false);
+        let mapped = map_fragment(
+            evidence,
+            Some(discover(evidence, limited[0])),
+            Some(FragmentEvidenceView::new(raw, &open)),
+            |evidence| {
+                searched_apart.set(true);
+                Ok(Some(discover(evidence, limited[1])))
+            },
+            context,
+            config,
+            &mut FinalizerScratch::new(),
+            &memory,
+            0,
+        )
+        .unwrap();
+        assert_eq!(searched_apart.get(), separate);
+        let record = mapped.record.as_record();
+        assert_eq!(record.physical.fragment_length.is_none(), separate);
+        let [source] = record.component_confidence.as_slice() else {
+            panic!("one source expected");
+        };
+        let evidence = source.evidence.placement;
+        let second = evidence.best_competitor_score.unwrap();
+        (
+            crate::mapper::mapq::margin_phred(evidence.best_score, second),
+            evidence.observed_competitors,
+            evidence.mapq(record.search, record.equal_best_distinct_identity),
+        )
+    }
+
+    fn reverse_complement(bases: &[u8]) -> Vec<u8> {
+        bases.iter().rev().map(|&b| complement(b)).collect()
+    }
+
+    /// Qualities at the differences that put the other copy so many Phred
+    /// behind.
+    const MARGINS: [(i128, [(usize, u8); 4]); 3] = [
+        (60, [(20, 40), (40, 40), (55, 13), (62, 0)]),
+        (69, [(20, 40), (40, 40), (55, 40), (62, 3)]),
+        (70, [(20, 40), (40, 40), (55, 16), (62, 4)]),
+    ];
+
+    #[test]
+    fn a_limit_of_either_search_counts_for_both() {
+        // A repeat at both inner ends looks like an overlap of the mates.
+        let mut state = 7;
+        let [left, repeat, middle, right] = [70, 40, 60, 70].map(|n| random_bases(&mut state, n));
+        let locus = [&left[..], &repeat, &middle, &repeat, &right].concat();
+        let r2 = reverse_complement(&locus[locus.len() - 110..]);
+        let solved = MARGINS.map(|(margin, differences)| {
+            let map =
+                |limited| map_near_copy([&locus, &locus[..110], &r2], &differences, limited, true);
+            let expected = map([true, true]);
+            assert_eq!((expected.0, i128::from(expected.2)), (margin, margin - 10));
+            assert_eq!(map([true, false]), expected, "margin {margin}");
+            assert_eq!(map([false, true]), expected, "margin {margin}");
+            expected.1
+        });
+        // The copy is solved up to 69 Phred, and dropped from 70.
+        assert_eq!(solved[0], solved[1]);
+        assert!(solved[1] > solved[2]);
+    }
+
+    #[test]
+    fn an_overlap_allows_for_the_limits_of_a_later_search() {
+        let mut state = 7;
+        let locus = random_bases(&mut state, 180);
+        let r2 = reverse_complement(&locus[70..]);
+        for (margin, differences) in MARGINS {
+            let (found, solved, mapq) = map_near_copy(
+                [&locus, &locus[..110], &r2],
+                &differences,
+                [false; 2],
+                false,
+            );
+            assert_eq!((found, mapq), (margin, 60));
+            assert_eq!(solved, u64::from(margin < 70), "margin {margin}");
+        }
     }
 }

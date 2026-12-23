@@ -1,6 +1,7 @@
 use super::*;
 use crate::fragment::{AdapterProfile, FragmentInterpreter};
 use crate::input::{InputReader, InputSource};
+use crate::mapper::mapq::{margin_phred, negligible};
 use crate::mapper::policy::ProductionMappingPolicy;
 use std::cell::Cell;
 
@@ -22,26 +23,39 @@ impl Random {
 }
 
 /// All paths through two tiny mates. `through` and `ending` keep the best
-/// score of the paths that use each line, and of those that end on it.
+/// score of the paths that use each line, and of those that end on it, and
+/// `rows` that of the paths that use a line at an observation.
 struct Paths<'a> {
     halves: &'a [Half<'a>; 2],
     joins: &'a [Join],
     through: Vec<Score>,
     ending: Vec<Score>,
+    rows: [Vec<Score>; 2],
 }
 impl Paths<'_> {
-    fn extend(&mut self, mate: usize, line: usize, q: usize, score: Score, used: &mut Vec<usize>) {
+    fn extend(
+        &mut self,
+        mate: usize,
+        line: usize,
+        q: usize,
+        score: Score,
+        used: &mut Vec<[usize; 3]>,
+    ) {
         let half = &self.halves[mate];
         let n = half.length;
         let score = score + half.emissions[q * half.lines + line];
         let clipped = score - half.clip(n - 1 - q);
         let base = mate * self.halves[0].lines;
-        used.push(base + line);
+        used.push([mate, q, line]);
         let unread = if mate == 0 { half.clip } else { 0 };
         let total = clipped - unread;
         self.ending[base + line] = self.ending[base + line].max(total);
-        for &line in used.iter() {
-            self.through[line] = self.through[line].max(total);
+        for &[mate, q, line] in used.iter() {
+            let lines = self.halves[0].lines;
+            let through = &mut self.through[mate * lines + line];
+            *through = (*through).max(total);
+            let cell = &mut self.rows[mate][q * lines + line];
+            *cell = (*cell).max(total);
         }
         if q + 1 < n {
             self.extend(mate, line, q + 1, score, used);
@@ -128,6 +142,7 @@ fn line_values_match_the_best_of_all_paths() {
             joins: &joins,
             through: vec![OUTSIDE; 2 * lines],
             ending: vec![OUTSIDE; 2 * lines],
+            rows: [(); 2].map(|_| vec![OUTSIDE; n * lines]),
         };
         for (mate, half) in halves.iter().enumerate() {
             for (q, line) in (0..n).flat_map(|q| (0..lines).map(move |line| (q, line))) {
@@ -139,9 +154,14 @@ fn line_values_match_the_best_of_all_paths() {
             scores.into_iter().map(|s| i64::from(s) << SHIFT).collect()
         };
         let (through, ending) = (wide(paths.through), wide(paths.ending));
+        // The rows of the estimate run from the last observation backward.
+        let backward =
+            |rows: Vec<Score>| -> Vec<_> { rows.rchunks(lines).flatten().copied().collect() };
+        let rows = paths.rows.map(backward);
         let estimate = Estimate::new(halves, joins);
         let actual = super::through(&estimate.halves, &estimate.forward, &estimate.joins);
-        assert_eq!(actual, through);
+        assert_eq!(actual.lines, through);
+        assert_eq!(actual.rows, rows);
         assert_eq!(estimate.ending, ending);
     }
 }
@@ -191,12 +211,11 @@ fn add_nearby_indels(random: &mut Random, bases: &mut Vec<u8>) {
     }
 }
 
-/// Search every case with and without pruning. `check` takes the results and
-/// the number of lines that were dropped.
-fn compare(
+/// Give `check` a mapper of each case for any memory budget.
+fn each_case(
     reference: &[u8],
     cases: Vec<Case>,
-    mut check: impl FnMut(usize, [MappingResult; 2], usize),
+    mut check: impl for<'a> FnMut(usize, &dyn Fn(&MemoryBudget) -> Mapper<'a>),
 ) {
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("reference.fa");
@@ -206,7 +225,7 @@ fn compare(
     let reference = CanonicalReference::open(&artifact).unwrap();
     let indexes = crate::search::SearchSpace::ALL
         .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap());
-    let memory = MemoryBudget::new(256 << 20).unwrap();
+    let discovery = MemoryBudget::new(256 << 20).unwrap();
     for (index, Case { mode, reads }) in cases.into_iter().enumerate() {
         let paths: Vec<_> = (reads.iter().enumerate())
             .map(|(i, bases)| {
@@ -231,31 +250,46 @@ fn compare(
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let bases = reference.contigs().iter().map(|c| c.base_length).sum();
         let policy = ProductionMappingPolicy::for_reference(mode, bases);
-        let map = |disabled| {
-            DISABLED.set(disabled);
+        check(index, &|memory| {
             let windows =
-                discover_candidate_windows(evidence, &reference, &indexes, mode, &memory, 0)
+                discover_candidate_windows(evidence, &reference, &indexes, mode, &discovery, 0)
                     .unwrap();
             let floor = policy.validity_floor.score();
-            let mut mapper = Mapper::new(
+            Mapper::new(
                 windows,
                 evidence,
                 &reference,
                 policy.score,
                 floor,
-                &memory,
+                memory,
                 0,
             )
-            .unwrap();
+            .unwrap()
+        });
+    }
+}
+
+/// Search every case with and without pruning. `check` takes the results and
+/// the number of domains that were dropped.
+fn compare(
+    reference: &[u8],
+    cases: Vec<Case>,
+    mut check: impl FnMut(usize, [MappingResult; 2], usize),
+) {
+    let memory = MemoryBudget::new(256 << 20).unwrap();
+    each_case(reference, cases, |index, mapper| {
+        let map = |disabled| {
+            DISABLED.set(disabled);
+            let mut mapper = mapper(&memory);
             let found = mapper.search().unwrap();
-            let unsolved = found.unsolved.len();
-            (mapper.conclude(found).unwrap(), unsolved)
+            let dropped = found.unsolved.endings.len();
+            (mapper.conclude(found).unwrap(), dropped)
         };
-        let (full, unsolved) = map(true);
-        assert_eq!(unsolved, 0);
+        let (full, dropped) = map(true);
+        assert_eq!(dropped, 0);
         let (pruned, dropped) = map(false);
         check(index, [full, pruned], dropped);
-    }
+    });
 }
 
 fn mapq(result: &MappingResult, mut evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
@@ -330,7 +364,7 @@ fn pruning_keeps_the_placement_and_its_confidence() {
         // A competitor that decides anything has its exact score.
         let close = |e: crate::mapper::mapq::MapqEvidence| {
             e.best_competitor_score
-                .filter(|&score| !search.negligible(margin_phred(e.best_score, score)))
+                .filter(|&score| !negligible(margin_phred(e.best_score, score), search.limited()))
         };
         assert_eq!(close(evidence), close(other), "case {case}");
         assert_eq!(mapq(&full, evidence), mapq(&pruned, other), "case {case}");
@@ -375,6 +409,108 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
         // Only the pruned search has no solved competitor.
         assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
         assert_eq!(pruned.mapq_evidence.unwrap().observed_competitors, 0);
+    });
+}
+
+#[test]
+fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
+    // The read joins two elements, and the first has distant copies. The best
+    // path that ends on such a copy keeps the first element and takes only a
+    // few bases at the end of the read from the copy.
+    let mut random = Random(21);
+    let read = random.bases(130);
+    let mut reference = random.bases(300);
+    let mut elements = vec![(0..70, 1000), (70..130, 1000)];
+    elements.extend(vec![(0..70, 6); 40]);
+    for (range, rate) in elements {
+        reference.extend(mutate(&mut random, &read[range], rate));
+        reference.extend(random.bases(200));
+    }
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: vec![read],
+    };
+    compare(&reference, vec![case], |_, [full, pruned], dropped| {
+        assert!(dropped > 0);
+        assert_eq!(full.best, pruned.best);
+        let first = [&full, &pruned].map(|result| {
+            assert_eq!(result.component_confidence.len(), 2);
+            let evidence = result.component_confidence[0].evidence.placement;
+            margin_phred(evidence.best_score, evidence.best_competitor_score.unwrap())
+        });
+        assert_eq!(first, [65, 65]);
+    });
+}
+
+#[test]
+fn dropped_domains_do_not_displace_a_solved_competitor() {
+    let (reference, case) = distant_copies(3, 1);
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut found = mapper(&memory).search().unwrap();
+        let solved = found.ranked.len();
+        assert!(solved > 1);
+        let best = found.ranked[0].score;
+        found.unsolved.endings = vec![best - 1; 2 * SearchPolicy::witnesses()];
+        found.rank();
+        assert_eq!(found.ranked.len(), solved);
+        // They still count when another relation could be searched.
+        assert_eq!(found.least(), Some(best - 1));
+    });
+}
+
+/// A read of an element with `copies` distant copies.
+fn distant_copies(seed: u64, copies: usize) -> (Vec<u8>, Case) {
+    let mut random = Random(seed);
+    let element = random.bases(120);
+    let mut reference = random.bases(300);
+    for copy in 0..=copies {
+        let rate = if copy == 0 { 1000 } else { 12 };
+        reference.extend(mutate(&mut random, &element, rate));
+        reference.extend(random.bases(300));
+    }
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: vec![reference[300..420].to_vec()],
+    };
+    (reference, case)
+}
+
+#[test]
+fn only_a_search_that_can_drop_domains_reserves_room_for_it() {
+    for (seed, copies, domains) in [(2, 0, 1), (3, 1, 2), (3, 2, 3)] {
+        let (reference, case) = distant_copies(seed, copies);
+        each_case(&reference, vec![case], |_, mapper| {
+            let peak = |disabled, bytes| {
+                DISABLED.set(disabled);
+                let memory = MemoryBudget::new(bytes).unwrap();
+                let found = mapper(&memory).search().ok()?;
+                assert_eq!(found.diagnostics.genomic_candidates, domains);
+                Some(memory.snapshot().peak_bytes)
+            };
+            // The smallest budget that is enough if no domain is ever dropped.
+            let needed = peak(true, 256 << 20).unwrap();
+            assert!(peak(true, needed - 1).is_none());
+            assert_eq!(peak(false, needed).is_some(), domains < 3);
+        });
+    }
+}
+
+#[test]
+fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
+    let (reference, case) = distant_copies(3, 4);
+    each_case(&reference, vec![case], |_, mapper| {
+        DISABLED.set(false);
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = mapper(&memory);
+        let found = mapper.search().unwrap();
+        let found = mapper.question(found).unwrap().found;
+        assert!(found.unsolved.bytes() > 0);
+        let components: usize = found.ranked.iter().map(|w| w.components.capacity()).sum();
+        let used = found.ranked.capacity() * size_of::<Ranked>()
+            + components * size_of::<Component>()
+            + found.unsolved.bytes();
+        assert!(found._memory.accounted_bytes >= used);
     });
 }
 

@@ -1,7 +1,7 @@
 //! Finite candidate comparison and fragment-wide physical placement.
 use crate::fragment::FragmentEvidenceView;
 use crate::input::ReadRole;
-use crate::mapper::align::ComparisonPolicy;
+use crate::mapper::align::{ComparisonPolicy, UNREACHABLE};
 use crate::mapper::error::MapperError;
 use crate::mapper::evidence::EvidenceAtom;
 #[cfg(test)]
@@ -108,49 +108,62 @@ impl Component {
 pub(crate) struct Witnesses {
     ranked: Vec<Ranked>,
     diagnostics: crate::mapper::mapq::SearchDiagnostics,
-    /// Competitors that hold a place among the witnesses without a solution.
-    unsolved: Vec<Unsolved>,
+    unsolved: Unsolved,
     _memory: MemoryAccount,
 }
 
-/// Position of an observation along the molecule, whatever the length of the
-/// overlap: R1 forward, then what only R2 covers backward.
-type MoleculeOrder = (bool, isize);
-
-/// A competitor too weak to be solved. Its exact score does not matter for
-/// the MAPQ, but its existence does.
-#[derive(Clone, Copy)]
+/// Competitors on domains too weak to be solved. Their exact scores do not
+/// matter for the MAPQ, but their existence does.
+#[derive(Default)]
 struct Unsolved {
-    score: i64,
-    /// The first observation it explains. It can keep the sources before.
-    first: MoleculeOrder,
+    /// Score of the best one that ends on each domain.
+    endings: Vec<i64>,
+    /// Score of the best one that explains each raw observation by such a
+    /// domain. It can share its other sources with the selected placement. Not
+    /// truncated, so that every source finds its best competitor.
+    explaining: Vec<i64>,
 }
 
-impl Witnesses {
-    /// Rank all competitors for the places that a solved one can take.
-    fn rank(&mut self) {
-        rank_witnesses(&mut self.ranked);
-        self.unsolved
-            .sort_unstable_by_key(|u| (std::cmp::Reverse(u.score), u.first));
-        self.unsolved.truncate(SearchPolicy::witnesses());
-        while self.ranked.len() + self.unsolved.len() > SearchPolicy::witnesses() {
-            let weakest = self.ranked.last().map(|w| w.score);
-            if self.unsolved.last().map(|u| u.score) < weakest {
-                self.unsolved.pop();
-            } else {
-                self.ranked.pop();
+impl Unsolved {
+    fn bytes(&self) -> usize {
+        (self.endings.capacity() + self.explaining.capacity()) * size_of::<i64>()
+    }
+
+    /// Add those of another relation, whose scores lack `support`.
+    fn absorb(&mut self, other: Self, support: i64) {
+        self.endings.reserve_exact(other.endings.len());
+        self.endings
+            .extend(other.endings.iter().map(|score| score + support));
+        if self.explaining.is_empty() {
+            self.explaining = vec![UNREACHABLE; other.explaining.len()];
+        }
+        for (mine, theirs) in self.explaining.iter_mut().zip(other.explaining) {
+            if theirs > UNREACHABLE {
+                *mine = (*mine).max(theirs + support);
             }
         }
     }
+}
 
-    /// Score below which no competitor finds a place.
+impl Witnesses {
+    /// Dropped competitors never displace a solved one, which can be the only
+    /// competitor of an earlier source.
+    fn rank(&mut self) {
+        rank_witnesses(&mut self.ranked);
+        let endings = &mut self.unsolved.endings;
+        endings.sort_unstable_by_key(|&score| std::cmp::Reverse(score));
+        endings.truncate(SearchPolicy::witnesses());
+    }
+
+    /// Score below which another relation adds nothing to the best witnesses,
+    /// counting those that were not solved.
     fn least(&self) -> Option<i64> {
-        if self.ranked.len() + self.unsolved.len() < SearchPolicy::witnesses() {
-            return None;
-        }
-        let ranked = self.ranked.last().map(|w| w.score);
-        let unsolved = self.unsolved.last().map(|u| u.score);
-        ranked.into_iter().chain(unsolved).min()
+        let ranked = self.ranked.iter().map(|w| w.score);
+        let mut scores: Vec<_> = ranked
+            .chain(self.unsolved.endings.iter().copied())
+            .collect();
+        scores.sort_unstable_by_key(|&score| std::cmp::Reverse(score));
+        scores.get(SearchPolicy::witnesses() - 1).copied()
     }
 }
 
@@ -170,7 +183,15 @@ pub(crate) struct Mapper<'a> {
     memory: MemoryAccount,
     windows: CandidateWindows,
     incumbent: Option<Incumbent>,
+    /// Whether the search is limited, or may be compared with one that is.
+    limited: bool,
 }
+impl Incumbent {
+    pub(crate) fn limited(&self) -> bool {
+        self.found.diagnostics.limited()
+    }
+}
+
 impl<'a> Mapper<'a> {
     pub(crate) fn new(
         windows: CandidateWindows,
@@ -186,6 +207,7 @@ impl<'a> Mapper<'a> {
             evidence.template_observation_count(),
         ))?;
         Ok(Self {
+            limited: windows.diagnostics.limited(),
             reference,
             policy,
             floor,
@@ -200,6 +222,18 @@ impl<'a> Mapper<'a> {
     pub(crate) fn map(&mut self) -> Result<MappingResult, MapperError> {
         let found = self.search()?;
         self.conclude(found)
+    }
+
+    /// Allow for the limits of another search of the same reads. The final
+    /// MAPQ can depend on them.
+    pub(crate) fn expect_limit(&mut self) {
+        self.limited = true;
+    }
+
+    /// Whether the exact score of a competitor no longer changes the MAPQ.
+    fn negligible(&self, best: i64, competing: i64) -> bool {
+        let margin = crate::mapper::mapq::margin_phred(best, competing);
+        crate::mapper::mapq::negligible(margin, self.limited)
     }
 
     /// Whether a complete, ungapped and well separated single source leaves
@@ -254,9 +288,12 @@ impl<'a> Mapper<'a> {
             witness.components.shrink_to_fit();
         }
         found.ranked.shrink_to_fit();
+        found.unsolved.endings.shrink_to_fit();
         let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
         found._memory.ensure(
-            found.ranked.len() * size_of::<Ranked>() + components * size_of::<Component>(),
+            found.ranked.len() * size_of::<Ranked>()
+                + components * size_of::<Component>()
+                + found.unsolved.bytes(),
         )?;
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
@@ -272,9 +309,12 @@ impl<'a> Mapper<'a> {
         found: &mut Witnesses,
         mut incumbent: Incumbent,
     ) -> Result<(), MapperError> {
-        found._memory.ensure(self.witness_bytes())?;
+        let unsolved = std::mem::take(&mut incumbent.found.unsolved);
+        found
+            ._memory
+            .ensure(self.witness_bytes() + Self::joined_bytes(&found.unsolved, &unsolved))?;
         found.ranked.append(&mut incumbent.found.ranked);
-        found.unsolved.append(&mut incumbent.found.unsolved);
+        found.unsolved.absorb(unsolved, 0);
         found.rank();
         found.diagnostics.absorb(incumbent.found.diagnostics);
         self.windows.adopt_seeds(&incumbent.windows);
@@ -294,16 +334,19 @@ impl<'a> Mapper<'a> {
     /// Room for the retained witnesses and as many new ones.
     fn witness_bytes(&self) -> usize {
         2 * SearchPolicy::witnesses()
-            * (self.profiles.len() * size_of::<Component>()
-                + size_of::<Ranked>()
-                + size_of::<Unsolved>())
+            * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
+    }
+
+    /// Room to join two sets of competitors that were left out.
+    fn joined_bytes(a: &Unsolved, b: &Unsolved) -> usize {
+        2 * (a.bytes() + b.bytes())
     }
 
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
         let mut found = Witnesses {
             ranked: Vec::new(),
             diagnostics: self.windows.diagnostics,
-            unsolved: Vec::new(),
+            unsolved: Unsolved::default(),
             _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
         };
         if self.profiles.maximum <= i128::from(self.floor) {
@@ -364,10 +407,12 @@ impl<'a> Mapper<'a> {
                     p.score += support;
                     p
                 }));
-                found.unsolved.extend(unsolved.into_iter().map(|mut u| {
-                    u.score += support;
-                    u
-                }));
+                found._memory.ensure(
+                    self.witness_bytes()
+                        + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>()
+                        + Self::joined_bytes(&found.unsolved, &unsolved),
+                )?;
+                found.unsolved.absorb(unsolved, support);
             }
             found.rank();
         }
@@ -397,12 +442,14 @@ impl<'a> Mapper<'a> {
         let second = candidates
             .get(1)
             .map(|c| c.score)
-            .max(unsolved.first().map(|u| u.score));
+            .max(unsolved.endings.first().copied());
         let tied = second == Some(selected.score);
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);
         witness_memory.ensure(
-            self.witness_bytes() + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
+            self.witness_bytes()
+                + unsolved.bytes()
+                + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
         result.equal_best_distinct_identity = tied;
         let key = selected.relation;
@@ -499,11 +546,14 @@ impl<'a> Mapper<'a> {
         result.component_confidence =
             self.component_confidence(&candidates, &relation, &groups, result.search);
         for (group, source) in groups.iter().zip(&mut result.component_confidence) {
-            let last = selected.components[group.end - 1].end - 1;
-            let last = self.profiles.molecule_order(&relation, last);
-            if let Some(competitor) = unsolved.iter().find(|u| u.first <= last) {
-                let evidence = &mut source.evidence.placement;
-                evidence.bound_competitor(competitor.score);
+            let competitor = (selected.components[group.clone()].iter())
+                .flat_map(|c| c.first..c.end)
+                .flat_map(|q| self.profiles.raw_indices(&relation, q))
+                .filter_map(|raw| unsolved.explaining.get(raw).copied())
+                .max()
+                .filter(|&score| score > UNREACHABLE);
+            if let Some(score) = competitor {
+                source.evidence.placement.bound_competitor(score);
             }
         }
         result.state_dependent =

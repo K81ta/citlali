@@ -15,6 +15,20 @@ pub(crate) fn margin_phred(best: i64, competing: i64) -> i128 {
     ((i128::from(best) - i128::from(competing)) * 4343) / (1000_i128 << 32)
 }
 
+fn allowance(limited: bool) -> i128 {
+    if limited {
+        LIMITED_SEARCH_PENALTY
+    } else {
+        0
+    }
+}
+
+/// Whether a competitor is so far behind, in Phred units, that its exact
+/// score no longer changes the MAPQ.
+pub(crate) fn negligible(margin: i128, limited: bool) -> bool {
+    margin - allowance(limited) >= i128::from(MAX_MAPQ)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchDiagnostics {
     pub seed_occurrences: u64,
@@ -32,23 +46,13 @@ impl SearchDiagnostics {
     }
 
     fn allowance(&self) -> i128 {
-        if self.limited() {
-            LIMITED_SEARCH_PENALTY
-        } else {
-            0
-        }
+        allowance(self.limited())
     }
 
     /// Whether a competitor is far enough behind, in Phred units, to accept
     /// the correspondences of the selected placement.
     pub(crate) fn sufficient(&self, margin: i128) -> bool {
         margin - self.allowance() >= i128::from(MIN_CORRESPONDENCE_QUALITY)
-    }
-
-    /// Whether a competitor is so far behind, in Phred units, that its exact
-    /// score no longer changes the MAPQ.
-    pub(crate) fn negligible(&self, margin: i128) -> bool {
-        margin - self.allowance() >= i128::from(MAX_MAPQ)
     }
 
     /// Add the search of the same reads under another physical relation.
@@ -181,6 +185,15 @@ mod tests {
         for (search, accepted) in [(search, 20), (repeat_search, 30)] {
             assert!(!search.sufficient(accepted - 1));
             assert!(search.sufficient(accepted));
+        }
+        for (margin, unlimited, limited) in [
+            (59, false, false),
+            (60, true, false),
+            (69, true, false),
+            (70, true, true),
+        ] {
+            assert_eq!(negligible(margin, false), unlimited);
+            assert_eq!(negligible(margin, true), limited);
         }
     }
 

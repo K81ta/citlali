@@ -2,7 +2,6 @@
 //! of a path through each line follows from two passes without traceback.
 use super::*;
 use crate::mapper::align::MethConversion;
-use crate::mapper::mapq::SearchDiagnostics;
 
 /// Scores in units of 2^-16 nats. Narrow integers let the rows vectorize.
 type Score = i32;
@@ -13,13 +12,22 @@ const MAX_LENGTH: usize = 1 << 12;
 /// The exact lattice handles a few domains as fast as it would drop them.
 const MIN_DOMAINS: usize = 3;
 
+/// Whether the domains are compared by their estimates first.
+fn applies(domains: usize, n: usize) -> bool {
+    #[cfg(test)]
+    if tests::DISABLED.get() {
+        return false;
+    }
+    domains >= MIN_DOMAINS && n <= MAX_LENGTH
+}
+
 /// Includes the lattice of the domains that are left.
-pub(super) fn workspace_bytes(lines: usize, edges: usize, n: usize) -> usize {
-    if n > MAX_LENGTH {
+pub(super) fn workspace_bytes(domains: usize, lines: usize, edges: usize, n: usize) -> usize {
+    if !applies(domains, n) {
         return 0;
     }
     // Emissions and a forward pass, both also for either state, a backward
-    // pass, and its exits.
+    // pass, which then holds the values of each observation, and its exits.
     6 * lines * n * size_of::<Score>()
         + 6 * n * size_of::<Score>()
         + edges * (size_of::<Edge>() + 2 * size_of::<Step>())
@@ -27,9 +35,8 @@ pub(super) fn workspace_bytes(lines: usize, edges: usize, n: usize) -> usize {
         + lines
             * (2 * size_of::<Line>()
                 + 2 * size_of::<Score>()
-                + size_of::<Unsolved>()
-                + 2 * size_of::<i64>()
-                + size_of::<usize>()
+                + 3 * size_of::<i64>()
+                + size_of::<std::ops::Range<usize>>()
                 + size_of::<isize>()
                 + size_of::<Vec<isize>>())
 }
@@ -80,7 +87,8 @@ fn other_state(conversions: &[MethConversion], orientation: GenomicOrientation) 
 pub(super) struct Pruned {
     /// The dropped domains have none.
     pub diagonals: Vec<Vec<isize>>,
-    lines: Vec<usize>,
+    /// The lines of each dropped domain.
+    dropped: Vec<std::ops::Range<usize>>,
 }
 
 struct Step {
@@ -107,8 +115,6 @@ struct Half<'a> {
 /// direction of a pass.
 struct Pass {
     rows: Vec<Score>,
-    /// Best score before a source that does not join the other mate.
-    starts: Vec<Score>,
     maxima: Vec<Score>,
 }
 
@@ -143,7 +149,6 @@ impl Half<'_> {
         let (n, width) = (self.length, self.lines);
         let first = entry.map_or(0, |entry| entry.start);
         let mut rows = vec![0; n * width];
-        let mut starts = Vec::with_capacity(n);
         let mut maxima = Vec::with_capacity(n);
         let mut peak = OUTSIDE;
         let mut inserts = vec![OUTSIDE; self.periods.len()];
@@ -165,7 +170,6 @@ impl Half<'_> {
                 *best = (*best).max(maxima[k - 2 * length - 1] + reward(before));
                 start = start.max(*best + reward(after) - narrow(period.open) - self.restart);
             }
-            starts.push(start);
             let (done, rest) = rows.split_at_mut(k * width);
             let row = &mut rest[..width];
             if k == 0 {
@@ -207,11 +211,7 @@ impl Half<'_> {
             peak = peak.max(best);
             maxima.push(best);
         }
-        Pass {
-            rows,
-            starts,
-            maxima,
-        }
+        Pass { rows, maxima }
     }
 
     /// How the other mate can continue the paths of a pass.
@@ -239,31 +239,14 @@ impl Half<'_> {
             length: n,
         })
     }
+}
 
-    /// The first observation on the line that the best path ends on.
-    fn first_use(&self, pass: &Pass, mut line: usize) -> usize {
-        let at = |k: usize, line: usize| pass.rows[k * self.lines + line];
-        let mut k = (0..self.length)
-            .max_by_key(|&k| at(k, line) - self.clip(self.length - 1 - k))
-            .expect("a nonempty mate");
-        while k > 0 {
-            let before = at(k, line) - self.emissions[k * self.lines + line];
-            if before == pass.starts[k] {
-                break;
-            }
-            if at(k - 1, line) == before {
-                k -= 1;
-                continue;
-            }
-            let step = self.steps.iter().find(|s| {
-                s.to == line && s.advance <= k && at(k - s.advance, s.from) - s.cost == before
-            });
-            let Some(step) = step else { break };
-            k -= step.advance;
-            line = step.from;
-        }
-        self.first + k
-    }
+/// Best scores of the complete paths through the lines.
+#[derive(Default)]
+struct Through {
+    lines: Vec<i64>,
+    /// The same by observation, for each mate and from its last one backward.
+    rows: [Vec<Score>; 2],
 }
 
 /// What the light passes know about the lines of a lattice.
@@ -272,7 +255,7 @@ pub(super) struct Estimate<'a> {
     /// read as methylated matches either state here. If the CpGs of the source
     /// had been read as unmethylated, the source would keep its score, but a
     /// copy with TpG would gain. No copy that then comes close may be dropped.
-    through: Vec<i64>,
+    through: Through,
     /// Score of the best path that ends on the line, as the read is.
     ending: Vec<i64>,
     pub best: i64,
@@ -290,26 +273,27 @@ fn forward(halves: &[Half<'_>; 2], joins: &[Join]) -> [Pass; 2] {
     [first, second]
 }
 
-/// Best score of the complete paths through each line.
-fn through(halves: &[Half<'_>; 2], forward: &[Pass; 2], joins: &[Join]) -> Vec<i64> {
+fn through(halves: &[Half<'_>; 2], forward: &[Pass; 2], joins: &[Join]) -> Through {
     let [left, right] = halves;
     let last = right.pass(true, None, &[]);
     let first = left.pass(true, right.leave(&last, joins).as_ref(), joins);
-    let mut through = Vec::new();
-    for ((half, forward), backward) in halves.iter().zip(forward).zip([first, last]) {
+    let mut rows = [first.rows, last.rows];
+    let mut lines = Vec::new();
+    for ((half, forward), rows) in halves.iter().zip(forward).zip(&mut rows) {
         let width = half.lines;
         let mut total = vec![OUTSIDE; width];
         for k in 0..half.length {
             let row = &forward.rows[k * width..][..width];
-            let rest = &backward.rows[(half.length - 1 - k) * width..][..width];
+            let rest = &mut rows[(half.length - 1 - k) * width..][..width];
             let emissions = &half.emissions[k * width..][..width];
             for i in 0..width {
-                total[i] = total[i].max(row[i] - emissions[i] + rest[i]);
+                rest[i] += row[i] - emissions[i];
+                total[i] = total[i].max(rest[i]);
             }
         }
-        through.extend(total.into_iter().map(widen));
+        lines.extend(total.into_iter().map(widen));
     }
-    through
+    Through { lines, rows }
 }
 
 /// Best score of the complete paths that end on each line.
@@ -339,7 +323,7 @@ impl<'a> Estimate<'a> {
         let forward = forward(&halves, &joins);
         let ending = ending(&halves, &forward);
         Self {
-            through: Vec::new(),
+            through: Through::default(),
             best: ending.iter().copied().max().unwrap_or(UNREACHABLE),
             ending,
             conversions: Vec::new(),
@@ -413,14 +397,10 @@ impl Lattice<'_> {
         max_mate_gap: u64,
         periods: &'a [periodic::Period],
     ) -> Option<Estimate<'a>> {
-        #[cfg(test)]
-        if tests::DISABLED.get() {
-            return None;
-        }
-        if domains < MIN_DOMAINS || self.relation.length > MAX_LENGTH {
-            return None;
-        }
         let n = self.relation.length;
+        if !applies(domains, n) {
+            return None;
+        }
         let (left, right) = self.lines.split_at(self.left);
         let mut joins = Vec::new();
         for (i, first) in left.iter().enumerate() {
@@ -473,46 +453,58 @@ impl Lattice<'_> {
                 (line.scores.iter()).any(|row| (0..5).any(|class| row[other[class]] > row[class]));
         }
         if methylated {
+            estimate.through = Through::default();
             let halves = self.halves(&estimate.conversions, estimate.halves[0].periods);
             let forward = forward(&halves, &estimate.joins);
             estimate.through = through(&halves, &forward, &estimate.joins);
-        } else if estimate.through.is_empty() {
+        } else if estimate.through.lines.is_empty() {
             estimate.through = through(&estimate.halves, &estimate.forward, &estimate.joins);
         }
     }
 
-    /// Each dropped line, as the competitor that would end on it.
+    /// The dropped domains as competitors.
     pub(super) fn unsolved(
         &self,
         mapper: &Mapper<'_>,
         estimate: &Estimate<'_>,
-        pruned: Pruned,
-    ) -> Vec<Unsolved> {
-        let mut lines = pruned.lines;
-        let score = |line: usize| estimate.ending[line];
-        lines.sort_unstable_by_key(|&line| std::cmp::Reverse(score(line)));
-        if let Some(&last) = lines.get(SearchPolicy::witnesses() - 1) {
-            lines.retain(|&line| score(line) >= score(last));
-        }
-        (lines.into_iter())
-            .map(|line| {
-                let mate = usize::from(line >= self.left);
-                let q = estimate.halves[mate]
-                    .first_use(&estimate.forward[mate], line - mate * self.left);
-                Unsolved {
-                    score: score(line),
-                    first: mapper.profiles.molecule_order(self.relation, q),
+        pruned: &Pruned,
+    ) -> Unsolved {
+        let endings = (pruned.dropped.iter())
+            .filter_map(|lines| estimate.ending[lines.clone()].iter().max().copied())
+            .collect();
+        let mut explaining = vec![UNREACHABLE; mapper.profiles.raw_length()];
+        let mut first = 0;
+        for (half, rows) in estimate.halves.iter().zip(&estimate.through.rows) {
+            let width = half.lines;
+            let local = |line: usize| (line.checked_sub(first)).filter(|&i| i < width);
+            let dropped: Vec<_> = (pruned.dropped.iter().cloned().flatten())
+                .filter_map(local)
+                .collect();
+            for k in 0..half.length {
+                let row = &rows[(half.length - 1 - k) * width..][..width];
+                let emissions = &half.emissions[k * width..][..width];
+                let best = (dropped.iter())
+                    .filter(|&&i| emissions[i] != OUTSIDE)
+                    .map(|&i| widen(row[i]))
+                    .max();
+                for raw in mapper.profiles.raw_indices(self.relation, half.first + k) {
+                    explaining[raw] = explaining[raw].max(best.unwrap_or(UNREACHABLE));
                 }
-            })
-            .collect()
+            }
+            first += width;
+        }
+        Unsolved {
+            endings,
+            explaining,
+        }
     }
 }
 
 impl Estimate<'_> {
     /// Best score of the paths through the dropped domains.
     pub(super) fn bound(&self, pruned: &Pruned) -> i64 {
-        (pruned.lines.iter())
-            .map(|&line| self.through[line])
+        (pruned.dropped.iter().cloned().flatten())
+            .map(|line| self.through.lines[line])
             .max()
             .expect("a dropped line")
     }
@@ -524,7 +516,7 @@ impl Estimate<'_> {
     /// estimate, so they are only compared with each other.
     pub(super) fn prune(
         &self,
-        search: &SearchDiagnostics,
+        mapper: &Mapper<'_>,
         diagonals: &[Vec<isize>],
         best: i64,
     ) -> Option<Pruned> {
@@ -534,18 +526,15 @@ impl Estimate<'_> {
             .map(|shifts| {
                 let lines = end..end + shifts.len();
                 end = lines.end;
-                let value = self.through[lines.clone()].iter().max().copied();
-                if value.is_none_or(|value| !search.negligible(margin_phred(best, value))) {
+                let value = self.through.lines[lines.clone()].iter().max().copied();
+                if value.is_none_or(|value| !mapper.negligible(best, value)) {
                     return shifts.clone();
                 }
-                dropped.extend(lines);
+                dropped.push(lines);
                 Vec::new()
             })
             .collect();
-        (!dropped.is_empty()).then_some(Pruned {
-            diagonals,
-            lines: dropped,
-        })
+        (!dropped.is_empty()).then_some(Pruned { diagonals, dropped })
     }
 }
 

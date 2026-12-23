@@ -721,7 +721,7 @@ mod tests {
                             components: vec![component],
                         }],
                         diagnostics: SearchDiagnostics::default(),
-                        unsolved: Vec::new(),
+                        unsolved: Unsolved::default(),
                         _memory: mapper.scratch_account(),
                     };
                     let result = mapper.conclude(found).unwrap();

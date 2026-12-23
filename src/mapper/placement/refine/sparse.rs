@@ -4,7 +4,6 @@
 use super::exact::{refine_path, RefinementScratch};
 use super::*;
 use crate::mapper::align::UNREACHABLE;
-use crate::mapper::mapq::margin_phred;
 use std::collections::VecDeque;
 
 mod prune;
@@ -500,7 +499,7 @@ impl<'a> Lattice<'a> {
 #[derive(Default)]
 pub(in crate::mapper::placement) struct Solution {
     pub paths: Vec<Ranked>,
-    pub unsolved: Vec<Unsolved>,
+    pub unsolved: Unsolved,
 }
 
 pub(in crate::mapper::placement) fn solve(
@@ -540,7 +539,7 @@ pub(in crate::mapper::placement) fn solve(
         .sum::<usize>();
     let width = windows.iter().map(|w| w.classes.len()).max().unwrap_or(0);
     memory.ensure(
-        prune::workspace_bytes(count, edges, n)
+        prune::workspace_bytes(diagonals.len(), count, edges, n)
             + edges * size_of::<Edge>()
             + count
                 * (size_of::<Line>()
@@ -620,9 +619,8 @@ pub(in crate::mapper::placement) fn solve(
         paths
     };
     if let Some(mut estimate) = estimate {
-        let search = &mapper.windows.diagnostics;
         let mut best = estimate.best;
-        while let Some(pruned) = estimate.prune(search, diagonals, best) {
+        while let Some(pruned) = estimate.prune(mapper, diagonals, best) {
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
             let paths = witnesses(&lattice);
             let Some(first) = paths.first() else { break };
@@ -631,8 +629,8 @@ pub(in crate::mapper::placement) fn solve(
                 &mut estimate,
                 sources.map(|c| (c.span.orientation, c.comparison)),
             );
-            if search.negligible(margin_phred(first.score, estimate.bound(&pruned))) {
-                let unsolved = all.unsolved(mapper, &estimate, pruned);
+            if mapper.negligible(first.score, estimate.bound(&pruned)) {
+                let unsolved = all.unsolved(mapper, &estimate, &pruned);
                 return Ok(Solution { paths, unsolved });
             }
             // The best falls short if its periodic insert is rejected after
@@ -643,6 +641,6 @@ pub(in crate::mapper::placement) fn solve(
     }
     Ok(Solution {
         paths: witnesses(&all),
-        unsolved: Vec::new(),
+        unsolved: Unsolved::default(),
     })
 }

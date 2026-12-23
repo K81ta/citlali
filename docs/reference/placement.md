@@ -55,7 +55,7 @@ A well-supported interval can start an extra search for a shorter piece of the f
 
 Shorter pieces can still be placed from the first hits or by extending a nearby alignment, also across a gap.
 
-The selected places are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
+The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
 ## Split fragments
 
