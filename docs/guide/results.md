@@ -58,24 +58,40 @@ To read the file, [set up wgbstools with the same reference](../reference/methyl
 
 ## Compare samples in MultiQC
 
-Once you have reports from two libraries, you can put them in one MultiQC table with `jq`. Here `results/sample` and `results/pbat` are the [directional](../get-started.md) and [PBAT](pbat.md) output directories; substitute the paths to your reports. The sample names here come from the
-parent directories, so use distinct directory names. This is optional:
-CITLALI does not need MultiQC to make its own reports.
+Use `jq` to combine CITLALI reports into a MultiQC table. List unique row IDs
+in the same order as the report paths. In this example the IDs are `S1` and
+`S2`, even though both output directories are named `run`. Counts are
+fragments: one read for single-end input or one pair for paired-end input.
+Use letters, digits, dots, underscores or hyphens in IDs. The `--fullnames`
+flag tells MultiQC to keep suffixes in those IDs.
 
 ```bash
-jq -n '{
-  id: "citlali_mapping",
-  section_name: "CITLALI mapping",
-  plot_type: "table",
-  pconfig: {id: "citlali_pairs", title: "CITLALI input and mapped pairs"},
-  headers: {input_pairs: {title: "Input pairs"}, mapped_pairs: {title: "Mapped pairs"}},
-  data: ([inputs
-    | {(input_filename | split("/")[-2]):
-        {input_pairs: .mapping_summary.fragments, mapped_pairs: .mapping_summary.mapped}}
-  ] | add)
-}' results/sample/citlali.json results/pbat/citlali.json \
-  > citlali_mapping_mqc.json
-multiqc citlali_mapping_mqc.json -o multiqc-results
+content=$(jq -s --argjson ids '["S1", "S2"]' '
+  ($ids | group_by(.) | map(select(length > 1) | .[0])) as $duplicates
+  | if any($ids[]; length == 0 or test("[^[:alnum:]_.-]")) then
+      error("Use letters, digits, dots, underscores or hyphens in MultiQC row IDs")
+    elif ($duplicates | length) > 0 then
+      error("Duplicate MultiQC row IDs: " + ($duplicates | join(", ")))
+    elif length != ($ids | length) then
+      error("Specify one MultiQC row ID per report")
+    else . end
+  | {
+      id: "citlali_mapping",
+      section_name: "CITLALI mapping",
+      plot_type: "table",
+      pconfig: {id: "citlali_fragments", title: "CITLALI input and mapped fragments"},
+      headers: {
+        input_fragments: {title: "Input fragments"},
+        mapped_fragments: {title: "Mapped fragments"}
+      },
+      data: (to_entries | map({
+        key: $ids[.key],
+        value: (.value.mapping_summary
+          | {input_fragments: .fragments, mapped_fragments: .mapped})
+      }) | from_entries)
+    }' results/S1/run/citlali.json results/S2/run/citlali.json) &&
+printf '%s\n' "$content" > citlali_mapping_mqc.json &&
+multiqc citlali_mapping_mqc.json --fullnames -o multiqc-results
 ```
 
 Open `multiqc-results/multiqc_report.html`. Use the
