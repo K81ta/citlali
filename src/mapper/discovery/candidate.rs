@@ -86,11 +86,37 @@ const PER_WORD: usize = 8;
 // Independent queries spend one allowance on low-copy words and another
 // on periodic probes. Paired queries pool these slots across both mates.
 const ANCHORS_PER_BASE: usize = 2 * PER_WORD;
-const MAX_POSTINGS: usize = 1024;
+const MAX_POSTINGS: usize = 256;
 /// Reads of the reference are announced this many comparisons before.
 const PREFETCH_LEAD: usize = 12;
-/// Leading chains compared base by base when they exceed the anchors.
-const COMPARED_CHAINS: usize = 1024;
+const COMPARED_CHAINS: usize = 512;
+
+/// How many chains a search retains.
+#[derive(Clone, Copy)]
+struct Selection {
+    anchors: usize,
+    /// Leading chains compared base by base when they exceed the anchors.
+    compared: usize,
+    /// Bits that a competitor may lack to the best chain on the same bases.
+    gate: i32,
+    /// Competitors retained before the gate applies.
+    ungated: usize,
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self {
+            anchors: SearchPolicy::primary_anchors(),
+            compared: COMPARED_CHAINS,
+            gate: 20,
+            ungated: 4,
+        }
+    }
+}
+
+/// Matched bits of each mate that identify a locus without a search for
+/// further sources, far more than a position in a genome takes.
+const IDENTIFIED_BITS: i32 = 60;
 
 fn max_postings() -> usize {
     scaled(MAX_POSTINGS, 16)
@@ -121,8 +147,9 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let contexts = max_postings()
         * (std::mem::size_of::<crate::search::batch::WordHit>()
             + std::mem::size_of::<(usize, usize)>());
-    // Query digits, keys, packed bases, covered positions and neighbourhood starts. Only a
-    // bounded set of distinct extra diagonals survives streaming selection.
+    // Query digits, keys, packed bases, covered positions, the best bits at
+    // each position and neighbourhood starts. Only a bounded set of distinct
+    // extra diagonals survives streaming selection.
     contexts
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
@@ -130,7 +157,7 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
             SearchPolicy::anchors() * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
         )
         .saturating_add(seed_capacity(symbols).saturating_mul(per_seed))
-        .saturating_add(symbols.saturating_mul(8))
+        .saturating_add(symbols.saturating_mul(12))
         .saturating_add(
             SearchPolicy::rescue_anchors() * std::mem::size_of::<(i32, CandidateWindow)>(),
         )
@@ -431,6 +458,7 @@ impl<'a> Ranking<'a> {
         seeds: &'a [CandidateWindow],
         lengths: [usize; 3],
         max_mate_gap: u64,
+        limits: Selection,
     ) -> Result<Self, MapperError> {
         let mut chains = chain(seeds);
         if lengths[0] != 0 && lengths[1] != 0 {
@@ -473,8 +501,8 @@ impl<'a> Ranking<'a> {
             order,
             bits: vec![None; seeds.len()],
         };
-        if ranking.order.len() > SearchPolicy::primary_anchors() {
-            ranking.compare()?;
+        if ranking.order.len() > limits.anchors {
+            ranking.compare(limits.compared)?;
         }
         Ok(ranking)
     }
@@ -510,8 +538,8 @@ impl<'a> Ranking<'a> {
     }
 
     /// More chains than anchors: compare the leading ones over all bases.
-    fn compare(&mut self) -> Result<(), MapperError> {
-        let count = self.order.len().min(COMPARED_CHAINS);
+    fn compare(&mut self, limit: usize) -> Result<(), MapperError> {
+        let count = self.order.len().min(limit);
         let mut leading = Vec::with_capacity(count);
         for n in 0..count {
             if let Some(&later) = self.order.get(n + PREFETCH_LEAD) {
@@ -531,34 +559,51 @@ impl<'a> Ranking<'a> {
 fn select(
     seeds: &[CandidateWindow],
     queries: &[SearchRoute],
-    ranking: &Ranking<'_>,
+    ranking: &mut Ranking<'_>,
     lengths: [usize; 3],
     budget: usize,
+    limits: Selection,
     diagnostics: &mut SearchDiagnostics,
-) -> Vec<CandidateWindow> {
-    let Ranking { chains, order, .. } = ranking;
+) -> Result<Vec<CandidateWindow>, MapperError> {
     let mut selected = Vec::with_capacity(budget);
-    let primary_limit = budget.min(SearchPolicy::primary_anchors());
+    let primary_limit = budget.min(limits.anchors);
     let mut chosen = vec![false; seeds.len()];
     let mut coverage = lengths.map(|length| vec![0_u8; length]);
-    let covered = |i: usize| {
+    let covered = |chain: Chain, i: usize| {
         let seed = seeds[i];
         let query = &queries[seed.query];
         (
             query.owner(),
-            query.observed_range(chains[i].first, seed.query_end),
+            query.observed_range(chain.first, seed.query_end),
         )
     };
+    // The paired bits of the best retained chain at each position, and those
+    // of a mate without a mismatch.
+    let mut best = lengths.map(|length| vec![0_i32; length]);
+    let mut perfect = [0; 3];
+    for (query, packed) in queries.iter().zip(&ranking.packed) {
+        let whole = &mut perfect[query.owner()];
+        *whole = packed.perfect(0..query.bases.len()).max(*whole);
+    }
+    let mut competitors = 0;
     // Reserve the first pass for still unexplained physical intervals.
-    // The second admits competing origins and longer redundant evidence.
+    // The second admits competing origins and longer redundant evidence, if
+    // they come close to what is retained on the same bases.
     for pass in 0..2 {
-        for &i in order {
+        for n in 0..ranking.order.len() {
+            let i = ranking.order[n];
             if chosen[i] {
                 continue;
             }
-            let (owner, span) = covered(i);
-            if (pass == 0 || chains[i].paired_score(chains) < 26)
-                && coverage[owner][span]
+            if pass == 1 && n >= limits.compared {
+                // Never compared base by base, so a competitor can be missed.
+                diagnostics.anchor_budget_reached = true;
+                break;
+            }
+            let chain = ranking.chains[i];
+            let (owner, span) = covered(chain, i);
+            if (pass == 0 || chain.paired_score(&ranking.chains) < 26)
+                && coverage[owner][span.clone()]
                     .iter()
                     .filter(|&&n| n == pass)
                     .take(SearchPolicy::MIN_SEED)
@@ -567,32 +612,77 @@ fn select(
             {
                 continue;
             }
+            let bits = ranking.paired_bits(i)?;
+            if pass == 1 {
+                // The other mate may still be found beside this chain.
+                let reach = match (chain.partner, owner) {
+                    (None, 0) => bits + perfect[1],
+                    (None, 1) => bits + perfect[0],
+                    _ => bits,
+                };
+                let close = best[owner][span]
+                    .iter()
+                    .filter(|&&best| best - reach <= limits.gate)
+                    .take(SearchPolicy::MIN_SEED)
+                    .count();
+                if close < SearchPolicy::MIN_SEED && competitors >= limits.ungated {
+                    continue;
+                }
+                competitors += 1;
+            }
             // Keep the witness for a paired rank. Otherwise equally ranked
             // copies of one mate can crowd out all competitors on the other.
-            for mut j in std::iter::once(i).chain(chains[i].partner) {
+            for mut j in std::iter::once(i).chain(chain.partner) {
+                let (owner, span) = covered(ranking.chains[j], j);
+                for best in &mut best[owner][span.clone()] {
+                    *best = bits.max(*best);
+                }
                 if chosen[j] {
                     continue;
                 }
-                let (owner, span) = covered(j);
                 for n in &mut coverage[owner][span] {
                     *n = n.saturating_add(1);
                 }
                 while !chosen[j] {
                     if selected.len() == primary_limit {
                         diagnostics.anchor_budget_reached = true;
-                        return selected;
+                        return Ok(selected);
                     }
                     chosen[j] = true;
                     selected.push(seeds[j]);
-                    if chains[j].parent == j {
+                    if ranking.chains[j].parent == j {
                         break;
                     }
-                    j = chains[j].parent;
+                    j = ranking.chains[j].parent;
                 }
             }
         }
     }
-    selected
+    Ok(selected)
+}
+
+/// Observed positions of each mate and of a resolved fragment.
+fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
+    let mut lengths = [0; 3];
+    for query in queries {
+        let length = &mut lengths[query.owner()];
+        *length = (*length).max(query.offset() + query.bases.len());
+    }
+    lengths
+}
+
+/// Whether the leading chain already explains both mates, or the fragment
+/// that they resolve, well enough to identify a locus.
+fn pair_identified(ranking: &mut Ranking<'_>) -> Result<bool, MapperError> {
+    let Some(&first) = ranking.order.first() else {
+        return Ok(false);
+    };
+    let other = match ranking.chains[first].partner {
+        Some(other) => other,
+        None if ranking.queries[ranking.seeds[first].query].owner() == 2 => first,
+        None => return Ok(false),
+    };
+    Ok(ranking.bits(first)?.min(ranking.bits(other)?) >= IDENTIFIED_BITS)
 }
 
 pub(super) fn discover(
@@ -659,20 +749,18 @@ pub(super) fn discover(
         }
     }
     seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
-    let mut lengths = [0; 3];
-    for query in queries {
-        let length = &mut lengths[query.owner()];
-        *length = (*length).max(query.offset() + query.bases.len());
-    }
-    let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap)?;
+    let lengths = observed_lengths(queries);
+    let limits = Selection::default();
+    let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
     let mut selected = select(
         &seeds,
         queries,
-        &ranking,
+        &mut ranking,
         lengths,
         budget,
+        limits,
         &mut state.diagnostics,
-    );
+    )?;
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
     // The neighbourhood search keeps its slots. Both draw on the same budget.
@@ -683,7 +771,7 @@ pub(super) fn discover(
         selected.extend(mate::rescue(&mut ranking, max_mate_gap, local)?);
     }
     let mut explained = Vec::with_capacity(selected.len());
-    if extra > 0 {
+    if extra > 0 && !pair_identified(&mut ranking)? {
         for &seed in &selected {
             let query = &queries[seed.query];
             let k = index_for(query).key_len();
@@ -702,7 +790,7 @@ pub(super) fn discover(
         let mut rescue = rescue::Rescue::new(reference, &selected, extra);
         for (id, query) in queries.iter().enumerate() {
             let index = index_for(query);
-            let starts = rescue::targets(query, index, &explained);
+            let starts = rescue::targets(query, &ranking.packed[id], index, &explained);
             if !starts.iter().any(|&x| x) {
                 continue;
             }
