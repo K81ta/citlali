@@ -428,10 +428,10 @@ fn chemistry_byte(chemistry: ChemistryComparison) -> u8 {
 mod tests {
     use super::*;
     use crate::fragment_record::{
-        AllBestInvariant, BaseEvent, ComponentAssignment, ComponentAssignmentPiece,
-        ComponentConfidence, ComponentMapqEvidence, ComponentRawInterval, EditRun,
-        FragmentRelation, MapqEvidence, RawAtom, RawInterval, RawReferenceInvariant,
-        RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
+        AllBestInvariant, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
+        ComponentMapqEvidence, ComponentRawInterval, FragmentRelation, MapqEvidence, RawAtom,
+        RawInterval, RawReferenceInvariant, RawTemplateRead, RepresentativeAlignment,
+        RepresentativeSegment, SegmentTransitionKind,
     };
 
     fn record(
@@ -504,10 +504,6 @@ mod tests {
                             )
                         })
                         .collect(),
-                    edit_runs: vec![EditRun {
-                        event: BaseEvent::Exact,
-                        length: (roles.len() * 2) as u64,
-                    }],
                 }],
                 transitions: Vec::new(),
             }),
@@ -641,7 +637,6 @@ mod tests {
         representative.segments[0].columns = (0..2)
             .map(|offset| (Some(paired_atom(offset)), Some(10 + offset)))
             .collect();
-        representative.segments[0].edit_runs[0].length = 2;
         record.component_confidence[0].assignment.pieces = vec![ComponentAssignmentPiece {
             shared_reference_range: None,
             reference_range: 10..12,
@@ -672,6 +667,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 12]
         );
+    }
+
+    #[test]
+    fn quality_summary_matches_per_base_lookup_across_raw_intervals() {
+        for paired in [false, true] {
+            let mut record = record(
+                ChemistryComparison::C2T,
+                GenomicOrientation::Forward,
+                paired,
+            );
+            record.r1.sequence = b"ACGTAC".to_vec();
+            record.r1.quality = b"!#5I~".to_vec();
+            record.r1.template_intervals = [(1, 3), (4, 4), (4, 7), (8, 9)]
+                .map(|(start, end)| RawInterval { start, end })
+                .to_vec();
+            if let Some(read) = &mut record.r2 {
+                read.quality = b"5I~".to_vec();
+                read.template_intervals[0].end = 3;
+            }
+            for technical in [false, true] {
+                if technical {
+                    record
+                        .annotations
+                        .push(crate::fragment_record::ObservationAnnotation {
+                            role: ReadRole::R1,
+                            raw_start: 2,
+                            raw_end: 3,
+                        });
+                }
+                // Check each raw position independently of the interval-based traversal.
+                let expected = ReadRole::ALL
+                    .into_iter()
+                    .flat_map(|role| {
+                        (0..9).map(move |raw_offset| RawObservationKey { role, raw_offset })
+                    })
+                    .filter_map(|key| record.mapping_observation(key))
+                    .fold((0, 0), |(n, q), obs| {
+                        (n + 1, q + u64::from(obs.quality - 33))
+                    });
+                assert_eq!(record.mapping_quality_summary(), expected);
+            }
+        }
     }
 
     #[test]
@@ -747,10 +784,6 @@ mod tests {
                     orientation: GenomicOrientation::Forward,
                     reference_range: coordinate..coordinate + 1,
                     columns: vec![column],
-                    edit_runs: vec![EditRun {
-                        event: BaseEvent::Exact,
-                        length: 1,
-                    }],
                 }
             })
             .collect();

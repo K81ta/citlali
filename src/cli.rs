@@ -28,7 +28,8 @@ coverage         CpG counts, one row per strand
 merged-coverage  CpG counts, both strands in one row
 cpg-report       every CpG in the reference, Bismark layout
 cx-report        covered CG, CHG and CHH cytosines, Bismark layout
-pat              CpG patterns of single molecules, for wgbstools";
+pat              CpG patterns of single molecules, for wgbstools
+fragment-length-methylation  molecular CpG counts by physical length (export only)";
 const DIRECTION_HELP: &str = "\
 Strands that R1 comes from
 directional      original strands (OT/OB), the usual WGBS and EM-seq library

@@ -91,10 +91,27 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.postcard(candidate)
+        out.postcard(candidate)?;
+        // Append a tag only for the enabled, complete candidate. The default
+        // spill encoding and grouping/rank keys have no extra bytes.
+        if let CandidatePayload::Complete { evidence, .. } = &candidate.payload
+            && let Some(tag) = evidence.length_tag()
+        {
+            out.extend(&[tag])?;
+        }
+        Ok(())
     }
     fn decode_record(&self, encoded: &[u8]) -> Result<Candidate, String> {
-        postcard::from_bytes(encoded).map_err(|error| error.to_string())
+        let (mut candidate, tail): (Candidate, _) =
+            postcard::take_from_bytes(encoded).map_err(|error| error.to_string())?;
+        match (tail, &mut candidate.payload) {
+            ([], _) => {}
+            ([tag], CandidatePayload::Complete { evidence, .. }) => {
+                evidence.restore_length_tag(*tag)?
+            }
+            _ => return Err("invalid temporary molecule candidate suffix".into()),
+        }
+        Ok(candidate)
     }
 }
 
@@ -519,6 +536,48 @@ mod tests {
                 evidence: MolecularEvidence::default(),
             },
         }
+    }
+
+    #[test]
+    fn optional_fragment_length_survives_candidate_spill_without_a_default_payload_change() {
+        let (mut first, second) = (candidate((5, 5), (6, 6), 0), candidate((5, 5), (6, 6), 1));
+        let payload = postcard::to_allocvec(&first).unwrap();
+        let CandidatePayload::Complete { evidence, .. } = &mut first.payload else {
+            unreachable!()
+        };
+        evidence.restore_length_tag(1).unwrap();
+        assert_eq!(payload, postcard::to_allocvec(&first).unwrap());
+        let mut invalid = payload.clone();
+        invalid.push(5);
+        assert!(CandidateCodec.decode_record(&invalid).is_err());
+        invalid.extend([0]);
+        assert!(CandidateCodec.decode_record(&invalid).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let memory = MemoryBudget::new(4096).unwrap();
+        let config = ExternalSortConfig {
+            temp_root: tmp.path().to_path_buf(),
+            run_budget_divisor: 32,
+            merge_fan_in: 2,
+        };
+        let tracker = SpillDiskTracker::new();
+        let mut sorter = ExternalSorter::new(CandidateCodec, &config, &memory, &tracker).unwrap();
+        sorter.push(first).unwrap();
+        sorter.push(second).unwrap();
+        assert!(!sorter.is_in_memory());
+        let mut tags = Vec::new();
+        sorter
+            .finish(|row| {
+                let CandidatePayload::Complete {
+                    ordinal, evidence, ..
+                } = row.payload
+                else {
+                    unreachable!()
+                };
+                tags.push((ordinal, evidence.length_tag()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(tags, [(0, Some(1)), (1, None)]);
     }
 
     #[test]

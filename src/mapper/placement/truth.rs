@@ -658,7 +658,6 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
 
 #[test]
 fn complete_overlaps_score_every_informative_observation() {
-    use crate::mapper::align::BaseEvent;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
     let temp = tempfile::tempdir().unwrap();
     let mut random = 583u64;
@@ -771,13 +770,14 @@ fn complete_overlaps_score_every_informative_observation() {
             (32, 96, GenomicOrientation::Forward)
         );
         assert_eq!(segment.columns.len(), 64);
-        assert_eq!(
-            segment.edit_runs,
-            vec![crate::fragment_record::EditRun {
-                event: BaseEvent::Exact,
-                length: 64,
-            }]
-        );
+        assert!(segment
+            .columns
+            .iter()
+            .zip(32..96)
+            .all(
+                |((atom, coordinate), position)| atom.is_some_and(|a| a.second.is_some())
+                    && *coordinate == Some(position)
+            ));
         let informative_observations = if unresolved { 74 } else { 128 };
         let one = ((1u64 << 32) as f64 * ((1.0f64 - 1e-4) / 0.25).ln()).round() as i64;
         assert_eq!(placement.objective_score, one * informative_observations);
