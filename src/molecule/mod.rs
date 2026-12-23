@@ -471,7 +471,6 @@ fn emit(
                     } else {
                         crate::output::BamDuplicateState::Singleton
                     },
-                    key.map(|(key, _)| key),
                 )
                 .map_err(|error| error.to_string())?;
             }

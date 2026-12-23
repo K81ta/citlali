@@ -57,7 +57,7 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 DNA and WGBS fragments are duplicates when they have the same template 5′ ends, orientations and, for WGBS, conversion strand. MAPQ plays no role. If a fragment has several best placements, the ends must agree in all of them.
 
-One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
+One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
 If the identity of a fragment is incomplete, for example because one end is unknown, its duplicate status is unresolved and the flag is not set. Different molecules with the same ends and junctions cannot be told apart and are grouped together.
 
@@ -85,7 +85,6 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `ZY` | Every record | Conversion summary, such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The list joins resolved values with `+`, or is `none`. |
 | `ZP` | Every record | Input source, as `source=<source_id>` |
 | `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
-| `ZM` | Every record | Lowercase SHA-256 digest of the complete group identity, or `unavailable` |
 | `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
 | `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |

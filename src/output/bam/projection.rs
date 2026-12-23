@@ -961,7 +961,6 @@ pub(super) fn project_record_fragment(
                 source_id: record.fragment_id.source_id(),
                 chemistry,
                 duplicate_state: BamDuplicateState::Singleton,
-                molecular_observation: None,
                 multi_source,
                 equal_best: record.equal_best_distinct_identity,
             }
