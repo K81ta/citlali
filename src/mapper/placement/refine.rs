@@ -57,25 +57,20 @@ impl ReferenceWindows {
         ranges.sort_unstable_by_key(|(key, _)| *key);
         ranges.dedup_by_key(|(key, _)| *key);
         let mut length = 0_usize;
-        let mut max_width = 0;
         for ((_, start, end), range) in &mut ranges {
             let width = (*end - *start) as usize;
             *range = length..length.saturating_add(width);
             length = range.end;
-            max_width = max_width.max(width);
         }
-        // sequence_by_internal_id decodes one interval at a time.
-        memory.ensure(metadata.saturating_add(length).saturating_add(max_width))?;
+        // Each distinct interval decodes directly into its share of the class buffer.
+        memory.ensure(metadata.saturating_add(length))?;
         let mut classes = Vec::with_capacity(length);
         for &((contig, start, end), _) in &ranges {
-            let bases = mapper
+            mapper
                 .reference
-                .sequence_by_internal_id(contig, start, end - start)?;
-            classes.extend(
-                bases
-                    .into_iter()
-                    .map(|b| prepare_reference_base(b).score_class()),
-            );
+                .append_sequence(contig, start, end - start, &mut classes, |b| {
+                    prepare_reference_base(b).score_class()
+                })?;
         }
         Ok(Self {
             classes,
