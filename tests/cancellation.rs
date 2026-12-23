@@ -1,9 +1,14 @@
 //! Signal the actual CLI only after its external sorter has written data.
 #![cfg(target_os = "linux")]
 
+use signal_hook::{
+    consts::{SIGINT, SIGKILL, SIGTERM},
+    low_level::signal_name,
+};
 use std::{
     fs,
     io::Write,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -28,7 +33,37 @@ fn has_spill(dir: &Path) -> bool {
         })
 }
 
-fn wait_until(child: &mut Child, ready: impl Fn() -> bool) {
+fn bash(script: &str) -> Command {
+    let mut command = Command::new("bash");
+    command
+        .env_remove("BASH_ENV")
+        .args(["--noprofile", "--norc", "-c", script, "bash"]);
+    command
+}
+
+fn send_signal(child: &Child, group: bool, signal: i32) -> bool {
+    let target = if group {
+        format!("-{}", child.id())
+    } else {
+        child.id().to_string()
+    };
+    bash(r#"builtin kill -s "$1" -- "$2""#)
+        .args([signal_name(signal).unwrap(), &target])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn stop_test_process(child: &mut Child, group: bool) {
+    if group {
+        // An abort of the test must not leave the shell's foreground child
+        // consuming the input pipe on its own.
+        let _ = send_signal(child, true, SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_until(child: &mut Child, group: bool, ready: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if ready() {
@@ -38,8 +73,7 @@ fn wait_until(child: &mut Child, ready: impl Fn() -> bool) {
             panic!("workflow exited before a spill was observed: {status}");
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_test_process(child, group);
             panic!("workflow did not spill within the timeout");
         }
         thread::sleep(Duration::from_millis(5));
@@ -70,18 +104,40 @@ fn linux_interrupts_remove_only_the_invocations_workspace() {
     fs::create_dir(shared.join(".citlali-sort-sibling")).unwrap();
     fs::write(shared.join(".citlali-sort-sibling/keep"), b"another job").unwrap();
 
-    for (signal, threads) in [("INT", "1"), ("TERM", "3")] {
+    for (signal, threads, shell) in [
+        (SIGINT, "1", false),
+        (SIGTERM, "3", false),
+        (SIGINT, "2", true),
+    ] {
+        let mut command = if shell {
+            let mut bash = bash(
+                r#"set +em
+out=$1; shift
+for sample in first second; do
+    printf '%s\n' "$sample"
+    if [ "$sample" = second ]; then break; fi
+    "$@" -o "$out/$sample"
+done"#,
+            );
+            bash.process_group(0).arg(&outputs).arg(CLI);
+            bash
+        } else {
+            Command::new(CLI)
+        };
         // Feeding a flow of unmapped reads keeps the run alive until signalled,
         // regardless of CI speed. It exercises ordering and sorting without
         // spending test time on alignment.
-        let mut child = Command::new(CLI)
+        command
             .args(["run", "dna", "-1", "-", "-r"])
             .arg(&reference)
             .args(["-t", threads, "-m", "12MiB", "--no-fragments", "--tmp"])
-            .arg(&shared)
-            .arg("-o")
-            .arg(outputs.join("new"))
+            .arg(&shared);
+        if !shell {
+            command.arg("-o").arg(outputs.join("first"));
+        }
+        let mut child = command
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -92,29 +148,35 @@ fn linux_interrupts_remove_only_the_invocations_workspace() {
                     .repeat(256);
             while input.write_all(&block).is_ok() {}
         });
-        wait_until(&mut child, || has_spill(&shared));
-        assert!(Command::new("kill")
-            .args(["-s", signal, &child.id().to_string()])
-            .status()
-            .unwrap()
-            .success());
+        wait_until(&mut child, shell, || has_spill(&shared));
+        // Like Ctrl-C from a terminal, signal both the foreground command
+        // and its shell, without touching the test runner's process group.
+        if !send_signal(&child, shell, signal) {
+            stop_test_process(&mut child, shell);
+            panic!("could not deliver signal {signal} to test process");
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_test_process(&mut child, shell);
                 panic!("{signal}: failed to exit cooperatively");
             }
             thread::sleep(Duration::from_millis(5));
         }
         let result = child.wait_with_output().unwrap();
         feed.join().unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(1),
-            "{signal}: {:?}",
-            result.status
-        );
+        if shell {
+            assert!(!result.status.success());
+            // Returning a generic exit code made Bash continue to the next sample.
+            assert_eq!(result.stdout, b"first\n");
+        } else {
+            assert_eq!(
+                result.status.signal(),
+                Some(signal),
+                "{signal}: {:?}",
+                result.status
+            );
+        }
         assert!(String::from_utf8_lossy(&result.stderr).contains("cancelled"));
         assert_eq!(
             fs::read(shared.join(".citlali-sort-sibling/keep")).unwrap(),
