@@ -97,6 +97,7 @@ impl DownstreamConsumers<'_> {
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
     ) -> Result<(), String> {
+        crate::runtime::cancel::check()?;
         if record.state == crate::fragment_record::MappingState::Mapped
             && let Some(bp) = record.physical.fragment_length
         {

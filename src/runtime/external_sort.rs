@@ -92,6 +92,7 @@ pub struct ExternalSortConfig {
 
 #[derive(Debug)]
 pub enum ExternalSortError {
+    Cancelled,
     Configuration(String),
     Codec(String),
     Sink(String),
@@ -112,6 +113,7 @@ pub enum ExternalSortError {
 impl fmt::Display for ExternalSortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("external sort cancelled"),
             Self::Configuration(message) => {
                 write!(f, "invalid external-sort configuration: {message}")
             }
@@ -659,6 +661,7 @@ impl SpillReader {
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>, ExternalSortError> {
+        crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
         debug_assert_eq!(self.pending_payload, 0);
         debug_assert!(!self.pending_crc);
         if self.records_read == self.meta.record_count {
@@ -911,6 +914,7 @@ where
         let mut writer = SpillWriter::create(path, buffer_bytes)?;
         let data = &self.buffer.data;
         for record in &self.buffer.records {
+            crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
             writer.write_record(
                 record.key(data),
                 record.tie(data),
@@ -998,6 +1002,7 @@ where
         if self.is_in_memory() {
             self.buffer.sort();
             for buffered in &self.buffer.records {
+                crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
                 let bytes = if record_is_sort_key {
                     buffered.key(&self.buffer.data)
                 } else {

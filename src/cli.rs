@@ -484,11 +484,12 @@ pub fn command() -> clap::Command {
 }
 
 pub fn run() -> ExitCode {
-    let cli = Cli::parse();
-    match dispatch(cli) {
+    match run_command(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let _ = writeln!(io::stderr().lock(), "citlali: error: {message}");
+            #[cfg(target_os = "linux")]
+            crate::runtime::cancel::terminate_if_requested();
             ExitCode::FAILURE
         }
     }
@@ -497,6 +498,15 @@ pub fn run() -> ExitCode {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn run_arguments(arguments: &[String]) -> Result<(), String> {
     dispatch(Cli::try_parse_from(arguments).map_err(|error| error.to_string())?)
+}
+
+fn run_command(cli: Cli) -> Result<(), String> {
+    // Only commands that own workflow scratch install interruption handlers.
+    #[cfg(target_os = "linux")]
+    if !matches!(cli.command, TopLevelCommand::Prepare(_)) {
+        crate::runtime::cancel::install().map_err(|e| format!("install signal handlers: {e}"))?;
+    }
+    dispatch(cli)
 }
 
 fn dispatch(cli: Cli) -> Result<(), String> {

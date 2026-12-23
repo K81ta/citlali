@@ -73,6 +73,7 @@ impl SourceReader {
         &mut self,
         read_budget: Option<usize>,
     ) -> Result<bool, InputError> {
+        crate::runtime::cancel::check().map_err(|_| InputError::Cancelled)?;
         let r1_bytes = self.r1.read_record(&mut self.r1_scratch, read_budget)?;
         if let Some((r2, r2_scratch)) = &mut self.r2 {
             let r2_bytes = r2.read_record(r2_scratch, read_budget.map(|limit| limit - r1_bytes))?;

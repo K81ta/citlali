@@ -238,6 +238,7 @@ impl MappingWorkers<'_> {
         fragment: FragmentView<'_>,
         scratch: &mut FinalizerScratch,
     ) -> Result<Option<MappedFragmentWork>, RuntimeError> {
+        crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::begin_mapping();
         let mut metadata = MemoryAccount::new(self.memory, self.progress_reserve_bytes);

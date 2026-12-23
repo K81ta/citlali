@@ -131,7 +131,10 @@ fn quantify(
         reference,
         source.molecule_grouping,
         &memory,
-        |record, key| groups.push(record, key, None, Some(&mut meth)),
+        |record, key| {
+            crate::runtime::cancel::check()?;
+            groups.push(record, key, None, Some(&mut meth))
+        },
     )?;
     groups.finish(None, Some(&mut meth))?;
     let metrics = meth.finish()?;
