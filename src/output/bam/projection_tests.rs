@@ -177,12 +177,6 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     };
     record.validate().unwrap();
 
-    // Positions not covered by either piece are soft-clipped in every raw BAM
-    // representation. Use raw read orientation, not BAM strand-normalized cycles.
-    assert_eq!(
-        raw_aligned_spans(&record),
-        [vec![7..12, 14..22], vec![11..16, 1..9]]
-    );
     let standard = project_fragment(&record, &reference, BamProjection::Raw).unwrap();
     assert_eq!(standard.len(), 4);
     for (mate, [left, right]) in standard.as_chunks::<2>().0.iter().enumerate() {

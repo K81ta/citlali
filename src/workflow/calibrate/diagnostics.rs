@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -231,6 +232,22 @@ fn bin(
     &mut v[bp - 1]
 }
 
+/// The raw intervals of each mate in the selected pieces. Both ends of a piece
+/// are matches, so each interval holds an aligned base of its mate. Insertions
+/// inside a piece belong to it. Bases outside every piece are soft-clipped.
+fn assigned_intervals(record: &FragmentRecord) -> [Vec<Range<u64>>; 2] {
+    let mut intervals = [Vec::new(), Vec::new()];
+    for raw in record
+        .component_confidence
+        .iter()
+        .flat_map(|component| &component.assignment.pieces)
+        .flat_map(|piece| &piece.raw_intervals)
+    {
+        intervals[raw.role.index()].push(raw.interval.start..raw.interval.end);
+    }
+    intervals
+}
+
 #[derive(Default)]
 pub(super) struct InputCycles([[Vec<DiagnosticCycle>; 4]; 2]);
 
@@ -333,7 +350,7 @@ impl PlacementDiagnostics {
 
         // Count a soft-clipped raw position only once even when a mate is
         // represented by several supplementary BAM pieces.
-        let aligned = crate::output::bam::raw_aligned_spans(record);
+        let aligned = assigned_intervals(record);
         for (role, read) in [
             (ReadRole::R1, Some(&record.r1)),
             (ReadRole::R2, record.r2.as_ref()),
@@ -355,7 +372,7 @@ impl PlacementDiagnostics {
             let bins = &mut self.bins[i];
             if !aligned[i].is_empty() {
                 for raw in 0..end.min(read.sequence.len()) {
-                    let clipped = !aligned[i].iter().any(|r| r.contains(&raw));
+                    let clipped = !aligned[i].iter().any(|r| r.contains(&(raw as u64)));
                     for (end_id, bp) in [(0, raw + 1)]
                         .into_iter()
                         .chain(three_prime[i].map(|k| (k, end - raw)))
@@ -477,6 +494,10 @@ impl PlacementDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fragment_record::{
+        ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence, ComponentMapqEvidence,
+        ComponentRawInterval, MapqEvidence, RawInterval, RawTemplateRead,
+    };
 
     fn anchor(start: u64, end: u64, coordinate: u64) -> Anchor {
         Anchor {
@@ -487,6 +508,92 @@ mod tests {
             reverse: false,
             contig: 0,
         }
+    }
+
+    /// The raw intervals of one piece.
+    type Raw<'a> = &'a [(ReadRole, Range<u64>)];
+
+    /// The bases of two 12-base mates that count as clipped, given the raw
+    /// intervals of each piece of each source.
+    fn clipped(sources: &[&[Raw<'_>]]) -> [Vec<usize>; 2] {
+        let read = || RawTemplateRead {
+            sequence: vec![b'A'; 12],
+            quality: vec![b'I'; 12],
+            template_intervals: vec![RawInterval { start: 0, end: 12 }],
+        };
+        let piece = |raw: &Raw<'_>| ComponentAssignmentPiece {
+            reference_range: 0..1,
+            shared_reference_range: None,
+            raw_intervals: raw
+                .iter()
+                .map(|&(role, Range { start, end })| ComponentRawInterval {
+                    role,
+                    interval: RawInterval { start, end },
+                })
+                .collect(),
+        };
+        let component = |pieces: &&[Raw<'_>]| ComponentConfidence {
+            assignment: ComponentAssignment {
+                chemistry: ChemistryComparison::Dna,
+                pieces: pieces.iter().map(piece).collect(),
+            },
+            evidence: ComponentMapqEvidence {
+                placement: MapqEvidence::new(1, None),
+                preserved_competitors: 0,
+                changed_alone_competitors: 0,
+                changed_with_others_competitors: 0,
+            },
+        };
+        let record = FragmentRecord {
+            fragment_id: serde_json::from_value(
+                serde_json::json!({"source_id": 1, "source_ordinal": 0}),
+            )
+            .unwrap(),
+            global_ordinal: 0,
+            qname: b"r".to_vec(),
+            r1: read(),
+            r2: Some(read()),
+            annotations: Vec::new(),
+            physical: Default::default(),
+            state: MappingState::Mapped,
+            equal_best_distinct_identity: false,
+            search: Default::default(),
+            representative: None,
+            all_best: None,
+            mapq_evidence: None,
+            component_confidence: sources.iter().map(component).collect(),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let fasta = temp.path().join("reference.fa");
+        let artifact = temp.path().join("reference");
+        std::fs::write(&fasta, ">c\nACGT\n").unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let mut diagnostics = PlacementDiagnostics::new(temp.path(), [0; 2], [0; 2]).unwrap();
+        diagnostics.observe(&record, &reference).unwrap();
+        diagnostics.bins.map(|ends| {
+            let cycles = ends[0].iter().enumerate();
+            cycles
+                .filter(|(_, point)| point.clipped == 1)
+                .map(|(raw, _)| raw)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn clipped_cycles_lie_outside_every_piece_but_insertions_do_not() {
+        use ReadRole::{R1, R2};
+        // A 20-base fragment split into 2S6M and 1S1M3I5M2S. R1 ends inside
+        // the insertion, so bases 10 and 11 are inserted but not clipped.
+        assert_eq!(
+            clipped(&[&[&[(R1, 2..8)]], &[&[(R1, 9..12), (R2, 2..11)]]]),
+            [vec![0, 1, 8], vec![0, 1, 11]]
+        );
+        // One source with a piece for each mate.
+        assert_eq!(
+            clipped(&[&[&[(R1, 1..12)], &[(R2, 3..12)]]]),
+            [vec![0], vec![0, 1, 2]]
+        );
     }
 
     #[test]

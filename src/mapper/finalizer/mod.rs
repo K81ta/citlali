@@ -687,6 +687,48 @@ fn detail_piece(
         .map_err(|error: io::Error| MapperError::Invalid(error.to_string()))
 }
 
+/// The reference coordinate of each atom on the representative path, or `None`
+/// for an insertion. Atoms are given and returned along the ascending reference.
+/// The caller holds the credit of the result.
+pub(super) fn representative_coordinates(
+    scratch: &mut FinalizerScratch,
+    atoms: impl ExactSizeIterator<Item = (EvidenceAtom, [i64; 4])>,
+    reference: &[u8],
+    start: u64,
+    policy: AlignmentPolicy,
+    score: i64,
+    memory: &MemoryAccount,
+) -> Result<Vec<Option<u64>>, MapperError> {
+    let (n, m) = (atoms.len(), reference.len());
+    let reserve = memory.progress_reserve_bytes;
+    scratch.admit_lengths(n, m, 0, &memory.budget, reserve)?;
+    let mut detail_memory = MemoryAccount::new(&memory.budget, reserve);
+    detail_memory.ensure(
+        (n + m) * size_of::<FinalizedColumn>()
+            + n * (size_of::<(EvidenceAtom, Option<u64>)>() + size_of::<[Option<u64>; 2]>()),
+    )?;
+    scratch.atoms.clear();
+    scratch
+        .atoms
+        .extend(atoms.map(|(atom, likelihoods)| PreparedAtom { atom, likelihoods }));
+    scratch.reference.clear();
+    scratch
+        .reference
+        .extend(reference.iter().map(|&base| prepare_reference_base(base)));
+    let detail = detail_exact_span(scratch, start, policy, score)
+        .map_err(|error| MapperError::Invalid(error.to_string()))?;
+    debug_assert_eq!(detail.score, score);
+    let mut coordinates = Vec::with_capacity(n);
+    coordinates.extend(
+        detail
+            .columns
+            .iter()
+            .filter(|column| column.atom.is_some())
+            .map(|column| column.reference_coordinate),
+    );
+    Ok(coordinates)
+}
+
 fn prepare_piece(
     evidence: FragmentEvidenceView<'_, '_>,
     piece: &PiecePlacement,

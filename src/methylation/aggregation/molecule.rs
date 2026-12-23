@@ -191,8 +191,6 @@ pub struct RawCycleEvidence {
 pub struct MethylationDetails {
     pub context_calls: ContextBreakdown,
     pub site_depth_histogram: BTreeMap<u64, u64>,
-    pub chemistry_evidence: ChemistryEvidenceCounts,
-    pub raw_cycle_evidence: BTreeMap<u64, RawCycleEvidence>,
     pub whole_confidence_rejected_fragments: u64,
     pub component_confidence_rejected_fragments: u64,
 }
@@ -908,29 +906,32 @@ impl<'a> MolecularMethylationConsumer<'a> {
             } else {
                 [Some(first), None]
             };
+            let observed = raw_observations.map(|raw| {
+                let raw = raw.filter(|raw| !raw.technical)?;
+                let direction = observation_direction(&raw, orientation, chemistry)?;
+                // FASTQ input and artifact decoding both validate the range.
+                debug_assert!((33..=126).contains(&raw.quality));
+                let quality = raw.quality - 33;
+                let key = RawObservationKey {
+                    role: raw.role,
+                    raw_offset: raw.raw_offset as u64,
+                };
+                Some((key, RawMethylationEvidence { quality, direction }))
+            });
 
             if let Some(report) = &mut mbias {
-                for raw in raw_observations.iter().flatten() {
-                    if raw.technical {
-                        continue;
-                    }
-                    if let Some(direction) = observation_direction(raw, orientation, chemistry) {
-                        let key = RawObservationKey {
-                            role: raw.role,
-                            raw_offset: raw.raw_offset as u64,
+                for &(key, RawMethylationEvidence { direction, .. }) in observed.iter().flatten() {
+                    report.observe(false, key, context, chemistry, direction)?;
+                    if let Some(length) = reached_length[key.role.index()]
+                        && let Some(far_offset) = length
+                            .checked_sub(1)
+                            .and_then(|end| end.checked_sub(key.raw_offset))
+                    {
+                        let position = RawObservationKey {
+                            raw_offset: far_offset,
+                            ..key
                         };
-                        report.observe(false, key, context, chemistry, direction)?;
-                        if let Some(length) = reached_length[raw.role.index()]
-                            && let Some(far_offset) = length
-                                .checked_sub(1)
-                                .and_then(|end| end.checked_sub(key.raw_offset))
-                        {
-                            let position = RawObservationKey {
-                                raw_offset: far_offset,
-                                ..key
-                            };
-                            report.observe_far_end(position, context, chemistry, direction)?;
-                        }
+                        report.observe_far_end(position, context, chemistry, direction)?;
                     }
                 }
             }
@@ -974,47 +975,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
             let mut observations = [None, None];
             let mut raw_keys: Option<RawKeys> =
                 (mbias.is_some() && context != CytosineContext::Unresolved).then_some([None; 2]);
-            {
-                let mut next = 0_usize;
-                for raw in raw_observations.into_iter().flatten() {
-                    if raw.technical {
-                        continue;
-                    }
-                    let quality = raw
-                        .quality
-                        .checked_sub(33)
-                        .ok_or_else(|| "FASTQ quality is below Phred+33".to_owned())?;
-                    if quality > 93 {
-                        return Err("FASTQ quality exceeds Q93".to_owned());
-                    }
-                    let Some(direction) = observation_direction(&raw, orientation, chemistry)
-                    else {
-                        continue;
-                    };
-                    if !self.coverage.cpg_only {
-                        self.metrics
-                            .details
-                            .chemistry_evidence
-                            .add(chemistry, direction);
-                        add_cycle_evidence(
-                            &mut self.metrics.details.raw_cycle_evidence,
-                            RawObservationKey {
-                                role: raw.role,
-                                raw_offset: raw.raw_offset as u64,
-                            },
-                            context,
-                            chemistry,
-                            direction,
-                        );
-                    }
-                    observations[next] = Some(RawMethylationEvidence { quality, direction });
-                    if let Some(raw_keys) = &mut raw_keys {
-                        raw_keys[next] = Some(RawObservationKey {
-                            role: raw.role,
-                            raw_offset: raw.raw_offset as u64,
-                        });
-                    }
-                    next += 1;
+            for (next, (key, observation)) in observed.into_iter().flatten().enumerate() {
+                observations[next] = Some(observation);
+                if let Some(raw_keys) = &mut raw_keys {
+                    raw_keys[next] = Some(key);
                 }
             }
             if let Some(partial) = partial {
@@ -1195,9 +1159,9 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut blocker = None;
         #[cfg(feature = "diagnostics")]
         let mut collapsed = false;
-        let result = self.sorter.finish(|update: SiteRow| {
+        let mut consume = |update: Option<SiteRow>| {
             let (row, ordinal) = match (pending.take(), update) {
-                (Some((previous, previous_ordinal)), SiteRow::Partial(row, ordinal))
+                (Some((previous, previous_ordinal)), Some(SiteRow::Partial(row, ordinal)))
                     if previous.same_partial_site(&row) =>
                 {
                     let first = previous.signed_weight();
@@ -1229,8 +1193,9 @@ impl<'a> MolecularMethylationConsumer<'a> {
                         reducer.push(previous, ordinal)?;
                     }
                     match update {
-                        SiteRow::Calls(batch) => return reducer.push_calls(batch),
-                        SiteRow::Partial(row, ordinal) => (row, ordinal),
+                        None => return Ok(()),
+                        Some(SiteRow::Calls(batch)) => return reducer.push_calls(batch),
+                        Some(SiteRow::Partial(row, ordinal)) => (row, ordinal),
                     }
                 }
             };
@@ -1263,24 +1228,17 @@ impl<'a> MolecularMethylationConsumer<'a> {
             }
             pending = Some((row, ordinal));
             Ok(())
-        });
+        };
+        let result = self
+            .sorter
+            .finish(|update| consume(Some(update)))
+            .map_err(|error| error.to_string())
+            .and_then(|()| consume(None));
         if let Err(error) = result {
             // Dropping `reducer` drops all open `TableWriter`s (joining their
             // background threads and removing their `.partial` files).
             drop(reducer);
-            return Err(error.to_string());
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            reducer.collapsed = collapsed;
-            if pending.is_some() && conflict {
-                crate::diagnostics::partial_site_conflict();
-            }
-        }
-        if let Some((row, ordinal)) = pending
-            && !conflict
-        {
-            reducer.push(row, ordinal)?;
+            return Err(error);
         }
         reducer.finish()?;
         let mbias = reducer.mbias.take();

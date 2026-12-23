@@ -514,27 +514,6 @@ pub(super) fn unassigned_column(
         })
 }
 
-/// The raw ranges represented by mapped CIGAR pieces, including aligned insertions.
-/// A raw cycle covered by any piece is not soft-clipped, even for a split alignment.
-pub(crate) fn raw_aligned_spans(record: &FragmentRecord) -> [Vec<std::ops::Range<usize>>; 2] {
-    ReadRole::ALL.map(|role| {
-        let mut spans = Vec::new();
-        if let Some(placement) = &record.representative {
-            for (segment, component) in placement.segments.iter().zip(&record.component_confidence)
-            {
-                for group in column_groups(segment, &component.assignment, role, None) {
-                    if group.iter().any(|c| c.ref_pos.is_some())
-                        && let Some(span) = raw_span(&group)
-                    {
-                        spans.push(span);
-                    }
-                }
-            }
-        }
-        spans
-    })
-}
-
 fn raw_span(columns: &[ColumnForMate]) -> Option<std::ops::Range<usize>> {
     let mut offsets = columns.iter().filter_map(|c| c.raw_offset);
     let first = offsets.next()?;
