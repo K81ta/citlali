@@ -367,6 +367,7 @@ fn execute_run_inner(
                 streaming_bytes,
                 move |sink| {
                     let context = MapperRunContext {
+                        scratch_dir: &config.temp_root,
                         interpreter,
                         mode: request.mode,
                         reference,
