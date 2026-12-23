@@ -109,20 +109,38 @@ Matched lengths. The 5′ clips are **measured** on `calibration_runs`. The 3′
 - **WGBS R2:** 15 left 2.3% CHH at the first remaining cycle, against a plateau of 0.4%. With 20 it is 0.8%.
 - **EM-seq R2:** the CpG level is low at the first cycles. At cycle 3 it is 8.5–8.8 points below the plateau in the first 500,000 pairs and 5.4–5.8 points genome-wide, so 3 holds genome-wide.
 - **EM-seq `--trim-n`:** with the same clips it gains 3,881 Bismark unique pairs on the first 500,000 pairs (343,956 → 347,837).
-- **Mouse PBAT:** the break is after cycle 9, and cycle 10 is borderline. On PBAT 2, CITLALI CpG calls rise by 19% on 100,000 pairs. CpG stays up to 9 points low for about 5 more cycles in both libraries; a run with 15 is an optional sensitivity check.
+- **Mouse PBAT:** the break is after cycle 9, and cycle 10 is borderline. On PBAT 2, the four clips raise the CITLALI CpG calls by 19% against no clips (whole processing: 100,000 trimmed pairs per arm, not the same pairs). CpG stays up to 9 points low for about 5 more cycles in both libraries; a run with 15 is an optional sensitivity check.
 
 ### Are the 3′ clips needed?
 
 Only reads that reach the fragment end carry the 5′ bias of the other mate at their 3′ end. Interior 3′ ends do not share the long Adaptase or PBAT bias. They show mainly a 1-base artefact: Trim Galore removes a final `A` of G>A reads as possible adapter. A global 3′ clip therefore trades away unbiased interior bases.
 
-`CLIP3 = 0` → mirrored, with the same 5′ clips and input:
+**Whole processing, Bismark.** `CLIP3 = 0` → mirrored, with the same 5′ clips and the same 500,000 raw pairs. Trim Galore drops more pairs with the mirrored clips, and the percentages refer to the pairs left in each arm:
 
-| Library | Bismark unique pairs | Bismark CHH | CITLALI mapped, of 100,000 | CITLALI CpG calls | CITLALI CpG |
+| Library | Bismark unique pairs | Bismark CHH |
+| --- | --- | --- |
+| EpiQC WGBS | 385,237 (77.1%) → 407,198 (81.5%) | 0.6% → 0.4% |
+| EpiQC EM-seq, genome-wide | 364,020 (72.9%) → 362,991 (72.7%) | 0.3% → 0.3% |
+| Mouse PBAT 1 | 215,137 (43.4%) → 221,084 (45.1%) | 3.7% → 3.5% |
+| Mouse PBAT 2 | 110,603 (23.0%) → 120,714 (25.5%) | 1.7% → 1.7% |
+
+**Same raw pairs, CITLALI.** The raw pairs are fixed before trimming: the first 100,000 of each library, and 100,109 for EM-seq.
+
+| Library | Raw pairs | Dropped by Trim Galore | Dropped only with mirrored clips | Mapped pairs | CpG calls of the pairs left only with `CLIP3 = 0` |
 | --- | --- | --- | --- | --- | --- |
-| EpiQC WGBS | 385,237 (77.1%) → 407,198 (81.5%) | 0.6% → 0.4% | 98,801 → 98,804 | 147,589 → 143,531 (-2.7%) | 50.41% → 50.44% |
-| EpiQC EM-seq, genome-wide | 364,020 (72.9%) → 362,991 (72.7%) | 0.3% → 0.3% | 97,932 → 97,932 | 194,432 → 192,960 (-0.8%) | 50.94% → 50.94% |
-| Mouse PBAT 1 | 215,137 (43.4%) → 221,084 (45.1%) | 3.7% → 3.5% | 98,290 → 98,643 | 95,068 → 83,777 (-11.9%) | 72.59% → 72.20% |
-| Mouse PBAT 2 | 110,603 (23.0%) → 120,714 (25.5%) | 1.7% → 1.7% | 97,385 → 97,608 | 142,036 → 138,240 (-2.7%) | 64.55% → 64.61% |
+| EpiQC WGBS | 100,000 | 48 → 54 | 6 | 98,753 → 98,750 | 6 |
+| EpiQC EM-seq, genome-wide | 100,109 | 109 → 109 | 0 | 97,932 → 97,932 | 0 |
+| Mouse PBAT 1 | 100,000 | 880 → 2,070 | 1,190 | 97,420 → 96,596 | 251 |
+| Mouse PBAT 2 | 100,000 | 10,273 → 12,643 | 2,370 | 87,385 → 85,257 | 1,893 |
+
+No pair is dropped only with `CLIP3 = 0`. On the pairs that survive in **both** arms, the difference comes from the clips alone:
+
+| Library | Pairs in both arms | Mapped pairs | CpG calls | Change | CpG level (points) |
+| --- | --- | --- | --- | --- | --- |
+| EpiQC WGBS | 99,946 | 98,750 → 98,750 | 147,507 → 143,445 | -4,062 (-2.8%) | 50.42% → 50.45% (+0.03) |
+| EpiQC EM-seq, genome-wide | 100,000 | 97,932 → 97,932 | 194,432 → 192,960 | -1,472 (-0.8%) | 50.94% → 50.94% (0.00) |
+| Mouse PBAT 1 | 97,930 | 96,964 → 96,596 | 93,949 → 82,054 | -11,895 (-12.7%) | 72.67% → 72.21% (-0.46) |
+| Mouse PBAT 2 | 87,357 | 85,378 → 85,257 | 124,872 → 120,013 | -4,859 (-3.9%) | 64.63% → 64.61% (-0.02) |
 
 Bismark level at the last base, `CLIP3 = 0` → mirrored:
 
@@ -133,9 +151,12 @@ Bismark level at the last base, `CLIP3 = 0` → mirrored:
 | Mouse PBAT 1 | R1 CHH 11.9% → 2.4%; R2 CHH 15.2% → 1.9% | R1 CpG 89.8% → 73.2% |
 | Mouse PBAT 2 | R1 CHH 17.8% → 3.6%; R2 CHH 17.6% → 4.2% | R1 CpG 83.5% → 66.7% |
 
-- **For the clips:** they remove the bias at fragment ends and raise the Bismark unique pairs on WGBS and both PBAT libraries.
-- **Against them:** CITLALI loses CpG calls on every library, 11.9% on PBAT 1. On EM-seq they do not raise the yield of either tool.
-- They stay in the matched arm as provisional values, to be confirmed or dropped before the first evaluation run.
+Evidence for the decision, which is still open:
+
+- **For the clips:** they remove the bias at fragment ends, and Bismark, which aligns end to end, gets more unique pairs on WGBS and both PBAT libraries. They also remove the last-base artefact.
+- **Against them:** on the same pairs, CITLALI loses CpG calls on every library: 12.7% on PBAT 1, 3.9% on PBAT 2, 2.8% on WGBS and 0.8% on EM-seq. It maps no more pairs, and 368 and 121 fewer on PBAT 1 and 2. On EM-seq, Bismark does not gain either.
+- **CpG level:** it moves by at most 0.03 points, except on PBAT 1 (−0.46). These data have no truth for the lost calls, so they do not show how many of them were biased.
+- The clips stay in the matched arm as provisional values, to be confirmed or dropped before the first evaluation run.
 
 ### Documented arm
 

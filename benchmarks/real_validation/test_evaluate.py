@@ -1030,7 +1030,7 @@ class Manifest(unittest.TestCase):
                       '3,881', '343,956 to 347,837', 'coordinate-sorted', 'chr1:0.8-9.9 Mb', '3 holds genome-wide'),
             'mouse_pbat_1': ('500,000 pairs', 'full GRCm38.p3', 'after cycle 9', 'borderline', '25.2% to 45.1%',
                              '9 points', 'sensitivity check with 15'),
-            'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '16.0% to 25.5%', '19% on 100,000 pairs',
+            'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '16.0% to 25.5%', '19% (whole processing',
                              'sensitivity check with 15')}
         for panel, texts in expected.items():
             basis = ' '.join(self.strings(matched[panel]['lengths_basis']))
@@ -1068,20 +1068,42 @@ class Manifest(unittest.TestCase):
                  for name in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2')}
         checks = {'wgbs': basis['epiqc']['wgbs'], 'em_seq': basis['epiqc']['em_seq'],
                   'pbat_1': basis['mouse_pbat_1'], 'pbat_2': basis['mouse_pbat_2']}
-        # lengths, Bismark unique pairs, CITLALI mapped pairs and CpG calls: CLIP3 = 0, then mirrored
+        # Whole processing: lengths and Bismark unique pairs, CLIP3 = 0 and then mirrored
         expected = {
-            'wgbs': (('3,20,0,0', 385237, 98801, 147589), ('3,20,20,3', 407198, 98804, 143531)),
-            'em_seq': (('0,3,0,0', 364020, 97932, 194432), ('0,3,3,1', 362991, 97932, 192960)),
-            'pbat_1': (('10,10,0,0', 215137, 98290, 95068), ('10,10,10,10', 221084, 98643, 83777)),
-            'pbat_2': (('10,10,0,0', 110603, 97385, 142036), ('10,10,10,10', 120714, 97608, 138240))}
+            'wgbs': (('3,20,0,0', 385237), ('3,20,20,3', 407198)),
+            'em_seq': (('0,3,0,0', 364020), ('0,3,3,1', 362991)),
+            'pbat_1': (('10,10,0,0', 215137), ('10,10,10,10', 221084)),
+            'pbat_2': (('10,10,0,0', 110603), ('10,10,10,10', 120714))}
         readme = (HERE / 'README.md').read_text()
         for name, arms in expected.items():
+            self.assertIn('whole processing', checks[name].get('setup', basis['epiqc']['setup']))
             for arm, numbers in zip(('clip3_zero', 'mirrored'), arms):
                 found = checks[name][arm]
-                self.assertEqual((found['lengths'], found['bismark_unique_pairs'], found['citlali_mapped_of_100000'],
-                                  found['citlali_cpg_calls']), numbers)
-                for number in (numbers[1], numbers[3]):
-                    self.assertIn(f'{number:,}', readme)
+                self.assertEqual((found['lengths'], found['bismark_unique_pairs']), numbers)
+                self.assertFalse([key for key in found if key.startswith('citlali')])
+                self.assertIn(f'{numbers[1]:,}', readme)
+        # Same raw pairs: raw, dropped in each arm, dropped only when mirrored, in both arms, CpG calls there, one-arm calls
+        expected = {
+            'wgbs': (100000, 48, 54, 6, 99946, 147507, 143445, -2.8, 6),
+            'em_seq': (100109, 109, 109, 0, 100000, 194432, 192960, -0.8, 0),
+            'pbat_1': (100000, 880, 2070, 1190, 97930, 93949, 82054, -12.7, 251),
+            'pbat_2': (100000, 10273, 12643, 2370, 87357, 124872, 120013, -3.9, 1893)}
+        for name, numbers in expected.items():
+            same = checks[name]['same_pairs']
+            dropped, both, one = same['dropped_by_trim_galore'], same['pairs_in_both_arms'], same['pairs_only_in_clip3_zero']
+            calls = both['clip3_zero']['cpg_calls'], both['mirrored']['cpg_calls']
+            self.assertEqual((same['raw_pairs'], dropped['clip3_zero'], dropped['mirrored'], dropped['only_mirrored'],
+                              both['pairs'], *calls, both['cpg_call_change_percent'], one['cpg_calls']), numbers)
+            self.assertEqual((dropped['only_clip3_zero'], same['pairs_only_in_mirrored']), (0, 0))
+            # The numbers add up
+            self.assertEqual(both['pairs'], same['raw_pairs'] - dropped['mirrored'])
+            self.assertEqual(one['pairs'], dropped['only_mirrored'])
+            self.assertEqual(both['clip3_zero']['mapped_pairs'] + one['mapped_pairs'], same['mapped_pairs']['clip3_zero'])
+            self.assertEqual(both['mirrored']['mapped_pairs'], same['mapped_pairs']['mirrored'])
+            self.assertEqual(both['cpg_call_change'], calls[1] - calls[0])
+            self.assertEqual(round(100 * (calls[1] / calls[0] - 1), 1), both['cpg_call_change_percent'])
+            self.assertIn(f"{calls[0]:,} → {calls[1]:,} | {both['cpg_call_change']:,} ({numbers[7]}%)", readme)
+            self.assertIn(f'{-numbers[7]}% of its CpG calls', checks[name]['finding'])
         ends = [checks['wgbs'][arm]['last_base_fragment_end'] for arm in ('clip3_zero', 'mirrored')]
         self.assertEqual([end['r1_chh_percent'] for end in ends], [41.9, 0.7])
 
