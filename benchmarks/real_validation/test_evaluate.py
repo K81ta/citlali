@@ -682,16 +682,23 @@ class Manifest(unittest.TestCase):
         self.assertTrue(self.manifest['status'].startswith('preparation'))
         self.assertIn('prepared_on', self.manifest)
         citlali = self.manifest['tools']['citlali']
-        self.assertIsNone(citlali['commit'])
-        for text in (self.manifest['status'], self.manifest['execution'], citlali['state'],
-                     self.manifest['evaluation']['remaining_issue_72_work'][0]):
-            self.assertIn('#71 state.rs follow-up fix', text)
+        commit = '50f4aed254b5be990e4d6dde6c06effd127f80e0'
+        self.assertEqual(citlali['commit'], commit)
+        for text in (self.manifest['status'], self.manifest['execution'], citlali['state']):
+            self.assertIn(f'frozen at {commit}', text.lower())
         self.assertIn('trim lengths and PBAT orientation wait', self.manifest['status'])
         remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
+        self.assertNotIn('pin tools.citlali.commit', remaining)
         self.assertIn('calibration runs', remaining)
         self.assertNotIn('endpoint', remaining)
         ont = self.manifest['panels']['epiqc']['truth']['ont']
         self.assertIn('separate culture', ont['specimen_relation'])
+        scope = self.manifest['panels']['epiqc']['reference_scope']
+        self.assertIn('Human-reference-only comparison', scope)
+        for text in (scope, self.manifest['references']['human']['reference_scope']):
+            for name in ('chrEBV (AC:AJ507799.2)', 'lambda', 'T4', 'Xp12', 'pUC19'):
+                self.assertIn(name, text)
+        self.assertIn('exact same preprocessed FASTQ', self.manifest['evaluation']['dna_placement'])
 
     def setUp(self):
         self.manifest = json.loads((HERE / 'manifest.json').read_text())
