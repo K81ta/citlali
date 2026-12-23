@@ -1041,7 +1041,8 @@ class Manifest(unittest.TestCase):
         for arm in matched.values():
             basis = arm['lengths_basis']
             for text in ('Provisional', 'mirrored',
-                         'Interior 3-prime ends do not share', '1-base artefact', 'unbiased interior'):
+                         'no bias as long as the 5-prime one', 'last base left after trimming',
+                         'do not show that a bias at the physical fragment end was removed'):
                 self.assertIn(text, basis['clip3_provisional'])
             self.assertIn('not a measurement', arm['lengths_rule'])
         values = [*matched['epiqc']['lengths'].values(),

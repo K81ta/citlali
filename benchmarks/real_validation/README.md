@@ -113,7 +113,7 @@ Matched lengths. The 5′ clips are **measured** on `calibration_runs`. The 3′
 
 ### Are the 3′ clips needed?
 
-Only reads that reach the fragment end carry the 5′ bias of the other mate at their 3′ end. Interior 3′ ends do not share the long Adaptase or PBAT bias. They show mainly a 1-base artefact: Trim Galore removes a final `A` of G>A reads as possible adapter. A global 3′ clip therefore trades away unbiased interior bases.
+A read that reaches the fragment end is expected to carry the 5′ bias of the other mate at its 3′ end; a read that stops inside the fragment is not. With `CLIP3 = 0`, the interior 3′ ends show no bias as long as the 5′ one, but mainly a shift at the last base: Trim Galore removes a final `A` of G>A reads as possible adapter. A global 3′ clip also removes these interior bases.
 
 **Whole processing, Bismark.** `CLIP3 = 0` → mirrored, with the same 5′ clips and the same 500,000 raw pairs. Trim Galore drops more pairs with the mirrored clips, and the percentages refer to the pairs left in each arm:
 
@@ -142,9 +142,9 @@ No pair is dropped only with `CLIP3 = 0`. On the pairs that survive in **both** 
 | Mouse PBAT 1 | 97,930 | 96,964 → 96,596 | 93,949 → 82,054 | -11,895 (-12.7%) | 72.67% → 72.21% (-0.46) |
 | Mouse PBAT 2 | 87,357 | 85,378 → 85,257 | 124,872 → 120,013 | -4,859 (-3.9%) | 64.63% → 64.61% (-0.02) |
 
-Bismark level at the last base, `CLIP3 = 0` → mirrored:
+Bismark level at the last base **that is left after trimming**, `CLIP3 = 0` → mirrored. The clip moves the last base inwards, so the two values belong to different positions of the read and to different sets of calls. The table does not match positions between the arms or give the number of calls. It shows that the level at the last remaining base changes, not that a bias at the physical fragment end was removed:
 
-| Library | Reads at the fragment end | Interior reads |
+| Library | Reads that stop at the start of the other mate (within 1 bp) or beyond | Interior reads |
 | --- | --- | --- |
 | EpiQC WGBS | R1 CHH 41.9% → 0.7% | R1 CHH 0.5% → 0.4%; R2 CpG 76.2% → 51.3% |
 | EpiQC EM-seq, genome-wide | R1 CpG 5.8% → 42.5% (about 100 calls) | R2 CpG 77.7% → 48.0% |
@@ -153,9 +153,9 @@ Bismark level at the last base, `CLIP3 = 0` → mirrored:
 
 Evidence for the decision, which is still open:
 
-- **For the clips:** they remove the bias at fragment ends, and Bismark, which aligns end to end, gets more unique pairs on WGBS and both PBAT libraries. They also remove the last-base artefact.
+- **For the clips:** Bismark, which aligns end to end, gets more unique pairs on WGBS and both PBAT libraries. The level at the last remaining base also comes closer to the plateau, with the caveat above.
 - **Against them:** on the same pairs, CITLALI loses CpG calls on every library: 12.7% on PBAT 1, 3.9% on PBAT 2, 2.8% on WGBS and 0.8% on EM-seq. It maps no more pairs, and 368 and 121 fewer on PBAT 1 and 2. On EM-seq, Bismark does not gain either.
-- **CpG level:** it moves by at most 0.03 points, except on PBAT 1 (−0.46). These data have no truth for the lost calls, so they do not show how many of them were biased.
+- **CpG level:** it moves by at most 0.03 points, except on PBAT 1 (−0.46). These data have no truth for the lost calls, so they do not show how many of them were wrong.
 - The clips stay in the matched arm as provisional values, to be confirmed or dropped before the first evaluation run.
 
 ### Documented arm
