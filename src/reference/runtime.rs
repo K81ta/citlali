@@ -43,14 +43,15 @@ impl CanonicalReference {
     ) -> Result<(Self, WorkingMemory)> {
         let (manifest, header) = load_artifact_metadata(root)?;
         let components = &manifest.components;
-        let canonical = super::resource::canonical_memory_bytes(&header)?;
-        let mut bytes = canonical;
+        let mut canonical = super::resource::canonical_memory_bytes(&header)?;
         if spaces.contains(&SearchSpace::Dna) {
-            // The first DNA search marks the irregular blocks.
-            bytes = bytes
+            // The first DNA search marks the irregular blocks, which stay resident
+            // after the search indexes are dropped.
+            canonical = canonical
                 .checked_add(IrregularBlocks::bytes(header.total_base_count))
                 .ok_or_else(|| resource("prepared reference size overflows"))?;
         }
+        let mut bytes = canonical;
         for &space in spaces {
             let search = match space {
                 SearchSpace::Dna => &components.dna,
@@ -268,7 +269,7 @@ mod tests {
             let fixed = canonical + spaces.iter().map(|&s| size(s)).sum::<u64>() + extra;
             let (_, working) = open(spaces, budget).unwrap();
             assert_eq!(working.with_indexes as u64, budget - fixed);
-            assert_eq!(working.without_indexes as u64, budget - canonical);
+            assert_eq!(working.without_indexes as u64, budget - canonical - extra);
             assert!(open(spaces, fixed).is_ok());
             assert!(open(spaces, fixed - 1).is_err());
         }
