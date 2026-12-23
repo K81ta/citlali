@@ -37,7 +37,8 @@ CITLALI looks up short words from the reads in the index and joins compatible hi
 - Space is reserved for parts of the fragment that have no hit yet.
 - Repeated hits on the same stretch are merged to make room for other copies.
 - When the two ends are searched separately, they share one pool of candidates. A pair of hits can identify a copy even when each end alone is repetitive, so CITLALI keeps both ends of such a pair first.
-- If there are more than 96 chains of compatible hits, the leading 1,024 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits.
+- If there are more than 48 chains of compatible hits, the leading 512 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits. Competitors beyond these 512 are not examined, and the search then counts as limited.
+- Once every part of the fragment has its best hits, four more competitors are kept in any case. Further ones must come within 20 bits of the best kept chain on the same bases. A match counts two bits, or one if conversion merges the base, and a mismatch costs five. If only one mate has a hit at a place, the other mate counts as a perfect match.
 
 When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
 
@@ -47,7 +48,12 @@ When the mates are searched separately, one mate can have hits at a place where 
 
 A source supported by such a hit has an [unresolved competitor](bam.md#estimated-mapq), so its MAPQ is at most 19.
 
-A well-supported interval can start an extra search for a shorter piece of the fragment. This search uses exact words and words with one substitution. It needs enough unexplained sequence: two sampling periods of the index in a partly explained block, or one period in a wholly unexplained block. Shorter pieces can still be placed from the first hits or by extending a nearby alignment, also across a gap.
+A well-supported interval can start an extra search for a shorter piece of the fragment. This search uses exact words and words with one substitution. It is skipped if the leading pair of hits, or the leading hit of a resolved fragment, already matches at least 60 bits of each mate. Otherwise it needs
+
+- enough unexplained sequence: six sampling periods of the index and 45 bits in a partly explained block, or one period in a wholly unexplained block; and
+- words that have at most one sequencing error with a probability of at least 0.8, by their base qualities.
+
+Shorter pieces can still be placed from the first hits or by extending a nearby alignment, also across a gap.
 
 The selected places are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
@@ -63,10 +69,11 @@ At a junction, inserted bases can come from a short periodic pattern or from ano
 
 The search is heuristic, so a better place can be missed. It limits
 
-- the index entries examined for repetitive words;
-- the hits kept: 96 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
+- the index entries examined for repetitive words: 256 for each word, and 8 for each word with a substitution;
+- the chains compared: 512 per search;
+- the hits kept: 48 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
 - the competing placements kept.
 
-The search counts as limited if index entries were left unexamined or if hits were dropped at the limit of 96 or 4. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
+The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48 or 4. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
 
-After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.
+After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. This allowance is a fixed 10 Phred. An equally good copy beyond the 512 compared chains can therefore stay unseen while the next copy that was seen lies far behind, and the fragment then gets a high MAPQ although its origin is ambiguous. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.

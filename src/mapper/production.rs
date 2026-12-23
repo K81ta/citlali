@@ -14,19 +14,23 @@ pub(crate) fn runtime_config(
     const ITEM_BYTES: usize = 2 * MIB;
     const MAX_ITEMS_PER_WORKER: usize = 12;
     let stages = RunStages::for_threads(threads);
-    let worker_count = threads.saturating_sub(2).max(1);
+    let worker_count = threads.saturating_sub(1).max(1);
     // Once the scheduling window is full, more memory is useful for
     // sorting. Leave at least a quarter of working memory for output.
-    let mapping_target = 64 * MIB + worker_count * scaled(32, 24) * MIB;
+    let mapping_target = 64 * MIB + threads.max(1) * scaled(32, 24) * MIB;
     let total_bytes = mapping_target.min(working_bytes - working_bytes / 4);
     // The caller's stack already exists; account only for spawned stages.
-    let producer_stack = usize::from(stages == RunStages::Separate) * THREAD_STACK_BYTES;
-    let worker_stack = usize::from(stages != RunStages::Serial) * THREAD_STACK_BYTES;
+    let producer_stack = usize::from(stages == RunStages::Pipelined) * THREAD_STACK_BYTES;
+    // The input thread can also map already-admitted groups, so its scratch
+    // counts alongside the caller and the dedicated mapping workers.
+    let producer_heap = usize::from(stages == RunStages::Pipelined) * HEAP_PER_WORKER;
+    let worker_stack = THREAD_STACK_BYTES;
     let worker_count = worker_count.min(
-        (total_bytes.saturating_sub(producer_stack) / (worker_stack + HEAP_PER_WORKER)).max(1),
+        1 + (total_bytes.saturating_sub(producer_stack + producer_heap + HEAP_PER_WORKER)
+            / (worker_stack + HEAP_PER_WORKER)),
     );
     let memory_budget_bytes = total_bytes
-        .checked_sub(producer_stack + worker_count * worker_stack)
+        .checked_sub(producer_stack + (worker_count - 1) * worker_stack)
         .ok_or("memory budget cannot hold the mapping and producer thread stacks")?;
     // A slow placement can leave several finished work items waiting for
     // ordered delivery. Allow a wider scheduling window when there is space
