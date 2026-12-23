@@ -19,7 +19,7 @@ An overlap accepted without adapter evidence is still checked after placement. C
 - is less than 20 Phred ahead of a competitor; or
 - scores at least one substitution below a perfect match.
 
-If the overlap is on one source without a gap, is at least 20 Phred ahead of its competitors, has at most 12 clipped bases at each end and lies less than three substitutions below a perfect match, a quick search comes first. It looks up only words from separate windows of the reads that occur at most 64 times with their next six bases, and adds the places that the overlap search found. The overlap is confirmed if every other relation that this finds is at least 20 Phred behind. Otherwise the complete search of the separated mates follows. The quick search can miss a competitor that shares no such word with the reads.
+If the overlap is on one source without a gap, is at least 20 Phred ahead of its competitors, has at most 12 clipped bases at each end and lies less than three substitutions below a perfect match, a quick search comes first. It looks up only words from separate windows of the reads that occur at most 64 times with their next six bases, and adds the places that the overlap search found. The overlap is confirmed if this search was not cut off and every other relation that it finds is at least 20 Phred behind, or 30 if the overlap search was limited. Otherwise the complete search of the separated mates follows, and the placements from the quick search compete with its own. The quick search can miss a competitor that shares no such word with the reads.
 
 The placements from both searches then compete under the same score. If the overlap wins, only the limits reached by its own search affect its confidence.
 
@@ -39,7 +39,7 @@ CITLALI looks up short words from the reads in the index and joins compatible hi
 - Space is reserved for parts of the fragment that have no hit yet.
 - Repeated hits on the same stretch are merged to make room for other copies.
 - When the two ends are searched separately, they share one pool of candidates. A pair of hits can identify a copy even when each end alone is repetitive, so CITLALI keeps both ends of such a pair first.
-- If there are more than 48 chains of compatible hits, the leading 512 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits.
+- If there are more than 48 chains of compatible hits, the leading 512 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits. Competitors beyond these 512 are not examined, and the search then counts as limited.
 - Once every part of the fragment has its best hits, four more competitors are kept in any case. Further ones must come within 20 bits of the best kept chain on the same bases. A match counts two bits, or one if conversion merges the base, and a mismatch costs five. If only one mate has a hit at a place, the other mate counts as a perfect match.
 
 When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
@@ -72,9 +72,10 @@ At a junction, inserted bases can come from a short periodic pattern or from ano
 The search is heuristic, so a better place can be missed. It limits
 
 - the index entries examined for repetitive words: 256 for each word, and 8 for each word with a substitution;
+- the chains compared: 512 per search;
 - the hits kept: 48 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
 - the competing placements kept.
 
-The search counts as limited if index entries were left unexamined or if hits were dropped at the limit of 48 or 4. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
+The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48 or 4. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
 
 After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.

@@ -326,6 +326,41 @@ fn every_competitor_within_the_gate_is_retained() {
 }
 
 #[test]
+fn chains_beyond_the_compared_ones_limit_the_search() {
+    let read = random(115, 60);
+    let last = COMPARED_CHAINS as u64;
+    let genome = genome(&vec![read.clone(); COMPARED_CHAINS + 1]);
+    let queries = [route(ReadRole::R1, &read)];
+    let seeds: Vec<_> = (0..=last).map(|c| exact(0, c, 0, 60)).collect();
+    for (compared, retained) in [(COMPARED_CHAINS, false), (COMPARED_CHAINS + 1, true)] {
+        // Room for every chain, so that only the comparison is limited.
+        let limits = Selection {
+            anchors: seeds.len(),
+            compared,
+            ..Selection::complete()
+        };
+        let lengths = observed_lengths(&queries);
+        let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
+        let reference = &genome.reference;
+        let mut ranking = Ranking::new(reference, &queries, &seeds, lengths, gap, limits).unwrap();
+        let mut diagnostics = SearchDiagnostics::default();
+        let selected = select(
+            &seeds,
+            &queries,
+            &mut ranking,
+            lengths,
+            seeds.len(),
+            limits,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(on(&selected, 0, last, 0).is_some(), retained);
+        assert_eq!(diagnostics.anchor_budget_reached, !retained);
+        assert_eq!(diagnostics.limited(), !retained);
+    }
+}
+
+#[test]
 fn a_locus_of_one_mate_passes_the_gate_for_what_the_other_may_add() {
     let bases = random(120, 600);
     let (r1, r2) = (&bases[100..160], &bases[300..360]);

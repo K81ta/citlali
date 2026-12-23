@@ -299,16 +299,23 @@ fn map_fragment<'a, 'i>(
                         let found = mapper.search()?;
                         Ok::<_, RuntimeError>((mapper, found))
                     };
-                    let unchallenged = if probable {
-                        Some(search(overlap.challenge(evidence))?)
-                            .filter(|(_, found)| overlap.holds_against(found))
-                    } else {
-                        None
-                    };
+                    let mut unchallenged = None;
+                    let mut challengers = None;
+                    if probable {
+                        let (mapper, found) = search(overlap.challenge(evidence))?;
+                        if overlap.holds_against(&found) {
+                            unchallenged = Some((mapper, found));
+                        } else {
+                            challengers = Some(mapper.challengers(found)?);
+                        }
+                    }
                     let (mut mapper, mut found) = match unchallenged {
                         Some(result) => result,
                         None => search(Search::Complete)?,
                     };
+                    if let Some(challengers) = challengers {
+                        mapper.admit_challengers(&mut found, challengers)?;
+                    }
                     mapper.compete(&mut found, overlap)?;
                     let result = mapper.conclude(found)?;
                     // A confirmed overlap keeps its raw evidence.
@@ -426,6 +433,17 @@ mod tests {
         r1: &[u8],
         r2: &[u8],
     ) -> (crate::fragment_record::FragmentRecord, Vec<&'static str>) {
+        map_overlap_with(genome, r1, r2, |_, _| ())
+    }
+
+    /// The same after a change to what each search found. The search of the
+    /// overlap is named "overlap".
+    fn map_overlap_with(
+        genome: &[u8],
+        r1: &[u8],
+        r2: &[u8],
+        change: impl Fn(&str, &mut CandidateWindows),
+    ) -> (crate::fragment_record::FragmentRecord, Vec<&'static str>) {
         let dir = tempfile::tempdir().unwrap();
         let (fasta, artifact) = (dir.path().join("ref.fa"), dir.path().join("ref"));
         std::fs::write(&fasta, [b">chr1\n", genome, b"\n"].concat()).unwrap();
@@ -481,17 +499,21 @@ mod tests {
                 credit,
             )?))
         };
-        let windows = discover(evidence, Search::Complete).unwrap();
+        let mut windows = discover(evidence, Search::Complete).unwrap();
+        change("overlap", windows.as_mut().unwrap());
         let mapped = map_fragment(
             evidence,
             windows,
             Some(open),
             |evidence, search| {
-                searches.borrow_mut().push(match search {
+                let name = match search {
                     Search::Complete => "complete",
                     Search::Challenge { .. } => "challenge",
-                });
-                discover(evidence, search)
+                };
+                searches.borrow_mut().push(name);
+                let mut windows = discover(evidence, search)?;
+                change(name, windows.as_mut().unwrap());
+                Ok(windows)
             },
             context,
             config,
@@ -538,10 +560,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_challenged_overlap_is_searched_completely_and_can_lose() {
-        // The two ends of a long fragment share a repeat, so the reads look
-        // like a shorter fragment whose last eight bases do not match.
+    /// A long fragment whose two ends share a repeat, so the reads look like
+    /// a shorter fragment whose last bases, this many, do not match.
+    fn repeat_at_both_ends(tail: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let repeat = random(302, 60);
         let genome = [
             random(303, 400),
@@ -551,9 +572,66 @@ mod tests {
             random(305, 400),
         ]
         .concat();
-        let r1 = &genome[360..460];
-        let r2 = reverse_complement(&genome[760..828]);
-        let (record, searches) = map_overlap(&genome, r1, &r2);
+        let r1 = genome[360..460].to_vec();
+        let r2 = reverse_complement(&genome[760..820 + tail]);
+        (genome, r1, r2)
+    }
+
+    #[test]
+    fn a_challenger_that_the_complete_search_misses_still_competes() {
+        let (genome, r1, r2) = repeat_at_both_ends(8);
+        let (both, _) = map_overlap(&genome, &r1, &r2);
+        let (only_challenge, searches) = map_overlap_with(&genome, &r1, &r2, |search, windows| {
+            if search == "complete" {
+                windows.anchors.clear();
+            }
+        });
+        assert_eq!(searches, ["challenge", "complete"]);
+        assert_eq!(
+            only_challenge.representative.as_ref().map(|p| p.relation),
+            Some(crate::fragment_record::FragmentRelation::Separated)
+        );
+        // Found by both searches, it is still one placement and not a tie.
+        assert_eq!(both.representative, only_challenge.representative);
+        assert_eq!(
+            both.projected_mapq(None),
+            only_challenge.projected_mapq(None)
+        );
+        assert!(both.projected_mapq(None) > Some(0));
+    }
+
+    #[test]
+    fn a_limited_search_does_not_confirm_a_probable_overlap() {
+        let mut between = 0;
+        // Substitutions in the second copy let the overlap lead by a little.
+        for (tail, substitutions) in (1..=6).flat_map(|t| (1..=4).map(move |s| (t, s))) {
+            let (mut genome, r1, r2) = repeat_at_both_ends(tail);
+            for i in 0..substitutions {
+                let base = &mut genome[765 + 6 * i];
+                *base = reverse_complement(&[*base])[0];
+            }
+            let searches = |limited: &str| {
+                map_overlap_with(&genome, &r1, &r2, |search, windows| {
+                    windows.diagnostics.anchor_budget_reached |= search == limited;
+                })
+                .1
+            };
+            if searches("none") != ["challenge"] {
+                continue;
+            }
+            // A search for a challenge that was cut off confirms nothing.
+            assert_eq!(searches("challenge"), ["challenge", "complete"]);
+            // A limited overlap search may have missed a closer competitor,
+            // so a lead between 20 and 30 is not enough.
+            between += usize::from(searches("overlap") == ["challenge", "complete"]);
+        }
+        assert!(between > 0);
+    }
+
+    #[test]
+    fn a_challenged_overlap_is_searched_completely_and_can_lose() {
+        let (genome, r1, r2) = repeat_at_both_ends(8);
+        let (record, searches) = map_overlap(&genome, &r1, &r2);
         assert_eq!(searches, ["challenge", "complete"]);
         assert_eq!(
             record.representative.as_ref().map(|p| p.relation),

@@ -606,7 +606,8 @@ fn select(
                 continue;
             }
             if pass == 1 && n >= limits.compared {
-                // Never compared base by base.
+                // Never compared base by base, so a competitor can be missed.
+                diagnostics.anchor_budget_reached = true;
                 break;
             }
             let chain = ranking.chains[i];

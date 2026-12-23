@@ -154,6 +154,16 @@ impl CandidateWindows {
         }
     }
 
+    /// Keep only the seeded raw bases.
+    pub(super) fn release_anchors(&mut self) {
+        self.anchors = Vec::new();
+        let bytes = self.seed_observations.iter().map(Vec::capacity).sum();
+        let seeds = self._memory.as_mut().and_then(|m| m.split_off_bytes(bytes));
+        if seeds.is_some() {
+            self._memory = seeds;
+        }
+    }
+
     /// The loci of an overlap search as anchors of the two separated mates.
     fn separated(
         &self,
