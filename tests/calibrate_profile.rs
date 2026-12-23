@@ -46,7 +46,11 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
     };
     // R1 template ends at raw cycles 44 and 58. Both last template bases
     // are reference CpGs; one is retained (M), the other converted (U).
-    for (i, (start, end, terminal)) in [(2, 46, "C"), (10, 68, "T")].into_iter().enumerate() {
+    // Two other template ends are CHG (CTG, position 61) and CHH (CTA, position 43).
+    for (i, (start, end, terminal)) in [(2, 46, "C"), (10, 68, "T"), (5, 61, "C"), (5, 43, "T")]
+        .into_iter()
+        .enumerate()
+    {
         let mut template = REF[start..end - 1].replace('C', "T");
         template.push_str(terminal);
         pair(
@@ -123,8 +127,24 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
         assert_eq!(value("0", mate, end, "1", "cpg_u"), 1);
         assert_eq!(value("1", mate, end, "1", "cpg_m"), 0);
         assert_eq!(value("1", mate, end, "1", "cpg_u"), 0);
+        for (column, n) in [
+            ("cpg_n", 2),
+            ("chg_m", 1),
+            ("chg_u", 0),
+            ("chg_n", 1),
+            ("chh_m", 0),
+            ("chh_u", 1),
+            ("chh_n", 1),
+        ] {
+            assert_eq!(value("0", mate, end, "1", column), n, "{mate} {column}");
+            assert_eq!(
+                value("1", mate, end, "1", column),
+                0,
+                "trimmed {mate} {column}"
+            );
+        }
     }
-    assert_eq!(value("0", "R1", "read-through-3p", "1", "compared"), 2);
+    assert_eq!(value("0", "R1", "read-through-3p", "1", "compared"), 4);
     assert_eq!(
         value(
             "0",
@@ -135,13 +155,19 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
         ),
         0
     );
-    assert_eq!(value("0", "R1", "read-through-3p", "1", "clip_eligible"), 2);
+    assert_eq!(value("0", "R1", "read-through-3p", "1", "clip_eligible"), 4);
     assert_eq!(value("0", "R1", "read-through-3p", "1", "clipped"), 0);
     assert_eq!(value("0", "R1", "ordinary-3p", "1", "clip_eligible"), 1);
+    // Only the ordinary read spans this axis: in its untrimmed last 15 bp,
+    // CAG at distance 8 and CCT at distance 15 are both converted.
+    assert_eq!(value("0", "R1", "ordinary-3p", "8", "chg_u"), 1);
+    assert_eq!(value("0", "R1", "ordinary-3p", "15", "chh_u"), 1);
+    assert_eq!(value("0", "R1", "ordinary-3p", "1", "chg_n"), 0);
+    assert_eq!(value("0", "R1", "ordinary-3p", "1", "chh_n"), 0);
     assert_eq!(value("0", "R1", "5p", "11", "nonconversion_mismatches"), 1);
     for placement in ["0", "1"] {
         assert_eq!(value(placement, "R1", "raw-3p", "1", "base_other"), 1);
-        assert_eq!(value(placement, "R1", "raw-3p", "1", "raw_bases"), 4);
-        assert_eq!(value(placement, "R1", "raw-3p", "1", "q_sum"), 120);
+        assert_eq!(value(placement, "R1", "raw-3p", "1", "raw_bases"), 6);
+        assert_eq!(value(placement, "R1", "raw-3p", "1", "q_sum"), 200);
     }
 }

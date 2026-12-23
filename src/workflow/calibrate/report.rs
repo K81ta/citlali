@@ -178,9 +178,10 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         for (i,p) in r.placements.iter().enumerate(){let d=&p.diagnostics;writeln!(w,"{i}\t{}\t{}\t{}\t{}\t{}",end_values(p.trim),d.pairs,d.mapped,d.unmapped,d.no_template_reads)?;}
         Ok(())
     })?;
-    table(root,"calibrate-cycles.tsv","placement\tmate\tend\tdistance_bp\tcpg_m\tcpg_u\tcompared\tnonconversion_mismatches\tclip_eligible\tclipped\traw_bases\tbase_a\tbase_c\tbase_g\tbase_t\tbase_other\tq_sum",|w|{
+    table(root,"calibrate-cycles.tsv","placement\tmate\tend\tdistance_bp\tcpg_m\tcpg_u\tcompared\tnonconversion_mismatches\tclip_eligible\tclipped\traw_bases\tbase_a\tbase_c\tbase_g\tbase_t\tbase_other\tq_sum\tcpg_n\tchg_m\tchg_u\tchg_n\tchh_m\tchh_u\tchh_n",|w|{
         for (i,p) in r.placements.iter().enumerate(){for c in &p.diagnostics.cycles{
-            writeln!(w,"{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",c.mate,c.end,c.bp,c.methylated,c.unmethylated,c.compared,c.mismatches,c.clip_eligible,c.clipped,c.raw_bases,c.bases[0],c.bases[1],c.bases[2],c.bases[3],c.bases[4],c.phred_sum)?;
+            let [[cm,cu], [gm,gu], [hm,hu]] = c.methylation;
+            writeln!(w,"{i}\t{}\t{}\t{}\t{cm}\t{cu}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{gm}\t{gu}\t{}\t{hm}\t{hu}\t{}",c.mate,c.end,c.bp,c.compared,c.mismatches,c.clip_eligible,c.clipped,c.raw_bases,c.bases[0],c.bases[1],c.bases[2],c.bases[3],c.bases[4],c.phred_sum,cm+cu,gm+gu,hm+hu)?;
         }}
         Ok(())
     })?;
@@ -411,25 +412,21 @@ fn write_html(
             if j > 0 {
                 w.write_all(b",")?;
             }
-            write!(
-                w,
-                "[{}, {},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
-                text_json(c.mate),
-                text_json(c.end),
-                c.bp,
-                c.methylated,
-                c.unmethylated,
-                c.compared,
-                c.mismatches,
-                c.clip_eligible,
-                c.clipped,
-                c.raw_bases,
-                c.bases[0],
-                c.bases[1],
-                c.bases[2],
-                c.bases[3],
-                c.bases[4],
-                c.phred_sum
+            serde_json::to_writer(
+                &mut w,
+                &(
+                    c.mate,
+                    c.end,
+                    c.bp,
+                    c.methylation,
+                    c.compared,
+                    c.mismatches,
+                    c.clip_eligible,
+                    c.clipped,
+                    c.raw_bases,
+                    c.bases,
+                    c.phred_sum,
+                ),
             )?;
         }
         write!(w,"]</script><template id=\"physical-{i}\"><p>{} mapped · {} unmapped · {} reads without a template interval.</p><table><thead><tr><th>Measure</th><th>Category</th><th>Count</th></tr></thead><tbody>",d.mapped,d.unmapped,d.no_template_reads)?;
@@ -540,8 +537,7 @@ mod tests {
                         mate: "R1",
                         end: "read-through-3p",
                         bp: 1,
-                        methylated: m,
-                        unmethylated: u,
+                        methylation: [[m, u], [0, 0], [0, 0]],
                         ..Default::default()
                     },
                     DiagnosticCycle {
