@@ -28,6 +28,7 @@ pub(super) fn compare(before: &Path, after: &Path) -> Result<CallDifference, Str
         ..Default::default()
     };
     loop {
+        crate::runtime::cancel::check()?;
         let order = match (&l.row, &r.row) {
             (Some(a), Some(b)) => (a.key.len(), &a.key).cmp(&(b.key.len(), &b.key)),
             (Some(_), None) => Ordering::Less,

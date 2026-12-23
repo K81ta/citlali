@@ -262,6 +262,7 @@ impl<'a> ReadView<'a> {
 
 #[derive(Debug)]
 pub enum InputError {
+    Cancelled,
     Configuration(String),
     Io {
         source_id: u64,
@@ -310,6 +311,7 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("input cancelled"),
             Self::Configuration(message) => f.write_str(message),
             Self::Io {
                 source_id,

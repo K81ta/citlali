@@ -102,7 +102,9 @@ to add other metrics from the [CITLALI JSON report](../reference/reports.md).
 
 `run` and `export` build their outputs in a temporary directory beside the output path. Sorting uses a second temporary directory, also beside the output path. Use `--tmp` to place this one under another existing directory.
 
-The output path must be new. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again. A process that was killed can leave temporary files behind.
+The output path must be new. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again.
+
+On Linux, Ctrl-C (SIGINT) and SIGTERM ask `run`, `export`, and `calibrate` to stop, discard their unpublished output, and remove their own scratch. If input is blocked on a pipe, also stop its producer. Use a job-private directory for `--tmp` on a scheduler: SIGKILL cannot be handled and can leave scratch and an unpublished stage behind.
 
 ## Memory budget
 
