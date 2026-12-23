@@ -1,5 +1,7 @@
 //! One transient physical-template sort shared by BAM and methylation.
 
+pub(crate) mod replay;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -137,6 +139,17 @@ impl<'a> MoleculeConsumer<'a> {
         bam: Option<&mut BamConsumer<'a>>,
         meth: Option<&mut MolecularMethylationConsumer<'a>>,
     ) -> Result<(), String> {
+        self.push_inner(record, derivability, bam, meth, false)
+    }
+
+    fn push_inner(
+        &mut self,
+        record: &FragmentRecord,
+        derivability: MoleculeKeyDerivability,
+        bam: Option<&mut BamConsumer<'a>>,
+        meth: Option<&mut MolecularMethylationConsumer<'a>>,
+        plan_only: bool,
+    ) -> Result<(), String> {
         let Some(sorter) = self.sorter.as_mut() else {
             if let Some(bam) = bam {
                 bam.push_unresolved(record)
@@ -176,14 +189,18 @@ impl<'a> MoleculeConsumer<'a> {
                     bam.push_unresolved(record)
                         .map_err(|error| error.to_string())?;
                 }
-                if let Some(meth) = meth {
+                if meth.is_some() || plan_only {
                     if matches!(
                         reason,
                         KeyUnavailableReason::EndpointUnresolved | KeyUnavailableReason::EqualBest
                     ) && let Some(endpoint) = record.partial_molecule_endpoint()
                     {
-                        let evidence =
-                            meth.prepare(record, self.sample, self.library, Some(endpoint.role))?;
+                        let evidence = meth
+                            .map(|m| {
+                                m.prepare(record, self.sample, self.library, Some(endpoint.role))
+                            })
+                            .transpose()?
+                            .unwrap_or_default();
                         sorter
                             .push(Candidate {
                                 key: endpoint.collision_key(),
@@ -197,7 +214,9 @@ impl<'a> MoleculeConsumer<'a> {
                     } else {
                         #[cfg(feature = "diagnostics")]
                         crate::diagnostics::quantification_unavailable(record.global_ordinal);
-                        meth.unavailable();
+                        if let Some(meth) = meth {
+                            meth.unavailable();
+                        }
                     }
                 }
                 return Ok(());
@@ -209,21 +228,20 @@ impl<'a> MoleculeConsumer<'a> {
         } else {
             Vec::new()
         };
-        let evidence = if let Some(meth) = meth {
-            if record.r2.is_some() {
-                for endpoint in key.endpoints {
-                    sorter
-                        .push(Candidate {
-                            key: endpoint.collision_key(),
-                            payload: CandidatePayload::EndpointBlocked,
-                        })
-                        .map_err(|error| error.to_string())?;
-                }
+        if (meth.is_some() || plan_only) && record.r2.is_some() {
+            for endpoint in key.endpoints {
+                sorter
+                    .push(Candidate {
+                        key: endpoint.collision_key(),
+                        payload: CandidatePayload::EndpointBlocked,
+                    })
+                    .map_err(|error| error.to_string())?;
             }
-            meth.prepare(record, self.sample, self.library, None)?
-        } else {
-            MolecularEvidence::default()
-        };
+        }
+        let evidence = meth
+            .map(|m| m.prepare(record, self.sample, self.library, None))
+            .transpose()?
+            .unwrap_or_default();
         sorter
             .push(Candidate {
                 key: encoded,
@@ -242,8 +260,17 @@ impl<'a> MoleculeConsumer<'a> {
 
     pub(crate) fn finish(
         self,
+        bam: Option<&mut BamConsumer<'a>>,
+        meth: Option<&mut MolecularMethylationConsumer<'a>>,
+    ) -> Result<MoleculeSummary, String> {
+        self.finish_inner(bam, meth, None)
+    }
+
+    fn finish_inner(
+        self,
         mut bam: Option<&mut BamConsumer<'a>>,
         mut meth: Option<&mut MolecularMethylationConsumer<'a>>,
+        mut plan: Option<&mut replay::PlanBuilder<'_>>,
     ) -> Result<MoleculeSummary, String> {
         let Some(mut sorter) = self.sorter else {
             return Ok(MoleculeSummary {
@@ -267,7 +294,18 @@ impl<'a> MoleculeConsumer<'a> {
                 let next = match (pending.as_mut(), candidate) {
                     (Some(group), Some(next)) if group.same_prefix(&next) => {
                         if group.accepts(&next) {
+                            if let Some(plan) = plan.as_deref_mut()
+                                && matches!(group.best.payload, CandidatePayload::Partial { .. })
+                                && let CandidatePayload::Partial { ordinal, .. } = next.payload
+                            {
+                                plan.partial(ordinal, group_ordinal, false)?;
+                            }
                             if let Some(duplicate) = group.join(next) {
+                                if let Some(plan) = plan.as_deref_mut()
+                                    && let CandidatePayload::Complete { ordinal, .. } = duplicate
+                                {
+                                    plan.duplicate(ordinal, &group.best.key)?;
+                                }
                                 emit(
                                     duplicate,
                                     group_ordinal,
@@ -310,6 +348,20 @@ impl<'a> MoleculeConsumer<'a> {
                 let complete = matches!(group.best.payload, CandidatePayload::Complete { .. });
                 let partial = matches!(group.best.payload, CandidatePayload::Partial { .. });
                 let key = complete.then_some((group.best.key.as_slice(), group.cuts.as_slice()));
+                if let Some(plan) = plan.as_deref_mut() {
+                    match group.best.payload {
+                        CandidatePayload::Complete { ordinal, .. } => plan.representative(
+                            ordinal,
+                            group_ordinal,
+                            &group.best.key,
+                            &group.cuts,
+                        )?,
+                        CandidatePayload::Partial { ordinal, .. } => {
+                            plan.partial(ordinal, group_ordinal, true)?
+                        }
+                        CandidatePayload::EndpointBlocked => {}
+                    }
+                }
                 emit(
                     group.best.payload,
                     group_ordinal,
@@ -489,9 +541,9 @@ fn emit(
             }
         }
         CandidatePayload::Partial { evidence, .. } => {
-            // Partial candidates enter the sort only during Meth export.
-            meth.expect("partial evidence requires a methylation consumer")
-                .push_group(evidence, group_ordinal)?;
+            if let Some(meth) = meth {
+                meth.push_group(evidence, group_ordinal)?;
+            }
         }
         CandidatePayload::EndpointBlocked => {}
     }

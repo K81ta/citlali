@@ -17,7 +17,7 @@ use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::methylation::aggregation::{
     BismarkCoverageConfig, CoverageTarget, MolecularMethylationConsumer,
 };
-use crate::molecule::MoleculeConsumer;
+use crate::molecule::{replay::Replay, MoleculeConsumer};
 use crate::reference::CanonicalReference;
 use crate::runtime::{
     budget::resolve_memory_budget, external_sort::SpillDiskTracker, memory::MemoryBudget,
@@ -99,49 +99,99 @@ fn native_args(request: &Request) -> Vec<String> {
     argv
 }
 
-fn quantify(
-    reference: &CanonicalReference,
-    source: &SourceCatalogEntry,
-    records: &PlacementRecords,
-    scratch: &Path,
-    limit: usize,
-    calls_path: Option<PathBuf>,
-    spill: &SpillDiskTracker,
-) -> Result<Counts, String> {
-    let memory = MemoryBudget::new(limit).map_err(|e| e.to_string())?;
-    let coverage =
-        BismarkCoverageConfig::calibration(CoverageTarget::Sample(SampleId::new(1)), calls_path);
-    let ends = source.end_intervals;
-    let mut meth = MolecularMethylationConsumer::new(
-        reference,
-        coverage,
-        ends,
-        &external_sort_config(scratch.join("quant-sort")),
-        &memory,
-        spill,
-    )?;
-    let mut groups = MoleculeConsumer::new(
-        source,
-        source.molecule_grouping,
-        external_sort_config(scratch.join("molecule-sort")),
-        &memory,
-        spill,
-    )?;
-    records.replay(
-        reference,
-        source.molecule_grouping,
-        &memory,
-        |record, key| groups.push(record, key, None, Some(&mut meth)),
-    )?;
-    groups.finish(None, Some(&mut meth))?;
-    let metrics = meth.finish()?;
-    let cg = metrics.details.context_calls.cg;
-    Ok(Counts {
-        methylated: cg.methylated,
-        unmethylated: cg.unmethylated,
-        no_calls: cg.no_call,
-        sites: cg.callable_sites,
-    })
+struct Quantification<'a> {
+    reference: &'a CanonicalReference,
+    records: &'a PlacementRecords,
+    scratch: &'a Path,
+    memory: &'a MemoryBudget,
+    spill: &'a SpillDiskTracker,
+}
+
+impl Quantification<'_> {
+    fn plan(&self, source: &SourceCatalogEntry) -> Result<PathBuf, String> {
+        let policy = source.molecule_grouping;
+        let mut groups = MoleculeConsumer::new(
+            source,
+            policy,
+            external_sort_config(self.scratch.join("molecule-sort")),
+            self.memory,
+            self.spill,
+        )?;
+        self.records
+            .replay(self.reference, self.memory, |record, key| {
+                groups.plan_record(record, key.unwrap_or_else(|| record.molecule_key(policy)))
+            })?;
+        let path = self.scratch.join("molecule-plan");
+        groups.write_plan(&path)?;
+        Ok(path)
+    }
+
+    fn counts(
+        &self,
+        source: &SourceCatalogEntry,
+        masks: &[(FragmentEndIntervals, Option<PathBuf>)],
+        plan: Option<&Path>,
+    ) -> Result<Vec<Counts>, String> {
+        let mut cfg = external_sort_config(self.scratch.join("molecule-sort"));
+        let mut qcfg = external_sort_config(self.scratch.join("quant-sort"));
+        // The shared budget is unchanged. Split each sorter's run target
+        // between the masks whose native reducers coexist during this scan.
+        cfg.run_budget_divisor *= masks.len();
+        qcfg.run_budget_divisor *= masks.len();
+        let mut consumers = masks
+            .iter()
+            .map(|(ends, file)| {
+                let coverage = BismarkCoverageConfig::calibration(
+                    CoverageTarget::Sample(SampleId::new(1)),
+                    file.clone(),
+                );
+                MolecularMethylationConsumer::new(
+                    self.reference,
+                    coverage,
+                    *ends,
+                    &qcfg,
+                    self.memory,
+                    self.spill,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(plan) = plan {
+            let mut replay = Replay::open(plan, &cfg, self.memory, self.spill, masks.len())?;
+            self.records
+                .replay(self.reference, self.memory, |record, _| {
+                    replay.push(record, source, &mut consumers)
+                })?;
+            replay.finish(&mut consumers)?;
+        } else {
+            let [meth] = consumers.as_mut_slice() else {
+                unreachable!()
+            };
+            let policy = source.molecule_grouping;
+            let mut groups = MoleculeConsumer::new(source, policy, cfg, self.memory, self.spill)?;
+            self.records
+                .replay(self.reference, self.memory, |record, key| {
+                    groups.push(
+                        record,
+                        key.unwrap_or_else(|| record.molecule_key(policy)),
+                        None,
+                        Some(meth),
+                    )
+                })?;
+            groups.finish(None, Some(meth))?;
+        }
+        consumers
+            .into_iter()
+            .map(|m| {
+                let cg = m.finish()?.details.context_calls.cg;
+                Ok(Counts {
+                    methylated: cg.methylated,
+                    unmethylated: cg.unmethylated,
+                    no_calls: cg.no_call,
+                    sites: cg.callable_sites,
+                })
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn execute(request: Request) -> Result<(), String> {
@@ -257,33 +307,52 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         profiles.push(diagnostics.finish(&input_cycles)?);
         map_elapsed += start.elapsed();
         let start = Instant::now();
-        for &id in members {
-            at[id] = j;
-            let must_compare = !neighbors[id].is_empty();
-            let source = SourceCatalogEntry {
-                end_intervals: plan.conditions[id].intervals(),
-                ..catalog.sources()[0].clone()
-            };
-            counts[id] = quantify(
-                &opened.reference,
-                &source,
-                &cache,
-                dir.path(),
-                opened.with_indexes - cache.retained_bytes(),
-                must_compare.then(|| call_file(id)),
-                &spill,
-            )?;
-            ready[id] = true;
-            for (from, to) in neighbors[id].clone() {
-                if ready[from] && ready[to] {
-                    compared.insert(
-                        (from, to),
-                        calls::compare(&call_file(from), &call_file(to))?,
-                    );
-                    for endpoint in [from, to] {
-                        neighbors[endpoint].remove(&(from, to));
-                        if neighbors[endpoint].is_empty() {
-                            fs::remove_file(call_file(endpoint)).map_err(|e| e.to_string())?;
+        let memory = MemoryBudget::new(opened.with_indexes - cache.retained_bytes())
+            .map_err(|e| e.to_string())?;
+        let quant = Quantification {
+            reference: &opened.reference,
+            records: &cache,
+            scratch: dir.path(),
+            memory: &memory,
+            spill: &spill,
+        };
+        // Retained placements replay directly; writing and rescanning a plan
+        // adds temporary I/O without a consistent small-screen benefit.
+        let group_plan = (cache.spilled()
+            && members.len() > 1
+            && request.molecule_grouping == MoleculeGroupingPolicy::Coordinate)
+            .then(|| quant.plan(&catalog.sources()[0]))
+            .transpose()?;
+        // Decode a disk-backed placement only once for each pair of masks.
+        // Never scale simultaneous reducers, nor their working memory, with
+        // the number of conditions. Retained placements need no decode.
+        let width = if group_plan.is_some() { 2 } else { 1 };
+        for chunk in members.chunks(width) {
+            let masks = chunk
+                .iter()
+                .map(|&id| {
+                    (
+                        plan.conditions[id].intervals(),
+                        (!neighbors[id].is_empty()).then(|| call_file(id)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let measured = quant.counts(&catalog.sources()[0], &masks, group_plan.as_deref())?;
+            for (&id, result) in chunk.iter().zip(measured) {
+                counts[id] = result;
+                at[id] = j;
+                ready[id] = true;
+                for (from, to) in neighbors[id].clone() {
+                    if ready[from] && ready[to] {
+                        compared.insert(
+                            (from, to),
+                            calls::compare(&call_file(from), &call_file(to))?,
+                        );
+                        for endpoint in [from, to] {
+                            neighbors[endpoint].remove(&(from, to));
+                            if neighbors[endpoint].is_empty() {
+                                fs::remove_file(call_file(endpoint)).map_err(|e| e.to_string())?;
+                            }
                         }
                     }
                 }
