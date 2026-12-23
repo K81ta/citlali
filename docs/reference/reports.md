@@ -66,7 +66,7 @@ These counts describe the finite search. For example, `genomic_candidates` count
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 
-`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts are independent of MAPQ and duplicate selection.
+`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts always use the original run’s grouping policy, even when export overrides it, and are independent of MAPQ and duplicate selection. See [`execution_summary`](#execution_summary) for the policy and grouping results applied to the current outputs.
 
 ## `execution_summary`
 

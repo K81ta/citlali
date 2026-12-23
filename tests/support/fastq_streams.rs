@@ -194,7 +194,7 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
         (
             Some([r1[0].as_slice(), b"@different/1\nA\n+\nI\n"].concat()),
             Some(r2_path.as_path()),
-            "R1/R2 identity mismatch",
+            "input source 1 pair 2: R1/R2 identity mismatch (headers 12/9 bytes): different vs second",
         ),
         (
             None,
@@ -288,10 +288,17 @@ fn interleaved_rejects_incomplete_mismatched_reversed_and_conflicting_input() {
     };
     for (input, error) in [
         (r1[0].clone(), "R2 reached EOF"),
-        ([&r1[0][..], &r2[1]].concat(), "identity mismatch"),
         (
-            [&r2[0][..], &r1[0]].concat(),
-            "header declares R2 but expected R1",
+            [&r1[0][..], &r2[0], &r1[1], &r2[0]].concat(),
+            "input source 1 pair 2: R1/R2 identity mismatch (headers 9/8 bytes): second vs first",
+        ),
+        (
+            [&r1[0][..], &r2[0], &r2[1], &r1[1]].concat(),
+            "input source 1 pair 2: header declares R2 but expected R1. Check mate order.",
+        ),
+        (
+            [&r1[0][..], &r2[0], &r1[1], b"@second/2\nAC\n+\nI\n"].concat(),
+            "input source 1 R2 FASTQ record 4: sequence/quality length mismatch",
         ),
     ] {
         failure(pipe(&mut command(), Some(input), false), 1, error);

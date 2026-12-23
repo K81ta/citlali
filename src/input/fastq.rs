@@ -407,7 +407,7 @@ impl<'a> FragmentRecords<'a> {
 
 fn check_paired_headers(
     source_id: u64,
-    record: u64,
+    pair: u64,
     left_header: &[u8],
     right_header: &[u8],
 ) -> Result<(), InputError> {
@@ -416,7 +416,7 @@ fn check_paired_headers(
     if left != right {
         return Err(InputError::PairIdentityMismatch {
             source_id,
-            record,
+            pair,
             left_role: ReadRole::R1,
             right_role: ReadRole::R2,
             left_header_bytes: left_header.len(),
@@ -434,13 +434,11 @@ fn check_paired_headers(
             .chain(illumina_comment_role(comment))
             .find(|&declared| declared != role)
         {
-            return Err(InputError::InvalidFastq {
+            return Err(InputError::PairRoleMismatch {
                 source_id,
-                role,
-                record,
-                message: format!(
-                    "header declares {declared} but expected {role}. Check mate order."
-                ),
+                pair,
+                expected: role,
+                declared,
             });
         }
     }

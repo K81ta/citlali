@@ -582,11 +582,15 @@ fn invalid_fastq_mates_prevent_publication() {
     let r2 = dir.path().join("r2.fq");
     let output = dir.path().join("result");
     for (left, right, message) in [
-        ("@read/2", "@read/1", "header declares R2 but expected R1"),
+        (
+            "@read/2",
+            "@read/1",
+            "input source 1 pair 1: header declares R2 but expected R1. Check mate order.",
+        ),
         (
             "@read 1:N:0:ACGT",
             "@read 1:N:0:ACGT",
-            "header declares R1 but expected R2",
+            "input source 1 pair 1: header declares R1 but expected R2. Check mate order.",
         ),
     ] {
         fs::write(&r1, format!("{left}\nACGT\n+\nIIII\n")).unwrap();
