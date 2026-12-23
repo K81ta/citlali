@@ -2,14 +2,14 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "preparation; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and trim lengths wait for the calibration runs",
-  "execution": "smoke test only (2026-12-23): the first 20,000 pairs of one run per library, on one chromosome, to check commands and evaluation code. It gives no accuracy result. The panels are not started; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and the calibration runs come next",
+  "status": "preparation; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0. Trim lengths and cfDNA insert sizes are recorded from the 500k calibration runs (2026-12-23). No evaluation panel has been started",
+  "execution": "Smoke test (2026-12-23) and 500k calibration slices (2026-12-23) are complete; no evaluation panel has been started. The smoke test used the first 20,000 pairs of one run per library on one chromosome, to check commands and evaluation code. The calibration used the first 500,000 pairs of six libraries on full GRCh38 and full GRCm38.p3, to set trim lengths, confirm the strands of GSE76261 and measure cfDNA insert sizes. Neither gives an accuracy result. The mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
-    "not_done": "No complete FASTQ was downloaded, so MD5 values are unchecked. Adapters, tails and read contents were only seen in the first 20,000 pairs of the smoke-test runs.",
+    "not_done": "No complete FASTQ was downloaded, so MD5 values are unchecked. Adapters, tails and read contents were only seen in the first 20,000 pairs of the smoke-test runs and the first 500,000 pairs of the calibration runs. Trim lengths were measured on one run per library; HG005 and the other EpiQC laboratories were not checked, and the EM-seq lengths were not checked outside chr1.",
     "read_pairs": "ENA read_count; mean_mate_length is base_count / read_count / 2",
-    "later_checks": "2026-12-23: short_read_dna, by ENA filereport, GEO SOFT and HTTP HEAD (FASTQ and BED sizes)."
+    "later_checks": "2026-12-23: short_read_dna, by ENA filereport, GEO SOFT and HTTP HEAD (FASTQ and BED sizes). 2026-12-23: 500k calibration slices of SRR13051113, SRR13051147, SRR19268564, SRR3088015, SRR35758676 and SRR35758675: gzip integrity, matching R1 and R2 names, end bias, strands, poly-G tails and insert sizes."
   },
   "manual_confirmation": [
     {
@@ -22,15 +22,11 @@
     },
     {
       "item": "GSE76261 trimming",
-      "reason": "GEO gives no clip length and no Bismark strand option. The deposited reads were already filtered. The strand option is settled: the smoke test found both orientations, so the panel runs as non-directional (see direction_basis)."
+      "reason": "GEO gives no clip length and no Bismark strand option. The deposited reads were already filtered, but the 500k calibration slice (SRR3088015) still has 5-prime bias over cycles 1-9 of both mates, and an adapter match of at least 5 bp in 4.6% of the reads of each mate. The matched lengths are therefore measured, not taken from the study. The strand option is settled: the smoke test and the 500k calibration found both orientations, so the panel runs as non-directional (see direction_basis)."
     },
     {
       "item": "PRJNA1338699 adapter state",
-      "reason": "Mate lengths vary (mean 148, SD 7 to 12), so some trimming probably preceded deposition, but adapters were not fully removed: the smoke test found adapter in at least 330 of the first 20,000 pairs. No linked publication was found in the record."
-    },
-    {
-      "item": "matched trim lengths",
-      "reason": "Null until measured on the calibration runs."
+      "reason": "Mate lengths vary (35-151 nt, mean 148-149 in the 500k calibration slices), so some trimming probably preceded deposition, but adapters were not fully removed: 1.1-1.2% of the R1 and 2.4-3.2% of the R2 reads match at least 5 bp of adapter in the first 500,000 pairs of SRR35758676 and SRR35758675. No linked publication was found in the record."
     }
   ],
   "references": {
@@ -472,7 +468,8 @@
       "notes": [
         "Runs of one library are pooled before duplicate marking.",
         "HG005 EM-seq has one replicate per laboratory, so its replicate pair also contains the laboratory effect.",
-        "The Accel-NGS kit adds an Adaptase tail. The EPIC_* runs are Methyl Capture bisulfite reads, not the array, and are no orthogonal truth."
+        "The Accel-NGS kit adds an Adaptase tail. The EPIC_* runs are Methyl Capture bisulfite reads, not the array, and are no orthogonal truth.",
+        "SRR13051147 (EM-seq calibration run) is coordinate-sorted: 99.9% of the confident reads in its first 500,000 pairs hit chr1:0.8-9.9 Mb. Its adapters are N-masked. Check every EM-seq evaluation run for its sort order before use, and sample any subset uniformly from the whole file, never from its first pairs. The mapping rate, CpG level and duplicate rate of that slice do not describe the library."
       ],
       "preprocessing": {
         "original_study": {
@@ -485,15 +482,41 @@
         },
         "matched_5p_3p": {
           "purpose": "mapper attribution: every tool reads the same FASTQ",
-          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
+          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} {EXTRA_TRIM_GALORE} --cores {threads} --basename {library} -o {out} {r1} {r2}",
           "citlali_options": "--trim 0 --trim-3p 0",
-          "lengths": null,
+          "lengths": {
+            "wgbs": {
+              "clip5_r1": 3,
+              "clip5_r2": 20,
+              "clip3_r1": 20,
+              "clip3_r2": 3,
+              "extra_trim_galore": ""
+            },
+            "em_seq": {
+              "clip5_r1": 0,
+              "clip5_r2": 3,
+              "clip3_r1": 3,
+              "clip3_r2": 1,
+              "extra_trim_galore": "--trim-n"
+            }
+          },
+          "lengths_basis": {
+            "method": "First 500,000 pairs of each calibration run on full GRCh38, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). The thresholds for a biased cycle were set after inspecting the curves, so they make the choice consistent, not blind. citlali calibrate meth does not recommend lengths; they are a reading of its counts and of the Bismark M-bias. The 3-prime clip of one mate equals the 5-prime clip of the other, and is at least 1.",
+            "wgbs": "SRR13051113. R2 starts with an added sequence of variable length. A first try with 15 at the R2 5-prime end left 2.3% CHH at the first remaining cycle, against a 0.4% plateau, because pairs with longer tails had not mapped before clipping. It was therefore retested at 20, which leaves 0.8%. The recorded lengths raise the Bismark unique pairs from 52.3% to 81.5%.",
+            "em_seq": "SRR13051147. The adapters are already masked with N, so Trim Galore cannot find them and the 3-prime clips would remove N instead of the biased bases. --trim-n is therefore required; it gains 3,881 Bismark unique pairs with the same clips (343,956 to 347,837). The run is coordinate-sorted and its first 500,000 pairs lie on chr1:0.8-9.9 Mb, so the EM-seq trims are unchecked outside chr1."
+          },
           "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
         },
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
-          "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
+          "citlali": {
+            "wgbs": "raw FASTQ; --trim 3,20 --trim-3p 20,3",
+            "em_seq": "raw FASTQ; --trim 0,3 --trim-3p 3,1. The adapters are N-masked, so on raw reads there is no adapter sequence to find, and --trim-3p relies on the mate overlap to locate the fragment end."
+          },
+          "bismark_biscuit_scbsmap": {
+            "wgbs": "trim_galore as in matched, without --no_poly_g",
+            "em_seq": "trim_galore as in matched, with --trim-n and without --no_poly_g"
+          }
         },
         "calibration_runs": [
           {
@@ -916,13 +939,19 @@
           "purpose": "mapper attribution: every tool reads the same FASTQ",
           "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
           "citlali_options": "--trim 0 --trim-3p 0",
-          "lengths": null,
+          "lengths": {
+            "clip5_r1": 10,
+            "clip5_r2": 10,
+            "clip3_r1": 10,
+            "clip3_r2": 10
+          },
+          "lengths_basis": "First 500,000 pairs of SRR19268564 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). Both mates and both tools show a clear break after cycle 9. Cycle 10 of R1 is borderline, so one base is added. The lengths raise the Bismark unique pairs from 25.2% to 45.1%. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
           "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
         },
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
-          "bismark_biscuit_scbsmap": "trim_galore as in matched, with --poly_g instead of --no_poly_g. Give it explicitly: automatic detection stayed off in the smoke test (SRR19268564), although 3.4% of the R2 reads have a poly-G tail."
+          "citlali": "raw FASTQ; --trim 10,10 --trim-3p 10,10",
+          "bismark_biscuit_scbsmap": "trim_galore as in matched, with --poly_g instead of --no_poly_g. Give --poly_g explicitly, because automatic detection depends on the sample size: for SRR19268564 it stayed off on the 20,000-pair smoke slice and turned on at 500,000 pairs (320 of 500,000 reads detected). There its output is byte-identical to that of explicit --poly_g: both drop 20,258 pairs, against 1,506 with --no_poly_g."
         },
         "calibration_runs": [
           {
@@ -962,7 +991,7 @@
       "bioproject": "PRJNA306858",
       "reference": "mouse",
       "direction": "non-directional",
-      "direction_basis": "Base composition of the first 20,000 raw pairs, without a mapper: SRR3088017 has 60.0% PBAT-like and 40.0% directional-like pairs, SRR3088015 61.8% and 38.2%. The control GSE203292 (SRR19268564) has 99.7% PBAT-like pairs. Mapping agrees: about 35% of the placements are original-strand in both CITLALI -d non-directional and Bismark --non_directional. The primers alone suggest PBAT, because the first-strand primer carries the P5 adapter, but -d pbat cannot place the directional pairs. SRR3088018 was not checked.",
+      "direction_basis": "Base composition of the first 20,000 raw pairs, without a mapper: SRR3088017 has 60.0% PBAT-like and 40.0% directional-like pairs, SRR3088015 61.8% and 38.2%. The 500k calibration on full GRCm38.p3 confirms it for SRR3088015: 63.0% PBAT-like and 37.0% directional-like raw pairs, 62.8% and 37.2% of the CITLALI R1 placements at MAPQ >= 20, and 65.4% and 34.6% of the Bismark unique pairs. The control GSE203292 (SRR19268564) has 99.7% PBAT-like pairs. Mapping of the smoke-test slices agreed: about 35% of the placements are original-strand in both CITLALI -d non-directional and Bismark --non_directional. The primers alone suggest PBAT, because the first-strand primer carries the P5 adapter, but -d pbat cannot place the directional pairs. SRR3088018 was not checked.",
       "non_directional_commands": {
         "use": "Instead of the directional and PBAT options in commands. Steps not listed here are the same.",
         "citlali": "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d non-directional --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}",
@@ -1049,12 +1078,18 @@
           "purpose": "mapper attribution: every tool reads the same FASTQ",
           "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
           "citlali_options": "--trim 0 --trim-3p 0",
-          "lengths": null,
+          "lengths": {
+            "clip5_r1": 10,
+            "clip5_r2": 10,
+            "clip3_r1": 10,
+            "clip3_r2": 10
+          },
+          "lengths_basis": "First 500,000 pairs of SRR3088015 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). The clear break is after cycle 9 in both mates and both tools; cycle 10 of R1 is borderline, so one base is added. The lengths raise the Bismark unique pairs from 16.0% to 25.5%, and the CITLALI CpG calls by 19% on 100,000 pairs. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
           "lengths_rule": "Measure 5-prime and 3-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias report on calibration_runs only. Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
         },
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
+          "citlali": "raw FASTQ; --trim 10,10 --trim-3p 10,10",
           "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
         },
         "calibration_runs": [
@@ -1568,7 +1603,7 @@
           ]
         }
       ],
-      "insert_evidence": "Expected near 167 bp from cfDNA biology; the record states no insert size. The smoke test gives a median of about 166 bp (p5 129, p95 284) from only 196 proper pairs on chr22 with Bowtie 2 MAPQ >= 30. The genome-wide size is pending: measure it, with a MAPQ filter, before calling the library short.",
+      "insert_evidence": "Measured on the first 500,000 raw pairs of each run on full GRCh38 (2026-12-23), as the outer aligned span of proper pairs with both mates at the MAPQ filter. SRR35758676: median 167 bp with Bowtie 2 end-to-end (MAPQ >= 30), 167 with Bowtie 2 --local (MAPQ >= 30) and 166 with CITLALI (MAPQ >= 20); 51-55% of the pairs are at most 167 bp. SRR35758675: 177, 176 and 175 bp; 34-39% are at most 167 bp. Both are short-insert libraries, and the mates overlap almost completely. An adapter match of at least 5 bp remains in 1.1-1.2% of the R1 and 2.4-3.2% of the R2 reads. The share above 500 bp cannot be compared between the tools, because Bowtie 2 only calls pairs proper up to 500 bp by default.",
       "preprocessing": "matched: trim_galore --paired --no_poly_g for both tools; documented: raw reads for CITLALI",
       "poly_g": {
         "prevalence": "evaluate.py polyg {r1} {r2}, on raw FASTQ; the A, C and T tails give the background",
@@ -1678,7 +1713,8 @@
     "environments": "Install fastp 0.20.1 and bwa-mem2 2.3 in two separate pixi or conda environments, because they need different zlib versions. The bwa-mem2 2.3 package reports its version as 2.2.1, so record the package version.",
     "citlali": {
       "commit": "50f4aed254b5be990e4d6dde6c06effd127f80e0",
-      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. Trim lengths are run settings and still wait for the calibration runs."
+      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. The calibration used the prebuilt binary with the SHA-256 in binary_sha256, which is also the panel binary. main has moved past 50f4aed since then (PRs #87, #89 and #90 change src/), so do not rebuild the #72 panel binary from a later main commit unless a new commit is explicitly frozen here. Trim lengths are run settings and are recorded per panel.",
+      "binary_sha256": "acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472"
     }
   },
   "commands": {
@@ -1745,14 +1781,13 @@
       "Report null and unfavourable results."
     ],
     "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Compare it with the search totals under mapping_summary.counts.search in citlali.json, which has no count of limited searches either.",
-    "poly_g": "With --sam, read confident_mapped_fraction (MAPQ >= 20, not ZT:i:1) next to mapped_fraction. In the smoke test CITLALI mapped 665 of the 689 poly-G R2 reads of GSE203292, 646 of them at MAPQ 0 and none above 20.",
+    "poly_g": "With --sam, read confident_mapped_fraction (MAPQ >= 20, not ZT:i:1) next to mapped_fraction. In the first 500,000 pairs of SRR19268564 (GSE203292) on full GRCm38.p3, 3.38% of the R2 reads (16,900) have a poly-G tail. CITLALI maps 99.40% of them, but only 0.67% confidently, against 67.69% of the R2 reads without a tail.",
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
     "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
     "remaining_issue_72_work": [
       "resolve manual_confirmation",
-      "measure trim lengths on the calibration runs, and record them",
-      "measure the genome-wide insert size of short_fragment_dna",
-      "run every panel with the frozen commit and report the results"
+      "check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file",
+      "run every evaluation panel with the frozen commit and report the results; none has been started"
     ],
     "true_3p_endpoints": "evaluate.py endpoints classifies pairs from the raw FASTQ alone. Take the adapter of each mate from the library protocol; an adapter in a CITLALI report is not independent evidence.",
     "dna_placement": "evaluate.py dna compares CITLALI with BWA-MEM2 (standard_dna) or Bowtie 2 (short_fragment_dna, short_read_dna) on the pairs of the raw FASTQ. No aligner is the truth. Use bases and bases_by_stratum only when both tools receive the exact same preprocessed FASTQ: evaluate.py checks BAM read lengths only and cannot distinguish 5′-trimmed from 3′-trimmed reads of equal length. Do not report per-base coordinate agreement for tool-specific preprocessing arms unless the offsets are aligned back to the raw FASTQ."
