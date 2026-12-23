@@ -46,8 +46,11 @@ citlali prepare genome.fa.gz -i meth -o refs/meth
 ### Map one library
 
 ```sh
-citlali run meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample
+citlali run meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional \
+  --sample sample-A --library library-A -o results/sample
 ```
+
+Replace `sample-A` with your biological sample name and `library-A` with the sequencing library name. Reuse the same sample name for different libraries from the same specimen, and use different sample names for different specimens. These [labels are optional](reference/bam.md#header) and are preserved by `export`.
 
 Use a new output directory for each sample. CITLALI places the two mates as observations of one fragment, marks PCR duplicates, and counts molecular CpG observations. The unadjusted run above does not prescribe end exclusions. To measure their effects for your own protocol, see [compare methylation end settings](guide/calibrate.md).
 
@@ -57,7 +60,8 @@ Use `-` in place of one FASTQ path to read plain or gzip-compressed FASTQ from s
 For example, to read R1 from a pipe and R2 from a file:
 
 ```sh
-cat sample_R1.fastq.gz | citlali run meth -r refs/meth -1 - -2 sample_R2.fastq.gz -d directional -o results/sample
+cat sample_R1.fastq.gz | citlali run meth -r refs/meth -1 - -2 sample_R2.fastq.gz -d directional \
+  --sample sample-A --library library-A -o results/sample
 ```
 
 Use `-1 -` by itself for single-end input. For paired-end input, pass `-` for at most
@@ -81,4 +85,4 @@ Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs*
 | `citlali.json` | Read the same sample metrics programmatically or [compare samples with MultiQC](guide/results.md#compare-samples-in-multiqc). |
 | `mapping.citlali-fragments` | Keep this file and the prepared reference to [export other formats](guide/results.md#export) later without reading FASTQ or remapping. |
 
-For your next library on the same assembly, skip preparation: run the mapping command with the new R1, R2, library direction and output path. If the sample has few covered sites, [check the inputs, direction and molecule counts](troubleshooting.md) before interpreting a coverage table.
+For your next library on the same assembly, skip preparation: run the mapping command with the new R1, R2, labels, library direction and output path. If the sample has few covered sites, [check the inputs, direction and molecule counts](troubleshooting.md) before interpreting a coverage table.
