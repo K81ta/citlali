@@ -120,6 +120,14 @@ impl<'a> PackedQuery<'a> {
         2 * matches.count_ones() as i32 - (matches & self.convertible).count_ones() as i32
     }
 
+    /// Matched information of a range of the query without a mismatch.
+    pub(super) fn perfect(&self, span: std::ops::Range<usize>) -> i32 {
+        self.bases[span]
+            .iter()
+            .map(|&base| base_score(self.space, base, base))
+            .sum()
+    }
+
     fn score_at(&self, reference: &[u8], q: usize, r: u64) -> Result<i32> {
         Ok(base_score(
             self.space,

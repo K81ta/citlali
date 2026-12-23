@@ -1,6 +1,7 @@
 //! Each search mechanism on a small reference with known copies.
 use super::*;
 use crate::fragment::ObservedBlock;
+use crate::mapper::align::MethConversion;
 use crate::mapper::discovery::RouteEvidence;
 use crate::mapper::model::GenomicOrientation;
 use crate::reference::prepare_reference;
@@ -63,6 +64,7 @@ fn genome(contigs: &[Vec<u8>]) -> Genome {
 fn route(role: ReadRole, bases: &[u8]) -> SearchRoute {
     SearchRoute {
         bases: bases.to_vec(),
+        quality: vec![40; bases.len()],
         evidence: RouteEvidence::Raw(ObservedBlock {
             role,
             start: 0,
@@ -131,7 +133,9 @@ fn beside_within(
 ) -> Vec<CandidateWindow> {
     let lengths = [queries[0].bases.len(), queries[1].bases.len(), 0];
     let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
-    let mut ranking = Ranking::new(&genome.reference, queries, seeds, lengths, gap).unwrap();
+    let limits = Selection::default();
+    let mut ranking =
+        Ranking::new(&genome.reference, queries, seeds, lengths, gap, limits).unwrap();
     mate::rescue(&mut ranking, gap, limit).unwrap()
 }
 
@@ -271,11 +275,167 @@ fn bases_between_seeds_decide_among_more_copies_than_anchors() {
     let mut read = contigs[origin][..104].to_vec();
     mutate(&mut read, 43..64, 5);
     let (anchors, diagnostics) = search(&genome, &pair(&read, &mate));
-    assert!(diagnostics.anchor_budget_reached);
     assert!(on(&anchors, 0, origin as u64, 0).is_some());
     assert!(on(&anchors, 1, origin as u64, 104).is_some());
-    // The other copies still fill the rest as competitors.
-    assert!((0..origin).any(|c| on(&anchors, 0, c as u64, 0).is_some()));
+    // The other copies lack too much there. A few remain as competitors, and
+    // the rest is ruled out rather than cut off by the limit.
+    let others = (0..origin)
+        .filter(|&c| on(&anchors, 0, c as u64, 0).is_some())
+        .count();
+    assert_eq!(others, Selection::default().ungated);
+    assert!(!diagnostics.anchor_budget_reached);
+}
+
+/// This many contigs that hold `shared` between unrelated bases.
+fn copies(count: u64, seed: u64, shared: &[u8], after: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            [
+                &random(seed + i, 20)[..],
+                shared,
+                &random(seed + 100 + i, after),
+            ]
+            .concat()
+        })
+        .collect()
+}
+
+#[test]
+fn every_competitor_within_the_gate_is_retained() {
+    let read = random(110, 90);
+    let gate = Selection::default().gate;
+    // A substitution costs its two matched bits and the mismatch.
+    let cost = 2 + packed::MISMATCH;
+    let near = (gate / cost) as usize;
+    let ungated = Selection::default().ungated;
+    for (substitutions, retained) in [(near, 3 * ungated), (near + 1, ungated)] {
+        let mut copy = read.clone();
+        // Within the first half, so that the second half is one seed.
+        mutate(&mut copy, 10..10 + 12 * substitutions, 12);
+        let mut contigs = vec![[random(111, 20), read.clone(), random(112, 20)].concat()];
+        contigs.extend(copies(3 * ungated as u64, 1000, &copy, 20));
+        let genome = genome(&contigs);
+        let (anchors, diagnostics) = search(&genome, &[route(ReadRole::R1, &read)]);
+        assert!(on(&anchors, 0, 0, 20).is_some());
+        let found = (1..contigs.len() as u64)
+            .filter(|&c| on(&anchors, 0, c, 20).is_some())
+            .count();
+        assert_eq!(found, retained, "{substitutions} substitutions");
+        assert!(!diagnostics.anchor_budget_reached);
+    }
+}
+
+#[test]
+fn chains_beyond_the_compared_ones_limit_the_search() {
+    let read = random(115, 60);
+    let last = COMPARED_CHAINS as u64;
+    let genome = genome(&vec![read.clone(); COMPARED_CHAINS + 1]);
+    let queries = [route(ReadRole::R1, &read)];
+    let seeds: Vec<_> = (0..=last).map(|c| exact(0, c, 0, 60)).collect();
+    for (compared, retained) in [(COMPARED_CHAINS, false), (COMPARED_CHAINS + 1, true)] {
+        // Room for every chain, so that only the comparison is limited.
+        let limits = Selection {
+            anchors: seeds.len(),
+            compared,
+            ..Selection::default()
+        };
+        let lengths = observed_lengths(&queries);
+        let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
+        let reference = &genome.reference;
+        let mut ranking = Ranking::new(reference, &queries, &seeds, lengths, gap, limits).unwrap();
+        let mut diagnostics = SearchDiagnostics::default();
+        let selected = select(
+            &seeds,
+            &queries,
+            &mut ranking,
+            lengths,
+            seeds.len(),
+            limits,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(on(&selected, 0, last, 0).is_some(), retained);
+        assert_eq!(diagnostics.anchor_budget_reached, !retained);
+        assert_eq!(diagnostics.limited(), !retained);
+    }
+}
+
+#[test]
+fn a_locus_of_one_mate_passes_the_gate_for_what_the_other_may_add() {
+    let bases = random(120, 600);
+    let (r1, r2) = (&bases[100..160], &bases[300..360]);
+    // Exact copies of R1 without any trace of R2.
+    let count = 3 * Selection::default().ungated as u64;
+    let mut contigs = vec![bases.clone()];
+    contigs.extend(copies(count, 2000, r1, 400));
+    let genome = genome(&contigs);
+    let (anchors, _) = search(&genome, &pair(r1, r2));
+    assert!(on(&anchors, 0, 0, 100).is_some() && on(&anchors, 1, 0, 300).is_some());
+    assert!((1..=count).all(|c| on(&anchors, 0, c, 20).is_some()));
+}
+
+#[test]
+fn a_neighbourhood_search_needs_information_and_reliable_words() {
+    let genome = genome(&[random(130, 400)]);
+    let k = genome.index.key_len();
+    let starts = |query: &SearchRoute, explained: std::ops::Range<usize>| {
+        let packed = PackedQuery::new(query.space(), &query.bases);
+        let explained = [(query.owner(), explained)];
+        rescue::targets(query, &packed, &genome.index, &explained)
+    };
+    let any = |starts: Vec<bool>| starts.contains(&true);
+    // 23 bases of four letters hold 45 bits beside an anchor, 22 do not.
+    let mut query = route(ReadRole::R1, &random(131, 100));
+    assert!(any(starts(&query, 0..77)));
+    assert!(!any(starts(&query, 0..78)));
+    // A converted base holds only one bit.
+    let mut converted = route(ReadRole::R1, &[b'T'; 100]);
+    converted.comparison = ComparisonPolicy::Meth(MethConversion::C2T);
+    assert!(any(starts(&converted, 0..55)));
+    assert!(!any(starts(&converted, 0..56)));
+    // A whole mate without an anchor needs one sampling period only.
+    assert!(any(starts(&route(ReadRole::R1, &random(132, k + 1)), 0..0)));
+
+    // A word of eight bases has at most one error with a probability of 0.81
+    // at Phred 10 and 0.73 at Phred 9.
+    assert_eq!(k, 8);
+    query.quality.fill(10);
+    assert!(any(starts(&query, 0..50)));
+    query.quality.fill(9);
+    assert!(!any(starts(&query, 0..50)));
+    // One bad base leaves a word reachable. A second one does not.
+    query.quality.fill(40);
+    query.quality[60] = 2;
+    assert!(starts(&query, 0..50)[51]);
+    assert!(starts(&query, 0..55)[56]);
+    query.quality[61] = 2;
+    assert!(starts(&query, 0..50)[51]);
+    assert!(!starts(&query, 0..55)[56]);
+}
+
+#[test]
+fn a_well_explained_pair_needs_no_neighbourhood_search() {
+    let bases = random(140, 600);
+    let genome = genome(std::slice::from_ref(&bases));
+    let identified = |queries: &[SearchRoute], seeds: &[CandidateWindow]| {
+        let lengths = observed_lengths(queries);
+        let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
+        let limits = Selection::default();
+        let mut ranking =
+            Ranking::new(&genome.reference, queries, seeds, lengths, gap, limits).unwrap();
+        pair_identified(&mut ranking).unwrap()
+    };
+    // Thirty matched bases are 60 bits. Both mates need them.
+    for (length, expected) in [(30, true), (29, false)] {
+        let queries = pair(&bases[100..160], &bases[300..300 + length]);
+        let seeds = [exact(0, 0, 100, 60), exact(1, 0, 300, length)];
+        assert_eq!(identified(&queries, &seeds), expected);
+        assert!(!identified(&queries, &seeds[..1]));
+    }
+    // A single read can still continue at another source.
+    let single = [route(ReadRole::R1, &bases[100..200])];
+    assert!(!identified(&single, &[exact(0, 0, 100, 100)]));
+    assert!(!identified(&single, &[]));
 }
 
 #[test]
@@ -363,7 +523,9 @@ fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     // Every seed can hold a remembered comparison.
     let seeds = seed_capacity(300);
     let remembered = std::mem::size_of::<Chain>() + std::mem::size_of::<Option<i32>>();
-    assert!(at(0) >= seeds * (std::mem::size_of::<CandidateWindow>() + remembered));
+    let selection = 300 * std::mem::size_of::<i32>()
+        + COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>();
+    assert!(at(0) >= seeds * (std::mem::size_of::<CandidateWindow>() + remembered) + selection);
 }
 
 #[cfg(feature = "diagnostics")]

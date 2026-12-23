@@ -22,12 +22,31 @@ pub(super) fn explained(
     Ok(trusted.then(|| (query.owner(), query.observed_range(span.start, span.end))))
 }
 
+/// Sampling periods and matched bits that an unexplained part beside an anchor
+/// needs for a search of its own.
+const GAP_PERIODS: usize = 6;
+const GAP_BITS: i32 = 45;
+/// Least probability that a searched word has at most one error.
+const MIN_REACHABLE: f64 = 0.8;
+
+/// The probability that at most one base of these qualities is wrong.
+fn at_most_one_error(quality: &[u8]) -> f64 {
+    let (mut none, mut odds) = (1.0, 0.0);
+    for &q in quality {
+        let error = 10_f64.powf(-f64::from(q.max(2)) / 10.0);
+        none *= 1.0 - error;
+        odds += error / (1.0 - error);
+    }
+    none * (1.0 + odds)
+}
+
 /// Coverage belongs to a physical block or to its original mate, regardless
 /// of which strand or conversion found the anchor. Probe one sampling period
 /// at each end and in the middle. An insert or errors near both ends can
 /// leave the only usable word in the interior.
 pub(super) fn targets(
     query: &SearchRoute,
+    packed: &PackedQuery<'_>,
     index: &SearchIndex,
     explained: &[(usize, Range<usize>)],
 ) -> Vec<bool> {
@@ -56,9 +75,12 @@ pub(super) fn targets(
         }
         // An unexplained mate or physical block needs a single sampling
         // period. Beside an existing anchor, reserve the more expensive
-        // extra-source search for a gap with two periods of possible starts.
-        let periods = if first == 0 && end == n { 1 } else { 2 };
-        if first + k + periods * stride - 1 <= end {
+        // extra-source search for a gap that could identify another source.
+        let whole = first == 0 && end == n;
+        let periods = if whole { 1 } else { GAP_PERIODS };
+        if first + k + periods * stride - 1 <= end
+            && (whole || packed.perfect(first..end) >= GAP_BITS)
+        {
             // Keep a full period, moving in from both inferred cuts if possible.
             let margin = usize::from(first + k + stride < end);
             let left = first + margin;
@@ -68,6 +90,10 @@ pub(super) fn targets(
             }
         }
         first = end + 1;
+    }
+    // One substitution must be likely to reach the true word.
+    for (start, wanted) in starts.iter_mut().enumerate().filter(|(_, wanted)| **wanted) {
+        *wanted = at_most_one_error(&query.quality[start..start + k]) >= MIN_REACHABLE;
     }
     starts
 }

@@ -28,7 +28,7 @@ impl Default for SearchPolicy {
     }
 }
 impl SearchPolicy {
-    pub(crate) const PRIMARY_ANCHORS: usize = 96;
+    pub(crate) const PRIMARY_ANCHORS: usize = 48;
     pub(crate) const RESCUE_ANCHORS: usize = 4;
     /// Anchored loci of each mate beside which the other is searched.
     pub(crate) const LOCAL_LOCI: usize = 4;
