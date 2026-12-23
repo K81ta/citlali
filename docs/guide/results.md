@@ -42,7 +42,7 @@ citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/
 
 Here, counting ignores six extra bases at R2’s 5′ end and two at both 3′ ends. An omitted option retains its saved value; an explicit zero removes that ignore mask. Neither the placements nor the fragment file changes. Changing `--trim` or `--trim-3p` requires a new run from the FASTQs. Use one value per option for a single-end methylation artifact. DNA artifacts do not accept ignore options.
 
-Export cannot read fragment files written by CITLALI 0.2.0 or earlier. See [compatibility](../reference/compatibility.md).
+To export fragment files from CITLALI 0.3.0 or earlier, use the release that wrote them. To use CITLALI 0.4.0, remap the original FASTQs. See [compatibility](../reference/compatibility.md).
 
 Use `--projection quantification` to export `quantification.bam` and its index for external base-counting tools. It requires BAM output. See the [quantification projection](../reference/bam.md#quantification-projection).
 
