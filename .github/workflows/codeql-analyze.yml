@@ -1,0 +1,45 @@
+name: CodeQL analysis
+
+on:
+  workflow_call:
+    inputs:
+      suite:
+        required: true
+        type: string
+      upload:
+        required: true
+        type: boolean
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Keep dry-run scan outputs off the API, Actions artifacts, and caches.
+    env:
+      CODEQL_ACTION_SKIP_SARIF_UPLOAD: ${{ !inputs.upload && 'true' || '' }}
+      CODEQL_ACTION_DEBUG_ARTIFACTS: ${{ !inputs.upload && 'false' || '' }}
+      CODEQL_ACTION_DEBUG_COMBINED_SARIF: ${{ !inputs.upload && 'false' || '' }}
+      CODEQL_OVERLAY_DATABASE_MODE: ${{ !inputs.upload && 'none' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          dependency-caching: ${{ !inputs.upload && 'false' || '' }}
+          trap-caching: ${{ !inputs.upload && 'false' || '' }}
+          queries: ${{ inputs.suite == 'extended' && 'security-extended' || '' }}
+      - name: Analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          upload: ${{ inputs.upload && 'always' || 'never' }}
+          upload-database: ${{ inputs.upload }}
