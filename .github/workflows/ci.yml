@@ -29,6 +29,16 @@ jobs:
       - run: cargo test --locked --features diagnostics --test diagnostics
       - name: Build the benchmark binaries
         run: CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo build --locked --features diagnostics --bin citlali --bin citlali-bench-diag
+      - name: Install BAM validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends samtools=1.19.2-1build2
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/broadinstitute/picard/releases/download/3.5.0/picard.jar \
+            --output "$RUNNER_TEMP/picard.jar"
+          echo "b7d97861c3a54ba5a421f5a317f38382f955803862d30ef4aca2bcdc54943631  $RUNNER_TEMP/picard.jar" | sha256sum --check
+      - name: Validate BAM interoperability
+        run: python3 tests/bam_interop.py target/debug/citlali "$RUNNER_TEMP/picard.jar"
       - name: Test the placement benchmark
         run: CITLALI_BIN="$PWD/target/debug" python3 -m unittest discover -s benchmarks/placement_bench -v
       - name: Test the real-data validation scripts
