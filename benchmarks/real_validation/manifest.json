@@ -2,12 +2,12 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "preparation; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and trim lengths and PBAT orientation wait for the calibration runs",
-  "execution": "not started; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and the calibration runs come next",
+  "status": "preparation; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and trim lengths wait for the calibration runs",
+  "execution": "smoke test only (2026-12-23): the first 20,000 pairs of one run per library, on one chromosome, to check commands and evaluation code. It gives no accuracy result. The panels are not started; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and the calibration runs come next",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
-    "not_done": "No FASTQ was downloaded, so MD5 values, adapters, tails and read contents are unchecked.",
+    "not_done": "No complete FASTQ was downloaded, so MD5 values are unchecked. Adapters, tails and read contents were only seen in the first 20,000 pairs of the smoke-test runs.",
     "read_pairs": "ENA read_count; mean_mate_length is base_count / read_count / 2",
     "later_checks": "2026-12-23: short_read_dna, by ENA filereport, GEO SOFT and HTTP HEAD (FASTQ and BED sizes)."
   },
@@ -21,12 +21,12 @@
       "reason": "GEO and the paper say that -clip removed the bases covered by the primer, without a number."
     },
     {
-      "item": "GSE76261 trimming and strand options",
-      "reason": "GEO gives no clip length and no Bismark strand option. The deposited reads were already filtered."
+      "item": "GSE76261 trimming",
+      "reason": "GEO gives no clip length and no Bismark strand option. The deposited reads were already filtered. The strand option is settled: the smoke test found both orientations, so the panel runs as non-directional (see direction_basis)."
     },
     {
       "item": "PRJNA1338699 adapter state",
-      "reason": "Mate lengths vary (mean 148, SD 7 to 12), so some trimming probably preceded deposition. No linked publication was found in the record."
+      "reason": "Mate lengths vary (mean 148, SD 7 to 12), so some trimming probably preceded deposition, but adapters were not fully removed: the smoke test found adapter in at least 330 of the first 20,000 pairs. No linked publication was found in the record."
     },
     {
       "item": "matched trim lengths",
@@ -478,8 +478,8 @@
         "original_study": {
           "source": "fastp with minimum length 2, no quality filter, forced poly-G trimming; Swift libraries lose a further 10 bp at the R1 3-prime and the R2 5-prime end",
           "commands": [
-            "fastp -i {r1} -I {r2} -o {out}/a_1.fq.gz -O {out}/a_2.fq.gz --length_required 2 --disable_quality_filtering --trim_poly_g --detect_adapter_for_pe",
-            "WGBS only: fastp -i {out}/a_1.fq.gz -I {out}/a_2.fq.gz -o {out}/b_1.fq.gz -O {out}/b_2.fq.gz --disable_adapter_trimming --disable_quality_filtering --disable_trim_poly_g --length_required 2 --trim_tail1 10 --trim_front2 10"
+            "fastp -i {r1} -I {r2} -o {out}/a_1.fq.gz -O {out}/a_2.fq.gz --length_required 2 --disable_quality_filtering --trim_poly_g --detect_adapter_for_pe -j {out}/fastp_pass1.json -h {out}/fastp_pass1.html",
+            "WGBS only: fastp -i {out}/a_1.fq.gz -I {out}/a_2.fq.gz -o {out}/b_1.fq.gz -O {out}/b_2.fq.gz --disable_adapter_trimming --disable_quality_filtering --disable_trim_poly_g --length_required 2 --trim_tail1 10 --trim_front2 10 -j {out}/fastp_pass2.json -h {out}/fastp_pass2.html"
           ],
           "note": "The paper does not say how fastp was called; the options reproduce its description."
         },
@@ -922,7 +922,7 @@
         "documented_per_tool": {
           "purpose": "user-facing comparison: each tool as its documentation describes",
           "citlali": "raw FASTQ; --trim and --trim-3p set to the recorded matched lengths",
-          "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
+          "bismark_biscuit_scbsmap": "trim_galore as in matched, with --poly_g instead of --no_poly_g. Give it explicitly: automatic detection stayed off in the smoke test (SRR19268564), although 3.4% of the R2 reads have a poly-G tail."
         },
         "calibration_runs": [
           {
@@ -961,8 +961,24 @@
       "pubmed": "27760115",
       "bioproject": "PRJNA306858",
       "reference": "mouse",
-      "direction": "pbat",
-      "direction_basis": "Inferred: the first-strand primer carries the P5 adapter, so R1 is complementary to the converted strand. Confirm with a small subset.",
+      "direction": "non-directional",
+      "direction_basis": "Base composition of the first 20,000 raw pairs, without a mapper: SRR3088017 has 60.0% PBAT-like and 40.0% directional-like pairs, SRR3088015 61.8% and 38.2%. The control GSE203292 (SRR19268564) has 99.7% PBAT-like pairs. Mapping agrees: about 35% of the placements are original-strand in both CITLALI -d non-directional and Bismark --non_directional. The primers alone suggest PBAT, because the first-strand primer carries the P5 adapter, but -d pbat cannot place the directional pairs. SRR3088018 was not checked.",
+      "non_directional_commands": {
+        "use": "Instead of the directional and PBAT options in commands. Steps not listed here are the same.",
+        "citlali": "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d non-directional --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}",
+        "bismark": [
+          "bismark --genome {bismark_genome} -p {threads} {MODE} --non_directional --icpc --unmapped --basename pair -o {out}/pair --temp_dir {out}/pair -1 {r1} -2 {r2}",
+          "bismark --genome {bismark_genome} -p {threads} {MODE} --non_directional --icpc --basename single1 -o {out}/single1 --temp_dir {out}/single1 {out}/pair/pair_unmapped_reads_1.fq.gz",
+          "bismark --genome {bismark_genome} -p {threads} {MODE} --non_directional --icpc --basename single2 -o {out}/single2 --temp_dir {out}/single2 {out}/pair/pair_unmapped_reads_2.fq.gz"
+        ],
+        "bismark_evaluate_sam": "nondir={out}/pair/pair_pe.bam 1={out}/single1/single1.bam 2={out}/single2/single2.bam",
+        "biscuit": [
+          "biscuit align -@ {threads} -b 0 {fasta} {r1} {r2} | dupsifter -O {out}/dupsifter.stat {fasta} - | samtools sort -@ {threads} --write-index -o {out}/marked.bam##idx##{out}/marked.bam.bai -",
+          "biscuit pileup -@ {threads} -5 0 -3 0 -o {out}/calls.vcf {fasta} {out}/marked.bam"
+        ],
+        "biscuit_evaluate_sam": "{out}/marked.bam",
+        "note": "Bismark flags R1 of the PBAT-like pairs as the second mate and R1 of the others as the first, so neither a plain path nor swap= is right for the whole file. nondir= finds the mate from SEQ and needs the exact FASTQ that Bismark read. BISCUIT keeps R1 as the first mate."
+      },
       "layout": "2 x 150 nt sequenced; deposited mates average 147 nt",
       "accessions_verified": true,
       "random_priming_verified": true,
@@ -1407,10 +1423,11 @@
         "hairpin_proxy.py reconstruct {r1} {r2} {out}/recovered.fq.gz {out}/converted_R1.fq.gz",
         "bwa-mem2 mem -t {threads} {fasta} {out}/recovered.fq.gz > {out}/recovered.sam",
         "citlali run meth -r {citlali_ref} -1 {out}/converted_R1.fq.gz -d directional -t {threads} -e bam -o {out}/citlali",
-        "bismark --genome {bismark_genome} -p {threads} -o {out}/bismark --basename hairpin {out}/converted_R1.fq.gz",
+        "bismark --genome {bismark_genome} -p {threads} --icpc -o {out}/bismark --basename hairpin {out}/converted_R1.fq.gz",
         "biscuit align -@ {threads} -b 1 {fasta} {out}/converted_R1.fq.gz > {out}/biscuit.sam",
         "hairpin_proxy.py score {out}/recovered.sam {test_bam}"
       ],
+      "smoke_test": "First 20,000 pairs of SRR919302: 18,239 recovered (91.2%), 1278 discordant, 464 short, 19 unconverted.",
       "caveats": [
         "The proxy-selected reads depend on BWA-MEM2 and are easier than the library. The selection is not independent ground truth.",
         "E14TG2a is a 129 line, so the reference differs from the sample."
@@ -1551,7 +1568,7 @@
           ]
         }
       ],
-      "insert_evidence": "Expected near 167 bp from cfDNA biology. The record states no insert size; measure it before calling the library short.",
+      "insert_evidence": "Expected near 167 bp from cfDNA biology; the record states no insert size. The smoke test gives a median of about 166 bp (p5 129, p95 284) from only 196 proper pairs on chr22 with Bowtie 2 MAPQ >= 30. The genome-wide size is pending: measure it, with a MAPQ filter, before calling the library short.",
       "preprocessing": "matched: trim_galore --paired --no_poly_g for both tools; documented: raw reads for CITLALI",
       "poly_g": {
         "prevalence": "evaluate.py polyg {r1} {r2}, on raw FASTQ; the A, C and T tails give the background",
@@ -1658,9 +1675,10 @@
       "fastp": "0.20.1, as in EpiQC",
       "scBS-map": "https://github.com/wupengomics/scBS-map at 4aab67be46dc9a6228c376f4a140467e9f7d636b, with BS-Seeker2"
     },
+    "environments": "Install fastp 0.20.1 and bwa-mem2 2.3 in two separate pixi or conda environments, because they need different zlib versions. The bwa-mem2 2.3 package reports its version as 2.2.1, so record the package version.",
     "citlali": {
       "commit": "50f4aed254b5be990e4d6dde6c06effd127f80e0",
-      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. Trim lengths and PBAT orientation are run settings and still wait for the calibration runs."
+      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. Trim lengths are run settings and still wait for the calibration runs."
     }
   },
   "commands": {
@@ -1669,12 +1687,14 @@
       "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d {direction} --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}"
     ],
     "bismark_pe_se_rescue": {
-      "note": "Three separate alignments, each deduplicated alone, then one coverage file. {MODE} is empty here and --local in the next arm. Directional: PE_STRAND empty, R1_STRAND empty, R2_STRAND --pbat. PBAT: PE_STRAND --pbat, R1_STRAND --pbat, R2_STRAND empty.",
+      "note": "Three separate alignments, each deduplicated alone, then one coverage file. {MODE} is empty here and --local in the next arm. Directional: PE_STRAND empty, R1_STRAND empty, R2_STRAND --pbat. PBAT: PE_STRAND --pbat, R1_STRAND --pbat, R2_STRAND empty. Non-directional: use panels.mouse_pbat_2.non_directional_commands.",
+      "threads": "Bismark -p counts threads per Bowtie 2 process and Bismark refuses less than -p 2. It starts two processes for directional and --pbat runs and four for --non_directional, so a run uses 2 x or 4 x {threads}. Choose -p so that the total matches the other tools.",
+      "names": "Always give --icpc. Without it Bismark joins the FASTQ comment to the read name, the names no longer match the FASTQ, and evaluate.py stops.",
       "steps": [
         "bismark prepare {bismark_genome}",
-        "bismark --genome {bismark_genome} -p {threads} {MODE} {PE_STRAND} --unmapped --basename pair -o {out}/pair --temp_dir {out}/pair -1 {r1} -2 {r2}",
-        "bismark --genome {bismark_genome} -p {threads} {MODE} {R1_STRAND} --basename single1 -o {out}/single1 --temp_dir {out}/single1 {out}/pair/pair_unmapped_reads_1.fq.gz",
-        "bismark --genome {bismark_genome} -p {threads} {MODE} {R2_STRAND} --basename single2 -o {out}/single2 --temp_dir {out}/single2 {out}/pair/pair_unmapped_reads_2.fq.gz",
+        "bismark --genome {bismark_genome} -p {threads} {MODE} {PE_STRAND} --icpc --unmapped --basename pair -o {out}/pair --temp_dir {out}/pair -1 {r1} -2 {r2}",
+        "bismark --genome {bismark_genome} -p {threads} {MODE} {R1_STRAND} --icpc --basename single1 -o {out}/single1 --temp_dir {out}/single1 {out}/pair/pair_unmapped_reads_1.fq.gz",
+        "bismark --genome {bismark_genome} -p {threads} {MODE} {R2_STRAND} --icpc --basename single2 -o {out}/single2 --temp_dir {out}/single2 {out}/pair/pair_unmapped_reads_2.fq.gz",
         "in each folder: bismark dedup {-p for pair, -s for singles} --bam --outfile dedup {bam} && bismark extract {-p or -s} --gzip dedup.deduplicated.bam",
         "bismark bedgraph -o merged.bedGraph.gz --dir {out} {out}/*/CpG_*.txt.gz",
         "bismark cov2cyt --merge_CpGs --gzip -g {bismark_genome} --dir {out} -o cpg {out}/merged.bismark.cov.gz"
@@ -1684,7 +1704,7 @@
     },
     "bismark_local": "The same steps with MODE = --local. Report soft-clipped recovery against bismark_pe_se_rescue with evaluate.py recovery; Bismark reports no split placement.",
     "biscuit_dupsifter": {
-      "note": "For PBAT, give R2 before R1 and add -p to pileup. BISCUIT then flags R2 as the first mate, so give evaluate.py swap={out}/marked.bam.",
+      "note": "For PBAT, give R2 before R1 and add -p to pileup. BISCUIT then flags R2 as the first mate, so give evaluate.py swap={out}/marked.bam. For a non-directional library, use -b 0 with R1 before R2, and neither -p nor swap=.",
       "steps": [
         "samtools faidx {fasta} && biscuit index {fasta}",
         "biscuit align -@ {threads} -b 1 {fasta} {r1} {r2} | dupsifter -O {out}/dupsifter.stat {fasta} - | samtools sort -@ {threads} --write-index -o {out}/marked.bam##idx##{out}/marked.bam.bai -",
@@ -1724,13 +1744,14 @@
       "Mapping rate, agreement between tools and replicate concordance are not per-read truth.",
       "Report null and unfavourable results."
     ],
-    "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Check it against counts.search in citlali.json.",
+    "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Compare it with the search totals under mapping_summary.counts.search in citlali.json, which has no count of limited searches either.",
+    "poly_g": "With --sam, read confident_mapped_fraction (MAPQ >= 20, not ZT:i:1) next to mapped_fraction. In the smoke test CITLALI mapped 665 of the 689 poly-G R2 reads of GSE203292, 646 of them at MAPQ 0 and none above 20.",
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
     "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
     "remaining_issue_72_work": [
       "resolve manual_confirmation",
-      "measure trim lengths and PBAT orientation on the calibration runs, and record them",
-      "measure the insert size of short_fragment_dna",
+      "measure trim lengths on the calibration runs, and record them",
+      "measure the genome-wide insert size of short_fragment_dna",
       "run every panel with the frozen commit and report the results"
     ],
     "true_3p_endpoints": "evaluate.py endpoints classifies pairs from the raw FASTQ alone. Take the adapter of each mate from the library protocol; an adapter in a CITLALI report is not independent evidence.",
