@@ -11,7 +11,7 @@ use super::cpg_rank::RankWriter;
 use super::error::{invalid, Result};
 use super::packing::{base_code, GlobalBaseWriter, GlobalMaskWriter};
 use super::resource::{validate_resource_request, PrepareResourceRequest, ResourcePlanSummary};
-use crate::runtime::parser_io::buffer_sequence_file;
+use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
 use std::collections::HashSet;
@@ -450,7 +450,7 @@ fn parse_fasta_streaming(
 }
 
 fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
-    Ok(buffer_sequence_file(File::open(path)?, None)?)
+    Ok(buffer_sequence(File::open(path)?, None)?)
 }
 
 fn validate_contig_name(name: &[u8]) -> Result<String> {

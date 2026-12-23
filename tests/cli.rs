@@ -2,6 +2,8 @@
 mod bam;
 #[path = "support/cli.rs"]
 mod cli;
+#[path = "support/fastq_streams.rs"]
+mod fastq_streams;
 #[path = "support/sequence.rs"]
 mod sequence;
 

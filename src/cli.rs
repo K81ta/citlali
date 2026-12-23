@@ -205,7 +205,7 @@ pub struct MappingArgs {
         short = '1',
         long,
         value_name = "FASTQ",
-        help = "R1 reads (plain or gzip FASTQ)"
+        help = "R1 reads (plain or gzip FASTQ, or - for stdin)"
     )]
     pub r1: PathBuf,
     #[arg(
@@ -213,7 +213,7 @@ pub struct MappingArgs {
         short = '2',
         long,
         value_name = "FASTQ",
-        help = "R2 reads (plain or gzip FASTQ); omit for single-end input"
+        help = "R2 reads (plain or gzip FASTQ, or - if R1 is not stdin); omit for single-end input"
     )]
     pub r2: Option<PathBuf>,
     #[arg(

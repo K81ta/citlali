@@ -1,11 +1,11 @@
 //! Open FASTQ streams and retain raw mate evidence at the parser boundary.
 use super::{FragmentId, InputError, InputSource, ReadRole};
 use crate::runtime::parser_io::{
-    buffer_sequence_file, parser_unit_limit, BoundedBufRead, MAX_PARSER_UNIT_BYTES,
+    buffer_sequence, parser_unit_limit, BoundedBufRead, MAX_PARSER_UNIT_BYTES,
 };
 use std::fs::File;
-use std::io::{self, BufRead};
-use std::path::PathBuf;
+use std::io::{self, BufRead, Read};
+use std::path::{Path, PathBuf};
 
 const FASTQ_IO_BUFFER_BYTES: usize = 64 * 1024;
 const PARSER_SCRATCH_RELEASE_BYTES: usize = 1024 * 1024;
@@ -22,18 +22,43 @@ pub(super) struct SourceReader {
 impl SourceReader {
     pub(super) fn open(source: InputSource) -> Result<Self, InputError> {
         let InputSource { id, r1, r2 } = source;
-        let (r1, first_file) = FastqReader::open(id, ReadRole::R1, r1)?;
-        let r2 = if let Some(path) = r2 {
-            let (reader, second_file) = FastqReader::open(id, ReadRole::R2, path)?;
-            if first_file == second_file {
-                return Err(InputError::Configuration(format!(
-                    "input source {id} uses the same FASTQ file for R1 and R2. Supply separate mate files."
-                )));
-            }
-            Some((reader, FastqScratch::default()))
-        } else {
-            None
+        let same_file = || {
+            InputError::Configuration(format!(
+                "input source {id} uses the same FASTQ file for R1 and R2. Supply separate mate files."
+            ))
         };
+        if r2
+            .as_ref()
+            .is_some_and(|path| path.as_os_str() == r1.as_os_str())
+        {
+            return Err(if is_stdin(&r1) {
+                InputError::Configuration(
+                    "R1 and R2 cannot both read from standard input (-). Supply a separate input for one mate."
+                        .to_owned(),
+                )
+            } else {
+                same_file()
+            });
+        }
+
+        // Open both handles before reading either compression signature. A FIFO
+        // producer may open both outputs before it starts sending their data.
+        let first = open_stream(id, ReadRole::R1, &r1)?;
+        let second = r2
+            .map(|path| open_stream(id, ReadRole::R2, &path).map(|stream| (path, stream)))
+            .transpose()?;
+        if let Some((_, stream)) = &second {
+            if first.identity.is_some() && first.identity == stream.identity {
+                return Err(same_file());
+            }
+        }
+        let r1 = FastqReader::new(id, ReadRole::R1, r1, first.input)?;
+        let r2 = second
+            .map(|(path, stream)| {
+                FastqReader::new(id, ReadRole::R2, path, stream.input)
+                    .map(|reader| (reader, FastqScratch::default()))
+            })
+            .transpose()?;
         Ok(Self {
             source_id: id,
             r1,
@@ -105,6 +130,48 @@ impl SourceReader {
     }
 }
 
+fn is_stdin(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = PathBuf;
+
+struct OpenFastqStream {
+    input: Box<dyn Read>,
+    identity: Option<FileIdentity>,
+}
+
+fn open_stream(source_id: u64, role: ReadRole, path: &Path) -> Result<OpenFastqStream, InputError> {
+    if is_stdin(path) {
+        return Ok(OpenFastqStream {
+            input: Box::new(io::stdin()),
+            identity: None,
+        });
+    }
+    let io_error = |source| InputError::Io {
+        source_id,
+        role,
+        path: path.to_owned(),
+        source,
+    };
+    let file = File::open(path).map_err(io_error)?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(io_error)?;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = path.canonicalize().map_err(io_error)?;
+    Ok(OpenFastqStream {
+        input: Box::new(file),
+        identity: Some(identity),
+    })
+}
+
 type MaintainedFastqReader = noodles_fastq::io::Reader<BoundedBufRead<Box<dyn BufRead>>>;
 
 struct FastqReader {
@@ -116,33 +183,27 @@ struct FastqReader {
 }
 
 impl FastqReader {
-    fn open(source_id: u64, role: ReadRole, path: PathBuf) -> Result<(Self, impl Eq), InputError> {
-        let io_error = |source| InputError::Io {
-            source_id,
-            role,
-            path: path.clone(),
-            source,
-        };
-        let file = File::open(&path).map_err(io_error)?;
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata().map_err(io_error)?;
-            (metadata.dev(), metadata.ino())
-        };
-        #[cfg(not(unix))]
-        let identity = path.canonicalize().map_err(io_error)?;
-        let reader = buffer_sequence_file(file, Some(FASTQ_IO_BUFFER_BYTES)).map_err(io_error)?;
-        Ok((
-            Self {
+    fn new(
+        source_id: u64,
+        role: ReadRole,
+        path: PathBuf,
+        input: Box<dyn Read>,
+    ) -> Result<Self, InputError> {
+        let reader = buffer_sequence(input, Some(FASTQ_IO_BUFFER_BYTES)).map_err(|source| {
+            InputError::Io {
                 source_id,
                 role,
-                path,
-                reader: noodles_fastq::io::Reader::new(BoundedBufRead::new(reader)),
-                record_number: 0,
-            },
-            identity,
-        ))
+                path: path.clone(),
+                source,
+            }
+        })?;
+        Ok(Self {
+            source_id,
+            role,
+            path,
+            reader: noodles_fastq::io::Reader::new(BoundedBufRead::new(reader)),
+            record_number: 0,
+        })
     }
 
     fn read_record(

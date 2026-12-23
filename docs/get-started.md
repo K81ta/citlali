@@ -51,6 +51,25 @@ citlali run meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d dir
 
 Use a new output directory for each sample. CITLALI places the two mates as observations of one fragment, marks PCR duplicates, and counts molecular CpG observations. The unadjusted run above does not prescribe end exclusions. To measure their effects for your own protocol, see [compare methylation end settings](guide/calibrate.md).
 
+### Read FASTQ from a pipe
+
+Use `-` in place of one FASTQ path to read plain or gzip-compressed FASTQ from standard input.
+For example, to read R1 from a pipe and R2 from a file:
+
+```sh
+cat sample_R1.fastq.gz | citlali run meth -r refs/meth -1 - -2 sample_R2.fastq.gz -d directional -o results/sample
+```
+
+Use `-1 -` by itself for single-end input. For paired-end input, pass `-` for at most
+one mate and keep the two streams in the same pairing order. On platforms with
+named pipes (FIFOs), pass the FIFO paths as you would file paths. Start the mate
+producers independently, or have a single producer open R1 first and R2 second
+before it starts writing. Keep both streams moving; do not write an entire mate
+stream before starting the other. If an upstream producer stalls after a
+downstream error, stop the producer so CITLALI can finish shutting down.
+
+Concatenated gzip members are supported; interleaved mates in one stream are not.
+
 ### Read the result
 
 Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs** is the number of pairs you supplied, then look at the same values as for the example. The two mates of a pair, and PCR copies of it, count as one molecule at a CpG. The report needs no network and can be sent as a single file. [See the report of the example](assets/examples/directional-wgbs.html).
