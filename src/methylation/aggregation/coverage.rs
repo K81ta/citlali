@@ -212,13 +212,15 @@ impl MergedCoverageWriter<'_> {
             .reference
             .contig_by_internal_id(contig)
             .map_err(|error| error.to_string())?;
-        self.table.write_row(format_args!(
-            "{}\t{}\t{}\t{}\t{methylated}\t{unmethylated}",
-            contig.name,
+        write_coverage_row(
+            &mut self.table,
+            &contig.name,
             start + 1,
             start + 2,
-            percent_text(methylated, depth)
-        ))
+            methylated,
+            unmethylated,
+            depth,
+        )
     }
 
     fn finish(mut self) -> Result<TableStats, SiteAggregationError> {
@@ -385,18 +387,34 @@ impl<'a> CoverageWriter<'a> {
             .map_err(|error| error.to_string())?;
         // Evidence construction bounds the coordinate to this contig.
         let coordinate = key.reference_coordinate + 1;
-        let percent = percent_text(methylated, denominator);
-        coverage.write_row(format_args!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            contig.name, coordinate, coordinate, percent, methylated, unmethylated
-        ))
+        write_coverage_row(
+            coverage,
+            &contig.name,
+            coordinate,
+            coordinate,
+            methylated,
+            unmethylated,
+            denominator,
+        )
     }
 }
 
-fn percent_text(methylated: u64, denominator: NonZeroU64) -> String {
-    let denominator = u128::from(denominator.get());
+fn write_coverage_row(
+    table: &mut TableWriter,
+    contig: &str,
+    start: u64,
+    end: u64,
+    methylated: u64,
+    unmethylated: u64,
+    depth: NonZeroU64,
+) -> Result<(), String> {
+    let denominator = u128::from(depth.get());
     let scaled = (u128::from(methylated) * 100_000_000 + denominator / 2) / denominator;
-    format!("{}.{:06}", scaled / 1_000_000, scaled % 1_000_000)
+    table.write_row(format_args!(
+        "{contig}\t{start}\t{end}\t{}.{:06}\t{methylated}\t{unmethylated}",
+        scaled / 1_000_000,
+        scaled % 1_000_000
+    ))
 }
 
 pub(super) fn io_error(
@@ -414,6 +432,53 @@ pub(super) fn io_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_rows_keep_six_decimal_places_and_round_half_up() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coverage.gz");
+        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let mut table = TableWriter::create(&path, 6, 0, &memory, 0).unwrap();
+        for (methylated, depth) in [
+            (0, 1),
+            (1, 1),
+            (2, 3),
+            (1, 200_000_001),
+            (1, 200_000_000),
+            (199_999_999, 200_000_000),
+            (u64::MAX / 2, u64::MAX),
+        ] {
+            write_coverage_row(
+                &mut table,
+                "chr1",
+                1,
+                2,
+                methylated,
+                depth - methylated,
+                NonZeroU64::new(depth).unwrap(),
+            )
+            .unwrap();
+        }
+        table.finish().unwrap();
+        let mut rows = String::new();
+        flate2::read::MultiGzDecoder::new(File::open(path).unwrap())
+            .read_to_string(&mut rows)
+            .unwrap();
+        assert_eq!(
+            rows,
+            concat!(
+                "chr1\t1\t2\t0.000000\t0\t1\n",
+                "chr1\t1\t2\t100.000000\t1\t0\n",
+                "chr1\t1\t2\t66.666667\t2\t1\n",
+                "chr1\t1\t2\t0.000000\t1\t200000000\n",
+                "chr1\t1\t2\t0.000001\t1\t199999999\n",
+                "chr1\t1\t2\t100.000000\t199999999\t1\n",
+                "chr1\t1\t2\t50.000000\t9223372036854775807\t9223372036854775808\n",
+            )
+        );
+    }
 
     #[test]
     fn multithreaded_table_writer_drops_cleanly_and_removes_partial_file() {
