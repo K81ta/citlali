@@ -1,6 +1,6 @@
 # Real-library validation
 
-Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper commit is **not frozen yet**: it will be pinned in `manifest.json` immediately after the follow-up fix to #71 in `state.rs` merges. The trim lengths and the PBAT orientation are still open until the calibration runs. Do not use these libraries to change the mapper policy.
+Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper under test is **frozen** at commit `50f4aed254b5be990e4d6dde6c06effd127f80e0`, which is `main` after #70, #71 and the follow-up fixes to #71 in `state.rs` (PR #82). `manifest.json` pins it. The trim lengths and the PBAT orientation are still open until the calibration runs. Do not use these libraries to change the mapper policy.
 
 | File | Role |
 | --- | --- |
@@ -37,12 +37,21 @@ The two short DNA panels answer different questions. The cfDNA reads are long, s
 - The public BED only serves to check that the original analysis is reproduced. It never gives the true coordinates of a read.
 - The library is enriched for H3K27me3 regions and K562 is aneuploid, so its mapping rates do not carry over to whole-genome DNA.
 
+### EpiQC reference
+
+The EpiQC panel is a **human-reference-only comparison** on the standard GRCh38 no-alt analysis set. `GRCh38_no_alt_analysis_set` already includes `chrEBV` (`AC:AJ507799.2`) as a decoy contig. It omits the spike-in controls of the EpiQC paper: `lambda`, `T4`, `Xp12` and `pUC19`.
+
+To reproduce the spike-in reference of the original study:
+
+- check it against the existing `chrEBV`, to avoid duplicate EBV contigs;
+- give every tool the exact same spike-in FASTA;
+- report human contigs separately from spike-in control contigs.
+
 ## Before the first run
 
-1. Pin `tools.citlali.commit` once the `state.rs` follow-up fix to #71 merges.
-2. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
-3. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
-4. Measure the insert size of `short_fragment_dna`.
+1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
+2. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
+3. Measure the insert size of `short_fragment_dna`.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
@@ -127,6 +136,7 @@ The strata describe whole reads, and `one_end_agrees` can rest on a few bases: `
 | `only_citlali`, `only_baseline` | Only one tool aligns the base; the other clips or inserts it |
 | `neither_aligned` | No tool aligns the base |
 
+- **Use `bases` and `bases_by_stratum` only when both tools receive the exact same preprocessed FASTQ.** `evaluate.py` checks BAM read lengths only, so it cannot distinguish 5′-trimmed from 3′-trimmed reads of equal length. Do not report per-base coordinate agreement for tool-specific preprocessing arms unless the offsets are aligned back to the raw FASTQ.
 - If overlapping records of one tool put a base at two places, it never counts as `same_coordinate`. It is `different_coordinate` when the other tool aligns it, and otherwise belongs to the tool that does.
 - `assessed_both_mapped_reads` counts the reads compared. `uncomparable_length_reads` counts those whose records have different read lengths, for example trimmed against raw. Their offsets may not match, so none of their bases are counted.
 - `same_coordinate_fraction_of_read_bases` divides by all bases of the assessed reads, and `same_coordinate_fraction_of_union_aligned` by the bases that at least one tool aligns. Both are `null` without such bases.
@@ -166,9 +176,8 @@ This tests one strand of single-end reads. The selected reads are easier than th
 
 ## Remaining work for #72
 
-The evaluation code is complete. What remains needs the final mapper commit and real data:
+The evaluation code is complete. What remains needs real data:
 
-- Pin the mapper commit once the `state.rs` follow-up fix to #71 merges.
 - Resolve `manual_confirmation`, and record the trim lengths and the PBAT orientation from the calibration runs.
 - Measure the insert size of `short_fragment_dna`.
 - Run every panel with the frozen commit and report the results, including null and unfavourable ones.

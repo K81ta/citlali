@@ -2,8 +2,8 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "preparation; the mapper commit will be frozen after the #71 state.rs follow-up fix merges, and trim lengths and PBAT orientation wait for the calibration runs",
-  "execution": "not started; the #71 state.rs follow-up fix has to merge first, then the mapper commit is frozen and the calibration runs start",
+  "status": "preparation; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and trim lengths and PBAT orientation wait for the calibration runs",
+  "execution": "not started; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0, and the calibration runs come next",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
@@ -37,7 +37,8 @@
     "human": {
       "assembly": "GRCh38 no-alt analysis set",
       "url": "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz",
-      "bytes": 872949833
+      "bytes": 872949833,
+      "reference_scope": "Human reference without spike-in controls. It already includes chrEBV (AC:AJ507799.2) as a decoy contig. It omits the spike-in controls of the EpiQC paper: lambda, T4, Xp12 and pUC19."
     },
     "mouse": {
       "assembly": "GRCm38.p3 no-alt analysis set",
@@ -651,7 +652,8 @@
             }
           }
         }
-      }
+      },
+      "reference_scope": "Human-reference-only comparison on the standard GRCh38 no-alt analysis set, which already includes chrEBV (AC:AJ507799.2) as a decoy contig and omits the spike-in controls of the paper (lambda, T4, Xp12 and pUC19). To reproduce the spike-in reference of the original study, check it against the existing chrEBV to avoid duplicate EBV contigs, give every tool the exact same spike-in FASTA, and report human contigs separately from spike-in control contigs."
     },
     "mouse_pbat_1": {
       "geo": "GSE203292",
@@ -1657,8 +1659,8 @@
       "scBS-map": "https://github.com/wupengomics/scBS-map at 4aab67be46dc9a6228c376f4a140467e9f7d636b, with BS-Seeker2"
     },
     "citlali": {
-      "commit": null,
-      "state": "Not frozen yet. The commit will be pinned immediately after the #71 state.rs follow-up fix merges. Trim lengths and PBAT orientation are run settings and are still pending."
+      "commit": "50f4aed254b5be990e4d6dde6c06effd127f80e0",
+      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. Trim lengths and PBAT orientation are run settings and still wait for the calibration runs."
     }
   },
   "commands": {
@@ -1726,13 +1728,12 @@
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
     "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
     "remaining_issue_72_work": [
-      "pin tools.citlali.commit once the #71 state.rs follow-up fix merges",
       "resolve manual_confirmation",
       "measure trim lengths and PBAT orientation on the calibration runs, and record them",
       "measure the insert size of short_fragment_dna",
       "run every panel with the frozen commit and report the results"
     ],
     "true_3p_endpoints": "evaluate.py endpoints classifies pairs from the raw FASTQ alone. Take the adapter of each mate from the library protocol; an adapter in a CITLALI report is not independent evidence.",
-    "dna_placement": "evaluate.py dna compares CITLALI with BWA-MEM2 (standard_dna) or Bowtie 2 (short_fragment_dna, short_read_dna) on the pairs of the raw FASTQ. No aligner is the truth."
+    "dna_placement": "evaluate.py dna compares CITLALI with BWA-MEM2 (standard_dna) or Bowtie 2 (short_fragment_dna, short_read_dna) on the pairs of the raw FASTQ. No aligner is the truth. Use bases and bases_by_stratum only when both tools receive the exact same preprocessed FASTQ: evaluate.py checks BAM read lengths only and cannot distinguish 5′-trimmed from 3′-trimmed reads of equal length. Do not report per-base coordinate agreement for tool-specific preprocessing arms unless the offsets are aligned back to the raw FASTQ."
   }
 }
