@@ -113,8 +113,7 @@ class Reads(Files):
         kept = [n for n in names if n != 'trimmed']
         raw = [reads(f'raw{m}.fq', names, m) for m in (1, 2)]
         cut = [reads(f'cut{m}.fq.gz', kept, m) for m in (1, 2)]
-        test = self.write('t.sam', *(sam('mapped', f) for f in (99, 147)), *(sam('unmapped', f) for f in (77, 141)),
-                          sam('stranger'))
+        test = self.write('t.sam', *(sam('mapped', f) for f in (99, 147)), *(sam('unmapped', f) for f in (77, 141)))
         base = self.write('b.sam', sam('missing', 99), sam('unmapped', 77, 0, 0, '*'))
         report = evaluate.recovery_report([test], [base], input_fastq=raw, trimmed_fastq=cut)
         self.assertEqual((report['denominator_source'], report['denominator_reads']), ('input_fastq_cohort', 8))
@@ -122,7 +121,7 @@ class Reads(Files):
                                            'missing_from_output': 2})
         self.assertEqual((report['gained_from'], report['lost_to']),
                          ({'missing_from_output': 2}, {'missing_from_output': 1}))
-        self.assertEqual((report['output_reads_outside_input'], report['bases']['full_length']['aligned']), (1, 100))
+        self.assertEqual((report['output_reads_outside_input'], report['bases']['full_length']['aligned']), (0, 100))
         self.assertNotIn('caveat', report)
 
         report = evaluate.gains_report([test], [base], input_fastq=[f'2={raw[1]}', f'1={raw[0]}'])
@@ -131,6 +130,31 @@ class Reads(Files):
 
         report = evaluate.gains_report([test], [base], input_fastq=raw, baseline_trimmed_fastq=cut)
         self.assertEqual(report['reads']['missing_from_output'], 4)
+
+    def test_output_reads_outside_the_input_are_refused(self):
+        raw = [self.fastq(f'raw{m}.fq', [(f'a {m}/{m}', 'ACGT', 'I')]) for m in (1, 2)]
+        good = self.write('good.sam', sam('a', 99))
+        bad = self.write('bad.sam', *(sam(f'stranger{i}') for i in range(7)))
+        for report in (evaluate.recovery_report, evaluate.gains_report, evaluate.endpoints_report):
+            for files in (([bad], [good]), ([good], [bad])):
+                with self.subTest(report.__name__), self.assertRaises(ValueError) as caught:
+                    report(*files, input_fastq=raw)
+                message = str(caught.exception)
+                self.assertIn("7 output reads are not in the input FASTQ, such as ('stranger0', 1), ", message)
+                self.assertEqual(message.count('stranger'), 5)
+                self.assertNotIn('--icpc', message)
+        with self.assertRaisesRegex(ValueError, 'not in the input FASTQ'):
+            evaluate.dna_report('standard_dna', good, bad, input_fastq=raw)
+
+    def test_bismark_names_of_ena_reads_need_icpc(self):
+        raw = [self.fastq(f'raw{m}.fq', [(f'SRR13051113.12 12/{m}', 'ACGT', 'I')]) for m in (1, 2)]
+        test = self.write('t.sam', sam('SRR13051113.12', 99))
+        joined = self.write('b.sam', sam('SRR13051113.12_12/1', 99), sam('SRR13051113.12_12/2', 147))
+        with self.assertRaisesRegex(ValueError, r"2 output reads .*\('SRR13051113.12_12', 1\).* --icpc"):
+            evaluate.gains_report([test], [joined], input_fastq=raw)
+        icpc = self.write('icpc.sam', sam('SRR13051113.12', 99), sam('SRR13051113.12', 147))
+        report = evaluate.gains_report([test], [icpc], input_fastq=raw)
+        self.assertEqual((report['output_reads_outside_input'], report['lost']), (0, 1))
 
     def test_sam_union_is_named_as_the_denominator(self):
         path = self.write('t.sam', sam('a'), sam('b', **UNMAPPED))
@@ -162,6 +186,103 @@ class Reads(Files):
         self.assertEqual((report['lost'], report['reads']['clear']), (1, 2))
 
 
+def revcomp(sequence):
+    return sequence.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+
+
+class BismarkStrand(Files):
+    """Single-end Bismark records of G>A reads carry the original strand in 0x10, not the strand of the read."""
+
+    def record(self, flag, *tags, cigar='30M20S'):
+        return next(evaluate.alignments(self.write('r.sam', sam('x', flag, 101, 40, cigar, *tags))))
+
+    def test_strand_and_offsets(self):
+        low, high = (1 << 30) - 1, ((1 << 30) - 1) << 20
+        for name, flag, tags, reverse in (
+                ('Bismark --pbat', 0, ('XR:Z:GA', 'XG:Z:CT'), True),
+                ('Bismark --pbat', 16, ('XR:Z:GA', 'XG:Z:GA'), False),
+                ('Bismark', 0, ('XR:Z:CT', 'XG:Z:CT'), False),
+                ('Bismark', 16, ('XR:Z:CT', 'XG:Z:GA'), True),
+                ('Bismark pair', 163, ('XR:Z:GA', 'XG:Z:GA'), False),
+                ('Bismark pair', 147, ('XR:Z:GA', 'XG:Z:CT'), True),
+                ('Bismark pair', 99, ('XR:Z:CT', 'XG:Z:CT'), False),
+                ('Bismark pair', 83, ('XR:Z:CT', 'XG:Z:GA'), True),
+                # CITLALI writes the same tags with the flag of the SAM specification.
+                ('CITLALI -d pbat', 0, ('XR:Z:GA', 'XG:Z:GA', 'ZT:i:0'), False),
+                ('CITLALI -d pbat', 16, ('XR:Z:GA', 'XG:Z:CT', 'ZT:i:0'), True),
+                ('CITLALI -d pbat', 2064, ('XR:Z:GA', 'XG:Z:CT', 'ZT:i:0'), True),
+                ('no tags', 0, (), False), ('no tags', 16, (), True)):
+            with self.subTest(name, flag=flag, tags=tags):
+                record = self.record(flag, *tags)
+                self.assertEqual(evaluate.record_reverse(record), reverse)
+                places = evaluate.template_positions(record)
+                self.assertEqual(places[49 if reverse else 0], ('chr1', reverse, 100))
+                self.assertEqual(set(places), set(range(20, 50) if reverse else range(30)))
+                self.assertEqual(evaluate.query_masks(record), (high if reverse else low, 0))
+
+    def test_insertion(self):
+        self.assertEqual(evaluate.query_masks(self.record(0, 'XR:Z:GA', 'XG:Z:CT', cigar='10M5I35M'))[1], 31 << 35)
+        self.assertEqual(evaluate.query_masks(self.record(16, 'XR:Z:GA', 'XG:Z:GA', cigar='10M5I35M'))[1], 31 << 10)
+
+
+class NonDirectional(Files):
+    """Bismark --non_directional files hold R1, then R2, but flag R1 of CTOT and CTOB pairs as the second mate."""
+    STRANDS = {'OT': (99, 147), 'OB': (83, 163), 'CTOT': (147, 99), 'CTOB': (163, 83)}
+
+    def source(self, *lines):
+        return 'nondir=' + self.write('nd=x.sam', *lines)
+
+    def test_four_strands(self):
+        for strand, (r1, r2) in self.STRANDS.items():
+            with self.subTest(strand):
+                source = self.source('@HD\tVN:1.0\tSO:unsorted', sam('x', r1, 101), sam('x', r2, 201))
+                reads = evaluate.load_reads([source], lambda primary, extra: (primary.flag, primary.position))
+                self.assertEqual(reads, {('x', 1): (r1, 100), ('x', 2): (r2, 200)})
+
+    def test_identical_mates_with_one_clipped(self):
+        bases = 'TTGATTAGTTAGGTTTAGATGGATTTGTATTAGGATAGTTTAGGATTTGA'
+        raw = [self.fastq(f'raw{m}.fq', [('x', bases, 'I')]) for m in (1, 2)]
+        r1_only = '1=' + self.write('r1.sam', sam('x'))
+        for strand, flags in self.STRANDS.items():
+            for clipped in (1, 2):
+                with self.subTest(strand, clipped=clipped):
+                    source = self.source(*(
+                        sam('x', flag, 101, 0 if mate == clipped else 40, '30M20S' if mate == clipped else '50M')
+                        for mate, flag in enumerate(flags, 1)))
+                    kinds = {1: 'full_length', 2: 'full_length', clipped: 'soft_clipped'}
+                    self.assertEqual(evaluate.load_reads([source], evaluate.alignment_class),
+                                     {('x', mate): kind for mate, kind in kinds.items()})
+                    for report in (evaluate.recovery_report, evaluate.endpoints_report):
+                        result = report([source], [r1_only], input_fastq=raw)
+                        result = result.get('all', result)
+                        self.assertEqual(result['both_mapped'], {f'full_length->{kinds[1]}': 1})
+                        self.assertEqual(result['gained'], {kinds[2]: 1})
+                    report = evaluate.polyg_report(raw, [source])
+                    self.assertEqual([report[f'R{mate}']['confident_mapped_fraction']['without_tail']
+                                      for mate in (1, 2)], [int(mate != clipped) for mate in (1, 2)])
+
+    def test_refused_files(self):
+        x, y = [sam('x', 99), sam('x', 147)], [sam('y', 147), sam('y', 99)]
+        for message, lines in (
+                ('unsorted', ['@HD\tVN:1.6\tSO:coordinate', *x]), ('unsorted', ['@HD\tVN:1.6\tSO:queryname', *x]),
+                ('unsorted', ['@HD\tVN:1.6\tSO:unsorted\tGO:query', *x]),
+                ('x is not followed by its mate', [x[0], y[0], x[1], y[1]]),
+                ('x occurs in more than one pair', [*x, *y, *x]),
+                ('y is not followed by its mate', [*x, y[0]]),
+                ('mate flags of x', [x[0], x[0]]), ('mate flags of x', [sam('x', 65 | 128), x[1]]),
+                ('unpaired or supplementary', [sam('x'), sam('x', 16)]),
+                ('unpaired or supplementary', [x[0], sam('x', 2147), x[1]])):
+            with self.subTest(message, lines=len(lines)), self.assertRaisesRegex(ValueError, message):
+                evaluate.load_reads([self.source(*lines)], evaluate.alignment_class)
+
+    def test_command_line(self):
+        source = self.source(sam('x', 147), sam('x', 99))
+        r1 = self.fastq('r1.fq', [('x', 'ACGT', 'I')])
+        run = subprocess.run([sys.executable, HERE / 'evaluate.py', 'polyg', r1, r1, '--sam', source],
+                             capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(run.stdout)['R2']['mapped_fraction']['without_tail'], 1)
+
+
 class PolyG(Files):
     def test_tail_length(self):
         self.assertEqual(evaluate.tail_length('ACTAT' + 'G' * 12, 'G'), 12)
@@ -184,7 +305,25 @@ class PolyG(Files):
         self.assertEqual(report['R1']['reads_below_min_length_without_tail'], 1)
         self.assertEqual(report['R1']['other_base_tail_reads'], {'A': 1, 'C': 0, 'T': 0})
         self.assertEqual(report['R1']['mapped_fraction'], {'with_tail': 0.5, 'without_tail': 1.0})
+        self.assertEqual(report['R1']['confident_mapped_fraction'], {'with_tail': 0.5, 'without_tail': 1.0})
         self.assertEqual(report['R2']['polyg_reads'], 0)
+        self.assertNotIn('confident_mapped_fraction', evaluate.polyg_report([r1, r2])['R1'])
+
+    def test_confident_placements(self):
+        tail = 'ACTATCATTACTATCATTACACT' + 'G' * 16
+        r1 = self.fastq('r1.fq', [(n, tail, 'I') for n in 'abcd'])
+        mapped = self.write('m.sam', sam('a', 0, 101, 0), sam('b', 0, 101, 19), sam('c', 0, 101, 20),
+                            sam('d', 0, 101, 40, '50M', 'ZT:i:1'))
+        report = evaluate.polyg_report([r1], [mapped])
+        self.assertEqual(report['R1']['mapped_fraction'], {'with_tail': 1, 'without_tail': None})
+        self.assertEqual(report['R1']['confident_mapped_fraction'], {'with_tail': 0.25, 'without_tail': None})
+        self.assertIn('MAPQ >= 20 and not ZT:i:1', report['confident_rule'])
+
+    def test_unmatched_names_are_refused(self):
+        r1 = self.fastq('r1.fq', [('a', 'ACGT', 'I')])
+        with self.assertRaisesRegex(ValueError, '1 output reads .* --icpc'):
+            evaluate.polyg_report([r1], [self.write('m.sam', sam('a_7/1', 99))])
+        evaluate.polyg_report([r1], [self.write('m.sam', sam('a', 99), sam('a', 147))])  # R2 was not given
 
 
 class Sites(Files):
@@ -267,10 +406,6 @@ def hairpin_pair(top, methylated=(), length=101):
     return converted[:length], revcomp(converted)[:length]
 
 
-def revcomp(sequence):
-    return sequence.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
-
-
 class Hairpin(Files):
     def setUp(self):
         super().setUp()
@@ -333,6 +468,15 @@ class Hairpin(Files):
         truth = [sam('x', 16, 101, 60, '100M')]
         report = self.scored(truth, sam('x', 16, 191, 40, '90S10M'), sam('x', 2064, 101, 40, '90M10H'))
         self.assertEqual(self.outcome(report), ('complete_correct', 100, 0, 0))
+
+    def test_single_end_bismark_pbat_records(self):
+        for truth_flag, flag, genome in ((16, 0, 'CT'), (0, 16, 'GA')):
+            with self.subTest(genome):
+                truth = [sam('x', truth_flag, 101, 60, '100M')]
+                record = sam('x', flag, 101, 40, '90M10S', 'XR:Z:GA', f'XG:Z:{genome}')
+                self.assertEqual(self.outcome(self.scored(truth, record)), ('partial_correct', 90, 0, 10))
+                # The same flag without the G>A tag is the other strand.
+                self.assertEqual(self.outcome(self.scored(truth, sam('x', flag, 101, 40, '90M10S')))[0], 'any_wrong')
 
     def test_overlapping_pieces(self):
         truth = [sam('x', mapq=60, cigar='100M')]
@@ -506,6 +650,19 @@ class Endpoints(Files):
             self.assertEqual(sum(value['reads'].get(kind, 0) for value in strata.values()), report['all']['reads'][kind])
         self.assertEqual(sum(value['denominator_reads'] for value in strata.values()), 10)
         self.assertNotIn('subset_caveat', report)
+
+    def test_fragment_end_of_single_end_bismark_pbat_records(self):
+        # R2 of `end` aligns to the reverse strand with its last 30 bases clipped, as in test_report.
+        raw = self.library()
+        expected = {'assessed_reads': 1, 'not_assessed_trimmed_reads': 0, 'last_insert_base_aligned': 1,
+                    'insert_bases': {'aligned': 60, 'inserted': 0, 'clipped': 0},
+                    'beyond_end_bases': {'aligned': 10, 'inserted': 0, 'clipped': 30}}
+        for flag, cigar, tags in ((0, '30S70M', ('XR:Z:GA', 'XG:Z:CT')), (16, '70M30S', ('XR:Z:GA', 'XG:Z:GA')),
+                                  (0, '70M30S', ('XR:Z:CT', 'XG:Z:CT')), (16, '30S70M', ('XR:Z:CT', 'XG:Z:GA'))):
+            with self.subTest(flag=flag, tags=tags):
+                source = '2=' + self.write('s.sam', sam('end', flag, 101, 40, cigar, *tags))
+                report = evaluate.endpoints_report([source], adapters=ADAPTERS, input_fastq=raw)
+                self.assertEqual(report['strata']['true_3p_endpoint']['fragment_end']['test'], expected)
 
     def test_without_adapter_or_baseline(self):
         raw = self.library()
@@ -686,7 +843,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual(citlali['commit'], commit)
         for text in (self.manifest['status'], self.manifest['execution'], citlali['state']):
             self.assertIn(f'frozen at {commit}', text.lower())
-        self.assertIn('trim lengths and PBAT orientation wait', self.manifest['status'])
+        self.assertIn('trim lengths wait', self.manifest['status'])
+        self.assertIn('smoke test', self.manifest['execution'])
         remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
         self.assertNotIn('pin tools.citlali.commit', remaining)
         self.assertIn('calibration runs', remaining)
@@ -744,6 +902,59 @@ class Manifest(unittest.TestCase):
         bed = short['original_analysis']['processed_file']
         self.assertTrue(bed['url'].endswith('/GSM3536510_K562_H3K27me3_600.bed.gz'))
         self.assertIn('Never ground-truth', bed['use'])
+
+    def strings(self, node):
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, (dict, list)):
+            for value in node.values() if isinstance(node, dict) else node:
+                yield from self.strings(value)
+
+    def test_every_bismark_alignment_uses_icpc(self):
+        commands = [text for text in self.strings(self.manifest) if text.startswith('bismark --genome')]
+        self.assertEqual(len(commands), 7)
+        for command in commands:
+            self.assertIn(' --icpc ', command)
+        self.assertIn('-p 2', self.manifest['commands']['bismark_pe_se_rescue']['threads'])
+
+    def test_mouse_pbat_2_is_non_directional(self):
+        panels = self.manifest['panels']
+        self.assertEqual((panels['mouse_pbat_1']['direction'], panels['mouse_pbat_2']['direction']),
+                         ('pbat', 'non-directional'))
+        for text in ('SRR3088017', '60.0%', 'SRR3088015', '61.8%'):
+            self.assertIn(text, panels['mouse_pbat_2']['direction_basis'])
+        commands = panels['mouse_pbat_2']['non_directional_commands']
+        self.assertIn(' -d non-directional ', commands['citlali'])
+        bismark = [step for step in commands['bismark'] if step.startswith('bismark --genome')]
+        self.assertEqual(len(bismark), 3)
+        self.assertTrue(all(' --non_directional --icpc ' in step for step in bismark))
+        self.assertIn('unsorted', commands['note'])
+        self.assertTrue(commands['bismark_evaluate_sam'].startswith('nondir={out}/pair/pair_pe.bam 1='))
+        align, pileup = commands['biscuit']
+        self.assertIn(' -b 0 {fasta} {r1} {r2} ', align)
+        self.assertNotIn(' -p ', pileup)
+        self.assertNotIn('swap=', commands['biscuit_evaluate_sam'])
+
+    def test_preprocessing_and_environment_notes(self):
+        panels, tools = self.manifest['panels'], self.manifest['tools']
+        passes = panels['epiqc']['preprocessing']['original_study']['commands']
+        for i, command in enumerate(passes, 1):
+            self.assertIn(f'-j {{out}}/fastp_pass{i}.json -h {{out}}/fastp_pass{i}.html', command)
+        documented = panels['mouse_pbat_1']['preprocessing']['documented_per_tool']['bismark_biscuit_scbsmap']
+        self.assertIn('--poly_g', documented.replace('--no_poly_g', ''))
+        self.assertIn('zlib', tools['environments'])
+        self.assertIn('2.2.1', tools['environments'])
+        self.assertIn('mapping_summary.counts.search', self.manifest['evaluation']['search_limited'])
+        readme = (HERE / 'README.md').read_text()
+        for text in (*self.strings(self.manifest), readme):
+            self.assertNotRegex(text, r'(?<!mapping_summary\.)counts\.search')
+
+    def test_smoke_test_observations(self):
+        panels = self.manifest['panels']
+        self.assertIn('166', panels['short_fragment_dna']['insert_evidence'])
+        self.assertIn('91.2%', panels['hairpin_bs']['smoke_test'])
+        for panel in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2'):  # smoke-test clip lengths are placeholders
+            self.assertIsNone(panels[panel]['preprocessing']['matched_5p_3p']['lengths'])
 
     def test_hairpin_sequence(self):
         self.assertEqual(self.manifest['panels']['hairpin_bs']['hairpin']['sequence'], hairpin_proxy.HAIRPIN)

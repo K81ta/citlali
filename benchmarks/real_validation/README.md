@@ -1,6 +1,6 @@
 # Real-library validation
 
-Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **Nothing has been run on real libraries.** The mapper under test is **frozen** at commit `50f4aed254b5be990e4d6dde6c06effd127f80e0`, which is `main` after #70, #71 and the follow-up fixes to #71 in `state.rs` (PR #82). `manifest.json` pins it. The trim lengths and the PBAT orientation are still open until the calibration runs. Do not use these libraries to change the mapper policy.
+Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **No panel has been run yet.** Only a smoke test on the first 20,000 pairs per library and one chromosome was done, to check the commands and this code. It gives no accuracy result. The mapper under test is **frozen** at commit `50f4aed254b5be990e4d6dde6c06effd127f80e0`, which is `main` after #70, #71 and the follow-up fixes to #71 in `state.rs` (PR #82). `manifest.json` pins it. The trim lengths are still open until the calibration runs. Do not use these libraries to change the mapper policy.
 
 | File | Role |
 | --- | --- |
@@ -22,15 +22,17 @@ python3 -m unittest discover -s benchmarks/real_validation -v
 | --- | --- | --- |
 | EpiQC WGBS and EM-seq | GSE186383, HG002 and HG005 | Sites against ONT and the EPIC array |
 | Mouse PBAT 1 | GSE203292, NextSeq 500 | Low-input random priming, poly-G |
-| Mouse PBAT 2 | GSE76261, HiSeq X Ten | Independent random-priming study |
+| Mouse PBAT 2 | GSE76261, HiSeq X Ten | Independent random-priming study, run as **non-directional** |
 | Hairpin BS-seq | GSE48229 | Origin of one converted strand, single-end only |
 | `standard_dna` | SRR12898333, HG002, 2×151 nt | Comparison with BWA-MEM2 |
 | `short_fragment_dna` | PRJNA1338699, plasma cfDNA, reads of about 148 nt | Short fragments and overlapping mates, against Bowtie 2 |
 | `short_read_dna` | GSM3536510, K562 CUT&Tag, 2×25 nt | Short reads, against Bowtie 2 |
 
+GSE76261 is not a PBAT-only library. In the first 20,000 raw pairs, 60.0% (SRR3088017) and 61.8% (SRR3088015) have the PBAT orientation and the rest the directional one. Every tool therefore runs non-directionally on it; `non_directional_commands` in the manifest gives the commands.
+
 GSE248696 is not a random-priming replicate; the manifest gives the reason.
 
-The two short DNA panels answer different questions. The cfDNA reads are long, so they do not test the search with 25–50 nt reads, and their insert size is still to be measured. GSM3536510 (SRR8383503, HiSeq 2500) was sequenced as 2×25 nt:
+The two short DNA panels answer different questions. The cfDNA reads are long, so they do not test the search with 25–50 nt reads, and their insert size is still to be measured genome-wide (the smoke test gives a median of about 166 bp from 196 pairs on chr22). Their adapters were not fully removed before deposition. GSM3536510 (SRR8383503, HiSeq 2500) was sequenced as 2×25 nt:
 
 - CITLALI and Bowtie 2 get the same FASTQ, GRCh38 reference and preprocessing.
 - The original analysis used UCSC hg19 and Bowtie 2 2.2.5 with `--end-to-end --very-sensitive --no-mixed --no-discordant --phred33 -I 10 -X 700`. These options drop unpaired and discordant alignments, so they are not used for the comparison.
@@ -49,11 +51,18 @@ To reproduce the spike-in reference of the original study:
 
 ## Before the first run
 
-1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, the clip length of GSE203292 and the PBAT orientation of GSE76261.
+1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, and the clip length of GSE203292.
 2. Measure the matched 5′ and 3′ trim lengths on `calibration_runs` and record them. The 9N primer length does not set them.
-3. Measure the insert size of `short_fragment_dna`.
+3. Measure the insert size of `short_fragment_dna` genome-wide, with a MAPQ filter.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
+
+### Running the tools
+
+- **Bismark names:** always give `--icpc`. ENA reads are named `@SRR13051113.12 12/1`, and Bismark otherwise writes `SRR13051113.12_12/1`, which no longer matches the FASTQ.
+- **Bismark threads:** `-p` counts threads per Bowtie 2 process and must be at least 2. A directional or `--pbat` run uses `2×` that number, a `--non_directional` run `4×`.
+- **Environments:** fastp 0.20.1 and bwa-mem2 2.3 need different zlib versions, so install them in separate pixi or conda environments. The bwa-mem2 2.3 package reports its version as `2.2.1`; record the package version.
+- **fastp reports:** the two WGBS passes need their own `-j` and `-h` files, or the second overwrites the first.
 
 ## Preprocessing arms
 
@@ -61,7 +70,7 @@ The ONT levels come from a **separate culture** of the same cell lines (HG002 an
 - **Matched 5′/3′:** one trimmed FASTQ for every tool. Use it to attribute a difference to the mapper.
 - **Documented per tool:** each tool as its own documentation describes. Use it for user-facing claims.
 
-Poly-G trimming is a separate on/off comparison within the matched arm.
+Poly-G trimming is a separate on/off comparison within the matched arm. In the documented arm of GSE203292, give Trim Galore `--poly_g`: its automatic detection stayed off, although 3.4% of the R2 reads have a poly-G tail.
 
 ## Reports
 
@@ -75,7 +84,10 @@ evaluate.py sites --calls methylation.merged_CpG.cov.gz --comparator cpg.CpG_rep
 evaluate.py recovery --test alignments.bam --baseline swap=pair_pe.bam 1=single1.bam 2=single2.bam \
   --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz
 evaluate.py gains --citlali alignments.bam --baseline swap=pair_pe.bam 1=single1.bam 2=single2.bam
-evaluate.py polyg R1.fastq.gz R2.fastq.gz
+# Bismark --non_directional pairs: give the unsorted output of Bismark
+evaluate.py gains --citlali alignments.bam --baseline nondir=pair_pe.bam 1=single1.bam 2=single2.bam \
+  --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz
+evaluate.py polyg R1.fastq.gz R2.fastq.gz --sam alignments.bam
 # The same as recovery, separately for pairs that reach the true 3′ end of their fragment
 evaluate.py endpoints --test alignments.bam --baseline pair_pe.bam --input-fastq raw_R1.fastq.gz raw_R2.fastq.gz \
   --trimmed-fastq trimmed_R1.fastq.gz trimmed_R2.fastq.gz --adapter1 AGATCGGAAGAGC --adapter2 AGATCGGAAGAGC
@@ -89,8 +101,11 @@ evaluate.py dna --panel short_read_dna --citlali alignments.bam --baseline bowti
 - **Recovery:** a read with an `SA` tag or a supplementary record is split; any other read with clipped ends is soft-clipped. `Bismark --local` can only give the second.
 - **Bases** are counted on the original read, over the primary and its supplementary records. A base aligned by any of them counts once as aligned, one in an insertion as inserted, and the rest as clipped. If `SA` lists a piece without a record in the file, its bases count as clipped and the report says how many reads are affected.
 - **Several files:** the first file with a mapped primary is adopted for each read and mate, with the supplementary records of that file only.
-- **Gains:** `ZT:i:1` or MAPQ 0 is ambiguous, MAPQ above 20 is clear, and MAPQ 1–20 is `search_limited_proxy`. The BAM does not flag a limited search, so this class also holds low score margins. Compare it with `counts.search` in `citlali.json`.
+- **Gains:** `ZT:i:1` or MAPQ 0 is ambiguous, MAPQ above 20 is clear, and MAPQ 1–20 is `search_limited_proxy`. The BAM does not flag a limited search, so this class also holds low score margins. Compare it with the search totals under `mapping_summary.counts.search` in `citlali.json`, which has no count of limited searches either.
 - **Bismark PBAT pairs** flag R1 as the second mate. Give them as `swap=FILE`, and single-end files as `1=FILE` or `2=FILE`.
+- **Bismark `--non_directional` pairs** mix both kinds, so give them as `nondir=FILE`. The file must be the unsorted output of Bismark, which writes R1 and then R2 of every pair. The mates come from this order, because the mate flags are exchanged in some of the pairs. Files sorted by coordinate or name are refused, and so are records without their mate next to them.
+- **Bismark single-end strand:** with `--pbat` or `--non_directional`, the strand flag of a G>A converted read (`XR:Z:GA`) is the opposite of the strand the read aligns to. `endpoints` and `hairpin_proxy.py` correct the strand and the read offsets from `XR` and `XG`. CITLALI writes the same tags with the right flag, so its records do not change.
+- **Poly-G:** with `--sam`, `mapped_fraction` counts every mapped read and `confident_mapped_fraction` only those with MAPQ at least 20 and not `ZT:i:1`. Read them together: reads with a tail often map at MAPQ 0 only. On the GSE203292 slice, CITLALI mapped 665 of 689 such R2 reads, 646 of them at MAPQ 0 and none above 20.
 
 ### True 3′ ends
 
@@ -153,7 +168,9 @@ Read the disagreements together with `reads_with_mapq_at_least_20`: in a repeat,
 
 `--trimmed-fastq` applies to both tools. Use `--baseline-trimmed-fastq` if the baseline read another FASTQ, for example when CITLALI took the raw reads. Bismark writes its unmapped reads to FASTQ and not to BAM, so they appear as `missing_from_output`.
 
-Without `--input-fastq`, the report says `sam_union_only`: reads absent from every BAM are not counted.
+An output read that is not in the input FASTQ is an error, because its placement would otherwise count as lost. The usual cause is Bismark without `--icpc`. `polyg --sam` checks its FASTQ in the same way.
+
+Without `--input-fastq`, names are not checked and the report says `sam_union_only`: reads absent from every BAM are not counted.
 
 `recovery`, `gains`, `endpoints`, `dna` and `polyg --sam` keep the reads in memory. Use the same fixed subset for every tool on large libraries.
 
@@ -174,10 +191,12 @@ One wrong base is enough for `any_wrong`, so a gap placed differently in a repea
 
 This tests one strand of single-end reads. The selected reads are easier than the library, so do not pool the result with PE or PBAT, or quote it as a library-wide error rate.
 
+In the smoke test, 91.2% of the first 20,000 pairs of GSE48229 were recovered.
+
 ## Remaining work for #72
 
 The evaluation code is complete. What remains needs real data:
 
-- Resolve `manual_confirmation`, and record the trim lengths and the PBAT orientation from the calibration runs.
-- Measure the insert size of `short_fragment_dna`.
+- Resolve `manual_confirmation`, and record the trim lengths from the calibration runs.
+- Measure the genome-wide insert size of `short_fragment_dna`.
 - Run every panel with the frozen commit and report the results, including null and unfavourable ones.
