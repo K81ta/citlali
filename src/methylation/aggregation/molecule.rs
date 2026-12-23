@@ -16,10 +16,11 @@ use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::{MemoryBudget, MemoryCredit};
 
 use super::call_records::{CallRecords, GroupCalls, Item, Locus};
 use super::coverage::{CoverageWriter, TableStats};
+use super::fragment_length::{LengthBin, LengthCpg};
 use super::mbias::{MbiasAccumulator, MbiasData};
 use super::pat::{PatOutput, PatStats};
 use super::{BismarkCoverageConfig, MethylationSiteKey};
@@ -525,6 +526,8 @@ pub(crate) struct MolecularEvidence {
     details: SiteDetails,
     tiles: Vec<TileCalls>,
     complete_rows: u64,
+    #[serde(skip)]
+    length_bin: Option<LengthBin>,
     pat_window: Option<PatWindow>,
 }
 
@@ -540,6 +543,15 @@ fn canonical_cpg(pos: u64, orientation: GenomicOrientation) -> u64 {
 }
 
 impl MolecularEvidence {
+    pub(crate) fn length_tag(&self) -> Option<u8> {
+        self.length_bin.map(|bin| bin as u8)
+    }
+
+    pub(crate) fn restore_length_tag(&mut self, tag: u8) -> Result<(), String> {
+        self.length_bin = Some(LengthBin::from_tag(tag)?);
+        Ok(())
+    }
+
     fn new(
         mut weights: Vec<(Tile, Site, i128)>,
         mut supporters: BTreeMap<(Tile, Site), SupportCandidates>,
@@ -586,6 +598,7 @@ impl MolecularEvidence {
             },
             tiles,
             complete_rows: weights.len() as u64,
+            length_bin: None,
             pat_window: None,
         }
     }
@@ -704,6 +717,8 @@ pub struct MolecularMethylationConsumer<'a> {
     calibration: Option<CallRecords<'a>>,
     pat: Option<PatOutput<'a>>,
     mbias: Option<MbiasAccumulator>,
+    length_cpg: Option<Box<LengthCpg>>,
+    _length_cpg_credit: Option<MemoryCredit>,
 }
 
 impl<'a> MolecularMethylationConsumer<'a> {
@@ -739,6 +754,13 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .map(|_| CallRecords::new(external_sort, memory, spill_tracker))
             .transpose()?;
         let mbias = coverage.mbias_report.then(|| MbiasAccumulator::new(memory));
+        let length_cpg_credit = coverage
+            .fragment_length_methylation_path
+            .as_ref()
+            .map(|_| memory.reserve_now(std::mem::size_of::<LengthCpg>()))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let length_cpg = length_cpg_credit.as_ref().map(|_| Box::default());
         Ok(Self {
             reference,
             settings: MethylationSettings {
@@ -755,6 +777,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
             calibration,
             pat,
             mbias,
+            length_cpg,
+            _length_cpg_credit: length_cpg_credit,
         })
     }
 
@@ -1022,6 +1046,9 @@ impl<'a> MolecularMethylationConsumer<'a> {
         } else {
             let mut molecular = MolecularEvidence::new(weights, supporters);
             molecular.pat_window = pat_window;
+            if self.length_cpg.is_some() {
+                molecular.length_bin = Some(LengthBin::of(record.physical.fragment_length));
+            }
             Ok(molecular)
         }
     }
@@ -1079,6 +1106,32 @@ impl<'a> MolecularMethylationConsumer<'a> {
             && let Some(window) = evidence.pat_window
         {
             pat.push_molecule(window.contig, &evidence.pat_calls(window))?;
+        }
+        // Complete calls are already reduced once per CpG after mate overlap and
+        // representative selection. The site reducer only adds their finalized states.
+        if let Some(report) = &mut self.length_cpg
+            && !matches!(&evidence.details, SiteDetails::Partial(_))
+        {
+            let bin = evidence
+                .length_bin
+                .ok_or("missing complete fragment-length category")?;
+            let super::CoverageTarget::Sample(sample) = self.coverage.target;
+            let mut counts = [0, 0];
+            for batch in &evidence.tiles {
+                if crate::input::SampleId::new(batch.tile.sample) != sample {
+                    continue;
+                }
+                for (site, call) in &batch.calls {
+                    if site.context == CytosineContext::Cg {
+                        match call {
+                            MolecularState::Methylated => counts[0] += 1,
+                            MolecularState::Unmethylated => counts[1] += 1,
+                            MolecularState::NoCall => {}
+                        }
+                    }
+                }
+            }
+            report.record_complete(bin, counts[0], counts[1]);
         }
         self.metrics.evidence_rows += evidence.complete_rows;
         match evidence.details {
@@ -1147,6 +1200,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
         )
         .map_err(|error| error.to_string())?;
         let mut reducer = Reducer::new(writer, contig_calls);
+        let super::CoverageTarget::Sample(sample) = coverage.target;
+        reducer.length_cpg = self.length_cpg.take().map(|report| (sample, report));
         reducer.mbias = self.mbias.take().map(|report| {
             let super::CoverageTarget::Sample(sample) = coverage.target;
             (sample, report)
@@ -1241,8 +1296,19 @@ impl<'a> MolecularMethylationConsumer<'a> {
         }
         reducer.finish()?;
         let mbias = reducer.mbias.take();
+        let length_cpg = reducer.length_cpg.take();
         let (writer, calls, no_calls, context_calls, site_depth_histogram) = reducer.into_parts();
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
+        if let Some((_, report)) = length_cpg {
+            let path = coverage
+                .fragment_length_methylation_path
+                .as_deref()
+                .expect("path for enabled fragment-length report");
+            report.finish(
+                path,
+                [context_calls.cg.methylated, context_calls.cg.unmethylated],
+            )?;
+        }
         drop(_cx_report_writer);
         self.metrics.molecule_site_calls = calls;
         self.metrics.coverage_sha256 = coverage_stats.digest;
@@ -1321,6 +1387,7 @@ struct Reducer<'a, 'stats> {
     signed_weight: i128,
     support: SupportCandidates,
     mbias: Option<(crate::input::SampleId, MbiasAccumulator)>,
+    length_cpg: Option<(crate::input::SampleId, Box<LengthCpg>)>,
     calls: u64,
     no_calls: u64,
     context_calls: ContextBreakdown,
@@ -1344,6 +1411,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             signed_weight: 0,
             support: SupportCandidates::default(),
             mbias: None,
+            length_cpg: None,
             calls: 0,
             no_calls: 0,
             context_calls: ContextBreakdown::default(),
@@ -1414,6 +1482,17 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             std::mem::take(&mut self.attribution),
         );
         self.counts.entry(site).or_default()[call as usize] += 1;
+        if let Some((sample, report)) = &mut self.length_cpg
+            && site.context == CytosineContext::Cg
+            && crate::input::SampleId::new(self.tile.expect("the molecule has a tile").sample)
+                == *sample
+        {
+            match call {
+                MolecularState::Methylated => report.record_partial(true),
+                MolecularState::Unmethylated => report.record_partial(false),
+                MolecularState::NoCall => {}
+            }
+        }
         let candidates = std::mem::take(&mut self.support);
         if let Some((sample, report)) = &mut self.mbias
             && let Some(direction) = call.support_direction(site)
@@ -1834,10 +1913,12 @@ mod tests {
             merge_fan_in: 2,
         };
         let path = temp.path().join("calls.gz");
-        let coverage = BismarkCoverageConfig::cpg(
+        let mut coverage = BismarkCoverageConfig::cpg(
             Some(path.clone()),
             super::super::CoverageTarget::Sample(SampleId::new(1)),
         );
+        let length_report = temp.path().join("length.tsv");
+        coverage.fragment_length_methylation_path = Some(length_report.clone());
         let spill_tracker = SpillDiskTracker::new();
         let mut consumer = MolecularMethylationConsumer::new(
             &reference,
@@ -1914,8 +1995,13 @@ mod tests {
                 )
                 .unwrap();
         }
+        assert!(!consumer.finishes_in_memory());
         let metrics = consumer.finish().unwrap();
         assert_eq!(metrics.molecule_site_calls, 7);
+        let text = std::fs::read_to_string(length_report).unwrap();
+        assert!(text.contains("<100\t0\t0\t0\t.\n"));
+        assert!(text.contains("unknown_length\t0\t0\t0\t.\n"));
+        assert!(text.contains("partial_call\t.\t5\t2\t0.714286\n"));
         let mut decoded = String::new();
         flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
             .read_to_string(&mut decoded)

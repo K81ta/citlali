@@ -78,6 +78,9 @@ fn coverage_config(
     coverage.merged_coverage_path = products
         .contains(OutputKind::MergedCoverage)
         .then(|| config.root.join("methylation.merged_CpG.cov.gz"));
+    coverage.fragment_length_methylation_path = products
+        .contains(OutputKind::FragmentLengthMethylation)
+        .then(|| config.root.join("methylation.fragment-length.tsv"));
     coverage.mbias_report = config.outputs.mbias_report;
     coverage.compression_level = config.compression_level;
     coverage.output_threads = config.output_threads.max(1);

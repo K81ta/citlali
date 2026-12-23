@@ -13,6 +13,7 @@ Select files with `-e` / `--emit` on `run meth` or on `export` of a methylation 
 | Every CpG in the reference, for tools such as bsseq | `cpg-report` | [`methylation.CpG_report.txt.gz`](#cpg-report) |
 | Covered cytosines in CG, CHG and CHH | `cx-report` | [`methylation.CX_report.txt.gz`](#cx-report) |
 | CpG patterns of single molecules, for wgbstools | `pat` | [`methylation.pat.gz`](#molecular-cpg-patterns) and its index |
+| Final CpG calls by physical fragment length | `fragment-length-methylation` (export only) | [`methylation.fragment-length.tsv`](#cpg-calls-by-fragment-length) |
 
 All files count **molecules**, not reads. They follow the same [counting rules](#counting-rules). No file applies a minimum depth. The [JSON report](reports.md#methylation_details) gives totals for CG, CHG, CHH and unresolved contexts.
 
@@ -113,6 +114,29 @@ wgbstools pat2beta --genome my_reference methylation.pat.gz
 ```
 
 See [wgbstools' reference setup](https://github.com/nloyfer/wgbs_tools/blob/master/docs/init_genome_ref_wgbs.md). Its [beta format](https://github.com/nloyfer/wgbs_tools/blob/master/docs/beta_format.md) holds methylated and covered counts per site, not patterns.
+
+## CpG calls by fragment length
+
+Use this optional summary to see how much final CpG evidence comes from short fragments. The ordinary fragment-length histogram describes mapped input fragments before duplicate grouping; this table describes CpG calls that survive counting. Length is the inferred physical fragment length, not either mate's read length or the BAM alignment span.
+
+```bash
+citlali export results/sample/mapping.citlali-fragments -r refs/meth \
+  -e coverage,fragment-length-methylation -o results/sample-length-qc
+```
+
+The same [counting rules](#counting-rules), end settings, and duplicate policy apply to both outputs. Use `-e fragment-length-methylation` to write only the TSV and the usual run reports. Nothing is remapped, and the saved fragment file is unchanged.
+
+The first version uses four fixed physical-length bins: below 100 bp, 100–149 bp, 150–299 bp, and 300 bp or more. A few fixed bins keep the table small and comparable across samples without another option. These are QC boundaries, not biological thresholds. For example, a 150 bp read can pass the far end of a fragment shorter than 150 bp; a different read length changes where that can happen, not how this table groups fragments.
+
+| Column | Meaning |
+| --- | --- |
+| `fragment_length_bin` | `<100`, `100-149`, `150-299`, `>=300` (bp), `unknown_length`, or `partial_call` |
+| `contributing_complete_groups` | Complete groups with at least one methylated or unmethylated CpG call; with `--no-dedup`, each eligible fragment is a group. This column is `.` for `partial_call`. |
+| `methylated_cpg_calls` | Number of final methylated CpG cytosine calls |
+| `unmethylated_cpg_calls` | Number of final unmethylated CpG cytosine calls |
+| `methylated_fraction` | Methylated calls divided by total calls in the row (0 to 1), or `.` if there are none |
+
+`unknown_length` is for complete groups whose representative lacks a physical length. `partial_call` is for surviving partial evidence that is not assigned to a complete group under coordinate grouping; no length or molecule count is inferred for these calls. With `--no-dedup`, each accepted fragment supplies its own calls and is counted by its inferred length if known. Summing both count columns over all rows, including these two, gives the same methylated and unmethylated totals as `coverage`. NoCall contributes to neither total.
 
 ## M-bias
 

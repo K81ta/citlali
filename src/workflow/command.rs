@@ -30,6 +30,7 @@ pub enum OutputKind {
     MergedCoverage,
     CpgReport,
     CxReport,
+    FragmentLengthMethylation,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +302,9 @@ fn execute_run_inner(
     request: AnalysisRunRequest,
 ) -> Result<crate::workflow::WorkflowSummary, String> {
     let products = request.outputs.resolve(request.mode)?;
+    if products.contains(OutputKind::FragmentLengthMethylation) {
+        return Err("--emit fragment-length-methylation is only supported by export".to_owned());
+    }
     let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
     let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;
     let adapters =
