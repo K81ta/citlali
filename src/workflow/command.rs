@@ -68,16 +68,12 @@ pub struct OutputRequest {
     pub ignore: Option<crate::fragment_record::EndLengthArg>,
     pub ignore_3p: Option<crate::fragment_record::EndLengthArg>,
     pub mbias_report: bool,
-    pub no_dedup: bool,
+    pub grouping_override: Option<MoleculeGroupingPolicy>,
 }
 
 impl OutputRequest {
     pub(crate) fn grouping(self, original: MoleculeGroupingPolicy) -> MoleculeGroupingPolicy {
-        if self.no_dedup {
-            MoleculeGroupingPolicy::None
-        } else {
-            original
-        }
+        self.grouping_override.unwrap_or(original)
     }
 
     pub(crate) fn wants_bam(self) -> bool {

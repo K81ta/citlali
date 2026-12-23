@@ -82,7 +82,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `citlali_version` | CITLALI software version that wrote this report |
 | `methylation_settings` | Effective coverage settings when coverage ran |
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
-| `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--no-dedup` disables grouping. |
+| `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `per_contig` | Mapped fragments and methylation calls by reference contig |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |

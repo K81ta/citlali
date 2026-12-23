@@ -537,8 +537,12 @@ fn export_inner(
         &memory,
         spill_tracker,
     )?;
-    while let Some((record, derivability)) = reader.next_record_with_molecule_key()? {
-        downstream.push(&record, derivability)?;
+    let rekey = config
+        .outputs
+        .grouping_override
+        .filter(|&policy| policy != catalog.sources()[0].molecule_grouping);
+    while let Some((record, key)) = reader.next_record_with_molecule_key(rekey)? {
+        downstream.push(&record, key)?;
     }
     let summary = reader.into_summary().expect("verified end of artifact");
     finalize(

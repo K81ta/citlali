@@ -164,15 +164,26 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
     }
 }
 
+type ExportedFixture = (
+    String,
+    BTreeMap<String, bool>,
+    citlali::workflow::WorkflowSummary,
+);
+
 fn export_fixture(
     records: &[FragmentRecord],
     grouping: MoleculeGroupingPolicy,
     in_memory: bool,
-) -> (
-    String,
-    BTreeMap<String, bool>,
-    citlali::workflow::WorkflowSummary,
-) {
+) -> ExportedFixture {
+    export_fixture_with_override(records, grouping, None, in_memory)
+}
+
+fn export_fixture_with_override(
+    records: &[FragmentRecord],
+    grouping: MoleculeGroupingPolicy,
+    grouping_override: Option<MoleculeGroupingPolicy>,
+    in_memory: bool,
+) -> ExportedFixture {
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("ref.fa");
     fs::write(&fasta, b">chr1\nCGCGCGCGCGCG\n").unwrap();
@@ -221,6 +232,7 @@ fn export_fixture(
         compression_level: 6,
         output_threads: 1,
         outputs: citlali::workflow::command::OutputRequest {
+            grouping_override,
             mbias_report: true,
             ..Default::default()
         },
@@ -1041,10 +1053,19 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
     };
     let baseline_support = final_support(&complete_summary);
     assert_ne!(baseline_support, serde_json::json!({}));
-    for in_memory in [false, true] {
-        let (coverage, flags, summary) = export_fixture(
+    for (in_memory, saved, override_policy) in [
+        (false, MoleculeGroupingPolicy::Coordinate, None),
+        (true, MoleculeGroupingPolicy::Coordinate, None),
+        (
+            false,
+            MoleculeGroupingPolicy::None,
+            Some(MoleculeGroupingPolicy::Coordinate),
+        ),
+    ] {
+        let (coverage, flags, summary) = export_fixture_with_override(
             &[partial.clone(), complete.clone(), duplicate.clone()],
-            MoleculeGroupingPolicy::Coordinate,
+            saved,
+            override_policy,
             in_memory,
         );
         assert_eq!(

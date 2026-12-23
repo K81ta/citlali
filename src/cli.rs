@@ -5,7 +5,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::fragment_record::{AnalysisMode, EndLengthArg, FragmentEndIntervals};
+use crate::fragment_record::{
+    AnalysisMode, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
+};
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
@@ -357,6 +359,12 @@ impl MethSettings {
 pub struct ExportArgs {
     #[arg(
         long,
+        conflicts_with = "no_dedup",
+        help = "Group fragments by coordinate even if the saved run used --no-dedup"
+    )]
+    pub dedup: bool,
+    #[arg(
+        long,
         value_name = "BP",
         help = "Override the saved 5′ methylation ignore length: one value or R1,R2"
     )]
@@ -448,7 +456,7 @@ impl OutputSelection {
         Ok(OutputRequest {
             emit: (!self.emit.is_empty()).then_some(outputs),
             mbias_report,
-            no_dedup: self.no_dedup,
+            grouping_override: self.no_dedup.then_some(MoleculeGroupingPolicy::None),
             ..OutputRequest::default()
         })
     }
@@ -612,11 +620,14 @@ fn analysis_request(
 }
 
 fn run_export(args: ExportArgs) -> Result<(), String> {
-    let outputs = OutputRequest {
+    let mut outputs = OutputRequest {
         ignore: args.ignore,
         ignore_3p: args.ignore_3p,
         ..args.emit.request(!args.no_mbias)?
     };
+    if args.dedup {
+        outputs.grouping_override = Some(MoleculeGroupingPolicy::Coordinate);
+    }
     let bam = bam_options(outputs.wants_bam(), args.platform, args.bam_projection)?;
     status(format_args!(
         "exporting {} into {}",
