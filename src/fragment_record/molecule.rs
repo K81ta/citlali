@@ -428,10 +428,10 @@ fn chemistry_byte(chemistry: ChemistryComparison) -> u8 {
 mod tests {
     use super::*;
     use crate::fragment_record::{
-        AllBestInvariant, BaseEvent, ComponentAssignment, ComponentAssignmentPiece,
-        ComponentConfidence, ComponentMapqEvidence, ComponentRawInterval, EditRun,
-        FragmentRelation, MapqEvidence, RawAtom, RawInterval, RawReferenceInvariant,
-        RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
+        AllBestInvariant, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
+        ComponentMapqEvidence, ComponentRawInterval, FragmentRelation, MapqEvidence, RawAtom,
+        RawInterval, RawReferenceInvariant, RawTemplateRead, RepresentativeAlignment,
+        RepresentativeSegment, SegmentTransitionKind,
     };
 
     fn record(
@@ -504,10 +504,6 @@ mod tests {
                             )
                         })
                         .collect(),
-                    edit_runs: vec![EditRun {
-                        event: BaseEvent::Exact,
-                        length: (roles.len() * 2) as u64,
-                    }],
                 }],
                 transitions: Vec::new(),
             }),
@@ -641,7 +637,6 @@ mod tests {
         representative.segments[0].columns = (0..2)
             .map(|offset| (Some(paired_atom(offset)), Some(10 + offset)))
             .collect();
-        representative.segments[0].edit_runs[0].length = 2;
         record.component_confidence[0].assignment.pieces = vec![ComponentAssignmentPiece {
             shared_reference_range: None,
             reference_range: 10..12,
@@ -789,10 +784,6 @@ mod tests {
                     orientation: GenomicOrientation::Forward,
                     reference_range: coordinate..coordinate + 1,
                     columns: vec![column],
-                    edit_runs: vec![EditRun {
-                        event: BaseEvent::Exact,
-                        length: 1,
-                    }],
                 }
             })
             .collect();

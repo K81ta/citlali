@@ -1,6 +1,5 @@
 //! Shared membership, policy-specific physical site evidence, and spill invariance.
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
-use citlali::fragment_record::BaseEvent;
 use citlali::fragment_record::*;
 use citlali::fragment_record::{AnalysisMode, GenomicOrientation, SegmentTransitionKind};
 use citlali::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
@@ -332,10 +331,6 @@ fn chimera_record_with_cuts(
             orientation: GenomicOrientation::Forward,
             reference_range: reference_range.clone(),
             columns,
-            edit_runs: vec![EditRun {
-                event: BaseEvent::Exact,
-                length: physical_range.end - physical_range.start,
-            }],
         });
         components.push(ComponentConfidence {
             assignment: ComponentAssignment {
