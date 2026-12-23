@@ -413,6 +413,32 @@ pub(crate) fn begin_mapping() {
     }
 }
 
+/// Counts of a trace on this thread, for tests without a session.
+#[cfg(test)]
+pub(crate) struct SearchCounts {
+    pub(crate) dropped: u64,
+    pub(crate) below_minimum: u64,
+    pub(crate) thinned: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn begin_test() {
+    MAPPING.set(Some(Box::default()));
+}
+
+#[cfg(test)]
+pub(crate) fn search_counts() -> SearchCounts {
+    let mut counts = None;
+    mapping(|trace| {
+        counts = Some(SearchCounts {
+            dropped: trace.primary_words.maximal_flank_dropped_hits,
+            below_minimum: trace.primary_words.below_minimum_flank_hits,
+            thinned: trace.thinned_hits,
+        });
+    });
+    counts.expect("a trace")
+}
+
 pub(crate) fn finish_mapping(ordinal: u64) {
     if let Some(trace) = MAPPING.take() {
         fragment(ordinal, |f| f.mapping = trace);

@@ -1,14 +1,18 @@
 //! Look for a mate that has no anchor beside the other mate that has one.
 //! The corridor is short, so far less sequence identifies a position in it
 //! than in the genome.
-use super::rescue::base_score;
+use super::packed::{base_score, PackedQuery, Scan, MISMATCH};
 use super::{outer, CandidateWindow, Ranking, SearchPolicy, SearchRoute, SearchSpace};
 use crate::input::ReadRole;
 use crate::mapper::error::MapperError;
 use std::cmp::Reverse;
 
-/// The bits and the shift of a diagonal, in the order of preference.
-type Diagonal = (Reverse<i32>, isize);
+/// The bits and the shift of a diagonal, in the order of preference, and the
+/// longest exact run of its best segment.
+pub(super) type Diagonal = (Reverse<i32>, i32, Run);
+
+/// Start and end of consecutive query bases.
+type Run = (u32, u32);
 
 /// Words of this length select the diagonals to compare.
 const WORD: usize = 8;
@@ -40,44 +44,90 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
 }
 
 /// The best ungapped segment on a diagonal and its longest exact run.
+#[derive(Default)]
 struct Segment {
     bits: i32,
-    run: std::ops::Range<usize>,
+    run: Run,
 }
 
-fn best_segment(space: SearchSpace, query: &[u8], reference: &[u8], shift: isize) -> Segment {
-    let mut best = Segment { bits: 0, run: 0..0 };
-    let (mut bits, mut run, mut longest) = (0, 0..0, 0..0);
-    for (q, &x) in query.iter().enumerate() {
-        let r = q as isize + shift;
-        let gain = usize::try_from(r)
-            .ok()
-            .and_then(|r| reference.get(r))
-            .map_or(-5, |&y| base_score(space, x, y));
-        if gain > 0 {
-            if run.end != q || run.is_empty() {
-                run = q..q;
-            }
-            run.end = q + 1;
+/// The state of a local alignment without gaps along a diagonal.
+#[derive(Default)]
+struct Local {
+    bits: i32,
+    run: Run,
+    longest: Run,
+    best: Segment,
+}
+
+impl Scan for Local {
+    #[inline]
+    fn matches(&mut self, at: usize, count: usize, bits: i32) {
+        if self.run.1 != at as u32 {
+            self.run.0 = at as u32;
         }
-        bits += gain;
-        if bits <= 0 {
-            bits = 0;
-            run = q + 1..q + 1;
-            longest = run.clone();
-            continue;
+        self.run.1 = (at + count) as u32;
+        self.bits += bits;
+        if self.run.1 - self.run.0 > self.longest.1 - self.longest.0 {
+            self.longest = self.run;
         }
-        if run.len() > longest.len() {
-            longest = run.clone();
-        }
-        if bits > best.bits {
-            best = Segment {
-                bits,
-                run: longest.clone(),
+        if self.bits > self.best.bits {
+            self.best = Segment {
+                bits: self.bits,
+                run: self.longest,
             };
         }
     }
-    best
+
+    #[inline]
+    fn mismatch(&mut self, at: usize) -> bool {
+        self.bits -= MISMATCH;
+        if self.bits <= 0 {
+            self.bits = 0;
+            self.run = (at as u32 + 1, at as u32 + 1);
+            self.longest = self.run;
+        }
+        false
+    }
+}
+
+/// Reference bases of a contig near one mate, packed and decoded.
+struct Corridor<'a> {
+    packed: &'a [u8],
+    /// Where the corridor starts in the packed reference.
+    origin: u64,
+    bases: &'a [u8],
+}
+
+fn best_segment(
+    query: &PackedQuery<'_>,
+    corridor: &Corridor<'_>,
+    shift: isize,
+) -> crate::search::Result<Segment> {
+    // A base outside of the corridor is a mismatch. Before the first match
+    // and after the last one it changes nothing.
+    let first = (-shift).max(0) as usize;
+    let end = query
+        .bases()
+        .len()
+        .min((corridor.bases.len() as isize - shift).max(0) as usize);
+    let mut local = Local::default();
+    if first < end {
+        let start = corridor.origin + (first as isize + shift) as u64;
+        query.scan(
+            corridor.packed,
+            (first, start),
+            end - first,
+            false,
+            &mut local,
+        )?;
+    }
+    let Segment { bits, run } = local.best;
+    let run = if bits > 0 {
+        (run.0 + first as u32, run.1 + first as u32)
+    } else {
+        run
+    };
+    Ok(Segment { bits, run })
 }
 
 /// Rolling codes of the words without an ambiguous base, by end position.
@@ -114,34 +164,52 @@ struct Placement {
 /// Distinct placements of a mate in a corridor that compete with the best
 /// one, best first, and whether there are more than the limit.
 fn locate(
-    space: SearchSpace,
-    mate: &[u8],
-    corridor: &[u8],
+    mate: &PackedQuery<'_>,
+    corridor: &Corridor<'_>,
     limit: usize,
-) -> (Vec<Placement>, bool) {
-    let mut table = Vec::with_capacity(mate.len());
-    words(space, mate, |q, code| table.push((code, q)));
+) -> crate::search::Result<(Vec<Placement>, bool)> {
+    let (space, bases) = (mate.space(), mate.bases());
+    let mut table = Vec::with_capacity(bases.len());
+    // Most words of the corridor are not in the mate. A few bits of the code
+    // show that for the larger part of them.
+    let mut present = [0_u64; 64];
+    let slot = |code: u32| ((code / 64 % 64) as usize, 1 << (code % 64));
+    words(space, bases, |q, code| {
+        table.push((code, q));
+        let (cell, bit) = slot(code);
+        present[cell] |= bit;
+    });
     table.sort_unstable();
-    let diagonals = corridor.len() + mate.len();
+    let diagonals = corridor.bases.len() + bases.len();
     let mut seen = vec![false; diagonals];
     let mut segments = Vec::<Diagonal>::with_capacity(diagonals);
-    words(space, corridor, |r, code| {
+    let mut result = Ok(());
+    words(space, corridor.bases, |r, code| {
+        let (cell, bit) = slot(code);
+        if present[cell] & bit == 0 {
+            return;
+        }
         let first = table.partition_point(|&(other, _)| other < code);
         for &(_, q) in table[first..].iter().take_while(|&&(c, _)| c == code) {
             let shift = r as isize - q as isize;
-            let mark = &mut seen[(shift + mate.len() as isize) as usize];
+            let mark = &mut seen[(shift + bases.len() as isize) as usize];
             if std::mem::replace(mark, true) {
                 continue;
             }
-            let bits = best_segment(space, mate, corridor, shift).bits;
-            if bits >= MIN_BITS {
-                segments.push((Reverse(bits), shift));
+            match best_segment(mate, corridor, shift) {
+                Ok(Segment { bits, run }) if bits >= MIN_BITS => {
+                    segments.push((Reverse(bits), shift as i32, run));
+                }
+                Ok(_) => {}
+                Err(error) => result = Err(error),
             }
         }
     });
+    result?;
     segments.sort_unstable();
     let mut placements = Vec::<Placement>::with_capacity(limit);
-    for (Reverse(bits), shift) in segments {
+    for (Reverse(bits), shift, run) in segments {
+        let shift = shift as isize;
         if placements
             .first()
             .is_some_and(|best| bits + COMPETITIVE_BITS < best.bits)
@@ -156,12 +224,15 @@ fn locate(
             continue;
         }
         if placements.len() == limit {
-            return (placements, true);
+            return Ok((placements, true));
         }
-        let run = best_segment(space, mate, corridor, shift).run;
-        placements.push(Placement { bits, shift, run });
+        placements.push(Placement {
+            bits,
+            shift,
+            run: run.0 as usize..run.1 as usize,
+        });
     }
-    (placements, false)
+    Ok((placements, false))
 }
 
 /// An anchor beside the locus of the other mate.
@@ -248,11 +319,15 @@ pub(super) fn rescue(
             (end - start) as u64,
         )?;
         let (placements, dropped) = locate(
-            query.space(),
-            &mate.bases,
-            &bases,
+            &ranking.packed[partner],
+            &Corridor {
+                packed: reference.packed_bases(),
+                origin: reference.contigs()[seed.contig_id as usize].base_offset + start as u64,
+                bases: &bases,
+            },
             SearchPolicy::LOCAL_COPIES,
-        );
+        )
+        .map_err(MapperError::Search)?;
         for Placement {
             bits: gain,
             shift,

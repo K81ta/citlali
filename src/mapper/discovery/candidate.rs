@@ -1,9 +1,11 @@
 //! Seed discovery for one physical fragment, across all legal orientations.
 mod mate;
+mod packed;
 mod rescue;
 #[cfg(test)]
 mod tests;
 
+use self::packed::{Conserved, PackedQuery};
 use super::SearchRoute;
 use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
@@ -85,6 +87,8 @@ const PER_WORD: usize = 8;
 // on periodic probes. Paired queries pool these slots across both mates.
 const ANCHORS_PER_BASE: usize = 2 * PER_WORD;
 const MAX_POSTINGS: usize = 1024;
+/// Reads of the reference are announced this many comparisons before.
+const PREFETCH_LEAD: usize = 12;
 /// Leading chains compared base by base when they exceed the anchors.
 const COMPARED_CHAINS: usize = 1024;
 
@@ -110,13 +114,14 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let per_seed = std::mem::size_of::<CandidateWindow>()
         + std::mem::size_of::<Chain>()
         + std::mem::size_of::<PairEnd>()
+        + std::mem::size_of::<(u64, u64, usize)>()
         + std::mem::size_of::<usize>()
         + std::mem::size_of::<bool>()
         + std::mem::size_of::<Option<i32>>();
     let contexts = max_postings()
         * (std::mem::size_of::<crate::search::batch::WordHit>()
             + std::mem::size_of::<(usize, usize)>());
-    // Query digits, covered positions and neighbourhood starts. Only a
+    // Query digits, keys, packed bases, covered positions and neighbourhood starts. Only a
     // bounded set of distinct extra diagonals survives streaming selection.
     contexts
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
@@ -125,7 +130,7 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
             SearchPolicy::anchors() * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
         )
         .saturating_add(seed_capacity(symbols).saturating_mul(per_seed))
-        .saturating_add(symbols.saturating_mul(3))
+        .saturating_add(symbols.saturating_mul(8))
         .saturating_add(
             SearchPolicy::rescue_anchors() * std::mem::size_of::<(i32, CandidateWindow)>(),
         )
@@ -167,6 +172,7 @@ fn collect(
         SearchSpace::C2t => Some(b'C'),
         SearchSpace::G2a => Some(b'G'),
     };
+    let mut cursor = crate::search::batch::ContigCursor::new(reference);
     let mut ranked = Vec::with_capacity(if discriminating.is_some() { limit } else { 0 });
 
     index
@@ -208,13 +214,14 @@ fn collect(
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::thinned(word.hits.len().saturating_sub(keep));
                 let mut emit = |hit: crate::search::batch::WordHit, conflicts, tied_omissions| {
+                    let (contig, position) = cursor.locate(hit.global, k)?;
                     consume(CandidateWindow {
                         query: id,
-                        contig_id: hit.contig,
+                        contig_id: contig,
                         query_start: word.start - usize::from(hit.left),
                         query_end: word.start + k + usize::from(hit.right),
-                        support_reference_start: hit.position - u64::from(hit.left),
-                        support_reference_end: hit.position + k as u64 + u64::from(hit.right),
+                        support_reference_start: position - u64::from(hit.left),
+                        support_reference_end: position + k as u64 + u64::from(hit.right),
                         subsampled: word.unexamined() > 0 || tied_omissions,
                         max_word_conflicts: conflicts,
                     })
@@ -228,25 +235,29 @@ fn collect(
                     return Ok(());
                 };
                 ranked.clear();
-                for (i, hit) in word.hits.iter().enumerate() {
+                if let [_] = word.hits {
+                    ranked.push((0, 0));
+                } else {
                     // C and G that survived conversion distinguish some copies
                     // of the same transformed word. Inspect them before thinning.
-                    let mut conflicts = 0_u8;
-                    if word.hits.len() > 1 {
-                        let start = word.start - usize::from(hit.left);
-                        let r = reference.contigs()[hit.contig as usize].base_offset + hit.position
-                            - u64::from(hit.left);
-                        for (q, &b) in query.bases[start..start + length].iter().enumerate() {
-                            if b == base
-                                && reference.base_at(r + q as u64).map_err(|e| {
-                                    crate::search::SearchError::Invalid(e.to_string())
-                                })? != b
-                            {
-                                conflicts += 1;
-                            }
+                    // Equally long flanks can divide differently on both sides.
+                    let mut left = sample.left;
+                    let conserved = |left: u8| {
+                        let start = word.start - usize::from(left);
+                        Conserved::new(&query.bases[start..start + length], base)
+                    };
+                    let mut bases = conserved(left);
+                    for (i, hit) in word.hits.iter().enumerate() {
+                        if let Some(later) = word.hits.get(i + PREFETCH_LEAD) {
+                            reference.prefetch(later.global - u64::from(later.left));
                         }
+                        if hit.left != left {
+                            left = hit.left;
+                            bases = conserved(left);
+                        }
+                        let first = hit.global - u64::from(hit.left);
+                        ranked.push((bases.conflicts(reference, first)?, i));
                     }
-                    ranked.push((conflicts, i));
                 }
                 if high_copy {
                     ranked.sort_unstable();
@@ -262,7 +273,7 @@ fn collect(
 }
 
 fn merge(seeds: &mut Vec<CandidateWindow>) {
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal(), s.query_start));
+    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal() as i64, s.query_start));
     let mut count = 0;
     for i in 0..seeds.len() {
         let seed = seeds[i];
@@ -406,6 +417,7 @@ fn pair_support(
 struct Ranking<'a> {
     reference: &'a CanonicalReference,
     queries: &'a [SearchRoute],
+    packed: Vec<PackedQuery<'a>>,
     seeds: &'a [CandidateWindow],
     chains: Vec<Chain>,
     order: Vec<usize>,
@@ -430,20 +442,32 @@ impl<'a> Ranking<'a> {
                 max_mate_gap,
             );
         }
-        let mut order: Vec<_> = (0..seeds.len()).collect();
-        order.sort_unstable_by_key(|&i| {
-            let c = chains[i];
-            (
-                Reverse(c.paired_score(&chains)),
-                Reverse(c.score),
-                seeds[i].max_word_conflicts,
-                Reverse(seeds[i].query_end - c.first),
-                i,
-            )
-        });
+        // Best first, by the paired score, the own score, fewer conflicts, the
+        // longer span and the seed. A chain has a positive score of at most
+        // the length of its query, so two halves of a word order the scores.
+        let descending = |high: i64, low: i64| !((high as u64) << 32 | low as u64);
+        let mut ranks: Vec<_> = (0..seeds.len())
+            .map(|i| {
+                let c = chains[i];
+                (
+                    descending(c.paired_score(&chains), c.score),
+                    descending(
+                        i64::from(u8::MAX - seeds[i].max_word_conflicts),
+                        (seeds[i].query_end - c.first) as i64,
+                    ),
+                    i,
+                )
+            })
+            .collect();
+        ranks.sort_unstable();
+        let order: Vec<_> = ranks.into_iter().map(|(_, _, i)| i).collect();
         let mut ranking = Self {
             reference,
             queries,
+            packed: queries
+                .iter()
+                .map(|q| PackedQuery::new(q.space(), &q.bases))
+                .collect(),
             seeds,
             chains,
             order,
@@ -460,12 +484,24 @@ impl<'a> Ranking<'a> {
         if let Some(bits) = self.bits[i] {
             return Ok(bits);
         }
-        let query = &self.queries[self.seeds[i].query];
+        let query = &self.packed[self.seeds[i].query];
         let parent = |j: usize| self.chains[j].parent;
         let bits = rescue::assess(self.reference, query, self.seeds, parent, i)
             .map_err(MapperError::Search)?;
         self.bits[i] = Some(bits);
         Ok(bits)
+    }
+
+    /// Announce a later comparison of a chain and its partner.
+    fn prefetch(&self, i: usize) {
+        for i in std::iter::once(i).chain(self.chains[i].partner) {
+            if self.bits[i].is_none() {
+                let seed = &self.seeds[i];
+                let contig = &self.reference.contigs()[seed.contig_id as usize];
+                self.reference
+                    .prefetch(contig.base_offset + seed.support_reference_start);
+            }
+        }
     }
 
     fn paired_bits(&mut self, i: usize) -> Result<i32, MapperError> {
@@ -478,6 +514,9 @@ impl<'a> Ranking<'a> {
         let count = self.order.len().min(COMPARED_CHAINS);
         let mut leading = Vec::with_capacity(count);
         for n in 0..count {
+            if let Some(&later) = self.order.get(n + PREFETCH_LEAD) {
+                self.prefetch(later);
+            }
             let i = self.order[n];
             leading.push((Reverse(self.paired_bits(i)?), i));
         }
@@ -647,8 +686,9 @@ pub(super) fn discover(
     if extra > 0 {
         for &seed in &selected {
             let query = &queries[seed.query];
+            let k = index_for(query).key_len();
             explained.extend(
-                rescue::explained(reference, query, seed, index_for(query).key_len())
+                rescue::explained(reference, query, &ranking.packed[seed.query], seed, k)
                     .map_err(MapperError::Search)?,
             );
         }
@@ -681,7 +721,9 @@ pub(super) fn discover(
                     .iter()
                     .any(|&x| x)
                 {
-                    rescue.offer(*seed, query, k).map_err(MapperError::Search)?;
+                    rescue
+                        .offer(*seed, &ranking.packed[id], k)
+                        .map_err(MapperError::Search)?;
                 }
             }
             collect(
@@ -691,8 +733,11 @@ pub(super) fn discover(
                 query,
                 Probe::Neighbourhood(&starts),
                 &mut state,
-                |s| rescue.offer(s, query, k),
+                |s| rescue.offer(s, &ranking.packed[id], k),
             )?;
+            rescue
+                .finish(&ranking.packed[id], k)
+                .map_err(MapperError::Search)?;
         }
         state.diagnostics.anchor_budget_reached |= rescue.truncated;
         #[cfg(feature = "diagnostics")]

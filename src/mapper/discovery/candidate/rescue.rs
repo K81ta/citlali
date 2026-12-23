@@ -1,7 +1,8 @@
 //! Spend additional seed work only on the portions left unexplained by
 //! long primary anchors. These ranks never enter the alignment objective.
-use super::{CandidateWindow, CanonicalReference, SearchIndex, SearchRoute, SearchSpace};
-use crate::search::{Result, SearchError};
+use super::packed::{PackedQuery, Scan, MISMATCH};
+use super::{CandidateWindow, CanonicalReference, SearchIndex, SearchRoute, PREFETCH_LEAD};
+use crate::search::Result;
 use std::cmp::Reverse;
 use std::ops::Range;
 
@@ -12,10 +13,11 @@ use std::ops::Range;
 pub(super) fn explained(
     reference: &CanonicalReference,
     query: &SearchRoute,
+    packed: &PackedQuery<'_>,
     seed: CandidateWindow,
     k: usize,
 ) -> Result<Option<(usize, Range<usize>)>> {
-    let (span, _) = extend(reference, query, seed)?;
+    let (span, _) = extend(reference, packed, seed)?;
     let trusted = seed.query_end - seed.query_start >= 2 * k || span == (0..query.bases.len());
     Ok(trusted.then(|| (query.owner(), query.observed_range(span.start, span.end))))
 }
@@ -78,6 +80,8 @@ pub(super) struct Rescue<'a> {
     reference: &'a CanonicalReference,
     primary: &'a [CandidateWindow],
     limit: usize,
+    /// Seeds whose reference bases are on their way to the caches.
+    pending: Vec<CandidateWindow>,
     pub(super) ranked: Vec<(i32, CandidateWindow)>,
     pub(super) truncated: bool,
 }
@@ -92,20 +96,39 @@ impl<'a> Rescue<'a> {
             reference,
             primary,
             limit,
+            pending: Vec::with_capacity(PREFETCH_LEAD),
             ranked: Vec::with_capacity(limit),
             truncated: false,
         }
     }
 
+    /// Take a seed of a query. Seeds are compared in this order, a few at a
+    /// time, and all of them after `finish` at the end of the query.
     pub(super) fn offer(
         &mut self,
         seed: CandidateWindow,
-        query: &SearchRoute,
+        query: &PackedQuery<'_>,
         k: usize,
     ) -> Result<()> {
-        if self.primary.iter().any(|&a| same_diagonal(a, seed)) {
-            return Ok(());
+        let contig = &self.reference.contigs()[seed.contig_id as usize];
+        self.reference
+            .prefetch(contig.base_offset + seed.support_reference_start);
+        self.pending.push(seed);
+        if self.pending.len() == PREFETCH_LEAD {
+            self.finish(query, k)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self, query: &PackedQuery<'_>, k: usize) -> Result<()> {
+        for i in 0..self.pending.len() {
+            self.compare(self.pending[i], query, k)?;
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn compare(&mut self, seed: CandidateWindow, query: &PackedQuery<'_>, k: usize) -> Result<()> {
         let score = extend(self.reference, query, seed)?.1
             + matched(
                 self.reference,
@@ -113,7 +136,8 @@ impl<'a> Rescue<'a> {
                 seed,
                 seed.query_start..seed.query_end,
             )?;
-        if score < 2 * k as i32 {
+        // Few seeds score enough to be compared with all primary anchors.
+        if score < 2 * k as i32 || self.primary.iter().any(|&a| same_diagonal(a, seed)) {
             return Ok(());
         }
         if let Some(i) = self
@@ -154,50 +178,17 @@ impl<'a> Rescue<'a> {
     }
 }
 
-/// Two bits for a match, one for either state of a convertible base.
-pub(super) fn base_score(space: SearchSpace, x: u8, y: u8) -> i32 {
-    match (space, x, y) {
-        (SearchSpace::C2t, b'T', b'C' | b'T')
-        | (SearchSpace::C2t, b'C', b'C')
-        | (SearchSpace::G2a, b'A', b'G' | b'A')
-        | (SearchSpace::G2a, b'G', b'G') => 1,
-        (_, b'N', _) | (_, _, b'N') => 0,
-        _ if x == y => 2,
-        _ => -5,
-    }
-}
-
-fn score_at(
-    reference: &CanonicalReference,
-    space: SearchSpace,
-    x: u8,
-    position: u64,
-) -> Result<i32> {
-    let y = reference
-        .base_at(position)
-        .map_err(|e| SearchError::Invalid(e.to_string()))?;
-    Ok(base_score(space, x, y))
-}
-
 /// Matched information of query bases on the diagonal of a seed.
 fn matched(
     reference: &CanonicalReference,
-    query: &SearchRoute,
+    query: &PackedQuery<'_>,
     seed: CandidateWindow,
     span: Range<usize>,
 ) -> Result<i32> {
     let contig = &reference.contigs()[seed.contig_id as usize];
     let origin = i128::from(contig.base_offset) + seed.diagonal();
-    let mut score = 0;
-    for q in span {
-        score += score_at(
-            reference,
-            query.space(),
-            query.bases[q],
-            (origin + q as i128) as u64,
-        )?;
-    }
-    Ok(score)
+    let first = (origin + span.start as i128) as u64;
+    query.matched(reference.packed_bases(), span, first)
 }
 
 /// Lost bits that end the continuation of a chain, about four substitutions.
@@ -208,12 +199,12 @@ const ASSESSED_DROP: i32 = 24;
 /// of a repeat apart that differ at a base no seed covers.
 pub(super) fn assess(
     reference: &CanonicalReference,
-    query: &SearchRoute,
+    query: &PackedQuery<'_>,
     seeds: &[CandidateWindow],
     parent: impl Fn(usize) -> usize,
     mut i: usize,
 ) -> Result<i32> {
-    let whole = query.bases.len();
+    let whole = query.bases().len();
     let mut score = grow(reference, query, seeds[i], false, whole, ASSESSED_DROP)?.1;
     loop {
         let seed = seeds[i];
@@ -241,7 +232,7 @@ pub(super) fn assess(
 /// diagonals with both raw qualities.
 fn extend(
     reference: &CanonicalReference,
-    query: &SearchRoute,
+    query: &PackedQuery<'_>,
     seed: CandidateWindow,
 ) -> Result<(Range<usize>, i32)> {
     let (left, before) = grow(reference, query, seed, true, 24, 9)?;
@@ -255,7 +246,7 @@ fn extend(
 /// Bases gained beyond one end of a seed, and their score.
 fn grow(
     reference: &CanonicalReference,
-    query: &SearchRoute,
+    query: &PackedQuery<'_>,
     seed: CandidateWindow,
     reverse: bool,
     limit: usize,
@@ -265,26 +256,51 @@ fn grow(
     let room = if reverse {
         seed.query_start.min(seed.support_reference_start as usize)
     } else {
-        (query.bases.len() - seed.query_end)
+        (query.bases().len() - seed.query_end)
             .min((contig.base_length - seed.support_reference_end) as usize)
     };
-    let first = contig.base_offset + seed.support_reference_start;
-    let after = contig.base_offset + seed.support_reference_end;
-    let (mut gain, mut best, mut length) = (0, 0, 0);
-    for d in 0..room.min(limit) {
-        let (i, position) = if reverse {
-            (seed.query_start - 1 - d, first - 1 - d as u64)
-        } else {
-            (seed.query_end + d, after + d as u64)
-        };
-        gain += score_at(reference, query.space(), query.bases[i], position)?;
-        if gain > best {
-            best = gain;
-            length = d + 1;
-        }
-        if best - gain >= drop {
-            break;
+    let from = if reverse {
+        (
+            seed.query_start,
+            contig.base_offset + seed.support_reference_start,
+        )
+    } else {
+        (
+            seed.query_end,
+            contig.base_offset + seed.support_reference_end,
+        )
+    };
+    let mut growth = Growth {
+        drop,
+        gain: 0,
+        best: 0,
+        length: 0,
+    };
+    let bases = reference.packed_bases();
+    query.scan(bases, from, room.min(limit), reverse, &mut growth)?;
+    Ok((growth.length, growth.best))
+}
+
+struct Growth {
+    drop: i32,
+    gain: i32,
+    best: i32,
+    length: usize,
+}
+
+impl Scan for Growth {
+    #[inline]
+    fn matches(&mut self, at: usize, count: usize, bits: i32) {
+        self.gain += bits;
+        if self.gain > self.best {
+            self.best = self.gain;
+            self.length = at + count;
         }
     }
-    Ok((length, best))
+
+    #[inline]
+    fn mismatch(&mut self, _: usize) -> bool {
+        self.gain -= MISMATCH;
+        self.best - self.gain >= self.drop
+    }
 }
