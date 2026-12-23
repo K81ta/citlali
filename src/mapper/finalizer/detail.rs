@@ -39,19 +39,12 @@ impl PredecessorMatrix {
     }
 }
 
+/// The best score over the three prior states, and all states that attain it.
 /// These sums are bounded by the validated whole-span score range.
-fn transition(prior: [i64; STATE_COUNT], deltas: [i64; STATE_COUNT], target: State) -> (i64, u16) {
-    let scores = std::array::from_fn::<_, STATE_COUNT, _>(|i| {
-        if prior[i] == UNREACHABLE {
-            UNREACHABLE
-        } else {
-            prior[i] + deltas[i]
-        }
-    });
+#[inline]
+fn transition(prior: [i64; STATE_COUNT], costs: [i64; STATE_COUNT], target: State) -> (i64, u16) {
+    let scores: [i64; STATE_COUNT] = std::array::from_fn(|i| prior[i] - costs[i]);
     let best = scores[0].max(scores[1]).max(scores[2]);
-    if best == UNREACHABLE {
-        return (best, 0);
-    }
     let parents = u16::from(scores[0] == best)
         | (u16::from(scores[1] == best) << 1)
         | (u16::from(scores[2] == best) << 2);
@@ -78,7 +71,14 @@ pub(super) fn detail_exact_span(
         policy.gap_extend_cost,
     );
     if band != (0, 0) {
-        return replay_banded(scratch, canonical_start, policy, band, end_columns);
+        return replay_banded(
+            scratch,
+            canonical_start,
+            policy,
+            band,
+            selected_score,
+            end_columns,
+        );
     }
 
     let mut score = 0_i64;
@@ -135,7 +135,7 @@ pub(super) fn representative_exact_span(
         let coordinates = (0..query_len).map(|i| Some(canonical_start + i as u64));
         return Ok((selected_score, coordinates.collect()));
     }
-    let (score, mut transitions) = banded_predecessors(scratch, policy, band)?;
+    let (score, mut transitions) = banded_predecessors(scratch, policy, band, selected_score)?;
     let mut coordinates = Vec::with_capacity(query_len);
     walk_representative(
         scratch,
@@ -161,101 +161,113 @@ fn band_range(
 }
 
 /// The best score of the paths in a band that start and end with a match, and
-/// the predecessors of every cell on an optimal path to it.
+/// the predecessors of every cell on an optimal path to it. A path of the
+/// selected score is known, so a cell that cannot reach that score any more
+/// is left out. Optimal cells and their ties always can.
 fn banded_predecessors(
     scratch: &mut FinalizerScratch,
     policy: AlignmentPolicy,
     band: (usize, usize),
+    selected_score: i64,
 ) -> io::Result<(i64, PredecessorMatrix)> {
+    const DEAD: [i64; STATE_COUNT] = [UNREACHABLE; STATE_COUNT];
     let query_len = scratch.atoms.len();
     let reference_len = scratch.reference.len();
     let rows = query_len + 1;
     let stride = (reference_len + 1).min(band.0.saturating_add(band.1).saturating_add(1));
     let mut transitions =
         PredecessorMatrix::new(rows * stride, scratch.memory.as_ref(), stride, band.0)?;
-    scratch
-        .row_current
-        .resize(stride, [UNREACHABLE; STATE_COUNT]);
-    scratch
-        .row_previous
-        .resize(stride, [UNREACHABLE; STATE_COUNT]);
-    scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
-    scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
+    scratch.row_current.resize(stride, DEAD);
+    scratch.row_previous.resize(stride, DEAD);
 
-    let gap_open = -(policy.gap_open_cost as i64);
-    let gap_extend = -(policy.gap_extend_cost as i64);
-    let insert_costs = [gap_open, gap_extend, gap_open];
-    let delete_costs = [gap_open, gap_open, gap_extend];
+    let open = policy.gap_open_cost as i64;
+    let extend = policy.gap_extend_cost as i64;
+    let insert_costs = [open, extend, open];
+    let delete_costs = [open, open, extend];
+    let bases = b"ACGTN".map(prepare_reference_base);
+    // The most that the rows from here on can add.
+    let row_upper = |atom: &PreparedAtom| atom.likelihoods.into_iter().fold(0, i64::max);
+    let mut remaining: i64 = scratch.atoms.iter().map(row_upper).sum();
 
     // Write contiguous masks together. The fixed buffer keeps the
     // temporary-store overhead bounded independently of the band width.
     const MASKS_PER_WRITE: usize = 256;
     let mut masks = [[0; size_of::<u16>()]; MASKS_PER_WRITE];
+    scratch.row_previous[0] = DEAD;
     scratch.row_previous[0][State::Aligned.index()] = 0;
+    // Only this range of reference offsets is valid in the previous row.
+    let mut live = 0..1;
     for query_index in 1..rows {
-        scratch.row_current.fill([UNREACHABLE; STATE_COUNT]);
-        let start = *band_range(query_index, band, reference_len).start();
+        let atom = &scratch.atoms[query_index - 1];
+        let emissions = bases.map(|base| {
+            base.score(
+                atom.likelihoods,
+                policy.comparison,
+                policy.substitution_cost,
+            )
+        });
+        remaining -= row_upper(atom);
+        let (start, end) = band_range(query_index, band, reference_len).into_inner();
         let previous_start = query_index.saturating_sub(1).saturating_sub(band.0);
-        let end = *band_range(query_index, band, reference_len).end();
-        for first in (start..=end).step_by(MASKS_PER_WRITE) {
-            let stop = (first + MASKS_PER_WRITE - 1).min(end);
-            for (reference_offset, mask_bytes) in (first..=stop).zip(&mut masks) {
-                let index = reference_offset - start;
-                let prior = |r: usize| {
-                    r.checked_sub(previous_start)
-                        .and_then(|i| scratch.row_previous.get(i))
-                        .copied()
-                        .unwrap_or([UNREACHABLE; STATE_COUNT])
-                };
-                let mut values = [UNREACHABLE; STATE_COUNT];
-                let mut mask = 0_u16;
-
-                if reference_offset > 0 {
-                    let score = scratch.reference[reference_offset - 1].score(
-                        scratch.atoms[query_index - 1].likelihoods,
-                        policy.comparison,
-                        policy.substitution_cost,
-                    );
-                    let (score, optimal) = transition(
-                        prior(reference_offset - 1),
-                        [score; STATE_COUNT],
-                        State::Aligned,
-                    );
-                    values[State::Aligned.index()] = score;
-                    mask |= optimal;
-
-                    let (score, optimal) =
-                        transition(prior(reference_offset), insert_costs, State::Insertion);
-                    values[State::Insertion.index()] = score;
-                    mask |= optimal;
-                }
-
-                if reference_offset > start {
-                    let (score, optimal) = transition(
-                        scratch.row_current[index - 1],
-                        delete_costs,
-                        State::Deletion,
-                    );
-                    values[State::Deletion.index()] = score;
-                    mask |= optimal;
-                }
-
-                scratch.row_current[index] = values;
-                *mask_bytes = mask.to_le_bytes();
+        let prior = |r: usize| {
+            if live.contains(&r) {
+                scratch.row_previous[r - previous_start]
+            } else {
+                DEAD
             }
-            transitions.write_run(
-                query_index * stride + (first - start),
-                masks[..stop - first + 1].as_flattened(),
-            )?;
-        }
+        };
+        let first = live.start.max(start).max(1);
+        let mut next = 0..0;
+        let mut diagonal = prior(first - 1);
+        let mut left = DEAD;
+        let mut cell = query_index * stride + first - start;
+        let mut used = 0;
+        for reference_offset in first..=end {
+            // Beyond the previous row, only a deletion can go on.
+            if reference_offset > live.end && left == DEAD {
+                break;
+            }
+            let above = prior(reference_offset);
+            let class = scratch.reference[reference_offset - 1].score_class();
+            let (aligned, aligned_mask) = transition(diagonal, [0; STATE_COUNT], State::Aligned);
+            let (inserted, inserted_mask) = transition(above, insert_costs, State::Insertion);
+            let (deleted, deleted_mask) = transition(left, delete_costs, State::Deletion);
+            diagonal = above;
+            left = [aligned + emissions[usize::from(class)], inserted, deleted];
 
+            // Leaving the final diagonal costs an extension per base at least.
+            let away = (rows - 1 - query_index).abs_diff(reference_len - reference_offset) as i64;
+            let reach = if away == 0 {
+                left[0].max(inserted).max(deleted)
+            } else {
+                (left[0] - open).max(inserted.max(deleted) - extend) - (away - 1) * extend
+            };
+            if reach + remaining < selected_score {
+                left = DEAD;
+            } else {
+                if next.is_empty() {
+                    next.start = reference_offset;
+                }
+                next.end = reference_offset + 1;
+            }
+            scratch.row_current[reference_offset - start] = left;
+
+            masks[used] = (aligned_mask | inserted_mask | deleted_mask).to_le_bytes();
+            used += 1;
+            if used == MASKS_PER_WRITE {
+                transitions.write_run(cell, masks.as_flattened())?;
+                cell += used;
+                used = 0;
+            }
+        }
+        transitions.write_run(cell, masks[..used].as_flattened())?;
+        live = next;
         std::mem::swap(&mut scratch.row_current, &mut scratch.row_previous);
     }
 
-    let endpoint =
-        scratch.row_previous[reference_len - *band_range(query_len, band, reference_len).start()];
-    let best_score = endpoint[State::Aligned.index()];
-    debug_assert_ne!(best_score, UNREACHABLE);
+    debug_assert!(live.contains(&reference_len));
+    let last_start = *band_range(query_len, band, reference_len).start();
+    let best_score = scratch.row_previous[reference_len - last_start][State::Aligned.index()];
     Ok((best_score, transitions))
 }
 
@@ -264,11 +276,12 @@ fn replay_banded(
     canonical_start: u64,
     policy: AlignmentPolicy,
     band: (usize, usize),
+    selected_score: i64,
     end_columns: [Option<(usize, u64)>; 2],
 ) -> io::Result<ExactDetail> {
     let query_len = scratch.atoms.len();
     let reference_len = scratch.reference.len();
-    let (best_score, mut transitions) = banded_predecessors(scratch, policy, band)?;
+    let (best_score, mut transitions) = banded_predecessors(scratch, policy, band, selected_score)?;
     let stride = transitions.stride;
     scratch
         .reference_common
