@@ -233,6 +233,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .with_max_mate_gap(request.max_mate_gap);
         let interpreter = fragment_interpreter(adapters, setting);
         let ctx = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter,
             mode: request.mode,
             reference: &opened.reference,

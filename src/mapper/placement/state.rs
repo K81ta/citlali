@@ -40,6 +40,7 @@ impl Mapper<'_> {
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
         search: SearchDiagnostics,
+        scratch_dir: &std::path::Path,
     ) -> Result<Vec<bool>, MapperError> {
         let (selected, competitors) = candidates.split_first().expect("a selected placement");
         let mut dependent = vec![false; groups.len()];
@@ -52,7 +53,8 @@ impl Mapper<'_> {
                 continue;
             };
             let mut memory = self.scratch_account();
-            let methylated = self.methylated_cpgs(relation, source, conversion, &mut memory)?;
+            let methylated =
+                self.methylated_cpgs(relation, source, conversion, &mut memory, scratch_dir)?;
             if methylated.is_empty() {
                 continue;
             }
@@ -108,6 +110,7 @@ impl Mapper<'_> {
         source: &[Component],
         conversion: MethConversion,
         memory: &mut MemoryAccount,
+        scratch_dir: &std::path::Path,
     ) -> Result<Vec<RawObservationId>, MapperError> {
         let atoms: usize = source.iter().map(|s| s.end - s.first).sum();
         let longest = source.iter().map(|s| s.end - s.first).max().unwrap_or(0);
@@ -119,7 +122,7 @@ impl Mapper<'_> {
                 + source.len() * size_of::<i64>(),
         )?;
         let mut observations = Vec::with_capacity(2 * atoms);
-        let mut scratch = FinalizerScratch::new();
+        let mut scratch = FinalizerScratch::in_dir(scratch_dir);
         for s in source {
             let coordinates = self.aligned_coordinates(relation, s, &mut scratch)?;
             for (q, coordinate) in (s.first..s.end).zip(coordinates) {
@@ -723,7 +726,7 @@ mod tests {
                         diagnostics: SearchDiagnostics::default(),
                         _memory: mapper.scratch_account(),
                     };
-                    let result = mapper.conclude(found).unwrap();
+                    let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
                     let (captured, _) = finalize_fragment(
                         mapper.profiles.evidence,
                         result,
@@ -821,7 +824,7 @@ mod tests {
             assert_eq!(coordinates(), resident);
             let after = budget.snapshot();
             assert_eq!(after.current_bytes, filled);
-            // Only the table is spilled: two bytes per cell.
+            // The spilled two-byte-per-cell table is replaced by one read block.
             let (insertions, deletions) = gap_band(
                 n,
                 m,
@@ -835,7 +838,10 @@ mod tests {
                 policy.gap_extend_cost,
             );
             let table = 2 * (n + 1) * (insertions + deletions + 1);
-            assert_eq!(after.peak_bytes - filled, needed - table);
+            assert_eq!(
+                after.peak_bytes - filled,
+                needed - table + crate::runtime::temp_arena::READ_BLOCK_BYTES
+            );
             // The rest holds the atoms, the reference and two score rows. It
             // has no columns or common facts, as the finalizer would keep.
             let rows = RefinementScratch::bytes(m);
@@ -1000,6 +1006,7 @@ mod tests {
                 relation,
                 std::slice::from_ref(&group),
                 SearchDiagnostics::default(),
+                &std::env::temp_dir(),
             )
             .unwrap()[0]
     }
@@ -1029,7 +1036,13 @@ mod tests {
                 let methylated = [RawObservationId::new(ReadRole::R1, 15)];
                 assert_eq!(
                     mapper
-                        .methylated_cpgs(&relation, &[source], C2T, &mut mapper.scratch_account())
+                        .methylated_cpgs(
+                            &relation,
+                            &[source],
+                            C2T,
+                            &mut mapper.scratch_account(),
+                            &std::env::temp_dir()
+                        )
                         .unwrap(),
                     methylated
                 );
@@ -1114,7 +1127,13 @@ mod tests {
                     source.score = Paths::best(mapper, &relation, source).0;
                     let mut memory = mapper.scratch_account();
                     let methylated = mapper
-                        .methylated_cpgs(&relation, &[source], C2T, &mut memory)
+                        .methylated_cpgs(
+                            &relation,
+                            &[source],
+                            C2T,
+                            &mut memory,
+                            &std::env::temp_dir(),
+                        )
                         .unwrap();
                     let gain = mapper
                         .rescore_component(&relation, &source, &methylated, C2T)

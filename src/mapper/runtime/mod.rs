@@ -58,6 +58,7 @@ pub(crate) struct RuntimeConfig {
 
 #[derive(Clone, Copy)]
 pub(crate) struct MapperRunContext<'a> {
+    pub scratch_dir: &'a std::path::Path,
     pub interpreter: FragmentInterpreter<'a>,
     pub mode: AnalysisMode,
     pub reference: &'a CanonicalReference,
@@ -331,7 +332,8 @@ fn run_mapper_inner(
                 cancelled.store(true, Ordering::Release);
             }
         };
-        let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+        let mut scratch =
+            crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
         let no_work = channel::never();
         let no_results = channel::never();
         let mut work = &work_rx;
@@ -441,7 +443,8 @@ fn map_input(
             break;
         };
         // Drop scratch before admitting another batch on this thread.
-        let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+        let mut scratch =
+            crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
         for fragment in batch.fragments() {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
@@ -476,7 +479,8 @@ fn producer_loop(
         maximum_admissible_input,
         cancelled.clone(),
     )?;
-    let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+    let mut scratch =
+        crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
     while !cancelled.load(Ordering::Acquire) {
         let Some(batch) = reader.next_batch()? else {
             break;
@@ -940,6 +944,7 @@ mod tests {
                 SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
             );
             let context = MapperRunContext {
+                scratch_dir: self.dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode: AnalysisMode::Dna,
                 reference: &self.reference,
@@ -991,6 +996,7 @@ mod tests {
             AnalysisMode::MethPbat,
         ] {
             let context = MapperRunContext {
+                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode,
                 reference: &reference,
@@ -1043,6 +1049,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1225,6 +1232,7 @@ mod tests {
             )
             .unwrap();
             let context = MapperRunContext {
+                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode: AnalysisMode::Dna,
                 reference: &reference,
@@ -1264,6 +1272,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1301,6 +1310,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1350,6 +1360,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1457,6 +1468,7 @@ mod tests {
             (AnalysisMode::MethPbat, true),
         ] {
             let context = MapperRunContext {
+                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode,
                 reference: &reference,
@@ -1551,6 +1563,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,

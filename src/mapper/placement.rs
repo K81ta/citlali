@@ -156,7 +156,7 @@ impl<'a> Mapper<'a> {
     #[cfg(test)]
     pub(crate) fn map(&mut self) -> Result<MappingResult, MapperError> {
         let found = self.search()?;
-        self.conclude(found)
+        self.conclude(found, &std::env::temp_dir())
     }
 
     /// Whether a complete, ungapped and well separated single source leaves
@@ -327,7 +327,11 @@ impl<'a> Mapper<'a> {
         Ok(found)
     }
 
-    pub(crate) fn conclude(&mut self, found: Witnesses) -> Result<MappingResult, MapperError> {
+    pub(crate) fn conclude(
+        &mut self,
+        found: Witnesses,
+        scratch_dir: &std::path::Path,
+    ) -> Result<MappingResult, MapperError> {
         let Witnesses {
             ranked: candidates,
             diagnostics,
@@ -444,7 +448,7 @@ impl<'a> Mapper<'a> {
         result.component_confidence =
             self.component_confidence(&candidates, &relation, &groups, result.search);
         result.state_dependent =
-            self.state_dependent(&candidates, &relation, &groups, result.search)?;
+            self.state_dependent(&candidates, &relation, &groups, result.search, scratch_dir)?;
         #[cfg(feature = "diagnostics")]
         self.trace_components(
             &result.component_confidence,

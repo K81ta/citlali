@@ -17,11 +17,12 @@ impl PredecessorMatrix {
     fn new(
         cells: usize,
         memory: Option<&MemoryAccount>,
+        scratch_dir: &std::path::Path,
         stride: usize,
         max_insertions: usize,
     ) -> io::Result<Self> {
         let bytes = cells * size_of::<u16>();
-        TempArray::new(bytes, memory).map(|storage| Self {
+        TempArray::new(bytes, memory, scratch_dir).map(|storage| Self {
             storage,
             stride,
             max_insertions,
@@ -29,9 +30,7 @@ impl PredecessorMatrix {
     }
 
     fn read(&mut self, cell: usize) -> io::Result<u16> {
-        let mut bytes = [0; 2];
-        self.storage.read(cell * size_of::<u16>(), &mut bytes)?;
-        Ok(u16::from_le_bytes(bytes))
+        self.storage.read_u16(cell)
     }
 
     fn write_run(&mut self, first: usize, bytes: &[u8]) -> io::Result<()> {
@@ -171,8 +170,13 @@ fn banded_predecessors(
     let reference_len = scratch.reference.len();
     let rows = query_len + 1;
     let stride = (reference_len + 1).min(band.0.saturating_add(band.1).saturating_add(1));
-    let mut transitions =
-        PredecessorMatrix::new(rows * stride, scratch.memory.as_ref(), stride, band.0)?;
+    let mut transitions = PredecessorMatrix::new(
+        rows * stride,
+        scratch.memory.as_ref(),
+        &scratch.scratch_dir,
+        stride,
+        band.0,
+    )?;
     scratch
         .row_current
         .resize(stride, [UNREACHABLE; STATE_COUNT]);
@@ -593,6 +597,61 @@ mod tests {
         .flat_map(|(n, op)| std::iter::repeat_n(op, n))
         .collect::<String>();
         assert_eq!(ops, expected);
+    }
+
+    #[test]
+    fn spilled_tied_gap_keeps_representative_common_calls_and_boundaries() {
+        use crate::runtime::memory::MemoryBudget;
+        // Removing one A can be placed anywhere inside the A run.
+        let root = tempfile::tempdir().unwrap();
+        let run = |name, limit| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let budget = MemoryBudget::new(limit).unwrap();
+            let mut scratch = FinalizerScratch::in_dir(&dir);
+            scratch.memory = Some(MemoryAccount::new(&budget, 0));
+            scratch.atoms = (0..151)
+                .map(|i| PreparedAtom {
+                    atom: EvidenceAtom::single(RawObservationId::new(
+                        crate::input::ReadRole::R1,
+                        i,
+                    )),
+                    likelihoods: [10, -10, -10, -10],
+                })
+                .collect();
+            scratch.reference = vec![prepare_reference_base(b'A'); 150];
+            let policy = AlignmentPolicy {
+                comparison: ComparisonPolicy::Dna,
+                substitution_cost: 4,
+                gap_open_cost: 5,
+                gap_extend_cost: 1,
+            };
+            let result = replay_banded(
+                &mut scratch,
+                100,
+                policy,
+                (12, 12),
+                [Some((0, 0)), Some((75, 1))],
+            )
+            .unwrap();
+            assert_eq!(dir.read_dir().unwrap().count(), 0);
+            (result, budget.snapshot().peak_bytes)
+        };
+        let (expected, bytes) = run("resident", 1 << 16);
+        assert_eq!(bytes, 152 * 25 * 2);
+        assert_eq!(expected.endpoint_boundaries, [Some(100), None]);
+        assert!(expected
+            .columns
+            .iter()
+            .any(|c| c.event == BaseEvent::Insertion));
+        for (name, limit, charged) in [("buffered", 4096, 4096), ("unbuffered", 1, 0)] {
+            let (actual, bytes) = run(name, limit);
+            assert_eq!(bytes, charged);
+            assert_eq!(actual.score, expected.score);
+            assert_eq!(actual.columns, expected.columns);
+            assert_eq!(actual.common_correspondence, expected.common_correspondence);
+            assert_eq!(actual.endpoint_boundaries, expected.endpoint_boundaries);
+        }
     }
 
     #[test]

@@ -109,7 +109,8 @@ struct PreparedAtom {
 }
 
 #[derive(Default)]
-pub(crate) struct FinalizerScratch {
+pub(crate) struct FinalizerScratch<'a> {
+    scratch_dir: std::borrow::Cow<'a, std::path::Path>,
     atoms: Vec<PreparedAtom>,
     reference: Vec<PreparedReferenceBase>,
     row_current: Vec<[i64; 3]>,
@@ -128,9 +129,20 @@ fn grown(capacity: usize, required: usize) -> usize {
     }
 }
 
-impl FinalizerScratch {
+impl<'a> FinalizerScratch<'a> {
+    pub(crate) fn in_dir(dir: &'a std::path::Path) -> Self {
+        Self {
+            scratch_dir: dir.into(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            scratch_dir: std::env::temp_dir().into(),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn admit_for(
