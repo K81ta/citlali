@@ -82,11 +82,11 @@ impl LengthCpg {
                 }
                 write!(file, "\t{methylated}\t{unmethylated}\t")?;
                 let total = u128::from(methylated) + u128::from(unmethylated);
-                if total == 0 {
-                    writeln!(file, ".")?;
-                } else {
-                    let scaled = (u128::from(methylated) * 1_000_000 + total / 2) / total;
+                let rounded = u128::from(methylated) * 1_000_000 + total / 2;
+                if let Some(scaled) = rounded.checked_div(total) {
                     writeln!(file, "{}.{:06}", scaled / 1_000_000, scaled % 1_000_000)?;
+                } else {
+                    writeln!(file, ".")?;
                 }
             }
             Ok(())

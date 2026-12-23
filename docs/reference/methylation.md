@@ -126,6 +126,8 @@ citlali export results/sample/mapping.citlali-fragments -r refs/meth \
 
 The same [counting rules](#counting-rules), end settings, and duplicate policy apply to both outputs. Use `-e fragment-length-methylation` to write only the TSV and the usual run reports. Nothing is remapped, and the saved fragment file is unchanged.
 
+The first version uses four fixed physical-length bins: below 100 bp, 100–149 bp, 150–299 bp, and 300 bp or more. A few fixed bins keep the table small and comparable across samples without another option. These are QC boundaries, not biological thresholds. For example, a 150 bp read can pass the far end of a fragment shorter than 150 bp; a different read length changes where that can happen, not how this table groups fragments.
+
 | Column | Meaning |
 | --- | --- |
 | `fragment_length_bin` | `<100`, `100-149`, `150-299`, `>=300` (bp), `unknown_length`, or `partial_call` |
@@ -134,7 +136,7 @@ The same [counting rules](#counting-rules), end settings, and duplicate policy a
 | `unmethylated_cpg_calls` | Number of final unmethylated CpG cytosine calls |
 | `methylated_fraction` | Methylated calls divided by total calls in the row (0 to 1), or `.` if there are none |
 
-`unknown_length` is for complete groups whose representative lacks a physical length. `partial_call` is for surviving partial evidence that is not assigned to a complete group; no length or molecule count is inferred for these calls. Summing both count columns over all rows, including these two, gives the same methylated and unmethylated totals as `coverage`. NoCall contributes to neither total.
+`unknown_length` is for complete groups whose representative lacks a physical length. `partial_call` is for surviving partial evidence that is not assigned to a complete group under coordinate grouping; no length or molecule count is inferred for these calls. With `--no-dedup`, each accepted fragment supplies its own calls and is counted by its inferred length if known. Summing both count columns over all rows, including these two, gives the same methylated and unmethylated totals as `coverage`. NoCall contributes to neither total.
 
 ## M-bias
 
