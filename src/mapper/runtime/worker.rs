@@ -560,6 +560,7 @@ mod tests {
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
+            scratch_dir: dir.path(),
         };
         let source = InputSource::paired(1, path("1.fq"), path("2.fq"));
         let batch = InputReader::new(vec![source], 4096)

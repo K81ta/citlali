@@ -283,7 +283,10 @@ fn compare(
             let mut mapper = mapper(&memory);
             let found = mapper.search().unwrap();
             let dropped = found.unsolved.endings.len();
-            (mapper.conclude(found).unwrap(), dropped)
+            (
+                mapper.conclude(found, &std::env::temp_dir()).unwrap(),
+                dropped,
+            )
         };
         let (full, dropped) = map(true);
         assert_eq!(dropped, 0);
