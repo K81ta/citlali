@@ -1,0 +1,108 @@
+name: CodeQL (advanced)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Analyze without uploading, or upload after activation
+        type: choice
+        options: [dry-run, upload]
+        default: dry-run
+      suite:
+        description: Query suite used for a dry run
+        type: choice
+        options: [default, extended]
+        default: default
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-advanced-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Check for documentation-only changes
+    if: >-
+      ${{
+        github.event_name == 'pull_request' &&
+        (vars.CITLALI_CODEQL_SUITE == 'default' || vars.CITLALI_CODEQL_SUITE == 'extended')
+      }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      markdown-only: ${{ steps.diff.outputs.markdown-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Inspect the complete PR diff
+        id: diff
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # GitHub's path filter may see only the first 300 changed files.
+          # Only skip if the exact merge commit and its first parent are available.
+          if [[ -z "$BASE_SHA" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
+                "$(git rev-parse --verify HEAD^1 2>/dev/null)" != "$BASE_SHA" ]]; then
+            exit 0
+          fi
+          changes="$RUNNER_TEMP/codeql-changes"
+          if ! git diff --no-ext-diff --no-textconv --no-renames --name-status -z HEAD^1 HEAD > "$changes"; then
+            exit 0
+          fi
+          markdown_only=false
+          while IFS= read -r -d '' status; do
+            IFS= read -r -d '' path || exit 0
+            case "$status:$path" in
+              A:README.md|M:README.md|A:docs/*.md|M:docs/*.md) ;;
+              *) exit 0 ;;
+            esac
+            if [[ ! -f "$path" || -L "$path" ]]; then
+              exit 0
+            fi
+            markdown_only=true
+          done < "$changes"
+          if [[ "$markdown_only" == true ]]; then
+            echo 'markdown-only=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  dry-run:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'dry-run' }}
+    uses: ./.github/workflows/codeql-analyze.yml
+    permissions:
+      contents: read
+    with:
+      suite: ${{ inputs.suite }}
+      upload: false
+
+  analyze:
+    needs: changes
+    # Without an explicitly selected suite, Default remains the only scanner.
+    if: >-
+      ${{
+        !cancelled() &&
+        (vars.CITLALI_CODEQL_SUITE == 'default' || vars.CITLALI_CODEQL_SUITE == 'extended') &&
+        (
+          (github.event_name == 'pull_request' && needs.changes.outputs.markdown-only != 'true') ||
+          github.event_name == 'push' ||
+          github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.mode == 'upload' && github.ref == 'refs/heads/main')
+        )
+      }}
+    uses: ./.github/workflows/codeql-analyze.yml
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      suite: ${{ vars.CITLALI_CODEQL_SUITE }}
+      upload: true
