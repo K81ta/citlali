@@ -355,7 +355,7 @@ fn execute_run_inner(
         threads,
         request.outputs,
         request.save_fragments,
-        |config, spill_tracker| {
+        |config, spill_tracker, archive_complete| {
             let reference = &reference;
             super::run(
                 reference,
@@ -364,6 +364,7 @@ fn execute_run_inner(
                 (request.bam, products),
                 spill_tracker,
                 streaming_bytes,
+                archive_complete,
                 move |sink| {
                     let context = MapperRunContext {
                         scratch_dir: &config.temp_root,
@@ -394,9 +395,10 @@ fn publish(
     produce: impl FnOnce(
         &super::WorkflowOutputConfig,
         &SpillDiskTracker,
+        &mut bool,
     ) -> Result<super::WorkflowSummary, String>,
 ) -> Result<super::WorkflowSummary, String> {
-    let staged = StagedDir::create(output, ".citlali-run-").map_err(|e| {
+    let mut staged = StagedDir::create(output, ".citlali-run-").map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
             format!("output already exists: {}", output.display())
         } else {
@@ -419,10 +421,38 @@ fn publish(
         outputs,
         save_fragments,
     };
-    let mut summary = produce(&config, &SpillDiskTracker::new())?;
-    scratch.close().map_err(|e| e.to_string())?;
-    let execution = &mut summary.execution_summary;
-    execution.memory = Some(memory);
+    let mut archive_complete = false;
+    let result = produce(&config, &SpillDiskTracker::new(), &mut archive_complete).and_then(
+        |mut summary| {
+            scratch.close().map_err(|e| e.to_string())?;
+            summary.execution_summary.memory = Some(memory);
+            set_published_paths(&mut summary.execution_summary, output, save_fragments);
+            crate::report::write_reports(staged.path(), &summary)?;
+            staged
+                .try_publish()
+                .map_err(|e| format!("publish output {}: {e}", output.display()))?;
+            Ok(summary)
+        },
+    );
+    result.map_err(|error| {
+        if archive_complete {
+            recover_completed_archive(
+                error,
+                &super::archive_path(staged.path()),
+                output,
+                staged.parent(),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+fn set_published_paths(
+    execution: &mut super::ExecutionReport,
+    output: &Path,
+    save_fragments: bool,
+) {
     let paths = [
         &mut execution.bam,
         &mut execution.bam_index,
@@ -448,11 +478,43 @@ fn publish(
     {
         table.path = output.join(table.path.file_name().expect("staged cytosine filename"));
     }
-    crate::report::write_reports(staged.path(), &summary)?;
-    staged
-        .publish()
-        .map_err(|e| format!("publish output {}: {e}", output.display()))?;
-    Ok(summary)
+}
+
+fn recover_completed_archive(
+    error: String,
+    archive: &Path,
+    output: &Path,
+    parent: &Path,
+) -> String {
+    use crate::fragment_record::artifact::EXTENSION;
+
+    // The stage is already a sibling of output. Never replace an earlier
+    // recovery, even if another run claims the same name concurrently.
+    for n in 0..=u32::MAX {
+        if crate::runtime::cancel::check().is_err() {
+            return error;
+        }
+        let suffix = if n == 0 {
+            format!("recovered.{EXTENSION}")
+        } else {
+            format!("recovered-{n}.{EXTENSION}")
+        };
+        let destination = output.with_added_extension(suffix);
+        match renamore::rename_exclusive(archive, &destination) {
+            Ok(()) => {
+                let _ = crate::runtime::publish::sync_directory(parent);
+                return format!(
+                    "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE",
+                    destination.display()
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return format!("{error}\nCould not recover the completed fragment archive: {e}")
+            }
+        }
+    }
+    error
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,9 +545,28 @@ pub fn execute_export(
         output_threads,
         outputs,
         false,
-        |config, spill_tracker| {
+        |config, spill_tracker, _| {
             super::export_inner(artifact, &reference, config, options, spill_tracker, true)
         },
     )
     .map_err(AnalysisRunError::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_recovery_preserves_the_original_error_without_an_export_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = recover_completed_archive(
+            "original output error".into(),
+            &dir.path().join("unavailable"),
+            &dir.path().join("out"),
+            dir.path(),
+        );
+        assert!(error.starts_with("original output error\nCould not recover"));
+        assert!(!error.contains("citlali export"));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
 }

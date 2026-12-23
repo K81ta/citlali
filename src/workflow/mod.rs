@@ -1,7 +1,7 @@
 //! One-pass FragmentRecord workflow shared by normal runs and artifact export.
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
 
@@ -448,6 +448,11 @@ impl MappingReport {
     }
 }
 
+fn archive_path(root: &Path) -> PathBuf {
+    root.join(format!("mapping.{EXTENSION}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     reference: &CanonicalReference,
     catalog: &RunSemanticCatalog,
@@ -455,15 +460,14 @@ fn run(
     output: (BamOptions, Outputs),
     spill_tracker: &SpillDiskTracker,
     streaming_bytes: usize,
+    archive_complete: &mut bool,
     map: impl FnOnce(
         &mut dyn FnMut(CapturedFragmentRecord) -> Result<(), String>,
     ) -> Result<RuntimeStats, String>,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
     let memory = MemoryBudget::new(streaming_bytes).map_err(|error| error.to_string())?;
-    let path = config
-        .save_fragments
-        .then(|| config.root.join(format!("mapping.{EXTENSION}")));
+    let path = config.save_fragments.then(|| archive_path(&config.root));
     let mut downstream =
         make_consumers(reference, catalog, config, output, &memory, spill_tracker)?;
     // Both routes stream records directly to consumers. The archive, when
@@ -477,6 +481,8 @@ fn run(
             downstream.push(record.as_record(), derivability)
         })?;
         let summary = writer.complete()?;
+        // The trailer and file sync succeeded; later failures may retain it.
+        *archive_complete = true;
         (MappingReport::from_artifact(catalog, summary), stats)
     } else {
         let mut tally = MappingTally::new();
