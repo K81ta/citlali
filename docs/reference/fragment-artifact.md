@@ -24,7 +24,7 @@ Export applies the saved trim lengths and the requested ignore lengths (saved va
 | Header | 32-bit little-endian length followed by postcard data of at most 8 MiB |
 | Block marker | `BLK1` |
 | Block metadata | Fragment count, first and last ordinal, stored size, decoded size, and CRC32 of the stored payload, in that order. Ordinals are 64-bit and the other fields are 32-bit. All are little-endian. |
-| Block payload | Postcard records with 32-bit little-endian length prefixes. Consecutive representative columns and common correspondence rows can be encoded as runs. Version 3 stores a single optional 5′ boundary coordinate per mate. Equal stored and decoded sizes indicate a raw payload. A smaller stored size indicates one Zstandard frame with its decoded size. The decoded block and each record are bounded by 64 MiB. |
+| Block payload | Postcard records with 32-bit little-endian length prefixes. Consecutive representative columns and common correspondence rows can be encoded as runs. Each representative column contains a query atom, a reference coordinate, or both. BAM projection derives alignment geometry from these columns, and uses the raw and reference bases for mismatch tags. The record does not store a second stream of representative edit runs. Equal stored and decoded sizes indicate a raw payload. A smaller stored size indicates one Zstandard frame with its decoded size. The decoded block and each record are bounded by 64 MiB. |
 | Trailer marker | `END1` |
 | Trailer | 32-bit little-endian length, postcard summary of at most 1 MiB, then a 32-bit little-endian CRC32 of the encoded summary |
 | Whole-stream integrity | SHA-256 over the header and blocks as stored |

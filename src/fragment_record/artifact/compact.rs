@@ -5,7 +5,7 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::super::{
-    AllBestInvariant, EditRun, FragmentRelation, GenomicOrientation, RawAtom, RawObservationKey,
+    AllBestInvariant, FragmentRelation, GenomicOrientation, RawAtom, RawObservationKey,
     RawReferenceInvariant, RepresentativeAlignment, RepresentativeSegment, SamePhysicalInvariant,
     SegmentTransitionKind,
 };
@@ -229,7 +229,6 @@ struct WireSegment {
     reference_range: Range<u64>,
     #[serde(with = "rows")]
     columns: Vec<Column>,
-    edit_runs: Vec<EditRun>,
 }
 
 mod segments {

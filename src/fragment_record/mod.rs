@@ -102,19 +102,12 @@ impl RawAtom {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EditRun {
-    pub event: BaseEvent,
-    pub length: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepresentativeSegment {
     pub contig_id: u64,
     pub orientation: GenomicOrientation,
     pub reference_range: Range<u64>,
     pub columns: Vec<(Option<RawAtom>, Option<u64>)>,
-    pub edit_runs: Vec<EditRun>,
 }
 
 #[derive(
@@ -318,7 +311,7 @@ impl FragmentRecord {
                 + vec_bytes(&r.transitions)
                 + r.segments
                     .iter()
-                    .map(|s| vec_bytes(&s.columns) + vec_bytes(&s.edit_runs))
+                    .map(|s| vec_bytes(&s.columns))
                     .sum::<usize>()
         });
         let common = self

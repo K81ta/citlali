@@ -197,11 +197,10 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
     assert_eq!(rep.segments[0].reference_range, 0..4);
     assert_eq!(
         rep.segments[0]
-            .edit_runs
+            .columns
             .iter()
-            .filter(|run| run.event == BaseEvent::Deletion)
-            .map(|run| run.length)
-            .sum::<u64>(),
+            .filter(|(atom, position)| atom.is_none() && position.is_some())
+            .count(),
         1
     );
     let common = record.all_best.as_ref().unwrap();
@@ -314,11 +313,12 @@ fn separated_pe_keeps_observed_pieces_separate() {
     assert_eq!(segment.reference_range, 0..20);
     assert_eq!(segment.columns.len(), 16);
     assert_eq!(
-        segment.edit_runs,
-        vec![EditRun {
-            event: BaseEvent::Exact,
-            length: 16,
-        }]
+        segment
+            .columns
+            .iter()
+            .map(|column| column.1.unwrap())
+            .collect::<Vec<_>>(),
+        (0..8).chain(12..20).collect::<Vec<_>>()
     );
     assert_eq!(
         record.all_best.as_ref().unwrap().endpoint_boundaries,
@@ -372,13 +372,6 @@ fn meth_chemistry_is_recomputed_from_raw_and_canonical_bases() {
         )
         .unwrap();
         let record = captured.into_record();
-        assert_eq!(
-            record.representative.as_ref().unwrap().segments[0].edit_runs,
-            vec![EditRun {
-                event: BaseEvent::ChemistryConsistent,
-                length: 1,
-            }]
-        );
         let common = record.all_best.as_ref().unwrap();
         assert_eq!(common.raw_reference.len(), 1);
         assert_eq!(
@@ -788,7 +781,7 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
 }
 
 #[test]
-fn representative_edit_runs_are_compacted_directly_from_columns() {
+fn representative_retains_match_insertion_and_deletion_geometry() {
     let first = EvidenceAtom::single(RawObservationId::new(ReadRole::R1, 0));
     let inserted_a = EvidenceAtom::single(RawObservationId::new(ReadRole::R1, 1));
     let inserted_b = EvidenceAtom::single(RawObservationId::new(ReadRole::R1, 2));
@@ -836,21 +829,12 @@ fn representative_edit_runs_are_compacted_directly_from_columns() {
     let (representative, aligned_atoms) = build_representative(detailed, &mut []);
     assert_eq!(aligned_atoms, 1);
     assert_eq!(
-        representative.segments[0].edit_runs,
+        representative.segments[0].columns,
         vec![
-            EditRun {
-                event: BaseEvent::Exact,
-                length: 1,
-            },
-            EditRun {
-                event: BaseEvent::Insertion,
-                length: 2,
-            },
-            EditRun {
-                event: BaseEvent::Deletion,
-                length: 1,
-            },
+            (Some(raw_atom(first)), Some(10)),
+            (Some(raw_atom(inserted_a)), None),
+            (Some(raw_atom(inserted_b)), None),
+            (None, Some(11)),
         ]
     );
-    assert_eq!(representative.segments[0].columns.len(), 4);
 }

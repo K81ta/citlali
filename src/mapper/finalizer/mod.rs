@@ -7,10 +7,10 @@ use std::io;
 
 use crate::fragment::{FragmentEvidenceView, PhysicalOrigin, RawProvenanceInterval};
 use crate::fragment_record::{
-    BaseEvent, CapturedFragmentRecord, ChemistryComparison, EditRun, FragmentRecord,
-    FragmentRelation, GenomicOrientation, MappingState, ObservationAnnotation,
-    PhysicalFragmentFacts, PhysicalResolution, RawAtom, RawInterval, RawObservationKey,
-    RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
+    BaseEvent, CapturedFragmentRecord, ChemistryComparison, FragmentRecord, FragmentRelation,
+    GenomicOrientation, MappingState, ObservationAnnotation, PhysicalFragmentFacts,
+    PhysicalResolution, RawAtom, RawInterval, RawObservationKey, RawTemplateRead,
+    RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
 };
 use crate::input::{ReadRole, ReadView};
 use crate::mapper::align::{
@@ -539,7 +539,6 @@ fn build_representative(
         let mut end = first.end;
         let column_count: usize = segment_pieces.iter().map(|piece| piece.columns.len()).sum();
         let mut columns = Vec::with_capacity(column_count);
-        let mut edit_runs: Vec<EditRun> = Vec::new();
         let mut segment_aligned_atoms = 0_u64;
         for piece in segment_pieces {
             if let Some(span) = piece.span {
@@ -548,18 +547,15 @@ fn build_representative(
             }
             for column in piece.columns {
                 let atom = column.atom.map(raw_atom);
+                debug_assert!(match column.event {
+                    BaseEvent::Insertion => atom.is_some() && column.reference_coordinate.is_none(),
+                    BaseEvent::Deletion => atom.is_none() && column.reference_coordinate.is_some(),
+                    _ => atom.is_some() && column.reference_coordinate.is_some(),
+                });
                 if atom.is_some() && column.reference_coordinate.is_some() {
                     segment_aligned_atoms += 1;
                 }
                 columns.push((atom, column.reference_coordinate));
-                if let Some(last) = edit_runs.last_mut().filter(|run| run.event == column.event) {
-                    last.length += 1;
-                } else {
-                    edit_runs.push(EditRun {
-                        event: column.event,
-                        length: 1,
-                    });
-                }
             }
         }
         if let Some(component) = component_confidence.get_mut(index) {
@@ -571,7 +567,6 @@ fn build_representative(
             orientation: first.orientation,
             reference_range: start..end,
             columns,
-            edit_runs,
         });
     }
     let query_only_insertions = detailed

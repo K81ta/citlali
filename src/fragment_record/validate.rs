@@ -2,7 +2,7 @@
 
 use super::artifact::ArtifactContig;
 use super::{
-    BaseEvent, EvidenceRole, FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead,
+    EvidenceRole, FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead,
     RunSemanticCatalog, SamePhysicalInvariant,
 };
 
@@ -72,41 +72,17 @@ impl FragmentRecord {
                 {
                     return Err("invalid representative segment".to_owned());
                 }
-                let mut column_index = 0usize;
-                for run in &segment.edit_runs {
-                    let length = usize::try_from(run.length).map_err(|_| "edit run overflow")?;
-                    if length == 0 {
-                        return Err("empty representative edit run".to_owned());
+                for &(atom, coordinate) in &segment.columns {
+                    if atom.is_none() && coordinate.is_none() {
+                        return Err("empty representative column".to_owned());
                     }
-                    let end = column_index
-                        .checked_add(length)
-                        .ok_or("edit run overflow")?;
-                    let columns = segment
-                        .columns
-                        .get(column_index..end)
-                        .ok_or("edit runs exceed representative columns")?;
-                    for &(atom, coordinate) in columns {
-                        let valid_shape = match run.event {
-                            BaseEvent::Insertion => atom.is_some() && coordinate.is_none(),
-                            BaseEvent::Deletion => atom.is_none() && coordinate.is_some(),
-                            _ => atom.is_some() && coordinate.is_some(),
-                        };
-                        if !valid_shape
-                            || coordinate
-                                .is_some_and(|value| !segment.reference_range.contains(&value))
-                        {
-                            return Err("representative column conflicts with edit event or range"
-                                .to_owned());
-                        }
-                        if let Some(atom) = atom {
-                            self.validate_atom(atom)?;
-                            observations.extend(atom.observations());
-                        }
+                    if coordinate.is_some_and(|value| !segment.reference_range.contains(&value)) {
+                        return Err("representative column outside segment range".to_owned());
                     }
-                    column_index = end;
-                }
-                if column_index != segment.columns.len() {
-                    return Err("edit runs omit representative columns".to_owned());
+                    if let Some(atom) = atom {
+                        self.validate_atom(atom)?;
+                        observations.extend(atom.observations());
+                    }
                 }
             }
             for &atom in &representative.query_only_insertions {
