@@ -12,7 +12,7 @@ A real library mixes ordinary, short and chimeric fragments, so the main result 
 | Bismark | 77,052 / 93,202 (82.7%) | 214 | 82.24% | 0.10% | 0.04% |
 | BISCUIT | 75,569 / 93,202 (81.1%) | 298 | 91.52% | 0.53% | 4.99% |
 
-CITLALI recovers the most truth-matched CpG calls in this mixture, with its largest gain on chimeric fragments. This compares alignment and calling together, not breakpoint detection alone. The BISCUIT figures exclude split segments it emits as secondary alignments; they are not a split-inclusive estimate of BISCUIT recovery. Its number of wrong calls is between those of Bismark and BISCUIT. The equal mixture is not an estimate of how often each kind of fragment occurs in a library.
+CITLALI recovers the most truth-matched CpG calls in this mixture, with its largest gain on chimeric fragments. This compares alignment and calling together, not breakpoint detection alone. The BISCUIT figures exclude split segments it emits as secondary alignments; they are not a split-inclusive estimate of BISCUIT recovery. CITLALI’s number of wrong calls is between those of Bismark and BISCUIT. The equal mixture is not an estimate of how often each kind of fragment occurs in a library.
 
 ## Results by condition
 
