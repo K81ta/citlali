@@ -5,10 +5,14 @@ use super::error::{invalid, resource, Result};
 use super::metadata::load_artifact_metadata;
 use super::packing::{
     decode_base, map_file, packed_base_at, validate_base_padding, validate_mask_padding,
+    IrregularBlocks,
 };
+use crate::runtime::prefetch::prefetch;
 use crate::search::SearchSpace;
 use memmap2::Mmap;
+use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub struct CanonicalReference {
     reference_id: String,
@@ -16,6 +20,7 @@ pub struct CanonicalReference {
     contigs: Vec<ContigRecord>,
     bases: Mmap,
     cpg_rank: Option<RankFile>,
+    irregular: OnceLock<IrregularBlocks>,
 }
 
 pub(crate) struct WorkingMemory {
@@ -38,7 +43,14 @@ impl CanonicalReference {
     ) -> Result<(Self, WorkingMemory)> {
         let (manifest, header) = load_artifact_metadata(root)?;
         let components = &manifest.components;
-        let canonical = super::resource::canonical_memory_bytes(&header)?;
+        let mut canonical = super::resource::canonical_memory_bytes(&header)?;
+        if spaces.contains(&SearchSpace::Dna) {
+            // The first DNA search marks the irregular blocks, which stay resident
+            // after the search indexes are dropped.
+            canonical = canonical
+                .checked_add(IrregularBlocks::bytes(header.total_base_count))
+                .ok_or_else(|| resource("prepared reference size overflows"))?;
+        }
         let mut bytes = canonical;
         for &space in spaces {
             let search = match space {
@@ -105,6 +117,7 @@ impl CanonicalReference {
             contigs,
             bases,
             cpg_rank: None,
+            irregular: OnceLock::new(),
         })
     }
 
@@ -122,6 +135,26 @@ impl CanonicalReference {
 
     pub(crate) fn packed_bases(&self) -> &[u8] {
         &self.bases
+    }
+
+    /// Whether a short window may cross a contig boundary or hold a base other
+    /// than A, C, G and T. Only the DNA search asks, so the first question
+    /// scans the reference. The scan reads what the search reads anyway.
+    #[inline]
+    pub(crate) fn may_be_irregular(&self, window: Range<u64>) -> bool {
+        self.irregular
+            .get_or_init(|| {
+                let ends = self.contigs.iter().map(|c| c.base_offset + c.base_length);
+                let count = ends.clone().next_back().unwrap_or(0);
+                IrregularBlocks::new(&self.bases, count, std::iter::once(0).chain(ends))
+            })
+            .touch(window)
+    }
+
+    /// Announce a later read of the packed bases from a position on.
+    #[inline]
+    pub(crate) fn prefetch(&self, position: u64) {
+        prefetch(&self.bases, (position / 2) as usize);
     }
 
     pub fn contig_by_internal_id(&self, internal_id: u64) -> Result<&ContigRecord> {
@@ -178,10 +211,97 @@ impl CanonicalReference {
         let capacity =
             usize::try_from(length).map_err(|_| invalid("requested sequence is too large"))?;
         let mut output = Vec::with_capacity(capacity);
-        for local in start..end {
-            let global = record.base_offset + local;
-            output.push(decode_base(packed_base_at(&self.bases, global))?);
+        let mut position = record.base_offset + start;
+        let end = record.base_offset + end;
+        if position % 2 == 1 && position < end {
+            output.push(self.base_at(position)?);
+            position += 1;
+        }
+        let pairs = &self.bases[(position / 2) as usize..(end / 2).max(position / 2) as usize];
+        for &pair in pairs {
+            output.extend([decode_base(pair >> 4)?, decode_base(pair & 0x0f)?]);
+        }
+        if position < end && end % 2 == 1 {
+            output.push(self.base_at(end - 1)?);
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_dna_searches_pay_for_the_irregular_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
+        // More than one word of marks.
+        let bases = b"ACGTTGCATC".repeat(2000);
+        std::fs::write(&fasta, [b">r\n", bases.as_slice(), b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let (manifest, header) = load_artifact_metadata(&artifact).unwrap();
+        let canonical = super::super::resource::canonical_memory_bytes(&header).unwrap();
+        let size = |space| {
+            let components = &manifest.components;
+            match space {
+                SearchSpace::Dna => &components.dna,
+                SearchSpace::C2t => &components.c2t,
+                SearchSpace::G2a => &components.g2a,
+            }
+            .complete()
+            .unwrap()
+            .bytes
+        };
+        let budget = 1 << 30;
+        let open = |spaces: &[SearchSpace], budget| {
+            CanonicalReference::open_budgeted(&artifact, spaces, budget)
+        };
+        let marks = IrregularBlocks::bytes(bases.len() as u64);
+        assert_eq!(marks, 16);
+        for (spaces, extra) in [
+            (&[SearchSpace::Dna][..], marks),
+            (&[SearchSpace::C2t], 0),
+            (&[SearchSpace::G2a], 0),
+            (&[SearchSpace::C2t, SearchSpace::G2a], 0),
+            (&[], 0),
+        ] {
+            let fixed = canonical + spaces.iter().map(|&s| size(s)).sum::<u64>() + extra;
+            let (_, working) = open(spaces, budget).unwrap();
+            assert_eq!(working.with_indexes as u64, budget - fixed);
+            assert_eq!(working.without_indexes as u64, budget - canonical - extra);
+            assert!(open(spaces, fixed).is_ok());
+            assert!(open(spaces, fixed - 1).is_err());
+        }
+    }
+
+    #[test]
+    fn sequences_match_single_bases_at_every_offset() {
+        let directory = tempfile::tempdir().unwrap();
+        let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
+        // Contigs of odd length start at both nibbles.
+        let contigs: [&[u8]; 3] = [b"ACMGRSVTWYHKDBN", b"TTGACNACG", b"GATTACAGATTACA"];
+        let text: String = contigs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!(">c{i}\n{}\n", std::str::from_utf8(c).unwrap()))
+            .collect();
+        std::fs::write(&fasta, text).unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        for (id, bases) in contigs.iter().enumerate() {
+            let id = id as u64;
+            for start in 0..=bases.len() {
+                for end in start..=bases.len() {
+                    let found =
+                        reference.sequence_by_internal_id(id, start as u64, (end - start) as u64);
+                    assert_eq!(found.unwrap(), bases[start..end]);
+                }
+                let beyond = (bases.len() - start + 1) as u64;
+                assert!(reference
+                    .sequence_by_internal_id(id, start as u64, beyond)
+                    .is_err());
+            }
+        }
     }
 }

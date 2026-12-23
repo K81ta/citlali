@@ -1,6 +1,7 @@
 use super::format::{directory, index_path, invalid, number, posting, Header};
 use super::{Result, SearchSpace};
 use crate::reference::parse_sha256_label;
+use crate::runtime::prefetch::prefetch;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
 use std::path::Path;
@@ -43,6 +44,16 @@ impl SearchIndex {
         self.header.geometry.stride
     }
 
+    /// Announce a later `bucket` call with this key.
+    #[inline]
+    pub(crate) fn prefetch(&self, key: u32) {
+        let geometry = self.header.geometry;
+        prefetch(
+            directory(&self.mapped, geometry),
+            key as usize * geometry.offset_width,
+        );
+    }
+
     #[inline]
     pub(crate) fn bucket(&self, key: u32) -> PostingList<'_> {
         let geometry = self.header.geometry;
@@ -79,11 +90,48 @@ impl PostingList<'_> {
         self.len
     }
 
+    /// Announce a later scan, or a search if there are more than `limit`.
+    #[inline]
+    pub(crate) fn prefetch(self, limit: usize) {
+        if self.len > limit {
+            for probe in 1..8 {
+                self.prefetch_at(self.len / 8 * probe);
+            }
+        } else {
+            // The processor recognizes the rest of a longer scan by itself.
+            for line in 0..4 {
+                prefetch(self.bytes, line * 64);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prefetch_at(self, index: usize) {
+        prefetch(self.bytes, index * (self.coordinate_width + 4));
+    }
+
     pub(crate) fn context(self, index: usize) -> u32 {
         let offset = index * (self.coordinate_width + 4) + self.coordinate_width;
         number(&self.bytes[offset..], 4) as u32
     }
 
+    /// Visit consecutive postings.
+    #[inline]
+    pub(crate) fn scan(self, range: std::ops::Range<usize>, mut visit: impl FnMut(u32, u64)) {
+        if self.coordinate_width == 4 {
+            for record in &self.bytes.as_chunks::<8>().0[range] {
+                let (context, position) = posting(record, 4);
+                visit(context, position);
+            }
+        } else {
+            for index in range {
+                let (context, position) = self.get(index);
+                visit(context, position);
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn get(self, index: usize) -> (u32, u64) {
         posting(
             &self.bytes[index * (self.coordinate_width + 4)..],

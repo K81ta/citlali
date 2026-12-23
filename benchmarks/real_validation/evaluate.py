@@ -45,22 +45,20 @@ def sam_lines(path):
         with open_text(path) as lines:
             yield from lines
         return
-    with subprocess.Popen(['samtools', 'view', path], stdout=subprocess.PIPE, text=True) as process:
+    with subprocess.Popen(['samtools', 'view', '-h', path], stdout=subprocess.PIPE, text=True) as process:
         yield from process.stdout
     if process.returncode:
         raise RuntimeError(f'samtools view failed on {path}')
 
 
-def alignments(source):
-    """Primary records, mapped or not, and mapped supplementary records.
-
-    `1=path` and `2=path` give the mate of a single-end file. `swap=path` exchanges the mates of a paired file:
-    Bismark flags R1 of a PBAT pair as the second mate, and BISCUIT reads PBAT mates in reverse order.
-    """
-    prefix, _, path = source.partition('=') if source.startswith(('1=', '2=', 'swap=')) else ('', '', source)
-    first, second = {'1': (1, 1), '2': (2, 2), 'swap': (2, 1)}.get(prefix, (1, 2))
+def records(path, first, second, unsorted):
+    """The records of `alignments`. `first` and `second` are the mates of flags 0x40 and 0x80."""
     for line in sam_lines(path):
         if line.startswith('@'):
+            if unsorted and line.startswith('@HD'):
+                order = dict(field.split(':', 1) for field in line.split()[1:])
+                if order.get('SO', 'unsorted') != 'unsorted' or order.get('GO', 'none') != 'none':
+                    raise ValueError(f'{path}: nondir= needs the unsorted paired output of Bismark, not {line.strip()}')
             continue
         f = line.rstrip('\n').split('\t')
         flag = int(f[1])
@@ -71,6 +69,44 @@ def alignments(source):
                         [(int(n), op) for n, op in CIGAR.findall(f[5])], tags)
 
 
+def consecutive_mates(source, unpaired):
+    """R1, then R2, of every pair of a Bismark --non_directional file.
+
+    Bismark writes R1 before R2 on all four strands. The mate flags cannot replace this order: R1 of a CTOT or CTOB
+    pair has 0x80. Sorting by name can put 0x40 first and so exchange the mates, which nothing here could detect.
+    """
+    names = set()
+    for first in unpaired:
+        second = next(unpaired, None)
+        for record in filter(None, (first, second)):
+            if not record.flag & 1 or record.flag & 0x800:
+                raise ValueError(f'{source}: {record.name} is unpaired or supplementary. nondir= takes paired primary '
+                                 'records; give single-end files as 1= or 2=')
+        if second is None or first.name != second.name:
+            raise ValueError(f'{source}: {first.name} is not followed by its mate')
+        if {first.flag & 0xc0, second.flag & 0xc0} != {0x40, 0x80}:
+            raise ValueError(f'{source}: the mate flags of {first.name} are not 0x40 and 0x80')
+        if first.name in names:
+            raise ValueError(f'{source}: {first.name} occurs in more than one pair')
+        names.add(first.name)
+        yield first._replace(mate=1)
+        yield second._replace(mate=2)
+
+
+def alignments(source):
+    """Primary records, mapped or not, and mapped supplementary records.
+
+    `1=path` and `2=path` give the mate of a single-end file. `swap=path` exchanges the mates of a paired file:
+    Bismark flags R1 of a PBAT pair as the second mate, and BISCUIT reads PBAT mates in reverse order.
+    `nondir=path` is the unsorted paired output of Bismark --non_directional, which mixes both kinds of pairs.
+    """
+    marked = source.startswith(('1=', '2=', 'swap=', 'nondir='))
+    prefix, _, path = source.partition('=') if marked else ('', '', source)
+    first, second = {'1': (1, 1), '2': (2, 2), 'swap': (2, 1)}.get(prefix, (1, 2))
+    found = records(path, first, second, prefix == 'nondir')
+    return consecutive_mates(source, found) if prefix == 'nondir' else found
+
+
 def primary_alignments(source):
     return (record for record in alignments(source) if not record.flag & 0x800)
 
@@ -78,6 +114,20 @@ def primary_alignments(source):
 def read_length(record):
     """Bases of the original read, hard-clipped ones included."""
     return sum(n for n, op in record.cigar if op in 'MIS=XH')
+
+
+def record_reverse(record):
+    """Whether the read aligns to the reverse strand, so that CIGAR and SEQ run from its 3' end.
+
+    Flag 0x10 says so, except in single-end Bismark records of a G>A converted read (XR:Z:GA, from --pbat or
+    --non_directional): there it gives the original strand, the opposite. A C>T read on the C>T genome and a G>A read
+    on the G>A genome are forward, the other two reverse. Tools that set the flag as SAM defines it agree with this,
+    CITLALI included, so their records keep their strand.
+    """
+    read, genome = record.tags.get('XR'), record.tags.get('XG')
+    if not record.flag & 1 and read == 'GA' and genome in ('CT', 'GA'):
+        return read != genome
+    return bool(record.flag & 16)
 
 
 def cigar_positions(contig, reverse, position, cigar, length):
@@ -94,15 +144,16 @@ def cigar_positions(contig, reverse, position, cigar, length):
 
 
 def template_positions(record):
-    return cigar_positions(record.contig, bool(record.flag & 16), record.position, record.cigar, read_length(record))
+    return cigar_positions(record.contig, record_reverse(record), record.position, record.cigar, read_length(record))
 
 
 def query_masks(record):
     """(aligned, inserted) as bit masks over offsets from the 5' end of the original read."""
     length, query, masks = read_length(record), 0, {'aligned': 0, 'inserted': 0}
+    reverse = record_reverse(record)
     for n, op in record.cigar:
         if op in 'M=XI':
-            start = length - query - n if record.flag & 16 else query
+            start = length - query - n if reverse else query
             masks['inserted' if op == 'I' else 'aligned'] |= ((1 << n) - 1) << start
         query += n if op in 'MIS=XH' else 0
     return masks['aligned'], masks['inserted']
@@ -195,6 +246,14 @@ def fastq_cohort(sources):
     return cohort
 
 
+def unmatched_names(keys, where):
+    """The error for output reads that no FASTQ read explains. Counting them would report placements as lost."""
+    message = f'{len(keys)} output reads are not in {where}, such as ' + ', '.join(map(str, sorted(keys)[:5]))
+    if any('_' in name for name, _ in keys):
+        message += '. Bismark joins the FASTQ comment to the name with "_": run it with --icpc'
+    return ValueError(message)
+
+
 class Cohort:
     """The reads that a report counts, and why each unplaced one is unplaced."""
 
@@ -204,7 +263,8 @@ class Cohort:
             raise ValueError('a trimmed FASTQ needs the input FASTQ')
         seen = set().union(*outputs)
         self.reads = fastq_cohort(input_fastq) if self.fixed else seen
-        self.outside = len(seen - self.reads)
+        if outside := seen - self.reads:
+            raise unmatched_names(outside, 'the input FASTQ')
         self.trimmed = fastq_cohort(trimmed_fastq) if trimmed_fastq else None
         self.baseline_trimmed = fastq_cohort(baseline_trimmed_fastq) if baseline_trimmed_fastq else self.trimmed
         for trimmed in (self.trimmed, self.baseline_trimmed):
@@ -223,7 +283,7 @@ class Cohort:
             'denominator_reads': len(self.reads),
         }
         if self.fixed:
-            result['output_reads_outside_input'] = self.outside
+            result['output_reads_outside_input'] = 0  # Cohort refuses anything else
             if self.trimmed is None:
                 result['caveat'] = f'No trimmed FASTQ: {MISSING} also holds reads removed by preprocessing.'
         else:
@@ -610,12 +670,19 @@ def tail_length(bases, base, min_run=10):
     return best if best >= min_run else 0
 
 
-def polyg_report(paths, sam=(), min_run=10, min_length=20):
-    """Tails per mate. The other three bases give the background expected from real sequence."""
-    mapped = {key for key, value in load_reads(sam, alignment_class).items() if value} if sam else None
+def polyg_report(paths, sam=(), min_run=10, min_length=20, min_mapq=20):
+    """Tails per mate. The other three bases give the background expected from real sequence.
+
+    Reads with a tail often map at MAPQ 0 only, so confident placements are counted apart from mapped reads.
+    """
+    def confident(primary, supplementaries):
+        return primary.mapq >= min_mapq and primary.tags.get('ZT') != '1'
+
+    mapped = load_reads(sam, confident) if sam else None
+    outside = {key for key in mapped or () if key[1] <= len(paths)}
     report = {}
     for mate, path in enumerate(paths, 1):
-        tails, count, placed = Counter(), Counter(), Counter()
+        tails, count, placed, sure = Counter(), Counter(), Counter(), Counter()
         lengths = Counter()
         for name, bases, qualities in fastq(path):
             count['reads'] += 1
@@ -625,7 +692,11 @@ def polyg_report(paths, sam=(), min_run=10, min_length=20):
             length = tail_length(bases, 'G', min_run)
             group = 'with_tail' if length else 'without_tail'
             count[group] += 1
-            placed[group] += mapped is not None and (name, mate) in mapped
+            if mapped is not None:
+                outside.discard((name, mate))
+                value = mapped.get((name, mate))  # None is unmapped, False is mapped without confidence
+                placed[group] += value is not None
+                sure[group] += value is True
             if length:
                 lengths[length // 10 * 10] += 1
                 count['tail_bases'] += length
@@ -642,8 +713,13 @@ def polyg_report(paths, sam=(), min_run=10, min_length=20):
             'other_base_tail_reads': dict(tails),
         }
         if mapped is not None:
-            report[f'R{mate}']['mapped_fraction'] = {
-                group: ratio(placed[group], count[group]) for group in ('with_tail', 'without_tail')}
+            for name, counts in (('mapped_fraction', placed), ('confident_mapped_fraction', sure)):
+                report[f'R{mate}'][name] = {
+                    group: ratio(counts[group], count[group]) for group in ('with_tail', 'without_tail')}
+    if outside:
+        raise unmatched_names(outside, 'the FASTQ')
+    if mapped is not None:
+        report['confident_rule'] = f'primary record has MAPQ >= {min_mapq} and not ZT:i:1'
     return report
 
 
@@ -880,7 +956,8 @@ def main():
 
     recovery = commands.add_parser('recovery', help='soft-clipped and split placements, from CIGAR and SA')
     recovery.add_argument('--test', nargs='+', required=True,
-                          help='SAM or BAM; 2=FILE for single-end R2, swap=FILE for swapped mates')
+                          help='SAM or BAM; 1=FILE or 2=FILE for single-end, swap=FILE for swapped mates, '
+                               'nondir=FILE for unsorted Bismark --non_directional pairs')
     recovery.add_argument('--baseline', nargs='+', default=[])
     recovery.add_argument('--min-clip', type=int, default=1)
 
