@@ -439,7 +439,11 @@ fn parse_fasta_streaming(
                 sequence_reader.consume(chunk_len);
             }
         }
-        contigs.push(contig.finish()?);
+        let record = contig.finish()?;
+        if let Some(writer) = rank.as_mut() {
+            writer.finish_contig(&record.name)?;
+        }
+        contigs.push(record);
     }
 
     if contigs.is_empty() {

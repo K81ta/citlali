@@ -9,7 +9,8 @@ REF_DIR/
 │   ├── contigs.bin
 │   ├── bases.bin
 │   ├── mask.bin
-│   └── cpg-rank.bin   # when Meth is selected
+│   ├── cpg-rank.bin        # when Meth is selected
+│   └── cpg-dictionary.tsv  # when Meth is selected
 └── search/
     ├── dna/index.bin    # when DNA is selected
     ├── c2t/index.bin    # when Meth is selected
@@ -33,6 +34,7 @@ Sampling begins at position zero of each contig. The word length is the floor of
 | `reference/bases.bin` | Canonical sequence |
 | `reference/mask.bin` | Canonical masking information |
 | `reference/cpg-rank.bin` | Optional forward CpG ordinal checkpoints for PAT |
+| `reference/cpg-dictionary.tsv` | Human-readable [PAT dictionary for comparison with wgbstools](methylation.md#using-pat-with-wgbstools); not required to open the reference |
 | `search/dna/index.bin` | Coordinate index using the A, C, G, T alphabet in that order |
 | `search/c2t/index.bin` | Coordinate index using the A, C/T, G alphabet in that order |
 | `search/g2a/index.bin` | Coordinate index using the A/G, C, T alphabet in that order |
