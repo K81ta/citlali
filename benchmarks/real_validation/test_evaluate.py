@@ -844,7 +844,7 @@ class Manifest(unittest.TestCase):
         for text in (self.manifest['status'], self.manifest['execution'], citlali['state']):
             self.assertIn(f'frozen at {commit}', text.lower())
         self.assertEqual(citlali['binary_sha256'], 'acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472')
-        for text in ('#87', '#89', '#90', 'do not rebuild', 'explicitly frozen'):
+        for text in ('#87', '#89', '#90', '#93', 'do not rebuild', 'explicitly frozen'):
             self.assertIn(text, citlali['state'])
         self.assertIn('recorded from the 500k calibration runs', self.manifest['status'])
         self.assertIn('No evaluation panel has been started', self.manifest['status'])
@@ -852,6 +852,7 @@ class Manifest(unittest.TestCase):
             self.assertIn(text, self.manifest['execution'])
         verification = self.manifest['verification']
         self.assertIn('first 500,000 pairs', verification['not_done'])
+        self.assertIn('public SRA bucket', verification['later_checks'])
         self.assertIn('500k calibration slices', verification['later_checks'])
         confirm = {entry['item']: entry['reason'] for entry in self.manifest['manual_confirmation']}
         self.assertNotIn('matched trim lengths', confirm)
@@ -862,7 +863,8 @@ class Manifest(unittest.TestCase):
         self.assertNotIn('pin tools.citlali.commit', remaining)
         for done in ('trim lengths', 'insert size'):
             self.assertNotIn(done, remaining)
-        for text in ('sort order', 'uniformly across the full file', 'none has been started'):
+        for text in ('sort order', 'uniformly across the full file', 'none has been started',
+                     'provisional mirrored 3-prime clips'):
             self.assertIn(text, remaining)
         self.assertNotIn('endpoint', remaining)
         ont = self.manifest['panels']['epiqc']['truth']['ont']
@@ -915,6 +917,11 @@ class Manifest(unittest.TestCase):
                      '166 with CITLALI', '51-55%', 'SRR35758675: 177, 176 and 175 bp', '34-39%', '1.1-1.2%', '2.4-3.2%'):
             self.assertIn(text, insert)
         self.assertNotIn('pending', insert)
+        pairs = {run: [(row['min_mapq'], row['proper_pairs'], row['median']) for row in rows]
+                 for run, rows in panels['short_fragment_dna']['insert_pairs'].items()}
+        self.assertEqual(pairs, {
+            'SRR35758676': [(30, 196511, 167), (30, 284874, 167), (20, 362389, 166), (30, 352865, 166)],
+            'SRR35758675': [(30, 204680, 177), (30, 296566, 176), (20, 373876, 175), (30, 365339, 174)]})
         short = panels['short_read_dna']
         self.assertEqual([(run['geo_sample'], run['run'], run['mean_mate_length']) for run in short['runs']],
                          [('GSM3536510', 'SRR8383503', 25.0)])
@@ -922,6 +929,34 @@ class Manifest(unittest.TestCase):
         bed = short['original_analysis']['processed_file']
         self.assertTrue(bed['url'].endswith('/GSM3536510_K562_H3K27me3_600.bed.gz'))
         self.assertIn('Never ground-truth', bed['use'])
+
+    def test_insert_command_needs_both_mates_at_the_mapq(self):
+        panel = self.manifest['panels']['short_fragment_dna']
+        command = panel['insert_command']
+        readme = (HERE / 'README.md').read_text()
+        self.assertIn(command, readme)
+        for run in panel['insert_pairs'].values():
+            for row in run:
+                self.assertIn(f"| {row['proper_pairs']:,} | {row['median']} bp |", readme)
+        for text in ('evaluate.py dna --min-mapq does not filter pairs',
+                     'both at MAPQ', 'flag 0x2', 'without clipped bases'):
+            self.assertIn(text, panel['insert_method'])
+        self.assertTrue(command.startswith('samtools view -F 0x900 {bam} | python3 -c '))
+        code = command.split("'")[1]
+
+        def pair(name, first, second, flags=(99, 147), contigs=('chr1', 'chr1')):
+            return [sam(name, flag, pos, mapq, cigar, contig=contig)
+                    for flag, contig, (pos, cigar, mapq) in zip(flags, contigs, (first, second))]
+
+        lines = [
+            *pair('kept', (101, '5S50M2D48M', 30), (151, '100M', 20)),  # 101 to 250: 150 bp, clip not counted
+            *pair('long', (101, '100M', 30), (201, '100M', 30)),  # 200 bp
+            *pair('one_low_mate', (101, '10M', 30), (101, '10M', 19)),
+            *pair('not_proper', (101, '10M', 30), (101, '10M', 30), flags=(65, 129)),
+            *pair('two_contigs', (101, '10M', 30), (101, '10M', 30), contigs=('chr1', 'chr2'))]
+        result = subprocess.run([sys.executable, '-c', code, '20'], input='\n'.join(lines) + '\n', text=True,
+                                capture_output=True, check=True)
+        self.assertEqual(result.stdout, 'pairs 2 median 150 at most 167 bp 1\n')
 
     def strings(self, node):
         if isinstance(node, str):
@@ -992,7 +1027,7 @@ class Manifest(unittest.TestCase):
         expected = {
             'epiqc': ('500,000 pairs', 'full GRCh38', '50f4aed', 'Bismark 3.6.0', 'after inspecting the curves',
                       'does not recommend lengths', '2.3% CHH', '0.4% plateau', '0.8%', '52.3% to 81.5%',
-                      '3,881', '343,956 to 347,837', 'coordinate-sorted', 'chr1:0.8-9.9 Mb', 'unchecked outside chr1'),
+                      '3,881', '343,956 to 347,837', 'coordinate-sorted', 'chr1:0.8-9.9 Mb', '3 holds genome-wide'),
             'mouse_pbat_1': ('500,000 pairs', 'full GRCm38.p3', 'after cycle 9', 'borderline', '25.2% to 45.1%',
                              '9 points', 'sensitivity check with 15'),
             'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '16.0% to 25.5%', '19% on 100,000 pairs',
@@ -1001,6 +1036,18 @@ class Manifest(unittest.TestCase):
             basis = ' '.join(self.strings(matched[panel]['lengths_basis']))
             for text in texts:
                 self.assertIn(text, basis)
+
+        # Only the 5-prime clips are measured; the 3-prime clips mirror them
+        for arm in matched.values():
+            basis = arm['lengths_basis']
+            for text in ('Provisional', 'mirrored',
+                         'Interior 3-prime ends do not share', '1-base artefact', 'unbiased interior'):
+                self.assertIn(text, basis['clip3_provisional'])
+            self.assertIn('not a measurement', arm['lengths_rule'])
+        values = [*matched['epiqc']['lengths'].values(),
+                  matched['mouse_pbat_1']['lengths'], matched['mouse_pbat_2']['lengths']]
+        for clip in values:
+            self.assertEqual((clip['clip3_r1'], clip['clip3_r2']), (max(1, clip['clip5_r2']), max(1, clip['clip5_r1'])))
 
         # The documented arm gives CITLALI the same lengths as options
         def options(values):
@@ -1015,6 +1062,41 @@ class Manifest(unittest.TestCase):
         self.assertNotIn('--trim-n', documented['epiqc']['bismark_biscuit_scbsmap']['wgbs'])
         for panel in ('mouse_pbat_1', 'mouse_pbat_2'):
             self.assertIn(options(matched[panel]['lengths']), documented[panel]['citlali'])
+
+    def test_clip3_check(self):
+        basis = {name: self.manifest['panels'][name]['preprocessing']['matched_5p_3p']['lengths_basis']['clip3_check']
+                 for name in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2')}
+        checks = {'wgbs': basis['epiqc']['wgbs'], 'em_seq': basis['epiqc']['em_seq'],
+                  'pbat_1': basis['mouse_pbat_1'], 'pbat_2': basis['mouse_pbat_2']}
+        # lengths, Bismark unique pairs, CITLALI mapped pairs and CpG calls: CLIP3 = 0, then mirrored
+        expected = {
+            'wgbs': (('3,20,0,0', 385237, 98801, 147589), ('3,20,20,3', 407198, 98804, 143531)),
+            'em_seq': (('0,3,0,0', 364020, 97932, 194432), ('0,3,3,1', 362991, 97932, 192960)),
+            'pbat_1': (('10,10,0,0', 215137, 98290, 95068), ('10,10,10,10', 221084, 98643, 83777)),
+            'pbat_2': (('10,10,0,0', 110603, 97385, 142036), ('10,10,10,10', 120714, 97608, 138240))}
+        readme = (HERE / 'README.md').read_text()
+        for name, arms in expected.items():
+            for arm, numbers in zip(('clip3_zero', 'mirrored'), arms):
+                found = checks[name][arm]
+                self.assertEqual((found['lengths'], found['bismark_unique_pairs'], found['citlali_mapped_of_100000'],
+                                  found['citlali_cpg_calls']), numbers)
+                for number in (numbers[1], numbers[3]):
+                    self.assertIn(f'{number:,}', readme)
+        ends = [checks['wgbs'][arm]['last_base_fragment_end'] for arm in ('clip3_zero', 'mirrored')]
+        self.assertEqual([end['r1_chh_percent'] for end in ends], [41.9, 0.7])
+
+    def test_genome_wide_emseq_sample(self):
+        sample = self.manifest['panels']['epiqc']['preprocessing']['calibration_sample']
+        self.assertEqual((sample['run'], sample['pairs_in_run'], sample['pairs_sampled'], sample['seed']),
+                         ('SRR13051147', 170047747, 500000, 72))
+        source = sample['source']
+        self.assertEqual((source['bytes'], source['md5']), (21361932001, '7c06c927611fc8057529516f796aa186'))
+        self.assertIn('SRA, not ENA', source['archive'])
+        self.assertEqual(sample['sha256'], {
+            'R1': 'b0330f0eb15c7c5730844ea142f2435e0ddbe58e2bc33f428fc69a6c5358b329',
+            'R2': '87caf43166feee8ecb180a9dba68c4abb6f93719891ec49ebf7c5856654869c5'})
+        for text in ('0.28%', '99.9%', 'chr1:0.8-9.9 Mb'):
+            self.assertIn(text, sample['contig_spread'])
 
     def test_calibration_warnings(self):
         notes = ' '.join(self.manifest['panels']['epiqc']['notes'])
@@ -1037,7 +1119,8 @@ class Manifest(unittest.TestCase):
             cells = ' | '.join(str(values[key]) for key in ('clip5_r1', 'clip5_r2', 'clip3_r1', 'clip3_r2'))
             self.assertIn(f'| {name} | {cells} |', readme)
         for text in ('--trim-n', 'sorted by coordinate', 'uniformly', '3.38%', '99.40%', '0.67%', '67.69%', '20,258',
-                     '63.0%', '62.8%', '65.4%', '51–55%', '34–39%', 'do not rebuild'):
+                     '63.0%', '62.8%', '65.4%', '51–56%', '34–39%', 'do not rebuild',
+                     '0.28%', 'seed 72', 'SRA, not ENA', 'provisional', 'not a measurement'):
             self.assertIn(text, readme)
 
     def test_hairpin_sequence(self):

@@ -1,8 +1,8 @@
 # Real-library validation
 
-Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **No evaluation panel has been run yet.** Two preparation steps are complete: a smoke test on the first 20,000 pairs per library and one chromosome, to check the commands and this code, and calibration runs on the first 500,000 pairs of six libraries and the full genomes, to set the trim lengths and measure the cfDNA insert size. Neither gives an accuracy result. The mapper under test is **frozen** at commit `50f4aed254b5be990e4d6dde6c06effd127f80e0`, which is `main` after #70, #71 and the follow-up fixes to #71 in `state.rs` (PR #82). `manifest.json` pins it. Do not use these libraries to change the mapper policy.
+Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **No evaluation panel has been run yet.** Two preparation steps are complete: a smoke test on the first 20,000 pairs per library and one chromosome, to check the commands and this code, and calibration runs on the first 500,000 pairs of six libraries and the full genomes, to choose the trim lengths and measure the cfDNA insert size. Neither gives an accuracy result. The mapper under test is **frozen** at commit `50f4aed254b5be990e4d6dde6c06effd127f80e0`, which is `main` after #70, #71 and the follow-up fixes to #71 in `state.rs` (PR #82). `manifest.json` pins it. Do not use these libraries to change the mapper policy.
 
-The prebuilt binary has the SHA-256 `acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472`. `main` has moved past `50f4aed` (PRs #87, #89 and #90), so **do not rebuild the panel binary from a later `main` commit** unless a new commit is explicitly frozen in the manifest.
+The prebuilt binary has the SHA-256 `acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472`. `main` has moved past `50f4aed` (PRs #87, #89, #90 and #93), so **do not rebuild the panel binary from a later `main` commit** unless a new commit is explicitly frozen in the manifest.
 
 | File | Role |
 | --- | --- |
@@ -36,10 +36,18 @@ GSE248696 is not a random-priming replicate; the manifest gives the reason.
 
 The two short DNA panels answer different questions. The cfDNA reads are long, so they do not test the search with 25–50 nt reads, but their inserts are short. Median insert sizes, from 500,000 raw pairs per run on full GRCh38:
 
-| Run | Bowtie 2, MAPQ ≥ 30 | Bowtie 2 `--local`, MAPQ ≥ 30 | CITLALI, MAPQ ≥ 20 | Pairs ≤ 167 bp |
+| Run | Mapper | MAPQ of both mates | Proper pairs | Median |
 | --- | --- | --- | --- | --- |
-| SRR35758676 | 167 bp | 167 bp | 166 bp | 51–55% |
-| SRR35758675 | 177 bp | 176 bp | 175 bp | 34–39% |
+| SRR35758676 | Bowtie 2 end-to-end | ≥ 30 | 196,511 | 167 bp |
+| | Bowtie 2 `--local` | ≥ 30 | 284,874 | 167 bp |
+| | CITLALI | ≥ 20 | 362,389 | 166 bp |
+| | CITLALI | ≥ 30 | 352,865 | 166 bp |
+| SRR35758675 | Bowtie 2 end-to-end | ≥ 30 | 204,680 | 177 bp |
+| | Bowtie 2 `--local` | ≥ 30 | 296,566 | 176 bp |
+| | CITLALI | ≥ 20 | 373,876 | 175 bp |
+| | CITLALI | ≥ 30 | 365,339 | 174 bp |
+
+At most 167 bp are 51–56% of the pairs of SRR35758676 and 34–39% of SRR35758675. [Insert size of both-mate-filtered pairs](#insert-size-of-both-mate-filtered-pairs) gives the command.
 
 Their adapters were not fully removed before deposition: 1.1–1.2% of the R1 and 2.4–3.2% of the R2 reads match 5 bp or more.
 
@@ -62,13 +70,16 @@ To reproduce the spike-in reference of the original study:
 
 ### EM-seq input order
 
-The EM-seq calibration run SRR13051147 is **sorted by coordinate**: 99.9% of the confident reads in its first 500,000 pairs hit chr1:0.8–9.9 Mb. Check the sort order of every EM-seq evaluation run, and sample any subset uniformly from the whole file. The adapters of this run are also masked with `N`, so Trim Galore needs `--trim-n`.
+The EM-seq calibration run SRR13051147 is **sorted by coordinate**: 99.9% of the confident reads in its first 500,000 pairs hit chr1:0.8–9.9 Mb. Check the sort order of every EM-seq evaluation run, and sample any subset uniformly from the whole file. Most adapters of this run are also masked with `N`, so Trim Galore needs `--trim-n`.
+
+The EM-seq lengths were therefore checked again on 500,000 pairs drawn uniformly from all 170,047,747 (seed 72). There, 0.28% of the confident reads lie on chr1:0.8–9.9 Mb. The run came from SRA, not ENA, and was checked by its MD5 and pair count; `calibration_sample` in the manifest records the source, the method and the SHA-256 of the sample.
 
 ## Before the first run
 
 1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, and the clip length of GSE203292.
 2. Check the sort order of the EM-seq evaluation runs (above).
-3. Use the frozen binary, and check its SHA-256.
+3. Confirm or drop the provisional 3′ clips (below).
+4. Use the frozen binary, and check its SHA-256.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
@@ -85,19 +96,48 @@ The ONT levels come from a **separate culture** of the same cell lines (HG002 an
 - **Matched 5′/3′:** one trimmed FASTQ for every tool. Use it to attribute a difference to the mapper.
 - **Documented per tool:** each tool as its own documentation describes. Use it for user-facing claims.
 
-Matched lengths, measured on `calibration_runs`. The 9N primer length was not used as evidence.
+Matched lengths. The 5′ clips are **measured** on `calibration_runs`. The 3′ clips are **provisional**: they mirror the 5′ clip of the other mate (at least 1) and are not a measurement. The 9N primer length was not used as evidence.
 
-| Library | R1 5′ | R2 5′ | R1 3′ | R2 3′ | Extra option | Bismark unique pairs, no clips → these settings |
+| Library | R1 5′ | R2 5′ | R1 3′ (mirrored) | R2 3′ (mirrored) | Extra option | Bismark unique pairs, no clips → all four clips |
 | --- | --- | --- | --- | --- | --- | --- |
 | EpiQC WGBS | 3 | 20 | 20 | 3 | | 52.3% → 81.5% |
-| EpiQC EM-seq | 0 | 3 | 3 | 1 | `--trim-n` | 348,391 → 347,837 pairs |
+| EpiQC EM-seq | 0 | 3 | 3 | 1 | `--trim-n` | 73.5% → 72.7% (genome-wide sample) |
 | Mouse PBAT 1 | 10 | 10 | 10 | 10 | | 25.2% → 45.1% |
 | Mouse PBAT 2 | 10 | 10 | 10 | 10 | | 16.0% → 25.5% |
 
-- **Basis:** the first 500,000 pairs of one run per library, on full GRCh38 or GRCm38.p3, with the frozen CITLALI and Bismark 3.6.0. The thresholds were set after inspecting the curves, and `citlali calibrate meth` does not recommend lengths.
+- **Basis:** 500,000 pairs of one run per library, on full GRCh38 or GRCm38.p3, with the frozen CITLALI and Bismark 3.6.0. The thresholds were set after inspecting the curves, and `citlali calibrate meth` does not recommend lengths.
 - **WGBS R2:** 15 left 2.3% CHH at the first remaining cycle, against a plateau of 0.4%. With 20 it is 0.8%.
-- **EM-seq:** with the same clips, `--trim-n` gains 3,881 Bismark unique pairs (343,956 → 347,837). The lengths are unchecked outside chr1.
+- **EM-seq R2:** the CpG level is low at the first cycles. At cycle 3 it is 8.5–8.8 points below the plateau in the first 500,000 pairs and 5.4–5.8 points genome-wide, so 3 holds genome-wide.
+- **EM-seq `--trim-n`:** with the same clips it gains 3,881 Bismark unique pairs on the first 500,000 pairs (343,956 → 347,837).
 - **Mouse PBAT:** the break is after cycle 9, and cycle 10 is borderline. On PBAT 2, CITLALI CpG calls rise by 19% on 100,000 pairs. CpG stays up to 9 points low for about 5 more cycles in both libraries; a run with 15 is an optional sensitivity check.
+
+### Are the 3′ clips needed?
+
+Only reads that reach the fragment end carry the 5′ bias of the other mate at their 3′ end. Interior 3′ ends do not share the long Adaptase or PBAT bias. They show mainly a 1-base artefact: Trim Galore removes a final `A` of G>A reads as possible adapter. A global 3′ clip therefore trades away unbiased interior bases.
+
+`CLIP3 = 0` → mirrored, with the same 5′ clips and input:
+
+| Library | Bismark unique pairs | Bismark CHH | CITLALI mapped, of 100,000 | CITLALI CpG calls | CITLALI CpG |
+| --- | --- | --- | --- | --- | --- |
+| EpiQC WGBS | 385,237 (77.1%) → 407,198 (81.5%) | 0.6% → 0.4% | 98,801 → 98,804 | 147,589 → 143,531 (-2.7%) | 50.41% → 50.44% |
+| EpiQC EM-seq, genome-wide | 364,020 (72.9%) → 362,991 (72.7%) | 0.3% → 0.3% | 97,932 → 97,932 | 194,432 → 192,960 (-0.8%) | 50.94% → 50.94% |
+| Mouse PBAT 1 | 215,137 (43.4%) → 221,084 (45.1%) | 3.7% → 3.5% | 98,290 → 98,643 | 95,068 → 83,777 (-11.9%) | 72.59% → 72.20% |
+| Mouse PBAT 2 | 110,603 (23.0%) → 120,714 (25.5%) | 1.7% → 1.7% | 97,385 → 97,608 | 142,036 → 138,240 (-2.7%) | 64.55% → 64.61% |
+
+Bismark level at the last base, `CLIP3 = 0` → mirrored:
+
+| Library | Reads at the fragment end | Interior reads |
+| --- | --- | --- |
+| EpiQC WGBS | R1 CHH 41.9% → 0.7% | R1 CHH 0.5% → 0.4%; R2 CpG 76.2% → 51.3% |
+| EpiQC EM-seq, genome-wide | R1 CpG 5.8% → 42.5% (about 100 calls) | R2 CpG 77.7% → 48.0% |
+| Mouse PBAT 1 | R1 CHH 11.9% → 2.4%; R2 CHH 15.2% → 1.9% | R1 CpG 89.8% → 73.2% |
+| Mouse PBAT 2 | R1 CHH 17.8% → 3.6%; R2 CHH 17.6% → 4.2% | R1 CpG 83.5% → 66.7% |
+
+- **For the clips:** they remove the bias at fragment ends and raise the Bismark unique pairs on WGBS and both PBAT libraries.
+- **Against them:** CITLALI loses CpG calls on every library, 11.9% on PBAT 1. On EM-seq they do not raise the yield of either tool.
+- They stay in the matched arm as provisional values, to be confirmed or dropped before the first evaluation run.
+
+### Documented arm
 
 In the documented arm, CITLALI reads the raw FASTQ with the same lengths:
 
@@ -107,7 +147,7 @@ In the documented arm, CITLALI reads the raw FASTQ with the same lengths:
 | EpiQC EM-seq | `--trim 0,3 --trim-3p 3,1` |
 | Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 10,10` |
 
-On the raw EM-seq reads, `--trim-3p` relies on the mate overlap to find the fragment end, because the adapters are masked. The other tools read Trim Galore output without `--no_poly_g`, and with `--trim-n` for EM-seq.
+On the raw EM-seq reads, `--trim-3p` relies on the mate overlap to find the fragment end, because most adapters are masked. The other tools read Trim Galore output without `--no_poly_g`, and with `--trim-n` for EM-seq.
 
 Poly-G trimming is a separate on/off comparison within the matched arm. In the documented arm of GSE203292, give Trim Galore `--poly_g` explicitly, because its automatic detection depends on the sample size. On SRR19268564 it stayed off with 20,000 pairs and turned on with 500,000 (320 reads detected). There the output is byte-identical to that of `--poly_g`: both drop 20,258 pairs, against 1,506 with `--no_poly_g`.
 
@@ -197,6 +237,31 @@ The strata describe whole reads, and `one_end_agrees` can rest on a few bases: `
 
 Read the disagreements together with `reads_with_mapq_at_least_20`: in a repeat, two tools can pick different copies at random.
 
+### Insert size of both-mate-filtered pairs
+
+`evaluate.py dna --min-mapq` does **not** filter pairs by the MAPQ of both mates. It only sets the MAPQ count in the disagreement table, and the insert sizes of `dna` cover all proper pairs. The cfDNA medians [above](#panels) use proper primary pairs on one contig with **both mates** at the MAPQ threshold, and the outer aligned span without clipped bases. This command reproduces them; replace `{bam}` and `{min_mapq}`:
+
+```sh
+samtools view -F 0x900 {bam} | python3 -c '
+import re, sys
+from collections import Counter
+minimum, waiting, spans = int(sys.argv[1]), {}, Counter()
+for line in sys.stdin:
+    name, flag, contig, start, mapq, cigar = line.split("\t", 6)[:6]
+    if int(flag) & 4 or not int(flag) & 2: continue
+    start = int(start)
+    end = start + sum(int(n) for n, op in re.findall(r"(\d+)([MIDNSHP=X])", cigar) if op in "MDN=X")
+    if name not in waiting: waiting[name] = contig, start, end, int(mapq); continue
+    other = waiting.pop(name)
+    if other[0] == contig and min(other[3], int(mapq)) >= minimum: spans[max(other[2], end) - min(other[1], start)] += 1
+pairs, seen = sum(spans.values()), 0
+for span in sorted(spans):
+    seen += spans[span]
+    if 2 * seen >= pairs: break
+print("pairs", pairs, "median", span, "at most 167 bp", sum(spans[s] for s in spans if s <= 167))
+' {min_mapq}
+```
+
 ### Denominator
 
 `endpoints` and `dna` need `--input-fastq`; for `recovery` and `gains` it is optional. With `--input-fastq`, the denominator is every read of the untrimmed FASTQ. Reads without a placement are
@@ -237,5 +302,6 @@ In the smoke test, 91.2% of the first 20,000 pairs of GSE48229 were recovered.
 The evaluation code and the calibration (trim lengths and cfDNA insert size) are complete. What remains needs real data:
 
 - Resolve `manual_confirmation`.
+- Confirm or drop the provisional 3′ clips.
 - Check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file.
 - Run every evaluation panel with the frozen commit and report the results, including null and unfavourable ones. None has been started.
