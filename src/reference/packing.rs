@@ -350,10 +350,23 @@ pub(super) struct IrregularBlocks {
 impl IrregularBlocks {
     const BASES: u64 = 256;
 
-    pub(super) fn new(bases: &[u8], boundaries: impl Iterator<Item = u64>) -> Self {
+    /// The end of the last contig can open a block of its own.
+    fn words(base_count: u64) -> u64 {
+        (base_count / Self::BASES + 1).div_ceil(64)
+    }
+
+    /// Memory of the marks for a reference of this size.
+    pub(super) fn bytes(base_count: u64) -> u64 {
+        Self::words(base_count) * std::mem::size_of::<u64>() as u64
+    }
+
+    pub(super) fn new(
+        bases: &[u8],
+        base_count: u64,
+        boundaries: impl Iterator<Item = u64>,
+    ) -> Self {
         let bytes = (Self::BASES / 2) as usize;
-        // The end of the last contig can open a block of its own.
-        let mut marks = vec![0_u64; (bases.len() / bytes + 1).div_ceil(64)];
+        let mut marks = vec![0_u64; Self::words(base_count) as usize];
         for (i, block) in bases.chunks(bytes).enumerate() {
             let (words, rest) = block.as_chunks::<8>();
             let regular = rest.is_empty()
@@ -376,7 +389,10 @@ impl IrregularBlocks {
         debug_assert!(!window.is_empty() && window.end - window.start <= Self::BASES);
         let marked = |position: u64| {
             let block = position / Self::BASES;
-            self.marks[(block / 64) as usize] >> (block % 64) & 1 != 0
+            // Only a corrupt index points further. Its hits need a check.
+            self.marks
+                .get((block / 64) as usize)
+                .is_none_or(|&word| (word >> (block % 64)) & 1 != 0)
         };
         marked(window.start) || marked(window.end - 1)
     }
@@ -451,7 +467,7 @@ mod tests {
             for position in (256..512).chain([0, 255, 767, 768, 800]) {
                 let mut codes: Vec<u8> = (0..1024).map(regular).collect();
                 codes[position] = code;
-                let blocks = IrregularBlocks::new(&pack(&codes), std::iter::empty());
+                let blocks = IrregularBlocks::new(&pack(&codes), 1024, std::iter::empty());
                 let ambiguous = !decode_base(code).is_ok_and(|b| b"ACGT".contains(&b));
                 for block in 0..4 {
                     let window = block * 256..(block + 1) * 256;
@@ -466,11 +482,22 @@ mod tests {
     }
 
     #[test]
+    fn a_window_beyond_the_reference_touches_a_marked_block() {
+        let blocks = IrregularBlocks::new(&pack(&[8; 512]), 512, std::iter::empty());
+        assert!(!blocks.touch(0..31) && !blocks.touch(481..512));
+        for start in [64 * 256, 64 * 256 - 1, 1 << 40, u64::MAX - 31] {
+            assert!(blocks.touch(start..start + 31));
+        }
+    }
+
+    #[test]
     fn windows_across_contig_boundaries_and_ends_touch_a_marked_block() {
         for total in [255, 256, 257, 511, 512, 513, 1000, 1001] {
             let codes = vec![8; total as usize];
             let boundaries = [0, 200, total];
-            let blocks = IrregularBlocks::new(&pack(&codes), boundaries.into_iter());
+            let blocks = IrregularBlocks::new(&pack(&codes), total, boundaries.into_iter());
+            let held = std::mem::size_of_val(blocks.marks.as_slice());
+            assert_eq!(IrregularBlocks::bytes(total), held as u64);
             for start in 0..total {
                 for length in [1, 16, 31] {
                     let window = start..start + length;

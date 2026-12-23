@@ -45,6 +45,12 @@ impl CanonicalReference {
         let components = &manifest.components;
         let canonical = super::resource::canonical_memory_bytes(&header)?;
         let mut bytes = canonical;
+        if spaces.contains(&SearchSpace::Dna) {
+            // The first DNA search marks the irregular blocks.
+            bytes = bytes
+                .checked_add(IrregularBlocks::bytes(header.total_base_count))
+                .ok_or_else(|| resource("prepared reference size overflows"))?;
+        }
         for &space in spaces {
             let search = match space {
                 SearchSpace::Dna => &components.dna,
@@ -138,7 +144,8 @@ impl CanonicalReference {
         self.irregular
             .get_or_init(|| {
                 let ends = self.contigs.iter().map(|c| c.base_offset + c.base_length);
-                IrregularBlocks::new(&self.bases, std::iter::once(0).chain(ends))
+                let count = ends.clone().next_back().unwrap_or(0);
+                IrregularBlocks::new(&self.bases, count, std::iter::once(0).chain(ends))
             })
             .touch(window)
     }
@@ -223,6 +230,49 @@ impl CanonicalReference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dna_searches_pay_for_the_irregular_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
+        // More than one word of marks.
+        let bases = b"ACGTTGCATC".repeat(2000);
+        std::fs::write(&fasta, [b">r\n", bases.as_slice(), b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let (manifest, header) = load_artifact_metadata(&artifact).unwrap();
+        let canonical = super::super::resource::canonical_memory_bytes(&header).unwrap();
+        let size = |space| {
+            let components = &manifest.components;
+            match space {
+                SearchSpace::Dna => &components.dna,
+                SearchSpace::C2t => &components.c2t,
+                SearchSpace::G2a => &components.g2a,
+            }
+            .complete()
+            .unwrap()
+            .bytes
+        };
+        let budget = 1 << 30;
+        let open = |spaces: &[SearchSpace], budget| {
+            CanonicalReference::open_budgeted(&artifact, spaces, budget)
+        };
+        let marks = IrregularBlocks::bytes(bases.len() as u64);
+        assert_eq!(marks, 16);
+        for (spaces, extra) in [
+            (&[SearchSpace::Dna][..], marks),
+            (&[SearchSpace::C2t], 0),
+            (&[SearchSpace::G2a], 0),
+            (&[SearchSpace::C2t, SearchSpace::G2a], 0),
+            (&[], 0),
+        ] {
+            let fixed = canonical + spaces.iter().map(|&s| size(s)).sum::<u64>() + extra;
+            let (_, working) = open(spaces, budget).unwrap();
+            assert_eq!(working.with_indexes as u64, budget - fixed);
+            assert_eq!(working.without_indexes as u64, budget - canonical);
+            assert!(open(spaces, fixed).is_ok());
+            assert!(open(spaces, fixed - 1).is_err());
+        }
+    }
 
     #[test]
     fn sequences_match_single_bases_at_every_offset() {
