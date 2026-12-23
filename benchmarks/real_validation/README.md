@@ -176,6 +176,53 @@ The other tools read Trim Galore output with the matched clips, without `--no_po
 
 Poly-G trimming is a separate on/off comparison within the matched arm. In the documented arm of GSE203292, give Trim Galore `--poly_g` explicitly, because its automatic detection depends on the sample size. On SRR19268564 it stayed off with 20,000 pairs and turned on with 500,000 (320 reads detected). There the output is byte-identical to that of `--poly_g`: both drop 20,258 pairs, against 1,506 with `--no_poly_g`.
 
+## Which placements contribute the final CpG calls?
+
+For the PBAT split comparison, first generate an ordinary diagnostic run with the same input,
+reference and trimming as the corresponding CITLALI arm. Use the developer-only
+`citlali-bench-diag`, without injected loci or enlarged search limits. Then run:
+
+```sh
+python3 benchmarks/placement_bench/split_calls.py "$DIAGNOSTIC_RUN" --sites split-call-sites.tsv
+```
+
+This joins the final molecular CpG journal to the representative fragment's stage trace
+by global ordinal, not by read name. It does not count BAM pieces, raw mate
+observations, no-calls or duplicate reads. Calls are emitted after overlap resolution,
+quality/confidence filtering, molecule grouping and final site suppression.
+The representative is a placement label, not a proof of which source supplied the
+base or of biological chimerism.
+
+- **Single source:** the representative has one placement segment.
+- **Observed split:** the representative has a split within the sequenced evidence.
+- **Unobserved transition:** the representative has multiple segments but only
+  transitions across unsequenced sequence. This is kept separate from an observed split.
+- **Unclassified:** the journal cannot assign the call to a single owner (e.g. a
+  collapsed partial), or the trace does not describe a supported placement.
+
+The TSV gives M/U at the same strand-specific reference-base positions as
+`methylation.cov.gz`, converted to zero-based coordinates. The script checks that the
+sum of these four categories matches the two standard counts at **every** position before
+writing the table. At a shared position both single-source and observed-split
+placements contribute calls; at a split-only position **all** calls are from observed
+splits. Positions with no shared comparison and an unobserved or unclassified
+contribution are kept in `other`. Counts use all covered positions (depth at least
+one), and shared-site agreement is an unweighted mean absolute difference in
+methylated fractions. With no shared sites that difference is undefined.
+
+This command does not score truth. For synthetic molecule correctness, use the
+[#69 placement scorer](../README.md#placement-benchmark) with the truth and FASTQs
+from the same generated panel, seed and run. Real-library agreement is not
+truth, and split-only sites in a single run do not measure the gain caused by
+split search. That requires matched split-search-on/off arms with the same
+mapper revision and settings. This command does not run either arm or perform
+the final held-out evaluation.
+
+The journal and stage trace are streamed, and the site counts use a temporary
+SQLite database. The diagnostic mapper still retains its full trace in memory;
+use the command on appropriately sized runs, not as a replacement for the
+standard production workflow.
+
 ## Reports
 
 All reports are JSON on stdout.
