@@ -12,7 +12,7 @@ use crate::fragment::AdapterCandidateSource;
 use crate::fragment_record::{
     AnalysisMode, FragmentEndIntervals, MoleculeGroupingPolicy, SourceCatalogEntry,
 };
-use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
+use crate::input::{FastqInput, LibraryId, SampleId, SampleLibraryAssignment};
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::methylation::aggregation::{
     BismarkCoverageConfig, CoverageTarget, MolecularMethylationConsumer,
@@ -39,8 +39,7 @@ pub(crate) use plan::{Axis, SweepRange};
 
 pub(crate) struct Request {
     pub reference: PathBuf,
-    pub r1: PathBuf,
-    pub r2: Option<PathBuf>,
+    pub input: FastqInput,
     pub output: PathBuf,
     pub temp_dir: Option<PathBuf>,
     pub mode: AnalysisMode,
@@ -72,12 +71,15 @@ fn native_args(request: &Request) -> Vec<String> {
         AnalysisMode::Meth => "non-directional",
         AnalysisMode::Dna => unreachable!(),
     };
-    let mut argv: Vec<_> = ["citlali", "run", "meth", "-r", "REF", "-1", "R1"]
+    let mut argv: Vec<_> = ["citlali", "run", "meth", "-r", "REF"]
         .map(str::to_owned)
         .into();
-    if request.r2.is_some() {
-        argv.extend(["-2", "R2"].map(str::to_owned));
-    }
+    let reads: &[&str] = match request.input {
+        FastqInput::Single(_) => &["-1", "R1"],
+        FastqInput::Paired { .. } => &["-1", "R1", "-2", "R2"],
+        FastqInput::Interleaved(_) => &["--interleaved", "READS"],
+    };
+    argv.extend(reads.iter().map(|s| (*s).to_owned()));
     argv.extend(["-o", "OUT", "-d", direction].map(str::to_owned));
     for (flag, value) in ["--adapter1", "--adapter2"]
         .into_iter()
@@ -87,7 +89,7 @@ fn native_args(request: &Request) -> Vec<String> {
             argv.extend([flag.to_owned(), v.clone()]);
         }
     }
-    if request.r2.is_some() {
+    if request.input.is_paired() {
         argv.extend([
             "--max-mate-gap".to_owned(),
             request.max_mate_gap.to_string(),
@@ -149,7 +151,7 @@ fn quantify(
 
 pub(crate) fn execute(request: Request) -> Result<(), String> {
     let memory = resolve_memory_budget(request.memory)?;
-    let paired = request.r2.is_some();
+    let paired = request.input.is_paired();
     let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
         Condition::from(request.end_intervals),
@@ -184,14 +186,9 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
         .map_err(|e| e.to_string())?;
     let scratch = temp.path();
-    let prefix = InputSource::from_paths(
-        1,
-        scratch.join("prefix1.fq"),
-        paired.then(|| scratch.join("prefix2.fq")),
-    );
-    let (actual, prefix_id) = crate::input::fastq_prefix(
-        InputSource::from_paths(1, request.r1, request.r2),
-        &prefix,
+    let (prefix, actual, prefix_id) = crate::input::fastq_prefix(
+        request.input.source(1),
+        scratch,
         request.pairs,
         opened.with_indexes / 4,
     )?;

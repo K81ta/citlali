@@ -217,6 +217,159 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
     }
 }
 
+#[test]
+fn interleaved_file_and_stdin_match_separate_fastqs() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (reference, r1, r2) = fixture(dir);
+    let first = dir.join("r1.fq");
+    let second = dir.join("r2.fq");
+    let interleaved = dir.join("interleaved.fq");
+    fs::write(&first, r1.concat()).unwrap();
+    fs::write(&second, r2.concat()).unwrap();
+    let bytes = [&r1[0][..], &r2[0], &r1[1], &r2[1]].concat();
+    fs::write(&interleaved, &bytes).unwrap();
+
+    for (mode, from_stdin) in [("dna", false), ("meth", true)] {
+        let options = [
+            "--adapter2",
+            "none",
+            "--max-mate-gap",
+            "1000",
+            "--trim",
+            "0,1",
+        ];
+        let baseline = dir.join(format!("{mode}-split"));
+        cli::assert_success(
+            &mapping(mode, &reference, &first, Some(&second), &baseline)
+                .args(options)
+                .output()
+                .unwrap(),
+        );
+
+        let out = dir.join(format!("{mode}-interleaved"));
+        let mut cmd = Command::new(binary());
+        cmd.args(["run", mode, "-r"])
+            .arg(&reference)
+            .arg("--interleaved")
+            .arg(if from_stdin {
+                Path::new("-")
+            } else {
+                &interleaved
+            })
+            .arg("-o")
+            .arg(&out)
+            .args(["-m", "512MiB", "-t", "2"])
+            .args(options);
+        let result = if from_stdin {
+            pipe(cmd.args(["-d", "directional"]), Some(gzip(&bytes)), true)
+        } else {
+            cmd.output().unwrap()
+        };
+        cli::assert_success(&result);
+        assert_same_outputs(&baseline, &out);
+    }
+}
+
+#[test]
+fn interleaved_rejects_incomplete_mismatched_reversed_and_conflicting_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (reference, r1, r2) = fixture(dir);
+    let out = dir.join("out");
+    let command = || {
+        let mut c = Command::new(binary());
+        c.args(["run", "dna", "--interleaved", "-", "-r"])
+            .arg(&reference)
+            .arg("-o")
+            .arg(&out)
+            .args(["-m", "512MiB", "-t", "1"]);
+        c
+    };
+    for (input, error) in [
+        (r1[0].clone(), "R2 reached EOF"),
+        ([&r1[0][..], &r2[1]].concat(), "identity mismatch"),
+        (
+            [&r2[0][..], &r1[0]].concat(),
+            "header declares R2 but expected R1",
+        ),
+    ] {
+        failure(pipe(&mut command(), Some(input), false), 1, error);
+        assert!(!out.exists());
+    }
+    for mate in ["-1", "-2"] {
+        failure(
+            pipe(command().args([mate, "other.fq"]), None, false),
+            2,
+            "--interleaved",
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn calibration_uses_the_same_complete_interleaved_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (reference, r1, r2) = fixture(dir);
+    let first = dir.join("r1.fq");
+    let second = dir.join("r2.fq");
+    fs::write(&first, r1.concat()).unwrap();
+    fs::write(&second, r2.concat()).unwrap();
+    let command = |out: &Path| {
+        let mut c = Command::new(binary());
+        c.args(["calibrate", "meth", "-d", "directional", "-r"])
+            .arg(&reference)
+            .arg("-o")
+            .arg(out)
+            .args([
+                "--pairs",
+                "1",
+                "--ends",
+                "r2-3p",
+                "--trim-range",
+                "0:1:1",
+                "--ignore-range",
+                "0:1:1",
+                "-m",
+                "512MiB",
+                "-t",
+                "1",
+            ]);
+        c
+    };
+    let baseline = dir.join("split");
+    let out = dir.join("interleaved");
+    cli::assert_success(
+        &command(&baseline)
+            .arg("-1")
+            .arg(first)
+            .arg("-2")
+            .arg(second)
+            .output()
+            .unwrap(),
+    );
+    // A malformed third record is outside the requested one-pair prefix.
+    let bytes = [&r1[0][..], &r2[0], b"malformed third record\n"].concat();
+    cli::assert_success(&pipe(
+        command(&out).args(["--interleaved", "-"]),
+        Some(bytes),
+        false,
+    ));
+    for name in ["calibrate-metadata.tsv", "calibrate-cycles.tsv"] {
+        assert_eq!(
+            fs::read(baseline.join(name)).unwrap(),
+            fs::read(out.join(name)).unwrap()
+        );
+    }
+    let results = fs::read_to_string(out.join("calibrate.tsv")).unwrap();
+    assert!(results.contains(r#""--interleaved","READS""#));
+    assert_eq!(
+        results.replace(r#""--interleaved","READS""#, r#""-1","R1","-2","R2""#),
+        fs::read_to_string(baseline.join("calibrate.tsv")).unwrap()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn fastq_streams_support_two_fifos() {
