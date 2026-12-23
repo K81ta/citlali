@@ -337,7 +337,9 @@ fn a_short_anchor_that_accounts_for_its_whole_mate_starts_a_rescue() {
     let k = genome.index.key_len();
     let explained = |bases: &[u8], length| {
         let query = route(ReadRole::R1, bases);
-        rescue::explained(&genome.reference, &query, exact(0, 0, 100, length), k).unwrap()
+        let packed = PackedQuery::new(DNA, bases);
+        let seed = exact(0, 0, 100, length);
+        rescue::explained(&genome.reference, &query, &packed, seed, k).unwrap()
     };
     // A 25-base mate cannot hold two words with an error between them.
     let mut short = bases[100..125].to_vec();
@@ -355,11 +357,78 @@ fn a_short_anchor_that_accounts_for_its_whole_mate_starts_a_rescue() {
 fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     let at = |gap| workspace_bytes(300, gap);
     // Each base has a letter and a diagonal with a mark and a score.
-    let diagonal = 1 + std::mem::size_of::<(Reverse<i32>, isize)>();
+    let diagonal = 1 + std::mem::size_of::<mate::Diagonal>();
     assert_eq!(at(2000) - at(1000), (1 + diagonal) * 1000);
     assert_eq!(at(SearchPolicy::MAX_LOCAL_GAP), at(1 << 40));
     // Every seed can hold a remembered comparison.
     let seeds = seed_capacity(300);
     let remembered = std::mem::size_of::<Chain>() + std::mem::size_of::<Option<i32>>();
     assert!(at(0) >= seeds * (std::mem::size_of::<CandidateWindow>() + remembered));
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn thinned_hits_are_counted_without_resolving_them() {
+    let repeat = random(90, 60);
+    let copies = 100;
+    let contigs: Vec<_> = (0..copies)
+        .map(|i| [random(700 + i, 20), repeat.clone(), random(900 + i, 20)].concat())
+        .collect();
+    let genome = genome(&contigs);
+    let k = genome.index.key_len();
+    // Every word extends over more than two bases. All copies extend equally.
+    let period = genome.index.stride() + 1;
+    let (mut thinned, mut next, mut found) = (0, 0, 0);
+    let mut state = DiscoverState::default();
+    genome
+        .index
+        .matching_words(
+            &genome.reference,
+            crate::search::batch::WordQuery {
+                bases: &repeat,
+                limit: max_postings(),
+                min_flank: (genome.index.stride() - 1).min(3),
+                substitution_starts: None,
+            },
+            &mut state.scratch,
+            |word| {
+                let Some(hit) = word.hits.first() else {
+                    return Ok(());
+                };
+                let length = k + usize::from(hit.left + hit.right);
+                let keep = if length < k + 3 { 2 } else { PER_WORD };
+                let kept = if word.hits.len() <= keep {
+                    word.hits.len()
+                } else if word.start < next {
+                    0
+                } else {
+                    next = word.start + period;
+                    word.hits.len().min(keep * period)
+                };
+                thinned += word.hits.len() - kept;
+                found += kept;
+                Ok(())
+            },
+        )
+        .unwrap();
+    crate::diagnostics::begin_test();
+    let mut emitted = 0;
+    let query = route(ReadRole::R1, &repeat);
+    let probe = Probe::Independent;
+    collect(
+        &genome.reference,
+        &genome.index,
+        0,
+        &query,
+        probe,
+        &mut state,
+        |_| {
+            emitted += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(thinned > 1000);
+    assert_eq!(crate::diagnostics::search_counts().thinned, thinned as u64);
+    assert_eq!(emitted, found);
 }
