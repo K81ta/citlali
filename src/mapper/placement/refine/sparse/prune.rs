@@ -21,24 +21,32 @@ fn applies(domains: usize, n: usize) -> bool {
     domains >= MIN_DOMAINS && n <= MAX_LENGTH
 }
 
-/// Includes the lattice of the domains that are left.
-pub(super) fn workspace_bytes(domains: usize, lines: usize, edges: usize, n: usize) -> usize {
-    if !applies(domains, n) {
-        return 0;
+impl Size {
+    /// The passes and what they leave behind. A vector that grows can take
+    /// three times its length while it moves.
+    pub(super) fn estimate_bytes(
+        &self,
+        mapper: &Mapper<'_>,
+        prep: &PreparedRelation,
+        domains: usize,
+    ) -> usize {
+        let n = prep.relation.length;
+        let (left, right) = (self.left, self.lines - self.left);
+        let cut = prep.relation.boundary.unwrap_or(n);
+        // Emissions, a forward pass, a backward pass, which then holds the
+        // values of each observation, and its exits.
+        4 * (left * cut + right * (n - cut) + n) * size_of::<Score>()
+            + self.edges * size_of::<Step>()
+            + 3 * left * right * size_of::<Join>()
+            + self.lines
+                * (2 * size_of::<Score>()
+                    + 2 * size_of::<i64>()
+                    + size_of::<isize>()
+                    + 3 * size_of::<usize>())
+            + domains * (size_of::<Vec<isize>>() + 3 * size_of::<std::ops::Range<usize>>())
+            + 3 * Unsolved::room(0, domains)
+            + Unsolved::room(mapper.profiles.raw_length(), 0)
     }
-    // Emissions and a forward pass, both also for either state, a backward
-    // pass, which then holds the values of each observation, and its exits.
-    6 * lines * n * size_of::<Score>()
-        + 6 * n * size_of::<Score>()
-        + edges * (size_of::<Edge>() + 2 * size_of::<Step>())
-        + lines * lines / 2 * size_of::<Join>()
-        + lines
-            * (2 * size_of::<Line>()
-                + 2 * size_of::<Score>()
-                + 3 * size_of::<i64>()
-                + size_of::<std::ops::Range<usize>>()
-                + size_of::<isize>()
-                + size_of::<Vec<isize>>())
 }
 
 /// Costs are rounded down and rewards up, so that no path is underrated.
@@ -113,6 +121,7 @@ struct Half<'a> {
 
 /// Best scores of the paths that end on each line, by observation, in the
 /// direction of a pass.
+#[derive(Default)]
 struct Pass {
     rows: Vec<Score>,
     maxima: Vec<Score>,
@@ -278,7 +287,7 @@ fn through(halves: &[Half<'_>; 2], forward: &[Pass; 2], joins: &[Join]) -> Throu
     let last = right.pass(true, None, &[]);
     let first = left.pass(true, right.leave(&last, joins).as_ref(), joins);
     let mut rows = [first.rows, last.rows];
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(left.lines + right.lines);
     for ((half, forward), rows) in halves.iter().zip(forward).zip(&mut rows) {
         let width = half.lines;
         let mut total = vec![OUTSIDE; width];
@@ -298,7 +307,7 @@ fn through(halves: &[Half<'_>; 2], forward: &[Pass; 2], joins: &[Join]) -> Throu
 
 /// Best score of the complete paths that end on each line.
 fn ending(halves: &[Half<'_>; 2], forward: &[Pass; 2]) -> Vec<i64> {
-    let mut ending = Vec::new();
+    let mut ending = Vec::with_capacity(halves.iter().map(|half| half.lines).sum());
     for (mate, half) in halves.iter().enumerate() {
         // A path that ends in R1 leaves R2 unaligned.
         let unread = if mate == 0 { halves[1].length } else { 0 };
@@ -345,7 +354,8 @@ impl Lattice<'_> {
         let policy = self.policy;
         let width = lines.len();
         let mut emissions = vec![OUTSIDE; width * range.len()];
-        let mut steps = Vec::new();
+        let edges = self.lines[lines.clone()].iter().map(|l| l.incoming.len());
+        let mut steps = Vec::with_capacity(edges.sum());
         for (i, line) in self.lines[lines.clone()].iter().enumerate() {
             let classes = line.window.classes;
             let orientation = line.window.domain.orientation;
@@ -454,11 +464,13 @@ impl Lattice<'_> {
         }
         if methylated {
             estimate.through = Through::default();
+            estimate.release();
             let halves = self.halves(&estimate.conversions, estimate.halves[0].periods);
             let forward = forward(&halves, &estimate.joins);
             estimate.through = through(&halves, &forward, &estimate.joins);
         } else if estimate.through.lines.is_empty() {
             estimate.through = through(&estimate.halves, &estimate.forward, &estimate.joins);
+            estimate.release();
         }
     }
 
@@ -482,9 +494,12 @@ impl Lattice<'_> {
                 .collect();
             for k in 0..half.length {
                 let row = &rows[(half.length - 1 - k) * width..][..width];
-                let emissions = &half.emissions[k * width..][..width];
+                let inside = |line: &Line<'_>| {
+                    let col = (half.first + k).checked_add_signed(line.shift);
+                    col.is_some_and(|col| col < line.window.classes.len())
+                };
                 let best = (dropped.iter())
-                    .filter(|&&i| emissions[i] != OUTSIDE)
+                    .filter(|&&i| inside(&self.lines[first + i]))
                     .map(|&i| widen(row[i]))
                     .max();
                 for raw in mapper.profiles.raw_indices(self.relation, half.first + k) {
@@ -501,6 +516,27 @@ impl Lattice<'_> {
 }
 
 impl Estimate<'_> {
+    /// Free what only the passes need.
+    fn release(&mut self) {
+        for half in &mut self.halves {
+            half.emissions = Vec::new();
+            half.steps = Vec::new();
+        }
+        self.forward = Default::default();
+    }
+
+    /// What stays during the search of the domains that are left.
+    pub(super) fn bytes(&self, pruned: &Pruned) -> usize {
+        let rows: usize = self.through.rows.iter().map(Vec::capacity).sum();
+        let shifts: usize = pruned.diagonals.iter().map(Vec::capacity).sum();
+        rows * size_of::<Score>()
+            + (self.through.lines.capacity() + self.ending.capacity()) * size_of::<i64>()
+            + self.joins.capacity() * size_of::<Join>()
+            + shifts * size_of::<isize>()
+            + pruned.diagonals.capacity() * size_of::<Vec<isize>>()
+            + pruned.dropped.capacity() * size_of::<std::ops::Range<usize>>()
+    }
+
     /// Best score of the paths through the dropped domains.
     pub(super) fn bound(&self, pruned: &Pruned) -> i64 {
         (pruned.dropped.iter().cloned().flatten())
