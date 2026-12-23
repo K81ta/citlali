@@ -23,7 +23,6 @@ pub fn record(
     tie: bool,
 ) -> FragmentRecord {
     let mut raw_reference = Vec::new();
-    let mut boundaries = Vec::new();
     let mut columns = Vec::new();
     for coordinate in 0..12 {
         let raw = RawObservationKey {
@@ -43,13 +42,6 @@ pub fn record(
             same_physical: SamePhysicalInvariant::Single,
             primer: false,
             technical: false,
-        });
-        boundaries.push(BoundaryInvariant {
-            atom,
-            contig_id: Some(0),
-            reference_before: Some(coordinate),
-            reference_after: Some(coordinate + 1),
-            orientation: Some(GenomicOrientation::Forward),
         });
         columns.push((Some(atom), Some(coordinate)));
     }
@@ -90,10 +82,8 @@ pub fn record(
             transitions: Vec::new(),
         }),
         all_best: Some(AllBestInvariant {
-            segment_piece_counts: Some(vec![1]),
-            transitions: Some(Vec::new()),
             raw_reference,
-            boundaries,
+            endpoint_boundaries: [Some(0), None],
         }),
         mapq_evidence: Some(evidence),
         component_confidence: vec![ComponentConfidence {
@@ -141,7 +131,6 @@ pub fn record(
         ];
         let common = record.all_best.as_mut().unwrap();
         common.raw_reference[5].reference_coordinate = None;
-        common.boundaries[5].reference_after = common.boundaries[5].reference_before;
     }
     record
 }

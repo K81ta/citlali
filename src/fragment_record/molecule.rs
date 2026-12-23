@@ -145,7 +145,33 @@ pub enum MoleculeKeyDerivability {
     Unavailable(KeyUnavailableReason),
 }
 
+impl RawTemplateRead {
+    pub(crate) fn first_molecule_observation(
+        &self,
+        role: ReadRole,
+        annotations: &[super::ObservationAnnotation],
+    ) -> Option<RawObservationKey> {
+        let limit = self.sequence.len().min(self.quality.len()) as u64;
+        self.template_intervals
+            .iter()
+            .flat_map(|interval| interval.start..interval.end.min(limit))
+            .find(|&offset| {
+                !annotations.iter().any(|annotation| {
+                    annotation.role == role
+                        && annotation.raw_start <= offset
+                        && offset < annotation.raw_end
+                })
+            })
+            .map(|raw_offset| RawObservationKey { role, raw_offset })
+    }
+}
+
 impl FragmentRecord {
+    pub(super) fn molecule_observation(&self, role: ReadRole) -> Option<RawObservationKey> {
+        self.raw_read(role)?
+            .first_molecule_observation(role, &self.annotations)
+    }
+
     pub fn molecule_key(&self, policy: MoleculeGroupingPolicy) -> MoleculeKeyDerivability {
         use KeyUnavailableReason as Reason;
         use MoleculeKeyDerivability::{Complete, Unavailable};
@@ -170,16 +196,15 @@ impl FragmentRecord {
             .expect("mapped record has all-best evidence");
         let mut endpoints = Vec::with_capacity(if self.r2.is_some() { 2 } else { 1 });
         let mut source = None;
-        for (role, read) in [
-            (ReadRole::R1, Some(&self.r1)),
-            (ReadRole::R2, self.r2.as_ref()),
-        ] {
-            let Some(read) = read else { continue };
-            let endpoint =
-                match self.molecule_endpoint(common, role, read, source.filter(|_| !chimeric)) {
-                    Ok(endpoint) => endpoint,
-                    Err(reason) => return Unavailable(reason),
-                };
+        for role in ReadRole::ALL {
+            if self.raw_read(role).is_none() {
+                continue;
+            }
+            let endpoint = match self.molecule_endpoint(common, role, source.filter(|_| !chimeric))
+            {
+                Ok(endpoint) => endpoint,
+                Err(reason) => return Unavailable(reason),
+            };
             source.get_or_insert(endpoint.chemistry);
             endpoints.push(endpoint);
         }
@@ -232,13 +257,13 @@ impl FragmentRecord {
             FragmentRelation::Separated if self.physical.fragment_length.is_none() => {}
             _ => return None,
         }
-        let read2 = self.r2.as_ref()?;
+        self.r2.as_ref()?;
         let common = self
             .all_best
             .as_ref()
             .expect("mapped record has all-best evidence");
-        let first = self.molecule_endpoint(common, ReadRole::R1, &self.r1, None);
-        let second = self.molecule_endpoint(common, ReadRole::R2, read2, None);
+        let first = self.molecule_endpoint(common, ReadRole::R1, None);
+        let second = self.molecule_endpoint(common, ReadRole::R2, None);
         match (first, second) {
             (Ok(endpoint), Err(KeyUnavailableReason::EndpointUnresolved))
             | (Err(KeyUnavailableReason::EndpointUnresolved), Ok(endpoint))
@@ -290,19 +315,12 @@ impl FragmentRecord {
         &self,
         common: &AllBestInvariant,
         role: ReadRole,
-        read: &RawTemplateRead,
         source: Option<ChemistryComparison>,
     ) -> Result<MoleculeEndpoint, KeyUnavailableReason> {
         use KeyUnavailableReason::{EndpointUnresolved, SourceUnresolved};
         // Physical Template slots retain masked raw observations. Only an
         // eligible nucleotide can define the genomic Template endpoint.
-        let target = read
-            .template_intervals
-            .iter()
-            .flat_map(|interval| interval.start..interval.end)
-            .map(|raw_offset| RawObservationKey { role, raw_offset })
-            .find(|&raw| self.mapping_observation(raw).is_some())
-            .ok_or(EndpointUnresolved)?;
+        let target = self.molecule_observation(role).ok_or(EndpointUnresolved)?;
         let raw = common
             .raw_reference
             .iter()
@@ -316,31 +334,14 @@ impl FragmentRecord {
         if source.is_some_and(|source| source != chemistry) {
             return Err(SourceUnresolved);
         }
-        let atom = match raw.same_physical {
-            SamePhysicalInvariant::Single => super::RawAtom::normalized(target, None),
-            SamePhysicalInvariant::Paired(partner) => {
-                super::RawAtom::normalized(target, Some(partner))
-            }
-            SamePhysicalInvariant::Unresolved => return Err(EndpointUnresolved),
-        };
-        // Raw R2 runs in the opposite physical direction from raw R1;
-        // boundary evidence is ordered along the canonical reference.
-        let before = (role == ReadRole::R1) == (orientation == GenomicOrientation::Forward);
-        let boundary = common
-            .boundaries
-            .iter()
-            .find(|boundary| boundary.atom == atom)
-            .ok_or(EndpointUnresolved)?;
-        let base_between = if before {
-            boundary.reference_before
-        } else {
-            boundary.reference_after
-        };
+        if raw.same_physical == SamePhysicalInvariant::Unresolved {
+            return Err(EndpointUnresolved);
+        }
         Ok(MoleculeEndpoint {
             role,
-            contig_id: boundary.contig_id.ok_or(EndpointUnresolved)?,
+            contig_id: raw.contig_id.ok_or(EndpointUnresolved)?,
             orientation,
-            base_between: base_between.ok_or(EndpointUnresolved)?,
+            base_between: common.endpoint_boundaries[role.index()].ok_or(EndpointUnresolved)?,
             chemistry,
         })
     }
@@ -427,9 +428,9 @@ fn chemistry_byte(chemistry: ChemistryComparison) -> u8 {
 mod tests {
     use super::*;
     use crate::fragment_record::{
-        AllBestInvariant, BaseEvent, BoundaryInvariant, ComponentAssignment,
-        ComponentAssignmentPiece, ComponentConfidence, ComponentMapqEvidence, ComponentRawInterval,
-        EditRun, FragmentRelation, MapqEvidence, RawAtom, RawInterval, RawReferenceInvariant,
+        AllBestInvariant, BaseEvent, ComponentAssignment, ComponentAssignmentPiece,
+        ComponentConfidence, ComponentMapqEvidence, ComponentRawInterval, EditRun,
+        FragmentRelation, MapqEvidence, RawAtom, RawInterval, RawReferenceInvariant,
         RawTemplateRead, RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
     };
 
@@ -449,7 +450,6 @@ mod tests {
             &[ReadRole::R1]
         };
         let mut raw_reference = Vec::new();
-        let mut boundaries = Vec::new();
         for &role in roles {
             for raw_offset in 0..2 {
                 let raw = RawObservationKey { role, raw_offset };
@@ -463,16 +463,6 @@ mod tests {
                     same_physical: SamePhysicalInvariant::Single,
                     primer: false,
                     technical: false,
-                });
-                boundaries.push(BoundaryInvariant {
-                    atom: RawAtom {
-                        first: raw,
-                        second: None,
-                    },
-                    contig_id: Some(7),
-                    reference_before: Some(coordinate),
-                    reference_after: Some(coordinate + 1),
-                    orientation: Some(orientation),
                 });
             }
         }
@@ -522,10 +512,11 @@ mod tests {
                 transitions: Vec::new(),
             }),
             all_best: Some(AllBestInvariant {
-                segment_piece_counts: Some(vec![1]),
-                transitions: Some(Vec::new()),
                 raw_reference,
-                boundaries,
+                endpoint_boundaries: match orientation {
+                    GenomicOrientation::Forward => [Some(10), paired.then_some(21)],
+                    GenomicOrientation::Reverse => [Some(11), paired.then_some(20)],
+                },
             }),
             mapq_evidence: None,
             component_confidence: vec![ComponentConfidence {
@@ -588,6 +579,7 @@ mod tests {
                 raw.technical = raw.raw.role == ReadRole::R2;
             }
         }
+        record.all_best.as_mut().unwrap().endpoint_boundaries[1] = Some(22);
         record.validate().unwrap();
         let MoleculeKeyDerivability::Complete(key) =
             record.molecule_key(MoleculeGroupingPolicy::Coordinate)
@@ -640,15 +632,7 @@ mod tests {
             });
             raw.primer = raw.raw.role == ReadRole::R1 && raw.raw.raw_offset == 1;
         }
-        common.boundaries = (0..2)
-            .map(|offset| super::super::BoundaryInvariant {
-                atom: paired_atom(offset),
-                contig_id: Some(7),
-                reference_before: Some(10 + offset),
-                reference_after: Some(11 + offset),
-                orientation: Some(GenomicOrientation::Forward),
-            })
-            .collect();
+        common.endpoint_boundaries = [Some(10), Some(12)];
         let representative = record.representative.as_mut().unwrap();
         representative.relation = FragmentRelation::Overlap {
             r2_start_r1_index: 0,
@@ -707,12 +691,8 @@ mod tests {
         changed.mapq_evidence = Some(MapqEvidence::new(0, None));
         changed.representative.as_mut().unwrap().objective_score = 999;
         let common = changed.all_best.as_mut().unwrap();
-        common.segment_piece_counts = None;
-        common.transitions = None;
         common.raw_reference[1].reference_coordinate = None;
         common.raw_reference[1].orientation = None;
-        common.boundaries[1].reference_before = None;
-        common.boundaries[1].reference_after = None;
         assert_eq!(
             original.molecule_key(MoleculeGroupingPolicy::Coordinate),
             changed.molecule_key(MoleculeGroupingPolicy::Coordinate)
@@ -827,12 +807,12 @@ mod tests {
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
         );
         record.equal_best_distinct_identity = false;
-        record.all_best.as_mut().unwrap().boundaries[0].reference_before = None;
+        record.all_best.as_mut().unwrap().endpoint_boundaries[0] = None;
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
         );
-        record.all_best.as_mut().unwrap().boundaries[0].reference_before = Some(10);
+        record.all_best.as_mut().unwrap().endpoint_boundaries[0] = Some(10);
         record.all_best.as_mut().unwrap().raw_reference[0].orientation = None;
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),

@@ -34,7 +34,6 @@ plain!(
     EditRun,
     ObservationAnnotation,
     RawReferenceInvariant,
-    BoundaryInvariant,
     SegmentTransitionKind,
     EvidenceRole,
     ComponentRawInterval,
@@ -184,8 +183,10 @@ layout!(SegmentLayout { contig_id: u64, orientation: GenomicOrientation, referen
     columns: super::compact::RowCount<(Option<RawAtom>, Option<u64>)>, edit_runs: Seq<EditRun> } => columns, edit_runs);
 layout!(RepresentativeLayout { relation: FragmentRelation, objective_score: i64, query_only_insertions: Seq<RawAtom>, segments: Seq<SegmentLayout, RepresentativeSegment>,
     transitions: Seq<SegmentTransitionKind> } => query_only_insertions, segments, transitions);
-layout!(CommonLayout { segment_piece_counts: Option<Seq<usize>>, transitions: Option<Seq<SegmentTransitionKind>>,
-    raw_reference: super::compact::RowCount<RawReferenceInvariant>, boundaries: super::compact::RowCount<BoundaryInvariant> } => segment_piece_counts, transitions, raw_reference, boundaries);
+layout!(CommonLayout {
+    raw_reference: super::compact::RowCount<RawReferenceInvariant>,
+    endpoint_boundaries: [Option<u64>; 2]
+} => raw_reference);
 layout!(ComponentPieceLayout { reference_range: std::ops::Range<u64>,
     shared_reference_range: Option<std::ops::Range<u64>>,
     raw_intervals: Seq<ComponentRawInterval> } => raw_intervals);
@@ -205,10 +206,7 @@ pub(super) fn record(bytes: &[u8]) -> Result<(usize, usize)> {
     }
     let scratch = validation_bytes(
         layout.representative.observations(),
-        layout
-            .all_best
-            .as_ref()
-            .map(|c| (c.raw_reference.count, c.boundaries.count)),
+        layout.all_best.as_ref().map(|c| c.raw_reference.count),
     );
     let owned = layout.heap();
     let admission = owned
@@ -224,23 +222,17 @@ pub(super) fn validation_for_record(record: &FragmentRecord) -> usize {
         .map_or(0, |r| r.max_validation_observations());
     validation_bytes(
         observations,
-        record
-            .all_best
-            .as_ref()
-            .map(|c| (c.raw_reference.len(), c.boundaries.len())),
+        record.all_best.as_ref().map(|c| c.raw_reference.len()),
     )
 }
 
-fn validation_bytes(observations: usize, common: Option<(usize, usize)>) -> usize {
+fn validation_bytes(observations: usize, raw: Option<usize>) -> usize {
     // Representative scratch is reserved once for at most two observations per
-    // column or insertion. All-best uses two exact-size iterators in a later phase.
+    // column or insertion. All-best checks the sorted raw correspondence view.
     let representative = observations.saturating_mul(size_of::<RawObservationKey>());
-    let all_best = common.map_or(0, |(raw, boundaries)| {
-        add(
-            raw.saturating_mul(size_of::<&RawReferenceInvariant>()),
-            boundaries.saturating_mul(size_of::<RawAtom>()),
-        )
-    });
+    let all_best = raw
+        .unwrap_or(0)
+        .saturating_mul(size_of::<&RawReferenceInvariant>());
     add(
         representative.max(all_best),
         2 * size_of::<super::super::MoleculeEndpoint>(),

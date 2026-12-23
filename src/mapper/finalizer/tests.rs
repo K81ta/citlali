@@ -321,8 +321,8 @@ fn separated_pe_keeps_observed_pieces_separate() {
         }]
     );
     assert_eq!(
-        record.all_best.as_ref().unwrap().segment_piece_counts,
-        Some(vec![2])
+        record.all_best.as_ref().unwrap().endpoint_boundaries,
+        [Some(0), Some(20)]
     );
 }
 
@@ -713,12 +713,77 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
             .collect::<Vec<_>>(),
         vec![Some(0), Some(1), None, Some(5)],
     );
-    assert_eq!(common.boundaries[2].reference_before, None);
-    assert_eq!(common.boundaries[2].reference_after, None);
-    assert_eq!(common.segment_piece_counts, Some(vec![1, 1]));
+    assert_eq!(common.endpoint_boundaries, [Some(0), None]);
     assert_eq!(
-        common.transitions,
-        Some(vec![SegmentTransitionKind::ObservedSplit])
+        record.representative.unwrap().transitions,
+        vec![SegmentTransitionKind::ObservedSplit]
+    );
+}
+
+#[test]
+fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
+    use crate::fragment_record::KeyUnavailableReason;
+
+    let sequence = b"CGATAA";
+    let (_temp, reference, batch) = fixture(sequence, sequence, None);
+    let interpretation = interpretation(&batch);
+    let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
+    let atoms: Vec<_> = (0..sequence.len())
+        .map(|offset| EvidenceAtom::single(RawObservationId::new(ReadRole::R1, offset)))
+        .collect();
+    let comparison = ComparisonPolicy::Meth(MethConversion::C2T);
+    let orientation = GenomicOrientation::Forward;
+    let score = matched_piece_score(evidence, &atoms, sequence, 0, comparison, orientation);
+    let capture = |state_dependent| {
+        let mut result = complete_result(Placement {
+            physical_overlap_length: None,
+            score,
+            relation: FragmentRelation::SingleEnd,
+            segments: vec![SegmentPlacement {
+                comparison,
+                pieces: vec![PiecePlacement {
+                    span: Some(CanonicalSpan {
+                        contig: reference.contigs()[0].internal_id,
+                        start: 0,
+                        end: sequence.len() as u64,
+                        orientation,
+                    }),
+                    score,
+                    assigned_atoms: atoms.clone().into(),
+                }],
+            }],
+        });
+        result.state_dependent = vec![state_dependent];
+        finalize_fragment(
+            evidence,
+            result,
+            &reference,
+            policy(),
+            &mut FinalizerScratch::new(),
+        )
+        .unwrap()
+        .0
+        .into_record()
+    };
+    let before = capture(false);
+    assert_eq!(
+        before.all_best.as_ref().unwrap().endpoint_boundaries,
+        [Some(0), None]
+    );
+    assert!(matches!(
+        before.molecule_key(MoleculeGroupingPolicy::Coordinate),
+        MoleculeKeyDerivability::Complete(_)
+    ));
+
+    let after = capture(true);
+    let common = after.all_best.as_ref().unwrap();
+    assert_eq!(common.endpoint_boundaries, [None, None]);
+    assert_eq!(common.raw_reference[0].reference_coordinate, None);
+    assert_eq!(common.raw_reference[1].reference_coordinate, Some(1));
+    assert_eq!(before.representative, after.representative);
+    assert_eq!(
+        after.molecule_key(MoleculeGroupingPolicy::Coordinate),
+        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
     );
 }
 
@@ -762,11 +827,7 @@ fn representative_edit_runs_are_compacted_directly_from_columns() {
                 },
             ],
             common_correspondence: vec![(first, Some(10)), (inserted_a, None), (inserted_b, None)],
-            common_base_between: vec![
-                [Some(10), Some(11)],
-                [Some(11), Some(11)],
-                [Some(11), Some(12)],
-            ],
+            endpoint_boundaries: [Some(10), None],
             chemistry: Some(ComparisonPolicy::Dna),
         }]],
         transitions: Vec::new(),
