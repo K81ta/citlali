@@ -1026,21 +1026,23 @@ class Manifest(unittest.TestCase):
             self.assertNotIn('EXTRA_TRIM_GALORE', matched[panel]['command'])
         expected = {
             'epiqc': ('500,000 pairs', 'full GRCh38', '50f4aed', 'Bismark 3.6.0', 'after inspecting the curves',
-                      'does not recommend lengths', '2.3% CHH', '0.4% plateau', '0.8%', '52.3% to 77.1%',
+                      'does not recommend lengths', '2.3% CHH', '0.4% plateau', '0.8%', '52.3% to 77.0%',
                       '3,881', '343,956 to 347,837', 'coordinate-sorted', 'chr1:0.8-9.9 Mb', '3 holds genome-wide'),
-            'mouse_pbat_1': ('500,000 pairs', 'full GRCm38.p3', 'after cycle 9', 'borderline', '25.2% to 43.4%',
+            'mouse_pbat_1': ('500,000 pairs', 'full GRCm38.p3', 'after cycle 9', 'borderline', '25.1% to 43.0%',
                              '9 points', 'sensitivity check with 15'),
-            'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '16.0% to 23.0%', 'sensitivity check with 15')}
+            'mouse_pbat_2': ('500,000 pairs', 'full GRCm38.p3', '15.6% to 22.1%', 'sensitivity check with 15')}
         for panel, texts in expected.items():
             basis = ' '.join(self.strings(matched[panel]['lengths_basis']))
             for text in texts:
                 self.assertIn(text, basis)
 
         # No 3-prime clips; the mirrored ones are only an optional sensitivity analysis
-        rates = {'epiqc': ('0.8%', '2.8%', '77.1% against 81.5%', '72.9% against 72.7%'),
-                 'mouse_pbat_1': ('12.7%', '43.4% against 45.1%'), 'mouse_pbat_2': ('3.9%', '23.0% against 25.5%')}
+        rates = {'epiqc': ('0.8%', '2.8%', '77.0% against 81.4%', '72.8% against 72.6%'),
+                 'mouse_pbat_1': ('12.7%', '43.0% against 44.2%'), 'mouse_pbat_2': ('3.9%', '22.1% against 24.1%')}
         for panel, arm in matched.items():
             for text in ('No 3-prime clips', 'never measured', 'from calibration runs only, before any evaluation run',
+                         'on the pairs that survive trimming in both arms', 'of the same 500,000 raw pairs',
+                         'limited to the condition without 3-prime clips',
                          'no bias as long as the 5-prime one', 'last base left after trimming',
                          'do not show that a bias at the physical fragment end was removed', *rates[panel]):
                 self.assertIn(text, arm['lengths_basis']['clip3_decision'])
@@ -1086,6 +1088,8 @@ class Manifest(unittest.TestCase):
                 self.assertEqual((found['lengths'], found['bismark_unique_pairs']), numbers)
                 self.assertFalse([key for key in found if key.startswith('citlali')])
                 self.assertIn(f'{numbers[1]:,}', readme)
+                self.assertEqual(found['bismark_unique_percent_of_raw_pairs'], round(numbers[1] / 5000, 1))
+                self.assertGreaterEqual(found['bismark_unique_percent_of_pairs_left'], found['bismark_unique_percent_of_raw_pairs'])
         # Same raw pairs: raw, dropped in each arm, dropped only when mirrored, in both arms, CpG calls there, one-arm calls
         expected = {
             'wgbs': (100000, 48, 54, 6, 99946, 147507, 143445, -2.8, 6),

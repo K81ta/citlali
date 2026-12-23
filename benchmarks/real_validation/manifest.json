@@ -501,7 +501,7 @@
             }
           },
           "optional_sensitivity_mirrored_3p": {
-            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement.",
+            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement. It is required before a claim that CITLALI recovers more than Bismark, unless the claim is limited to the condition without 3-prime clips.",
             "lengths": {
               "wgbs": {
                 "clip3_r1": 20,
@@ -516,18 +516,19 @@
           "lengths_basis": {
             "method": "First 500,000 pairs of each calibration run, and for EM-seq also a uniform sample of 500,000 pairs of the whole run (calibration_sample), on full GRCh38, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). The thresholds for a biased cycle were set after inspecting the curves, so they make the choice consistent, not blind. citlali calibrate meth does not recommend lengths; they are a reading of its counts and of the Bismark M-bias.",
             "clip5_measured": {
-              "wgbs": "SRR13051113. CLIP5_R1 = 3 and CLIP5_R2 = 20 are measured. R2 starts with an added sequence of variable length. A first try with 15 at the R2 5-prime end left 2.3% CHH at the first remaining cycle, against a 0.4% plateau, because pairs with longer tails had not mapped before clipping. It was therefore retested at 20, which leaves 0.8%. The recorded lengths raise the Bismark unique pairs from 52.3% to 77.1%.",
+              "wgbs": "SRR13051113. CLIP5_R1 = 3 and CLIP5_R2 = 20 are measured. R2 starts with an added sequence of variable length. A first try with 15 at the R2 5-prime end left 2.3% CHH at the first remaining cycle, against a 0.4% plateau, because pairs with longer tails had not mapped before clipping. It was therefore retested at 20, which leaves 0.8%. The recorded lengths raise the Bismark unique pairs from 52.3% to 77.0% of the 500,000 raw pairs.",
               "em_seq": "SRR13051147. CLIP5_R1 = 0 and CLIP5_R2 = 3 are measured, first on the first 500,000 pairs and then genome-wide. Prefix: the run is coordinate-sorted and these pairs lie on chr1:0.8-9.9 Mb; R2 CpG was 8.5-8.8 points below the plateau at cycle 3. Genome-wide: R1 has no biased cycle; R2 CpG is 43-45 points below the plateau at cycle 1, 37-38 at cycle 2, 5.4-5.8 at cycle 3 and 4.1-4.9 at cycle 4. The rule alone gives 2 in both samples, and cycle 3 is still low, so 3 holds genome-wide. Most adapters are masked with N, so Trim Galore cannot find them. --trim-n is therefore required; on the prefix it gains 3,881 Bismark unique pairs (343,956 to 347,837, both with the mirrored 3-prime clips). Genome-wide with --trim-n, Bismark maps 367,027 unique pairs (73.5%) without clips and 364,020 (72.9%) with the recorded lengths, so the 5-prime clip removes bias but does not raise its yield."
             },
-            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the same raw pairs they cost CITLALI 0.8% of its CpG calls on EM-seq and 2.8% on WGBS. The cost of the decision: Bismark's unique-pair rate on the calibration slice is lower on WGBS without them (WGBS 77.1% against 81.5%; EM-seq 72.9% against 72.7%, so higher). A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
+            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 0.8% of its CpG calls on EM-seq and 2.8% on WGBS. The cost of the decision: of the same 500,000 raw pairs, Bismark places 21,961 fewer uniquely on WGBS without them (77.0% against 81.4%) and 1,029 more on EM-seq (72.8% against 72.6%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
             "clip3_check": {
-              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). WGBS uses the first 500,000 pairs, EM-seq the genome-wide sample with --trim-n. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, and the percentages refer to the pairs left in each arm. The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only. EM-seq covers 100,109 raw pairs instead of 100,000, because its existing runs already hold the same 100,000 trimmed pairs in both arms.",
+              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). WGBS uses the first 500,000 pairs, EM-seq the genome-wide sample with --trim-n. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, so there are two percentages: of the raw pairs (the same in both arms) and of the pairs left in each arm (as Bismark reports it). The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only. EM-seq covers 100,109 raw pairs instead of 100,000, because its existing runs already hold the same 100,000 trimmed pairs in both arms.",
               "wgbs": {
-                "finding": "The mirrored clips raise the Bismark unique pairs from 385,237 to 407,198 and change the level at the last base left after trimming (R1 CHH in reads at the fragment end 41.9% to 0.7%). On the same pairs they cost CITLALI 2.8% of its CpG calls. Interior ends show no long bias without them.",
+                "finding": "The mirrored clips raise the Bismark unique pairs from 385,237 to 407,198 and change the level at the last base left after trimming (R1 CHH in reads at the fragment end 41.9% to 0.7%). On the pairs that survive in both arms they cost CITLALI 2.8% of its CpG calls. Interior ends show no long bias without them.",
                 "clip3_zero": {
                   "lengths": "3,20,0,0",
                   "bismark_unique_pairs": 385237,
-                  "bismark_unique_percent": 77.1,
+                  "bismark_unique_percent_of_raw_pairs": 77.0,
+                  "bismark_unique_percent_of_pairs_left": 77.1,
                   "bismark_chh_percent": 0.6,
                   "bismark_cpg_calls": 987038,
                   "last_base_fragment_end": {
@@ -546,7 +547,8 @@
                 "mirrored": {
                   "lengths": "3,20,20,3",
                   "bismark_unique_pairs": 407198,
-                  "bismark_unique_percent": 81.5,
+                  "bismark_unique_percent_of_raw_pairs": 81.4,
+                  "bismark_unique_percent_of_pairs_left": 81.5,
                   "bismark_chh_percent": 0.4,
                   "bismark_cpg_calls": 952421,
                   "last_base_fragment_end": {
@@ -600,11 +602,12 @@
                 }
               },
               "em_seq": {
-                "finding": "The mirrored clips do not raise the Bismark unique pairs (364,020 to 362,991), and on the same pairs they cost CITLALI 0.8% of its CpG calls. The CpG level at the last base left after trimming changes from 5.8% to 42.5% in R1 reads at the fragment end (about 100 calls) and from 77.7% to 48.0% in interior R2 reads.",
+                "finding": "The mirrored clips do not raise the Bismark unique pairs (364,020 to 362,991), and on the pairs that survive in both arms they cost CITLALI 0.8% of its CpG calls. The CpG level at the last base left after trimming changes from 5.8% to 42.5% in R1 reads at the fragment end (about 100 calls) and from 77.7% to 48.0% in interior R2 reads.",
                 "clip3_zero": {
                   "lengths": "0,3,0,0",
                   "bismark_unique_pairs": 364020,
-                  "bismark_unique_percent": 72.9,
+                  "bismark_unique_percent_of_raw_pairs": 72.8,
+                  "bismark_unique_percent_of_pairs_left": 72.9,
                   "bismark_chh_percent": 0.3,
                   "bismark_cpg_calls": 983871,
                   "last_base_fragment_end": {
@@ -623,7 +626,8 @@
                 "mirrored": {
                   "lengths": "0,3,3,1",
                   "bismark_unique_pairs": 362991,
-                  "bismark_unique_percent": 72.7,
+                  "bismark_unique_percent_of_raw_pairs": 72.6,
+                  "bismark_unique_percent_of_pairs_left": 72.7,
                   "bismark_chh_percent": 0.3,
                   "bismark_cpg_calls": 965901,
                   "last_base_fragment_end": {
@@ -1143,22 +1147,23 @@
             "clip3_r2": 0
           },
           "optional_sensitivity_mirrored_3p": {
-            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement.",
+            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement. It is required before a claim that CITLALI recovers more than Bismark, unless the claim is limited to the condition without 3-prime clips.",
             "lengths": {
               "clip3_r1": 10,
               "clip3_r2": 10
             }
           },
           "lengths_basis": {
-            "clip5_measured": "First 500,000 pairs of SRR19268564 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). Both mates and both tools show a clear break after cycle 9. Cycle 10 of R1 is borderline, so one base is added. This sets CLIP5_R1 and CLIP5_R2. The recorded lengths raise the Bismark unique pairs from 25.2% to 43.4%. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
-            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the same raw pairs they cost CITLALI 12.7% of its CpG calls. The cost of the decision: Bismark's unique-pair rate on the calibration slice is lower without them (43.4% against 45.1%). A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
+            "clip5_measured": "First 500,000 pairs of SRR19268564 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). Both mates and both tools show a clear break after cycle 9. Cycle 10 of R1 is borderline, so one base is added. This sets CLIP5_R1 and CLIP5_R2. The recorded lengths raise the Bismark unique pairs from 25.1% to 43.0% of the 500,000 raw pairs. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
+            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 12.7% of its CpG calls. The cost of the decision: of the same 500,000 raw pairs, Bismark places 5,947 fewer uniquely without them (43.0% against 44.2%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
             "clip3_check": {
-              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). Both arms use the first 500,000 pairs. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, and the percentages refer to the pairs left in each arm. The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only.",
-              "finding": "The mirrored clips raise the Bismark unique pairs from 215,137 to 221,084 and change the CHH level at the last base left after trimming, in reads at the fragment end (11.9% to 2.4% on R1, 15.2% to 1.9% on R2). On the same pairs they cost CITLALI 12.7% of its CpG calls. In interior R1 reads, the CpG level at that base changes from 89.8% to 73.2%.",
+              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). Both arms use the first 500,000 pairs. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, so there are two percentages: of the raw pairs (the same in both arms) and of the pairs left in each arm (as Bismark reports it). The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only.",
+              "finding": "The mirrored clips raise the Bismark unique pairs from 215,137 to 221,084 and change the CHH level at the last base left after trimming, in reads at the fragment end (11.9% to 2.4% on R1, 15.2% to 1.9% on R2). On the pairs that survive in both arms they cost CITLALI 12.7% of its CpG calls. In interior R1 reads, the CpG level at that base changes from 89.8% to 73.2%.",
               "clip3_zero": {
                 "lengths": "10,10,0,0",
                 "bismark_unique_pairs": 215137,
-                "bismark_unique_percent": 43.4,
+                "bismark_unique_percent_of_raw_pairs": 43.0,
+                "bismark_unique_percent_of_pairs_left": 43.4,
                 "bismark_chh_percent": 3.7,
                 "bismark_cpg_calls": 330878,
                 "last_base_fragment_end": {
@@ -1177,7 +1182,8 @@
               "mirrored": {
                 "lengths": "10,10,10,10",
                 "bismark_unique_pairs": 221084,
-                "bismark_unique_percent": 45.1,
+                "bismark_unique_percent_of_raw_pairs": 44.2,
+                "bismark_unique_percent_of_pairs_left": 45.1,
                 "bismark_chh_percent": 3.5,
                 "bismark_cpg_calls": 281904,
                 "last_base_fragment_end": {
@@ -1370,22 +1376,23 @@
             "clip3_r2": 0
           },
           "optional_sensitivity_mirrored_3p": {
-            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement.",
+            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement. It is required before a claim that CITLALI recovers more than Bismark, unless the claim is limited to the condition without 3-prime clips.",
             "lengths": {
               "clip3_r1": 10,
               "clip3_r2": 10
             }
           },
           "lengths_basis": {
-            "clip5_measured": "First 500,000 pairs of SRR3088015 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). The clear break is after cycle 9 in both mates and both tools; cycle 10 of R1 is borderline, so one base is added. This sets CLIP5_R1 and CLIP5_R2. The recorded lengths raise the Bismark unique pairs from 16.0% to 23.0%. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
-            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the same raw pairs they cost CITLALI 3.9% of its CpG calls. The cost of the decision: Bismark's unique-pair rate on the calibration slice is lower without them (23.0% against 25.5%). A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
+            "clip5_measured": "First 500,000 pairs of SRR3088015 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). The clear break is after cycle 9 in both mates and both tools; cycle 10 of R1 is borderline, so one base is added. This sets CLIP5_R1 and CLIP5_R2. The recorded lengths raise the Bismark unique pairs from 15.6% to 22.1% of the 500,000 raw pairs. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
+            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 3.9% of its CpG calls. The cost of the decision: of the same 500,000 raw pairs, Bismark places 10,111 fewer uniquely without them (22.1% against 24.1%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
             "clip3_check": {
-              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). Both arms use the first 500,000 pairs. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, and the percentages refer to the pairs left in each arm. The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only.",
-              "finding": "The mirrored clips raise the Bismark unique pairs from 110,603 to 120,714 and change the CHH level at the last base left after trimming, in reads at the fragment end (17.8% to 3.6% on R1, 17.6% to 4.2% on R2). On the same pairs they cost CITLALI 3.9% of its CpG calls. In interior R1 reads, the CpG level at that base changes from 83.5% to 66.7%.",
+              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). Both arms use the first 500,000 pairs. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, so there are two percentages: of the raw pairs (the same in both arms) and of the pairs left in each arm (as Bismark reports it). The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only.",
+              "finding": "The mirrored clips raise the Bismark unique pairs from 110,603 to 120,714 and change the CHH level at the last base left after trimming, in reads at the fragment end (17.8% to 3.6% on R1, 17.6% to 4.2% on R2). On the pairs that survive in both arms they cost CITLALI 3.9% of its CpG calls. In interior R1 reads, the CpG level at that base changes from 83.5% to 66.7%.",
               "clip3_zero": {
                 "lengths": "10,10,0,0",
                 "bismark_unique_pairs": 110603,
-                "bismark_unique_percent": 23.0,
+                "bismark_unique_percent_of_raw_pairs": 22.1,
+                "bismark_unique_percent_of_pairs_left": 23.0,
                 "bismark_chh_percent": 1.7,
                 "bismark_cpg_calls": 344087,
                 "last_base_fragment_end": {
@@ -1404,7 +1411,8 @@
               "mirrored": {
                 "lengths": "10,10,10,10",
                 "bismark_unique_pairs": 120714,
-                "bismark_unique_percent": 25.5,
+                "bismark_unique_percent_of_raw_pairs": 24.1,
+                "bismark_unique_percent_of_pairs_left": 25.5,
                 "bismark_chh_percent": 1.7,
                 "bismark_cpg_calls": 346140,
                 "last_base_fragment_end": {
