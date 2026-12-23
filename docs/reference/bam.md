@@ -65,7 +65,7 @@ If the identity of a fragment is incomplete, for example because one end is unkn
 
 For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
 
-`export` uses the grouping policy saved by the run. To disable grouping for a new set of outputs from a coordinate-grouped run, use `export --no-dedup`. The saved artifact is unchanged.
+`export` uses the grouping policy saved by the run. To change it without remapping, use `export --dedup` to enable coordinate grouping or `export --no-dedup` to disable it. The saved artifact is unchanged.
 
 ### Chimeric fragments
 
