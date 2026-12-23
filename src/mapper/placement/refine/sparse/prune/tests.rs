@@ -139,9 +139,19 @@ fn line_values_match_the_best_of_all_paths() {
             scores.into_iter().map(|s| i64::from(s) << SHIFT).collect()
         };
         let (through, ending) = (wide(paths.through), wide(paths.ending));
-        let estimate = Estimate::new(halves, &joins);
-        assert_eq!(estimate.through, through);
+        let estimate = Estimate::new(halves, joins);
+        let actual = super::through(&estimate.halves, &estimate.forward, &estimate.joins);
+        assert_eq!(actual, through);
         assert_eq!(estimate.ending, ending);
+    }
+}
+
+#[test]
+fn rounding_never_underrates_a_path() {
+    let unit = 1 << SHIFT;
+    for score in [-3 * unit, -unit - 1, -1, 0, 1, unit - 1, unit, 5 * unit + 1] {
+        assert!(i64::from(reward(score)) << SHIFT >= score);
+        assert!(i64::from(narrow(score)) << SHIFT <= score);
     }
 }
 
@@ -164,6 +174,21 @@ fn mutate(random: &mut Random, bases: &[u8], rate: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Insert or delete up to three bases at two places close to each other.
+fn add_nearby_indels(random: &mut Random, bases: &mut Vec<u8>) {
+    let mut at = 10 + random.below(bases.len() - 45);
+    for _ in 0..2 {
+        let length = 1 + random.below(3);
+        if random.below(2) == 0 {
+            bases.drain(at..at + length);
+        } else {
+            let insert = random.bases(length);
+            bases.splice(at..at, insert);
+        }
+        at += 4 + random.below(20);
+    }
 }
 
 /// Search every case with and without pruning. `check` takes the results and
@@ -265,6 +290,9 @@ fn pruning_keeps_the_placement_and_its_confidence() {
                 starts[random.below(starts.len())] + random.below(400 - length)
             };
             let mut bases = mutate(&mut random, &reference[start..start + length], 80);
+            if random.below(3) == 0 {
+                add_nearby_indels(&mut random, &mut bases);
+            }
             if mode != AnalysisMode::Dna {
                 // Some CpGs stay methylated.
                 for i in 0..bases.len() {
@@ -283,7 +311,7 @@ fn pruning_keeps_the_placement_and_its_confidence() {
                 let fragment = pick(240);
                 vec![
                     fragment[..90].to_vec(),
-                    reverse_complement(&fragment[150..]),
+                    reverse_complement(&fragment[fragment.len() - 90..]),
                 ]
             }
             _ => vec![pick(90), reverse_complement(&pick(90))],
@@ -348,4 +376,64 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
         assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
         assert_eq!(pruned.mapq_evidence.unwrap().observed_competitors, 0);
     });
+}
+
+/// Bisulfite conversion of a fragment strand whose CpGs are all methylated.
+fn convert_unmethylated(bases: &[u8]) -> Vec<u8> {
+    (bases.iter().enumerate())
+        .map(|(i, &b)| match (b, bases.get(i + 1)) {
+            (b'C', Some(b'G')) | (b'A' | b'G' | b'T', _) => b,
+            _ => b'T',
+        })
+        .collect()
+}
+
+#[test]
+fn a_copy_that_fits_only_unmethylated_cpgs_still_masks_the_source() {
+    let mut random = Random(11);
+    let mut element = random.bases(120);
+    for i in 1..element.len() {
+        if element[i - 1..=i] == *b"CG" {
+            element[i] = b'A';
+        }
+    }
+    // The copy is about 65 Phred behind until the CpGs change their state.
+    for start in [20, 55, 90] {
+        element[start..start + 2].copy_from_slice(b"CG");
+    }
+    for reverse in [false, true] {
+        // Read along the fragment, the copy has TpG for each CpG.
+        let mut copy = element.clone();
+        for i in 1..element.len() {
+            if element[i - 1..=i] == *b"CG" {
+                let (at, base) = if reverse { (i, b'A') } else { (i - 1, b'T') };
+                copy[at] = base;
+            }
+        }
+        let mut reference = random.bases(300);
+        for bases in [
+            element.clone(),
+            copy,
+            mutate(&mut random, &element, 8),
+            mutate(&mut random, &element, 8),
+        ] {
+            reference.extend(bases);
+            reference.extend(random.bases(300));
+        }
+        let read = if reverse {
+            convert_unmethylated(&reverse_complement(&element))
+        } else {
+            convert_unmethylated(&element)
+        };
+        let case = Case {
+            mode: AnalysisMode::MethDirectional,
+            reads: vec![read],
+        };
+        compare(&reference, vec![case], |_, [full, pruned], dropped| {
+            assert!(dropped > 0);
+            assert_eq!(full.best, pruned.best);
+            assert_eq!(full.state_dependent, [true], "reverse: {reverse}");
+            assert_eq!(pruned.state_dependent, [true], "pruned, reverse: {reverse}");
+        });
+    }
 }

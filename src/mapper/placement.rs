@@ -397,7 +397,7 @@ impl<'a> Mapper<'a> {
         let second = candidates
             .get(1)
             .map(|c| c.score)
-            .or(unsolved.first().map(|u| u.score));
+            .max(unsolved.first().map(|u| u.score));
         let tied = second == Some(selected.score);
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);

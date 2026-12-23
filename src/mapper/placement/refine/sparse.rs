@@ -35,6 +35,13 @@ impl Line<'_> {
         start + self.shift as i128
     }
 
+    fn route(&self) -> (GenomicOrientation, ComparisonPolicy) {
+        (
+            self.window.domain.orientation,
+            self.window.domain.comparison,
+        )
+    }
+
     fn ends_on(&self, old: &Component) -> bool {
         let d = &self.window.domain;
         if old.span.orientation != d.orientation
@@ -612,20 +619,26 @@ pub(in crate::mapper::placement) fn solve(
         }
         paths
     };
-    if let Some(estimate) = estimate {
+    if let Some(mut estimate) = estimate {
         let search = &mapper.windows.diagnostics;
         let mut best = estimate.best;
         while let Some(pruned) = estimate.prune(search, diagonals, best) {
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
             let paths = witnesses(&lattice);
             let Some(first) = paths.first() else { break };
-            if search.negligible(margin_phred(first.score, pruned.bound)) {
+            let sources = first.components.iter();
+            all.relax(
+                &mut estimate,
+                sources.map(|c| (c.span.orientation, c.comparison)),
+            );
+            if search.negligible(margin_phred(first.score, estimate.bound(&pruned))) {
                 let unsolved = all.unsolved(mapper, &estimate, pruned);
                 return Ok(Solution { paths, unsolved });
             }
             // The best falls short if its periodic insert is rejected after
-            // refinement. Keep the domains that could compete with what is left.
-            best = first.score;
+            // refinement, and other domains can come close if the solution has
+            // methylated CpGs. Keep the domains that could compete with it.
+            best = best.min(first.score);
         }
     }
     Ok(Solution {
