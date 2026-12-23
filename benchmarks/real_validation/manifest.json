@@ -1302,7 +1302,7 @@
           "biscuit mergecg {fasta} {out}/calls.include-improper.bed > {out}/merged.include-improper.bed"
         ],
         "biscuit_evaluate_sam": "{out}/marked.bam",
-        "note": "Bismark flags R1 of the PBAT-like pairs as the second mate and R1 of the others as the first, so neither a plain path nor swap= is right for the whole file. nondir= takes the unsorted Bismark output, which holds R1 and then R2 of every pair, and refuses sorted files. BISCUIT keeps R1 as the first mate. For the split-recovery comparison, score placements once from marked.bam. Report the two pileups separately: calls.vcf uses the default proper-pair filter; calls.include-improper.vcf also admits non-proper pairs (-p). Both commands show the matched end filters (-5 0 -3 0). For documented BISCUIT caller settings omit both end options from both commands: by default three bases are excluded per end and non-proper pairs are excluded unless -p is specified. Leave quality and duplicate filters unchanged."
+        "note": "Bismark flags R1 of the PBAT-like pairs as the second mate and R1 of the others as the first, so neither a plain path nor swap= is right for the whole file. nondir= takes the unsorted Bismark output, which holds R1 and then R2 of every pair, and refuses sorted files. BISCUIT keeps R1 as the first mate. Score placements once from marked.bam. These commands test non-proper pair inclusion, not secondary split-alignment inclusion. Report the two pileups separately: calls.vcf uses the default proper-pair filter; calls.include-improper.vcf also admits non-proper pairs (-p). Both commands show the matched end filters (-5 0 -3 0). For documented BISCUIT caller settings omit both end options from both commands: by default three bases are excluded per end and non-proper pairs are excluded unless -p is specified. Leave quality and duplicate filters unchanged."
       },
       "layout": "2 x 150 nt sequenced; deposited mates average 147 nt",
       "accessions_verified": true,
@@ -2182,7 +2182,7 @@
     },
     "bismark_local": "The same steps with MODE = --local. Report soft-clipped recovery against bismark_pe_se_rescue with evaluate.py recovery; Bismark reports no split placement.",
     "biscuit_dupsifter": {
-      "note": "For PBAT, give R2 before R1 and add -p to pileup. BISCUIT then flags R2 as the first mate, so give evaluate.py swap={out}/marked.bam. For a non-directional library, use -b 0 with R1 before R2, and neither -p nor swap=.",
+      "note": "For PBAT, give R2 before R1 and add -p to pileup. BISCUIT then flags R2 as the first mate, so give evaluate.py swap={out}/marked.bam. For a non-directional library, use -b 0 with R1 before R2 and no swap=. For GSE76261, run pileup both without and with -p, as in non_directional_commands.",
       "steps": [
         "samtools faidx {fasta} && biscuit index {fasta}",
         "biscuit align -@ {threads} -Y -b 1 {fasta} {r1} {r2} | dupsifter -O {out}/dupsifter.stat {fasta} - | samtools sort -@ {threads} --write-index -o {out}/marked.bam##idx##{out}/marked.bam.bai -",

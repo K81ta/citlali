@@ -561,7 +561,7 @@ impl SortRecordCodec<PatternRow> for PatternCodec {
 mod tests {
     use noodles_bgzf as bgzf;
     use noodles_csi::BinningIndex as _;
-    use std::io::Read;
+    use std::io::{BufRead, Read};
 
     use super::*;
 
@@ -746,7 +746,7 @@ mod tests {
             for i in 0..3800_u64 {
                 let c0 = i * 2;
                 let c1 = (i + 1) * 2;
-                let c2 = (i + 2) * 2;
+                let c2 = (i + 10) * 2;
                 output
                     .push_molecule(
                         0,
@@ -773,18 +773,36 @@ mod tests {
         assert_eq!(results[0].2.index_sha256, results[1].2.index_sha256);
         assert_eq!(memory.snapshot().current_bytes, 0);
 
-        // Verify CSI region query on the multithreaded PAT output.
-        let index = csi::fs::read(&results[1].2.index_path).unwrap();
-        let start = Position::new(2000).unwrap();
-        let end = Position::new(2010).unwrap();
-        let chunks = index.query(0, (start..=end).into()).unwrap();
-        assert!(!chunks.is_empty());
-        let mut reader = bgzf::io::Reader::new(File::open(&results[1].2.path).unwrap());
-        reader.seek(chunks[0].start()).unwrap();
-        let mut snippet = vec![0_u8; 256];
-        let n = reader.read(&mut snippet).unwrap();
-        let text = String::from_utf8_lossy(&snippet[..n]);
-        assert!(text.contains("chr1\t"));
+        // Locate a physical BGZF boundary, then compare a query spanning it and
+        // a query with no starts to the actual rows from a sequential scan.
+        let stats = &results[1].2;
+        let mut scan = bgzf::io::Reader::new(File::open(&stats.path).unwrap());
+        let mut rows = Vec::new();
+        let mut boundary = None;
+        let mut line = String::new();
+        while scan.read_line(&mut line).unwrap() != 0 {
+            rows.push(line.trim_end().to_owned());
+            if scan.virtual_position().compressed() != 0 {
+                boundary.get_or_insert(rows.len());
+            }
+            line.clear();
+        }
+        let boundary = boundary.expect("fixture must cross a BGZF block boundary");
+        assert!(boundary > 1 && boundary < rows.len());
+        let mut indexed = csi::io::IndexedReader::new(
+            File::open(&stats.path).unwrap(),
+            csi::fs::read(&stats.index_path).unwrap(),
+        );
+        // The fixture emits exactly one row at each 1-based start from 1 to 3800.
+        for (first, last) in [(boundary - 1, boundary + 1), (3900, 3910)] {
+            let region = format!("chr1:{first}-{last}").parse().unwrap();
+            let actual: Vec<_> = indexed
+                .query(&region)
+                .unwrap()
+                .map(|row| row.unwrap().as_ref().to_owned())
+                .collect();
+            assert_eq!(actual, rows.get(first - 1..last).unwrap_or_default());
+        }
 
         // Verify failure cleanup: refusing existing output leaves no .partial files.
         let existing_path = results[1].2.path.clone();
