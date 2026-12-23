@@ -3,8 +3,8 @@
 use noodles_sam::alignment::record::Flags;
 
 use crate::fragment_record::{
-    BaseEvent, ChemistryComparison, ComponentAssignment, FragmentRecord, GenomicOrientation,
-    MappingState, RawAtom, RepresentativeAlignment, RepresentativeSegment,
+    ChemistryComparison, ComponentAssignment, FragmentRecord, GenomicOrientation, MappingState,
+    RawAtom, RepresentativeAlignment, RepresentativeSegment,
 };
 use crate::input::ReadRole;
 use crate::reference::CanonicalReference;
@@ -490,7 +490,6 @@ struct AlignedPiece {
 pub(super) struct ColumnForMate {
     raw_offset: Option<usize>,
     ref_pos: Option<u64>,
-    event: BaseEvent,
     break_before: bool,
     retained: bool,
 }
@@ -527,16 +526,12 @@ fn column_groups(
     role: ReadRole,
     quant: Option<&Quantification>,
 ) -> Vec<Vec<ColumnForMate>> {
-    let events = segment
-        .edit_runs
-        .iter()
-        .flat_map(|run| std::iter::repeat_n(run.event, run.length as usize));
     let reverse = segment.orientation.reverses(role);
     let step: isize = if reverse { -1 } else { 1 };
     let mut columns = Vec::new();
     let mut pending_break = true;
     let mut previous_owner: Option<(usize, usize)> = None;
-    for (index, (column, event)) in segment.columns.iter().zip(events).enumerate() {
+    for (index, column) in segment.columns.iter().enumerate() {
         let Some(atom) = column.0 else {
             continue; // Deletions are resolved at their right physical flank.
         };
@@ -562,7 +557,6 @@ fn column_groups(
                     .map(|c| ColumnForMate {
                         raw_offset: None,
                         ref_pos: c.1,
-                        event: BaseEvent::Deletion,
                         break_before: false,
                         retained: true,
                     }),
@@ -571,7 +565,6 @@ fn column_groups(
         columns.push(ColumnForMate {
             raw_offset: Some(raw_offset),
             ref_pos: column.1,
-            event,
             break_before: pending_break,
             retained: quant.is_none_or(|q| q.retains(atom, role)),
         });
@@ -719,19 +712,11 @@ fn build_aligned_piece(
     let mut cigar = Vec::<CigarOp>::new();
     push_cigar(&mut cigar, CigarCode::S, left_clip)?;
     for column in columns {
-        let code = match column.event {
-            BaseEvent::Insertion => CigarCode::I,
-            BaseEvent::Deletion => CigarCode::D,
-            BaseEvent::Exact
-            | BaseEvent::ChemistryConsistent
-            | BaseEvent::OtherSubstitution
-            | BaseEvent::Unresolved => {
-                if column.ref_pos.is_some() {
-                    CigarCode::M
-                } else {
-                    CigarCode::I
-                }
-            }
+        let code = match (column.raw_offset, column.ref_pos) {
+            (Some(_), Some(_)) => CigarCode::M,
+            (Some(_), None) => CigarCode::I,
+            (None, Some(_)) => CigarCode::D,
+            (None, None) => return Err("empty BAM projection column".to_owned()),
         };
         push_cigar(&mut cigar, code, 1)?;
     }
@@ -754,16 +739,16 @@ fn build_aligned_piece(
     let mut index = 0usize;
     while index < columns.len() {
         let column = columns[index];
-        match (column.ref_pos, column.event) {
+        match (column.ref_pos, column.raw_offset) {
             (None, _) => {
                 nm = nm.checked_add(1).ok_or_else(|| "NM overflow".to_owned())?;
                 index += 1;
             }
-            (Some(_), BaseEvent::Deletion) => {
+            (Some(_), None) => {
                 use std::fmt::Write as _;
                 write!(&mut md, "{match_count}^").map_err(|_| "MD formatting failed".to_owned())?;
                 match_count = 0;
-                while index < columns.len() && columns[index].event == BaseEvent::Deletion {
+                while index < columns.len() && columns[index].raw_offset.is_none() {
                     let reference_pos = columns[index]
                         .ref_pos
                         .ok_or_else(|| "deletion column lacks reference coordinate".to_owned())?;
@@ -773,10 +758,7 @@ fn build_aligned_piece(
                     index += 1;
                 }
             }
-            (Some(_), _) => {
-                let raw_offset = column
-                    .raw_offset
-                    .ok_or_else(|| "read-consuming column lacks raw coordinate".to_owned())?;
+            (Some(_), Some(raw_offset)) => {
                 let reference_pos = column
                     .ref_pos
                     .ok_or_else(|| "match column lacks reference coordinate".to_owned())?;
@@ -961,7 +943,6 @@ pub(super) fn project_record_fragment(
                 source_id: record.fragment_id.source_id(),
                 chemistry,
                 duplicate_state: BamDuplicateState::Singleton,
-                molecular_observation: None,
                 multi_source,
                 equal_best: record.equal_best_distinct_identity,
             }

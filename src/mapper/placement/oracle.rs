@@ -563,7 +563,9 @@ fn dense_solve(
             (1 - q.end as isize..(d.end - d.start) as isize - q.start as isize).collect()
         })
         .collect::<Vec<_>>();
-    refine::solve(mapper, &prepared, &windows.basic, &diagonals).unwrap()
+    refine::solve(mapper, &prepared, &windows.basic, &diagonals)
+        .unwrap()
+        .paths
 }
 
 fn fixture_domains(boundary: Option<usize>, comparison: ComparisonPolicy) -> Vec<domain::Domain> {
@@ -1017,7 +1019,8 @@ fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
         &windows.basic,
         &[vec![-1, 0, 1], vec![-61]],
     )
-    .unwrap();
+    .unwrap()
+    .paths;
     // 40M1I20M and 40M1D21M both have 60 informative matches
     // and one gap open. They terminate at different reference bases.
     let tied_ends = paths

@@ -25,8 +25,8 @@ pub(super) struct DiagnosticCycle {
     pub mate: &'static str,
     pub end: &'static str,
     pub bp: u64,
-    pub methylated: u64,
-    pub unmethylated: u64,
+    /// Rows: CpG, CHG, CHH. Columns: raw methylated and unmethylated observations.
+    pub methylation: [[u64; 2]; 3],
     pub mismatches: u64,
     pub compared: u64,
     pub clipped: u64,
@@ -438,11 +438,18 @@ impl PlacementDiagnostics {
                 let convertible = expected == unconverted;
                 let converted = convertible && base == converted_base;
                 let mismatch = expected != base && !converted;
-                let cpg = !mismatch
-                    && physical_known
-                    && convertible
-                    && reference_context(reference, ctg, coord, conv).map_err(|e| e.to_string())?
-                        == Some(CytosineContext::Cg);
+                let context = if !mismatch && physical_known && convertible {
+                    match reference_context(reference, ctg, coord, conv)
+                        .map_err(|e| e.to_string())?
+                    {
+                        Some(CytosineContext::Cg) => Some(0),
+                        Some(CytosineContext::Chg) => Some(1),
+                        Some(CytosineContext::Chh) => Some(2),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let role = raw.role;
                 let i = role.index();
                 let offset = raw.raw_offset;
@@ -453,8 +460,9 @@ impl PlacementDiagnostics {
                     let point = bin(&mut self.bins[i], role, end_id, bp);
                     point.compared += 1;
                     point.mismatches += u64::from(mismatch);
-                    point.methylated += u64::from(cpg && !converted);
-                    point.unmethylated += u64::from(cpg && converted);
+                    if let Some(context) = context {
+                        point.methylation[context][usize::from(converted)] += 1;
+                    }
                 }
             }
         }

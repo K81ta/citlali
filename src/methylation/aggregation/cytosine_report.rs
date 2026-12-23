@@ -235,6 +235,9 @@ impl<'a> CpgReportWriter<'a> {
     /// Write the current position if it is a CpG cytosine, then move past it.
     fn write_position(&mut self, counts: [u64; 2]) -> Result<(), String> {
         let position = self.position;
+        if position.is_multiple_of(4096) {
+            crate::runtime::cancel::check()?;
+        }
         self.position += 1;
         let Some(cytosine) = self.bases.at(self.contig, position)? else {
             return Ok(());

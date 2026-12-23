@@ -6,6 +6,8 @@ use super::*;
 use crate::mapper::align::UNREACHABLE;
 use std::collections::VecDeque;
 
+mod prune;
+
 const NONE: usize = usize::MAX;
 #[derive(Clone, Copy)]
 struct Edge {
@@ -30,6 +32,13 @@ impl Line<'_> {
             GenomicOrientation::Reverse => -i128::from(d.end),
         };
         start + self.shift as i128
+    }
+
+    fn route(&self) -> (GenomicOrientation, ComparisonPolicy) {
+        (
+            self.window.domain.orientation,
+            self.window.domain.comparison,
+        )
     }
 
     fn ends_on(&self, old: &Component) -> bool {
@@ -157,6 +166,17 @@ fn trace(
     });
 }
 
+/// Offset from a query position on `right` to the last one on `left` that
+/// lies before it on the molecule, if the lines can belong to one source.
+fn mate_offset(left: &Line<'_>, right: &Line<'_>, length: usize, max_gap: i128) -> Option<i128> {
+    let (l, r) = (&left.window.domain, &right.window.domain);
+    if l.contig != r.contig || l.orientation != r.orientation || l.comparison != r.comparison {
+        return None;
+    }
+    let delta = right.origin() - left.origin() - 1;
+    (length as i128 + delta > 0 && delta < max_gap).then_some(delta)
+}
+
 /// For an unread middle, a compatible end of R1 may precede its highest
 /// scoring end. Sweep the admissible coordinate interval once per pair of
 /// diagonals, keeping the best *compatible* prefix for each R2 start.
@@ -172,19 +192,10 @@ fn mate_joins(
     let mut joins = vec![NONE; (lines.len() - left) * (length - cut)];
     let mut active = VecDeque::<usize>::with_capacity(cut);
     for (j, right) in lines[left..].iter().enumerate() {
-        let r = &right.window.domain;
         for (i, first) in lines[..left].iter().enumerate() {
-            let l = &first.window.domain;
-            if l.contig != r.contig
-                || l.orientation != r.orientation
-                || l.comparison != r.comparison
-            {
+            let Some(delta) = mate_offset(first, right, length, max_gap) else {
                 continue;
-            }
-            let delta = right.origin() - first.origin() - 1;
-            if length as i128 + delta <= 0 || delta >= max_gap {
-                continue;
-            }
+            };
             let mut next = 0;
             active.clear();
             for q in cut..length {
@@ -484,15 +495,22 @@ impl<'a> Lattice<'a> {
     }
 }
 
+/// The ranked witnesses of one relation, and the domains that were left out.
+#[derive(Default)]
+pub(in crate::mapper::placement) struct Solution {
+    pub paths: Vec<Ranked>,
+    pub unsolved: Unsolved,
+}
+
 pub(in crate::mapper::placement) fn solve(
     mapper: &Mapper<'_>,
     prep: &PreparedRelation,
     windows: &[PreparedWindow<'_>],
     diagonals: &[Vec<isize>],
-) -> Result<Vec<Ranked>, MapperError> {
+) -> Result<Solution, MapperError> {
     let count: usize = diagonals.iter().map(Vec::len).sum();
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(Solution::default());
     }
     let n = prep.relation.length;
     let mut memory =
@@ -521,12 +539,13 @@ pub(in crate::mapper::placement) fn solve(
         .sum::<usize>();
     let width = windows.iter().map(|w| w.classes.len()).max().unwrap_or(0);
     memory.ensure(
-        count
-            * (size_of::<Line>()
-                + size_of::<End>()
-                + size_of::<Option<&Component>>()
-                + (2 + mapper.policy.competitive_gap().min(n)) * size_of::<Path>())
+        prune::workspace_bytes(diagonals.len(), count, edges, n)
             + edges * size_of::<Edge>()
+            + count
+                * (size_of::<Line>()
+                    + size_of::<End>()
+                    + size_of::<Option<&Component>>()
+                    + (2 + mapper.policy.competitive_gap().min(n)) * size_of::<Path>())
             + (left_cells + n + count) * size_of::<End>()
             + joins
             + JunctionBackground::workspace_bytes(mapper.floor, n)
@@ -538,10 +557,15 @@ pub(in crate::mapper::placement) fn solve(
     )?;
     let background =
         JunctionBackground::new(mapper, &prep.relation, 0..n, windows[0].domain.comparison);
-    let lattice = Lattice::new(prep, windows, diagonals, mapper.policy);
+    let all = Lattice::new(prep, windows, diagonals, mapper.policy);
+    let estimate = all.estimate(
+        diagonals.len(),
+        mapper.windows.max_mate_gap,
+        &background.periods,
+    );
     let mut scores = Vec::with_capacity(2 * count);
     let mut scratch = RefinementScratch::new(width);
-    let mut evaluate = |excluded| {
+    let mut evaluate = |lattice: &Lattice<'_>, excluded: Option<&Component>| {
         let mut refine = |p: &mut Ranked| {
             refine_path(
                 &mut scratch,
@@ -579,17 +603,44 @@ pub(in crate::mapper::placement) fn solve(
         rank_witnesses(&mut paths);
         paths
     };
-    let mut paths = evaluate(None);
-    if let Some(primary) = paths.first().filter(|p| p.components.len() > 1).cloned() {
-        // At a source change only one prefix survives. Exclude its exit
-        // diagonal from the join, leaving cells reachable on the way to
-        // other endpoints. Competitors may start on the same diagonal.
-        for c in &primary.components[..primary.components.len() - 1] {
-            if let Some(other) = evaluate(Some(c)).into_iter().next() {
-                paths.push(other);
+    let mut witnesses = |lattice: &Lattice<'_>| {
+        let mut paths = evaluate(lattice, None);
+        if let Some(primary) = paths.first().filter(|p| p.components.len() > 1).cloned() {
+            // At a source change only one prefix survives. Exclude its exit
+            // diagonal from the join, leaving cells reachable on the way to
+            // other endpoints. Competitors may start on the same diagonal.
+            for c in &primary.components[..primary.components.len() - 1] {
+                if let Some(other) = evaluate(lattice, Some(c)).into_iter().next() {
+                    paths.push(other);
+                }
             }
+            rank_witnesses(&mut paths);
         }
-        rank_witnesses(&mut paths);
+        paths
+    };
+    if let Some(mut estimate) = estimate {
+        let mut best = estimate.best;
+        while let Some(pruned) = estimate.prune(mapper, diagonals, best) {
+            let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
+            let paths = witnesses(&lattice);
+            let Some(first) = paths.first() else { break };
+            let sources = first.components.iter();
+            all.relax(
+                &mut estimate,
+                sources.map(|c| (c.span.orientation, c.comparison)),
+            );
+            if mapper.negligible(first.score, estimate.bound(&pruned)) {
+                let unsolved = all.unsolved(mapper, &estimate, &pruned);
+                return Ok(Solution { paths, unsolved });
+            }
+            // The best falls short if its periodic insert is rejected after
+            // refinement, and other domains can come close if the solution has
+            // methylated CpGs. Keep the domains that could compete with it.
+            best = best.min(first.score);
+        }
     }
-    Ok(paths)
+    Ok(Solution {
+        paths: witnesses(&all),
+        unsolved: Unsolved::default(),
+    })
 }

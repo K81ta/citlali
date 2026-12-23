@@ -5,7 +5,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::fragment_record::{AnalysisMode, EndLengthArg, FragmentEndIntervals};
+use crate::fragment_record::{
+    AnalysisMode, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
+};
+use crate::input::FastqInput;
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
@@ -25,7 +28,8 @@ coverage         CpG counts, one row per strand
 merged-coverage  CpG counts, both strands in one row
 cpg-report       every CpG in the reference, Bismark layout
 cx-report        covered CG, CHG and CHH cytosines, Bismark layout
-pat              CpG patterns of single molecules, for wgbstools";
+pat              CpG patterns of single molecules, for wgbstools
+fragment-length-methylation  molecular CpG counts by physical length (export only)";
 const DIRECTION_HELP: &str = "\
 Strands that R1 comes from
 directional      original strands (OT/OB), the usual WGBS and EM-seq library
@@ -178,13 +182,13 @@ pub struct RunArgs {
     #[arg(
         long,
         value_name = "NAME",
-        help = "Sample name for the BAM and reports (default in BAM: sample-1)"
+        help = "Sample name for reports and the optional BAM SM field"
     )]
     pub sample: Option<String>,
     #[arg(
         long,
         value_name = "NAME",
-        help = "Library name for the BAM and reports (default in BAM: library-1)"
+        help = "Library name for reports and the optional BAM LB field"
     )]
     pub library: Option<String>,
 }
@@ -200,22 +204,8 @@ pub struct MappingArgs {
         help = "Reference directory made by citlali prepare"
     )]
     pub reference: PathBuf,
-    #[arg(
-        display_order = 1,
-        short = '1',
-        long,
-        value_name = "FASTQ",
-        help = "R1 reads (plain or gzip FASTQ, or - for stdin)"
-    )]
-    pub r1: PathBuf,
-    #[arg(
-        display_order = 2,
-        short = '2',
-        long,
-        value_name = "FASTQ",
-        help = "R2 reads (plain or gzip FASTQ, or - if R1 is not stdin); omit for single-end input"
-    )]
-    pub r2: Option<PathBuf>,
+    #[command(flatten)]
+    fastq: FastqArgs,
     #[arg(
         display_order = 3,
         short = 'o',
@@ -232,7 +222,7 @@ pub struct MappingArgs {
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
-        requires = "r2",
+        requires = "paired_input",
         value_name = "SEQUENCE",
         help = "R2 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
     )]
@@ -275,9 +265,57 @@ pub struct MappingArgs {
         help = TRIM_3P_HELP
     )]
     pub primer_length_3p: EndLengthArg,
-    #[arg(long, requires = "r2", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+    #[arg(long, requires = "paired_input", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
         help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
     pub max_mate_gap: u64,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("fastq_source").required(true).args(["r1", "interleaved"])))]
+struct FastqArgs {
+    #[arg(
+        display_order = 1,
+        short = '1',
+        long,
+        value_name = "FASTQ",
+        help = "R1 reads (plain or gzip FASTQ, or - for stdin)"
+    )]
+    r1: Option<PathBuf>,
+    #[arg(
+        display_order = 2,
+        short = '2',
+        requires = "r1",
+        group = "paired_input",
+        long,
+        value_name = "FASTQ",
+        help = "R2 reads (plain or gzip FASTQ, or - if R1 is not stdin); omit for single-end input"
+    )]
+    r2: Option<PathBuf>,
+    #[arg(
+        long,
+        group = "paired_input",
+        display_order = 2,
+        value_name = "FASTQ",
+        help = "Alternating R1/R2 pairs in one plain or gzip FASTQ, or - for stdin"
+    )]
+    interleaved: Option<PathBuf>,
+}
+
+impl FastqArgs {
+    fn is_paired(&self) -> bool {
+        self.r2.is_some() || self.interleaved.is_some()
+    }
+
+    fn into_input(self) -> FastqInput {
+        if let Some(path) = self.interleaved {
+            return FastqInput::Interleaved(path);
+        }
+        let r1 = self.r1.expect("clap requires -1 or --interleaved");
+        match self.r2 {
+            Some(r2) => FastqInput::Paired { r1, r2 },
+            None => FastqInput::Single(r1),
+        }
+    }
 }
 
 impl MappingArgs {
@@ -285,7 +323,7 @@ impl MappingArgs {
         &self,
         [ignore, ignore_3p]: [EndLengths; 2],
     ) -> Result<FragmentEndIntervals, String> {
-        let paired = self.r2.is_some();
+        let paired = self.fastq.is_paired();
         Ok(FragmentEndIntervals {
             trim: self
                 .primer_length
@@ -355,6 +393,12 @@ impl MethSettings {
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
 pub struct ExportArgs {
+    #[arg(
+        long,
+        conflicts_with = "no_dedup",
+        help = "Group fragments by coordinate even if the saved run used --no-dedup"
+    )]
+    pub dedup: bool,
     #[arg(
         long,
         value_name = "BP",
@@ -448,7 +492,7 @@ impl OutputSelection {
         Ok(OutputRequest {
             emit: (!self.emit.is_empty()).then_some(outputs),
             mbias_report,
-            no_dedup: self.no_dedup,
+            grouping_override: self.no_dedup.then_some(MoleculeGroupingPolicy::None),
             ..OutputRequest::default()
         })
     }
@@ -484,11 +528,12 @@ pub fn command() -> clap::Command {
 }
 
 pub fn run() -> ExitCode {
-    let cli = Cli::parse();
-    match dispatch(cli) {
+    match run_command(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let _ = writeln!(io::stderr().lock(), "citlali: error: {message}");
+            #[cfg(target_os = "linux")]
+            crate::runtime::cancel::terminate_if_requested();
             ExitCode::FAILURE
         }
     }
@@ -497,6 +542,15 @@ pub fn run() -> ExitCode {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn run_arguments(arguments: &[String]) -> Result<(), String> {
     dispatch(Cli::try_parse_from(arguments).map_err(|error| error.to_string())?)
+}
+
+fn run_command(cli: Cli) -> Result<(), String> {
+    // Only commands that own workflow scratch install interruption handlers.
+    #[cfg(target_os = "linux")]
+    if !matches!(cli.command, TopLevelCommand::Prepare(_)) {
+        crate::runtime::cancel::install().map_err(|e| format!("install signal handlers: {e}"))?;
+    }
+    dispatch(cli)
 }
 
 fn dispatch(cli: Cli) -> Result<(), String> {
@@ -518,7 +572,7 @@ fn dispatch_run(command: RunCommand) -> Result<(), String> {
     };
     status(format_args!(
         "mapping {} reads into {}",
-        if request.r2.is_some() {
+        if request.input.is_paired() {
             "paired"
         } else {
             "single-end"
@@ -534,7 +588,7 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
     type Error = String;
 
     fn try_from(args: MethRunArgs) -> Result<Self, Self::Error> {
-        let paired = args.common.input.r2.is_some();
+        let paired = args.common.input.fastq.is_paired();
         let mode = args.settings.directionality.mode();
         let outputs = args.common.emit.request(!args.no_mbias)?;
         let ignore = args.settings.ignore_lengths(paired)?;
@@ -582,8 +636,7 @@ fn analysis_request(
     Ok(AnalysisRunRequest {
         mode,
         reference: args.input.reference,
-        r1: args.input.r1,
-        r2: args.input.r2,
+        input: args.input.fastq.into_input(),
         output: args.input.output,
         adapter_r1: args.input.adapter_r1,
         adapter_r2: args.input.adapter_r2,
@@ -602,11 +655,14 @@ fn analysis_request(
 }
 
 fn run_export(args: ExportArgs) -> Result<(), String> {
-    let outputs = OutputRequest {
+    let mut outputs = OutputRequest {
         ignore: args.ignore,
         ignore_3p: args.ignore_3p,
         ..args.emit.request(!args.no_mbias)?
     };
+    if args.dedup {
+        outputs.grouping_override = Some(MoleculeGroupingPolicy::Coordinate);
+    }
     let bam = bam_options(outputs.wants_bam(), args.platform, args.bam_projection)?;
     status(format_args!(
         "exporting {} into {}",

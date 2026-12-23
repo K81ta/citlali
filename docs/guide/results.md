@@ -23,6 +23,7 @@ Select the other outputs with `-e` / `--emit`, separated by commas. A selection 
 | `cpg-report` | `methylation.CpG_report.txt.gz` | [Every reference CpG](../reference/methylation.md#cpg-report) on both strands, in Bismark's layout |
 | `cx-report` | `methylation.CX_report.txt.gz` | [Covered CG, CHG and CHH cytosines](../reference/methylation.md#cx-report), in Bismark's layout |
 | `pat` | `methylation.pat.gz` and `methylation.pat.gz.csi` | [CpG patterns of single molecules](../reference/methylation.md#molecular-cpg-patterns) |
+| `fragment-length-methylation` (export only) | `methylation.fragment-length.tsv` | [Final CpG calls by physical fragment length](../reference/methylation.md#cpg-calls-by-fragment-length) |
 
 For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA runs accept only `bam`. The reports include [M-bias](../reference/methylation.md#m-bias) whenever methylation is counted; a BAM-only selection does not count it.
 
@@ -42,7 +43,7 @@ citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/
 
 Here, counting ignores six extra bases at R2’s 5′ end and two at both 3′ ends. An omitted option retains its saved value; an explicit zero removes that ignore mask. Neither the placements nor the fragment file changes. Changing `--trim` or `--trim-3p` requires a new run from the FASTQs. Use one value per option for a single-end methylation artifact. DNA artifacts do not accept ignore options.
 
-Export cannot read fragment files written by CITLALI 0.2.0 or earlier. See [compatibility](../reference/compatibility.md).
+To export fragment files from CITLALI 0.3.0 or earlier, use the release that wrote them. To use CITLALI 0.4.0, remap the original FASTQs. See [compatibility](../reference/compatibility.md).
 
 Use `--projection quantification` to export `quantification.bam` and its index for external base-counting tools. It requires BAM output. See the [quantification projection](../reference/bam.md#quantification-projection).
 
@@ -58,24 +59,40 @@ To read the file, [set up wgbstools with the same reference](../reference/methyl
 
 ## Compare samples in MultiQC
 
-Once you have reports from two libraries, you can put them in one MultiQC table with `jq`. Here `results/sample` and `results/pbat` are the [directional](../get-started.md) and [PBAT](pbat.md) output directories; substitute the paths to your reports. The sample names here come from the
-parent directories, so use distinct directory names. This is optional:
-CITLALI does not need MultiQC to make its own reports.
+Use `jq` to combine CITLALI reports into a MultiQC table. List unique row IDs
+in the same order as the report paths. In this example the IDs are `S1` and
+`S2`, even though both output directories are named `run`. Counts are
+fragments: one read for single-end input or one pair for paired-end input.
+Use letters, digits, dots, underscores or hyphens in IDs. The `--fullnames`
+flag tells MultiQC to keep suffixes in those IDs.
 
 ```bash
-jq -n '{
-  id: "citlali_mapping",
-  section_name: "CITLALI mapping",
-  plot_type: "table",
-  pconfig: {id: "citlali_pairs", title: "CITLALI input and mapped pairs"},
-  headers: {input_pairs: {title: "Input pairs"}, mapped_pairs: {title: "Mapped pairs"}},
-  data: ([inputs
-    | {(input_filename | split("/")[-2]):
-        {input_pairs: .mapping_summary.fragments, mapped_pairs: .mapping_summary.mapped}}
-  ] | add)
-}' results/sample/citlali.json results/pbat/citlali.json \
-  > citlali_mapping_mqc.json
-multiqc citlali_mapping_mqc.json -o multiqc-results
+content=$(jq -s --argjson ids '["S1", "S2"]' '
+  ($ids | group_by(.) | map(select(length > 1) | .[0])) as $duplicates
+  | if any($ids[]; length == 0 or test("[^[:alnum:]_.-]")) then
+      error("Use letters, digits, dots, underscores or hyphens in MultiQC row IDs")
+    elif ($duplicates | length) > 0 then
+      error("Duplicate MultiQC row IDs: " + ($duplicates | join(", ")))
+    elif length != ($ids | length) then
+      error("Specify one MultiQC row ID per report")
+    else . end
+  | {
+      id: "citlali_mapping",
+      section_name: "CITLALI mapping",
+      plot_type: "table",
+      pconfig: {id: "citlali_fragments", title: "CITLALI input and mapped fragments"},
+      headers: {
+        input_fragments: {title: "Input fragments"},
+        mapped_fragments: {title: "Mapped fragments"}
+      },
+      data: (to_entries | map({
+        key: $ids[.key],
+        value: (.value.mapping_summary
+          | {input_fragments: .fragments, mapped_fragments: .mapped})
+      }) | from_entries)
+    }' results/S1/run/citlali.json results/S2/run/citlali.json) &&
+printf '%s\n' "$content" > citlali_mapping_mqc.json &&
+multiqc citlali_mapping_mqc.json --fullnames -o multiqc-results
 ```
 
 Open `multiqc-results/multiqc_report.html`. Use the
@@ -86,7 +103,9 @@ to add other metrics from the [CITLALI JSON report](../reference/reports.md).
 
 `run` and `export` build their outputs in a temporary directory beside the output path. Sorting uses a second temporary directory, also beside the output path. Use `--tmp` to place this one under another existing directory.
 
-The output path must be new. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again. A process that was killed can leave temporary files behind.
+The output path must be new. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again.
+
+On Linux, Ctrl-C (SIGINT) and SIGTERM ask `run`, `export`, and `calibrate` to stop, discard their unpublished output, and remove their own scratch before exiting with the received signal. If input is blocked on a pipe, also stop its producer. Use a job-private directory for `--tmp` on a scheduler: SIGKILL cannot be handled and can leave scratch and an unpublished stage behind.
 
 ## Memory budget
 

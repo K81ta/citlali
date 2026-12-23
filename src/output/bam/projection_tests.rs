@@ -2,8 +2,8 @@ use std::fs;
 
 use super::*;
 use crate::fragment_record::{
-    AllBestInvariant, ComponentAssignmentPiece, ComponentConfidence, ComponentMapqEvidence,
-    ComponentRawInterval, EditRun, FragmentRelation, RawInterval, RawObservationKey,
+    AllBestInvariant, BaseEvent, ComponentAssignmentPiece, ComponentConfidence,
+    ComponentMapqEvidence, ComponentRawInterval, FragmentRelation, RawInterval, RawObservationKey,
     RawTemplateRead,
 };
 use crate::fragment_record::{MapqEvidence, SegmentTransitionKind};
@@ -102,10 +102,6 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
             orientation: GenomicOrientation::Forward,
             reference_range: reference_range..reference_pos,
             columns,
-            edit_runs: runs
-                .iter()
-                .map(|&(event, length)| EditRun { event, length })
-                .collect(),
         }
     };
 
@@ -225,6 +221,23 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     assert_eq!(&left.qual[7..12], &[41; 5]);
     assert_eq!(&left.qual[12..14], &[40; 2]);
 
+    // An ambiguous raw base in an aligned column still consumes query and
+    // reference. Tagging compares the raw/reference letters, not a score event.
+    let mut ambiguous = record.clone();
+    ambiguous.r1.sequence[8] = b'N';
+    ambiguous.r2.as_mut().unwrap().sequence[READ_LEN as usize - 1 - 8] = b'N';
+    let rows = project_fragment(&ambiguous, &reference, BamProjection::Raw).unwrap();
+    let left = rows
+        .iter()
+        .filter(|row| row.ref_id == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(left.len(), 2);
+    for row in left {
+        assert_eq!(cigar_string(&row.cigar), "7S2M1I3D2M11S");
+        assert_eq!(row.nm, Some(5));
+        assert_eq!(row.md.as_deref(), Some("1A0^AAA2"));
+    }
+
     // Separate the mates' insertion observations. R1 still has consecutive
     // raw offsets across the deletion, but its immediate left flank is now
     // R2-only. Never skip that atom to assign the deletion to R1.
@@ -252,7 +265,6 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
             None,
         ),
     );
-    segment.edit_runs[3].length += 1;
     interrupted.validate().unwrap();
     let standard = project_fragment(&interrupted, &reference, BamProjection::Raw).unwrap();
     let has_left_deletion = |mate| {

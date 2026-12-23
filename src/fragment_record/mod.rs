@@ -102,19 +102,12 @@ impl RawAtom {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EditRun {
-    pub event: BaseEvent,
-    pub length: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepresentativeSegment {
     pub contig_id: u64,
     pub orientation: GenomicOrientation,
     pub reference_range: Range<u64>,
     pub columns: Vec<(Option<RawAtom>, Option<u64>)>,
-    pub edit_runs: Vec<EditRun>,
 }
 
 #[derive(
@@ -318,7 +311,7 @@ impl FragmentRecord {
                 + vec_bytes(&r.transitions)
                 + r.segments
                     .iter()
-                    .map(|s| vec_bytes(&s.columns) + vec_bytes(&s.edit_runs))
+                    .map(|s| vec_bytes(&s.columns))
                     .sum::<usize>()
         });
         let common = self
@@ -502,6 +495,17 @@ impl FragmentRecord {
             (ReadRole::R2, self.r2.as_ref()),
         ] {
             let Some(read) = read else { continue };
+            if self.annotations.is_empty() {
+                let length = read.sequence.len().min(read.quality.len()) as u64;
+                for interval in &read.template_intervals {
+                    let end = interval.end.min(length);
+                    let start = interval.start.min(end);
+                    let qualities = &read.quality[start as usize..end as usize];
+                    count += end - start;
+                    quality += qualities.iter().map(|q| u64::from(q - 33)).sum::<u64>();
+                }
+                continue;
+            }
             for raw_offset in read
                 .template_intervals
                 .iter()
@@ -528,7 +532,7 @@ mod summary;
 mod validate;
 
 pub use catalog::{AdapterCandidateSummary, EvidenceRole, RunSemanticCatalog, SourceCatalogEntry};
-pub(crate) use confidence::{margin_phred, MIN_CORRESPONDENCE_QUALITY};
+pub(crate) use confidence::{margin_phred, negligible, MIN_CORRESPONDENCE_QUALITY};
 pub use confidence::{MapqEvidence, SearchDiagnostics};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};
 pub(crate) use molecule::JunctionCut;

@@ -13,6 +13,7 @@ Select files with `-e` / `--emit` on `run meth` or on `export` of a methylation 
 | Every CpG in the reference, for tools such as bsseq | `cpg-report` | [`methylation.CpG_report.txt.gz`](#cpg-report) |
 | Covered cytosines in CG, CHG and CHH | `cx-report` | [`methylation.CX_report.txt.gz`](#cx-report) |
 | CpG patterns of single molecules, for wgbstools | `pat` | [`methylation.pat.gz`](#molecular-cpg-patterns) and its index |
+| Final CpG calls by physical fragment length | `fragment-length-methylation` (export only) | [`methylation.fragment-length.tsv`](#cpg-calls-by-fragment-length) |
 
 All files count **molecules**, not reads. They follow the same [counting rules](#counting-rules). No file applies a minimum depth. The [JSON report](reports.md#methylation_details) gives totals for CG, CHG, CHH and unresolved contexts.
 
@@ -90,17 +91,52 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 
 ### Using PAT with wgbstools
 
-Use the same FASTA as for `citlali prepare`. Both tools need the same contigs in the same order. Otherwise the CpG numbers mean different sites. The wgbstools initializer drops contigs whose names it does not support, so check that its CpG dictionary matches before you convert.
+Use the same FASTA for both tools. A reference prepared with the methylation indexes includes `reference/cpg-dictionary.tsv`, with one row per FASTA contig in input order. Its columns are contig name, CpG count and the 1-based ordinal of the first CpG. A contig with no CpGs has count `0` and first ordinal `.`; it occupies no ordinals.
 
-Initializing a reference also makes it the wgbstools default. The commands below still name it explicitly.
+[The wgbstools initializer](https://github.com/nloyfer/wgbs_tools/blob/6f24bed05ea3d5f0a2121a50e1abee2bf35edf9d/src/python/init_genome.py#L111-L161) writes the contig names and counts to `CpG.chrome.size`. Its `--no_sort` retains FASTA order **only among supported names**. For example, if `chr1` contains three CpGs and a scaffold between `chr1` and `chr2` contains one, the first CpG on `chr2` is number 5 in CITLALI but number 4 if wgbstools drops the scaffold.
+
+Compare the dictionaries **before converting PAT**. Set `CITLALI_REF` to the prepared reference directory and `WGBS_REF` to the `references/my_reference` directory printed by wgbstools. Do not sort either table.
 
 ```bash
-wgbstools init_genome my_reference --fasta_path /path/to/reference.fa --no_sort
+wgbstools init_genome my_reference --fasta_path reference.fa --no_sort --no_default
+awk 'NR > 1 {print $1 "\t" $2}' "$CITLALI_REF/reference/cpg-dictionary.tsv" > citlali-cpg-counts.tsv
+head -n "$(wc -l < "$WGBS_REF/CpG.chrome.size")" citlali-cpg-counts.tsv |
+    diff -u "$WGBS_REF/CpG.chrome.size" -
+```
+
+An empty diff means the wgbstools contigs match the start of the CITLALI dictionary in order and CpG count. Extra contigs after that matching prefix do not shift any retained CpG ordinal. For `pat2beta`, those trailing contigs are left out of the beta file; no new CITLALI reference or PAT is needed. This check requires the same FASTA, since counts alone do not prove that CpGs occur at the same positions in different FASTAs.
+
+If the prefix differs, check the omitted contigs and the order before converting. An omitted contig with CpGs before a retained contig shifts later ordinals; deleting its PAT rows does not renumber those later sites. Use a downstream dictionary that retains the full reference, or prepare both tools from the same filtered FASTA and regenerate PAT. If an older prepared reference lacks the TSV, run `prepare` on the same FASTA in a new output directory to obtain it.
+
+```bash
 wgbstools view --genome my_reference methylation.pat.gz
 wgbstools pat2beta --genome my_reference methylation.pat.gz
 ```
 
 See [wgbstools' reference setup](https://github.com/nloyfer/wgbs_tools/blob/master/docs/init_genome_ref_wgbs.md). Its [beta format](https://github.com/nloyfer/wgbs_tools/blob/master/docs/beta_format.md) holds methylated and covered counts per site, not patterns.
+
+## CpG calls by fragment length
+
+Use this optional summary to see how much final CpG evidence comes from short fragments. The ordinary fragment-length histogram describes mapped input fragments before duplicate grouping; this table describes CpG calls that survive counting. Length is the inferred physical fragment length, not either mate's read length or the BAM alignment span.
+
+```bash
+citlali export results/sample/mapping.citlali-fragments -r refs/meth \
+  -e coverage,fragment-length-methylation -o results/sample-length-qc
+```
+
+The same [counting rules](#counting-rules), end settings, and duplicate policy apply to both outputs. Use `-e fragment-length-methylation` to write only the TSV and the usual run reports. Nothing is remapped, and the saved fragment file is unchanged.
+
+The first version uses four fixed physical-length bins: below 100 bp, 100–149 bp, 150–299 bp, and 300 bp or more. A few fixed bins keep the table small and comparable across samples without another option. These are QC boundaries, not biological thresholds. For example, a 150 bp read can pass the far end of a fragment shorter than 150 bp; a different read length changes where that can happen, not how this table groups fragments.
+
+| Column | Meaning |
+| --- | --- |
+| `fragment_length_bin` | `<100`, `100-149`, `150-299`, `>=300` (bp), `unknown_length`, or `partial_call` |
+| `contributing_complete_groups` | Complete groups with at least one methylated or unmethylated CpG call; with `--no-dedup`, each eligible fragment is a group. This column is `.` for `partial_call`. |
+| `methylated_cpg_calls` | Number of final methylated CpG cytosine calls |
+| `unmethylated_cpg_calls` | Number of final unmethylated CpG cytosine calls |
+| `methylated_fraction` | Methylated calls divided by total calls in the row (0 to 1), or `.` if there are none |
+
+`unknown_length` is for complete groups whose representative lacks a physical length. `partial_call` is for surviving partial evidence that is not assigned to a complete group under coordinate grouping; no length or molecule count is inferred for these calls. With `--no-dedup`, each accepted fragment supplies its own calls and is counted by its inferred length if known. Summing both count columns over all rows, including these two, gives the same methylated and unmethylated totals as `coverage`. NoCall contributes to neither total.
 
 ## M-bias
 

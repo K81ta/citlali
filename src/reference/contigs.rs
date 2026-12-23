@@ -15,7 +15,7 @@ const REFERENCE_DOMAIN: &[u8] = b"CITLALI-REF-ID-V1\0";
 
 #[derive(Debug, Clone)]
 pub(super) struct ContigBuildRecord {
-    name: String,
+    pub(super) name: String,
     pub(super) base_offset: u64,
     pub(super) base_length: u64,
     m5: [u8; 16],

@@ -58,6 +58,7 @@ pub(crate) struct RuntimeConfig {
 
 #[derive(Clone, Copy)]
 pub(crate) struct MapperRunContext<'a> {
+    pub scratch_dir: &'a std::path::Path,
     pub interpreter: FragmentInterpreter<'a>,
     pub mode: AnalysisMode,
     pub reference: &'a CanonicalReference,
@@ -331,7 +332,8 @@ fn run_mapper_inner(
                 cancelled.store(true, Ordering::Release);
             }
         };
-        let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+        let mut scratch =
+            crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
         let no_work = channel::never();
         let no_results = channel::never();
         let mut work = &work_rx;
@@ -441,7 +443,8 @@ fn map_input(
             break;
         };
         // Drop scratch before admitting another batch on this thread.
-        let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+        let mut scratch =
+            crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
         for fragment in batch.fragments() {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
@@ -476,7 +479,8 @@ fn producer_loop(
         maximum_admissible_input,
         cancelled.clone(),
     )?;
-    let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+    let mut scratch =
+        crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
     while !cancelled.load(Ordering::Acquire) {
         let Some(batch) = reader.next_batch()? else {
             break;
@@ -567,12 +571,18 @@ impl OrderedDelivery {
         drop(envelope.queued_item.take());
         drop(envelope.queued_bytes.take());
         let ordinal = envelope.record.as_record().global_ordinal;
-        self.reorder.insert(ordinal, envelope);
-        while let Some(envelope) = self.reorder.remove(&self.next_ordinal) {
+        if ordinal != self.next_ordinal {
+            self.reorder.insert(ordinal, envelope);
+            return Ok(());
+        }
+        loop {
             sink(envelope.record).map_err(RuntimeError::Sink)?;
             self.next_ordinal += 1;
+            let Some(next) = self.reorder.remove(&self.next_ordinal) else {
+                return Ok(());
+            };
+            envelope = next;
         }
-        Ok(())
     }
 }
 
@@ -940,6 +950,7 @@ mod tests {
                 SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
             );
             let context = MapperRunContext {
+                scratch_dir: self.dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode: AnalysisMode::Dna,
                 reference: &self.reference,
@@ -991,6 +1002,7 @@ mod tests {
             AnalysisMode::MethPbat,
         ] {
             let context = MapperRunContext {
+                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode,
                 reference: &reference,
@@ -1043,6 +1055,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1225,6 +1238,7 @@ mod tests {
             )
             .unwrap();
             let context = MapperRunContext {
+                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode: AnalysisMode::Dna,
                 reference: &reference,
@@ -1264,6 +1278,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1301,6 +1316,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1350,6 +1366,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1457,6 +1474,7 @@ mod tests {
             (AnalysisMode::MethPbat, true),
         ] {
             let context = MapperRunContext {
+                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
                 mode,
                 reference: &reference,
@@ -1535,6 +1553,53 @@ mod tests {
     }
 
     #[test]
+    fn delayed_heads_drain_in_order_and_release_credits_after_the_sink() {
+        let (template, _) = Pairs::new(b"CCAACACCAACCCC")
+            .run(b"AACACC", b"GGTGTT", 16 << 20)
+            .unwrap();
+        let memory = super::MemoryBudget::new(3).unwrap();
+        let in_flight = super::CapacityGate::new(3, "in flight").unwrap();
+        let queue = super::CapacityGate::new(1, "queued").unwrap();
+        let mut delivery = super::OrderedDelivery::default();
+        let mut emitted = 0;
+        // Reuse the same three credits over successive admission windows.
+        for start in (0..24).step_by(3) {
+            for ordinal in [start + 2, start + 1, start] {
+                let mut record = template.clone();
+                record.global_ordinal = ordinal;
+                let mut account = super::MemoryAccount::new(&memory, 0);
+                account.ensure(1).unwrap();
+                let envelope = super::ResultEnvelope {
+                    record: crate::fragment_record::CapturedFragmentRecord::from_mapper(record),
+                    _record_memory: account,
+                    _in_flight: in_flight.try_acquire(1).unwrap().unwrap(),
+                    queued_bytes: Some(queue.try_acquire(1).unwrap().unwrap()),
+                    queued_item: None,
+                };
+                delivery
+                    .accept(Box::new(envelope), &mut |record| {
+                        assert_eq!(record.as_record().global_ordinal, emitted);
+                        assert_eq!(
+                            memory.snapshot().current_bytes,
+                            (start + 3 - emitted) as usize
+                        );
+                        assert_eq!(
+                            *in_flight.current.lock().unwrap(),
+                            memory.snapshot().current_bytes
+                        );
+                        emitted += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(queue.try_acquire(1).unwrap().is_some());
+                assert_eq!(emitted, if ordinal == start { start + 3 } else { start });
+            }
+            assert_eq!(memory.snapshot().current_bytes, 0);
+            assert!(in_flight.try_acquire(3).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn records_larger_than_the_result_queue_are_delivered_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
@@ -1551,6 +1616,7 @@ mod tests {
         )
         .unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,

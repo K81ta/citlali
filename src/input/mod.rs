@@ -53,24 +53,41 @@ impl fmt::Display for ReadRole {
     }
 }
 
+/// Physical FASTQ inputs; a paired library can use one or two streams.
+#[derive(Clone, Debug)]
+pub enum FastqInput {
+    Single(PathBuf),
+    Paired { r1: PathBuf, r2: PathBuf },
+    Interleaved(PathBuf),
+}
+
+impl FastqInput {
+    pub(crate) fn is_paired(&self) -> bool {
+        !matches!(self, Self::Single(_))
+    }
+
+    pub(crate) fn source(self, id: u64) -> InputSource {
+        InputSource { id, files: self }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InputSource {
     id: u64,
-    r1: PathBuf,
-    r2: Option<PathBuf>,
+    files: FastqInput,
 }
 
 impl InputSource {
-    pub(crate) fn from_paths(id: u64, r1: PathBuf, r2: Option<PathBuf>) -> Self {
-        Self { id, r1, r2 }
-    }
-
     pub fn single(id: u64, r1: impl Into<PathBuf>) -> Self {
-        Self::from_paths(id, r1.into(), None)
+        FastqInput::Single(r1.into()).source(id)
     }
 
     pub fn paired(id: u64, r1: impl Into<PathBuf>, r2: impl Into<PathBuf>) -> Self {
-        Self::from_paths(id, r1.into(), Some(r2.into()))
+        FastqInput::Paired {
+            r1: r1.into(),
+            r2: r2.into(),
+        }
+        .source(id)
     }
 
     pub fn id(&self) -> u64 {
@@ -78,7 +95,7 @@ impl InputSource {
     }
 
     pub(crate) fn has_r2(&self) -> bool {
-        self.r2.is_some()
+        self.files.is_paired()
     }
 }
 
@@ -262,6 +279,7 @@ impl<'a> ReadView<'a> {
 
 #[derive(Debug)]
 pub enum InputError {
+    Cancelled,
     Configuration(String),
     Io {
         source_id: u64,
@@ -289,11 +307,17 @@ pub enum InputError {
         source_id: u64,
         left_role: ReadRole,
         right_role: ReadRole,
-        record: u64,
+        pair: u64,
         left_header_bytes: usize,
         right_header_bytes: usize,
         left_preview: Vec<u8>,
         right_preview: Vec<u8>,
+    },
+    PairRoleMismatch {
+        source_id: u64,
+        pair: u64,
+        expected: ReadRole,
+        declared: ReadRole,
     },
     ManagedBufferLimit {
         requested_bytes: usize,
@@ -310,6 +334,7 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("input cancelled"),
             Self::Configuration(message) => f.write_str(message),
             Self::Io {
                 source_id,
@@ -351,16 +376,25 @@ impl fmt::Display for InputError {
                 source_id,
                 left_role,
                 right_role,
-                record,
+                pair,
                 left_header_bytes,
                 right_header_bytes,
                 left_preview,
                 right_preview,
             } => write!(
                 f,
-                "input source {source_id} record {record}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
+                "input source {source_id} pair {pair}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
                 String::from_utf8_lossy(left_preview),
                 String::from_utf8_lossy(right_preview)
+            ),
+            Self::PairRoleMismatch {
+                source_id,
+                pair,
+                expected,
+                declared,
+            } => write!(
+                f,
+                "input source {source_id} pair {pair}: header declares {declared} but expected {expected}. Check mate order."
             ),
             Self::ManagedBufferLimit { requested_bytes, maximum_bytes } => write!(
                 f,

@@ -2,6 +2,9 @@
 
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
+/// Highest MAPQ. It is reached when no competitor comes closer than this.
+const MAX_MAPQ: u8 = 60;
+
 /// Allowance for competitors that a limited search may have left unexamined,
 /// equal to a tenfold higher error probability. A single substitution then no
 /// longer supports a placement when another copy may have gone unseen.
@@ -10,6 +13,20 @@ const LIMITED_SEARCH_PENALTY: i128 = 10;
 // Convert fixed-point natural-log scores to Phred units.
 pub(crate) fn margin_phred(best: i64, competing: i64) -> i128 {
     ((i128::from(best) - i128::from(competing)) * 4343) / (1000_i128 << 32)
+}
+
+fn allowance(limited: bool) -> i128 {
+    if limited {
+        LIMITED_SEARCH_PENALTY
+    } else {
+        0
+    }
+}
+
+/// Whether a competitor is so far behind, in Phred units, that its exact
+/// score no longer changes the MAPQ.
+pub(crate) fn negligible(margin: i128, limited: bool) -> bool {
+    margin - allowance(limited) >= i128::from(MAX_MAPQ)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -29,11 +46,7 @@ impl SearchDiagnostics {
     }
 
     fn allowance(&self) -> i128 {
-        if self.limited() {
-            LIMITED_SEARCH_PENALTY
-        } else {
-            0
-        }
+        allowance(self.limited())
     }
 
     /// Whether a competitor is far enough behind, in Phred units, to accept
@@ -95,6 +108,12 @@ impl MapqEvidence {
         }
     }
 
+    /// Include the score of a competitor that was seen but not solved.
+    pub(crate) fn bound_competitor(&mut self, score: i64) {
+        self.best_competitor_score = self.best_competitor_score.max(Some(score));
+        self.competitor_absent_censored = false;
+    }
+
     /// Convert a retained score margin into a conservative estimate, without
     /// claiming empirical calibration or an exhaustive search.
     pub(crate) fn mapq(self, search: SearchDiagnostics, tied: bool) -> u8 {
@@ -110,7 +129,7 @@ impl MapqEvidence {
         } else if self.competitor_absent_censored {
             (margin, if search.limited() { 20 } else { 30 })
         } else {
-            (margin - search.allowance(), 60)
+            (margin - search.allowance(), i128::from(MAX_MAPQ))
         };
         margin.clamp(1, support.min(cap)) as u8
     }
@@ -166,6 +185,25 @@ mod tests {
         for (search, accepted) in [(search, 20), (repeat_search, 30)] {
             assert!(!search.sufficient(accepted - 1));
             assert!(search.sufficient(accepted));
+        }
+        for (margin, unlimited, limited) in [
+            (59, false, false),
+            (60, true, false),
+            (69, true, false),
+            (70, true, true),
+        ] {
+            assert_eq!(negligible(margin, false), unlimited);
+            assert_eq!(negligible(margin, true), limited);
+        }
+    }
+
+    #[test]
+    fn the_better_of_a_solved_and_an_unsolved_competitor_counts() {
+        for (solved, unsolved, best) in [(None, 5, 5), (Some(3), 5, 5), (Some(7), 5, 7)] {
+            let mut evidence = MapqEvidence::new(100, solved);
+            evidence.bound_competitor(unsolved);
+            assert_eq!(evidence.best_competitor_score, Some(best));
+            assert!(!evidence.competitor_absent_censored);
         }
     }
 }

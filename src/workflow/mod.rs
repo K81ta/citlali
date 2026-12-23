@@ -78,6 +78,9 @@ fn coverage_config(
     coverage.merged_coverage_path = products
         .contains(OutputKind::MergedCoverage)
         .then(|| config.root.join("methylation.merged_CpG.cov.gz"));
+    coverage.fragment_length_methylation_path = products
+        .contains(OutputKind::FragmentLengthMethylation)
+        .then(|| config.root.join("methylation.fragment-length.tsv"));
     coverage.mbias_report = config.outputs.mbias_report;
     coverage.compression_level = config.compression_level;
     coverage.output_threads = config.output_threads.max(1);
@@ -97,6 +100,7 @@ impl DownstreamConsumers<'_> {
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
     ) -> Result<(), String> {
+        crate::runtime::cancel::check()?;
         if record.state == crate::fragment_record::MappingState::Mapped
             && let Some(bp) = record.physical.fragment_length
         {
@@ -536,8 +540,12 @@ fn export_inner(
         &memory,
         spill_tracker,
     )?;
-    while let Some((record, derivability)) = reader.next_record_with_molecule_key()? {
-        downstream.push(&record, derivability)?;
+    let rekey = config
+        .outputs
+        .grouping_override
+        .filter(|&policy| policy != catalog.sources()[0].molecule_grouping);
+    while let Some((record, key)) = reader.next_record_with_molecule_key(rekey)? {
+        downstream.push(&record, key)?;
     }
     let summary = reader.into_summary().expect("verified end of artifact");
     finalize(

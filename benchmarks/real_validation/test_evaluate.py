@@ -982,9 +982,15 @@ class Manifest(unittest.TestCase):
         self.assertTrue(all(' --non_directional --icpc ' in step for step in bismark))
         self.assertIn('unsorted', commands['note'])
         self.assertTrue(commands['bismark_evaluate_sam'].startswith('nondir={out}/pair/pair_pe.bam 1='))
-        align, pileup = commands['biscuit']
+        align, proper, include_improper, bed, merged, inc_bed, inc_merged = commands['biscuit']
         self.assertIn(' -b 0 {fasta} {r1} {r2} ', align)
-        self.assertNotIn(' -p ', pileup)
+        self.assertIn(' -Y ', align)
+        self.assertNotIn(' -p ', proper)
+        self.assertIn(' -p ', include_improper)
+        self.assertEqual(proper, include_improper.replace(' -p ', ' ').replace('calls.include-improper.vcf', 'calls.vcf'))
+        self.assertEqual(bed, inc_bed.replace('.include-improper', ''))
+        self.assertEqual(merged, inc_merged.replace('.include-improper', ''))
+        self.assertIn(' -l 1 ', self.manifest['commands']['scbs_map']['step'])
         self.assertNotIn('swap=', commands['biscuit_evaluate_sam'])
 
     def test_preprocessing_and_environment_notes(self):

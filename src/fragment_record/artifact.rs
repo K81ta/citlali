@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 use super::summary::MappingTally;
 use crate::fragment_record::{
     AllBestInvariant, CapturedFragmentRecord, ComponentConfidence, FragmentRecord, MappingState,
-    MappingSummary, MapqEvidence, MoleculeKeyDerivability, ObservationAnnotation,
-    PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment, RunSemanticCatalog,
-    SearchDiagnostics,
+    MappingSummary, MapqEvidence, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+    ObservationAnnotation, PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment,
+    RunSemanticCatalog, SearchDiagnostics,
 };
 use crate::input::FragmentId;
 use crate::reference::CanonicalReference;
@@ -58,7 +58,7 @@ fn grow_buffer(
 
 pub const EXTENSION: &str = "citlali-fragments";
 /// Increase this whenever the layout below changes. Older files are refused.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -761,12 +761,13 @@ impl ArtifactReader {
     }
     pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
         Ok(self
-            .next_record_with_molecule_key()?
+            .next_record_with_molecule_key(None)?
             .map(|(record, _)| record))
     }
 
     pub(crate) fn next_record_with_molecule_key(
         &mut self,
+        rekey: Option<MoleculeGroupingPolicy>,
     ) -> Result<Option<(AdmittedFragmentRecord, MoleculeKeyDerivability)>> {
         if self.summary.is_some() {
             return Ok(None);
@@ -899,7 +900,10 @@ impl ArtifactReader {
         if self.block_remaining == 0 && self.cursor != self.block.len() {
             return Err(err("artifact block has trailing bytes"));
         }
-        let derivability = self.tally.push(&record, &self.metadata.catalog)?;
+        // Verify the saved tally under the original policy. If export changes it,
+        // derive the output key while the per-record scratch credit is still held.
+        let key = self.tally.push(&record, &self.metadata.catalog)?;
+        let key = rekey.map_or(key, |policy| record.molecule_key(policy));
         drop(
             credit
                 .split_off_bytes(record_bytes - owned_bytes)
@@ -910,7 +914,7 @@ impl ArtifactReader {
                 record,
                 _memory: credit,
             },
-            derivability,
+            key,
         )))
     }
 }
@@ -919,11 +923,11 @@ impl ArtifactReader {
 mod tests {
     use super::*;
     use crate::fragment_record::{
-        AnalysisMode, BaseEvent, ChemistryComparison, ComponentAssignment,
-        ComponentAssignmentPiece, ComponentMapqEvidence, ComponentRawInterval, EditRun,
-        EvidenceRole, FragmentEndIntervals, FragmentRelation, GenomicOrientation,
-        MoleculeGroupingPolicy, RawAtom, RawInterval, RawObservationKey, RawReferenceInvariant,
-        RepresentativeSegment, SamePhysicalInvariant, SourceCatalogEntry,
+        AnalysisMode, ChemistryComparison, ComponentAssignment, ComponentAssignmentPiece,
+        ComponentMapqEvidence, ComponentRawInterval, EvidenceRole, FragmentEndIntervals,
+        FragmentRelation, GenomicOrientation, MoleculeGroupingPolicy, RawAtom, RawInterval,
+        RawObservationKey, RawReferenceInvariant, RepresentativeSegment, SamePhysicalInvariant,
+        SourceCatalogEntry,
     };
     use crate::input::ReadRole;
 
@@ -1029,10 +1033,6 @@ mod tests {
                     }),
                     Some(0),
                 )],
-                edit_runs: vec![EditRun {
-                    event: BaseEvent::Exact,
-                    length: 1,
-                }],
             }],
             transitions: Vec::new(),
         });
@@ -1287,7 +1287,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let header = postcard::to_allocvec(&(FORMAT_VERSION - 1)).unwrap();
+        // Version 3 carried redundant representative edit runs.
+        let header = postcard::to_allocvec(&3_u32).unwrap();
         let mut bytes = MAGIC.to_vec();
         bytes.extend((header.len() as u32).to_le_bytes());
         bytes.extend(header);
@@ -1296,7 +1297,9 @@ mod tests {
         let error = ArtifactReader::open(&path, &reference, &memory)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("map the FASTQs again"));
+        let error = error.to_string();
+        assert!(error.contains("uses format 3, but this CITLALI reads format 4"));
+        assert!(error.contains("map the FASTQs again"));
     }
 
     #[test]
@@ -1420,8 +1423,11 @@ mod tests {
         malformed.all_best.as_mut().unwrap().raw_reference[1].reference_coordinate = Some(1);
         reject(&malformed, "reciprocal");
         malformed = valid.clone();
-        malformed.representative.as_mut().unwrap().segments[0].edit_runs[0].length = 2;
-        reject(&malformed, "edit runs");
+        malformed.representative.as_mut().unwrap().segments[0].columns[0] = (None, None);
+        reject(&malformed, "empty representative column");
+        malformed = valid.clone();
+        malformed.representative.as_mut().unwrap().segments[0].columns[0].1 = Some(u64::MAX);
+        reject(&malformed, "outside segment range");
     }
 
     #[test]

@@ -8,13 +8,13 @@ const el=id=>document.getElementById(id);
 const template=(dst,src)=>{el(dst).replaceChildren(el(src).content.cloneNode(true));};
 const td=(tr,value)=>{const c=document.createElement('td');c.textContent=value;tr.appendChild(c);};
 function details(){
-  const p=el('a').value, mate=el('mate').value, end=el('end').value;
+  const p=el('a').value, mate=el('mate').value, end=el('end').value, context=Number(el('context').value);
   const estimate=(n,d,scale=100)=>d>0?(n/d*scale).toFixed(2):'';
   const dest=el('cycle-rows');dest.replaceChildren();
   const rows=JSON.parse(el('cycles-'+p).textContent).filter(c=>c[0]===mate&&c[1]===end).sort((a,b)=>a[2]-b[2]);
   for(const c of rows){const tr=document.createElement('tr');
-    const [,,bp,m,u,compared,mis,eligible,clip,n,a,cy,g,t,other,q]=c;
-    for(const v of [bp,m,u,estimate(m,m+u),mis+' / '+compared,estimate(mis,compared),clip+' / '+eligible,estimate(clip,eligible),n,[a,cy,g,t,other].join(' / '),estimate(q,n,1)])td(tr,v);
+    const [,,bp,counts,compared,mis,eligible,clip,n,bases,q]=c, [m,u]=counts[context];
+    for(const v of [bp,m,u,m+u,estimate(m,m+u),mis+' / '+compared,estimate(mis,compared),clip+' / '+eligible,estimate(clip,eligible),n,bases.join(' / '),estimate(q,n,1)])td(tr,v);
     dest.appendChild(tr);}
   template('physical','physical-'+p);
 }
@@ -24,7 +24,7 @@ function plots(){
   if(second!=='')template('chart-b','plot-'+second);
   details();
 }
-el('a').addEventListener('change',plots);el('b').addEventListener('change',plots);el('end').addEventListener('change',details);el('mate').addEventListener('change',details);
+el('a').addEventListener('change',plots);el('b').addEventListener('change',plots);el('end').addEventListener('change',details);el('mate').addEventListener('change',details);el('context').addEventListener('change',details);
 el('save').addEventListener('click',()=>{const node=el('chart-a').querySelector('svg');const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(node)],{type:'image/svg+xml'}));const a=document.createElement('a');a.href=url;a.download='calibrate-diagnostic-P'+el('a').value+'.svg';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);});
 el('filter').addEventListener('input',()=>{const q=el('filter').value.toLowerCase().trim();for(const row of el('settings').tBodies[0].rows)row.hidden=!row.textContent.toLowerCase().includes(q);});
 function comparisons(){const id=el('to-id').value;for(const row of el('diffs').tBodies[0].rows)row.hidden=id!==''&&row.cells[1].textContent!=='C'+id;}

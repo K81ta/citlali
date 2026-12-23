@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::num::NonZeroU64;
@@ -205,7 +206,7 @@ impl MergedCoverageWriter<'_> {
         let Some((contig, start, [methylated, unmethylated])) = self.pending.take() else {
             return Ok(());
         };
-        let Some(depth) = NonZeroU64::new(methylated + unmethylated) else {
+        let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
             return Ok(());
         };
         let contig = self
@@ -213,11 +214,10 @@ impl MergedCoverageWriter<'_> {
             .contig_by_internal_id(contig)
             .map_err(|error| error.to_string())?;
         self.table.write_row(format_args!(
-            "{}\t{}\t{}\t{}\t{methylated}\t{unmethylated}",
+            "{}\t{}\t{}\t{percent}\t{methylated}\t{unmethylated}",
             contig.name,
             start + 1,
-            start + 2,
-            percent_text(methylated, depth)
+            start + 2
         ))
     }
 
@@ -371,8 +371,7 @@ impl<'a> CoverageWriter<'a> {
         if let Some(merged) = &mut self.merged_coverage {
             merged.write_site(key, methylated, unmethylated)?;
         }
-        let denominator = methylated + unmethylated;
-        let Some(denominator) = NonZeroU64::new(denominator) else {
+        let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
             return Ok(());
         };
         self.records_written += 1;
@@ -385,7 +384,6 @@ impl<'a> CoverageWriter<'a> {
             .map_err(|error| error.to_string())?;
         // Evidence construction bounds the coordinate to this contig.
         let coordinate = key.reference_coordinate + 1;
-        let percent = percent_text(methylated, denominator);
         coverage.write_row(format_args!(
             "{}\t{}\t{}\t{}\t{}\t{}",
             contig.name, coordinate, coordinate, percent, methylated, unmethylated
@@ -393,10 +391,26 @@ impl<'a> CoverageWriter<'a> {
     }
 }
 
-fn percent_text(methylated: u64, denominator: NonZeroU64) -> String {
-    let denominator = u128::from(denominator.get());
-    let scaled = (u128::from(methylated) * 100_000_000 + denominator / 2) / denominator;
-    format!("{}.{:06}", scaled / 1_000_000, scaled % 1_000_000)
+struct CoveragePercent {
+    methylated: u64,
+    depth: NonZeroU64,
+}
+
+impl CoveragePercent {
+    fn new(methylated: u64, unmethylated: u64) -> Option<Self> {
+        Some(Self {
+            methylated,
+            depth: NonZeroU64::new(methylated + unmethylated)?,
+        })
+    }
+}
+
+impl fmt::Display for CoveragePercent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let depth = u128::from(self.depth.get());
+        let scaled = (u128::from(self.methylated) * 100_000_000 + depth / 2) / depth;
+        write!(f, "{}.{:06}", scaled / 1_000_000, scaled % 1_000_000)
+    }
 }
 
 pub(super) fn io_error(
@@ -414,6 +428,23 @@ pub(super) fn io_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_percentage_skips_empty_sites_and_rounds_half_up() {
+        assert!(CoveragePercent::new(0, 0).is_none());
+        for (methylated, unmethylated, expected) in [
+            (0, 1, "0.000000"),
+            (1, 0, "100.000000"),
+            (2, 1, "66.666667"),
+            (1, 200_000_000, "0.000000"),
+            (1, 199_999_999, "0.000001"),
+            (199_999_999, 1, "100.000000"),
+            (u64::MAX / 2, u64::MAX / 2 + 1, "50.000000"),
+        ] {
+            let percent = CoveragePercent::new(methylated, unmethylated).unwrap();
+            assert_eq!(percent.to_string(), expected);
+        }
+    }
 
     #[test]
     fn multithreaded_table_writer_drops_cleanly_and_removes_partial_file() {

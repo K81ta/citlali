@@ -32,6 +32,10 @@ python3 -m unittest discover -s benchmarks/real_validation -v
 
 GSE76261 is not a PBAT-only library. In the first 20,000 raw pairs, 60.0% (SRR3088017) and 61.8% (SRR3088015) have the PBAT orientation and the rest the directional one. The calibration confirms it for SRR3088015 on 500,000 pairs and full GRCm38.p3: 63.0% PBAT-like raw pairs, 62.8% of the CITLALI placements at MAPQ 20 or more and 65.4% of the Bismark unique pairs, against 99.7% of the raw pairs in the control SRR19268564. Every tool therefore runs non-directionally on it; `non_directional_commands` in the manifest gives the commands.
 
+For GSE76261, use one non-directional BISCUIT alignment (`align -Y -b 0`) and one duplicate-marked BAM. Score placements from that BAM **once**. This comparison varies only the proper-pair filter; neither pileup nor the placement evaluator includes secondary split records. Run pileup twice: keep the usual proper-pair filter for one result and add `-p` to include non-proper pairs for the other. The manifest gives both commands; do not pool their CpG counts. Keep the same end filters, quality thresholds, and duplicate handling within this pair. The commands show the matched arm (no end exclusion). For the documented BISCUIT caller, omit `-5 0 -3 0` from **both** commands to use its default three-base end filters. The manifest converts each VCF separately with the same `vcf2bed` and `mergecg` commands.
+
+For the optional scBS-map comparison, both mates have already been clipped. The [pinned script](https://github.com/wupengomics/scBS-map/blob/4aab67be46dc9a6228c376f4a140467e9f7d636b/scBS-map.pl#L105-L149) takes a **one-based start**, so pass `-l 1`, not `-l 0`. The latter removes nine additional bases. Even with `-l 1`, the tool discards reads shorter than 35 bases. Count these per mate in the FASTQ supplied to scBS-map (e.g. `gzip -dc "$mate" | awk 'NR%4==2 {n++; if(length($0)<35) s++} END {print s+0, n+0}'`); retain them in the original input denominator, not as placement errors. On known 34/35/44/45-base inputs, `-l 1` retained lengths 35/44/45; `-l 0` retained only 35/36.
+
 GSE248696 is not a random-priming replicate; the manifest gives the reason.
 
 The two short DNA panels answer different questions. The cfDNA reads are long, so they do not test the search with 25–50 nt reads, but their inserts are short. Median insert sizes, from 500,000 raw pairs per run on full GRCh38:
@@ -171,6 +175,53 @@ In the documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `
 The other tools read Trim Galore output with the matched clips, without `--no_poly_g`, and with `--trim-n` for EM-seq.
 
 Poly-G trimming is a separate on/off comparison within the matched arm. In the documented arm of GSE203292, give Trim Galore `--poly_g` explicitly, because its automatic detection depends on the sample size. On SRR19268564 it stayed off with 20,000 pairs and turned on with 500,000 (320 reads detected). There the output is byte-identical to that of `--poly_g`: both drop 20,258 pairs, against 1,506 with `--no_poly_g`.
+
+## Which placements contribute the final CpG calls?
+
+For the PBAT split comparison, first generate an ordinary diagnostic run with the same input,
+reference and trimming as the corresponding CITLALI arm. Use the developer-only
+`citlali-bench-diag`, without injected loci or enlarged search limits. Then run:
+
+```sh
+python3 benchmarks/placement_bench/split_calls.py "$DIAGNOSTIC_RUN" --sites split-call-sites.tsv
+```
+
+This joins the final molecular CpG journal to the representative fragment's stage trace
+by global ordinal, not by read name. It does not count BAM pieces, raw mate
+observations, no-calls or duplicate reads. Calls are emitted after overlap resolution,
+quality/confidence filtering, molecule grouping and final site suppression.
+The representative is a placement label, not a proof of which source supplied the
+base or of biological chimerism.
+
+- **Single source:** the representative has one placement segment.
+- **Observed split:** the representative has a split within the sequenced evidence.
+- **Unobserved transition:** the representative has multiple segments but only
+  transitions across unsequenced sequence. This is kept separate from an observed split.
+- **Unclassified:** the journal cannot assign the call to a single owner (e.g. a
+  collapsed partial), or the trace does not describe a supported placement.
+
+The TSV gives M/U at the same strand-specific reference-base positions as
+`methylation.cov.gz`, converted to zero-based coordinates. The script checks that the
+sum of these four categories matches the two standard counts at **every** position before
+writing the table. At a shared position both single-source and observed-split
+placements contribute calls; at a split-only position **all** calls are from observed
+splits. Positions with no shared comparison and an unobserved or unclassified
+contribution are kept in `other`. Counts use all covered positions (depth at least
+one), and shared-site agreement is an unweighted mean absolute difference in
+methylated fractions. With no shared sites that difference is undefined.
+
+This command does not score truth. For synthetic molecule correctness, use the
+[#69 placement scorer](../README.md#placement-benchmark) with the truth and FASTQs
+from the same generated panel, seed and run. Real-library agreement is not
+truth, and split-only sites in a single run do not measure the gain caused by
+split search. That requires matched split-search-on/off arms with the same
+mapper revision and settings. This command does not run either arm or perform
+the final held-out evaluation.
+
+The journal and stage trace are streamed, and the site counts use a temporary
+SQLite database. The diagnostic mapper still retains its full trace in memory;
+use the command on appropriately sized runs, not as a replacement for the
+standard production workflow.
 
 ## Reports
 

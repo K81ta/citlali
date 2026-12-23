@@ -31,7 +31,6 @@ plain!(
     u64,
     usize,
     RawInterval,
-    EditRun,
     ObservationAnnotation,
     RawReferenceInvariant,
     SegmentTransitionKind,
@@ -180,7 +179,7 @@ macro_rules! layout {
 
 layout!(ReadLayout { sequence: Seq<u8>, quality: Seq<u8>, template_intervals: Seq<RawInterval> } => sequence, quality, template_intervals);
 layout!(SegmentLayout { contig_id: u64, orientation: GenomicOrientation, reference_range: std::ops::Range<u64>,
-    columns: super::compact::RowCount<(Option<RawAtom>, Option<u64>)>, edit_runs: Seq<EditRun> } => columns, edit_runs);
+    columns: super::compact::RowCount<(Option<RawAtom>, Option<u64>)> } => columns);
 layout!(RepresentativeLayout { relation: FragmentRelation, objective_score: i64, query_only_insertions: Seq<RawAtom>, segments: Seq<SegmentLayout, RepresentativeSegment>,
     transitions: Seq<SegmentTransitionKind> } => query_only_insertions, segments, transitions);
 layout!(CommonLayout {

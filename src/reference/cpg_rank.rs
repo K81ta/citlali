@@ -1,6 +1,6 @@
 //! Optional reference-side CpG ordinal checkpoints, shared by all PAT runs.
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -43,6 +43,8 @@ impl CpgScan {
 
 pub(super) struct RankWriter {
     out: DigestFile,
+    dictionary: BufWriter<File>,
+    previous_total: u64,
     scan: CpgScan,
 }
 
@@ -50,8 +52,13 @@ impl RankWriter {
     pub(super) fn create(root: &Path) -> Result<Self> {
         let mut out = DigestFile::create(&root.join(CPG_RANK_PATH))?;
         out.write_all(MAGIC)?;
+        let mut dictionary =
+            BufWriter::new(File::create_new(root.join("reference/cpg-dictionary.tsv"))?);
+        writeln!(dictionary, "contig\tcpg_count\tfirst_cpg")?;
         Ok(Self {
             out,
+            dictionary,
+            previous_total: 0,
             scan: CpgScan::default(),
         })
     }
@@ -69,7 +76,25 @@ impl RankWriter {
         Ok(())
     }
 
+    pub(super) fn finish_contig(&mut self, name: &str) -> Result<()> {
+        let total = self.scan.total();
+        let count = total - self.previous_total;
+        if count == 0 {
+            writeln!(self.dictionary, "{name}\t0\t.")?;
+        } else {
+            writeln!(
+                self.dictionary,
+                "{name}\t{count}\t{}",
+                self.previous_total + 1
+            )?;
+        }
+        self.previous_total = total;
+        Ok(())
+    }
+
     pub(super) fn finish(mut self, reference_digest: &[u8; 32]) -> Result<FileComponent> {
+        self.dictionary.flush()?;
+        self.dictionary.get_ref().sync_all()?;
         self.out.write_all(&self.scan.total().to_le_bytes())?;
         self.out.write_all(reference_digest)?;
         let (bytes, digest) = self.out.finish()?;

@@ -3,7 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noodles_sam::alignment::record::Flags;
-use sha2::{Digest, Sha256};
 
 use crate::fragment_record::{FragmentRecord, RunSemanticCatalog, SourceCatalogEntry};
 use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
@@ -79,7 +78,7 @@ impl<'a> BamConsumer<'a> {
         record: &FragmentRecord,
     ) -> Result<(), BamOutputError> {
         let projected = self.project(record)?;
-        self.push_projected(projected, false, BamDuplicateState::Unresolved, None)
+        self.push_projected(projected, false, BamDuplicateState::Unresolved)
     }
 
     pub(crate) fn push_projected(
@@ -87,20 +86,12 @@ impl<'a> BamConsumer<'a> {
         projected: Vec<BamProjectedRecord>,
         duplicate: bool,
         state: BamDuplicateState,
-        key: Option<&[u8]>,
     ) -> Result<(), BamOutputError> {
-        let molecular_observation = key.map(|bytes| {
-            let mut digest = Sha256::new();
-            digest.update(b"citlali-record-molecule-key");
-            digest.update(bytes);
-            <[u8; 32]>::from(digest.finalize())
-        });
         for mut projected in projected {
             if duplicate {
                 projected.record.flag |= Flags::DUPLICATE.bits();
             }
             projected.duplicate_state = state;
-            projected.molecular_observation = molecular_observation;
             let record = &projected.record;
             if record.mapped() {
                 let start = i64::from(record.pos);

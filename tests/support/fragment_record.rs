@@ -1,4 +1,3 @@
-use citlali::fragment_record::BaseEvent;
 use citlali::fragment_record::*;
 use citlali::fragment_record::{GenomicOrientation, MappingState};
 use citlali::input::ReadRole;
@@ -50,10 +49,6 @@ pub fn record(
         orientation: GenomicOrientation::Forward,
         reference_range: 0..12,
         columns,
-        edit_runs: vec![EditRun {
-            event: BaseEvent::Exact,
-            length: 12,
-        }],
     };
     let evidence = mapq_evidence(if tie { 0 } else { 60 });
     let mut record = FragmentRecord {
@@ -111,24 +106,6 @@ pub fn record(
         let segment = &mut record.representative.as_mut().unwrap().segments[0];
         segment.columns[5].1 = None;
         segment.columns.insert(6, (None, Some(5)));
-        segment.edit_runs = vec![
-            EditRun {
-                event: BaseEvent::Exact,
-                length: 5,
-            },
-            EditRun {
-                event: BaseEvent::Insertion,
-                length: 1,
-            },
-            EditRun {
-                event: BaseEvent::Deletion,
-                length: 1,
-            },
-            EditRun {
-                event: BaseEvent::Exact,
-                length: 6,
-            },
-        ];
         let common = record.all_best.as_mut().unwrap();
         common.raw_reference[5].reference_coordinate = None;
     }

@@ -1,0 +1,578 @@
+use super::*;
+use crate::fragment::{AdapterProfile, FragmentInterpreter};
+use crate::input::{InputReader, InputSource};
+use crate::mapper::mapq::{margin_phred, negligible};
+use crate::mapper::policy::ProductionMappingPolicy;
+use std::cell::Cell;
+
+thread_local! {
+    pub(super) static DISABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Random(u64);
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = (self.0)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % n
+    }
+    fn bases(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| b"ACGT"[self.below(4)]).collect()
+    }
+}
+
+/// All paths through two tiny mates. `through` and `ending` keep the best
+/// score of the paths that use each line, and of those that end on it, and
+/// `rows` that of the paths that use a line at an observation.
+struct Paths<'a> {
+    halves: &'a [Half<'a>; 2],
+    joins: &'a [Join],
+    through: Vec<Score>,
+    ending: Vec<Score>,
+    rows: [Vec<Score>; 2],
+}
+impl Paths<'_> {
+    fn extend(
+        &mut self,
+        mate: usize,
+        line: usize,
+        q: usize,
+        score: Score,
+        used: &mut Vec<[usize; 3]>,
+    ) {
+        let half = &self.halves[mate];
+        let n = half.length;
+        let score = score + half.emissions[q * half.lines + line];
+        let clipped = score - half.clip(n - 1 - q);
+        let base = mate * self.halves[0].lines;
+        used.push([mate, q, line]);
+        let unread = if mate == 0 { half.clip } else { 0 };
+        let total = clipped - unread;
+        self.ending[base + line] = self.ending[base + line].max(total);
+        for &[mate, q, line] in used.iter() {
+            let lines = self.halves[0].lines;
+            let through = &mut self.through[mate * lines + line];
+            *through = (*through).max(total);
+            let cell = &mut self.rows[mate][q * lines + line];
+            *cell = (*cell).max(total);
+        }
+        if q + 1 < n {
+            self.extend(mate, line, q + 1, score, used);
+        }
+        for next in q + 1..n {
+            for step in half.steps.iter().filter(|s| s.from == line) {
+                if q + step.advance == next {
+                    self.extend(mate, step.to, next, score - step.cost, used);
+                }
+            }
+            let gain = (half.periods.iter())
+                .filter(|p| next > q + 2 * p.length)
+                .map(|p| {
+                    let (start, end) = (half.first + q + 1 + p.length, half.first + next);
+                    narrow(p.prefix[end] - p.prefix[start] - p.open)
+                })
+                .fold(0, Score::max);
+            for other in 0..half.lines {
+                self.extend(mate, other, next, score + gain - half.restart, used);
+            }
+        }
+        if mate == 0 {
+            let right = &self.halves[1];
+            for next in 0..right.length {
+                for other in 0..right.lines {
+                    let joined = self.joins.iter().any(|j| {
+                        j.lines == [line, other] && q as i128 <= (n + next) as i128 + j.offset
+                    });
+                    let restart = if joined { 0 } else { half.restart };
+                    let start = clipped - restart - right.clip(next);
+                    self.extend(1, other, next, start, used);
+                }
+            }
+        }
+        used.pop();
+    }
+}
+
+#[test]
+fn line_values_match_the_best_of_all_paths() {
+    let mut random = Random(88);
+    let (lines, n) = (2, 4);
+    for round in 0..80 {
+        let unit = 1_i64 << SHIFT;
+        let mut prefix = vec![0; 2];
+        for _ in 1..2 * n {
+            prefix.push(prefix.last().unwrap() + unit * (6 - random.below(8) as i64));
+        }
+        let periods = [periodic::Period {
+            length: 1,
+            prefix,
+            open: unit * random.below(4) as i64,
+        }];
+        let clip = 1 + random.below(5) as Score;
+        let restart = 1 + random.below(9) as Score;
+        let halves = [0, n].map(|first| Half {
+            lines,
+            length: n,
+            first,
+            emissions: (0..lines * n)
+                .map(|_| 4 - random.below(12) as Score)
+                .collect(),
+            steps: [(0, 1, 1), (1, 0, 2)]
+                .map(|(to, from, advance)| Step {
+                    to,
+                    from,
+                    advance,
+                    cost: 2 + random.below(4) as Score,
+                })
+                .into(),
+            clip,
+            restart,
+            periods: &periods,
+        });
+        // Mates that overlap, touch, or leave a gap.
+        let joins: Vec<_> = (0..round % 3)
+            .map(|line| Join {
+                lines: [line, random.below(lines)],
+                offset: 1 - random.below(8) as i128,
+            })
+            .collect();
+        let mut paths = Paths {
+            halves: &halves,
+            joins: &joins,
+            through: vec![OUTSIDE; 2 * lines],
+            ending: vec![OUTSIDE; 2 * lines],
+            rows: [(); 2].map(|_| vec![OUTSIDE; n * lines]),
+        };
+        for (mate, half) in halves.iter().enumerate() {
+            for (q, line) in (0..n).flat_map(|q| (0..lines).map(move |line| (q, line))) {
+                let unread = if mate == 1 { clip } else { 0 };
+                paths.extend(mate, line, q, -half.clip(q) - unread, &mut Vec::new());
+            }
+        }
+        let wide = |scores: Vec<Score>| -> Vec<_> {
+            scores.into_iter().map(|s| i64::from(s) << SHIFT).collect()
+        };
+        let (through, ending) = (wide(paths.through), wide(paths.ending));
+        // The rows of the estimate run from the last observation backward.
+        let backward =
+            |rows: Vec<Score>| -> Vec<_> { rows.rchunks(lines).flatten().copied().collect() };
+        let rows = paths.rows.map(backward);
+        let estimate = Estimate::new(halves, joins);
+        let actual = super::through(&estimate.halves, &estimate.forward, &estimate.joins);
+        assert_eq!(actual.lines, through);
+        assert_eq!(actual.rows, rows);
+        assert_eq!(estimate.ending, ending);
+    }
+}
+
+#[test]
+fn rounding_never_underrates_a_path() {
+    let unit = 1 << SHIFT;
+    for score in [-3 * unit, -unit - 1, -1, 0, 1, unit - 1, unit, 5 * unit + 1] {
+        assert!(i64::from(reward(score)) << SHIFT >= score);
+        assert!(i64::from(narrow(score)) << SHIFT <= score);
+    }
+}
+
+struct Case {
+    mode: AnalysisMode,
+    reads: Vec<Vec<u8>>,
+}
+
+fn reverse_complement(bases: &[u8]) -> Vec<u8> {
+    let complement = |b: &u8| b"TGCA"[b"ACGT".iter().position(|x| x == b).unwrap()];
+    bases.iter().rev().map(complement).collect()
+}
+
+/// Mutate each base with a probability of one in `rate`.
+fn mutate(random: &mut Random, bases: &[u8], rate: usize) -> Vec<u8> {
+    let mut out = bases.to_vec();
+    for b in &mut out {
+        if random.below(rate) == 0 {
+            *b = b"ACGT"[random.below(4)];
+        }
+    }
+    out
+}
+
+/// Insert or delete up to three bases at two places close to each other.
+fn add_nearby_indels(random: &mut Random, bases: &mut Vec<u8>) {
+    let mut at = 10 + random.below(bases.len() - 45);
+    for _ in 0..2 {
+        let length = 1 + random.below(3);
+        if random.below(2) == 0 {
+            bases.drain(at..at + length);
+        } else {
+            let insert = random.bases(length);
+            bases.splice(at..at, insert);
+        }
+        at += 4 + random.below(20);
+    }
+}
+
+/// Give `check` a mapper of each case for any memory budget.
+fn each_case(
+    reference: &[u8],
+    cases: Vec<Case>,
+    mut check: impl for<'a> FnMut(usize, &dyn Fn(&MemoryBudget) -> Mapper<'a>),
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let fasta = temp.path().join("reference.fa");
+    let artifact = temp.path().join("reference");
+    std::fs::write(&fasta, [b">c\n", reference, b"\n"].concat()).unwrap();
+    crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    let indexes = crate::search::SearchSpace::ALL
+        .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap());
+    let discovery = MemoryBudget::new(256 << 20).unwrap();
+    for (index, Case { mode, reads }) in cases.into_iter().enumerate() {
+        let paths: Vec<_> = (reads.iter().enumerate())
+            .map(|(i, bases)| {
+                let path = temp.path().join(format!("r{i}.fq"));
+                let quality = vec![b'I'; bases.len()];
+                let record = [b"@r\n", bases.as_slice(), b"\n+\n", &quality, b"\n"].concat();
+                std::fs::write(&path, record).unwrap();
+                path
+            })
+            .collect();
+        let source = match paths.as_slice() {
+            [r1] => InputSource::single(1, r1),
+            [r1, r2] => InputSource::paired(1, r1, r2),
+            _ => unreachable!(),
+        };
+        let mut reader = InputReader::new(vec![source], 4096).unwrap();
+        let batch = reader.next_batch().unwrap().unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            .interpret(raw)
+            .unwrap();
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let bases = reference.contigs().iter().map(|c| c.base_length).sum();
+        let policy = ProductionMappingPolicy::for_reference(mode, bases);
+        check(index, &|memory| {
+            let windows =
+                discover_candidate_windows(evidence, &reference, &indexes, mode, &discovery, 0)
+                    .unwrap();
+            let floor = policy.validity_floor.score();
+            Mapper::new(
+                windows,
+                evidence,
+                &reference,
+                policy.score,
+                floor,
+                memory,
+                0,
+            )
+            .unwrap()
+        });
+    }
+}
+
+/// Search every case with and without pruning. `check` takes the results and
+/// the number of domains that were dropped.
+fn compare(
+    reference: &[u8],
+    cases: Vec<Case>,
+    mut check: impl FnMut(usize, [MappingResult; 2], usize),
+) {
+    let memory = MemoryBudget::new(256 << 20).unwrap();
+    each_case(reference, cases, |index, mapper| {
+        let map = |disabled| {
+            DISABLED.set(disabled);
+            let mut mapper = mapper(&memory);
+            let found = mapper.search().unwrap();
+            let dropped = found.unsolved.endings.len();
+            (
+                mapper.conclude(found, &std::env::temp_dir()).unwrap(),
+                dropped,
+            )
+        };
+        let (full, dropped) = map(true);
+        assert_eq!(dropped, 0);
+        let (pruned, dropped) = map(false);
+        check(index, [full, pruned], dropped);
+    });
+}
+
+fn mapq(result: &MappingResult, mut evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
+    evidence.aligned_atoms = evidence.physical_atoms;
+    evidence.mapq(result.search, result.equal_best_distinct_identity)
+}
+
+/// Copies of one element at several distances from each other.
+fn repeats(random: &mut Random) -> (Vec<u8>, Vec<usize>) {
+    let element = random.bases(400);
+    let mut reference = random.bases(300);
+    let mut starts = Vec::new();
+    for rate in [400, 60, 25, 25, 12, 12, 8, 8] {
+        starts.push(reference.len());
+        reference.extend(mutate(random, &element, rate));
+        reference.extend(random.bases(300));
+    }
+    (reference, starts)
+}
+
+#[test]
+fn pruning_keeps_the_placement_and_its_confidence() {
+    let mut random = Random(8);
+    let (reference, starts) = repeats(&mut random);
+    let mut cases = Vec::new();
+    for round in 0..160 {
+        let mode = [AnalysisMode::Dna, AnalysisMode::MethDirectional][round % 2];
+        let mut pick = |length: usize| {
+            let start = if random.below(4) == 0 {
+                random.below(reference.len() - length)
+            } else {
+                starts[random.below(starts.len())] + random.below(400 - length)
+            };
+            let mut bases = mutate(&mut random, &reference[start..start + length], 80);
+            if random.below(3) == 0 {
+                add_nearby_indels(&mut random, &mut bases);
+            }
+            if mode != AnalysisMode::Dna {
+                // Some CpGs stay methylated.
+                for i in 0..bases.len() {
+                    let cpg = bases.get(i + 1) == Some(&b'G');
+                    if bases[i] == b'C' && !(cpg && random.below(2) == 0) {
+                        bases[i] = b'T';
+                    }
+                }
+            }
+            bases
+        };
+        let reads = match round / 2 % 4 {
+            0 => vec![pick(100)],
+            1 => vec![[pick(60), pick(50)].concat()],
+            2 => {
+                let fragment = pick(240);
+                vec![
+                    fragment[..90].to_vec(),
+                    reverse_complement(&fragment[fragment.len() - 90..]),
+                ]
+            }
+            _ => vec![pick(90), reverse_complement(&pick(90))],
+        };
+        cases.push(Case { mode, reads });
+    }
+    let mut pruned_cases = 0;
+    compare(&reference, cases, |case, [full, pruned], dropped| {
+        pruned_cases += usize::from(dropped > 0);
+        let search = full.search;
+        assert_eq!(full.best, pruned.best, "case {case}");
+        let Some(evidence) = full.mapq_evidence else {
+            return;
+        };
+        let other = pruned.mapq_evidence.unwrap();
+        // A competitor that decides anything has its exact score.
+        let close = |e: crate::mapper::mapq::MapqEvidence| {
+            e.best_competitor_score
+                .filter(|&score| !negligible(margin_phred(e.best_score, score), search.limited()))
+        };
+        assert_eq!(close(evidence), close(other), "case {case}");
+        assert_eq!(mapq(&full, evidence), mapq(&pruned, other), "case {case}");
+        assert_eq!(full.state_dependent, pruned.state_dependent, "case {case}");
+        for (a, b) in full
+            .component_confidence
+            .iter()
+            .zip(&pruned.component_confidence)
+        {
+            let (x, y) = (a.evidence.placement, b.evidence.placement);
+            assert_eq!(a.assignment, b.assignment, "case {case}");
+            assert_eq!(close(x), close(y), "case {case}");
+            assert_eq!(mapq(&full, x), mapq(&pruned, y), "case {case}");
+        }
+    });
+    assert!(pruned_cases > 80, "{pruned_cases}");
+}
+
+#[test]
+fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
+    let mut random = Random(3);
+    let element = random.bases(120);
+    let mut reference = random.bases(300);
+    for rate in [1000, 5, 5, 5] {
+        reference.extend(mutate(&mut random, &element, rate));
+        reference.extend(random.bases(300));
+    }
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: vec![reference[300..420].to_vec()],
+    };
+    compare(&reference, vec![case], |_, [full, pruned], dropped| {
+        assert!(dropped > 0);
+        for result in [&full, &pruned] {
+            let evidence = result.mapq_evidence.unwrap();
+            assert!(!evidence.competitor_absent_censored);
+            assert!(evidence.best_competitor_score.is_some());
+            assert_eq!(mapq(result, evidence), 60);
+            let source = result.component_confidence[0].evidence.placement;
+            assert!(!source.competitor_absent_censored);
+        }
+        // Only the pruned search has no solved competitor.
+        assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
+        assert_eq!(pruned.mapq_evidence.unwrap().observed_competitors, 0);
+    });
+}
+
+#[test]
+fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
+    // The read joins two elements, and the first has distant copies. The best
+    // path that ends on such a copy keeps the first element and takes only a
+    // few bases at the end of the read from the copy.
+    let mut random = Random(21);
+    let read = random.bases(130);
+    let mut reference = random.bases(300);
+    let mut elements = vec![(0..70, 1000), (70..130, 1000)];
+    elements.extend(vec![(0..70, 6); 40]);
+    for (range, rate) in elements {
+        reference.extend(mutate(&mut random, &read[range], rate));
+        reference.extend(random.bases(200));
+    }
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: vec![read],
+    };
+    compare(&reference, vec![case], |_, [full, pruned], dropped| {
+        assert!(dropped > 0);
+        assert_eq!(full.best, pruned.best);
+        let first = [&full, &pruned].map(|result| {
+            assert_eq!(result.component_confidence.len(), 2);
+            let evidence = result.component_confidence[0].evidence.placement;
+            margin_phred(evidence.best_score, evidence.best_competitor_score.unwrap())
+        });
+        assert_eq!(first, [65, 65]);
+    });
+}
+
+#[test]
+fn dropped_domains_do_not_displace_a_solved_competitor() {
+    let (reference, case) = distant_copies(3, 1);
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut found = mapper(&memory).search().unwrap();
+        let solved = found.ranked.len();
+        assert!(solved > 1);
+        let best = found.ranked[0].score;
+        found.unsolved.endings = vec![best - 1; 2 * SearchPolicy::witnesses()];
+        found.rank();
+        assert_eq!(found.ranked.len(), solved);
+        // They still count when another relation could be searched.
+        assert_eq!(found.least(), Some(best - 1));
+    });
+}
+
+/// A read of an element with `copies` distant copies.
+fn distant_copies(seed: u64, copies: usize) -> (Vec<u8>, Case) {
+    let mut random = Random(seed);
+    let element = random.bases(120);
+    let mut reference = random.bases(300);
+    for copy in 0..=copies {
+        let rate = if copy == 0 { 1000 } else { 12 };
+        reference.extend(mutate(&mut random, &element, rate));
+        reference.extend(random.bases(300));
+    }
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: vec![reference[300..420].to_vec()],
+    };
+    (reference, case)
+}
+
+#[test]
+fn only_a_search_that_can_drop_domains_reserves_room_for_it() {
+    for (seed, copies, domains) in [(2, 0, 1), (3, 1, 2), (3, 2, 3)] {
+        let (reference, case) = distant_copies(seed, copies);
+        each_case(&reference, vec![case], |_, mapper| {
+            let peak = |disabled, bytes| {
+                DISABLED.set(disabled);
+                let memory = MemoryBudget::new(bytes).unwrap();
+                let found = mapper(&memory).search().ok()?;
+                assert_eq!(found.diagnostics.genomic_candidates, domains);
+                Some(memory.snapshot().peak_bytes)
+            };
+            // The smallest budget that is enough if no domain is ever dropped.
+            let needed = peak(true, 256 << 20).unwrap();
+            assert!(peak(true, needed - 1).is_none());
+            assert_eq!(peak(false, needed).is_some(), domains < 3);
+        });
+    }
+}
+
+#[test]
+fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
+    let (reference, case) = distant_copies(3, 4);
+    each_case(&reference, vec![case], |_, mapper| {
+        DISABLED.set(false);
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = mapper(&memory);
+        let found = mapper.search().unwrap();
+        let found = mapper.question(found).unwrap().found;
+        assert!(found.unsolved.bytes() > 0);
+        let components: usize = found.ranked.iter().map(|w| w.components.capacity()).sum();
+        let used = found.ranked.capacity() * size_of::<Ranked>()
+            + components * size_of::<Component>()
+            + found.unsolved.bytes();
+        assert!(found._memory.accounted_bytes >= used);
+    });
+}
+
+/// Bisulfite conversion of a fragment strand whose CpGs are all methylated.
+fn convert_unmethylated(bases: &[u8]) -> Vec<u8> {
+    (bases.iter().enumerate())
+        .map(|(i, &b)| match (b, bases.get(i + 1)) {
+            (b'C', Some(b'G')) | (b'A' | b'G' | b'T', _) => b,
+            _ => b'T',
+        })
+        .collect()
+}
+
+#[test]
+fn a_copy_that_fits_only_unmethylated_cpgs_still_masks_the_source() {
+    let mut random = Random(11);
+    let mut element = random.bases(120);
+    for i in 1..element.len() {
+        if element[i - 1..=i] == *b"CG" {
+            element[i] = b'A';
+        }
+    }
+    // The copy is about 65 Phred behind until the CpGs change their state.
+    for start in [20, 55, 90] {
+        element[start..start + 2].copy_from_slice(b"CG");
+    }
+    for reverse in [false, true] {
+        // Read along the fragment, the copy has TpG for each CpG.
+        let mut copy = element.clone();
+        for i in 1..element.len() {
+            if element[i - 1..=i] == *b"CG" {
+                let (at, base) = if reverse { (i, b'A') } else { (i - 1, b'T') };
+                copy[at] = base;
+            }
+        }
+        let mut reference = random.bases(300);
+        for bases in [
+            element.clone(),
+            copy,
+            mutate(&mut random, &element, 8),
+            mutate(&mut random, &element, 8),
+        ] {
+            reference.extend(bases);
+            reference.extend(random.bases(300));
+        }
+        let read = if reverse {
+            convert_unmethylated(&reverse_complement(&element))
+        } else {
+            convert_unmethylated(&element)
+        };
+        let case = Case {
+            mode: AnalysisMode::MethDirectional,
+            reads: vec![read],
+        };
+        compare(&reference, vec![case], |_, [full, pruned], dropped| {
+            assert!(dropped > 0);
+            assert_eq!(full.best, pruned.best);
+            assert_eq!(full.state_dependent, [true], "reverse: {reverse}");
+            assert_eq!(pruned.state_dependent, [true], "pruned, reverse: {reverse}");
+        });
+    }
+}

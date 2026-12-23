@@ -146,7 +146,6 @@ pub(crate) struct BamProjectedRecord {
     pub(super) source_id: u64,
     pub(super) chemistry: ChemistryTag,
     pub(super) duplicate_state: BamDuplicateState,
-    pub(super) molecular_observation: Option<[u8; 32]>,
     pub(super) conversion: Option<ChemistryComparison>,
     pub(super) multi_source: bool,
     pub(super) equal_best: bool,
@@ -234,7 +233,6 @@ mod tests {
             source_id: 1,
             chemistry,
             duplicate_state: BamDuplicateState::Unresolved,
-            molecular_observation: Some([0x43; 32]),
             multi_source: false,
         };
 

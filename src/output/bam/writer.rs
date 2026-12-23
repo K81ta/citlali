@@ -48,7 +48,6 @@ const STATE_TAG: Tag = Tag::new(b'Z', b'C');
 const CHEMISTRY_TAG: Tag = Tag::new(b'Z', b'Y');
 const PROVENANCE_TAG: Tag = Tag::new(b'Z', b'P');
 const DUPLICATE_STATE_TAG: Tag = Tag::new(b'Z', b'D');
-const MOLECULAR_OBSERVATION_TAG: Tag = Tag::new(b'Z', b'M');
 const COMPONENT_TAG: Tag = Tag::new(b'Z', b'K');
 const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
 
@@ -331,19 +330,20 @@ fn build_sam_header(
     }
     for source in sources {
         let read_group = read_group_id(source);
-        let sample = source
-            .sample_label
-            .clone()
-            .unwrap_or_else(|| format!("sample-{}", source.sample_id));
-        let library = source
-            .library_label
-            .clone()
-            .unwrap_or_else(|| format!("library-{}", source.library_id));
-        for value in [&read_group, &sample, &library] {
-            validate_header_field(value)?;
-        }
-        write!(&mut text, "@RG\tID:{read_group}\tSM:{sample}\tLB:{library}")
+        validate_header_field(&read_group)?;
+        write!(&mut text, "@RG\tID:{read_group}")
             .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
+        for (tag, label) in [
+            ("SM", source.sample_label.as_deref()),
+            ("LB", source.library_label.as_deref()),
+        ] {
+            if let Some(label) = label {
+                validate_header_field(label)?;
+                write!(&mut text, "\t{tag}:{label}").map_err(|_| {
+                    BamOutputError::Projection("SAM header formatting failed".to_owned())
+                })?;
+            }
+        }
         if let Some(platform) = platform {
             text.push_str("\tPL:");
             text.push_str(platform.0);
@@ -498,14 +498,6 @@ fn projected_data(
         DUPLICATE_STATE_TAG,
         SamValue::from(projected.duplicate_state.tag()),
     ));
-    let molecular_observation = projected
-        .molecular_observation
-        .as_ref()
-        .map_or_else(|| "unavailable".to_owned(), |digest| hex_lower(digest));
-    fields.push((
-        MOLECULAR_OBSERVATION_TAG,
-        SamValue::from(molecular_observation),
-    ));
     fields.push((
         EQUAL_BEST_TAG,
         SamValue::from(i32::from(projected.equal_best)),
@@ -606,7 +598,6 @@ mod tests {
                     chemistry: ChemistryTag::default(),
                     conversion: None,
                     duplicate_state: BamDuplicateState::Singleton,
-                    molecular_observation: None,
                     equal_best: false,
                     multi_source: false,
                     record: ProjectedRecord {

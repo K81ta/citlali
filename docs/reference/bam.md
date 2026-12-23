@@ -6,7 +6,9 @@
 
 The `@PG` line records the CITLALI version (`VN`) and the command (`CL`) that wrote the BAM. `CL` contains the paths from the command line, so check it before you share a BAM publicly. It is also the only difference between BAM files written by equivalent commands. The version that mapped the fragments is in the [mapping summary](reports.md#mapping_summary).
 
-`--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. Some validators, including [HTSJDK's SamFileValidator](https://github.com/samtools/htsjdk/blob/master/src/main/java/htsjdk/samtools/SamFileValidator.java#L640-L648), require it. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
+The `@RG` line includes `SM` only if you supplied `--sample`, and `LB` only if you supplied `--library`. Each name is preserved when you export the saved fragments. The read group and the record-level `RG` tag are present even when both names are omitted. Tools such as [bcftools mpileup](https://samtools.github.io/bcftools/bcftools.html#mpileup) use `SM` to identify samples, so use the same name across files only when they belong to the same biological sample.
+
+`--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. For [Picard ValidateSamFile](https://broadinstitute.github.io/picard/command-line-overview.html#ValidateSamFile), supply the actual sample and platform when mapping, for example `--sample NAME --platform ILLUMINA`. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
 
 Single-end records have no paired, proper-pair, mate or read-number flags, no mate position or `MC` tag, and a template length of zero. Supplementary alignments of split reads retain these single-end conventions.
 
@@ -57,13 +59,13 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 DNA and WGBS fragments are duplicates when they have the same template 5′ ends, orientations and, for WGBS, conversion strand. MAPQ plays no role. If a fragment has several best placements, the ends must agree in all of them.
 
-One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
+One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
 If the identity of a fragment is incomplete, for example because one end is unknown, its duplicate status is unresolved and the flag is not set. Different molecules with the same ends and junctions cannot be told apart and are grouped together.
 
 For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
 
-`export` uses the grouping policy saved by the run. To disable grouping for a new set of outputs from a coordinate-grouped run, use `export --no-dedup`. The saved artifact is unchanged.
+`export` uses the grouping policy saved by the run. To change it without remapping, use `export --dedup` to enable coordinate grouping or `export --no-dedup` to disable it. The saved artifact is unchanged.
 
 ### Chimeric fragments
 
@@ -85,7 +87,6 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `ZY` | Every record | Conversion summary, such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The list joins resolved values with `+`, or is `none`. |
 | `ZP` | Every record | Input source, as `source=<source_id>` |
 | `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
-| `ZM` | Every record | Lowercase SHA-256 digest of the complete group identity, or `unavailable` |
 | `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
 | `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |

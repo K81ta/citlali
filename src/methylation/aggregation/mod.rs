@@ -14,6 +14,7 @@ use crate::methylation::CytosineContext;
 pub(crate) mod call_records;
 mod coverage;
 mod cytosine_report;
+mod fragment_length;
 mod mbias;
 mod molecule;
 mod pat;
@@ -49,6 +50,7 @@ pub struct BismarkCoverageConfig {
     pub(crate) cx_report_path: Option<PathBuf>,
     pub(crate) cpg_report_path: Option<PathBuf>,
     pub(crate) merged_coverage_path: Option<PathBuf>,
+    pub(crate) fragment_length_methylation_path: Option<PathBuf>,
     pub mbias_report: bool,
     pub target: CoverageTarget,
     pub compression_level: u32,
@@ -80,6 +82,7 @@ impl BismarkCoverageConfig {
             cx_report_path: None,
             cpg_report_path: None,
             merged_coverage_path: None,
+            fragment_length_methylation_path: None,
             mbias_report: false,
             target,
             compression_level: 6,

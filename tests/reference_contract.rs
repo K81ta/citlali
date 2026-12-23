@@ -506,7 +506,12 @@ fn cli_prepare_smoke() {
 fn prepare_component_selection_is_exact_and_verifiable() {
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("reference.fa");
-    write_fasta(&fasta, ">chr1\nACGTTTACGACGTN\n>chr2\nAAGCCGTACGTT\n");
+    // A zero-CpG contig stays in the dictionary but takes no ordinal. Omitting
+    // the scaffold, as wgbstools init_genome does, would move chr2 from 5 to 4.
+    write_fasta(
+        &fasta,
+        ">chr1\nACGTTTACGACGTC\n>scaffold\nGc\ng\n>chrX\nAA\n>chr2\nAAGCCGTACGTT\n",
+    );
 
     let all = temp.path().join("all");
     let dna = temp.path().join("dna");
@@ -541,6 +546,15 @@ fn prepare_component_selection_is_exact_and_verifiable() {
         let expected_rank = presence[1];
         assert_eq!(manifest.components.cpg_rank.is_some(), expected_rank);
         assert_eq!(path.join("reference/cpg-rank.bin").is_file(), expected_rank);
+        let dictionary = path.join("reference/cpg-dictionary.tsv");
+        if expected_rank {
+            assert_eq!(
+                fs::read_to_string(dictionary).unwrap(),
+                "contig\tcpg_count\tfirst_cpg\nchr1\t3\t1\nscaffold\t1\t4\nchrX\t0\t.\nchr2\t2\t5\n"
+            );
+        } else {
+            assert!(!dictionary.exists());
+        }
         for (space, should_exist) in ["dna", "c2t", "g2a"].into_iter().zip(presence) {
             assert_eq!(
                 path.join(format!("search/{space}/index.bin")).exists(),

@@ -30,14 +30,17 @@ def q(*paths):
     return ' '.join(shlex.quote(str(path)) for path in paths)
 
 
-def prepare(sh, citlali, reference, index, threads):
+def prepare(sh, citlali, reference, index, threads, tools):
     (index / 'fasta').mkdir(parents=True)
     fasta = index / 'fasta/reference.fa'
     with open_text(reference) as source, open(fasta, 'w') as target:
         target.writelines(source)
-    sh(f'{q(citlali)} prepare {q(fasta)} -i meth -t {threads} -o {q(index / "citlali")}')
-    sh(f'bismark prepare {q(index / "fasta")}')
-    sh(f'samtools faidx {q(fasta)} && biscuit index {q(fasta)}')
+    if 'citlali' in tools:
+        sh(f'{q(citlali)} prepare {q(fasta)} -i meth -t {threads} -o {q(index / "citlali")}')
+    if 'bismark' in tools:
+        sh(f'bismark prepare {q(index / "fasta")}')
+    if 'biscuit' in tools:
+        sh(f'samtools faidx {q(fasta)} && biscuit index {q(fasta)}')
 
 
 def run_citlali(sh, citlali, index, panel, out, direction, clip, threads):
@@ -77,7 +80,7 @@ def run_biscuit(sh, _, index, reads, out, direction, clip, threads):
     if direction == 'pbat':
         reads = reads[::-1]
         filters += ' -p'  # keep improper pairs, which chimeric fragments produce
-    sh(f'biscuit align -@ {threads} -b 1 {fasta} {q(*reads)} | dupsifter -O {q(out / "dupsifter.stat")} {fasta} - '
+    sh(f'biscuit align -@ {threads} -Y -b 1 {fasta} {q(*reads)} | dupsifter -O {q(out / "dupsifter.stat")} {fasta} - '
        f'| samtools sort -@ {threads} --write-index -o {q(bam)}##idx##{q(bam)}.bai -')
     sh(f'biscuit pileup -@ {threads} {filters} -o {q(out / "calls.vcf")} {fasta} {q(bam)}')
     sh(f'biscuit vcf2bed -t cg -c {q(out / "calls.vcf")} > {q(out / "calls.bed")}')
@@ -151,6 +154,7 @@ def aligned_bases(bams, reads):
                             yield name, mate, at, (contig, position + i, '-' if reverse else '+'), mapq
                     offset += length if char in 'MIS=X' else 0
                     position += length if char in 'MDN=X' else 0
+            view.stdout.close()
             if view.wait():
                 raise RuntimeError(f'samtools view failed on {bam}')
 
@@ -226,7 +230,7 @@ def main():
     out, citlali = args.out.resolve(), args.citlali.resolve()
     out.mkdir(parents=True)
     sh = Runner(out / 'commands.log')
-    prepare(sh, citlali, args.reference, out / 'index', args.threads)
+    prepare(sh, citlali, args.reference, out / 'index', args.threads, args.tools)
     genome, rows = load_fasta(args.reference), []
     for condition in args.conditions:
         direction, _, clip, _ = CONDITIONS[condition]

@@ -63,7 +63,7 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     let CalibrateCommand::Meth(args) = command;
     let m = args.mapping;
     let output = m.output.clone();
-    let paired = m.r2.is_some();
+    let paired = m.fastq.is_paired();
     let allowed = [Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three]
         .into_iter()
         .filter(|axis| paired || matches!(axis, Axis::R1Five | Axis::R1Three))
@@ -73,14 +73,13 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     } else if args.ends.iter().all(|e| allowed.contains(e)) {
         args.ends
     } else {
-        return Err("--ends: R2 requires paired input (-2)".into());
+        return Err("--ends: R2 requires paired input (-2 or --interleaved)".into());
     };
     let mut end_intervals = m.end_intervals(Default::default())?;
     [end_intervals.ignore, end_intervals.ignore_3p] = args.meth.ignore_lengths(paired)?;
     calibrate::execute(Request {
         reference: m.reference,
-        r1: m.r1,
-        r2: m.r2,
+        input: m.fastq.into_input(),
         output: m.output,
         temp_dir: m.temp_dir,
         mode: args.meth.directionality.mode(),
