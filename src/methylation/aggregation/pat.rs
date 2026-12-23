@@ -529,10 +529,14 @@ impl SortRecordCodec<PatternRow> for PatternCodec {
 
     fn encode_record(
         &self,
-        row: &PatternRow,
-        out: &mut SortEncoder<'_>,
+        _row: &PatternRow,
+        _out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        self.encode_sort_key(row, out)
+        Ok(())
+    }
+
+    fn record_is_sort_key(&self) -> bool {
+        true
     }
 
     fn decode_record(&self, bytes: &[u8]) -> Result<PatternRow, String> {
@@ -617,7 +621,7 @@ mod tests {
                 (4, 3, 0)
             );
             let mut pat = String::new();
-            bgzf::io::Reader::new(File::open(stats.path).unwrap())
+            bgzf::io::Reader::new(File::open(&stats.path).unwrap())
                 .read_to_string(&mut pat)
                 .unwrap();
             assert_eq!(pat, "chrZ\t1\t.C.\t1\nchrZ\t1\tC.T\t2\nchrA\t4\tTC\t1\n");
@@ -630,6 +634,15 @@ mod tests {
             assert_eq!(header.end_position_index(), None);
             assert_eq!(index.min_shift(), INDEX_MIN_SHIFT);
             assert_eq!(header.reference_sequence_names().len(), 2);
+
+            let mut indexed = csi::io::IndexedReader::new(File::open(&stats.path).unwrap(), index);
+            let region = "chrZ:1-1".parse().unwrap();
+            let rows: Vec<_> = indexed
+                .query(&region)
+                .unwrap()
+                .map(|row| row.unwrap().as_ref().to_owned())
+                .collect();
+            assert_eq!(rows, ["chrZ\t1\t.C.\t1", "chrZ\t1\tC.T\t2"]);
             assert_eq!(spill.high_water_bytes() > 0, name == "spill");
             digests.push((stats.path_sha256, stats.index_sha256));
         }

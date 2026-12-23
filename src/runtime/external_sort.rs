@@ -73,6 +73,13 @@ pub trait SortRecordCodec<R> {
         Ok(())
     }
     fn encode_record(&self, record: &R, output: &mut SortEncoder<'_>) -> Result<(), EncodeError>;
+    /// Use the sort key in place of a separate encoded record.
+    ///
+    /// When true, the sorter skips `encode_record` and passes the key to
+    /// `decode_record`. The key must describe the entire record.
+    fn record_is_sort_key(&self) -> bool {
+        false
+    }
     fn decode_record(&self, encoded: &[u8]) -> Result<R, String>;
 }
 
@@ -222,7 +229,9 @@ impl RunBuffer {
             let key_end = output.data.len();
             codec.encode_tie_key(record, &mut output)?;
             let tie_end = output.data.len();
-            codec.encode_record(record, &mut output)?;
+            if !codec.record_is_sort_key() {
+                codec.encode_record(record, &mut output)?;
+            }
             Ok(BufferedRecord {
                 ordinal,
                 start,
@@ -716,7 +725,7 @@ impl SpillReader {
 struct HeapNode {
     run_index: usize,
     head: RecordHead,
-    _credit: MemoryCredit,
+    head_credit: MemoryCredit,
 }
 
 impl PartialEq for HeapNode {
@@ -954,14 +963,16 @@ where
         mut self,
         mut on_record: impl FnMut(R) -> Result<(), String>,
     ) -> Result<(), ExternalSortError> {
+        let record_is_sort_key = self.codec.record_is_sort_key();
         if self.is_in_memory() {
             self.buffer.sort();
             for buffered in &self.buffer.records {
-                emit_encoded(
-                    &self.codec,
-                    buffered.payload(&self.buffer.data),
-                    &mut on_record,
-                )?;
+                let bytes = if record_is_sort_key {
+                    buffered.key(&self.buffer.data)
+                } else {
+                    buffered.payload(&self.buffer.data)
+                };
+                emit_encoded(&self.codec, bytes, &mut on_record)?;
             }
             self.buffer = RunBuffer::new(self.memory_budget);
             return Ok(());
@@ -990,12 +1001,17 @@ where
         let output_records = match self.runs.as_slice() {
             [] => 0,
             [run] => {
-                let count = drain_one(run, &mut emit, self.memory_budget)?;
+                let count = drain_one(run, record_is_sort_key, &mut emit, self.memory_budget)?;
                 self.workspace.remove(run)?;
                 count
             }
             _ => {
-                let count = merge_to_sink(&self.runs, &mut emit, self.memory_budget)?;
+                let count = merge_to_sink(
+                    &self.runs,
+                    record_is_sort_key,
+                    &mut emit,
+                    self.memory_budget,
+                )?;
                 for run in &self.runs {
                     self.workspace.remove(run)?;
                 }
@@ -1159,6 +1175,7 @@ fn merge_to_run(
 
 fn merge_to_sink(
     runs: &[RunMeta],
+    record_is_sort_key: bool,
     emit: &mut impl FnMut(&[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &MemoryBudget,
 ) -> Result<u64, ExternalSortError> {
@@ -1166,14 +1183,19 @@ fn merge_to_sink(
     let _io_credit = memory_budget.reserve_now(checked_io_bytes(runs.len(), io_buf)?)?;
     let mut readers = open_readers(runs, io_buf)?;
     merge_heads(&mut readers, memory_budget, |node, reader| {
-        let payload_len = node.head.payload_len;
-        drop(node);
-        emit_spilled(reader, payload_len, emit, memory_budget)
+        emit_spilled(
+            reader,
+            (node.head, node.head_credit),
+            record_is_sort_key,
+            emit,
+            memory_budget,
+        )
     })
 }
 
 fn drain_one(
     run: &RunMeta,
+    record_is_sort_key: bool,
     emit: &mut impl FnMut(&[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &MemoryBudget,
 ) -> Result<u64, ExternalSortError> {
@@ -1183,11 +1205,8 @@ fn drain_one(
     let _io_credit = memory_budget.reserve_now(io_buf)?;
     let mut reader = SpillReader::open(run.clone(), io_buf)?;
     let mut output_records = 0_u64;
-    while let Some((head, head_credit)) = reader.next_head(memory_budget)? {
-        let payload_len = head.payload_len;
-        drop(head);
-        drop(head_credit);
-        emit_spilled(&mut reader, payload_len, emit, memory_budget)?;
+    while let Some(record) = reader.next_head(memory_budget)? {
+        emit_spilled(&mut reader, record, record_is_sort_key, emit, memory_budget)?;
         output_records += 1;
     }
     Ok(output_records)
@@ -1195,10 +1214,18 @@ fn drain_one(
 
 fn emit_spilled(
     reader: &mut SpillReader,
-    payload_len: usize,
+    (head, head_credit): (RecordHead, MemoryCredit),
+    record_is_sort_key: bool,
     emit: &mut impl FnMut(&[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &MemoryBudget,
 ) -> Result<(), ExternalSortError> {
+    if record_is_sort_key {
+        reader.verify_record_crc()?;
+        return emit(&head.key);
+    }
+    let payload_len = head.payload_len;
+    drop(head);
+    drop(head_credit);
     let _payload_credit = memory_budget.reserve_now(payload_len)?;
     emit(&reader.read_payload(payload_len)?)
 }
@@ -1268,7 +1295,7 @@ fn load_head(
     Ok(Some(HeapNode {
         run_index,
         head,
-        _credit: credit,
+        head_credit: credit,
     }))
 }
 
@@ -1475,6 +1502,75 @@ mod tests {
             .collect::<Vec<_>>();
         let (output, _, _) = run_sort(equal.clone(), 32, 2, 4096);
         assert_eq!(output, equal);
+    }
+
+    #[test]
+    fn sorts_record_keys_without_storing_a_payload() {
+        struct KeyCodec;
+        impl SortRecordCodec<u32> for KeyCodec {
+            fn encode_sort_key(
+                &self,
+                key: &u32,
+                out: &mut SortEncoder<'_>,
+            ) -> Result<(), EncodeError> {
+                out.extend(&key.to_be_bytes())
+            }
+
+            fn encode_record(&self, _: &u32, _: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
+                unreachable!("key-only rows must not encode a payload")
+            }
+
+            fn record_is_sort_key(&self) -> bool {
+                true
+            }
+
+            fn decode_record(&self, bytes: &[u8]) -> Result<u32, String> {
+                bytes
+                    .try_into()
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| "invalid key".to_owned())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let config = ExternalSortConfig {
+            temp_root: root.path().to_path_buf(),
+            run_budget_divisor: 2,
+            merge_fan_in: 2,
+        };
+        let budget = MemoryBudget::new(4096).unwrap();
+        let input = [4, 3, 2, 2, 3, 1, 4, 1];
+        for (run_len, expected_runs) in [(0, 0), (input.len(), 1), (1, input.len())] {
+            let tracker = SpillDiskTracker::new();
+            let mut sorter = ExternalSorter::new(KeyCodec, &config, &budget, &tracker).unwrap();
+            for (i, key) in input.into_iter().enumerate() {
+                sorter.push(key).unwrap();
+                if run_len != 0 && (i + 1) % run_len == 0 {
+                    sorter.spill_buffer().unwrap();
+                }
+            }
+            assert_eq!(sorter.runs.len(), expected_runs);
+            if expected_runs == 0 {
+                assert!(sorter.is_in_memory());
+                assert_eq!(sorter.buffer.data.len(), size_of::<u32>() * input.len());
+            } else {
+                assert!(sorter.runs.iter().all(|run| run.max_payload_bytes == 0));
+                assert_eq!(
+                    sorter.runs.iter().map(|run| run.byte_len).sum::<u64>(),
+                    ((FRAME_HEADER_BYTES + FRAME_TRAILER_BYTES + size_of::<u32>()) * input.len())
+                        as u64
+                );
+            }
+            let mut keys = Vec::new();
+            sorter
+                .finish(|key| {
+                    keys.push(key);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(keys, [1, 1, 2, 2, 3, 3, 4, 4]);
+            assert_eq!(budget.snapshot().current_bytes, 0);
+        }
     }
 
     #[test]
