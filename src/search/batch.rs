@@ -406,6 +406,7 @@ impl SearchIndex {
             words.push((start, key));
         }
         let mut cursor = ContigCursor::new(reference);
+        let mut hits = Vec::new();
         for (i, &(start, key)) in words.iter().enumerate() {
             if let Some(&(_, later)) = words.get(i + POSTINGS_LEAD) {
                 self.bucket(later).prefetch(limit);
@@ -419,11 +420,11 @@ impl SearchIndex {
                 |i| bucket.context(i) < target,
                 |i| bucket.prefetch_at(i),
             );
-            let count = (first..bucket.len())
-                .take(limit + 1)
-                .take_while(|&i| !differs(i))
-                .count();
-            if count > limit {
+            // Padding after a DNA word looks like T, so only confirmed hits
+            // count there.
+            let padded = space == SearchSpace::Dna && letters[start + k..][..flank].contains(&3);
+            let same = (first..bucket.len()).take_while(|&i| !differs(i));
+            if !padded && same.clone().take(limit + 1).count() > limit {
                 continue;
             }
             let lookup = Lookup {
@@ -435,10 +436,10 @@ impl SearchIndex {
                 flanks,
                 min_flank: flank,
                 bucket,
-                range: first..first + count,
-                examined: count,
+                range: first..bucket.len(),
+                examined: bucket.len() - first,
             };
-            for i in lookup.range.clone() {
+            for i in same {
                 let (context, global) = bucket.get(i);
                 let (left, right) = flanks.compare(context);
                 let mut hit = WordHit {
@@ -450,9 +451,18 @@ impl SearchIndex {
                     hit = lookup.confirm(&mut cursor, hit)?;
                 }
                 if usize::from(hit.right) >= flank {
+                    hits.push(hit);
+                    if hits.len() > limit {
+                        break;
+                    }
+                }
+            }
+            if hits.len() <= limit {
+                for &hit in &hits {
                     consume(start, hit)?;
                 }
             }
+            hits.clear();
         }
         Ok(())
     }
@@ -958,17 +968,46 @@ mod tests {
                     )
                     .unwrap();
                 found.sort_unstable();
-                // Padding looks like T in a list of DNA contexts, so a word can
-                // also exceed the limit with occurrences that are no hits.
                 let complete = expected.iter().filter(|hits| hits.len() <= limit);
-                if space == SearchSpace::Dna && limit < most {
-                    assert!(found
-                        .iter()
-                        .all(|hit| complete.clone().flatten().any(|h| h == hit)));
-                } else {
-                    assert_eq!(found, complete.flatten().copied().collect::<Vec<_>>());
-                }
+                assert_eq!(found, complete.flatten().copied().collect::<Vec<_>>());
             }
+        }
+    }
+
+    #[test]
+    fn padding_does_not_crowd_out_a_rare_word() {
+        let word = b"ACGGATCA";
+        let limit = 64;
+        for (flank, others) in [(&b"TTTTTT"[..], 0), (b"TTTTTT", limit), (b"TTTTTC", 0)] {
+            let genuine = [&word[..], flank].concat();
+            // The word also ends more contigs than the limit, before padding.
+            let mut contigs = vec![word.to_vec(); limit + 1];
+            contigs.extend(vec![genuine.clone(); 1 + others]);
+            let fixture = dna(&contigs);
+            assert_eq!(fixture.index.key_len(), word.len());
+            let mut found = Vec::new();
+            let mut cursor = ContigCursor::new(&fixture.reference);
+            fixture
+                .index
+                .rare_words(
+                    &fixture.reference,
+                    &genuine,
+                    &[0],
+                    flank.len(),
+                    limit,
+                    |_, hit| {
+                        found.push((cursor.locate(hit.global, word.len())?, hit.right));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            // With this many genuine occurrences it is not rare any more.
+            let expected = if others < limit {
+                vec![((limit as u64 + 1, 0), 6)]
+            } else {
+                vec![]
+            };
+            assert_eq!(found, expected);
         }
     }
 
