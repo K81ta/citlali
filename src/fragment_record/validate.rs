@@ -145,14 +145,6 @@ impl FragmentRecord {
                     }
                 }
             }
-            let mut boundaries: Vec<_> = common.boundaries.iter().map(|b| b.atom).collect();
-            boundaries.sort_unstable();
-            if boundaries.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err("invalid all-best boundary evidence".to_owned());
-            }
-            for atom in boundaries {
-                self.validate_atom(atom)?;
-            }
         }
         let invalid_evidence = match self.state {
             MappingState::Mapped => self.representative.is_none() || self.all_best.is_none(),
@@ -280,31 +272,18 @@ impl FragmentRecord {
                     (None, None) => {}
                 }
             }
-            for boundary in &common.boundaries {
-                match boundary.contig_id {
-                    Some(contig_id) => {
-                        let length = contig_length(contigs, contig_id)?;
-                        if boundary.reference_before.is_some_and(|pos| pos > length)
-                            || boundary.reference_after.is_some_and(|pos| pos > length)
-                        {
-                            return Err(
-                                "all-best boundary coordinate exceeds contig length".to_owned()
-                            );
-                        }
-                        if boundary
-                            .reference_before
-                            .zip(boundary.reference_after)
-                            .is_some_and(|(before, after)| before > after)
-                        {
-                            return Err("all-best boundary coordinates are inverted".to_owned());
-                        }
-                    }
-                    None => {
-                        if boundary.reference_before.is_some() || boundary.reference_after.is_some()
-                        {
-                            return Err("all-best boundary coordinate lacks contig ID".to_owned());
-                        }
-                    }
+            for (role, boundary) in crate::input::ReadRole::ALL
+                .into_iter()
+                .zip(common.endpoint_boundaries)
+            {
+                let Some(boundary) = boundary else { continue };
+                let raw = self
+                    .molecule_observation(role)
+                    .and_then(|target| common.raw_reference.iter().find(|r| r.raw == target))
+                    .and_then(|raw| raw.contig_id)
+                    .ok_or("all-best boundary coordinate lacks contig ID")?;
+                if boundary > contig_length(contigs, raw)? {
+                    return Err("all-best boundary coordinate exceeds contig length".to_owned());
                 }
             }
         }

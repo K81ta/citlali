@@ -162,20 +162,11 @@ pub struct RawReferenceInvariant {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BoundaryInvariant {
-    pub atom: RawAtom,
-    pub contig_id: Option<u64>,
-    pub reference_before: Option<u64>,
-    pub reference_after: Option<u64>,
-    pub orientation: Option<GenomicOrientation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AllBestInvariant {
-    pub segment_piece_counts: Option<Vec<usize>>,
-    pub transitions: Option<Vec<SegmentTransitionKind>>,
     pub raw_reference: Vec<RawReferenceInvariant>,
-    pub boundaries: Vec<BoundaryInvariant>,
+    /// Genomic 5′ base-between coordinate of each mate's first nontechnical
+    /// template observation, in R1/R2 order. An unresolved edge is absent.
+    pub endpoint_boundaries: [Option<u64>; 2],
 }
 
 /// Technical bases past the physical end of the fragment (adapter read-through).
@@ -330,12 +321,10 @@ impl FragmentRecord {
                     .map(|s| vec_bytes(&s.columns) + vec_bytes(&s.edit_runs))
                     .sum::<usize>()
         });
-        let common = self.all_best.as_ref().map_or(0, |a| {
-            a.segment_piece_counts.as_ref().map_or(0, vec_bytes)
-                + a.transitions.as_ref().map_or(0, vec_bytes)
-                + vec_bytes(&a.raw_reference)
-                + vec_bytes(&a.boundaries)
-        });
+        let common = self
+            .all_best
+            .as_ref()
+            .map_or(0, |a| vec_bytes(&a.raw_reference));
         let confidence = vec_bytes(&self.component_confidence)
             + self
                 .component_confidence

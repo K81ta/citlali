@@ -5,9 +5,9 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::super::{
-    AllBestInvariant, BoundaryInvariant, EditRun, FragmentRelation, GenomicOrientation, RawAtom,
-    RawObservationKey, RawReferenceInvariant, RepresentativeAlignment, RepresentativeSegment,
-    SamePhysicalInvariant, SegmentTransitionKind,
+    AllBestInvariant, EditRun, FragmentRelation, GenomicOrientation, RawAtom, RawObservationKey,
+    RawReferenceInvariant, RepresentativeAlignment, RepresentativeSegment, SamePhysicalInvariant,
+    SegmentTransitionKind,
 };
 use super::MAX_RECORD;
 use crate::input::ReadRole;
@@ -80,17 +80,6 @@ impl Row for RawReferenceInvariant {
             raw: stride.raw(self.raw, offset)?,
             reference_coordinate: stride.reference(self.reference_coordinate, offset)?,
             same_physical,
-            ..self.clone()
-        })
-    }
-}
-
-impl Row for BoundaryInvariant {
-    fn shift(&self, stride: Stride, offset: u64) -> Option<Self> {
-        Some(Self {
-            atom: stride.atom(self.atom, offset)?,
-            reference_before: stride.reference(self.reference_before, offset)?,
-            reference_after: stride.reference(self.reference_after, offset)?,
             ..self.clone()
         })
     }
@@ -299,12 +288,9 @@ struct WireRepresentative {
 #[derive(Deserialize, Serialize)]
 #[serde(remote = "AllBestInvariant")]
 struct WireCommon {
-    segment_piece_counts: Option<Vec<usize>>,
-    transitions: Option<Vec<SegmentTransitionKind>>,
     #[serde(with = "rows")]
     raw_reference: Vec<RawReferenceInvariant>,
-    #[serde(with = "rows")]
-    boundaries: Vec<BoundaryInvariant>,
+    endpoint_boundaries: [Option<u64>; 2],
 }
 
 macro_rules! optional {

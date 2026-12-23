@@ -24,7 +24,7 @@ Export applies the saved trim lengths and the requested ignore lengths (saved va
 | Header | 32-bit little-endian length followed by postcard data of at most 8 MiB |
 | Block marker | `BLK1` |
 | Block metadata | Fragment count, first and last ordinal, stored size, decoded size, and CRC32 of the stored payload, in that order. Ordinals are 64-bit and the other fields are 32-bit. All are little-endian. |
-| Block payload | Postcard records with 32-bit little-endian length prefixes. Consecutive representative columns and common correspondence rows can be encoded as runs. Equal stored and decoded sizes indicate a raw payload. A smaller stored size indicates one Zstandard frame with its decoded size. The decoded block and each record are bounded by 64 MiB. |
+| Block payload | Postcard records with 32-bit little-endian length prefixes. Consecutive representative columns and common correspondence rows can be encoded as runs. Version 3 stores a single optional 5′ boundary coordinate per mate. Equal stored and decoded sizes indicate a raw payload. A smaller stored size indicates one Zstandard frame with its decoded size. The decoded block and each record are bounded by 64 MiB. |
 | Trailer marker | `END1` |
 | Trailer | 32-bit little-endian length, postcard summary of at most 1 MiB, then a 32-bit little-endian CRC32 of the encoded summary |
 | Whole-stream integrity | SHA-256 over the header and blocks as stored |
@@ -42,7 +42,9 @@ A complete decode validates the following properties.
 
 A consumer must reach the completed trailer for full artifact validation.
 
-Boundary facts identify the contig, orientation, and immediate `reference_before` and `reference_after` edges for a physical base, possibly shared by both mates. Edges are in canonical reference order. Each edge is independently common across optimal paths, and facing edges across a deletion stay separate.
+Molecule grouping uses the 5′ reference edge of each mate's first nontechnical template observation. An edge must be common to all optimal paths; if that observation has no usable edge or is later masked, no other base replaces it. Contig and orientation come from the saved raw correspondence for the same observation. An insertion can retain a base-between edge without an aligned reference base.
+
+The Rust `AllBestInvariant` now exposes `endpoint_boundaries` in R1/R2 order instead of per-base boundary rows; it no longer carries a second copy of alignment topology. `RepresentativeAlignment` still records its transitions.
 
 Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
 

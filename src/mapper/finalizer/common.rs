@@ -1,7 +1,5 @@
 //! Common facts of the selected identity, after local all-optimal replay.
-use crate::fragment_record::{
-    AllBestInvariant, BoundaryInvariant, RawReferenceInvariant, SamePhysicalInvariant,
-};
+use crate::fragment_record::{AllBestInvariant, RawReferenceInvariant, SamePhysicalInvariant};
 
 use super::*;
 use crate::mapper::placement::is_cpg;
@@ -49,7 +47,7 @@ pub(super) fn collect(
         a.ensure(n.saturating_mul(1024).saturating_add(4096))?;
     }
     let mut raw_reference = Vec::new();
-    let mut boundaries = Vec::new();
+    let mut endpoint_boundaries = [None; 2];
     for segment in &placement.segments {
         for piece in segment {
             let contig_id = piece.span.map(|s| s.contig);
@@ -66,16 +64,14 @@ pub(super) fn collect(
                     &mut raw_reference,
                 );
             }
-            for (i, &[reference_before, reference_after]) in
-                piece.common_base_between.iter().enumerate()
+            for (endpoint, boundary) in endpoint_boundaries
+                .iter_mut()
+                .zip(piece.endpoint_boundaries)
             {
-                boundaries.push(BoundaryInvariant {
-                    atom: raw_atom(piece.common_correspondence[i].0),
-                    contig_id,
-                    reference_before,
-                    reference_after,
-                    orientation,
-                });
+                if boundary.is_some() {
+                    debug_assert!(endpoint.is_none());
+                    *endpoint = boundary;
+                }
             }
         }
     }
@@ -83,13 +79,10 @@ pub(super) fn collect(
         push_atom_raw_invariants(evidence, atom, None, None, None, None, &mut raw_reference);
     }
     raw_reference.sort_by_key(|r| r.raw);
-    boundaries.sort_by_key(|b| b.atom);
     Ok((
         AllBestInvariant {
-            segment_piece_counts: Some(placement.segments.iter().map(Vec::len).collect()),
-            transitions: Some(placement.transitions.clone()),
             raw_reference,
-            boundaries,
+            endpoint_boundaries,
         },
         memory,
     ))
@@ -440,14 +433,6 @@ pub(super) fn invalidate_atom(common: &mut AllBestInvariant, atom: EvidenceAtom)
         invariant.reference_coordinate = None;
         invariant.orientation = None;
         invariant.chemistry = None;
-    }
-    let key = raw_atom(atom);
-    if let Ok(index) = common.boundaries.binary_search_by_key(&key, |b| b.atom) {
-        let boundary = &mut common.boundaries[index];
-        boundary.contig_id = None;
-        boundary.reference_before = None;
-        boundary.reference_after = None;
-        boundary.orientation = None;
     }
 }
 

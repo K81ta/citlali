@@ -46,7 +46,7 @@ pub(super) struct DetailedPiece {
     pub score: i64,
     pub columns: Vec<FinalizedColumn>,
     pub common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
-    pub common_base_between: Vec<[Option<u64>; 2]>,
+    pub endpoint_boundaries: [Option<u64>; 2],
     pub chemistry: Option<ComparisonPolicy>,
 }
 
@@ -115,7 +115,6 @@ pub(crate) struct FinalizerScratch {
     row_current: Vec<[i64; 3]>,
     row_previous: Vec<[i64; 3]>,
     reference_common: Vec<CommonValue<Option<u64>>>,
-    boundary_common: Vec<[CommonValue<u64>; 2]>,
     observations: Vec<RawBaseObservation>,
     memory: Option<MemoryAccount>,
 }
@@ -197,10 +196,6 @@ impl FinalizerScratch {
                     .saturating_mul(std::mem::size_of::<CommonValue<Option<u64>>>()),
             )
             .saturating_add(
-                grown(self.boundary_common.capacity(), query)
-                    .saturating_mul(std::mem::size_of::<[CommonValue<u64>; 2]>()),
-            )
-            .saturating_add(
                 grown(self.observations.capacity(), 2)
                     .saturating_mul(std::mem::size_of::<RawBaseObservation>()),
             )
@@ -267,11 +262,6 @@ impl FinalizerScratch {
                     .saturating_mul(std::mem::size_of::<CommonValue<Option<u64>>>()),
             )
             .saturating_add(
-                self.boundary_common
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<[CommonValue<u64>; 2]>()),
-            )
-            .saturating_add(
                 self.observations
                     .capacity()
                     .saturating_mul(std::mem::size_of::<RawBaseObservation>()),
@@ -284,7 +274,7 @@ struct ExactDetail {
     score: i64,
     columns: Vec<FinalizedColumn>,
     common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
-    common_base_between: Vec<[Option<u64>; 2]>,
+    endpoint_boundaries: [Option<u64>; 2],
 }
 
 pub(super) fn raw_key(raw: RawObservationId) -> RawObservationKey {
@@ -440,7 +430,14 @@ pub(crate) fn finalize_fragment(
     let evidence = first
         .physical_overlap_length
         .map_or(evidence, |length| evidence.for_physical_overlap(length));
-    let detailed = detail_placement(evidence, &first, reference, policy, scratch)?;
+    let (qname, r1, r2, annotations, physical) =
+        build_record_shell(evidence, first.physical_overlap_length.is_some());
+    let targets = [
+        r1.first_molecule_observation(ReadRole::R1, &annotations),
+        r2.as_ref()
+            .and_then(|read| read.first_molecule_observation(ReadRole::R2, &annotations)),
+    ];
+    let detailed = detail_placement(evidence, &first, reference, policy, scratch, targets)?;
     let (mut all_best, memory) = common::collect(evidence, &detailed, scratch.memory.as_ref())?;
     common::mask_ambiguous_junctions(
         evidence,
@@ -472,6 +469,23 @@ pub(crate) fn finalize_fragment(
     common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
         .map_err(|error| MapperError::Invalid(error.to_string()))?;
 
+    // Masks can clear a selected observation. Do not take a new endpoint
+    // farther into the read even when a surviving base has a coordinate.
+    for (boundary, target) in all_best.endpoint_boundaries.iter_mut().zip(targets) {
+        if boundary.is_some()
+            && target
+                .and_then(|raw| {
+                    all_best
+                        .raw_reference
+                        .binary_search_by_key(&raw, |r| r.raw)
+                        .ok()
+                })
+                .is_none_or(|i| all_best.raw_reference[i].contig_id.is_none())
+        {
+            *boundary = None;
+        }
+    }
+
     let (representative, total_aligned_atoms) =
         build_representative(detailed, &mut component_confidence);
     let mapq_evidence = mapq_evidence.map(|mut features| {
@@ -479,8 +493,6 @@ pub(crate) fn finalize_fragment(
         features.aligned_atoms = total_aligned_atoms;
         features
     });
-    let (qname, r1, r2, annotations, physical) =
-        build_record_shell(evidence, first.physical_overlap_length.is_some());
     let record = FragmentRecord {
         fragment_id: evidence.fragment_id(),
         global_ordinal: evidence.global_ordinal(),
@@ -573,6 +585,7 @@ fn detail_placement(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     scratch: &mut FinalizerScratch,
+    targets: [Option<RawObservationKey>; 2],
 ) -> Result<DetailedPlacement, MapperError> {
     let mut segments = Vec::with_capacity(placement.segments.len());
     let mut query_only_insertions = Vec::new();
@@ -595,13 +608,14 @@ fn detail_placement(
                 segment.comparison,
                 policy,
                 scratch,
+                targets,
             )?;
             pieces.push(DetailedPiece {
                 span: piece.span,
                 score: detail.score,
                 columns: detail.columns,
                 common_correspondence: detail.common_correspondence,
-                common_base_between: detail.common_base_between,
+                endpoint_boundaries: detail.endpoint_boundaries,
                 chemistry: piece.span.map(|_| segment.comparison),
             });
         }
@@ -678,6 +692,7 @@ fn detail_piece(
     comparison: ComparisonPolicy,
     policy: WholeFragmentScorePolicy,
     scratch: &mut FinalizerScratch,
+    targets: [Option<RawObservationKey>; 2],
 ) -> Result<ExactDetail, MapperError> {
     let Some(span) = piece.span else {
         let atoms = &piece.assigned_atoms;
@@ -692,7 +707,7 @@ fn detail_piece(
                 })
                 .collect(),
             common_correspondence: atoms.iter().map(|&atom| (atom, None)).collect(),
-            common_base_between: vec![[None; 2]; atoms.len()],
+            endpoint_boundaries: [None; 2],
         });
     };
     let reference_len = span.end - span.start;
@@ -705,8 +720,25 @@ fn detail_piece(
         gap_open_cost: policy.gap_open_cost,
         gap_extend_cost: policy.gap_extend_cost,
     };
-    detail_exact_span(scratch, span.start, alignment_policy, piece.score)
-        .map_err(|error: io::Error| MapperError::Invalid(error.to_string()))
+    let end_columns = targets.map(|target| {
+        let target = target?;
+        let index = scratch
+            .atoms
+            .iter()
+            .position(|atom| atom.atom.observations().any(|raw| raw_key(raw) == target))?;
+        // R2 runs in the opposite physical direction; edges are in reference order.
+        let after =
+            (target.role == ReadRole::R2) == (span.orientation == GenomicOrientation::Forward);
+        Some((index, u64::from(after)))
+    });
+    detail_exact_span(
+        scratch,
+        span.start,
+        alignment_policy,
+        piece.score,
+        end_columns,
+    )
+    .map_err(|error: io::Error| MapperError::Invalid(error.to_string()))
 }
 
 /// The reference coordinate of each atom on the representative path, or `None`

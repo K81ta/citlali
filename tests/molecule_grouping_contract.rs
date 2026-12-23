@@ -279,7 +279,6 @@ fn chimera_record_with_cuts(
         template_intervals: vec![RawInterval { start: 0, end: 12 }],
     });
     let mut raw_reference = Vec::new();
-    let mut boundaries = Vec::new();
     let mut segments = Vec::new();
     let mut components = Vec::new();
     for (component, origin, physical_range) in [(0, 0, 0..left_end), (1, 6, right_start..12)] {
@@ -312,13 +311,6 @@ fn chimera_record_with_cuts(
                     technical: false,
                 });
             }
-            boundaries.push(BoundaryInvariant {
-                atom,
-                contig_id: Some(component),
-                reference_before: Some(coordinate),
-                reference_after: Some(coordinate + 1),
-                orientation: Some(GenomicOrientation::Forward),
-            });
         }
         segments.push(RepresentativeSegment {
             contig_id: component,
@@ -403,10 +395,8 @@ fn chimera_record_with_cuts(
         transitions: vec![SegmentTransitionKind::ObservedSplit],
     });
     record.all_best = Some(AllBestInvariant {
-        segment_piece_counts: Some(vec![1, 1]),
-        transitions: Some(vec![SegmentTransitionKind::ObservedSplit]),
         raw_reference,
-        boundaries,
+        endpoint_boundaries: [Some(0), Some(6)],
     });
     record.component_confidence = components;
     record
@@ -861,7 +851,7 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
 #[test]
 fn none_uses_resolved_site_facts_without_grouping_endpoints_and_rejects_equal_best() {
     let mut unresolved = coordinate_record(2);
-    unresolved.all_best.as_mut().unwrap().boundaries[0].reference_before = None;
+    unresolved.all_best.as_mut().unwrap().endpoint_boundaries[0] = None;
     let mut source_unresolved = coordinate_record(4);
     source_unresolved.all_best.as_mut().unwrap().raw_reference[0].chemistry = None;
     let mut equal_best = coordinate_record(3);
@@ -902,12 +892,7 @@ fn canonical_cytosine_rows_ignore_fragment_direction_and_keep_complementary_cpg_
         raw.orientation = Some(GenomicOrientation::Reverse);
         raw.reference_coordinate = Some(13 - raw.raw.raw_offset);
     }
-    for boundary in &mut reverse.all_best.as_mut().unwrap().boundaries {
-        boundary.orientation = Some(GenomicOrientation::Reverse);
-        let coordinate = 13 - boundary.atom.first.raw_offset;
-        boundary.reference_before = Some(coordinate);
-        boundary.reference_after = Some(coordinate + 1);
-    }
+    reverse.all_best.as_mut().unwrap().endpoint_boundaries[0] = Some(12);
     let segment = &mut reverse.representative.as_mut().unwrap().segments[0];
     segment.orientation = GenomicOrientation::Reverse;
     for (atom, coordinate) in &mut segment.columns {
@@ -966,12 +951,7 @@ fn overlapping_record(ordinal: u64) -> FragmentRecord {
     }
     common.raw_reference.extend(mate);
     common.raw_reference.sort_by_key(|raw| raw.raw);
-    for boundary in &mut common.boundaries {
-        boundary.atom.second = Some(RawObservationKey {
-            role: ReadRole::R2,
-            raw_offset: 13 - boundary.atom.first.raw_offset,
-        });
-    }
+    common.endpoint_boundaries[1] = Some(12);
     let representative = paired.representative.as_mut().unwrap();
     representative.relation = FragmentRelation::Overlap {
         r2_start_r1_index: 2,
@@ -1009,11 +989,7 @@ fn mate_overlap_is_joint_physical_evidence() {
 }
 
 fn remove_outer_boundary(record: &mut FragmentRecord, role: ReadRole) {
-    let boundaries = &mut record.all_best.as_mut().unwrap().boundaries;
-    match role {
-        ReadRole::R1 => boundaries.first_mut().unwrap().reference_before = None,
-        ReadRole::R2 => boundaries.last_mut().unwrap().reference_after = None,
-    }
+    record.all_best.as_mut().unwrap().endpoint_boundaries[role.index()] = None;
 }
 
 #[test]

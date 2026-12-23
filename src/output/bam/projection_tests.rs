@@ -163,10 +163,8 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
             transitions: vec![SegmentTransitionKind::ObservedSplit],
         }),
         all_best: Some(AllBestInvariant {
-            segment_piece_counts: Some(vec![1, 1]),
-            transitions: Some(vec![SegmentTransitionKind::ObservedSplit]),
             raw_reference: Vec::new(),
-            boundaries: Vec::new(),
+            endpoint_boundaries: [None; 2],
         }),
         mapq_evidence: Some(MapqEvidence {
             aligned_atoms: 37,

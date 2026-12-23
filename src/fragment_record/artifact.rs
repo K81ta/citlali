@@ -58,7 +58,7 @@ fn grow_buffer(
 
 pub const EXTENSION: &str = "citlali-fragments";
 /// Increase this whenever the layout below changes. Older files are refused.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -710,9 +710,9 @@ impl ArtifactReader {
         // The version comes first, so that an older layout is never decoded.
         let (version, _) = postcard::take_from_bytes::<u32>(&bytes).map_err(err)?;
         if version != FORMAT_VERSION {
-            return Err(err(
-                "this fragment file was written by another CITLALI version; map the FASTQs again",
-            ));
+            return Err(err(format!(
+                "this fragment file uses format {version}, but this CITLALI reads format {FORMAT_VERSION}; export it with the producing release or map the FASTQs again",
+            )));
         }
         let decoded_bytes = admission::header(&bytes)?;
         account
@@ -919,7 +919,7 @@ impl ArtifactReader {
 mod tests {
     use super::*;
     use crate::fragment_record::{
-        AnalysisMode, BaseEvent, BoundaryInvariant, ChemistryComparison, ComponentAssignment,
+        AnalysisMode, BaseEvent, ChemistryComparison, ComponentAssignment,
         ComponentAssignmentPiece, ComponentMapqEvidence, ComponentRawInterval, EditRun,
         EvidenceRole, FragmentEndIntervals, FragmentRelation, GenomicOrientation,
         MoleculeGroupingPolicy, RawAtom, RawInterval, RawObservationKey, RawReferenceInvariant,
@@ -1003,6 +1003,9 @@ mod tests {
     fn mapped_fixture_record(global_ordinal: u64) -> FragmentRecord {
         let mut valid = fixture_record(global_ordinal);
         valid.state = MappingState::Mapped;
+        valid.annotations[0].raw_start = 1;
+        valid.annotations[0].raw_end = 2;
+        valid.r2.as_mut().unwrap().template_intervals = vec![RawInterval { start: 3, end: 4 }];
         let r1 = RawObservationKey {
             role: ReadRole::R1,
             raw_offset: 0,
@@ -1044,19 +1047,8 @@ mod tests {
             technical: false,
         };
         valid.all_best = Some(AllBestInvariant {
-            segment_piece_counts: Some(vec![1]),
-            transitions: Some(Vec::new()),
             raw_reference: vec![common(r1, r2), common(r2, r1)],
-            boundaries: vec![BoundaryInvariant {
-                atom: RawAtom {
-                    first: r1,
-                    second: Some(r2),
-                },
-                contig_id: Some(0),
-                reference_before: Some(0),
-                reference_after: Some(1),
-                orientation: Some(GenomicOrientation::Forward),
-            }],
+            endpoint_boundaries: [Some(0), Some(1)],
         });
         valid.component_confidence = vec![ComponentConfidence {
             assignment: ComponentAssignment {
@@ -1437,10 +1429,6 @@ mod tests {
         let mut record = mapped_fixture_record(0);
         let common = record.all_best.as_mut().unwrap();
         common.raw_reference.reverse();
-        let mut boundary = common.boundaries[0].clone();
-        boundary.atom.second = None;
-        common.boundaries.push(boundary);
-        common.boundaries.reverse();
         record.validate().unwrap();
 
         let placement = record.representative.as_mut().unwrap();
@@ -1545,8 +1533,7 @@ mod tests {
         for raw in &mut common.raw_reference {
             raw.reference_coordinate = Some(7);
         }
-        common.boundaries[0].reference_before = Some(7);
-        common.boundaries[0].reference_after = Some(8);
+        common.endpoint_boundaries = [Some(7), Some(8)];
         assert_eq!(write_and_read("end_ok", &end_ok).unwrap(), end_ok);
 
         // Unknown contig_id in representative segment.
@@ -1583,19 +1570,23 @@ mod tests {
 
         // All-best boundary reference_after == contig_len + 1 (out of bounds for 0..=8).
         let mut bad_boundary = mapped_fixture_record(0);
-        bad_boundary.all_best.as_mut().unwrap().boundaries[0].reference_after = Some(9);
+        bad_boundary.all_best.as_mut().unwrap().endpoint_boundaries[1] = Some(9);
         let err = write_and_read("bad_boundary", &bad_boundary).unwrap_err();
         assert!(
             matches!(err, ArtifactError::Invalid(ref msg) if msg.contains("exceeds contig length")),
             "{err}"
         );
 
-        // All-best boundary with unknown contig_id.
+        // A saved endpoint must use the contig of the selected raw observation.
         let mut bad_boundary_contig = mapped_fixture_record(0);
-        bad_boundary_contig.all_best.as_mut().unwrap().boundaries[0].contig_id = Some(99);
+        let common = bad_boundary_contig.all_best.as_mut().unwrap();
+        for raw in &mut common.raw_reference {
+            raw.contig_id = None;
+            raw.reference_coordinate = None;
+        }
         let err = write_and_read("bad_boundary_contig", &bad_boundary_contig).unwrap_err();
         assert!(
-            matches!(err, ArtifactError::Invalid(ref msg) if msg.contains("unknown contig ID")),
+            matches!(err, ArtifactError::Invalid(ref msg) if msg.contains("boundary coordinate lacks contig ID")),
             "{err}"
         );
     }
