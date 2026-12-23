@@ -338,39 +338,28 @@ fn run_mapper_inner(
         let mut results = &result_rx;
         let (mut work_open, mut results_open) = (true, true);
         while work_open || results_open {
-            // Drain the results already waiting, then try one group of mapping
-            // work. A steady stream of out-of-order results cannot starve it.
-            for _ in 0..results.len() {
-                if let Ok(message) = results.try_recv() {
-                    handle(message);
-                }
-            }
-            let item = match work.try_recv() {
-                Ok(item) => item,
-                Err(_) => channel::select_biased! {
-                    recv(results) -> message => {
-                        match message {
-                            Ok(message) => handle(message),
-                            Err(_) => {
-                                results_open = false;
-                                results = &no_results;
-                            }
+            let item = channel::select_biased! {
+                recv(results) -> message => {
+                    match message {
+                        Ok(message) => handle(message),
+                        Err(_) => {
+                            results_open = false;
+                            results = &no_results;
                         }
-                        continue;
-                    },
-                    recv(work) -> item => {
-                        match item {
-                            Ok(item) => item,
-                            Err(_) => {
-                                work_open = false;
-                                work = &no_work;
-                                continue;
-                            }
+                    }
+                    continue;
+                },
+                recv(work) -> item => {
+                    match item {
+                        Ok(item) => item,
+                        Err(_) => {
+                            work_open = false;
+                            work = &no_work;
+                            continue;
                         }
-                    },
+                    }
                 },
             };
-
             let WorkItem {
                 batch,
                 start,
@@ -380,6 +369,11 @@ fn run_mapper_inner(
             } = item;
             drop(queued_item);
             for index in start..end {
+                // Only the caller can publish results. Check for them between
+                // fragments, not just when an entire work group finishes.
+                while let Ok(message) = results.try_recv() {
+                    handle(message);
+                }
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
@@ -734,10 +728,6 @@ pub(crate) enum RuntimeError {
         batch_bytes: usize,
         maximum_admissible_bytes: usize,
     },
-    ResultTooLarge {
-        result_bytes: usize,
-        result_queue_byte_limit: usize,
-    },
     CounterOverflow(&'static str),
     ThreadSpawn {
         role: &'static str,
@@ -779,13 +769,6 @@ impl fmt::Display for RuntimeError {
             } => write!(
                 f,
                 "input batch requires {batch_bytes} accounted bytes but this runtime can admit at most {maximum_admissible_bytes} bytes at once"
-            ),
-            Self::ResultTooLarge {
-                result_bytes,
-                result_queue_byte_limit,
-            } => write!(
-                f,
-                "mapped fragment requires {result_bytes} buffered bytes but the result byte limit is {result_queue_byte_limit} bytes"
             ),
             Self::CounterOverflow(name) => write!(f, "runtime {name} overflow"),
             Self::ThreadSpawn { role, source } => write!(f, "could not start {role} thread: {source}"),
@@ -1552,13 +1535,13 @@ mod tests {
     }
 
     #[test]
-    fn a_record_larger_than_the_result_queue_is_rejected() {
+    fn records_larger_than_the_result_queue_are_delivered_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
         let reads = dir.path().join("reads.fq");
         fs::write(&fasta, b">chr1\nC\n").unwrap();
-        fs::write(&reads, b"@fragment\nC\n+\nI\n").unwrap();
+        fs::write(&reads, b"@fragment\nC\n+\nI\n".repeat(64)).unwrap();
         prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let index = SearchIndex::open(
@@ -1589,18 +1572,26 @@ mod tests {
                 )],
                 context,
                 runtime,
-                |_| {
+                |record| {
+                    assert_eq!(record.as_record().global_ordinal, emitted);
                     emitted += 1;
                     Ok::<(), String>(())
                 },
             );
-            if stages == super::RunStages::Serial {
-                assert!(outcome.is_ok());
-                assert_eq!(emitted, 1);
-            } else {
-                assert!(matches!(outcome, Err(RuntimeError::ResultTooLarge { .. })));
-                assert_eq!(emitted, 0);
-            }
+            assert_eq!(outcome.unwrap().memory.current_bytes, 0);
+            assert_eq!(emitted, 64);
         }
+    }
+
+    #[test]
+    fn an_oversize_result_exclusively_occupies_the_queue_byte_budget() {
+        use std::sync::atomic::AtomicBool;
+
+        let gate = super::CapacityGate::new(64, "result queue byte limit").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let oversize = gate.acquire(65, true, &cancelled).unwrap().unwrap();
+        assert!(gate.try_acquire(1).unwrap().is_none());
+        drop(oversize);
+        assert!(gate.try_acquire(64).unwrap().is_some());
     }
 }

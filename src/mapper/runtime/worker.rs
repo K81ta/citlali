@@ -182,9 +182,11 @@ impl MappingWorkers<'_> {
         else {
             return Ok(());
         };
+        // The queue watermark is not a record size limit. A larger record
+        // can use the queue alone; its actual bytes are already accounted.
         let Some(result_bytes_credit) =
             self.result_byte_gate
-                .acquire(record_bytes, false, self.cancelled)?
+                .acquire(record_bytes, true, self.cancelled)?
         else {
             return Ok(());
         };
@@ -213,14 +215,6 @@ impl MappingWorkers<'_> {
         };
         let record_bytes = Self::delivery_bytes(&mapped.record);
         mapped.record_memory.ensure(record_bytes)?;
-        // Apply the per-record limit before choosing how the result reaches the
-        // sink, so scheduling decisions cannot change admission.
-        if record_bytes > self.config.result_queue_byte_limit {
-            return Err(RuntimeError::ResultTooLarge {
-                result_bytes: record_bytes,
-                result_queue_byte_limit: self.config.result_queue_byte_limit,
-            });
-        }
         Ok(Some((
             ResultEnvelope {
                 record: mapped.record,
