@@ -536,7 +536,6 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             .unwrap();
         bam.read_header().unwrap();
         let mut count_records = 0;
-        let mut molecule_ids = BTreeMap::new();
         for alignment in bam.records() {
             let alignment = alignment.unwrap();
             let contig = alignment.reference_sequence_id().unwrap().unwrap();
@@ -562,13 +561,21 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
                 grouping != MoleculeGroupingPolicy::None && ordinal % 3 == 0
             );
             let data = alignment.data();
-            let id = data.get(&Tag::new(b'Z', b'M')).unwrap().unwrap();
-            let noodles_sam::alignment::record::data::field::Value::String(id) = id else {
-                panic!("ZM must be a string");
+            assert!(data.get(&Tag::new(b'Z', b'M')).is_none());
+            // The first two fragments per chemistry share a cut; the third is
+            // incompatible despite matching outer endpoints and diagonals.
+            let expected_state: &[u8] = if grouping == MoleculeGroupingPolicy::None {
+                b"unresolved"
+            } else if ordinal % 3 == 2 {
+                b"singleton"
+            } else {
+                b"resolved_group"
             };
-            if let Some(previous) = molecule_ids.insert(ordinal, id.to_vec()) {
-                assert_eq!(previous, id);
-            }
+            assert!(matches!(
+                data.get(&Tag::new(b'Z', b'D')).unwrap().unwrap(),
+                noodles_sam::alignment::record::data::field::Value::String(value)
+                    if value == expected_state
+            ));
             let zk = data.get(&Tag::new(b'Z', b'K')).unwrap().unwrap();
             assert!(
                 matches!(zk, noodles_sam::alignment::record::data::field::Value::String(value) if value == format!("component={contig}").as_bytes())
@@ -600,12 +607,6 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             count_records += 1;
         }
         assert_eq!(count_records, 24);
-        if grouping == MoleculeGroupingPolicy::Coordinate {
-            for ordinal in [0, 3] {
-                assert_eq!(molecule_ids[&ordinal], molecule_ids[&(ordinal + 1)]);
-                assert_ne!(molecule_ids[&ordinal], molecule_ids[&(ordinal + 2)]);
-            }
-        }
     }
 }
 
