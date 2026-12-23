@@ -235,9 +235,8 @@ fn finalize(
     let grouped_ms = elapsed_ms();
     let methylation_settings = meth.as_ref().map(MolecularMethylationConsumer::settings);
     const OUTPUT_STACK_BYTES: usize = 1024 * 1024;
-    let output_threads = run
-        .map_or(output_threads, |stats| stats.active_worker_count)
-        .max(1);
+    // Mapping workers have joined; reuse the whole requested budget for output.
+    let output_threads = output_threads.max(1);
     let parallel = output_threads > 1;
     // With both sorts in memory, only the BAM sink can still request
     // additional credit. Leave it room when admitting the extra stack.

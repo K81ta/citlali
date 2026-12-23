@@ -25,7 +25,25 @@ pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
 const SCHEDULER_PROGRESS_RESERVE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunStages {
+    Serial,
+    CombinedReadMap,
+    Separate,
+}
+
+impl RunStages {
+    pub(crate) fn for_threads(threads: usize) -> Self {
+        match threads {
+            1 => Self::Serial,
+            2 => Self::CombinedReadMap,
+            _ => Self::Separate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeConfig {
+    pub stages: RunStages,
     pub worker_count: usize,
     pub input_batch_byte_target: usize,
     pub memory_budget_bytes: usize,
@@ -199,14 +217,6 @@ fn run_mapper_inner(
             )
         })?;
 
-    let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(config.work_queue_item_limit);
-    let work_rx = Arc::new(Mutex::new(work_rx));
-    let (result_tx, result_rx) =
-        mpsc::sync_channel::<RuntimeMessage>(config.result_queue_item_limit);
-
-    let mut delivery = OrderedDelivery::default();
-    let mut first_error: Option<RuntimeError> = None;
-
     let workers = MappingWorkers {
         context,
         config,
@@ -217,6 +227,37 @@ fn run_mapper_inner(
         result_item_gate: &result_item_gate,
         cancelled: &cancelled,
     };
+    if config.stages == RunStages::Serial {
+        map_input(
+            sources,
+            &workers,
+            maximum_admissible_input,
+            &cancelled,
+            |fragment, scratch| {
+                if let Some(mut mapped) = workers.map_record(fragment, scratch)? {
+                    mapped
+                        .record_memory
+                        .ensure(mapped.record.as_record().owned_heap_bytes())?;
+                    sink(mapped.record).map_err(RuntimeError::Sink)?;
+                }
+                Ok(())
+            },
+        )?;
+        let snapshot = memory.snapshot();
+        debug_assert_eq!(snapshot.current_bytes, 0);
+        return Ok(RuntimeStats {
+            memory: snapshot,
+            active_worker_count: 1,
+        });
+    }
+    let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(config.work_queue_item_limit);
+    let work_rx = Arc::new(Mutex::new(work_rx));
+    let (result_tx, result_rx) =
+        mpsc::sync_channel::<RuntimeMessage>(config.result_queue_item_limit);
+
+    let mut delivery = OrderedDelivery::default();
+    let mut first_error: Option<RuntimeError> = None;
+
     thread::scope(|scope| {
         let producer_result_tx = result_tx.clone();
         // Only the input producer owns the work sender. Its exit wakes every
@@ -225,18 +266,34 @@ fn run_mapper_inner(
             .stack_size(THREAD_STACK_BYTES)
             .spawn_scoped(scope, || {
                 let errors = producer_result_tx;
-                if let Err(error) = producer_loop(
-                    sources,
-                    config,
-                    maximum_admissible_input,
-                    validated.progress_reserve_bytes,
-                    &memory,
-                    &work_byte_gate,
-                    &work_item_gate,
-                    &in_flight_gate,
-                    &cancelled,
-                    work_tx,
-                ) {
+                let result = if config.stages == RunStages::CombinedReadMap {
+                    map_input(
+                        sources,
+                        &workers,
+                        maximum_admissible_input,
+                        &cancelled,
+                        |fragment, scratch| {
+                            if let Some(credit) = in_flight_gate.acquire(1, false, &cancelled)? {
+                                workers.process_fragment(fragment, credit, &errors, scratch)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                } else {
+                    producer_loop(
+                        sources,
+                        config,
+                        maximum_admissible_input,
+                        validated.progress_reserve_bytes,
+                        &memory,
+                        &work_byte_gate,
+                        &work_item_gate,
+                        &in_flight_gate,
+                        &cancelled,
+                        work_tx,
+                    )
+                };
+                if let Err(error) = result {
                     send_runtime_error(&errors, &cancelled, error);
                 }
             })
@@ -245,8 +302,13 @@ fn run_mapper_inner(
                 source,
             })?;
 
-        let mut worker_handles = Vec::with_capacity(validated.active_workers);
-        for _ in 0..validated.active_workers {
+        let separate_workers = if config.stages == RunStages::Separate {
+            validated.active_workers
+        } else {
+            0
+        };
+        let mut worker_handles = Vec::with_capacity(separate_workers);
+        for _ in 0..separate_workers {
             let worker_rx = work_rx.clone();
             let worker_result_tx = result_tx.clone();
             let started = thread::Builder::new()
@@ -287,7 +349,11 @@ fn run_mapper_inner(
         }
 
         if producer_handle.join().is_err() && first_error.is_none() {
-            first_error = Some(RuntimeError::ProducerPanic);
+            first_error = Some(if config.stages == RunStages::CombinedReadMap {
+                RuntimeError::WorkerPanic
+            } else {
+                RuntimeError::ProducerPanic
+            });
             cancelled.store(true, Ordering::Release);
         }
         for handle in worker_handles {
@@ -309,6 +375,42 @@ fn run_mapper_inner(
         memory: memory_snapshot,
         active_worker_count: validated.active_workers,
     })
+}
+
+// Both small configurations parse on the mapping thread and reuse the
+// admitted input batches and mapper from the separated-stage path.
+fn map_input(
+    sources: Vec<InputSource>,
+    workers: &MappingWorkers<'_>,
+    maximum_admissible_input: usize,
+    cancelled: &Arc<AtomicBool>,
+    mut map: impl FnMut(
+        crate::input::FragmentView<'_>,
+        &mut crate::mapper::finalizer::FinalizerScratch,
+    ) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let mut reader = InputReader::with_memory(
+        sources,
+        workers.config.input_batch_byte_target,
+        workers.memory.clone(),
+        workers.progress_reserve_bytes,
+        maximum_admissible_input,
+        cancelled.clone(),
+    )?;
+    while !cancelled.load(Ordering::Acquire) {
+        let Some(batch) = reader.next_batch()? else {
+            break;
+        };
+        // Drop scratch before admitting another batch on this thread.
+        let mut scratch = crate::mapper::finalizer::FinalizerScratch::new();
+        for fragment in batch.fragments() {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            map(fragment, &mut scratch)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,6 +800,7 @@ mod tests {
 
     pub(super) fn config(memory_budget_bytes: usize) -> RuntimeConfig {
         RuntimeConfig {
+            stages: super::RunStages::Separate,
             worker_count: 1,
             input_batch_byte_target: 128,
             memory_budget_bytes,
@@ -1139,22 +1242,77 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        let mut runtime = config(16 << 20);
-        runtime.worker_count = 4;
-        let source = InputSource::single(1, reads).with_sample_library(
-            SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-        );
-        let mut emitted = 0;
-        let error = run_captured_records(vec![source], context, runtime, |_| {
-            emitted += 1;
-            if emitted == 3 {
-                return Err("write failed".to_owned());
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(matches!(error, RuntimeError::Sink(message) if message == "write failed"));
-        assert_eq!(emitted, 3);
+        for stages in [
+            super::RunStages::Serial,
+            super::RunStages::CombinedReadMap,
+            super::RunStages::Separate,
+        ] {
+            let mut runtime = config(16 << 20);
+            runtime.stages = stages;
+            runtime.worker_count = if stages == super::RunStages::Separate {
+                4
+            } else {
+                1
+            };
+            let source = InputSource::single(1, reads.clone()).with_sample_library(
+                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
+            );
+            let mut emitted = 0;
+            let error = run_captured_records(vec![source], context, runtime, |_| {
+                emitted += 1;
+                if emitted == 3 {
+                    return Err("write failed".to_owned());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(matches!(error, RuntimeError::Sink(message) if message == "write failed"));
+            assert_eq!(emitted, 3);
+        }
+    }
+
+    #[test]
+    fn a_late_fastq_error_stops_each_stage_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let artifact = dir.path().join("reference.ref");
+        let reads = dir.path().join("reads.fq");
+        fs::write(&fasta, b">chr1\nCCAACACCAACCCC\n").unwrap();
+        prepare_reference(&fasta, &artifact).unwrap();
+        let mut input = b"@fragment\nAACACCAA\n+\nIIIIIIII\n".repeat(16);
+        input.extend_from_slice(b"@broken\nAACACCAA\n+\nII\n");
+        fs::write(&reads, input).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let index = SearchIndex::open(
+            &artifact,
+            crate::search::SearchSpace::Dna,
+            reference.reference_id(),
+        )
+        .unwrap();
+        let context = MapperRunContext {
+            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            mode: AnalysisMode::Dna,
+            reference: &reference,
+            index: std::slice::from_ref(&index),
+        };
+        for stages in [
+            super::RunStages::Serial,
+            super::RunStages::CombinedReadMap,
+            super::RunStages::Separate,
+        ] {
+            let mut runtime = config(4 << 20);
+            runtime.stages = stages;
+            runtime.input_batch_byte_target = 1;
+            let source = InputSource::single(1, reads.clone()).with_sample_library(
+                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
+            );
+            let error =
+                run_captured_records(vec![source], context, runtime, |_| Ok(())).unwrap_err();
+            assert!(
+                matches!(error, RuntimeError::Input(_)),
+                "{stages:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -1244,13 +1402,15 @@ mod tests {
                 index: &indexes,
             };
             let mut expected = None;
-            for (memory, workers, batch) in [
-                (4 << 20, 1, 1),
-                (4 << 20, 1, 4096),
-                (32 << 20, 2, 4096),
-                (32 << 20, 4, 4096),
+            for (stages, memory, workers, batch) in [
+                (super::RunStages::Serial, 4 << 20, 1, 1),
+                (super::RunStages::CombinedReadMap, 4 << 20, 1, 1),
+                (super::RunStages::CombinedReadMap, 4 << 20, 1, 4096),
+                (super::RunStages::Separate, 32 << 20, 2, 4096),
+                (super::RunStages::Separate, 32 << 20, 4, 4096),
             ] {
                 let mut runtime = config(memory);
+                runtime.stages = stages;
                 runtime.worker_count = workers;
                 runtime.result_queue_byte_limit = 256 * 1024;
                 runtime.input_batch_byte_target = batch;

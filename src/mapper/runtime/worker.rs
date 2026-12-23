@@ -161,63 +161,18 @@ impl MappingWorkers<'_> {
         )?))
     }
 
-    fn process_fragment(
+    pub(super) fn process_fragment(
         &self,
         fragment: FragmentView<'_>,
         in_flight: CapacityCredit,
         result_tx: &mpsc::SyncSender<RuntimeMessage>,
         scratch: &mut FinalizerScratch,
     ) -> Result<(), RuntimeError> {
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::begin_mapping();
-        let mut metadata = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
-        metadata.ensure(512)?;
-        let interpretation = {
-            let mut workspace = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
-            workspace.ensure(crate::fragment::FragmentInterpreter::workspace_bytes(
-                fragment,
-            ))?;
-            self.context
-                .interpreter
-                .interpret(fragment)
-                .map_err(RuntimeError::Mapper)?
+        let Some(mapped) = self.map_record(fragment, scratch)? else {
+            return Ok(());
         };
-        let evidence = FragmentEvidenceView::new(fragment, &interpretation);
-        let candidates =
-            if can_exceed_floor(evidence, self.config.search_policy.validity_floor.score()) {
-                let Some(windows) = self.discover(evidence)? else {
-                    return Ok(());
-                };
-                Some(windows)
-            } else {
-                None
-            };
-        // A homologous stretch at both inner ends also looks like an overlap.
-        let separated = interpretation.without_direct_overlap();
-        let separated = separated
-            .as_ref()
-            .map(|open| FragmentEvidenceView::new(fragment, open));
-        let mapped = match map_fragment(
-            evidence,
-            candidates,
-            separated,
-            |evidence| self.discover(evidence),
-            self.context,
-            self.config,
-            scratch,
-            self.memory,
-            self.progress_reserve_bytes,
-        ) {
-            Err(RuntimeError::Cancelled) => return Ok(()),
-            mapped => mapped?,
-        };
-
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::finish_mapping(evidence.global_ordinal());
         let mut record_memory = mapped.record_memory;
         let record = mapped.record;
-        drop(interpretation);
-        drop(metadata);
         // Capture scratch has been released. Charge the retained record and its
         // envelope, including its share of ordered delivery storage.
         let record_bytes = record.as_record().owned_heap_bytes()
@@ -254,11 +209,65 @@ impl MappingWorkers<'_> {
         }
         Ok(())
     }
+
+    pub(super) fn map_record(
+        &self,
+        fragment: FragmentView<'_>,
+        scratch: &mut FinalizerScratch,
+    ) -> Result<Option<MappedFragmentWork>, RuntimeError> {
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::begin_mapping();
+        let mut metadata = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
+        metadata.ensure(512)?;
+        let interpretation = {
+            let mut workspace = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
+            workspace.ensure(crate::fragment::FragmentInterpreter::workspace_bytes(
+                fragment,
+            ))?;
+            self.context
+                .interpreter
+                .interpret(fragment)
+                .map_err(RuntimeError::Mapper)?
+        };
+        let evidence = FragmentEvidenceView::new(fragment, &interpretation);
+        let candidates =
+            if can_exceed_floor(evidence, self.config.search_policy.validity_floor.score()) {
+                let Some(windows) = self.discover(evidence)? else {
+                    return Ok(None);
+                };
+                Some(windows)
+            } else {
+                None
+            };
+        // A homologous stretch at both inner ends also looks like an overlap.
+        let separated = interpretation.without_direct_overlap();
+        let separated = separated
+            .as_ref()
+            .map(|open| FragmentEvidenceView::new(fragment, open));
+        let mapped = match map_fragment(
+            evidence,
+            candidates,
+            separated,
+            |evidence| self.discover(evidence),
+            self.context,
+            self.config,
+            scratch,
+            self.memory,
+            self.progress_reserve_bytes,
+        ) {
+            Err(RuntimeError::Cancelled) => return Ok(None),
+            mapped => mapped?,
+        };
+
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::finish_mapping(evidence.global_ordinal());
+        Ok(Some(mapped))
+    }
 }
 
-struct MappedFragmentWork {
-    record: CapturedFragmentRecord,
-    record_memory: MemoryAccount,
+pub(super) struct MappedFragmentWork {
+    pub(super) record: CapturedFragmentRecord,
+    pub(super) record_memory: MemoryAccount,
 }
 
 #[allow(clippy::too_many_arguments)]
