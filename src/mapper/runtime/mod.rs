@@ -391,7 +391,7 @@ fn run_mapper_inner(
                     credit,
                     &mut scratch,
                 ) {
-                    Ok(Some(envelope)) => handle(RuntimeMessage::Mapped(Box::new(envelope))),
+                    Ok(Some((envelope, _))) => handle(RuntimeMessage::Mapped(Box::new(envelope))),
                     Ok(None) => {}
                     Err(error) => handle(RuntimeMessage::Error(error)),
                 }
@@ -1573,12 +1573,18 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        let mut runtime = config(16 * 1024 * 1024);
-        runtime.result_queue_byte_limit = 64;
-        let mut emitted = 0;
-        let outcome =
-            run_captured_records(
-                vec![InputSource::single(1, reads).with_sample_library(
+        for (stages, workers) in [
+            (super::RunStages::Pipelined, 1),
+            (super::RunStages::Pipelined, 4),
+            (super::RunStages::Serial, 1),
+        ] {
+            let mut runtime = config(16 * 1024 * 1024);
+            runtime.stages = stages;
+            runtime.worker_count = workers;
+            runtime.result_queue_byte_limit = 64;
+            let mut emitted = 0;
+            let outcome = run_captured_records(
+                vec![InputSource::single(1, reads.clone()).with_sample_library(
                     SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
                 )],
                 context,
@@ -1588,7 +1594,13 @@ mod tests {
                     Ok::<(), String>(())
                 },
             );
-        assert!(matches!(outcome, Err(RuntimeError::ResultTooLarge { .. })));
-        assert_eq!(emitted, 0);
+            if stages == super::RunStages::Serial {
+                assert!(outcome.is_ok());
+                assert_eq!(emitted, 1);
+            } else {
+                assert!(matches!(outcome, Err(RuntimeError::ResultTooLarge { .. })));
+                assert_eq!(emitted, 0);
+            }
+        }
     }
 }

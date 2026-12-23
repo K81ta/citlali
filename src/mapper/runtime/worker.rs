@@ -178,16 +178,10 @@ impl MappingWorkers<'_> {
         result_tx: &channel::Sender<RuntimeMessage>,
         scratch: &mut FinalizerScratch,
     ) -> Result<(), RuntimeError> {
-        let Some(mut envelope) = self.map_envelope(fragment, in_flight, scratch)? else {
+        let Some((mut envelope, record_bytes)) = self.map_envelope(fragment, in_flight, scratch)?
+        else {
             return Ok(());
         };
-        let record_bytes = Self::delivery_bytes(&envelope.record);
-        if record_bytes > self.config.result_queue_byte_limit {
-            return Err(RuntimeError::ResultTooLarge {
-                result_bytes: record_bytes,
-                result_queue_byte_limit: self.config.result_queue_byte_limit,
-            });
-        }
         let Some(result_bytes_credit) =
             self.result_byte_gate
                 .acquire(record_bytes, false, self.cancelled)?
@@ -213,20 +207,30 @@ impl MappingWorkers<'_> {
         fragment: FragmentView<'_>,
         in_flight: CapacityCredit,
         scratch: &mut FinalizerScratch,
-    ) -> Result<Option<ResultEnvelope>, RuntimeError> {
+    ) -> Result<Option<(ResultEnvelope, usize)>, RuntimeError> {
         let Some(mut mapped) = self.map_record(fragment, scratch)? else {
             return Ok(None);
         };
-        mapped
-            .record_memory
-            .ensure(Self::delivery_bytes(&mapped.record))?;
-        Ok(Some(ResultEnvelope {
-            record: mapped.record,
-            _record_memory: mapped.record_memory,
-            _in_flight: in_flight,
-            queued_bytes: None,
-            queued_item: None,
-        }))
+        let record_bytes = Self::delivery_bytes(&mapped.record);
+        mapped.record_memory.ensure(record_bytes)?;
+        // Apply the per-record limit before choosing how the result reaches the
+        // sink, so scheduling decisions cannot change admission.
+        if record_bytes > self.config.result_queue_byte_limit {
+            return Err(RuntimeError::ResultTooLarge {
+                result_bytes: record_bytes,
+                result_queue_byte_limit: self.config.result_queue_byte_limit,
+            });
+        }
+        Ok(Some((
+            ResultEnvelope {
+                record: mapped.record,
+                _record_memory: mapped.record_memory,
+                _in_flight: in_flight,
+                queued_bytes: None,
+                queued_item: None,
+            },
+            record_bytes,
+        )))
     }
 
     fn delivery_bytes(record: &CapturedFragmentRecord) -> usize {
