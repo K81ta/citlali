@@ -91,6 +91,10 @@ If your BAM is not already grouped by read name, first use
 `samtools collate -o name-collated.bam sample.bam`. This cannot recover bases
 that were hard-clipped in the BAM; use the original FASTQ when available.
 
+For paired-end PBAT or non-directional libraries aligned with Bismark, use the
+original paired FASTQs: [Bismark can swap the SAM R1/R2 flags for CTOT and CTOB pairs](https://github.com/FelixKrueger/Bismark/pull/1031),
+so `samtools fastq` can reverse the original mate order.
+
 ### Read the result
 
 Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs** is the number of pairs you supplied, then look at the same values as for the example. The two mates of a pair, and PCR copies of it, count as one molecule at a CpG. The report needs no network and can be sent as a single file. [See the report of the example](assets/examples/directional-wgbs.html).
