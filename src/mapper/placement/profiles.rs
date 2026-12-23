@@ -189,6 +189,14 @@ impl<'a> Profiles<'a> {
             _ => unreachable!("relation covers its atoms"),
         }
     }
+    pub(super) fn molecule_order(&self, r: &Relation, q: usize) -> MoleculeOrder {
+        let raw = self.atom(r, q).first;
+        let offset = raw.raw_offset() as isize;
+        match raw.mate() {
+            ReadRole::R1 => (false, offset),
+            ReadRole::R2 => (true, -offset),
+        }
+    }
     pub(super) fn seed_supported(
         &self,
         windows: &CandidateWindows,

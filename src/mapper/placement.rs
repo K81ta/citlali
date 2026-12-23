@@ -108,7 +108,50 @@ impl Component {
 pub(crate) struct Witnesses {
     ranked: Vec<Ranked>,
     diagnostics: crate::mapper::mapq::SearchDiagnostics,
+    /// Competitors that hold a place among the witnesses without a solution.
+    unsolved: Vec<Unsolved>,
     _memory: MemoryAccount,
+}
+
+/// Position of an observation along the molecule, whatever the length of the
+/// overlap: R1 forward, then what only R2 covers backward.
+type MoleculeOrder = (bool, isize);
+
+/// A competitor too weak to be solved. Its exact score does not matter for
+/// the MAPQ, but its existence does.
+#[derive(Clone, Copy)]
+struct Unsolved {
+    score: i64,
+    /// The first observation it explains. It can keep the sources before.
+    first: MoleculeOrder,
+}
+
+impl Witnesses {
+    /// Rank all competitors for the places that a solved one can take.
+    fn rank(&mut self) {
+        rank_witnesses(&mut self.ranked);
+        self.unsolved
+            .sort_unstable_by_key(|u| (std::cmp::Reverse(u.score), u.first));
+        self.unsolved.truncate(SearchPolicy::witnesses());
+        while self.ranked.len() + self.unsolved.len() > SearchPolicy::witnesses() {
+            let weakest = self.ranked.last().map(|w| w.score);
+            if self.unsolved.last().map(|u| u.score) < weakest {
+                self.unsolved.pop();
+            } else {
+                self.ranked.pop();
+            }
+        }
+    }
+
+    /// Score below which no competitor finds a place.
+    fn least(&self) -> Option<i64> {
+        if self.ranked.len() + self.unsolved.len() < SearchPolicy::witnesses() {
+            return None;
+        }
+        let ranked = self.ranked.last().map(|w| w.score);
+        let unsolved = self.unsolved.last().map(|u| u.score);
+        ranked.into_iter().chain(unsolved).min()
+    }
 }
 
 /// A raw overlap whose placement was questioned. Its witnesses compete with
@@ -231,7 +274,8 @@ impl<'a> Mapper<'a> {
     ) -> Result<(), MapperError> {
         found._memory.ensure(self.witness_bytes())?;
         found.ranked.append(&mut incumbent.found.ranked);
-        rank_witnesses(&mut found.ranked);
+        found.unsolved.append(&mut incumbent.found.unsolved);
+        found.rank();
         found.diagnostics.absorb(incumbent.found.diagnostics);
         self.windows.adopt_seeds(&incumbent.windows);
         self.incumbent = Some(incumbent);
@@ -250,13 +294,16 @@ impl<'a> Mapper<'a> {
     /// Room for the retained witnesses and as many new ones.
     fn witness_bytes(&self) -> usize {
         2 * SearchPolicy::witnesses()
-            * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
+            * (self.profiles.len() * size_of::<Component>()
+                + size_of::<Ranked>()
+                + size_of::<Unsolved>())
     }
 
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
         let mut found = Witnesses {
             ranked: Vec::new(),
             diagnostics: self.windows.diagnostics,
+            unsolved: Vec::new(),
             _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
         };
         if self.profiles.maximum <= i128::from(self.floor) {
@@ -287,15 +334,13 @@ impl<'a> Mapper<'a> {
             self.witness_bytes()
                 + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
-        let candidates = &mut found.ranked;
-        candidates.reserve(2 * SearchPolicy::witnesses());
+        found.ranked.reserve(2 * SearchPolicy::witnesses());
         for (upper, key) in schedule {
             // An overlap has its own raw-to-physical correspondence. Even a
             // relation that cannot win can supply the closest competitor.
             // The schedule is ordered by decreasing raw emission bound.
             if upper <= Cost::from(self.floor)
-                || (candidates.len() == SearchPolicy::witnesses()
-                    && upper < Cost::from(candidates.last().unwrap().score))
+                || found.least().is_some_and(|score| upper < Cost::from(score))
             {
                 break;
             }
@@ -308,17 +353,23 @@ impl<'a> Mapper<'a> {
             } else {
                 &windows.overlap
             };
-            let paths = refine::solve_witnesses(self, &prepared, active)?;
+            let support = prepared.physical_support;
+            let refine::Solution { paths, unsolved } =
+                refine::solve_witnesses(self, &prepared, active)?;
             // The reporting floor decides whether this physical
             // configuration can win. Keep weaker competing identities
             // in its margin even if they would not be reportable alone.
             if paths.first().is_some_and(|p| p.score > self.floor) {
-                candidates.extend(paths.into_iter().map(|mut p| {
-                    p.score += prepared.physical_support;
+                found.ranked.extend(paths.into_iter().map(|mut p| {
+                    p.score += support;
                     p
                 }));
+                found.unsolved.extend(unsolved.into_iter().map(|mut u| {
+                    u.score += support;
+                    u
+                }));
             }
-            rank_witnesses(candidates);
+            found.rank();
         }
         drop(windows);
         drop(reference_windows);
@@ -331,6 +382,7 @@ impl<'a> Mapper<'a> {
         let Witnesses {
             ranked: candidates,
             diagnostics,
+            unsolved,
             _memory: mut witness_memory,
         } = found;
         let mut result = MappingResult::unmapped(diagnostics);
@@ -342,7 +394,10 @@ impl<'a> Mapper<'a> {
         if let Some(overlap) = self.confirmed_overlap(selected.relation) {
             result.search.limit_as(&overlap.found.diagnostics);
         }
-        let second = candidates.get(1).map(|c| c.score);
+        let second = candidates
+            .get(1)
+            .map(|c| c.score)
+            .or(unsolved.first().map(|u| u.score));
         let tied = second == Some(selected.score);
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);
@@ -443,6 +498,14 @@ impl<'a> Mapper<'a> {
             .count() as u64;
         result.component_confidence =
             self.component_confidence(&candidates, &relation, &groups, result.search);
+        for (group, source) in groups.iter().zip(&mut result.component_confidence) {
+            let last = selected.components[group.end - 1].end - 1;
+            let last = self.profiles.molecule_order(&relation, last);
+            if let Some(competitor) = unsolved.iter().find(|u| u.first <= last) {
+                let evidence = &mut source.evidence.placement;
+                evidence.bound_competitor(competitor.score);
+            }
+        }
         result.state_dependent =
             self.state_dependent(&candidates, &relation, &groups, result.search)?;
         #[cfg(feature = "diagnostics")]

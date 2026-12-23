@@ -2,6 +2,9 @@
 
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
+/// Highest MAPQ. It is reached when no competitor comes closer than this.
+const MAX_MAPQ: u8 = 60;
+
 /// Allowance for competitors that a limited search may have left unexamined,
 /// equal to a tenfold higher error probability. A single substitution then no
 /// longer supports a placement when another copy may have gone unseen.
@@ -40,6 +43,12 @@ impl SearchDiagnostics {
     /// the correspondences of the selected placement.
     pub(crate) fn sufficient(&self, margin: i128) -> bool {
         margin - self.allowance() >= i128::from(MIN_CORRESPONDENCE_QUALITY)
+    }
+
+    /// Whether a competitor is so far behind, in Phred units, that its exact
+    /// score no longer changes the MAPQ.
+    pub(crate) fn negligible(&self, margin: i128) -> bool {
+        margin - self.allowance() >= i128::from(MAX_MAPQ)
     }
 
     /// Add the search of the same reads under another physical relation.
@@ -95,6 +104,15 @@ impl MapqEvidence {
         }
     }
 
+    /// Without a retained competitor, use the best score that one which was
+    /// seen but not solved can have.
+    pub(crate) fn bound_competitor(&mut self, score: i64) {
+        if self.best_competitor_score.is_none() {
+            self.best_competitor_score = Some(score);
+            self.competitor_absent_censored = false;
+        }
+    }
+
     /// Convert a retained score margin into a conservative estimate, without
     /// claiming empirical calibration or an exhaustive search.
     pub(crate) fn mapq(self, search: SearchDiagnostics, tied: bool) -> u8 {
@@ -110,7 +128,7 @@ impl MapqEvidence {
         } else if self.competitor_absent_censored {
             (margin, if search.limited() { 20 } else { 30 })
         } else {
-            (margin - search.allowance(), 60)
+            (margin - search.allowance(), i128::from(MAX_MAPQ))
         };
         margin.clamp(1, support.min(cap)) as u8
     }
