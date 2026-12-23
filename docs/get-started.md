@@ -46,8 +46,11 @@ citlali prepare genome.fa.gz -i meth -o refs/meth
 ### Map one library
 
 ```sh
-citlali run meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample
+citlali run meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional \
+  --sample sample-A --library library-A -o results/sample
 ```
+
+Replace `sample-A` with your biological sample name and `library-A` with the sequencing library name. Reuse the same sample name for different libraries from the same specimen, and use different sample names for different specimens. These [labels are optional](reference/bam.md#header) and are preserved by `export`.
 
 Use a new output directory for each sample. CITLALI places the two mates as observations of one fragment, marks PCR duplicates, and counts molecular CpG observations. The unadjusted run above does not prescribe end exclusions. To measure their effects for your own protocol, see [compare methylation end settings](guide/calibrate.md).
 
@@ -57,7 +60,8 @@ Use `-` in place of one FASTQ path to read plain or gzip-compressed FASTQ from s
 For example, to read R1 from a pipe and R2 from a file:
 
 ```sh
-cat sample_R1.fastq.gz | citlali run meth -r refs/meth -1 - -2 sample_R2.fastq.gz -d directional -o results/sample
+cat sample_R1.fastq.gz | citlali run meth -r refs/meth -1 - -2 sample_R2.fastq.gz -d directional \
+  --sample sample-A --library library-A -o results/sample
 ```
 
 Use `-1 -` by itself for single-end input. For paired-end input, pass `-` for at most
@@ -68,7 +72,28 @@ before it starts writing. Keep both streams moving; do not write an entire mate
 stream before starting the other. If an upstream producer stalls after a
 downstream error, stop the producer so CITLALI can finish shutting down.
 
-Concatenated gzip members are supported; interleaved mates in one stream are not.
+For a single stream of alternating R1 and R2 records, replace both mate options
+with `--interleaved pairs.fastq.gz` or `--interleaved -` (stdin). This works
+with `run dna`, `run meth`, and `calibrate meth`. No layout is inferred;
+`-1 -` alone still means single-end. Concatenated gzip members are supported.
+
+In a POSIX shell, if you only have a read-name-collated BAM, use `samtools fastq`
+to write complete pairs to one FASTQ. It writes R1 then R2; `-N` adds the mate
+suffix, and `-s /dev/null` and `-0 /dev/null` discard singletons and records
+without an unambiguous mate flag.
+
+```sh
+samtools fastq -N -s /dev/null -0 /dev/null name-collated.bam > pairs.fastq &&
+  citlali run meth -r refs/meth --interleaved pairs.fastq -d directional -o results/sample
+```
+
+If your BAM is not already grouped by read name, first use
+`samtools collate -o name-collated.bam sample.bam`. This cannot recover bases
+that were hard-clipped in the BAM; use the original FASTQ when available.
+
+For paired-end PBAT or non-directional libraries aligned with Bismark, use the
+original paired FASTQs: [Bismark can swap the SAM R1/R2 flags for CTOT and CTOB pairs](https://github.com/FelixKrueger/Bismark/pull/1031),
+so `samtools fastq` can reverse the original mate order.
 
 ### Read the result
 
@@ -81,4 +106,4 @@ Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs*
 | `citlali.json` | Read the same sample metrics programmatically or [compare samples with MultiQC](guide/results.md#compare-samples-in-multiqc). |
 | `mapping.citlali-fragments` | Keep this file and the prepared reference to [export other formats](guide/results.md#export) later without reading FASTQ or remapping. |
 
-For your next library on the same assembly, skip preparation: run the mapping command with the new R1, R2, library direction and output path. If the sample has few covered sites, [check the inputs, direction and molecule counts](troubleshooting.md) before interpreting a coverage table.
+For your next library on the same assembly, skip preparation: run the mapping command with the new R1, R2, labels, library direction and output path. If the sample has few covered sites, [check the inputs, direction and molecule counts](troubleshooting.md) before interpreting a coverage table.

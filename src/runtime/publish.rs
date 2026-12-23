@@ -63,6 +63,7 @@ impl StagedDir {
     }
 
     pub(crate) fn publish(self) -> io::Result<()> {
+        crate::runtime::cancel::check().map_err(io::Error::other)?;
         renamore::rename_exclusive(self.temp.path(), &self.target)?;
         let _ = self.temp.keep();
         // Atomic rename already made the published directory visible.

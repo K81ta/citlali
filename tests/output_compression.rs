@@ -86,8 +86,7 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
     execute_run(AnalysisRunRequest {
         mode: AnalysisMode::MethDirectional,
         reference: ref_dir.clone(),
-        r1,
-        r2: None,
+        input: citlali::input::FastqInput::Single(r1),
         output: run_out.clone(),
         adapter_r1: Some("none".to_owned()),
         adapter_r2: None,

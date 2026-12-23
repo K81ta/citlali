@@ -1,4 +1,5 @@
 pub(crate) mod budget;
+pub(crate) mod cancel;
 pub(crate) mod digest;
 pub mod external_sort;
 pub mod memory;

@@ -173,8 +173,9 @@ impl CanonicalReference {
         start: u64,
         length: u64,
     ) -> Result<Vec<u8>> {
-        let record = self.contig_by_internal_id(internal_id)?;
-        self.sequence_from_record(record, start, length)
+        let mut output = Vec::new();
+        self.append_sequence(internal_id, start, length, &mut output, |base| base)?;
+        Ok(output)
     }
 
     pub(crate) fn base_by_internal_id(&self, internal_id: u64, coordinate: u64) -> Result<u8> {
@@ -193,12 +194,16 @@ impl CanonicalReference {
         decode_base(packed_base_at(&self.bases, position))
     }
 
-    fn sequence_from_record(
+    /// Append a contig interval to the caller's buffer, projecting each decoded IUPAC base.
+    pub(crate) fn append_sequence(
         &self,
-        record: &ContigRecord,
+        internal_id: u64,
         start: u64,
         length: u64,
-    ) -> Result<Vec<u8>> {
+        output: &mut Vec<u8>,
+        project: impl Fn(u8) -> u8,
+    ) -> Result<()> {
+        let record = self.contig_by_internal_id(internal_id)?;
         let end = start
             .checked_add(length)
             .ok_or_else(|| invalid("requested sequence range overflow"))?;
@@ -210,21 +215,24 @@ impl CanonicalReference {
         }
         let capacity =
             usize::try_from(length).map_err(|_| invalid("requested sequence is too large"))?;
-        let mut output = Vec::with_capacity(capacity);
+        output.reserve_exact(capacity);
         let mut position = record.base_offset + start;
         let end = record.base_offset + end;
         if position % 2 == 1 && position < end {
-            output.push(self.base_at(position)?);
+            output.push(project(self.base_at(position)?));
             position += 1;
         }
         let pairs = &self.bases[(position / 2) as usize..(end / 2).max(position / 2) as usize];
         for &pair in pairs {
-            output.extend([decode_base(pair >> 4)?, decode_base(pair & 0x0f)?]);
+            output.extend([
+                project(decode_base(pair >> 4)?),
+                project(decode_base(pair & 0x0f)?),
+            ]);
         }
         if position < end && end % 2 == 1 {
-            output.push(self.base_at(end - 1)?);
+            output.push(project(self.base_at(end - 1)?));
         }
-        Ok(output)
+        Ok(())
     }
 }
 
@@ -296,6 +304,18 @@ mod tests {
                     let found =
                         reference.sequence_by_internal_id(id, start as u64, (end - start) as u64);
                     assert_eq!(found.unwrap(), bases[start..end]);
+                    let mut projected = vec![b'!'];
+                    reference
+                        .append_sequence(
+                            id,
+                            start as u64,
+                            (end - start) as u64,
+                            &mut projected,
+                            |b| b.to_ascii_lowercase(),
+                        )
+                        .unwrap();
+                    assert_eq!(projected[0], b'!');
+                    assert_eq!(projected[1..], bases[start..end].to_ascii_lowercase());
                 }
                 let beyond = (bases.len() - start + 1) as u64;
                 assert!(reference

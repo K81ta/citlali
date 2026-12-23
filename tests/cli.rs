@@ -585,12 +585,12 @@ fn invalid_fastq_mates_prevent_publication() {
         (
             "@read/2",
             "@read/1",
-            "header declares R2 but this file was supplied as R1",
+            "input source 1 pair 1: header declares R2 but expected R1. Check mate order.",
         ),
         (
             "@read 1:N:0:ACGT",
             "@read 1:N:0:ACGT",
-            "header declares R1 but this file was supplied as R2",
+            "input source 1 pair 1: header declares R1 but expected R2. Check mate order.",
         ),
     ] {
         fs::write(&r1, format!("{left}\nACGT\n+\nIIII\n")).unwrap();
@@ -1320,7 +1320,7 @@ fn a_conversion_change_at_a_junction_does_not_create_a_false_cpg() {
 }
 
 #[test]
-fn fixed_end_fragments_disable_coordinate_grouping_on_run_and_replay() {
+fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
     use std::io::Read;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1339,14 +1339,21 @@ fn fixed_end_fragments_disable_coordinate_grouping_on_run_and_replay() {
         for (mate, path) in paths.iter().enumerate() {
             let first = fs::read_to_string(path).unwrap();
             let (_, tail) = first.split_once('\n').unwrap();
-            fs::write(path, format!("{first}@independent/{}\n{tail}", mate + 1)).unwrap();
+            let role = mate + 1;
+            fs::write(
+                path,
+                format!(
+                    "{first}@independent/{role}\n{tail}@unmapped/{role}\nNNNNNNNN\n+\nIIIIIIII\n"
+                ),
+            )
+            .unwrap();
         }
 
         let baseline = dir.path().join(format!("{mode}-coordinate"));
         let separate = dir.path().join(format!("{mode}-separate"));
         let mut flags = vec![];
         if mode == "meth" {
-            flags.extend(["--direction", "directional"]);
+            flags.extend(["--direction", "directional", "-e", "bam,coverage,pat"]);
         }
         cli::assert_success(&run_read(mode, &reference, paths, &baseline, &flags));
         flags.push("--no-dedup");
@@ -1360,7 +1367,7 @@ fn fixed_end_fragments_disable_coordinate_grouping_on_run_and_replay() {
                 .unwrap();
             reader.read_header().unwrap();
             let flags: Vec<_> = reader.records().map(|r| r.unwrap().flags()).collect();
-            assert_eq!(flags.len(), 4);
+            assert_eq!(flags.len(), 6);
             assert_eq!(
                 flags.iter().filter(|f| f.is_duplicate()).count(),
                 if copies == 1 { 2 } else { 0 }
@@ -1381,35 +1388,65 @@ fn fixed_end_fragments_disable_coordinate_grouping_on_run_and_replay() {
             }
         }
 
-        for (original, export_flags, expect_override) in [
-            (&baseline, ["--no-dedup"].as_slice(), true),
-            (&separate, [].as_slice(), false),
-        ] {
-            let replay = original.join("replay");
-            cli::assert_success(&export(
-                &reference,
-                &original.join("mapping.citlali-fragments"),
-                &replay,
-                export_flags,
-            ));
-            let report = read_report(&replay, "export");
-            assert_eq!(
-                report["mapping_summary"],
-                read_report(original, "run")["mapping_summary"]
-            );
-            assert_eq!(report["execution_summary"]["molecule_grouping"], "none");
-            let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
-            assert!(html.contains("Off (fragments counted separately)"));
-            assert_eq!(
-                html.contains("Original duplicate grouping"),
-                expect_override
-            );
-            assert_same_file("alignments.bam", &replay, &separate);
-            if mode == "meth" {
-                assert_same_file("methylation.cov.gz", &replay, &separate);
+        for original in [&baseline, &separate] {
+            let artifact = original.join("mapping.citlali-fragments");
+            for (label, flag, expected) in [
+                ("inherited", None, original),
+                ("coordinate", Some("--dedup"), &baseline),
+                ("separate", Some("--no-dedup"), &separate),
+            ] {
+                let replay = original.join(label);
+                let mut options: Vec<&str> = flag.into_iter().collect();
+                if mode == "meth" {
+                    options.extend(["-e", "bam,coverage,pat"]);
+                }
+                cli::assert_success(&export(&reference, &artifact, &replay, &options));
+                let report = read_report(&replay, "export");
+                assert_eq!(
+                    report["mapping_summary"],
+                    read_report(original, "run")["mapping_summary"]
+                );
+                assert_eq!(
+                    report["execution_summary"]["molecule_grouping"],
+                    read_report(expected, "run")["execution_summary"]["molecule_grouping"]
+                );
+                let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
+                assert_eq!(
+                    html.contains("Original duplicate grouping"),
+                    original != expected
+                );
+                // The per-reason counts belong to the saved policy, not an override.
+                assert_eq!(
+                    html.contains("not checked for duplicates:"),
+                    original == &baseline && expected == &baseline
+                );
+                assert_same_file("alignments.bam", &replay, expected);
+                if mode == "meth" {
+                    assert_same_file("methylation.cov.gz", &replay, expected);
+                    assert_same_file("methylation.pat.gz", &replay, expected);
+                }
             }
         }
     }
+}
+
+#[test]
+fn export_rejects_conflicting_grouping_flags() {
+    let parsed = citlali::cli::command().try_get_matches_from([
+        "citlali",
+        "export",
+        "saved",
+        "-r",
+        "ref",
+        "-o",
+        "out",
+        "--dedup",
+        "--no-dedup",
+    ]);
+    assert_eq!(
+        parsed.unwrap_err().kind(),
+        clap::error::ErrorKind::ArgumentConflict
+    );
 }
 
 #[test]
@@ -1518,6 +1555,86 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
     let html = fs::read_to_string(run.join("citlali.html")).unwrap();
     assert!(html.contains("<h2 id=\"mbias\">"));
     assert!(!html.contains("<script") && !html.contains("src=\"http"));
+}
+
+#[test]
+fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
+    use noodles_sam::alignment::record_buf::data::field::Value;
+    use noodles_sam::header::record::value::map::read_group::tag::{LIBRARY, SAMPLE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let reads = [r1.as_path(), r2.as_path()];
+    let converted: Vec<_> = PAIRED_REFERENCE
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    write_pair(
+        reads,
+        [&converted[8..40], &reverse_complement(&converted[24..54])],
+    );
+
+    let mut unlabeled_records = None;
+    for (case, sample, library, read_group) in [
+        ("none", None, None, None),
+        ("sample", Some("specimen-A"), None, None),
+        ("library", None, Some("library-B"), None),
+        ("both", Some("specimen-A"), Some("library-B"), Some("run-C")),
+    ] {
+        let mut args = vec!["--direction", "directional"];
+        for (flag, value) in [
+            ("--sample", sample),
+            ("--library", library),
+            ("--rg", read_group),
+        ] {
+            if let Some(value) = value {
+                args.extend([flag, value]);
+            }
+        }
+        let mapped = dir.path().join(case);
+        let replay = dir.path().join(format!("{case}-export"));
+        cli::assert_success(&run_read("meth", &reference, reads, &mapped, &args));
+        cli::assert_success(&export(
+            &reference,
+            &mapped.join("mapping.citlali-fragments"),
+            &replay,
+            &[],
+        ));
+
+        let id = read_group.unwrap_or("citlali-source-1");
+        for output in [&mapped, &replay] {
+            let mut reader = noodles_bam::io::reader::Builder
+                .build_from_path(output.join("alignments.bam"))
+                .unwrap();
+            let header = reader.read_header().unwrap();
+            assert_eq!(header.read_groups().len(), 1);
+            let rg = &header.read_groups()[id.as_bytes()];
+            let fields = rg.other_fields();
+            assert_eq!(
+                fields.get(&SAMPLE).map(|s| &s[..]),
+                sample.map(str::as_bytes)
+            );
+            assert_eq!(
+                fields.get(&LIBRARY).map(|s| &s[..]),
+                library.map(str::as_bytes)
+            );
+
+            let mut records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+            assert_eq!(records.len(), 2);
+            for record in &mut records {
+                assert!(record.flags().is_properly_segmented());
+                let (_, tag) = record.data_mut().remove(b"RG").expect("missing BAM RG tag");
+                assert_eq!(tag, Value::from(id));
+            }
+            assert_eq!(
+                unlabeled_records.get_or_insert_with(|| records.clone()),
+                &records
+            );
+            assert_same_file("methylation.cov.gz", output, &dir.path().join("none"));
+        }
+    }
 }
 
 #[test]

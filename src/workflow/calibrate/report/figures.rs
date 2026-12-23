@@ -8,6 +8,7 @@ use crate::fragment_record::MoleculeGroupingPolicy;
 const BLUE: &str = "#10658c";
 const ORANGE: &str = "#a64723";
 const GREEN: &str = "#297252";
+const CONTEXTS: [(&str, &str); 3] = [("CpG", BLUE), ("CHG", ORANGE), ("CHH", GREEN)];
 
 fn svg(width: usize, height: usize, title: &str, caption: &str) -> String {
     format!(
@@ -96,8 +97,8 @@ fn trim_label(t: [u32; 4]) -> String {
 pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
     let mut out = svg(
         900,
-        795,
-        "A. End-position CpG methylation",
+        820,
+        "A. End-position methylation by context",
         &format!(
             "{} input {}. Trim: {}. Before additional ignore{}.",
             p.diagnostics.pairs,
@@ -114,24 +115,17 @@ pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
             }
         ),
     );
-    let max_bp = p
-        .diagnostics
-        .cycles
-        .iter()
-        .filter(|c| c.end != "raw-3p")
-        .map(|c| c.bp)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let max_n = p
-        .diagnostics
-        .cycles
-        .iter()
-        .filter(|c| c.end != "raw-3p")
-        .map(|c| c.methylated + c.unmethylated)
-        .max()
-        .unwrap_or(0)
-        .max(1);
+    let mut max_bp = 1;
+    let mut max_n = [0; CONTEXTS.len()];
+    for cycle in &p.diagnostics.cycles {
+        if cycle.end == "raw-3p" {
+            continue;
+        }
+        max_bp = max_bp.max(cycle.bp);
+        for (maximum, [m, u]) in max_n.iter_mut().zip(cycle.methylation) {
+            *maximum = (*maximum).max(m + u);
+        }
+    }
     for (r, (end, title)) in [
         ("5p", "5′ read start"),
         ("ordinary-3p", "3′ ordinary read end"),
@@ -160,33 +154,51 @@ pub(super) fn diagnostic(p: &PlacementRow, paired: bool) -> String {
             };
             rate.label(&mut out, &format!("{mate} • {title}"));
             rate.axes(&mut out, 1, max_bp, "0%", "100%");
-            rate.points(
-                &mut out,
-                bins.iter().filter_map(|c| {
-                    let n = c.methylated + c.unmethylated;
-                    (n != 0).then(|| (c.bp, 100. * c.methylated as f64 / n as f64))
-                }),
-                (1, max_bp),
-                100.,
-                BLUE,
-            );
             let counts = Frame {
                 y: rate.y + 121.,
                 h: 41.,
                 ..rate
             };
-            counts.axes(&mut out, 1, max_bp, "0", &max_n.to_string());
-            counts.points(
-                &mut out,
-                bins.iter()
-                    .map(|c| (c.bp, (c.methylated + c.unmethylated) as f64)),
-                (1, max_bp),
-                max_n as f64,
-                GREEN,
-            );
+            counts.axes(&mut out, 1, max_bp, "0", "max");
+            // Draw CpG last so that a coincident curve cannot hide it.
+            for (context, (_, color)) in CONTEXTS.into_iter().enumerate().rev() {
+                if max_n[context] == 0 {
+                    continue;
+                }
+                rate.points(
+                    &mut out,
+                    bins.iter().filter_map(|c| {
+                        let [m, u] = c.methylation[context];
+                        (m + u != 0).then(|| (c.bp, 100. * m as f64 / (m + u) as f64))
+                    }),
+                    (1, max_bp),
+                    100.,
+                    color,
+                );
+                counts.points(
+                    &mut out,
+                    bins.iter().filter_map(|c| {
+                        let [m, u] = c.methylation[context];
+                        (m + u != 0).then_some((c.bp, (m + u) as f64))
+                    }),
+                    (1, max_bp),
+                    max_n[context] as f64,
+                    color,
+                );
+            }
         }
     }
-    out.push_str(r##"<text x="23" y="742" font-size="13">Distance from the specified end (bp); 1 = end base. Upper: M/(M+U). Lower: raw CpG observations (M+U).</text><text x="23" y="766" font-size="13">A missing fraction means no eligible observations at that position. Read-through panels use a resolved template boundary.</text></g></svg>"##);
+    // The bottom panel’s x-axis labels end at y=713.
+    for (i, (label, color)) in CONTEXTS.into_iter().enumerate() {
+        let x = 23 + 180 * i;
+        let maximum = max_n[i];
+        write!(
+            out,
+            r#"<text x="{x}" y="736" fill="{color}" font-weight="bold">{label} max n = {maximum}</text>"#
+        )
+        .unwrap();
+    }
+    out.push_str(r##"<text x="23" y="758" font-size="13">Distance from the specified end (bp); 1 = end base. Read-through uses a resolved template boundary.</text><text x="23" y="780" font-size="13">Upper: M/(M+U). Lower: M+U, scaled independently from 0 to each context's labelled maximum for this placement.</text><text x="23" y="802" font-size="13">Compare lower-panel heights only within a context and placement. No eligible observations = no point.</text></g></svg>"##);
     out
 }
 
@@ -472,4 +484,54 @@ pub(super) fn comparison(r: &Report) -> String {
     }
     write!(out,r#"<text x="24" y="{}"><tspan fill="{BLUE}">● gained</tspan>  <tspan fill="{ORANGE}">● lost</tspan>  <tspan fill="{GREEN}">● moved</tspan>  • Heatmaps: light = 0; dark = panel maximum; white = unmeasured/undefined.</text><text x="24" y="{}">Molecule panels: rows = additional ignore (bp). Only measured levels are shown. Unresolved fragment lengths are tabulated separately.</text></g></svg>"#,h-36,h-15).unwrap();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::calibrate::diagnostics::{DiagnosticCounts, DiagnosticCycle};
+
+    #[test]
+    fn diagnostic_count_axes_keep_small_contexts_visible() {
+        let cycle = |bp, cg, chh| DiagnosticCycle {
+            mate: "R1",
+            end: "5p",
+            bp,
+            methylation: [cg, [0, 0], chh],
+            ..Default::default()
+        };
+        let p = PlacementRow {
+            trim: [0; 4],
+            diagnostics: DiagnosticCounts {
+                cycles: vec![
+                    cycle(1, [2136, 6408], [33460, 100380]),
+                    cycle(2, [3204, 1068], [50190, 16730]),
+                    cycle(3, [0, 0], [0, 0]),
+                ],
+                ..Default::default()
+            },
+        };
+
+        let svg = diagnostic(&p, true);
+        assert!(svg.contains("CpG max n = 8544"));
+        assert!(svg.contains("CHG max n = 0"));
+        assert!(svg.contains(r##"y="736" fill="#297252" font-weight="bold">CHH max n = 133840"##));
+        // Leave more than a text line between the last x tick and the legend,
+        // and keep all footer lines inside the view box.
+        assert!(svg.contains(r#"y="713" font-size="11" text-anchor="end">3<"#));
+        assert!(svg.contains(r#"viewBox="0 0 900 820""#));
+        assert!(svg.contains(r#"y="802" font-size="13">Compare lower-panel"#));
+        assert!(svg.contains("scaled independently from 0 to each context's labelled maximum"));
+        assert!(!svg.contains(r##"stroke="#a64723""##));
+        // At >15× different maxima, the count curves still occupy the full
+        // height and CpG is drawn last. The third position, with n=0, is absent.
+        let count = |color| {
+            format!(r#"<path d="M61.00 221.00L238.50 241.50" fill="none" stroke="{color}""#)
+        };
+        assert!(svg.find(&count(GREEN)).unwrap() < svg.find(&count(BLUE)).unwrap());
+        // The upper axis still represents 25% and 75% in absolute units.
+        assert!(
+            svg.contains(r##"<path d="M61.00 164.50L238.50 121.50" fill="none" stroke="#10658c""##)
+        );
+    }
 }

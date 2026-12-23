@@ -330,19 +330,20 @@ fn build_sam_header(
     }
     for source in sources {
         let read_group = read_group_id(source);
-        let sample = source
-            .sample_label
-            .clone()
-            .unwrap_or_else(|| format!("sample-{}", source.sample_id));
-        let library = source
-            .library_label
-            .clone()
-            .unwrap_or_else(|| format!("library-{}", source.library_id));
-        for value in [&read_group, &sample, &library] {
-            validate_header_field(value)?;
-        }
-        write!(&mut text, "@RG\tID:{read_group}\tSM:{sample}\tLB:{library}")
+        validate_header_field(&read_group)?;
+        write!(&mut text, "@RG\tID:{read_group}")
             .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
+        for (tag, label) in [
+            ("SM", source.sample_label.as_deref()),
+            ("LB", source.library_label.as_deref()),
+        ] {
+            if let Some(label) = label {
+                validate_header_field(label)?;
+                write!(&mut text, "\t{tag}:{label}").map_err(|_| {
+                    BamOutputError::Projection("SAM header formatting failed".to_owned())
+                })?;
+            }
+        }
         if let Some(platform) = platform {
             text.push_str("\tPL:");
             text.push_str(platform.0);

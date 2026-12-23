@@ -66,7 +66,7 @@ These counts describe the finite search. For example, `genomic_candidates` count
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 
-`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts are independent of MAPQ and duplicate selection.
+`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts always use the original run’s grouping policy, even when export overrides it, and are independent of MAPQ and duplicate selection. See [`execution_summary`](#execution_summary) for the policy and grouping results applied to the current outputs.
 
 ## `execution_summary`
 
@@ -82,7 +82,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `citlali_version` | CITLALI software version that wrote this report |
 | `methylation_settings` | Effective coverage settings when coverage ran |
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
-| `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--no-dedup` disables grouping. |
+| `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `per_contig` | Mapped fragments and methylation calls by reference contig |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |

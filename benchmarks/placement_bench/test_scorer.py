@@ -23,6 +23,7 @@ import generate
 import score
 from common import TRUTH_COLUMNS, Alignment, Block, Fasta, parse_segments, revcomp, rows
 from oracle import CONVERT, ROUTES, SmallReference, equivalent_shifts, mismatches, path_cost
+from split_calls import audit
 
 ROOT = Path(__file__).parents[2]
 
@@ -498,6 +499,12 @@ class EndToEndTest(unittest.TestCase):
                                          for s, n in (('M', m), ('U', u)) if int(n)})
                 self.assertEqual(calls, expected)
                 self.assertTrue(json.loads((run / 'summary.json').read_text())['cov_gz_parity']['identical'])
+
+                origins = audit(run)
+                self.assertTrue(origins['coverage_adds_up_at_every_position'])
+                if panel == 'indels_and_splits':
+                    self.assertGreater(origins['calls_by_placement']['observed_split'].total(), 0)
+                    self.assertGreater(origins['by_site_scope']['split_only']['sites'], 0)
 
                 with gzip.open(run / 'stage_trace.jsonl.gz', 'rt') as lines:
                     trace = [json.loads(line) for line in lines]

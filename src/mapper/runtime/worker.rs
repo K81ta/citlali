@@ -101,7 +101,7 @@ impl MappingWorkers<'_> {
         work_rx: channel::Receiver<WorkItem>,
         result_tx: channel::Sender<RuntimeMessage>,
     ) {
-        let mut scratch = FinalizerScratch::new();
+        let mut scratch = FinalizerScratch::in_dir(self.context.scratch_dir);
         while !self.cancelled.load(Ordering::Acquire) {
             let Ok(item) = work_rx.recv() else {
                 break;
@@ -238,6 +238,7 @@ impl MappingWorkers<'_> {
         fragment: FragmentView<'_>,
         scratch: &mut FinalizerScratch,
     ) -> Result<Option<MappedFragmentWork>, RuntimeError> {
+        crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::begin_mapping();
         let mut metadata = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
@@ -339,7 +340,7 @@ fn map_fragment<'a, 'i>(
                     }
                     found = mapper.search()?;
                     mapper.compete(&mut found, overlap)?;
-                    let result = mapper.conclude(found)?;
+                    let result = mapper.conclude(found, context.scratch_dir)?;
                     // A confirmed overlap keeps its raw evidence.
                     if result.best.as_ref().is_some_and(|best| {
                         best.physical_overlap_length != evidence.physical_overlap()
@@ -348,7 +349,7 @@ fn map_fragment<'a, 'i>(
                     }
                     result
                 }
-                _ => mapper.conclude(found)?,
+                _ => mapper.conclude(found, context.scratch_dir)?,
             }
         } else {
             MappingResult::unmapped(Default::default())
@@ -447,6 +448,7 @@ mod tests {
         let index =
             SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
         let context = MapperRunContext {
+            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,
             reference: &reference,
