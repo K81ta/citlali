@@ -12,7 +12,7 @@ A real library mixes ordinary, short and chimeric fragments, so the main result 
 | Bismark | 77,052 / 93,202 (82.7%) | 214 | 82.24% | 0.10% | 0.04% |
 | BISCUIT | 75,569 / 93,202 (81.1%) | 298 | 91.52% | 0.53% | 4.99% |
 
-CITLALI recovers the most CpG calls, mainly because it can place chimeric fragments. Its number of wrong calls is between those of Bismark and BISCUIT. The equal mixture is not an estimate of how often each kind of fragment occurs in a library.
+CITLALI recovers the most truth-matched CpG calls in this mixture, with its largest gain on chimeric fragments. This compares alignment and calling together, not breakpoint detection alone. Its number of wrong calls is between those of Bismark and BISCUIT. The equal mixture is not an estimate of how often each kind of fragment occurs in a library.
 
 ## Results by condition
 
@@ -57,9 +57,26 @@ Version 0.2.0 searches more candidates than 0.1. On these reads its wrong CpG ca
 CITLALI reads the untrimmed FASTQs. The other tools receive the same reads after Trim Galore 2.7.0 with its default settings. All three exclude the 6 bp primers in `pbat` and `chimera`.
 
 - **Bismark** uses Bowtie 2 end-to-end alignment, deduplication and extraction with default settings. For PBAT it follows [Bismark's strategy for low mapping efficiency](https://felixkrueger.github.io/Bismark/faq/single-cell-pbat/), which maps the mates of unplaced pairs separately. The optional `--local` mode was not used.
-- **BISCUIT** uses directional alignment and Dupsifter 1.4.0. Its end filters are off because the simulated ends carry no bias. For PBAT, improper pairs are kept. Its default filters on mapping quality (40) and base quality (20) remain, which lowers its recovery.
+- **BISCUIT** uses directional alignment, soft clipping for supplementary alignments (`align -Y`), and Dupsifter 1.4.0. Its end filters are off because the simulated ends carry no bias. For PBAT, improper pairs are kept. Its default filters on mapping quality (40) and base quality (20) remain, which lowers its recovery.
 
 The simulated reads contain sequencing errors but no SNPs, indels or end bias. The simulator was written for CITLALI, so check any conclusion that matters to you on your own data.
+
+### Does supplementary clipping affect the BISCUIT result?
+
+We repeated only the BISCUIT arm on the original four v0.3.0 panels with `align -Y`. No FASTQ, truth, scoring rule or pileup filter was changed. All four **exact CpG counts** and all published **BAM placement percentages** reproduce the tables above. In particular:
+
+- **Chimera CpG calls:** before and after, 19,346 matched out of 28,088 expected; 269 of the 19,615 reported calls were excess. Across all conditions, 75,569 of 93,202 expected calls matched and 298 were excess.
+- **Chimera read placement:** in the rerun, of 1,880,000 genomic read bases, 1,545,430 were placed correctly, 31,740 elsewhere with MAPQ > 0 and 118,244 elsewhere with MAPQ 0 (82.20%, 1.69%, 6.29%, as published). These counts come from the BAM, not the pileup.
+
+None of the four BAMs contained a record flagged supplementary (0x800). The chimera aligner output did contain 3,228 SA-tagged secondary records (0x100) before **and** after duplicate marking. All 3,228 had a soft clip and their sequence, quality and query-consuming CIGAR length matched the trimmed FASTQ, accounting for strand. The original placement scorer counts primary and supplementary alignments, not secondary ones; BISCUIT pileup also excludes secondary records by default. Thus the unchanged figures do not imply that there was no split-alignment evidence.
+
+The FASTQs were generated with the [v0.3.0 simulator](https://github.com/K81ta/citlali/blob/v0.3.0/benchmarks/simulate.py) and UCSC chr22 (uncompressed FASTA SHA-256: `ce3ee1ca39356238f7aee438a40a88b4f1b9d80b316b263e16fb12402212d10f`). The SHA-256 of the decompressed FASTQs concatenated in condition order `wgbs, short, pbat, chimera`, R1 then R2, is `2ee4c46ec24e78d2176d8139cae6950094135a2a03b9ebb8624bd721e3a788d7`. BISCUIT was v1.11.0.20261112. Alignment and pileup used 16 threads, and `samtools sort -@ 16 -m 32M` did not spill. To reproduce just this comparator from the repository root, after downloading the reference:
+
+```sh
+pixi run --manifest-path benchmarks/pixi.toml python benchmarks/compare.py chr22.fa.gz results/biscuit-soft --tools biscuit --pairs 10000 --seed 1 --threads 16
+```
+
+For a small positive control, run `pixi run --manifest-path benchmarks/pixi.toml python -m unittest discover -s benchmarks -p test_compare.py -v`. It checks known base offsets on a soft-clipped supplementary alignment and CpG counts from the same BAM with and without non-proper pairs.
 
 ## Reproduce
 
