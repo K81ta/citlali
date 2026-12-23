@@ -56,6 +56,11 @@ tempfile = "3.27"
 [target.'cfg(target_os = "linux")'.dependencies]
 signal-hook = { version = "0.4.6", default-features = false }
 
+# Together these save about 1% of mapping time. Fat LTO alone is slower.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+
 [lints.clippy]
 cloned_ref_to_slice_refs = "allow"
 collapsible_if = "allow"
