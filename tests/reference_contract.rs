@@ -408,6 +408,9 @@ fn cli_prepare_smoke() {
         String::from_utf8_lossy(&prepare.stderr)
     );
     assert!(prepare.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&prepare.stderr).ends_with("citlali: built indexes: dna, meth\n")
+    );
     let artifact = root.path().join("prepared-reference");
     assert!(artifact.join("manifest.json").is_file());
     let mut files: Vec<_> = fs::read_dir(artifact.join("reference"))

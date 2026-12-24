@@ -99,23 +99,36 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
         b"TTCTAACGTTGTACGTACGT",
     ];
     let artifact = build(temp.path(), &contigs);
-    let serial = temp.path().join("serial.ref");
-    let serial_result = prepare_reference_with_resources(
-        &temp.path().join("fixture.fa"),
-        &serial,
-        &PrepareResourceRequest {
-            threads: Some(1),
-            memory_bytes: Some(512 * 1024 * 1024),
-        },
-    )
-    .unwrap();
-    assert_eq!(serial_result.resource_plan.worker_count, 1);
-    assert_eq!(
-        serial_result.resource_plan.memory_budget_bytes,
-        512 * 1024 * 1024
-    );
+    // The small budget holds DNA alone, then C2T and G2A together.
+    let limited = [
+        ("serial.ref", 1, 512 * 1024 * 1024),
+        ("small.ref", 4, 135_500_000),
+    ]
+    .map(|(name, threads, memory_bytes)| {
+        let output = temp.path().join(name);
+        prepare_reference_with_resources(
+            &temp.path().join("fixture.fa"),
+            &output,
+            &PrepareResourceRequest {
+                threads: Some(threads),
+                memory_bytes: Some(memory_bytes),
+            },
+        )
+        .unwrap();
+        for file in [
+            "manifest.json",
+            "reference/bases.bin",
+            "reference/cpg-rank.bin",
+        ] {
+            assert_eq!(
+                fs::read(artifact.join(file)).unwrap(),
+                fs::read(output.join(file)).unwrap(),
+                "{name} {file}"
+            );
+        }
+        output
+    });
     let reference = CanonicalReference::open(&artifact).unwrap();
-    assert_eq!(serial_result.reference_id, reference.reference_id());
 
     for (space, key_len, stride, radix) in [
         (SearchSpace::Dna, 8, 1, 4_u32),
@@ -123,7 +136,9 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
         (SearchSpace::G2a, 9, 2, 3_u32),
     ] {
         let bytes = fs::read(index_path(&artifact, space)).unwrap();
-        assert_eq!(bytes, fs::read(index_path(&serial, space)).unwrap());
+        for other in &limited {
+            assert_eq!(bytes, fs::read(index_path(other, space)).unwrap());
+        }
         SearchIndex::open(&artifact, space, &reference).unwrap();
         let mut expected = oracle(&contigs, space, key_len, stride, radix);
 
@@ -156,7 +171,9 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
         assert!(expected.is_empty());
     }
     check_artifact(&artifact).unwrap();
-    check_artifact(&serial).unwrap();
+    for other in &limited {
+        check_artifact(other).unwrap();
+    }
 }
 
 #[test]

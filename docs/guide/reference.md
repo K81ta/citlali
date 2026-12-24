@@ -28,6 +28,6 @@ If mapping reports an incompatible search index, run `citlali prepare` with the 
 | `--mem SIZE` | Memory budget. Without it, the [automatic budget](results.md#memory-budget) is used. |
 | `--threads N` | Maximum number of CPU threads |
 
-If the budget is too small for the largest selected index, preparation reports an error. Memory and threads do not change the result.
+CITLALI builds as many of the selected indexes at the same time as the budget holds. If one index alone does not fit, preparation reports the memory needed. Memory and threads do not change the result.
 
 If preparation fails, run it again from the FASTA. See [temporary storage](results.md#temporary-storage-and-publication) and the [reference format](../reference/reference-artifact.md).
