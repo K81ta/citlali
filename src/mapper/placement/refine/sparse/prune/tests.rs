@@ -175,6 +175,8 @@ fn rounding_never_underrates_a_path() {
     }
 }
 
+const ADAPTER: &[u8] = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA";
+
 struct Case {
     mode: AnalysisMode,
     reads: Vec<Vec<u8>>,
@@ -211,11 +213,14 @@ fn add_nearby_indels(random: &mut Random, bases: &mut Vec<u8>) {
     }
 }
 
+/// Gives a mapper for a memory budget. The mates can be searched apart.
+type MapperFor<'a, 'b> = dyn Fn(&MemoryBudget, bool) -> Mapper<'a> + 'b;
+
 /// Give `check` a mapper of each case for any memory budget.
 fn each_case(
     reference: &[u8],
     cases: Vec<Case>,
-    mut check: impl for<'a> FnMut(usize, &dyn Fn(&MemoryBudget) -> Mapper<'a>),
+    mut check: impl for<'a> FnMut(usize, &MapperFor<'a, '_>),
 ) {
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("reference.fa");
@@ -244,13 +249,23 @@ fn each_case(
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .interpret(raw)
-            .unwrap();
-        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let adapter = (reads[0].windows(ADAPTER.len()).any(|w| w == ADAPTER)).then_some(ADAPTER);
+        let adapters = AdapterProfile {
+            r1: adapter,
+            r2: adapter,
+        };
+        let interpretation = FragmentInterpreter::new(adapters).interpret(raw).unwrap();
+        // An adapter proves where the insert ends, so the mapper never searches
+        // such mates apart. The memory test does.
+        let open = (interpretation.without_direct_overlap()).unwrap_or_else(|| {
+            let unknown = FragmentInterpreter::new(AdapterProfile::none());
+            unknown.interpret(raw).unwrap()
+        });
         let bases = reference.contigs().iter().map(|c| c.base_length).sum();
         let policy = ProductionMappingPolicy::for_reference(mode, bases);
-        check(index, &|memory| {
+        check(index, &|memory, apart| {
+            let interpretation = if apart { &open } else { &interpretation };
+            let evidence = FragmentEvidenceView::new(raw, interpretation);
             let windows =
                 discover_candidate_windows(evidence, &reference, &indexes, mode, &discovery, 0)
                     .unwrap();
@@ -280,7 +295,7 @@ fn compare(
     each_case(reference, cases, |index, mapper| {
         let map = |disabled| {
             DISABLED.set(disabled);
-            let mut mapper = mapper(&memory);
+            let mut mapper = mapper(&memory, false);
             let found = mapper.search().unwrap();
             let dropped = found.unsolved.endings.len();
             (
@@ -298,6 +313,34 @@ fn compare(
 fn mapq(result: &MappingResult, mut evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
     evidence.aligned_atoms = evidence.physical_atoms;
     evidence.mapq(result.search, result.equal_best_distinct_identity)
+}
+
+/// The same placement, and the same confidence in it and in its sources.
+fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingResult) {
+    let search = full.search;
+    assert_eq!(full.best, pruned.best, "case {case}");
+    let Some(evidence) = full.mapq_evidence else {
+        return;
+    };
+    let other = pruned.mapq_evidence.unwrap();
+    // A competitor that decides anything has its exact score.
+    let close = |e: crate::mapper::mapq::MapqEvidence| {
+        e.best_competitor_score
+            .filter(|&score| !negligible(margin_phred(e.best_score, score), search.limited()))
+    };
+    assert_eq!(close(evidence), close(other), "case {case}");
+    assert_eq!(mapq(full, evidence), mapq(pruned, other), "case {case}");
+    assert_eq!(full.state_dependent, pruned.state_dependent, "case {case}");
+    for (a, b) in full
+        .component_confidence
+        .iter()
+        .zip(&pruned.component_confidence)
+    {
+        let (x, y) = (a.evidence.placement, b.evidence.placement);
+        assert_eq!(a.assignment, b.assignment, "case {case}");
+        assert_eq!(close(x), close(y), "case {case}");
+        assert_eq!(mapq(full, x), mapq(pruned, y), "case {case}");
+    }
 }
 
 /// Copies of one element at several distances from each other.
@@ -358,30 +401,7 @@ fn pruning_keeps_the_placement_and_its_confidence() {
     let mut pruned_cases = 0;
     compare(&reference, cases, |case, [full, pruned], dropped| {
         pruned_cases += usize::from(dropped > 0);
-        let search = full.search;
-        assert_eq!(full.best, pruned.best, "case {case}");
-        let Some(evidence) = full.mapq_evidence else {
-            return;
-        };
-        let other = pruned.mapq_evidence.unwrap();
-        // A competitor that decides anything has its exact score.
-        let close = |e: crate::mapper::mapq::MapqEvidence| {
-            e.best_competitor_score
-                .filter(|&score| !negligible(margin_phred(e.best_score, score), search.limited()))
-        };
-        assert_eq!(close(evidence), close(other), "case {case}");
-        assert_eq!(mapq(&full, evidence), mapq(&pruned, other), "case {case}");
-        assert_eq!(full.state_dependent, pruned.state_dependent, "case {case}");
-        for (a, b) in full
-            .component_confidence
-            .iter()
-            .zip(&pruned.component_confidence)
-        {
-            let (x, y) = (a.evidence.placement, b.evidence.placement);
-            assert_eq!(a.assignment, b.assignment, "case {case}");
-            assert_eq!(close(x), close(y), "case {case}");
-            assert_eq!(mapq(&full, x), mapq(&pruned, y), "case {case}");
-        }
+        assert_same_confidence(case, &full, &pruned);
     });
     assert!(pruned_cases > 80, "{pruned_cases}");
 }
@@ -447,10 +467,10 @@ fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
 
 #[test]
 fn dropped_domains_do_not_displace_a_solved_competitor() {
-    let (reference, case) = distant_copies(3, 1);
+    let (reference, case) = distant_copies(3, 120, 1);
     each_case(&reference, vec![case], |_, mapper| {
         let memory = MemoryBudget::new(256 << 20).unwrap();
-        let mut found = mapper(&memory).search().unwrap();
+        let mut found = mapper(&memory, false).search().unwrap();
         let solved = found.ranked.len();
         assert!(solved > 1);
         let best = found.ranked[0].score;
@@ -462,10 +482,10 @@ fn dropped_domains_do_not_displace_a_solved_competitor() {
     });
 }
 
-/// A read of an element with `copies` distant copies.
-fn distant_copies(seed: u64, copies: usize) -> (Vec<u8>, Case) {
+/// A read of an element of this length with `copies` distant copies.
+fn distant_copies(seed: u64, length: usize, copies: usize) -> (Vec<u8>, Case) {
     let mut random = Random(seed);
-    let element = random.bases(120);
+    let element = random.bases(length);
     let mut reference = random.bases(300);
     for copy in 0..=copies {
         let rate = if copy == 0 { 1000 } else { 12 };
@@ -474,47 +494,170 @@ fn distant_copies(seed: u64, copies: usize) -> (Vec<u8>, Case) {
     }
     let case = Case {
         mode: AnalysisMode::Dna,
-        reads: vec![reference[300..420].to_vec()],
+        reads: vec![reference[300..300 + length].to_vec()],
     };
     (reference, case)
 }
 
+/// Reads through a short insert into long adapters.
+fn long_adapters(insert: &[u8], length: usize) -> Vec<Vec<u8>> {
+    let mut random = Random(5);
+    [insert.to_vec(), reverse_complement(insert)]
+        .map(|read| [&read[..], ADAPTER, &random.bases(length)].concat())
+        .into()
+}
+
 #[test]
-fn only_a_search_that_can_drop_domains_reserves_room_for_it() {
-    for (seed, copies, domains) in [(2, 0, 1), (3, 1, 2), (3, 2, 3)] {
-        let (reference, case) = distant_copies(seed, copies);
+fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
+    let read = |case: &Case| case.reads[0].clone();
+    let ends = |case: &Case, n: usize| {
+        let read = read(case);
+        vec![
+            read[..n].to_vec(),
+            reverse_complement(&read[read.len() - n..]),
+        ]
+    };
+    type Change<'a> = &'a dyn Fn(&mut Case);
+    let same: Change = &|_| {};
+    let pair: Change = &|case| case.reads = ends(case, 55);
+    let overlap: Change = &|case| case.reads = ends(case, 80);
+    let long_overlap: Change = &|case| case.reads = ends(case, 250);
+    let adapters: Change = &|case| case.reads = long_adapters(&read(case), 1500);
+    let methylation: Change = &|case| {
+        case.mode = AnalysisMode::MethDirectional;
+        case.reads = vec![convert_unmethylated(&read(case))];
+    };
+    for (name, seed, length, copies, change, questioned) in [
+        ("one domain", 2, 120, 0, same, false),
+        ("two domains", 3, 120, 1, same, false),
+        ("three domains", 3, 120, 2, same, false),
+        ("more domains", 3, 120, 8, same, false),
+        ("pair", 3, 120, 8, pair, false),
+        ("methylation", 3, 120, 8, methylation, false),
+        ("long adapters", 3, 120, 8, adapters, false),
+        ("questioned overlap", 3, 120, 8, overlap, true),
+        ("questioned, no copies", 3, 400, 0, long_overlap, true),
+        ("questioned, longer reads", 3, 400, 8, long_overlap, true),
+        ("questioned, long adapters", 3, 120, 8, adapters, true),
+    ] {
+        let (reference, mut case) = distant_copies(seed, length, copies);
+        change(&mut case);
         each_case(&reference, vec![case], |_, mapper| {
-            let peak = |disabled, bytes| {
+            let map = |disabled, bytes| {
                 DISABLED.set(disabled);
                 let memory = MemoryBudget::new(bytes).unwrap();
-                let found = mapper(&memory).search().ok()?;
-                assert_eq!(found.diagnostics.genomic_candidates, domains);
-                Some(memory.snapshot().peak_bytes)
+                let mut mapper_of = mapper(&memory, false);
+                let mut found = mapper_of.search().ok()?;
+                let dropped = found.unsolved.endings.len();
+                if questioned {
+                    let overlap = mapper_of.question(found).ok()?;
+                    mapper_of = mapper(&memory, true);
+                    found = mapper_of.search().ok()?;
+                    mapper_of.compete(&mut found, overlap).ok()?;
+                    assert!(found._memory.accounted_bytes >= retained_bytes(&found));
+                }
+                let result = mapper_of.conclude(found, &std::env::temp_dir()).ok()?;
+                Some((result, dropped, memory.snapshot().peak_bytes))
             };
             // The smallest budget that is enough if no domain is ever dropped.
-            let needed = peak(true, 256 << 20).unwrap();
-            assert!(peak(true, needed - 1).is_none());
-            assert_eq!(peak(false, needed).is_some(), domains < 3);
+            let (_, _, needed) = map(true, 256 << 20).unwrap();
+            let (full, _, _) = map(true, needed).unwrap();
+            let (pruned, dropped, _) = map(false, needed).expect(name);
+            assert_eq!(dropped > 0, copies >= 2, "{name}");
+            assert_same_confidence(copies, &full, &pruned);
+            assert!(map(true, needed - 1).is_none(), "{name}");
+            // A questioned overlap keeps fewer witnesses if it drops domains.
+            assert!(questioned || map(false, needed - 1).is_none(), "{name}");
         });
     }
 }
 
 #[test]
-fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
-    let (reference, case) = distant_copies(3, 4);
+fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
+    let (reference, mut case) = distant_copies(3, 120, 8);
+    case.reads = long_adapters(&case.reads[0], 1500);
     each_case(&reference, vec![case], |_, mapper| {
         DISABLED.set(false);
         let memory = MemoryBudget::new(256 << 20).unwrap();
-        let mut mapper = mapper(&memory);
+        let mut mapper = mapper(&memory, false);
+        let domains = domain::discover(&mapper.windows, &mapper.profiles, mapper.reference, 40);
+        let references = ReferenceWindows::new(&mapper, &domains, &[]).unwrap();
+        let windows = references.windows(&domains, &[]);
+        let key = mapper.profiles.basic_key();
+        let prep = PreparedRelation::new(&mapper, key, &windows).unwrap();
+        let windows = &windows.basic;
+        let diagonals: Vec<_> = (windows.iter())
+            .map(|w| proposals::terminal_shifts(&mapper, &prep, w, &mut Vec::new()))
+            .collect();
+        let lattice = Lattice::new(&prep, windows, &diagonals, mapper.policy);
+        let estimate = lattice.estimate(windows.len(), 1000, &[]).unwrap();
+        let pruned = estimate.prune(&mapper, &diagonals, estimate.best).unwrap();
+        let unsolved = lattice.unsolved(&mapper, &estimate, &pruned);
+        assert_eq!(prep.relation.length, 120);
+        assert_eq!(unsolved.explaining.len(), 2 * (120 + ADAPTER.len() + 1500));
+        // All that the passes hold at the end, before they release a part.
+        let halves = lattice.halves(&[], &[]);
+        let passes = forward(&halves, &estimate.joins);
+        let rows: usize = (halves.iter().map(|half| half.emissions.capacity()))
+            .chain((passes.iter()).flat_map(|p| [p.rows.capacity(), p.maxima.capacity()]))
+            .sum();
+        let steps: usize = halves.iter().map(|half| half.steps.capacity()).sum();
+        let used = rows * size_of::<Score>()
+            + steps * size_of::<Step>()
+            + estimate.bytes(&pruned)
+            + unsolved.bytes();
+        let size = Size::new(windows, &diagonals);
+        assert!(size.estimate_bytes(&mapper, &prep, windows.len()) >= used);
+
+        // The retained competitors share the room for witnesses.
         let found = mapper.search().unwrap();
-        let found = mapper.question(found).unwrap().found;
-        assert!(found.unsolved.bytes() > 0);
-        let components: usize = found.ranked.iter().map(|w| w.components.capacity()).sum();
-        let used = found.ranked.capacity() * size_of::<Ranked>()
-            + components * size_of::<Component>()
-            + found.unsolved.bytes();
-        assert!(found._memory.accounted_bytes >= used);
+        assert_eq!(
+            found.unsolved.explaining.len(),
+            2 * (120 + ADAPTER.len() + 1500)
+        );
+        assert!(found._memory.accounted_bytes >= retained_bytes(&found));
     });
+}
+
+fn retained_bytes(found: &Witnesses) -> usize {
+    let components: usize = found.ranked.iter().map(|w| w.components.capacity()).sum();
+    found.ranked.capacity() * size_of::<Ranked>()
+        + components * size_of::<Component>()
+        + found.unsolved.bytes()
+}
+
+#[test]
+fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
+    // The dropped domains of the shorter reads fit in place of the anchors.
+    // Those of the longer reads do not, so all domains are solved.
+    for (length, read, fits) in [(120, 80, true), (400, 250, false)] {
+        let (reference, mut case) = distant_copies(3, length, 4);
+        let fragment = &case.reads[0];
+        case.reads = vec![
+            fragment[..read].to_vec(),
+            reverse_complement(&fragment[length - read..]),
+        ];
+        each_case(&reference, vec![case], |_, mapper| {
+            let question = |disabled| {
+                DISABLED.set(disabled);
+                let memory = MemoryBudget::new(256 << 20).unwrap();
+                let mut mapper = mapper(&memory, false);
+                let found = mapper.search().unwrap();
+                assert_eq!(found.unsolved.bytes() > 0, !disabled);
+                let Incumbent { windows, found, .. } = mapper.question(found).unwrap();
+                let unsolved = found.unsolved.bytes();
+                assert!(windows.spare_bytes() >= unsolved);
+                assert!(found._memory.accounted_bytes >= retained_bytes(&found) - unsolved);
+                (found.ranked.len(), unsolved, found._memory.accounted_bytes)
+            };
+            let full = question(true);
+            let pruned = question(false);
+            assert_eq!(pruned.1 > 0, fits);
+            // The dropped domains leave fewer witnesses.
+            assert_eq!(pruned.0 < full.0, fits);
+            assert_eq!(pruned.2 < full.2, fits);
+        });
+    }
 }
 
 /// Bisulfite conversion of a fragment strand whose CpGs are all methylated.

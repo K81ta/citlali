@@ -495,6 +495,59 @@ impl<'a> Lattice<'a> {
     }
 }
 
+/// What the memory for a set of diagonals depends on.
+struct Size {
+    lines: usize,
+    /// Lines of the first mate.
+    left: usize,
+    edges: usize,
+}
+
+impl Size {
+    fn new(windows: &[PreparedWindow<'_>], diagonals: &[Vec<isize>]) -> Self {
+        let lines = |mate: Option<u8>| {
+            (windows.iter().zip(diagonals))
+                .filter(|(w, _)| mate.is_none_or(|mate| w.domain.mate == mate))
+                .map(|(_, v)| v.len())
+                .sum()
+        };
+        Self {
+            lines: lines(None),
+            left: lines(Some(0)),
+            edges: (diagonals.iter())
+                .map(|v| v.len() * v.len().saturating_sub(1))
+                .sum(),
+        }
+    }
+
+    fn lattice_bytes(&self) -> usize {
+        self.lines * size_of::<Line>() + self.edges * size_of::<Edge>()
+    }
+
+    /// What a search of these lines returns.
+    fn witness_bytes(&self, n: usize) -> usize {
+        let paths = 4 * self.lines;
+        let components = paths.min(SearchPolicy::witnesses()) * n;
+        paths * size_of::<Ranked>() + components * size_of::<Component>()
+    }
+
+    /// Search for the paths through the lines and refine them.
+    fn paths_bytes(&self, prep: &PreparedRelation, policy: WholeFragmentScorePolicy) -> usize {
+        let (count, n) = (self.lines, prep.relation.length);
+        let cut = (prep.relation.boundary).filter(|_| 0 < self.left && self.left < count);
+        let joins = cut.map_or(0, |_| count * n * size_of::<usize>());
+        count
+            * (size_of::<End>()
+                + size_of::<Option<&Component>>()
+                + (2 + policy.competitive_gap().min(n)) * size_of::<Path>())
+            + (self.left * cut.unwrap_or(0) + n + count) * size_of::<End>()
+            + joins
+            + (n + 1) * (size_of::<usize>() + size_of::<(i64, usize)>())
+            + n * size_of::<(i64, usize, Component)>()
+            + 4 * count * (size_of::<Ranked>() + n * size_of::<Component>())
+    }
+}
+
 /// The ranked witnesses of one relation, and the domains that were left out.
 #[derive(Default)]
 pub(in crate::mapper::placement) struct Solution {
@@ -515,54 +568,27 @@ pub(in crate::mapper::placement) fn solve(
     let n = prep.relation.length;
     let mut memory =
         MemoryAccount::new(&mapper.memory.budget, mapper.memory.progress_reserve_bytes);
-    let left_cells = prep.relation.boundary.map_or(0, |cut| {
-        let left = windows
-            .iter()
-            .zip(diagonals)
-            .filter(|(w, _)| w.domain.mate == 0)
-            .map(|(_, v)| v.len())
-            .sum::<usize>();
-        if left == 0 || left == count {
-            0
-        } else {
-            left * cut
-        }
-    });
-    let joins = if left_cells > 0 {
-        count * n * size_of::<usize>()
-    } else {
-        0
-    };
-    let edges = diagonals
-        .iter()
-        .map(|v| v.len() * v.len().saturating_sub(1))
-        .sum::<usize>();
     let width = windows.iter().map(|w| w.classes.len()).max().unwrap_or(0);
-    memory.ensure(
-        prune::workspace_bytes(diagonals.len(), count, edges, n)
-            + edges * size_of::<Edge>()
-            + count
-                * (size_of::<Line>()
-                    + size_of::<End>()
-                    + size_of::<Option<&Component>>()
-                    + (2 + mapper.policy.competitive_gap().min(n)) * size_of::<Path>())
-            + (left_cells + n + count) * size_of::<End>()
-            + joins
-            + JunctionBackground::workspace_bytes(mapper.floor, n)
-            + (n + 1) * (size_of::<usize>() + size_of::<(i64, usize)>())
-            + RefinementScratch::bytes(width)
-            + n * size_of::<(i64, usize, Component)>()
-            + 2 * count * size_of::<(Component, i64)>()
-            + 4 * count * (size_of::<Ranked>() + n * size_of::<Component>()),
-    )?;
+    let size = Size::new(windows, diagonals);
+    // Shared by all searches of this relation.
+    let shared = JunctionBackground::workspace_bytes(mapper.floor, n)
+        + RefinementScratch::bytes(width)
+        + 2 * count * size_of::<(Component, i64)>();
+    let search = |size: &Size| size.lattice_bytes() + size.paths_bytes(prep, mapper.policy);
+    let full = shared + search(&size);
+    memory.ensure(full)?;
+    // Dropping domains must not need more than solving all of them, whatever
+    // the budget. The lattice of all lines stays next to the estimate.
+    let base = shared + size.lattice_bytes();
+    let passes = base + size.estimate_bytes(mapper, prep, windows.len());
+    let estimated = mapper.prune && passes <= full && mapper.has_room_for_unsolved(windows.len());
     let background =
         JunctionBackground::new(mapper, &prep.relation, 0..n, windows[0].domain.comparison);
     let all = Lattice::new(prep, windows, diagonals, mapper.policy);
-    let estimate = all.estimate(
-        diagonals.len(),
-        mapper.windows.max_mate_gap,
-        &background.periods,
-    );
+    let max_mate_gap = mapper.windows.max_mate_gap;
+    let estimate = estimated
+        .then(|| all.estimate(diagonals.len(), max_mate_gap, &background.periods))
+        .flatten();
     let mut scores = Vec::with_capacity(2 * count);
     let mut scratch = RefinementScratch::new(width);
     let mut evaluate = |lattice: &Lattice<'_>, excluded: Option<&Component>| {
@@ -585,7 +611,7 @@ pub(in crate::mapper::placement) fn solve(
             }
             false
         };
-        let mut paths = lattice.paths(mapper.windows.max_mate_gap, excluded, &background.periods);
+        let mut paths = lattice.paths(max_mate_gap, excluded, &background.periods);
         let mut shadowed = false;
         for p in &mut paths {
             shadowed |= refine(p);
@@ -594,7 +620,7 @@ pub(in crate::mapper::placement) fn solve(
         // support test. Revisit the same lattice with uniform inserts,
         // then compare all witnesses under the same full score.
         if shadowed {
-            for mut p in lattice.paths(mapper.windows.max_mate_gap, excluded, &[]) {
+            for mut p in lattice.paths(max_mate_gap, excluded, &[]) {
                 p.score += background.explained(&p, &prep.relation);
                 refine(&mut p);
                 paths.push(p);
@@ -621,6 +647,12 @@ pub(in crate::mapper::placement) fn solve(
     if let Some(mut estimate) = estimate {
         let mut best = estimate.best;
         while let Some(pruned) = estimate.prune(mapper, diagonals, best) {
+            // The passes can run again next to the witnesses of the search.
+            let kept = Size::new(windows, &pruned.diagonals);
+            let again = passes + kept.lattice_bytes() + kept.witness_bytes(n);
+            if again.max(base + estimate.bytes(&pruned) + search(&kept)) > full {
+                break;
+            }
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
             let paths = witnesses(&lattice);
             let Some(first) = paths.first() else { break };

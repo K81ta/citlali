@@ -142,6 +142,21 @@ impl CandidateWindows {
         }
     }
 
+    /// Keep only the anchors that a questioned overlap still needs.
+    pub(super) fn keep_subsampled(&mut self) {
+        self.anchors.retain(|anchor| anchor.subsampled);
+        self.anchors.shrink_to_fit();
+    }
+
+    /// How many of the reserved bytes are free without the other anchors.
+    pub(super) fn spare_bytes(&self) -> usize {
+        let kept = self.anchors.iter().filter(|a| a.subsampled).count();
+        let used = self.seed_observations.iter().map(Vec::len).sum::<usize>()
+            + kept * std::mem::size_of::<SeedAnchor>();
+        let reserved = self._memory.as_ref().map_or(0, MemoryCredit::bytes);
+        reserved.saturating_sub(used)
+    }
+
     pub(super) fn supports(&self, id: crate::mapper::evidence::RawObservationId) -> bool {
         self.seed_observations[id.mate().index()][id.raw_offset()]
     }
