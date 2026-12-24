@@ -1,17 +1,11 @@
 //! Reference-free physical geometry; coordinates precede provenance masking.
 
 use super::{
-    definite_base, for_each_adapter_match, AdapterCandidateSource, ADAPTER_MIN_ALIGNED_BASES,
+    definite_base, for_each_adapter_match, AdapterCandidateSource, FragmentExtent,
+    ADAPTER_MIN_ALIGNED_BASES,
 };
 use crate::input::{FragmentView, ReadRole, ReadView};
 use std::ops::Range;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PhysicalOrigin {
-    Unresolved,
-    Direct,
-    Adapter,
-}
 
 // Ungapped raw evidence requires informative pairs and a decisive competing-offset margin.
 pub(crate) const MIN_OVERLAP_BASES: usize = 12;
@@ -33,10 +27,6 @@ impl<'a> MateEvidence<'a> {
             length: read.sequence().len(),
             role,
         }
-    }
-
-    fn terminal_start(&self, length: usize) -> Option<usize> {
-        (length < self.length).then_some(length)
     }
 
     fn overlap_bases(&self) -> Vec<OverlapBase> {
@@ -149,23 +139,15 @@ pub(super) fn infer(
     fragment: FragmentView<'_>,
     adapters: AdapterCandidateSource<'_>,
     primer_lengths: [usize; 2],
-) -> (Option<usize>, [Option<usize>; 2], PhysicalOrigin, bool) {
+) -> (FragmentExtent, bool) {
     let r1 = MateEvidence::new(fragment.r1(), ReadRole::R1);
     let Some(read) = fragment.read(ReadRole::R2) else {
         let lengths = r1.adapter_lengths(adapters);
-        return (
-            None,
-            [
-                (lengths.len() == 1).then(|| r1.terminal_start(lengths[0]).unwrap()),
-                None,
-            ],
-            if lengths.len() == 1 {
-                PhysicalOrigin::Adapter
-            } else {
-                PhysicalOrigin::Unresolved
-            },
-            false,
-        );
+        let extent = match lengths.as_slice() {
+            &[length] => FragmentExtent::Adapter(length),
+            _ => FragmentExtent::OPEN,
+        };
+        return (extent, false);
     };
     let r2 = MateEvidence::new(read, ReadRole::R2);
     let first_bases = r1.overlap_bases();
@@ -231,12 +213,7 @@ pub(super) fn infer(
             .then_some(length)
     });
     if let Some(length) = direct_length {
-        return (
-            Some(length),
-            [r1.terminal_start(length), r2.terminal_start(length)],
-            PhysicalOrigin::Direct,
-            false,
-        );
+        return (FragmentExtent::Direct(length), false);
     }
 
     let first = r1.adapter_lengths(adapters);
@@ -246,7 +223,7 @@ pub(super) fn infer(
         second.binary_search(&0).is_ok().then_some(0),
     ];
     let adapter_lengths = match (first.is_empty(), second.is_empty()) {
-        (true, true) => return (None, [None; 2], PhysicalOrigin::Unresolved, false),
+        (true, true) => return (FragmentExtent::OPEN, false),
         (false, true) => first,
         (true, false) => second,
         (false, false) => {
@@ -255,7 +232,7 @@ pub(super) fn infer(
                 .filter(|length| second.binary_search(length).is_ok())
                 .collect();
             if joint.is_empty() {
-                return (None, [None; 2], PhysicalOrigin::Unresolved, true);
+                return (FragmentExtent::OPEN, true);
             }
             joint
         }
@@ -264,21 +241,25 @@ pub(super) fn infer(
     for length in adapter_lengths {
         if compare(reads, length, i64::MIN, primer_lengths).adapter_compatible() {
             if supported.replace(length).is_some() {
-                return (None, [None; 2], PhysicalOrigin::Unresolved, true);
+                return (FragmentExtent::OPEN, true);
             }
         }
     }
     let Some(length) = supported else {
-        return (None, [None; 2], PhysicalOrigin::Unresolved, true);
+        return (FragmentExtent::OPEN, true);
     };
     // Zero-length adapter-only fragments carry no physical nucleotide evidence.
     // Without a physical relation, one mate's end cannot clip an available mate.
     if length == 0 {
-        return (None, empty_terminal, PhysicalOrigin::Adapter, false);
+        return (
+            FragmentExtent::Open {
+                mate_ends: empty_terminal,
+            },
+            false,
+        );
     }
-    let terminal = [r1.terminal_start(length), r2.terminal_start(length)];
-    let overlap = (length > 0 && length < r1.length.saturating_add(r2.length)).then_some(length);
-    (overlap, terminal, PhysicalOrigin::Adapter, false)
+    // A matching adapter starts inside at least one of the two reads.
+    (FragmentExtent::Adapter(length), false)
 }
 
 #[cfg(test)]
@@ -334,7 +315,10 @@ mod tests {
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);
-        assert!(evidence.annotations().is_empty());
+        assert_eq!(
+            evidence.template_observation_count(),
+            short_first.len() + short_second.len()
+        );
 
         short_first.truncate(20);
         short_second.truncate(20);
@@ -365,7 +349,7 @@ mod tests {
                 assert_eq!(evidence.terminal_start(ReadRole::R1), Some(16));
                 assert_eq!(evidence.terminal_start(ReadRole::R2), Some(16));
                 assert_eq!(evidence.template_offsets(ReadRole::R1).len(), 16);
-                assert_eq!(evidence.annotations().len(), 2);
+                assert_eq!(evidence.template_offsets(ReadRole::R2).len(), 16);
             }
         }
     }
@@ -385,7 +369,8 @@ mod tests {
         assert!(interpreter
             .interpret(raw)
             .unwrap()
-            .physical_overlap
+            .extent
+            .length()
             .is_none());
         let interpretation = interpreter
             .with_primer_lengths([6; 2])
@@ -546,7 +531,7 @@ mod tests {
         .with_trim_lengths_3p([3, 0], crate::fragment::End3p::Read);
         let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.physical_origin(), PhysicalOrigin::Adapter);
+        assert_eq!(evidence.extent(), FragmentExtent::Adapter(8));
         assert_eq!(evidence.physical_overlap(), Some(8));
         assert_eq!(evidence.template_offsets(ReadRole::R1), 0..8);
         assert!(evidence.mapping_eligible(ReadRole::R1, 4));

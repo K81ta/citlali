@@ -127,7 +127,7 @@ impl Plan {
     pub fn new(
         base: Condition,
         ends: &[Axis],
-        trim: SweepRange,
+        trim: Option<SweepRange>,
         ignore: SweepRange,
         cases: Option<&Path>,
         paired: bool,
@@ -137,7 +137,7 @@ impl Plan {
             return Err("--ends repeats an end".into());
         }
         let points = trim
-            .len()
+            .map_or(1, SweepRange::len)
             .saturating_mul(ignore.len())
             .saturating_mul(ends.len() as u64);
         if points.saturating_mul(size_of::<SweepPoint>() as u64) > memory {
@@ -157,6 +157,11 @@ impl Plan {
         let mut sweep = Vec::new();
         for &axis in ends {
             let axis = axis as usize;
+            let trim = trim.unwrap_or(SweepRange {
+                first: base.trim[axis],
+                last: base.trim[axis],
+                step: 1,
+            });
             for t in trim.iter() {
                 for i in ignore.iter() {
                     let mut c = base;
@@ -290,7 +295,7 @@ mod tests {
                 ignore: [0; 4],
             },
             &[Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three],
-            r,
+            Some(r),
             r,
             None,
             true,

@@ -23,6 +23,140 @@ fn json(path: &Path) -> Value {
 }
 
 #[test]
+fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/paired-workflows");
+    let reference = root.join("ref");
+    let r1 = fixture.join("wgbs_R1.fastq");
+    let r2 = fixture.join("wgbs_R2.fastq");
+    run(&[
+        "prepare",
+        s(&fixture.join("reference.fa")),
+        "-i",
+        "meth",
+        "-o",
+        s(&reference),
+        "-t",
+        "1",
+        "-m",
+        "256MiB",
+    ]);
+    let screen = |label, paired, extra: &[&str]| {
+        let out = root.join(label);
+        let mut args = vec![
+            "calibrate",
+            "meth",
+            "-r",
+            s(&reference),
+            "-1",
+            s(&r1),
+            "-d",
+            "directional",
+            "-o",
+            s(&out),
+            "-t",
+            "1",
+            "-m",
+            "256MiB",
+        ];
+        if paired {
+            args.extend(["-2", s(&r2), "--trim", "1,2", "--trim-3p", "3,4"]);
+        } else {
+            args.extend(["--trim", "1", "--trim-3p", "3"]);
+        }
+        args.extend_from_slice(extra);
+        run(&args);
+        out
+    };
+
+    for (label, paired, conditions, trim) in [
+        ("paired", true, "61", ["1", "2", "3", "4"]),
+        ("single", false, "31", ["1", "0", "3", "0"]),
+    ] {
+        let out = screen(label, paired, &[]);
+        let metadata = fs::read_to_string(out.join("calibrate-metadata.tsv")).unwrap();
+        let unit = if paired { "pairs" } else { "reads" };
+        for (key, value) in [
+            (format!("prefix_requested_{unit}"), "40000"),
+            (format!("prefix_observed_{unit}"), "2"),
+            ("unique_placements".to_owned(), "1"),
+            ("unique_conditions".to_owned(), conditions),
+        ] {
+            assert!(metadata
+                .lines()
+                .any(|line| line == format!("{key}\t{value}")));
+        }
+        let placements = fs::read_to_string(out.join("calibrate-placements.tsv")).unwrap();
+        assert_eq!(placements.lines().count(), 2);
+        assert_eq!(
+            placements
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split('\t')
+                .skip(1)
+                .take(4)
+                .collect::<Vec<_>>(),
+            trim,
+        );
+
+        let sweep = fs::read_to_string(out.join("calibrate-sweep.tsv")).unwrap();
+        let observed: Vec<_> = sweep
+            .lines()
+            .skip(1)
+            .map(|line| line.rsplit_once('\t').unwrap().0.to_owned())
+            .collect();
+        let expected: Vec<_> = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"]
+            .into_iter()
+            .zip(trim)
+            .filter(|(axis, _)| paired || axis.starts_with("r1"))
+            .flat_map(|(axis, trim)| {
+                (0..=15).map(move |ignore| format!("{axis}\t{trim}\t{ignore}"))
+            })
+            .collect();
+        assert_eq!(observed, expected);
+    }
+
+    let cases = root.join("cases.tsv");
+    fs::write(
+        &cases,
+        concat!(
+            "name\ttrim\tignore\ttrim-3p\tignore-3p\n",
+            "baseline\t\t\t\t\n",
+            "joint\t0,2\t\t3,5\t\n",
+        ),
+    )
+    .unwrap();
+    let out = screen(
+        "cases",
+        true,
+        &[
+            "--pairs",
+            "1",
+            "--ends",
+            "r2-3p",
+            "--ignore-range",
+            "0:1:1",
+            "--cases",
+            s(&cases),
+        ],
+    );
+    let metadata = fs::read_to_string(out.join("calibrate-metadata.tsv")).unwrap();
+    assert!(metadata.contains("prefix_requested_pairs\t1\n"));
+    assert!(metadata.contains("prefix_observed_pairs\t1\n"));
+    assert!(metadata.contains("unique_placements\t2\n"));
+    assert!(metadata.contains("unique_conditions\t3\n"));
+    let settings = fs::read_to_string(out.join("calibrate.tsv")).unwrap();
+    for row in [
+        "\t[\"baseline\"]\t1\t2\t3\t4\t",
+        "\t[\"joint\"]\t0\t2\t3\t5\t",
+    ] {
+        assert!(settings.contains(row));
+    }
+}
+
+#[test]
 fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -107,6 +241,8 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
     }
     let metadata = fs::read_to_string(outputs[0].join("calibrate-metadata.tsv")).unwrap();
     assert!(metadata.contains("end_3p\t\"fragment\"\n"));
+    assert!(metadata.contains("unique_placements\t3\n"));
+    assert!(metadata.contains("unique_conditions\t5\n"));
     let text = fs::read_to_string(outputs[0].join("calibrate.tsv")).unwrap();
     let mut lines = text.lines();
     let keys: Vec<_> = lines.next().unwrap().split('\t').collect();
