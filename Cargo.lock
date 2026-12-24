@@ -160,7 +160,6 @@ dependencies = [
  "noodles-sam",
  "postcard",
  "rayon",
- "renamore",
  "serde",
  "serde_json",
  "sha2",
@@ -687,16 +686,6 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "renamore"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f5bced8a18df26d088a61a8f314d853ad18705b0aee59b43ccc088ca4bc3670"
-dependencies = [
- "cc",
- "tempfile",
 ]
 
 [[package]]

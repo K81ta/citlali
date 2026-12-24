@@ -502,21 +502,39 @@ fn recover_completed_archive(
             format!("recovered-{n}.{EXTENSION}")
         };
         let destination = output.with_added_extension(suffix);
-        match renamore::rename_exclusive(archive, &destination) {
-            Ok(()) => {
-                let _ = crate::runtime::publish::sync_directory(parent);
-                return format!(
-                    "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform.",
-                    destination.display()
-                );
-            }
+        // Linking the sealed file publishes it without a copy or a
+        // check-then-rename race. Dropping the stage removes its old name.
+        let recovered = match std::fs::hard_link(archive, &destination) {
+            Ok(()) => destination,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return format!("{error}\nCould not recover the completed fragment archive: {e}")
-            }
-        }
+            Err(link_error) => match recover_in_new_directory(archive, parent) {
+                Ok(path) => path,
+                Err(move_error) => return format!(
+                    "{error}\nCould not recover the completed fragment archive: hard link: {link_error}; move to a new directory: {move_error}"
+                ),
+            },
+        };
+        let _ = crate::runtime::publish::sync_directory(parent);
+        return format!(
+            "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform.",
+            recovered.display()
+        );
     }
     error
+}
+
+// Some filesystems can rename a file but cannot make a hard link (e.g. exFAT).
+// Claim a private sibling directory atomically, then move the sealed file into
+// the empty directory; an unrelated file is never replaced.
+fn recover_in_new_directory(archive: &Path, parent: &Path) -> io::Result<PathBuf> {
+    let recovery = tempfile::Builder::new()
+        .prefix("citlali-recovered-")
+        .tempdir_in(parent)?;
+    let path = super::archive_path(recovery.path());
+    std::fs::rename(archive, &path)?;
+    let _ = crate::runtime::publish::sync_directory(recovery.path());
+    let _ = recovery.keep();
+    Ok(path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,6 +575,23 @@ pub fn execute_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_directory_preserves_the_archive_without_a_hard_link() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recovered = Vec::new();
+        for payload in [b"first".as_slice(), b"second"] {
+            let stage = tempfile::tempdir_in(root.path()).unwrap();
+            let archive = super::super::archive_path(stage.path());
+            std::fs::write(&archive, payload).unwrap();
+            let path = recover_in_new_directory(&archive, root.path()).unwrap();
+            assert!(!archive.exists());
+            recovered.push(path);
+        }
+        assert_ne!(recovered[0], recovered[1]);
+        assert_eq!(std::fs::read(&recovered[0]).unwrap(), b"first");
+        assert_eq!(std::fs::read(&recovered[1]).unwrap(), b"second");
+    }
 
     #[test]
     fn failed_recovery_preserves_the_original_error_without_an_export_hint() {

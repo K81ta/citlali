@@ -87,7 +87,6 @@ impl PrepareTargetLock {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         };
         ensure_target_absent(&owner.target)?;
-        ensure_atomic_publish_supported(&owner.parent)?;
         Ok(owner)
     }
 }
@@ -185,38 +184,6 @@ fn open_prepare_lock(path: &Path) -> Result<File> {
         }
     }
     Ok(file)
-}
-
-fn ensure_atomic_publish_supported(parent: &Path) -> Result<()> {
-    // Probe the actual output filesystem. Capability tables can lag filesystem
-    // implementations; this uses the same operation as final publication.
-    let source = tempfile::Builder::new()
-        .prefix(".citlali-ref-publish-probe-src-")
-        .tempdir_in(parent)?;
-    let destination_holder = tempfile::Builder::new()
-        .prefix(".citlali-ref-publish-probe-dst-")
-        .tempdir_in(parent)?;
-    let destination = destination_holder.path().to_path_buf();
-    destination_holder.close()?;
-
-    match renamore::rename_exclusive(source.path(), &destination) {
-        Ok(()) => {
-            fs::remove_dir(&destination)?;
-            Ok(())
-        }
-        // A concurrent creator winning this random destination still proves that
-        // the exclusive operation refused replacement atomically.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "atomic no-replace publication is unsupported for output parent {}: {error}",
-                parent.display()
-            ),
-        )
-        .into()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 pub fn prepare_reference(input: &Path, output: &Path) -> Result<PrepareOutcome> {
@@ -534,66 +501,6 @@ mod tests {
         fs::remove_file(&lock_path).unwrap();
         fs::create_dir(&lock_path).unwrap();
         assert!(PrepareTargetLock::acquire(&target).is_err());
-    }
-
-    #[test]
-    fn atomic_publish_probe_uses_and_cleans_output_filesystem() {
-        let temp = tempfile::tempdir().unwrap();
-        match ensure_atomic_publish_supported(temp.path()) {
-            Ok(()) => assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0),
-            Err(crate::reference::ReferenceError::Io(error))
-                if error.kind() == io::ErrorKind::Unsupported => {}
-            Err(error) => panic!("unexpected publication probe error: {error}"),
-        }
-    }
-
-    #[test]
-    fn exclusive_publish_preserves_existing_target() {
-        let temp = tempfile::tempdir().unwrap();
-        match ensure_atomic_publish_supported(temp.path()) {
-            Ok(()) => {}
-            Err(crate::reference::ReferenceError::Io(error))
-                if error.kind() == io::ErrorKind::Unsupported =>
-            {
-                return;
-            }
-            Err(error) => panic!("unexpected publication probe error: {error}"),
-        }
-        let source = temp.path().join("source");
-        let target = temp.path().join("target");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("new"), b"new").unwrap();
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("existing"), b"existing").unwrap();
-
-        let error = renamore::rename_exclusive(&source, &target).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(target.join("existing")).unwrap(), b"existing");
-        assert!(source.join("new").is_file());
-    }
-
-    #[test]
-    fn publish_refuses_target_created_after_workspace_start() {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("reference");
-        let workspace = match PrepareWorkspace::create(target.clone()) {
-            Ok(workspace) => workspace,
-            Err(crate::reference::ReferenceError::Io(error))
-                if error.kind() == io::ErrorKind::Unsupported =>
-            {
-                return;
-            }
-            Err(error) => panic!("unexpected workspace creation error: {error}"),
-        };
-        fs::write(workspace.root().join("completed"), b"new").unwrap();
-
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("sentinel"), b"existing").unwrap();
-
-        let error = workspace.publish().unwrap_err();
-        assert!(error.to_string().contains("already exists"));
-        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"existing");
-        assert!(!target.join("completed").exists());
     }
 
     #[test]

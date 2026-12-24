@@ -10,7 +10,9 @@ outputs in a new directory without remapping. To match the original outputs,
 repeat any options supported by `export`, such as `--emit bam,coverage,pat`,
 `--no-mbias` or `--platform ILLUMINA`. No partial output directory is
 published. Interrupted runs, incomplete archives and runs with `--no-fragments`
-do not create a recovery file.
+do not create a recovery file. If the filesystem does not allow hard links,
+the recovered archive is moved into a new `citlali-recovered-*` directory
+beside the output instead.
 
 ## Semantic layers
 

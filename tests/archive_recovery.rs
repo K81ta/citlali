@@ -140,6 +140,12 @@ fn replay_sealed_archive_after_late_errors_only() {
         } else {
             assert_eq!(fs::read(root.join(out)).unwrap(), b"keep");
         }
+        if out == "late" {
+            assert_eq!(
+                Path::new(recovered).file_name().unwrap(),
+                "late.recovered-1.citlali-fragments"
+            );
+        }
         assert_eq!(fs::read(&existing).unwrap(), b"previous recovery");
         assert_eq!(
             fs::read(root.join(recovered)).unwrap(),

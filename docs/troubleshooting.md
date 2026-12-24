@@ -25,7 +25,6 @@ If a write fails for lack of disk space, check **both the output filesystem and 
 | Output path exists | Reuse a completed reference with `-r`; for a new preparation, run, or export choose a new output path. |
 | Another preparation owns the target | Let it finish or stop it before retrying. The presence of the sibling lock file alone does not mean a process is still running. |
 | Preparation stopped before completing | Rerun from the FASTA. A forced stop may leave a temporary directory; it is not a completed reference. |
-| Atomic publication is unsupported | Choose a filesystem that supports atomic no-replace rename for the output directory. |
 | Invalid FASTA name or sequence | Check for empty, duplicate or invalid SAM contig names and unsupported sequence characters, then prepare again. |
 | Required index missing or incompatible | Prepare the original FASTA with the indexes needed for the assay, at a new path. |
 | Export rejects the reference or fragments | Use the matching prepared reference and an intact completed fragment file, not a similarly named assembly or a partial file. See [compatibility](reference/compatibility.md). |
