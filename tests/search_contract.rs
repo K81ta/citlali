@@ -99,7 +99,7 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
         b"TTCTAACGTTGTACGTACGT",
     ];
     let artifact = build(temp.path(), &contigs);
-    // The small budget holds DNA alone, then C2T and G2A together.
+    // Verify that scheduling the builds separately gives the same index.
     let limited = [
         ("serial.ref", 1, 512 * 1024 * 1024),
         ("small.ref", 4, 135_500_000),
@@ -132,47 +132,71 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
 
     for (space, key_len, stride, radix) in [
         (SearchSpace::Dna, 8, 1, 4_u32),
-        (SearchSpace::C2t, 9, 2, 3_u32),
-        (SearchSpace::G2a, 9, 2, 3_u32),
+        (SearchSpace::C2t, 9, 1, 3_u32),
+        (SearchSpace::G2a, 9, 1, 3_u32),
     ] {
         let bytes = fs::read(index_path(&artifact, space)).unwrap();
         for other in &limited {
             assert_eq!(bytes, fs::read(index_path(other, space)).unwrap());
         }
         SearchIndex::open(&artifact, space, &reference).unwrap();
-        let mut expected = oracle(&contigs, space, key_len, stride, radix);
-
-        let keys = radix.pow(key_len as u32) as usize;
-        let directory = &bytes[..(keys + 1) * 4];
-        let positions = &bytes[(keys + 1) * 4..];
-        let directory = directory.as_chunks::<4>().0;
-        assert_eq!(directory[0], [0; 4]);
-        let read_offset = |i: usize| u32::from_le_bytes(directory[i]) as usize;
-        assert_eq!(read_offset(keys) * 8, positions.len());
-        for key in 0..keys {
-            let start = read_offset(key);
-            let end = read_offset(key + 1);
-            let actual = positions[8 * start..8 * end]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|pair| {
-                    let position = u32::from_le_bytes(pair[..4].try_into().unwrap());
-                    let context = u32::from_le_bytes(pair[4..].try_into().unwrap());
-                    (context, u64::from(position))
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                actual,
-                expected.remove(&(key as u32)).unwrap_or_default(),
-                "{space:?} key {key}"
-            );
-        }
-        assert!(expected.is_empty());
+        check_postings(&bytes, &contigs, space, key_len, stride, radix);
     }
     check_artifact(&artifact).unwrap();
     for other in &limited {
         check_artifact(other).unwrap();
+    }
+}
+
+fn check_postings(
+    bytes: &[u8],
+    contigs: &[&[u8]],
+    space: SearchSpace,
+    key_len: usize,
+    stride: usize,
+    radix: u32,
+) {
+    let mut expected = oracle(contigs, space, key_len, stride, radix);
+
+    let keys = radix.pow(key_len as u32) as usize;
+    let directory = &bytes[..(keys + 1) * 4];
+    let positions = &bytes[(keys + 1) * 4..];
+    let directory = directory.as_chunks::<4>().0;
+    assert_eq!(directory[0], [0; 4]);
+    let read_offset = |i: usize| u32::from_le_bytes(directory[i]) as usize;
+    assert_eq!(read_offset(keys) * 8, positions.len());
+    for key in 0..keys {
+        let start = read_offset(key);
+        let end = read_offset(key + 1);
+        let actual = positions[8 * start..8 * end]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|pair| {
+                let position = u32::from_le_bytes(pair[..4].try_into().unwrap());
+                let context = u32::from_le_bytes(pair[4..].try_into().unwrap());
+                (context, u64::from(position))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            expected.remove(&(key as u32)).unwrap_or_default(),
+            "{space:?} key {key}"
+        );
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
+fn converted_index_samples_every_third_position_for_ten_base_words() {
+    let tmp = tempdir().unwrap();
+    // Contig lengths and ambiguous runs have different phases modulo three.
+    let repeat = b"ACGTTCAACNGTGACTTACCTT".repeat(8_500);
+    let contigs = [b"TGCCAACGTAGTAT".as_slice(), repeat.as_slice()];
+    let artifact = build(tmp.path(), &contigs);
+    for space in [SearchSpace::C2t, SearchSpace::G2a] {
+        let bytes = fs::read(index_path(&artifact, space)).unwrap();
+        check_postings(&bytes, &contigs, space, 10, 3, 3);
     }
 }
 

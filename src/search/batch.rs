@@ -396,33 +396,45 @@ impl Lookup<'_> {
 }
 
 impl SearchIndex {
-    /// Whether enough disjoint windows of a query, given by its keys, are
-    /// complete: all occurrences are examined at every place that matches the
-    /// whole window, because one of its `stride` consecutive words is indexed
-    /// there and none exceeds the limit.
-    fn has_complete_windows(&self, keys: &[u32], limit: usize) -> bool {
-        let width = self.key_len() + self.stride() - 1;
+    /// In this many bases there are `stride` queried starts at any phase.
+    /// Since the reference stride is odd, these visit every reference phase.
+    fn seed_window(&self, step: usize) -> usize {
+        self.key_len() + step * self.stride() - 1
+    }
+
+    /// Four disjoint windows covered by uncapped words allow the caller to
+    /// skip common ones. Counts refer to examined postings, not retained hits.
+    fn has_complete_windows(
+        &self,
+        keys: &[u32],
+        step: usize,
+        query_len: usize,
+        limit: usize,
+    ) -> bool {
+        let width = self.seed_window(step);
         let (mut run, mut windows, mut free) = (0, 0, 0);
-        for (x, &key) in keys.iter().enumerate() {
-            if let Some(&key) = keys.get(x + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
+        for (i, &key) in keys.iter().enumerate() {
+            if let Some(&key) = keys.get(i + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
                 self.prefetch(key);
             }
             let complete = key != NO_KEY && self.bucket(key).len() <= limit;
             run = if complete { run + 1 } else { 0 };
-            if run >= self.stride() && x + 1 >= free + width {
+            // The window can end at the end of this word or up to step - 1
+            // bases later, without admitting another queried word.
+            let end = i * step + self.key_len();
+            let next = end.max(free + width);
+            if run >= self.stride() && next < end + step && next <= query_len {
                 windows += 1;
-                free = x + 1;
+                free = next;
             }
         }
         windows >= COMPLETE_WINDOWS
     }
 
-    /// A rolling code visits all query offsets, so a run of k + stride - 1
-    /// definite matching bases necessarily contains an indexed word.
-    /// Ambiguities always break a word. A nonempty bucket still contributes
-    /// its search counts when no hit reaches the minimum flank score. Words
-    /// with more occurrences than the limit are left unexamined if the others
-    /// identify every close place.
+    /// Look up even starts unless the sequence is shorter than two sparse
+    /// seed windows. Ambiguities break a word without changing the sampling
+    /// phase. Nonempty buckets still contribute search counts when no hit
+    /// reaches the minimum flank score.
     pub(crate) fn matching_words(
         &self,
         reference: &CanonicalReference,
@@ -452,40 +464,42 @@ impl SearchIndex {
             hits.reserve(limit - hits.len());
         }
         let mut cursor = ContigCursor::new(reference);
-        // The key of the word that ends at each base.
-        let (mut key, mut run) = (0_u32, 0);
+        let step = if query.len() < 2 * self.seed_window(2) {
+            1
+        } else {
+            2
+        };
+        // Advance the rolling code at every base, but store and prefetch only
+        // selected words. Their start coordinates are 0, step, 2*step, ...
+        let (mut key, mut run, mut next_end) = (0_u32, 0, k - 1);
         scratch.keys.clear();
-        scratch.keys.extend(letters.iter().map(|&base| {
+        for (end, &base) in letters.iter().enumerate() {
             if base == AMBIGUOUS {
                 (key, run) = (0, 0);
-                return NO_KEY;
-            }
-            key = (key * radix + u32::from(base)) % modulus;
-            run += 1;
-            if run < k {
-                NO_KEY
             } else {
-                key
+                key = (key * radix + u32::from(base)) % modulus;
+                run += 1;
             }
-        }));
+            if end == next_end {
+                scratch.keys.push(if run < k { NO_KEY } else { key });
+                next_end += step;
+            }
+        }
         let keys = scratch.keys.as_slice();
-        let skip_common = self.has_complete_windows(keys, limit);
+        let skip_common = self.has_complete_windows(keys, step, query.len(), limit);
         // With a word of at most 15 bases and two eight-base flanks the
         // window fits in 62 bits. Mark padding and ambiguous bases separately.
-        let mut context = 0_u64;
-        let mut gaps = u32::MAX;
-        let mut push_context = |base: u8| {
-            context = (context << 2) | u64::from(base & 3);
-            gaps = (gaps << 1) | u32::from(base == AMBIGUOUS);
-            (context, gaps)
-        };
-        for &base in letters.iter().take(8) {
-            push_context(base);
-        }
+        let (mut context, mut gaps, mut loaded) = (0_u64, u32::MAX, 0);
         let left_shift = k + 8;
-        for (x, &key) in keys.iter().enumerate() {
-            let (context, gaps) = push_context(letters.get(x + 8).copied().unwrap_or(AMBIGUOUS));
-            if let Some(&key) = keys.get(x + POSTINGS_LEAD).filter(|&&key| key != NO_KEY) {
+        for (i, &key) in keys.iter().enumerate() {
+            let start = i * step;
+            while loaded < start + k + 8 {
+                let base = letters.get(loaded).copied().unwrap_or(AMBIGUOUS);
+                context = (context << 2) | u64::from(base & 3);
+                gaps = (gaps << 1) | u32::from(base == AMBIGUOUS);
+                loaded += 1;
+            }
+            if let Some(&key) = keys.get(i + POSTINGS_LEAD).filter(|&&key| key != NO_KEY) {
                 let bucket = self.bucket(key);
                 if !skip_common || bucket.len() <= limit {
                     bucket.prefetch(limit);
@@ -494,7 +508,6 @@ impl SearchIndex {
             if key == NO_KEY {
                 continue;
             }
-            let start = x + 1 - k;
             let bucket = self.bucket(key);
             if bucket.len() == 0 {
                 continue;
@@ -619,78 +632,195 @@ mod tests {
             let same = |a, b| b"ACGT".contains(&a) && transform(a) == transform(b);
             let k = index.key_len();
             let digits = |seq: &[u8]| seq.iter().copied().map(transform).collect::<Vec<_>>();
-            let mut expected = BTreeMap::new();
-            for q in 0..=query.len() - k {
-                if !query[q..q + k].iter().all(|b| b"ACGT".contains(b)) {
-                    continue;
-                }
-                let mut groups = BTreeMap::<_, Vec<_>>::new();
-                for (c, &seq) in sequences.iter().enumerate() {
-                    for r in (0..=seq.len() - k).step_by(index.stride()) {
-                        if !seq[r..r + k].iter().all(|b| b"ACGT".contains(b))
-                            || !(0..k).all(|i| same(query[q + i], seq[r + i]))
-                        {
-                            continue;
+            for query in [query.as_slice(), &query[..17]] {
+                let mut expected = BTreeMap::new();
+                let step = if query.len() < 2 * (k + 2 * index.stride() - 1) {
+                    1
+                } else {
+                    2
+                };
+                for q in (0..=query.len() - k).step_by(step) {
+                    if !query[q..q + k].iter().all(|b| b"ACGT".contains(b)) {
+                        continue;
+                    }
+                    let mut groups = BTreeMap::<_, Vec<_>>::new();
+                    for (c, &seq) in sequences.iter().enumerate() {
+                        for r in (0..=seq.len() - k).step_by(index.stride()) {
+                            if !seq[r..r + k].iter().all(|b| b"ACGT".contains(b))
+                                || !(0..k).all(|i| same(query[q + i], seq[r + i]))
+                            {
+                                continue;
+                            }
+                            let left = direct_score(
+                                (1..=8).map(|i| i <= q && i <= r && same(query[q - i], seq[r - i])),
+                            );
+                            let right = direct_score((0..8).map(|i| {
+                                query
+                                    .get(q + k + i)
+                                    .zip(seq.get(r + k + i))
+                                    .is_some_and(|(&a, &b)| same(a, b))
+                            }));
+                            groups.entry(digits(&seq[r..r + k])).or_default().push((
+                                c as u64,
+                                r as u64,
+                                left.1,
+                                right.1,
+                                left.0 + right.0,
+                            ));
                         }
-                        let left = direct_score(
-                            (1..=8).map(|i| i <= q && i <= r && same(query[q - i], seq[r - i])),
-                        );
-                        let right = direct_score((0..8).map(|i| {
-                            query
-                                .get(q + k + i)
-                                .zip(seq.get(r + k + i))
-                                .is_some_and(|(&a, &b)| same(a, b))
-                        }));
-                        groups.entry(digits(&seq[r..r + k])).or_default().push((
-                            c as u64,
-                            r as u64,
-                            left.1,
-                            right.1,
-                            left.0 + right.0,
-                        ));
+                    }
+                    for (word, mut positions) in groups {
+                        let best = positions.iter().map(|h| h.4).max().unwrap();
+                        let n = positions.len();
+                        positions.retain(|h| h.4 == best);
+                        expected.insert((q, word), (n, positions));
                     }
                 }
-                for (word, mut positions) in groups {
-                    let best = positions.iter().map(|h| h.4).max().unwrap();
-                    let n = positions.len();
-                    positions.retain(|h| h.4 == best);
-                    expected.insert((q, word), (n, positions));
+                let mut actual = BTreeMap::new();
+                let mut scratch = SearchScratch::default();
+                index
+                    .matching_words(
+                        &reference,
+                        WordQuery {
+                            bases: query,
+                            limit: 256,
+                            min_flank_score: 0,
+                        },
+                        &mut scratch,
+                        |word| {
+                            let mut cursor = ContigCursor::new(&reference);
+                            assert_eq!(word.examined, word.occurrences);
+                            assert_eq!(word.unexamined(), 0);
+                            let mut positions: Vec<_> = word
+                                .hits
+                                .iter()
+                                .map(|h| {
+                                    let (contig, position) = cursor.locate(h.global, k).unwrap();
+                                    (contig, position, h.left, h.right, h.score)
+                                })
+                                .collect();
+                            positions.sort_unstable();
+                            let (c, r, _, _, _) = positions[0];
+                            let key = digits(&sequences[c as usize][r as usize..r as usize + k]);
+                            assert!(actual
+                                .insert((word.start, key), (word.occurrences, positions))
+                                .is_none());
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(actual, expected, "{space:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_and_sparse_queries_find_an_indexed_word_at_every_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, artifact) = (dir.path().join("r.fa"), dir.path().join("ref"));
+        let mut state = 125_u64;
+        let origin: Vec<_> = (0..192)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 62) as usize]
+            })
+            .collect();
+        let mut fasta = [b">origin\n".as_slice(), &origin, b"\n>padding\n"].concat();
+        // Set realistic non-unit strides (3 for DNA, 5 for converted) without
+        // filling the posting lists with millions of uninteresting locations.
+        fasta.resize(fasta.len() + 4_usize.pow(11), b'N');
+        fasta.push(b'\n');
+        std::fs::write(&path, &fasta).unwrap();
+        crate::reference::prepare_reference(&path, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        for (space, k, stride) in [
+            (SearchSpace::Dna, 10, 3),
+            (SearchSpace::C2t, 12, 5),
+            (SearchSpace::G2a, 12, 5),
+        ] {
+            let index = SearchIndex::open(&artifact, space, &reference).unwrap();
+            assert_eq!((index.key_len(), index.stride()), (k, stride));
+            let sparse_width = k + 2 * stride - 1;
+            // Check window boundaries (including an unsampled first or last
+            // base) against direct enumeration of disjoint reference spans.
+            for step in [1, 2] {
+                let width = k + step * stride - 1;
+                for read_len in (4 * width - 1)..=(4 * width + 2) {
+                    let n = (read_len - k) / step + 1;
+                    for missing in 0..=n {
+                        let mut keys = vec![0; n];
+                        if missing < n {
+                            keys[missing] = NO_KEY;
+                        }
+                        let mut next = 0;
+                        let mut windows = 0;
+                        for start in 0..=read_len - width {
+                            if start >= next
+                                && (start..=start + width - k)
+                                    .filter(|q| q.is_multiple_of(step))
+                                    .all(|q| keys[q / step] != NO_KEY)
+                            {
+                                next = start + width;
+                                windows += 1;
+                            }
+                        }
+                        assert_eq!(
+                            index.has_complete_windows(&keys, step, read_len, 256),
+                            windows >= COMPLETE_WINDOWS,
+                            "step={step} {read_len} {missing}"
+                        );
+                    }
                 }
             }
-            let mut actual = BTreeMap::new();
-            let mut scratch = SearchScratch::default();
-            index
-                .matching_words(
-                    &reference,
-                    WordQuery {
-                        bases: query,
-                        limit: 256,
-                        min_flank_score: 0,
-                    },
-                    &mut scratch,
-                    |word| {
-                        let mut cursor = ContigCursor::new(&reference);
-                        assert_eq!(word.examined, word.occurrences);
-                        assert_eq!(word.unexamined(), 0);
-                        let mut positions: Vec<_> = word
-                            .hits
-                            .iter()
-                            .map(|h| {
-                                let (contig, position) = cursor.locate(h.global, k).unwrap();
-                                (contig, position, h.left, h.right, h.score)
-                            })
-                            .collect();
-                        positions.sort_unstable();
-                        let (c, r, _, _, _) = positions[0];
-                        let key = digits(&sequences[c as usize][r as usize..r as usize + k]);
-                        assert!(actual
-                            .insert((word.start, key), (word.occurrences, positions))
-                            .is_none());
-                        Ok(())
-                    },
-                )
-                .unwrap();
-            assert_eq!(actual, expected, "{space:?}");
+            for (step, read_len) in [
+                (1, 2 * sparse_width - 1),
+                (2, 2 * sparse_width),
+                (2, 2 * sparse_width + 1),
+            ] {
+                let width = k + step * stride - 1;
+                let mut misses = [0usize; 2];
+                for (shorter, match_len) in [width, width - 1].into_iter().enumerate() {
+                    for query_phase in 0..2 {
+                        for ref_phase in 0..stride {
+                            let start = 8 * stride + ref_phase;
+                            let mut query = vec![b'N'; read_len];
+                            query[query_phase..query_phase + match_len]
+                                .copy_from_slice(&origin[start..start + match_len]);
+                            let mut observed = Vec::new();
+                            index
+                                .matching_words(
+                                    &reference,
+                                    WordQuery {
+                                        bases: &query,
+                                        limit: 256,
+                                        min_flank_score: 0,
+                                    },
+                                    &mut SearchScratch::default(),
+                                    |word| {
+                                        assert!(word.start.is_multiple_of(step));
+                                        if word.hits.iter().any(|h| {
+                                            h.global == (start + word.start - query_phase) as u64
+                                        }) {
+                                            observed.push(word.start);
+                                        }
+                                        Ok(())
+                                    },
+                                )
+                                .unwrap();
+                            let expected: Vec<_> = (query_phase..=query_phase + match_len - k)
+                                .filter(|&q| {
+                                    q.is_multiple_of(step)
+                                        && (start + q - query_phase).is_multiple_of(stride)
+                                })
+                                .collect();
+                            assert_eq!(observed, expected, "{space:?} q={query_phase} r={ref_phase} step={step} len={match_len}");
+                            misses[shorter] += usize::from(observed.is_empty());
+                        }
+                    }
+                }
+                assert_eq!(misses[0], 0);
+                assert!(misses[1] > 0);
+            }
         }
     }
 
@@ -762,7 +892,7 @@ mod tests {
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
-        let width = index.key_len() + index.stride() - 1;
+        let width = index.key_len() + 2 * index.stride() - 1;
         let search = |query: &[u8]| {
             let (mut common, mut skipped, mut found) = (0, 0, false);
             let query = WordQuery {
