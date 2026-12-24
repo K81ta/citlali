@@ -1408,6 +1408,54 @@ mod tests {
             &evidence,
             "component MAPQ competitor score exceeds the selected score",
         );
+        // Rows that name no base must be rejected, not looked up.
+        let far = |role, raw_offset| RawObservationKey { role, raw_offset };
+        for raw_offset in [4, 1 << 32, u64::MAX] {
+            let mut malformed = valid.clone();
+            let rows = &mut malformed.all_best.as_mut().unwrap().raw_reference;
+            rows[0].same_physical = SamePhysicalInvariant::Paired(far(ReadRole::R2, raw_offset));
+            reject(&malformed, "reciprocal");
+            let rows = &mut malformed.all_best.as_mut().unwrap().raw_reference;
+            rows[0].raw = far(ReadRole::R1, raw_offset);
+            reject(&malformed, "all-best evidence exceeds Template intervals");
+            malformed.all_best = valid.all_best.clone();
+            malformed.representative.as_mut().unwrap().segments[0].columns[0].0 = Some(RawAtom {
+                first: far(ReadRole::R1, raw_offset),
+                second: None,
+            });
+            reject(&malformed, "invalid owned raw atom");
+        }
+        let mut malformed = valid.clone();
+        let rows = &mut malformed.all_best.as_mut().unwrap().raw_reference;
+        rows.remove(1);
+        reject(&malformed, "reciprocal");
+        malformed = valid.clone();
+        let rows = &mut malformed.all_best.as_mut().unwrap().raw_reference;
+        rows[0].same_physical = SamePhysicalInvariant::Paired(rows[0].raw);
+        reject(&malformed, "reciprocal");
+        malformed = valid.clone();
+        let segment = &mut malformed.representative.as_mut().unwrap().segments[0];
+        segment.reference_range.end = 2;
+        segment.columns.push(segment.columns[0]);
+        reject(&malformed, "repeats raw evidence");
+        // A single-end record has no R2 base to refer to.
+        let mut single = valid.clone();
+        single.r2 = None;
+        single.component_confidence[0].assignment.pieces[0]
+            .raw_intervals
+            .pop();
+        let atom = &mut single.representative.as_mut().unwrap().segments[0].columns[0].0;
+        atom.as_mut().unwrap().second = None;
+        reject(&single, "all-best evidence exceeds Template intervals");
+        let rows = &mut single.all_best.as_mut().unwrap().raw_reference;
+        rows.pop();
+        reject(&single, "reciprocal");
+        let rows = &mut single.all_best.as_mut().unwrap().raw_reference;
+        rows[0].same_physical = SamePhysicalInvariant::Single;
+        single.validate().unwrap();
+        let rows = &mut single.all_best.as_mut().unwrap().raw_reference;
+        rows.push(rows[0].clone());
+        reject(&single, "all-best evidence repeats");
         let mut malformed = valid.clone();
         malformed.annotations[0].raw_end = 5;
         reject(&malformed, "annotation");

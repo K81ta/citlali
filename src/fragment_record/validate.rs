@@ -6,17 +6,6 @@ use super::{
     RunSemanticCatalog, SamePhysicalInvariant,
 };
 
-impl super::RepresentativeAlignment {
-    pub(super) fn max_validation_observations(&self) -> usize {
-        self.segments
-            .iter()
-            .fold(self.query_only_insertions.len(), |sum, s| {
-                sum.saturating_add(s.columns.len())
-            })
-            .saturating_mul(2)
-    }
-}
-
 impl FragmentRecord {
     pub fn validate(&self) -> Result<(), String> {
         if self.qname.is_empty() || self.qname.len() > 254 || self.qname.contains(&0) {
@@ -65,7 +54,15 @@ impl FragmentRecord {
             {
                 return Err("invalid representative topology".to_owned());
             }
-            let mut observations = Vec::with_capacity(representative.max_validation_observations());
+            let mut seen = self.per_base(false);
+            let mut repeated = false;
+            // Call only for an atom that has passed `validate_atom`.
+            let mut observe = |atom: RawAtom| {
+                for raw in atom.observations() {
+                    let base = &mut seen[raw.role.index()][raw.raw_offset as usize];
+                    repeated |= std::mem::replace(base, true);
+                }
+            };
             for segment in &representative.segments {
                 if segment.reference_range.start >= segment.reference_range.end
                     || segment.columns.is_empty()
@@ -81,36 +78,39 @@ impl FragmentRecord {
                     }
                     if let Some(atom) = atom {
                         self.validate_atom(atom)?;
-                        observations.extend(atom.observations());
+                        observe(atom);
                     }
                 }
             }
             for &atom in &representative.query_only_insertions {
                 self.validate_atom(atom)?;
-                observations.extend(atom.observations());
+                observe(atom);
             }
-            observations.sort_unstable();
-            if observations.windows(2).any(|pair| pair[0] == pair[1]) {
+            if repeated {
                 return Err("representative repeats raw evidence".to_owned());
             }
         }
         if let Some(common) = &self.all_best {
-            let mut raw: Vec<_> = common.raw_reference.iter().collect();
-            raw.sort_unstable_by_key(|value| value.raw);
-            if raw.windows(2).any(|pair| pair[0].raw == pair[1].raw) {
-                return Err("all-best evidence repeats a raw observation".to_owned());
-            }
+            let mut by_base = self.per_base(None);
             for invariant in &common.raw_reference {
-                if self.raw_observation(invariant.raw).is_none() {
+                let raw = invariant.raw;
+                if self.raw_observation(raw).is_none() {
                     return Err("all-best evidence exceeds Template intervals".to_owned());
                 }
+                if by_base[raw.role.index()][raw.raw_offset as usize]
+                    .replace(invariant)
+                    .is_some()
+                {
+                    return Err("all-best evidence repeats a raw observation".to_owned());
+                }
+            }
+            for invariant in &common.raw_reference {
                 if let SamePhysicalInvariant::Paired(partner) = invariant.same_physical {
                     if partner.role == invariant.raw.role
-                        || raw
-                            .binary_search_by_key(&partner, |value| value.raw)
+                        || usize::try_from(partner.raw_offset)
                             .ok()
-                            .is_none_or(|i| {
-                                let other = raw[i];
+                            .and_then(|offset| *by_base[partner.role.index()].get(offset)?)
+                            .is_none_or(|other| {
                                 other.same_physical != SamePhysicalInvariant::Paired(invariant.raw)
                                     || other.contig_id != invariant.contig_id
                                     || other.reference_coordinate != invariant.reference_coordinate
@@ -180,6 +180,14 @@ impl FragmentRecord {
             }
         }
         Ok(())
+    }
+
+    /// One value for each raw base of R1 and R2.
+    fn per_base<T: Clone>(&self, value: T) -> [Vec<T>; 2] {
+        crate::input::ReadRole::ALL.map(|role| {
+            let bases = self.raw_read(role).map_or(0, |read| read.sequence.len());
+            vec![value.clone(); bases]
+        })
     }
 
     fn validate_atom(&self, atom: RawAtom) -> Result<(), String> {
