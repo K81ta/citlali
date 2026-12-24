@@ -265,7 +265,7 @@ impl Heap for CatalogEntryLayout {
     }
 }
 layout!(CatalogLayout { reference_identity: Text, producer_version: Text,
-    analysis_mode: AnalysisMode, library: CatalogEntryLayout }
+    analysis_mode: AnalysisMode, max_mate_gap: u64, library: CatalogEntryLayout }
     => reference_identity, producer_version, library);
 
 layout!(ContigLayout { internal_id: u64, name: Text, length: u64, m5: [u8; 16] } => name);
