@@ -581,6 +581,36 @@ fn invalid_lane_lists_are_rejected_before_reading_any_records() {
     assert!(!dir.join("out").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_regular_lane_is_reported_before_parsing_the_first_lane() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let _ = fixture(dir);
+    fs::write(dir.join("first.fq"), b"not a FASTQ header\n").unwrap();
+    let denied = dir.join("denied.fq");
+    fs::write(&denied, b"").unwrap();
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+    let expected = match fs::File::open(&denied) {
+        Err(error) => format!("R1 denied.fq: {error}"),
+        // A privileged account can read mode-000 files. In that case the first
+        // lane's malformed record, not a synthetic permission error, comes first.
+        Ok(_) => "first.fq, record 1:".into(),
+    };
+    for args in [
+        &["run", "dna"][..],
+        &["calibrate", "meth", "-d", "directional", "--pairs", "1"],
+    ] {
+        let output = lane_command(dir, args, &["-1", "first.fq", "denied.fq"], "out")
+            .output()
+            .unwrap();
+        failure(output, 1, &expected);
+        assert!(!dir.join("out").exists());
+    }
+}
+
 #[test]
 fn unequal_pairs_are_not_joined_across_lane_boundaries() {
     let temp = tempfile::tempdir().unwrap();

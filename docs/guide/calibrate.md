@@ -10,7 +10,7 @@ By default, the screen maps the **first 40,000 fragments** (pairs or single read
 
 End lengths work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of each read; 3′ lengths count back from its last base before any adapter. With `--end-3p fragment`, the 3′ lengths count from a known fragment end instead. This setting applies to the whole screen and is recorded in `calibrate-metadata.tsv` and `run_argv_json`.
 
-Use `--pairs N` to change the depth. All conditions in a report use the same fragments. When multiple FASTQs are supplied per mate, calibration reads the files in the given order, moving to the next lane only if the prefix is not yet complete. If the input is coordinate-sorted or starts with one lane, use a representative subset from across the library and keep mates paired.
+Use `--pairs N` to change the depth. All conditions in a report use the same fragments. When multiple FASTQs are supplied per mate, calibration reads the files in the given order, moving to the next lane only if the prefix is not yet complete. If the prefix is not representative, for example because the input is coordinate-sorted, sample across the library and keep mates paired.
 
 For fixed-end libraries such as RRBS or amplicons where fragments with matching endpoints should not be collapsed as PCR duplicates, pass `--no-dedup`. Fragments with identical genomic coordinates are then counted separately (while overlapping mates within a paired fragment still contribute at most one call per CpG). The grouping policy is recorded in `calibrate-metadata.tsv` (`molecule_grouping`), shown in `calibrate.html` and `calibrate-comparison.svg`, and forwarded as `--no-dedup` in the `run_argv_json` column of `calibrate.tsv`.
 

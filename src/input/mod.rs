@@ -28,13 +28,6 @@ impl ReadRole {
             Self::R2 => 1,
         }
     }
-
-    pub const fn other(self) -> Self {
-        match self {
-            Self::R1 => Self::R2,
-            Self::R2 => Self::R1,
-        }
-    }
 }
 
 impl fmt::Display for ReadRole {
@@ -85,7 +78,8 @@ impl FastqInput<Vec<PathBuf>> {
     }
 }
 
-// Check by path as supplied, not by inode. metadata() does not open a named pipe.
+// Check paths as supplied, not by inode. Open only regular files; opening a FIFO
+// here could block a producer that expects the preceding lanes to be consumed.
 fn validate_lane_paths(lanes: &[FastqInput]) -> Result<(), InputError> {
     if lanes.is_empty() {
         return Err(InputError::Message(
@@ -111,16 +105,20 @@ fn validate_lane_paths(lanes: &[FastqInput]) -> Result<(), InputError> {
                 }));
             }
             if path.as_os_str() != "-" {
-                let metadata = std::fs::metadata(path).map_err(|source| InputError::Io {
+                let file_error = |source| InputError::Io {
                     role,
                     path: path.to_owned(),
                     source,
-                })?;
+                };
+                let metadata = std::fs::metadata(path).map_err(file_error)?;
                 if metadata.is_dir() {
                     return Err(InputError::Message(format!(
                         "{} is a directory, not a FASTQ file",
                         path.display()
                     )));
+                }
+                if metadata.is_file() {
+                    std::fs::File::open(path).map_err(file_error)?;
                 }
             }
         }
@@ -958,11 +956,14 @@ mod tests {
         let mut limited = reader(r1_record.len() + remaining);
         assert!(limited.next_batch().unwrap().is_some());
         let error = limited.next_batch().unwrap_err().to_string();
-        assert!(
-            error.contains(&format!("{}, record 2:", r2.display())),
-            "{error}"
+        assert_eq!(
+            error,
+            format!(
+                "{}, record 2: fragment exceeds the {}-byte FASTQ limit; check for missing line breaks",
+                r2.display(),
+                r1_record.len() + remaining
+            )
         );
-        assert!(error.contains("increase --mem"), "{error}");
     }
 
     #[test]
