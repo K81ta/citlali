@@ -155,11 +155,24 @@ fn archive_write_failure_does_not_publish_a_parallel_run() {
     let root = root.path();
     let bases = "ACGTCGATCTACGGTAGCTGACTCATGCTCTTAGGCAACGGTACGTCGACTGAC";
     fs::write(root.join("ref.fa"), format!(">chr1\n{bases}\n")).unwrap();
-    fs::write(
-        root.join("reads.fq"),
-        format!("@r\n{bases}\n+\n{}\n", "I".repeat(bases.len())),
-    )
-    .unwrap();
+    // Force a real block flush during delivery, not just in complete(): the
+    // 1 MiB archive block fills well before the malformed last record, and the
+    // varying quality scores do not compress into the writer's 8 KiB buffer.
+    let mut reads = std::io::BufWriter::new(fs::File::create(root.join("reads.fq")).unwrap());
+    let bases = "N".repeat(128);
+    let mut seed = 1_u32;
+    for n in 0..8_192 {
+        writeln!(reads, "@read-{n}\n{bases}\n+").unwrap();
+        let quality: [u8; 128] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            b'!' + (seed >> 26) as u8
+        });
+        reads.write_all(&quality).unwrap();
+        writeln!(reads).unwrap();
+    }
+    writeln!(reads, "@malformed\nAC\n+\nI").unwrap();
+    reads.flush().unwrap();
+    drop(reads);
     invoke(
         root,
         &[
@@ -198,7 +211,13 @@ fn archive_write_failure_does_not_publish_a_parallel_run() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("File too large"), "{stderr}");
+    // If writes were deferred until after mapping, the last record's FASTQ
+    // error would win. The sink prefix distinguishes an in-run write from the
+    // final trailer flush and from setup errors.
+    assert!(
+        stderr.contains("FragmentRecord sink error: File too large"),
+        "{stderr}"
+    );
     assert!(!root.join("out").exists());
     for entry in fs::read_dir(root).unwrap() {
         let name = entry.unwrap().file_name();

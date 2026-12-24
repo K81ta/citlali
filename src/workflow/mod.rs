@@ -150,6 +150,19 @@ impl<'a> DownstreamConsumers<'a> {
         self.push_prepared(prepared)
     }
 
+    fn push_batch(
+        &mut self,
+        records: Vec<PreparedRecord>,
+        counts: Option<EvidenceBuilder<'a>>,
+    ) -> Result<(), String> {
+        if let (Some(meth), Some(counts)) = (&mut self.meth, counts) {
+            meth.builder().join(counts)?;
+        }
+        records
+            .into_iter()
+            .try_for_each(|row| self.push_prepared(row))
+    }
+
     fn push_prepared(&mut self, prepared: PreparedRecord) -> Result<(), String> {
         crate::runtime::cancel::check()?;
         if let Some(bp) = prepared.fragment_length {

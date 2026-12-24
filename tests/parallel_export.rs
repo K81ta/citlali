@@ -87,8 +87,8 @@ impl Fixture {
             mode: AnalysisMode::MethDirectional,
             reference: at("ref"),
             input: citlali::input::FastqInput::Paired {
-                r1: at("1.fq"),
-                r2: at("2.fq"),
+                r1: vec![at("1.fq")],
+                r2: vec![at("2.fq")],
             },
             output: at("run"),
             adapter_r1: None,

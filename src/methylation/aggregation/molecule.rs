@@ -779,9 +779,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .as_ref()
             .map(|_| CallRecords::new(external_sort, memory, spill_tracker))
             .transpose()?;
-        let mbias = coverage
-            .mbias_report
-            .then(|| MbiasAccumulator::new(memory, 0));
+        let mbias = coverage.mbias_report.then(|| MbiasAccumulator::new(memory));
         let length_cpg_credit = coverage
             .fragment_length_methylation_path
             .as_ref()
@@ -843,7 +841,7 @@ impl EvidenceBuilder<'_> {
         let mbias = self.mbias.as_ref();
         Self {
             metrics: MolecularMethylationMetrics::default(),
-            mbias: mbias.map(|_| MbiasAccumulator::new(memory, reserve)),
+            mbias: mbias.map(|_| MbiasAccumulator::for_preparation(memory, reserve)),
             ..*self
         }
     }
@@ -1772,7 +1770,7 @@ mod tests {
         let mut weights = Vec::new();
         let mut candidates = BTreeMap::<_, SupportCandidates>::new();
         let memory = MemoryBudget::new(1 << 20).unwrap();
-        let mut report = MbiasAccumulator::new(&memory, 0);
+        let mut report = MbiasAccumulator::new(&memory);
         // Unsorted input, two tiles, a no-call and a called but unresolved context.
         for (start, offset, orientation, context, direction, role, raw_offset, quality) in [
             (TILE_SIZE, 1, Reverse, Chh, U, R2, 70_000, 40),

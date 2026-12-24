@@ -154,13 +154,7 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
             Some(writer) => writer.push_chunk(first, &frames, tally)?,
             None => self.tally.append(tally).map_err(|e| e.to_string())?,
         }
-        if let (Some(consumer), Some(meth)) = (&mut self.downstream.meth, meth) {
-            consumer.builder().join(meth)?;
-        }
-        for record in records {
-            self.downstream.push_prepared(record)?;
-        }
-        Ok(())
+        self.downstream.push_batch(records, meth)
     }
 }
 

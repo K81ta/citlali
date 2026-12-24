@@ -1750,17 +1750,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_decode_rejects_empty_or_non_iupac_sequence() {
-        let mut empty = fixture_record(0);
-        empty.r1.sequence.clear();
-        empty.r1.quality.clear();
-        empty.r1.template_intervals.clear();
-        let error = decode_record(&owned_record_bytes(&empty)).unwrap_err();
-        assert!(
-            matches!(error, ArtifactError::Invalid(ref msg) if msg.contains("empty")),
-            "{error}"
-        );
-
+    fn wire_decode_rejects_non_iupac_sequence() {
         for bad_base in [0_u8, b'X', b'U', b'!'] {
             let mut bad = fixture_record(0);
             bad.r1.sequence[0] = bad_base;

@@ -292,9 +292,11 @@ struct FastqArgs {
         short = '1',
         long,
         value_name = "FASTQ",
-        help = "R1 reads (plain or gzip FASTQ, or - for stdin)"
+        num_args = 1..,
+        action = clap::ArgAction::Set,
+        help = "R1 FASTQs from one library, in lane order (plain or gzip; - for stdin)"
     )]
-    r1: Option<PathBuf>,
+    r1: Vec<PathBuf>,
     #[arg(
         display_order = 2,
         short = '2',
@@ -302,32 +304,38 @@ struct FastqArgs {
         group = "paired_input",
         long,
         value_name = "FASTQ",
-        help = "R2 reads (plain or gzip FASTQ, or - if R1 is not stdin); omit for single-end input"
+        num_args = 1..,
+        action = clap::ArgAction::Set,
+        help = "R2 FASTQs in the same lane order as -1; omit for single-end input"
     )]
-    r2: Option<PathBuf>,
+    r2: Vec<PathBuf>,
     #[arg(
         long,
         group = "paired_input",
         display_order = 2,
         value_name = "FASTQ",
-        help = "Alternating R1/R2 pairs in one plain or gzip FASTQ, or - for stdin"
+        num_args = 1..,
+        action = clap::ArgAction::Set,
+        help = "FASTQs of alternating R1/R2 records from one library, in lane order (plain or gzip; - for stdin)"
     )]
-    interleaved: Option<PathBuf>,
+    interleaved: Vec<PathBuf>,
 }
 
 impl FastqArgs {
     fn is_paired(&self) -> bool {
-        self.r2.is_some() || self.interleaved.is_some()
+        !self.r2.is_empty() || !self.interleaved.is_empty()
     }
 
-    fn into_input(self) -> FastqInput {
-        if let Some(path) = self.interleaved {
-            return FastqInput::Interleaved(path);
-        }
-        let r1 = self.r1.expect("clap requires -1 or --interleaved");
-        match self.r2 {
-            Some(r2) => FastqInput::Paired { r1, r2 },
-            None => FastqInput::Single(r1),
+    fn into_input(self) -> FastqInput<Vec<PathBuf>> {
+        if !self.interleaved.is_empty() {
+            FastqInput::Interleaved(self.interleaved)
+        } else if self.r2.is_empty() {
+            FastqInput::Single(self.r1)
+        } else {
+            FastqInput::Paired {
+                r1: self.r1,
+                r2: self.r2,
+            }
         }
     }
 }

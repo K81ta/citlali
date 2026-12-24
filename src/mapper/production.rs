@@ -1,7 +1,9 @@
 //! Resource planning for production mapping.
 
 use super::policy::{scaled, ProductionMappingPolicy};
-use super::runtime::{RuntimeConfig, CHUNK_BYTES, PARALLEL_MEMORY_FLOOR, THREAD_STACK_BYTES};
+use super::runtime::{
+    RuntimeConfig, CHUNKS_PER_WORKER, CHUNK_BYTES, PARALLEL_MEMORY_FLOOR, THREAD_STACK_BYTES,
+};
 use crate::fragment_record::{RawAtom, RawReferenceInvariant};
 
 pub(crate) fn runtime_config(
@@ -12,7 +14,7 @@ pub(crate) fn runtime_config(
 ) -> Result<(RuntimeConfig, usize), String> {
     const MIB: usize = 1024 * 1024;
     const HEAP_PER_WORKER: usize = 6 * MIB;
-    // Plan room for one retained regular chunk per worker in addition to its
+    // Plan room for the full window of regular chunks in addition to each worker's
     // active mapping storage. The FASTQ payload has a base and a quality byte;
     // a typical placed base can also retain a column and a raw-reference row.
     // This is headroom for selecting worker count, not an admission limit.
@@ -23,8 +25,9 @@ pub(crate) fn runtime_config(
     // Leave at least a quarter of working memory for output.
     let mapping_target = 64 * MIB + threads.max(1) * scaled(32, 24) * MIB;
     let total_bytes = mapping_target.min(working_bytes - working_bytes / 4);
-    let possible =
-        (total_bytes / (THREAD_STACK_BYTES + HEAP_PER_WORKER + RETAINED_CHUNK_BYTES)).max(1);
+    let possible = (total_bytes
+        / (THREAD_STACK_BYTES + HEAP_PER_WORKER + CHUNKS_PER_WORKER * RETAINED_CHUNK_BYTES))
+        .max(1);
     let mut worker_count = threads.min(possible);
     let mut stack_bytes = worker_count * THREAD_STACK_BYTES;
     if worker_count == 1 || total_bytes.saturating_sub(stack_bytes) < PARALLEL_MEMORY_FLOOR {
@@ -67,8 +70,10 @@ mod tests {
             .unwrap()
             .0
         };
-        assert_eq!(plan(51, 8).worker_count, 4);
-        assert_eq!(plan(128, 8).worker_count, 8);
-        assert_eq!(plan(512, 32).worker_count, 32);
+        assert_eq!(plan(51, 8).worker_count, 3);
+        assert_eq!(plan(128, 8).worker_count, 7);
+        assert_eq!(plan(160, 8).worker_count, 8);
+        assert_eq!(plan(512, 32).worker_count, 30);
+        assert_eq!(plan(1024, 32).worker_count, 32);
     }
 }
