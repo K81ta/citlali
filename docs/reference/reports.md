@@ -18,7 +18,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `counts` | Physical, search, component, and identity counts |
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
-| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order |
+| `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order, and `end_3p`, where the 3′ lengths start (`read` or `fragment`) |
 | `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
 | `adapter_candidates` | Adapter sequences considered for each input read role |
 | `single_end` | True for single-end input; omitted for paired-end libraries. R2 lengths in the fixed-width end arrays are zero for single-end input. |
@@ -115,7 +115,7 @@ With `policy: coordinate`, `eligible_fragments` counts fragments with complete k
 
 ### `methylation_settings`
 
-`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
+`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero, and `end_3p` tells where `ignore_3p` starts. `trim_3p` always keeps the start in `mapping_summary.end_intervals`. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
 
@@ -153,7 +153,7 @@ The report includes M-bias when quantifying methylation unless `--no-mbias` is g
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
 - `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
 
-The combined exclusion lengths are in [`methylation_settings`](#methylation_settings). Once the fragment length is known, an exclusion in one mate also applies to the other mate at the same fragment positions.
+The combined exclusion lengths are in [`methylation_settings`](#methylation_settings). Each applies to the bases of its own read. Both values of `--end-3p` leave out the same bases in `far_end`, which has only reads that reach the fragment end.
 
 The percentages use different denominators and should not be read as estimates from the same set of observations. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 

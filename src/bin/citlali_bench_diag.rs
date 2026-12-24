@@ -35,6 +35,8 @@ struct Arguments {
     ignore: Option<String>,
     #[arg(long = "ignore-3p")]
     ignore_3p: Option<String>,
+    #[arg(long = "end-3p")]
+    end_3p: Option<String>,
     #[arg(long)]
     max_mate_gap: Option<String>,
     #[arg(long)]
@@ -71,6 +73,7 @@ fn main() -> ExitCode {
         ("--trim-3p", a.trim_3p),
         ("--ignore", a.ignore),
         ("--ignore-3p", a.ignore_3p),
+        ("--end-3p", a.end_3p),
         ("--max-mate-gap", a.max_mate_gap),
         ("--threads", a.threads),
         ("--mem", a.memory),

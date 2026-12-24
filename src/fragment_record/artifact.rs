@@ -58,7 +58,7 @@ fn grow_buffer(
 
 pub const EXTENSION: &str = "citlali-fragments";
 /// Increase this whenever the layout below changes. Older files are refused.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -1287,8 +1287,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        // Version 3 carried redundant representative edit runs.
-        let header = postcard::to_allocvec(&3_u32).unwrap();
+        // Version 4 did not record where 3′ lengths start.
+        let header = postcard::to_allocvec(&4_u32).unwrap();
         let mut bytes = MAGIC.to_vec();
         bytes.extend((header.len() as u32).to_le_bytes());
         bytes.extend(header);
@@ -1298,7 +1298,7 @@ mod tests {
             .err()
             .unwrap();
         let error = error.to_string();
-        assert!(error.contains("uses format 3, but this CITLALI reads format 4"));
+        assert!(error.contains("uses format 4, but this CITLALI reads format 5"));
         assert!(error.contains("map the FASTQs again"));
     }
 

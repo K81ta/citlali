@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::fragment_record::{
-    AnalysisMode, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
+    AnalysisMode, End3p, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
 };
 use crate::input::FastqInput;
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
@@ -41,6 +41,9 @@ methylation counting: one value for both mates or R1,R2";
 const TRIM_3P_HELP: &str = "\
 The same at the end (3′ end) of each read. If the read runs into the adapter,
 counted back from the last base before it";
+const END_3P_HELP: &str = "\
+Where 3′ lengths start: read cuts the end of every read; fragment cuts only
+bases near a known end of the fragment";
 const IGNORE_HELP: &str = "\
 Further bases after --trim to leave out of methylation counting only:
 one value or R1,R2. Alignment does not change";
@@ -265,6 +268,15 @@ pub struct MappingArgs {
         help = TRIM_3P_HELP
     )]
     pub primer_length_3p: EndLengthArg,
+    #[arg(
+        display_order = 9,
+        long = "end-3p",
+        value_name = "END",
+        value_enum,
+        default_value_t,
+        help = END_3P_HELP
+    )]
+    pub end_3p: End3p,
     #[arg(long, requires = "paired_input", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
         help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
     pub max_mate_gap: u64,
@@ -335,6 +347,7 @@ impl MappingArgs {
                 .map_err(|e| format!("--trim-3p: {e}"))?,
             ignore,
             ignore_3p,
+            end_3p: self.end_3p,
         })
     }
 }
@@ -411,6 +424,13 @@ pub struct ExportArgs {
         help = "Override the saved 3′ methylation ignore length: one value or R1,R2"
     )]
     pub ignore_3p: Option<EndLengthArg>,
+    #[arg(
+        long = "end-3p",
+        value_name = "END",
+        value_enum,
+        help = "Override where the 3′ methylation ignore length starts. The saved --trim-3p does not change"
+    )]
+    pub end_3p: Option<End3p>,
     #[command(flatten)]
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
@@ -658,6 +678,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     let mut outputs = OutputRequest {
         ignore: args.ignore,
         ignore_3p: args.ignore_3p,
+        end_3p: args.end_3p,
         ..args.emit.request(!args.no_mbias)?
     };
     if args.dedup {

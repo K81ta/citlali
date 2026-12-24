@@ -27,10 +27,30 @@ R1 and R2 start at the two opposite ends of the fragment and read toward each ot
 - Values are bases. Give a single number for single-end input. For paired input, give one number for both mates, or `R1,R2`: `--ignore 0,10` leaves out the first 10 bases of R2. All four are zero by default.
 - `ignore` starts after `trim`: `--trim 6 --ignore 4` leaves 6 bases out of alignment and 10 out of methylation counting.
 - When a read runs into the adapter, the last bases are counted back from the last base before the adapter.
-- An excluded position is excluded for both mates. If the start of R2 is left out and R1 also reads those positions, the R1 bases do not count either. This needs a known fragment length; otherwise only the named read is cut.
-- Lengths that overlap are not added. In the read-through diagram, the end of R1 and the start of R2 are the same place, so `--trim-3p 3,0 --ignore 0,5` leaves 3 bases out of alignment and 5, not 8, out of methylation counting.
+- Each length leaves out bases of the named read only. If the other mate covers the same place, its base still counts, once.
 
-Bias at the start of R2, common after end repair, is therefore removed with `--ignore 0,N`, not with `--ignore-3p`.
+### Where 3′ lengths start
+
+`--end-3p` applies to both `--trim-3p` and `--ignore-3p`.
+
+| Value | Bases left out | Use |
+| --- | --- | --- |
+| `read` (default) | The last bases of every read | The safe choice. It also covers adapters too short to recognize and FASTQ files that were trimmed before |
+| `fragment` | Bases near the end of the fragment, where that end is known | Keeps the ends of reads that stop inside the fragment |
+
+With `fragment`, a length of 10 removes 7 bases from a read that stops 3 bases before the fragment end. The end is known if the mates overlap or the read runs into a recognized adapter. A read whose fragment end is unknown is not cut.
+
+### One fragment end in both mates
+
+In a short fragment, the end of R1 is the same place as the start of R2. `--ignore 0,10` leaves out the first 10 bases of R2 but keeps the bases that R1 reads there. That is right if only the R2 read is biased. If the molecule itself is biased, for example by end repair or random priming, the R1 bases are biased too. Then name both ends:
+
+| Leave out | Options |
+| --- | --- |
+| The start of R2, and R1 at the same place | `--ignore 0,10 --ignore-3p 10,0 --end-3p fragment` |
+| The start of R1, and R2 at the same place | `--ignore 10,0 --ignore-3p 0,10 --end-3p fragment` |
+| Both fragment ends, in both mates | `--ignore 10 --ignore-3p 10 --end-3p fragment` |
+
+The same holds for `--trim` and `--trim-3p`.
 
 The ordinary BAM preserves the original reads. Bases withheld from placement can still have aligned coordinates inferred from the rest of the fragment. To inspect the calls after end masking, use the [molecular coverage table](../reference/methylation.md), not a pileup of every base in the standard BAM. To compare candidate settings, use [`calibrate meth`](calibrate.md).
 

@@ -395,13 +395,14 @@ mod tests {
         assert_eq!(evidence.physical_overlap(), Some(48));
         assert!(evidence.primer_position(ReadRole::R1, 5));
         assert!(!evidence.primer_position(ReadRole::R1, 6));
-        assert!(evidence.primer_position(ReadRole::R2, 42));
+        assert!(evidence.primer_position(ReadRole::R2, 5));
+        assert!(!evidence.primer_position(ReadRole::R2, 42));
         assert_eq!(raw.r1().sequence(), first);
         assert_eq!(raw.read(ReadRole::R2).unwrap().sequence(), second);
     }
 
     #[test]
-    fn five_prime_trim_excludes_both_observations_only_within_the_fragment_interval() {
+    fn five_prime_trim_excludes_only_bases_of_its_own_read() {
         let batch = input(TEMPLATE, &reverse_complement(TEMPLATE), b'I');
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -414,11 +415,11 @@ mod tests {
             (ReadRole::R1, 8, true),
             (ReadRole::R1, 9, false),
             (ReadRole::R1, 31, false),
-            (ReadRole::R1, 32, true),
+            (ReadRole::R1, 47, false),
             (ReadRole::R2, 15, true),
             (ReadRole::R2, 16, false),
             (ReadRole::R2, 38, false),
-            (ReadRole::R2, 39, true),
+            (ReadRole::R2, 47, false),
         ] {
             assert_eq!(evidence.primer_position(role, cycle), excluded);
             assert_eq!(evidence.mapping_eligible(role, cycle), !excluded);
@@ -530,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn three_prime_trim_uses_the_adapter_boundary_for_both_mates() {
+    fn three_prime_trim_uses_the_adapter_boundary_of_its_own_read() {
         let adapter = b"AGATCGGA";
         let first = [&TEMPLATE[..8], adapter].concat();
         let mate = reverse_complement(&TEMPLATE[..8]);
@@ -542,7 +543,7 @@ mod tests {
             r2: Some(adapter),
         })
         .with_primer_lengths([0, 1])
-        .with_trim_lengths_3p([3, 0]);
+        .with_trim_lengths_3p([3, 0], crate::fragment::End3p::Read);
         let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_origin(), PhysicalOrigin::Adapter);
@@ -550,12 +551,70 @@ mod tests {
         assert_eq!(evidence.template_offsets(ReadRole::R1), 0..8);
         assert!(evidence.mapping_eligible(ReadRole::R1, 4));
         assert!(!evidence.mapping_eligible(ReadRole::R1, 5));
-        // R2 offset 2 independently observes the same position as R1 offset 5.
-        assert!(!evidence.mapping_eligible(ReadRole::R2, 2));
-        assert!(evidence.mapping_eligible(ReadRole::R2, 3));
-        // The opposite R2 5′ physical primer remains annotated on R1 3′.
-        assert!(evidence.primer_position(ReadRole::R1, 7));
-        assert!(!evidence.primer_position(ReadRole::R1, 6));
+        // R2 observes the same positions and has its own settings.
+        assert!(!evidence.mapping_eligible(ReadRole::R2, 0));
+        for offset in 1..8 {
+            assert!(evidence.mapping_eligible(ReadRole::R2, offset));
+        }
+        assert!(!evidence.primer_position(ReadRole::R1, 7));
+    }
+
+    #[test]
+    fn fragment_end_trim_needs_evidence_of_the_end() {
+        use crate::fragment::End3p::{Fragment, Read};
+        let adapter = b"AGATCGGA";
+        let read_through = [&TEMPLATE[..20], adapter].concat();
+        // A single read shows the fragment end only through its adapter.
+        for (sequence, end, kept) in [
+            (&read_through[..], Fragment, 17),
+            (&read_through[..], Read, 17),
+            (&TEMPLATE[..20], Fragment, 20),
+            (&TEMPLATE[..20], Read, 17),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("r1.fq");
+            let bases = std::str::from_utf8(sequence).unwrap();
+            fs::write(
+                &path,
+                format!("@r\n{bases}\n+\n{}\n", "I".repeat(bases.len())),
+            )
+            .unwrap();
+            let batch = InputReader::new(vec![InputSource::single(0, &path)], 65536)
+                .unwrap()
+                .next_batch()
+                .unwrap()
+                .unwrap();
+            let raw = batch.fragment(0).unwrap();
+            let interpretation = FragmentInterpreter::new(AdapterProfile {
+                r1: Some(adapter),
+                r2: None,
+            })
+            .with_trim_lengths_3p([3, 0], end)
+            .interpret(raw)
+            .unwrap();
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            let block = evidence.mapping_blocks(ReadRole::R1).next().unwrap();
+            assert_eq!((block.start, block.end), (0, kept), "{end:?}");
+            assert!(evidence.mapping_eligible(ReadRole::R1, kept - 1));
+            assert!(!evidence.mapping_eligible(ReadRole::R1, kept));
+        }
+
+        // R1 stops 2 bases before the end that R2 shows.
+        let batch = input(&TEMPLATE[..46], &reverse_complement(TEMPLATE), b'I');
+        let raw = batch.fragment(0).unwrap();
+        for (end, kept) in [(Fragment, [43, 43]), (Read, [41, 43])] {
+            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+                .with_trim_lengths_3p([5; 2], end)
+                .interpret(raw)
+                .unwrap();
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert_eq!(evidence.physical_overlap(), Some(48));
+            for role in ReadRole::ALL {
+                let kept = kept[role.index()];
+                assert!(evidence.mapping_eligible(role, kept - 1));
+                assert!(!evidence.mapping_eligible(role, kept));
+            }
+        }
     }
 
     #[test]

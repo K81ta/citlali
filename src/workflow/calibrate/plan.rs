@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::report::SweepPoint;
-use crate::fragment_record::{EndLengthArg, EndLengths, FragmentEndIntervals};
+use crate::fragment_record::{End3p, EndLengthArg, EndLengths, FragmentEndIntervals};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum Axis {
@@ -73,7 +73,7 @@ impl From<FragmentEndIntervals> for Condition {
 }
 
 impl Condition {
-    pub(super) fn intervals(self) -> FragmentEndIntervals {
+    pub(super) fn intervals(self, end_3p: End3p) -> FragmentEndIntervals {
         let [t1, t2, t3, t4] = self.trim;
         let [i1, i2, i3, i4] = self.ignore;
         FragmentEndIntervals {
@@ -81,10 +81,11 @@ impl Condition {
             trim_3p: EndLengths([t3, t4]),
             ignore: EndLengths([i1, i2]),
             ignore_3p: EndLengths([i3, i4]),
+            end_3p,
         }
     }
     pub(super) fn native_args(self, paired: bool) -> Vec<String> {
-        let e = self.intervals();
+        let e = self.intervals(End3p::default());
         [
             ("--trim", e.trim),
             ("--ignore", e.ignore),

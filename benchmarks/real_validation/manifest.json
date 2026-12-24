@@ -2155,7 +2155,7 @@
     "environments": "Install fastp 0.20.1 and bwa-mem2 2.3 in two separate pixi or conda environments, because they need different zlib versions. The bwa-mem2 2.3 package reports its version as 2.2.1, so record the package version.",
     "citlali": {
       "commit": "50f4aed254b5be990e4d6dde6c06effd127f80e0",
-      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. The calibration used the prebuilt binary with the SHA-256 in binary_sha256, which is also the panel binary. main has moved past 50f4aed since then (PRs #87, #89, #90 and #93 change src/), so do not rebuild the #72 panel binary from a later main commit unless a new commit is explicitly frozen here. Trim lengths are run settings and are recorded per panel.",
+      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. The calibration used the prebuilt binary with the SHA-256 in binary_sha256, which is also the panel binary. main has moved past 50f4aed since then (PRs #87, #89, #90 and #93 change src/), so do not rebuild the #72 panel binary from a later main commit unless a new commit is explicitly frozen here. Trim lengths are run settings and are recorded per panel. The documented_per_tool options apply to this commit only: since #179, a length no longer excludes the bases of the other mate at the same place. README.md gives the options that target the same physical ends in later versions.",
       "binary_sha256": "acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472"
     }
   },

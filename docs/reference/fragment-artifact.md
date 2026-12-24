@@ -16,7 +16,7 @@ do not create a recovery file.
 
 | Layer | Contents |
 | --- | --- |
-| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, trim and ignore lengths, adapter candidates, run metadata |
+| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, trim and ignore lengths, where 3′ lengths start, adapter candidates, run metadata |
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
 | Final summary | Logical input identity, fragment/placement counts, whole-artifact integrity |
 
@@ -24,7 +24,7 @@ The catalog records a nondefault `--max-mate-gap`. If no value is recorded, the 
 
 Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
-Export applies the saved trim lengths and the requested ignore lengths (saved values by default) to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
+Export applies the saved trim lengths and the requested ignore lengths (saved values by default), and the start of the 3′ ignore length if `--end-3p` is given, to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
 
 ## Framing
 

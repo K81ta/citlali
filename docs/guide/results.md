@@ -41,7 +41,7 @@ The output directory must be new. Export does not need the FASTQs or the search 
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/recount --ignore 0,6 --ignore-3p 2
 ```
 
-Here, counting ignores six extra bases at R2’s 5′ end and two at both 3′ ends. An omitted option retains its saved value; an explicit zero removes that ignore mask. Neither the placements nor the fragment file changes. Changing `--trim` or `--trim-3p` requires a new run from the FASTQs. Use one value per option for a single-end methylation artifact. DNA artifacts do not accept ignore options.
+Here, counting ignores six extra bases at R2’s 5′ end and two at both 3′ ends. An omitted option retains its saved value; an explicit zero removes that ignore mask. Neither the placements nor the fragment file changes. Changing `--trim` or `--trim-3p` requires a new run from the FASTQs. `--end-3p` changes [where the 3′ ignore length starts](run.md#where-3-lengths-start), and the saved `--trim-3p` keeps its own start. Use one value per option for a single-end methylation artifact. DNA artifacts do not accept these options.
 
 To export fragment files from CITLALI 0.3.0 or earlier, use the release that wrote them. To use CITLALI 0.4.0, remap the original FASTQs. See [compatibility](../reference/compatibility.md).
 

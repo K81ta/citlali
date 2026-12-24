@@ -646,7 +646,9 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
         entry.end_intervals = FragmentEndIntervals {
             trim: EndLengths([1; 2]),
             ignore: EndLengths([1; 2]),
-            ..Default::default()
+            trim_3p: EndLengths([1; 2]),
+            ignore_3p: EndLengths([1; 2]),
+            end_3p: citlali::fragment_record::End3p::Fragment,
         };
         let catalog = RunSemanticCatalog::new(reference.reference_id(), mode, vec![entry]).unwrap();
         let artifact = temp.path().join(format!("{name}.citlali-fragments"));

@@ -143,11 +143,13 @@ The first version uses four fixed physical-length bins: below 100 bp, 100–149 
 The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots. They do not change any call. There are four charts:
 
 - **R1 and R2, 5′ end** count from the first base of the read.
-- **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included. The other mate starts there, so a bias at the 5′ end of R2 also appears at the actual 3′ end of R1.
+- **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included.
+
+The other mate starts at the actual 3′ end, but the two charts count different reads. The 5′ chart of R2 has all R2 reads. The actual 3′ chart of R1 has only the R1 reads that reach the end, which come from short fragments. Their curves can therefore differ. In each chart, compare the end with the level further inside the read, and check in the table how many calls those positions have.
 
 The charts use every confidently placed observation before end exclusions, so both mates of an overlap and all PCR copies count. Excluded bases are shaded. Positions with less than a quarter of the calls of the deepest position are not drawn; the table below the charts has them all.
 
-Bases removed by `--trim` do not appear. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
+Bases left out by `--trim` are included and shaded as well. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
 
 ## Counting rules
 
@@ -165,9 +167,9 @@ Where R1 and R2 cover the same base of the fragment, their bases and qualities a
 
 ### End exclusions
 
-`--trim` and `--ignore` count from the first base of each read. `--trim-3p` and `--ignore-3p` count back from the last base of each read, or from the last base before the adapter if the read runs into it. A read that ends inside a longer fragment is therefore also cut at its own 3′ end. At each end, `ignore` starts just inside `trim`.
+`--trim` and `--ignore` count from the first base of each read. `--trim-3p` and `--ignore-3p` count back from the last base of each read, or from the last base before the adapter if the read runs into it. A read that ends inside a longer fragment is therefore also cut at its own 3′ end. With `--end-3p fragment`, they leave out only bases within that distance of a known fragment end. At each end, `ignore` starts just inside `trim`.
 
-Once the fragment length is known, the bases of the other mate at the same fragment positions are excluded too. See the [options and examples](../guide/run.md#read-ends-and-fragment-intervals).
+Each length applies to one read. If only one mate leaves out a position, the base of the other mate gives the call. See the [options and examples](../guide/run.md#read-ends-and-fragment-intervals).
 
 ### Confidence of the placement
 
@@ -205,7 +207,7 @@ Positions are matched between possible copies as follows.
 
 - **The mates overlap:** a position is defined by the fragment length, offset and orientation. Either mate can supply it.
 - **The mates are separated:** the read with the known end defines positions by read, offset and orientation.
-- **The other read of a separated pair** can add calls if both reads have confident alignments to the same source that do not overlap. CITLALI takes the shortest fragment these alignments allow. Even at that length, the base must lie outside the exclusions of the opposite end and in the half nearest its own end. R1 takes the middle base of an odd length. Such a base is defined by its nearer end and the distance to it, so two copies read to different lengths do not count it twice.
+- **The other read of a separated pair** can add calls if both reads have confident alignments to the same source that do not overlap. CITLALI takes the shortest fragment these alignments allow. Even at that length, the base must lie in the half nearest its own end. R1 takes the middle base of an odd length. Such a base is defined by its nearer end and the distance to it, so two copies read to different lengths do not count it twice.
 
 Evidence from a known end or an overlapping fragment takes precedence if the lengths could match. Positions near an uncertain midpoint can be lost.
 

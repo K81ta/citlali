@@ -86,16 +86,9 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
             || self.interpretation.trim_lengths_3p != [0; 2]
     }
 
-    fn own_primer_length(self, role: ReadRole) -> usize {
-        self.interpretation.primer_lengths[role.index()]
-    }
-
+    /// Whether `--trim` leaves out this base at the start of its own read.
     pub(crate) fn primer_position(self, role: ReadRole, raw_offset: usize) -> bool {
-        raw_offset < self.own_primer_length(role)
-            || self.physical_overlap().is_some_and(|length| {
-                raw_offset < length
-                    && length - 1 - raw_offset < self.own_primer_length(role.other())
-            })
+        raw_offset < self.interpretation.primer_lengths[role.index()]
     }
 
     /// Reference-supported relation resolution uses the same physical owner
@@ -123,9 +116,13 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     pub(crate) fn trim_mask(self, length: Option<usize>) -> super::FragmentEndMask {
         super::FragmentEndMask::new(
             ReadRole::ALL.map(|role| self.template_offsets(role).end as u64),
-            length.map(|n| n as u64),
+            // An adapter shows the fragment end of a single read as well.
+            ReadRole::ALL.map(|role| length.or(self.terminal_start(role)).map(|n| n as u64)),
             self.interpretation.primer_lengths.map(|n| n as u64),
-            self.interpretation.trim_lengths_3p.map(|n| n as u64),
+            &[(
+                self.interpretation.trim_lengths_3p.map(|n| n as u64),
+                self.interpretation.end_3p,
+            )],
         )
     }
 
@@ -180,11 +177,8 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
 
     pub(crate) fn mapping_blocks(self, role: ReadRole) -> std::option::IntoIter<ObservedBlock> {
         // Used only before overlap is resolved; each mate supplies its own search interval.
-        let end = self
-            .template_offsets(role)
-            .end
-            .saturating_sub(self.interpretation.trim_lengths_3p[role.index()]);
-        let start = self.own_primer_length(role).min(end);
+        let range = self.trim_mask(self.physical_overlap()).range(role);
+        let (start, end) = (range.start as usize, range.end as usize);
         (start < end)
             .then_some(ObservedBlock { role, start, end })
             .into_iter()
