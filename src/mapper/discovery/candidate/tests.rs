@@ -700,6 +700,58 @@ fn converted_score_ties_use_each_hits_own_flanks() {
     }
 }
 
+#[test]
+fn a_bare_word_is_enough_for_dense_but_not_sparse_queries_on_a_small_reference() {
+    let origin = b"AGTATGAAGAGTTAGTA";
+    for (space, comparison) in [
+        (DNA, ComparisonPolicy::Dna),
+        (
+            SearchSpace::C2t,
+            ComparisonPolicy::Meth(MethConversion::C2T),
+        ),
+        (
+            SearchSpace::G2a,
+            ComparisonPolicy::Meth(MethConversion::G2A),
+        ),
+    ] {
+        // 100 kb selects k=8 for DNA and k=9 in both converted spaces.
+        let genome = genome_in(&[origin.to_vec(), vec![b'N'; 100_000]], space);
+        let k = genome.index.key_len();
+        assert_eq!(
+            (k, genome.index.stride()),
+            (if space == DNA { 8 } else { 9 }, 1)
+        );
+        let boundary = 2 * (k + 1);
+        for (length, matched, expected) in [
+            (boundary - 1, k, true),
+            (boundary, k, false),
+            (boundary, k + 1, true),
+        ] {
+            let mut bases = vec![b'N'; length];
+            bases[..matched].copy_from_slice(&origin[..matched]);
+            let mut query = route(ReadRole::R1, &bases);
+            query.comparison = comparison;
+            let mut found = false;
+            collect(
+                &genome.reference,
+                &genome.index,
+                0,
+                &query,
+                Probe::Independent,
+                &mut DiscoverState::default(),
+                |w| {
+                    if w.contig_id == 0 && w.query_start == 0 && w.support_reference_start == 0 {
+                        found = true;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(found, expected, "{space:?} len={length} matched={matched}");
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 #[test]
 fn thinned_hits_are_counted_without_resolving_them() {
@@ -717,11 +769,7 @@ fn thinned_hits_are_counted_without_resolving_them() {
         .index
         .matching_words(
             &genome.reference,
-            crate::search::batch::WordQuery {
-                bases: &repeat,
-                limit: max_postings(),
-                min_flank_score: (genome.index.stride() - 1).min(3),
-            },
+            genome.index.word_query(&repeat, max_postings()),
             &mut state.scratch,
             |word| {
                 let Some(hit) = word.hits.first() else {

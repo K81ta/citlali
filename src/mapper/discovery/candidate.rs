@@ -273,7 +273,6 @@ fn collect(
     mut consume: impl FnMut(CandidateWindow) -> crate::search::Result<()>,
 ) -> Result<(), MapperError> {
     let k = index.key_len();
-    let min_flank_score = (index.stride() - 1).min(3);
     let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
@@ -288,11 +287,7 @@ fn collect(
     index
         .matching_words(
             reference,
-            crate::search::batch::WordQuery {
-                bases: &query.bases,
-                limit,
-                min_flank_score,
-            },
+            index.word_query(&query.bases, limit),
             &mut state.scratch,
             |word| {
                 state.diagnostics.seed_occurrences += word.occurrences as u64;

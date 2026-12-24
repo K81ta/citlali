@@ -26,9 +26,10 @@ pub(crate) struct SearchScratch {
 
 #[derive(Clone, Copy)]
 pub(crate) struct WordQuery<'a> {
-    pub(crate) bases: &'a [u8],
-    pub(crate) limit: usize,
-    pub(crate) min_flank_score: usize,
+    bases: &'a [u8],
+    limit: usize,
+    step: usize,
+    min_flank_score: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -410,11 +411,34 @@ impl Lookup<'_> {
     }
 }
 
+/// Since the reference stride is odd, a stretch of this length contains
+/// a queried start in every reference phase for a query step of one or two.
+fn seed_window(k: usize, stride: usize, step: usize) -> usize {
+    k + step * stride - 1
+}
+
+impl<'a> WordQuery<'a> {
+    fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize) -> Self {
+        let step = if bases.len() < 2 * seed_window(k, stride, 2) {
+            1
+        } else {
+            2
+        };
+        // Base the required flank support on the spacing of sampled starts
+        // on both sides. Short queries still use the dense-query threshold.
+        let min_flank_score = (step * stride - 1).min(3);
+        Self {
+            bases,
+            limit,
+            step,
+            min_flank_score,
+        }
+    }
+}
+
 impl SearchIndex {
-    /// In this many bases there are `stride` queried starts at any phase.
-    /// Since the reference stride is odd, these visit every reference phase.
-    fn seed_window(&self, step: usize) -> usize {
-        self.key_len() + step * self.stride() - 1
+    pub(crate) fn word_query<'a>(&self, bases: &'a [u8], limit: usize) -> WordQuery<'a> {
+        WordQuery::new(bases, limit, self.key_len(), self.stride())
     }
 
     /// Four disjoint windows covered by uncapped words allow the caller to
@@ -426,7 +450,7 @@ impl SearchIndex {
         query_len: usize,
         limit: usize,
     ) -> bool {
-        let width = self.seed_window(step);
+        let width = seed_window(self.key_len(), self.stride(), step);
         // The lookahead below starts at DIRECTORY_LEAD, so warm up the
         // directory once for the earlier slots in the sampled query.
         for &key in keys
@@ -479,6 +503,7 @@ impl SearchIndex {
         let WordQuery {
             bases: query,
             limit,
+            step,
             min_flank_score,
         } = query;
         let k = self.key_len();
@@ -498,11 +523,6 @@ impl SearchIndex {
             hits.reserve(limit - hits.len());
         }
         let mut cursor = ContigCursor::new(reference);
-        let step = if query.len() < 2 * self.seed_window(2) {
-            1
-        } else {
-            2
-        };
         // Advance the rolling code at every base, but store and prefetch only
         // selected words. Their start coordinates are 0, step, 2*step, ...
         let (mut key, mut run, mut next_end) = (0_u32, 0, k - 1);
@@ -723,9 +743,8 @@ mod tests {
                     .matching_words(
                         &reference,
                         WordQuery {
-                            bases: query,
-                            limit: 256,
                             min_flank_score: 0,
+                            ..index.word_query(query, 256)
                         },
                         &mut scratch,
                         |word| {
@@ -764,6 +783,31 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(actual, expected, "{space:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flank_support_tracks_sampling_spacing_up_to_three() {
+        use crate::search::format::Geometry;
+        let bases = [b'A'; 150];
+        for (space, ref_len, stride, dense_floor, sparse_floor) in [
+            (SearchSpace::Dna, 4_u64.pow(11), 3, 2, 3),
+            (SearchSpace::C2t, 3_u64.pow(11), 3, 2, 3),
+            (SearchSpace::Dna, 3_100_000_000, 5, 3, 3),
+            (SearchSpace::C2t, 3_100_000_000, 7, 3, 3),
+            (SearchSpace::G2a, 3_100_000_000, 7, 3, 3),
+        ] {
+            let g = Geometry::new(space, ref_len);
+            assert_eq!(g.stride, stride);
+            let boundary = 2 * (g.key_len + 2 * stride - 1);
+            for (n, step, floor) in [(boundary - 1, 1, dense_floor), (boundary, 2, sparse_floor)] {
+                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride);
+                assert_eq!(
+                    (q.step, q.min_flank_score),
+                    (step, floor),
+                    "{space:?} len={n}"
+                );
             }
         }
     }
@@ -845,9 +889,8 @@ mod tests {
                                 .matching_words(
                                     &reference,
                                     WordQuery {
-                                        bases: &query,
-                                        limit: 256,
                                         min_flank_score: 0,
+                                        ..index.word_query(&query, 256)
                                     },
                                     &mut SearchScratch::default(),
                                     |word| {
@@ -902,9 +945,8 @@ mod tests {
                 .matching_words(
                     &reference,
                     WordQuery {
-                        bases: b"ACGTTGCACCGATTAC",
-                        limit,
                         min_flank_score: 0,
+                        ..index.word_query(b"ACGTTGCACCGATTAC", limit)
                     },
                     &mut SearchScratch::default(),
                     |word| {
@@ -950,9 +992,8 @@ mod tests {
         let search = |query: &[u8]| {
             let (mut common, mut skipped, mut found) = (0, 0, false);
             let query = WordQuery {
-                bases: query,
-                limit: LIMIT,
                 min_flank_score: 0,
+                ..index.word_query(query, LIMIT)
             };
             let count = |word: WordMatches<'_>| {
                 common += usize::from(word.occurrences > LIMIT);
@@ -1131,9 +1172,8 @@ mod tests {
         let mut cursor = ContigCursor::new(&fixture.reference);
         let k = fixture.index.key_len();
         let query = WordQuery {
-            bases: query,
-            limit,
             min_flank_score: 3,
+            ..fixture.index.word_query(query, limit)
         };
         fixture
             .index
@@ -1270,9 +1310,8 @@ mod tests {
                 .matching_words(
                     &fixture.reference,
                     WordQuery {
-                        bases: &query,
-                        limit,
                         min_flank_score: 3,
+                        ..fixture.index.word_query(&query, limit)
                     },
                     &mut SearchScratch::default(),
                     |_| {
