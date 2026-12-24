@@ -475,6 +475,8 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
                 .to_owned()
         };
         assert_eq!(plot(&html), plot(&fresh_html));
+        assert!(html.contains("R1, fragment 3′ end"));
+        assert!(html.contains("also excludes bases from reads that stop inside the fragment"));
         assert!(html.contains("Original ignore at the read end (3′)"));
         assert!(html.contains("Applied ignore at the read end (3′)"));
     }

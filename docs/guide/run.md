@@ -15,7 +15,7 @@ Choose the direction from the strands retained by the library protocol. `-d` sel
 
 ## Read ends and fragment intervals
 
-R1 and R2 start at the two opposite ends of the fragment and read toward each other. The first base (5′ end) of each read is therefore a fragment end. The last base (3′ end) usually is not: the read stops somewhere inside the fragment. Only when the fragment is shorter than the read does it reach the other end, where the other mate starts, and continue into the adapter.
+R1 and R2 start at the two opposite ends of the fragment and read toward each other. The first base (5′ end) of each read is therefore a fragment end. The last base (3′ end) usually is not: the read stops somewhere inside the fragment. A read as long as the fragment reaches the other end, where the other mate starts; a longer read can continue into the adapter.
 
 ![Two mates overlap inside a longer fragment, whereas a short insert lets R1 continue into an adapter beyond the physical end shared with R2’s 5′ end.](../assets/fragment-ends.svg)
 
@@ -26,13 +26,17 @@ R1 and R2 start at the two opposite ends of the fragment and read toward each ot
 
 - Values are bases. Give a single number for single-end input. For paired input, give one number for both mates, or `R1,R2`: `--ignore 0,10` leaves out the first 10 bases of R2. All four are zero by default.
 - `ignore` starts after `trim`: `--trim 6 --ignore 4` leaves 6 bases out of alignment and 10 out of methylation counting.
-- When a read runs into the adapter, the last bases are counted back from the last base before the adapter.
+- The 3′ options also affect reads that stop inside the fragment. When an adapter is detected, count back from the last base before it, not from the end of the FASTQ sequence.
 - An excluded position is excluded for both mates. If the start of R2 is left out and R1 also reads those positions, the R1 bases do not count either. This needs a known fragment length; otherwise only the named read is cut.
 - Lengths that overlap are not added. In the read-through diagram, the end of R1 and the start of R2 are the same place, so `--trim-3p 3,0 --ignore 0,5` leaves 3 bases out of alignment and 5, not 8, out of methylation counting.
 
 Bias at the start of R2, common after end repair, is therefore removed with `--ignore 0,N`, not with `--ignore-3p`.
 
-The ordinary BAM preserves the original reads. Bases withheld from placement can still have aligned coordinates inferred from the rest of the fragment. To inspect the calls after end masking, use the [molecular coverage table](../reference/methylation.md), not a pileup of every base in the standard BAM. To compare candidate settings, use [`calibrate meth`](calibrate.md).
+The ordinary BAM preserves the original reads. Bases withheld from placement can still have aligned coordinates inferred from the rest of the fragment. To inspect the calls after end masking, use the [molecular coverage table](../reference/methylation.md), not a pileup of every base in the standard BAM. The M-bias 3′ charts in the run and export reports show only reads that reach a known fragment end. To inspect ordinary read ends and compare candidate settings, use [`calibrate meth`](calibrate.md). It sweeps paired-end 5′ ends by default; use `--ends r1-3p,r2-3p` to sweep the 3′ ends.
+
+### Single-end RRBS
+
+For conventional directional single-end MspI RRBS, run [Trim Galore in RRBS mode](https://www.trimgalore.com/modes/rrbs/) before CITLALI (`trim_galore --rrbs sample.fastq.gz`). Use the trimmed FASTQ for both `run meth` and `calibrate meth`. Do not substitute a fixed `--ignore-3p 2`: it would also exclude calls at the ends of reads that stop inside the fragment.
 
 ## Command output and exit status
 

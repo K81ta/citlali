@@ -151,7 +151,7 @@ The report includes M-bias when quantifying methylation unless `--no-mbias` is g
 
 - `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
-- `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
+- `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base of a fragment reached by that read. In paired reads, the other mate starts there. The other two maps use the sequencing cycle as their key.
 
 The combined exclusion lengths are in [`methylation_settings`](#methylation_settings). Once the fragment length is known, an exclusion in one mate also applies to the other mate at the same fragment positions.
 

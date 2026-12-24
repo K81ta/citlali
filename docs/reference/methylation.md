@@ -140,10 +140,12 @@ The first version uses four fixed physical-length bins: below 100 bp, 100–149 
 
 ## M-bias
 
-The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots. They do not change any call. There are four charts:
+The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots. They do not change any call. The report shows both ends for each mate present:
 
-- **R1 and R2, 5′ end** count from the first base of the read.
-- **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included. The other mate starts there, so a bias at the 5′ end of R2 also appears at the actual 3′ end of R1.
+- **5′ end** counts from the first base of the read.
+- **Fragment 3′ end** counts back from the last base of the fragment. Only reads that reach a known fragment end are included. In paired reads, this is where the other mate starts.
+
+`--ignore-3p` also affects reads that stop inside the fragment. Use [`calibrate meth`](../guide/calibrate.md#reading-the-results) for ordinary 3′ profiles.
 
 The charts use every confidently placed observation before end exclusions, so both mates of an overlap and all PCR copies count. Excluded bases are shaded. Positions with less than a quarter of the calls of the deepest position are not drawn; the table below the charts has them all.
 

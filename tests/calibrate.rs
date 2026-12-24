@@ -23,6 +23,94 @@ fn json(path: &Path) -> Value {
 }
 
 #[test]
+fn sweep_defaults_depend_on_input_and_keep_3p_diagnostics() {
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/paired-workflows");
+    let reference = root.join("ref");
+    let r1 = fixture.join("wgbs_R1.fastq");
+    let r2 = fixture.join("wgbs_R2.fastq");
+    run(&[
+        "prepare",
+        s(&fixture.join("reference.fa")),
+        "-i",
+        "meth",
+        "-o",
+        s(&reference),
+        "-t",
+        "1",
+        "-m",
+        "256MiB",
+    ]);
+    for (label, extra, axes, counts) in [
+        (
+            "paired-default",
+            vec!["-2", s(&r2)],
+            ["r1-5p", "r2-5p"],
+            "31 distinct placements, 511 distinct quantifications",
+        ),
+        (
+            "single-default",
+            vec![],
+            ["r1-5p", "r1-3p"],
+            "31 distinct placements, 511 distinct quantifications",
+        ),
+        (
+            "paired-explicit-3p",
+            vec![
+                "-2",
+                s(&r2),
+                "--ends",
+                "r1-3p,r2-3p",
+                "--trim-range",
+                "0:1:1",
+                "--ignore-range",
+                "0:1:1",
+            ],
+            ["r1-3p", "r2-3p"],
+            "3 distinct placements, 7 distinct quantifications",
+        ),
+    ] {
+        let out = root.join(label);
+        let mut args = vec![
+            "calibrate",
+            "meth",
+            "-r",
+            s(&reference),
+            "-1",
+            s(&r1),
+            "-d",
+            "directional",
+            "-o",
+            s(&out),
+            "--pairs",
+            "1",
+            "-t",
+            "1",
+            "-m",
+            "256MiB",
+        ];
+        args.extend(extra);
+        let status = run(&args);
+        assert!(status.contains(counts), "{label}: {status}");
+        let sweep = fs::read_to_string(out.join("calibrate-sweep.tsv")).unwrap();
+        let actual: BTreeSet<_> = sweep
+            .lines()
+            .skip(1)
+            .map(|l| l.split_once('\t').unwrap().0)
+            .collect();
+        assert_eq!(actual, BTreeSet::from(axes), "{label}");
+        if label == "paired-default" {
+            let report = fs::read_to_string(out.join("calibrate.html")).unwrap();
+            assert!(report.contains("3′ ordinary read end"));
+            assert!(report.contains("3′ read-through template boundary"));
+        }
+    }
+}
+
+#[test]
 fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

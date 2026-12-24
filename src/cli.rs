@@ -373,7 +373,7 @@ pub struct MethSettings {
         long = "ignore-3p",
         value_name = "BP",
         default_value = "0",
-        help = "The same at the end (3′ end) of each read, after --trim-3p"
+        help = "Further bases to exclude from methylation counting at each read's 3′ end, before any detected adapter and after --trim-3p, even if the read stops inside the fragment: one value or R1,R2"
     )]
     pub mbias_length_3p: EndLengthArg,
 }
@@ -408,7 +408,7 @@ pub struct ExportArgs {
     #[arg(
         long = "ignore-3p",
         value_name = "BP",
-        help = "Override the saved 3′ methylation ignore length: one value or R1,R2"
+        help = "Override the saved 3′ methylation ignore length at each read's end, before any detected adapter, even if the read stops inside the fragment: one value or R1,R2"
     )]
     pub ignore_3p: Option<EndLengthArg>,
     #[command(flatten)]

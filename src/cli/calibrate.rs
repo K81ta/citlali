@@ -32,7 +32,7 @@ pub struct MethCalibration {
         value_enum,
         value_delimiter = ',',
         value_name = "END,...",
-        help = "Read ends to test one at a time (default: all ends present)"
+        help = "Read ends to sweep separately (default: r1-5p,r2-5p for paired-end; r1-5p,r1-3p for single-end)"
     )]
     ends: Vec<Axis>,
     #[arg(
@@ -64,13 +64,18 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     let m = args.mapping;
     let output = m.output.clone();
     let paired = m.fastq.is_paired();
-    let allowed = [Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three]
-        .into_iter()
-        .filter(|axis| paired || matches!(axis, Axis::R1Five | Axis::R1Three))
-        .collect::<Vec<_>>();
     let ends = if args.ends.is_empty() {
-        allowed
-    } else if args.ends.iter().all(|e| allowed.contains(e)) {
+        if paired {
+            vec![Axis::R1Five, Axis::R2Five]
+        } else {
+            vec![Axis::R1Five, Axis::R1Three]
+        }
+    } else if paired
+        || args
+            .ends
+            .iter()
+            .all(|axis| matches!(axis, Axis::R1Five | Axis::R1Three))
+    {
         args.ends
     } else {
         return Err("--ends: R2 requires paired input (-2 or --interleaved)".into());

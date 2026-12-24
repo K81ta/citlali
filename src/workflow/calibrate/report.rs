@@ -337,7 +337,7 @@ fn write_html(
         if r.paired { "Paired" } else { "Single-end" },
         crate::runtime::digest::hex_lower(&r.prefix_id)
     )?;
-    write!(w,"<h2>End profiles before additional ignore</h2><p>Choose two placements to compare. Values come from the same input {units}. The two profiles can include different mapped fragments.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;
+    write!(w,"<h2>End profiles before additional ignore</h2><p>Choose two placements to compare. Values come from the same input {units}. The two profiles can include different mapped fragments. Ordinary and read-through 3′ profiles are shown even when those ends are not swept.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;
     for (i, p) in r.placements.iter().enumerate() {
         write!(
             w,

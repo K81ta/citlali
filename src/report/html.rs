@@ -414,7 +414,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
             // The other mate starts here, so its 5′ exclusion applies as well.
             ReadEnd {
                 mate,
-                name: "actual 3′",
+                name: "fragment 3′",
                 positions: &data.far_end,
                 excluded: three[mate].max(five[1 - mate]),
                 right: true,
@@ -422,10 +422,11 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
         ]
     });
     let ends = &ends[..if single_end { 1 } else { 2 }];
-    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there.");
+    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the read start or the physical end of the fragment. The fragment 3′ plots include only reads that reach a known fragment end.");
     if !single_end {
-        html.push_str(" It is the place where the other mate starts, so R1 at its actual 3′ end and R2 at its 5′ end show the same bias. The lines should be flat. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same bases in R1.");
+        html.push_str(" At this end the other mate starts. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same fragment positions in R1 where it covers them.");
     }
+    html.push_str(" In contrast, <code>--ignore-3p</code> also excludes bases from reads that stop inside the fragment. Use the ordinary 3′ profiles in <code>citlali calibrate meth</code> to inspect those ends.");
     if [five, three] != [[0; 2]; 2] {
         html.push_str(" Shaded bases were left out of the calls.");
     }
@@ -451,9 +452,8 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
             .values()
             .all(|evidence| (0..3).all(|i| calls(evidence, end.mate, i).1 == 0))
         {
-            put!(
-                html,
-                "<p class=\"soft\">No {mate} read reaches the end of its fragment.</p></section>"
+            html.push_str(
+                "<p class=\"soft\">No methylation observations at this end.</p></section>",
             );
             continue;
         }
