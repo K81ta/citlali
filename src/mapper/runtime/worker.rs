@@ -489,6 +489,18 @@ mod tests {
         assert_eq!(searched_apart.get(), separate);
         let record = mapped.record.as_record();
         assert_eq!(record.physical.fragment_length.is_none(), separate);
+        if separate {
+            let placed = record.representative.as_ref().unwrap();
+            assert_eq!(
+                placed.relation,
+                crate::fragment_record::FragmentRelation::Separated
+            );
+            assert_eq!(placed.segments.first().unwrap().reference_range.start, 1500);
+            assert_eq!(
+                placed.segments.last().unwrap().reference_range.end,
+                1500 + locus.len() as u64
+            );
+        }
         let [source] = record.component_confidence.as_slice() else {
             panic!("one source expected");
         };
@@ -532,6 +544,19 @@ mod tests {
         // The copy is solved up to 69 Phred, and dropped from 70.
         assert_eq!(solved[0], solved[1]);
         assert!(solved[1] > solved[2]);
+    }
+
+    #[test]
+    fn homologous_ends_shorter_than_the_reads_are_recovered_by_separate_search() {
+        // Both outer ends of the fragment start with the same genomic copy
+        // in fragment order. Treating the copies as one overlap clips 15
+        // bases of genuine template from each read.
+        let mut state = 41;
+        let repeat = random_bases(&mut state, 65);
+        let middle = random_bases(&mut state, 110);
+        let locus = [&repeat[..], &middle, &repeat].concat();
+        let r2 = reverse_complement(&locus[locus.len() - 80..]);
+        map_near_copy([&locus, &locus[..80], &r2], &MARGINS[0].1, [false; 2], true);
     }
 
     #[test]

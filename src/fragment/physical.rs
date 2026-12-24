@@ -1,8 +1,7 @@
 //! Reference-free physical geometry; coordinates precede provenance masking.
 
-use super::{definite_base, FragmentExtent, MateAdapter, ADAPTER_MIN_ALIGNED_BASES};
+use super::{definite_base, FragmentExtent, MateAdapter};
 use crate::input::{FragmentView, ReadRole, ReadView};
-use std::ops::Range;
 
 // Ungapped raw evidence requires informative pairs and a decisive competing-offset margin.
 pub(crate) const MIN_OVERLAP_BASES: usize = 12;
@@ -59,28 +58,13 @@ struct OverlapComparison {
     score: i64,
 }
 
-fn compare(
-    reads: [&[OverlapBase]; 2],
-    length: usize,
-    competitive_floor: i64,
-    primer_lengths: [usize; 2],
-) -> OverlapComparison {
-    let start = length.saturating_sub(reads[1].len()).max(primer_lengths[0]);
-    let end = length.saturating_sub(primer_lengths[1]).min(reads[0].len());
-    compare_range(reads, length, competitive_floor, start..end)
-}
-
-fn compare_range(
-    reads: [&[OverlapBase]; 2],
-    length: usize,
-    competitive_floor: i64,
-    range: Range<usize>,
-) -> OverlapComparison {
+fn compare(reads: [&[OverlapBase]; 2], length: usize, competitive_floor: i64) -> OverlapComparison {
+    let start = length.saturating_sub(reads[1].len());
+    let end = length.min(reads[0].len());
     let mut result = OverlapComparison::default();
-    if range.is_empty() {
+    if start >= end {
         return result;
     }
-    let Range { start, end } = range;
     let opposed = reads[1][length - end..length - start].iter().rev();
     let mut remaining = (end - start) as i64 * MATCH_SCORE;
     for (left, right) in reads[0][start..end].iter().zip(opposed) {
@@ -117,80 +101,52 @@ const fn complement(base: u8) -> u8 {
 pub(super) fn infer(
     fragment: FragmentView<'_>,
     adapters: [MateAdapter<'_>; 2],
-    primer_lengths: [usize; 2],
 ) -> (FragmentExtent, bool) {
     let r1 = MateEvidence::new(fragment.r1(), ReadRole::R1);
     let Some(read) = fragment.read(ReadRole::R2) else {
         let extent = adapters[0]
             .first_match(r1.read.sequence(), ReadRole::R1)
-            .map_or(FragmentExtent::OPEN, FragmentExtent::Adapter);
+            .map_or(FragmentExtent::Open, FragmentExtent::Adapter);
         return (extent, false);
     };
     let r2 = MateEvidence::new(read, ReadRole::R2);
     let first_bases = r1.overlap_bases();
     let second_bases = r2.overlap_bases();
     let reads = [first_bases.as_slice(), second_bases.as_slice()];
-    let mut best = None::<(usize, i64, OverlapComparison)>;
+    let mut best = None::<(usize, i64)>;
     let mut runner_score = i64::MIN;
-    let shortest = primer_lengths[0]
-        .saturating_add(primer_lengths[1])
-        .saturating_add(MIN_OVERLAP_BASES);
     let longest = (r1.length + r2.length).saturating_sub(MIN_OVERLAP_BASES);
-    for length in shortest..=longest {
+    for length in MIN_OVERLAP_BASES..=longest {
         // Even an offset too weak to win can prevent a decisive margin.
         // Retain every possible runner until this cannot happen.
-        let winning_floor = best.map_or(MIN_OVERLAP_SCORE, |(_, score, _)| {
-            score.max(MIN_OVERLAP_SCORE)
-        });
+        let winning_floor =
+            best.map_or(MIN_OVERLAP_SCORE, |(_, score)| score.max(MIN_OVERLAP_SCORE));
         let threshold = winning_floor - MIN_OVERLAP_MARGIN + 1;
-        let full_start = length.saturating_sub(r2.length);
-        let full_end = length.min(r1.length);
-        let ends = [
-            full_start..full_end.min(primer_lengths[0]),
-            full_start.max(length - primer_lengths[1])..full_end,
-        ];
-        let bonus_bound =
-            ends.iter().map(ExactSizeIterator::len).sum::<usize>() as i64 * MATCH_SCORE;
-        let comparison = compare(reads, length, threshold - bonus_bound, primer_lengths);
-        if comparison.informative < MIN_OVERLAP_BASES || comparison.score + bonus_bound < threshold
-        {
+        let OverlapComparison { informative, score } = compare(reads, length, threshold);
+        if informative < MIN_OVERLAP_BASES || score < threshold {
             continue;
         }
-        // A whole primer block can support physical geometry when the other
-        // mate copied it. A discrepant block can instead be uninformative.
-        let bonus = ends
-            .into_iter()
-            .filter(|range| !range.is_empty())
-            .map(|range| compare_range(reads, length, i64::MIN, range).score.max(0))
-            .sum::<i64>();
-        let score = comparison.score + bonus;
-        if score < threshold {
-            continue;
-        }
-        if best.is_none_or(|(_, prior, _)| score > prior) {
-            if let Some((_, prior, _)) = best {
+        if best.is_none_or(|(_, prior)| score > prior) {
+            if let Some((_, prior)) = best {
                 runner_score = runner_score.max(prior);
             }
-            best = Some((length, score, comparison));
+            best = Some((length, score));
         } else {
             runner_score = runner_score.max(score);
         }
     }
-    let direct_length = best.and_then(|(length, score, internal)| {
-        // Homologous sequences at opposite ends can dominate every other
-        // offset. Do not discard testable tails or ignore enough contrary
-        // evidence to cancel a minimum-score overlap. Let adapters or the
-        // joint reference search resolve those lengths.
-        let discordance = internal.informative as i64 * MATCH_SCORE - internal.score;
-        let tail = r1.length.max(r2.length).saturating_sub(length);
-        (internal.score >= MIN_OVERLAP_SCORE
-            && discordance < MIN_OVERLAP_SCORE
-            && tail < ADAPTER_MIN_ALIGNED_BASES
-            && (runner_score == i64::MIN || score - runner_score >= MIN_OVERLAP_MARGIN))
-            .then_some(length)
-    });
-    if let Some(length) = direct_length {
-        return (FragmentExtent::Direct(length), false);
+    if let Some((length, _)) = best.filter(|(_, score)| {
+        *score >= MIN_OVERLAP_SCORE && runner_score <= *score - MIN_OVERLAP_MARGIN
+    }) {
+        let supported = [&r1, &r2].into_iter().any(|mate| {
+            adapters[mate.role.index()].matches_at(mate.read.sequence(), mate.role, length)
+        });
+        let extent = if supported {
+            FragmentExtent::Adapter(length)
+        } else {
+            FragmentExtent::Direct(length)
+        };
+        return (extent, false);
     }
 
     let ends = [
@@ -198,16 +154,15 @@ pub(super) fn infer(
         adapters[1].first_match(r2.read.sequence(), ReadRole::R2),
     ];
     let length = match ends {
-        [None, None] => return (FragmentExtent::OPEN, false),
-        [Some(first), Some(second)] if first != second => return (FragmentExtent::OPEN, true),
+        [None, None] => return (FragmentExtent::Open, false),
+        [Some(first), Some(second)] if first != second => return (FragmentExtent::Open, true),
+        // A wholly adapter mate has no template bases, but its partner can still map.
+        [Some(0), None] => return (FragmentExtent::AdapterOnly(ReadRole::R1), false),
+        [None, Some(0)] => return (FragmentExtent::AdapterOnly(ReadRole::R2), false),
         [Some(length), _] | [None, Some(length)] => length,
     };
-    if compare(reads, length, i64::MIN, primer_lengths).score < 0 {
-        return (FragmentExtent::OPEN, true);
-    }
-    // A mate consisting entirely of adapter cannot clip its partner.
-    if length == 0 {
-        return (FragmentExtent::Open { mate_ends: ends }, false);
+    if compare(reads, length, i64::MIN).score < 0 {
+        return (FragmentExtent::Open, true);
     }
     (FragmentExtent::Adapter(length), false)
 }
@@ -253,25 +208,11 @@ mod tests {
     }
 
     #[test]
-    fn only_short_untestable_tails_are_clipped_from_raw_overlap_alone() {
+    fn overlap_projects_the_raw_template_even_with_long_unknown_tails() {
         let mut short_first = TEMPLATE[..16].to_vec();
         short_first.extend_from_slice(b"CCAAGGTT");
         let mut short_second = reverse_complement(&TEMPLATE[..16]);
         short_second.extend_from_slice(b"GGCCTTAA");
-        let unconfirmed = input(&short_first, &short_second, b'I');
-        let raw = unconfirmed.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
-        let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.physical_overlap(), None);
-        assert_eq!(
-            evidence.template_observation_count(),
-            short_first.len() + short_second.len()
-        );
-
-        short_first.truncate(20);
-        short_second.truncate(20);
         for (first, second, length, r2_start) in [
             (TEMPLATE.to_vec(), reverse_complement(TEMPLATE), 48, 0),
             (
@@ -305,35 +246,67 @@ mod tests {
     }
 
     #[test]
-    fn configured_terminal_primer_mismatches_do_not_hide_direct_overlap() {
-        let mut first = TEMPLATE.to_vec();
-        let mut second = reverse_complement(TEMPLATE);
-        for read in [&mut first, &mut second] {
-            for base in &mut read[..6] {
-                *base = complement(*base);
-            }
+    fn classify_only_the_chosen_boundary_as_adapter_supported() {
+        let adapter = b"AGATCGGAAGAGCACA";
+        let second = reverse_complement(&TEMPLATE[..32]);
+        let source = MateAdapter::Sequence(adapter);
+        for (tail1, tail2, expected) in [
+            (
+                adapter.as_slice(),
+                adapter.as_slice(),
+                FragmentExtent::Adapter(32),
+            ),
+            (
+                adapter.as_slice(),
+                b"TTTTCCCC".as_slice(),
+                FragmentExtent::Adapter(32),
+            ),
+            (
+                b"TTTTCCCC".as_slice(),
+                adapter.as_slice(),
+                FragmentExtent::Adapter(32),
+            ),
+            (
+                b"CCAGATCGGAAGAGCACA".as_slice(),
+                b"TTTTCCCC".as_slice(),
+                FragmentExtent::Direct(32),
+            ),
+            (&adapter[..5], &adapter[..5], FragmentExtent::Direct(32)),
+        ] {
+            let batch = input(
+                &[&TEMPLATE[..32], tail1].concat(),
+                &[second.as_slice(), tail2].concat(),
+                b'I',
+            );
+            let interpretation = FragmentInterpreter::new([source; 2])
+                .interpret(batch.fragment(0).unwrap())
+                .unwrap();
+            assert_eq!(interpretation.extent, expected);
         }
-        let batch = input(&first, &second, b'I');
+    }
+
+    #[test]
+    fn several_high_quality_mismatches_do_not_veto_a_clear_overlap() {
+        let mut first = TEMPLATE.to_vec();
+        for at in [2, 22, 38] {
+            first[at] = complement(first[at]);
+        }
+        let batch = input(&first, &reverse_complement(TEMPLATE), b'F');
         let raw = batch.fragment(0).unwrap();
-        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
-        assert!(interpreter
-            .interpret(raw)
-            .unwrap()
-            .extent
-            .length()
-            .is_none());
-        let interpretation = interpreter
-            .with_primer_lengths([6; 2])
-            .interpret(raw)
-            .unwrap();
-        let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.physical_overlap(), Some(48));
-        assert!(evidence.primer_position(ReadRole::R1, 5));
-        assert!(!evidence.primer_position(ReadRole::R1, 6));
-        assert!(evidence.primer_position(ReadRole::R2, 5));
-        assert!(!evidence.primer_position(ReadRole::R2, 42));
-        assert_eq!(raw.r1().sequence(), first);
-        assert_eq!(raw.read(ReadRole::R2).unwrap().sequence(), second);
+        // Raw geometry is identical even when the masks leave fewer than 12
+        // untrimmed positions shared by both reads.
+        for trim in [[0, 0], [22, 22]] {
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
+                .with_primer_lengths(trim)
+                .interpret(raw)
+                .unwrap();
+            assert_eq!(
+                interpretation.extent,
+                FragmentExtent::Direct(TEMPLATE.len())
+            );
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert_eq!(evidence.mapping_eligible(ReadRole::R1, 2), trim[0] == 0);
+        }
     }
 
     #[test]
@@ -477,13 +450,13 @@ mod tests {
             let interpretation = FragmentInterpreter::new([source; 2])
                 .interpret(raw)
                 .unwrap();
-            assert_eq!(interpretation.extent, FragmentExtent::OPEN);
+            assert_eq!(interpretation.extent, FragmentExtent::Open);
             assert!(interpretation.overlap_adapter_conflict);
         }
     }
 
     #[test]
-    fn independent_adapter_end_resolves_very_short_insert_and_conflicts_stay_unresolved() {
+    fn independent_adapter_end_resolves_a_very_short_insert() {
         let adapter = b"AGATCGGA";
         let mut first = TEMPLATE[..8].to_vec();
         first.extend_from_slice(adapter);
@@ -510,19 +483,6 @@ mod tests {
         let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(8));
-
-        // The overlap and adapter disagree about four intervening bases.
-        // Neither length can be assumed before reference search.
-        let mut first = TEMPLATE[..16].to_vec();
-        first.extend_from_slice(b"CCAA");
-        first.extend_from_slice(adapter);
-        let batch = input(&first, &reverse_complement(&TEMPLATE[..16]), b'I');
-        let raw = batch.fragment(0).unwrap();
-        let interpretation = interpreter.interpret(raw).unwrap();
-        let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.physical_overlap(), None);
-        assert_eq!(evidence.terminal_start(ReadRole::R1), None);
-        assert!(evidence.overlap_adapter_conflict());
     }
 
     #[test]
@@ -679,17 +639,38 @@ mod tests {
         assert_eq!(raw.r1().sequence(), first);
         assert_eq!(raw.read(ReadRole::R2).unwrap().sequence(), second);
 
-        let batch = input(adapter, adapter, b'I');
-        let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([
-            MateAdapter::Sequence(adapter),
-            MateAdapter::Sequence(adapter),
-        ])
-        .interpret(raw)
-        .unwrap();
-        let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.physical_overlap(), None);
-        assert_eq!(evidence.terminal_start(ReadRole::R1), Some(0));
-        assert_eq!(evidence.template_observation_count(), 0);
+        for (first, second, end1, end2, extent) in [
+            (
+                adapter.as_slice(),
+                adapter.as_slice(),
+                Some(0),
+                Some(0),
+                FragmentExtent::Adapter(0),
+            ),
+            (
+                adapter.as_slice(),
+                TEMPLATE,
+                Some(0),
+                None,
+                FragmentExtent::AdapterOnly(ReadRole::R1),
+            ),
+            (
+                TEMPLATE,
+                adapter.as_slice(),
+                None,
+                Some(0),
+                FragmentExtent::AdapterOnly(ReadRole::R2),
+            ),
+        ] {
+            let batch = input(first, second, b'I');
+            let raw = batch.fragment(0).unwrap();
+            let interpretation = FragmentInterpreter::new([MateAdapter::Sequence(adapter); 2])
+                .interpret(raw)
+                .unwrap();
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert_eq!(evidence.extent(), extent);
+            assert_eq!(evidence.terminal_start(ReadRole::R1), end1);
+            assert_eq!(evidence.terminal_start(ReadRole::R2), end2);
+        }
     }
 }

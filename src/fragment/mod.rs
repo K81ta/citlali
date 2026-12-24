@@ -1,7 +1,7 @@
 //! Raw fragment interpretation before reference search.
 //!
-//! Raw FASTQ observations remain immutable. Declared structure and provenance
-//! constrain direct physical overlap and adapter inference before search.
+//! Raw FASTQ observations remain immutable. Raw mate overlap and adapter evidence
+//! establish geometry before alignment and methylation masks are applied.
 
 use std::ops::Range;
 
@@ -106,34 +106,27 @@ pub(crate) enum FragmentExtent {
     Direct(usize),
     Adapter(usize),
     Reference(usize),
-    Open { mate_ends: [Option<usize>; 2] },
+    AdapterOnly(ReadRole),
+    Open,
 }
 
 impl FragmentExtent {
-    const OPEN: Self = Self::Open {
-        mate_ends: [None; 2],
-    };
-
     pub(crate) fn length(self) -> Option<usize> {
         match self {
             Self::Direct(n) | Self::Adapter(n) | Self::Reference(n) => Some(n),
-            Self::Open { .. } => None,
+            Self::Open | Self::AdapterOnly(_) => None,
         }
     }
 
     fn end(self, role: ReadRole) -> Option<usize> {
         match self {
-            Self::Open { mate_ends } => mate_ends[role.index()],
+            Self::AdapterOnly(adapter) => (role == adapter).then_some(0),
             known => known.length(),
         }
     }
 
     pub(crate) fn adapter_supported(self) -> bool {
-        match self {
-            Self::Open { mate_ends } => mate_ends.iter().any(Option::is_some),
-            Self::Adapter(_) => true,
-            _ => false,
-        }
+        matches!(self, Self::Adapter(_) | Self::AdapterOnly(_))
     }
 }
 
@@ -151,7 +144,7 @@ impl FragmentInterpretation {
     /// ends looks the same. An adapter is independent evidence of the end.
     pub(crate) fn without_direct_overlap(&self) -> Option<Self> {
         matches!(self.extent, FragmentExtent::Direct(_)).then_some(Self {
-            extent: FragmentExtent::OPEN,
+            extent: FragmentExtent::Open,
             ..*self
         })
     }
@@ -204,8 +197,7 @@ impl<'a> FragmentInterpreter<'a> {
         &self,
         fragment: FragmentView<'_>,
     ) -> Result<FragmentInterpretation, String> {
-        let (extent, overlap_adapter_conflict) =
-            physical::infer(fragment, self.adapters, self.primer_lengths);
+        let (extent, overlap_adapter_conflict) = physical::infer(fragment, self.adapters);
         Ok(FragmentInterpretation {
             extent,
             overlap_adapter_conflict,
@@ -325,7 +317,7 @@ mod tests {
         };
         for extent in [
             FragmentExtent::Adapter(40),
-            FragmentExtent::OPEN,
+            FragmentExtent::Open,
             FragmentExtent::Reference(40),
         ] {
             assert!(interpretation(extent).without_direct_overlap().is_none());
@@ -333,7 +325,7 @@ mod tests {
         let open = interpretation(FragmentExtent::Direct(40))
             .without_direct_overlap()
             .unwrap();
-        assert_eq!(open.extent, FragmentExtent::OPEN);
+        assert_eq!(open.extent, FragmentExtent::Open);
         assert_eq!(
             (open.primer_lengths, open.trim_lengths_3p, open.end_3p),
             ([6, 0], [0, 4], End3p::Fragment)
