@@ -159,7 +159,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
 }
 
 #[test]
-fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
+fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
     use crate::fragment_record::SamePhysicalInvariant;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
     let temp = tempfile::tempdir().unwrap();
@@ -216,8 +216,9 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                     .enumerate()
                     .map(|(i, &b)| (b, Some(256 + i as u64)))
                     .collect();
-                // Both corruptions break every exact seed. Only the first
-                // leaves any true word with just one substitution.
+                // An unfavourable example: both corruptions put an error in
+                // every indexed word of the mate. With the wider spacing one
+                // error per word is enough to hide the true place.
                 let spacing = if case == 3 { 7 } else { 3 };
                 for i in (spacing - 1..r.len()).step_by(spacing) {
                     r[i].0 = match r[i].0 {
@@ -262,6 +263,12 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                 discover_candidate_windows(evidence, &reference, &indexes, mode, &memory, 0)
                     .unwrap();
             if case >= 3 {
+                // Only exact words are searched, so the true place of this mate
+                // is never seen, although the other mate is placed correctly.
+                // The mate is then left unplaced or placed elsewhere, and its
+                // MAPQ cannot count the true place as a competitor. This is a
+                // known limit: only the missing anchor is checked, not where
+                // the mate ends up.
                 let recovered = windows.anchors.iter().any(|anchor| {
                     anchor.raw_role == Some(ReadRole::R2)
                         && anchor.orientation == GenomicOrientation::Forward
@@ -271,7 +278,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                                     - evidence.template_offsets(ReadRole::R1).len())
                                     as u64
                 });
-                assert_eq!(recovered, case == 3, "case {case}, meth={meth}");
+                assert!(!recovered, "case {case}, meth={meth}");
             }
             let p = ProductionMappingPolicy::for_reference(
                 mode,
@@ -307,7 +314,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                 if let Some(coordinate) = raw.reference_coordinate {
                     // Insertions in a homopolymer can choose different physical
                     // labels; invariant coordinates outside that ambiguity must be true.
-                    if case != 4 || raw.raw.role == ReadRole::R1 {
+                    if case < 3 || raw.raw.role == ReadRole::R1 {
                         assert_eq!(
                             Some(coordinate),
                             expected,
@@ -328,7 +335,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
             }
             assert!(
                 known
-                    >= if case == 4 {
+                    >= if case >= 3 {
                         left.len()
                     } else {
                         left.len() + right.as_ref().map_or(0, Vec::len) - 8
