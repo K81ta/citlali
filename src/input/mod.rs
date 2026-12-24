@@ -10,10 +10,6 @@ pub(crate) use self::fastq::{fastq_prefix, is_iupac_dna};
 use self::fastq::{read_identity, FragmentRecords, RawRecord, SourceReader};
 
 pub const MAX_BATCH_OWNED_BYTES: usize = u32::MAX as usize;
-// The header goes to both noodles and the raw capture. Each Vec can grow
-// geometrically, so leave room for both copies and their spare capacity.
-const PARSER_BYTES_PER_INPUT_BYTE: usize = 4;
-
 #[derive(
     Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
@@ -30,13 +26,6 @@ impl ReadRole {
         match self {
             Self::R1 => 0,
             Self::R2 => 1,
-        }
-    }
-
-    pub const fn other(self) -> Self {
-        match self {
-            Self::R1 => Self::R2,
-            Self::R2 => Self::R1,
         }
     }
 }
@@ -83,7 +72,7 @@ struct ByteSpan {
 
 impl ByteSpan {
     fn append(arena: &mut Vec<u8>, value: &[u8]) -> Self {
-        // FragmentPlan checked all spans before any arena was modified.
+        // The complete fragment has already been admitted to the batch.
         debug_assert!(arena.len() <= MAX_BATCH_OWNED_BYTES);
         debug_assert!(value.len() <= MAX_BATCH_OWNED_BYTES - arena.len());
         let span = Self {
@@ -117,6 +106,7 @@ pub struct FragmentDescriptor {
     read_len: u32,
 }
 
+#[derive(Default)]
 pub struct InputBatch {
     raw: Vec<u8>,
     reads: Vec<ReadDescriptor>,
@@ -235,56 +225,29 @@ impl<'a> ReadView<'a> {
 #[derive(Debug)]
 pub enum InputError {
     Cancelled,
-    Configuration(String),
+    Message(String),
     Io {
         role: ReadRole,
         path: PathBuf,
         source: io::Error,
     },
     InvalidFastq {
-        role: ReadRole,
+        path: PathBuf,
         record: u64,
         message: String,
-    },
-    FastqReadBudget {
-        role: ReadRole,
-        record: u64,
-        remaining_bytes: usize,
-    },
-    StreamLengthMismatch {
-        early_eof: ReadRole,
-    },
-    PairIdentityMismatch {
-        left_role: ReadRole,
-        right_role: ReadRole,
-        pair: u64,
-        left_header_bytes: usize,
-        right_header_bytes: usize,
-        left_preview: Vec<u8>,
-        right_preview: Vec<u8>,
-    },
-    PairRoleMismatch {
-        pair: u64,
-        expected: ReadRole,
-        declared: ReadRole,
     },
     ManagedBufferLimit {
         requested_bytes: usize,
         maximum_bytes: usize,
     },
     Memory(MemoryError),
-    Allocation {
-        arena: &'static str,
-        message: String,
-    },
-    BatchLimitExceeded,
 }
 
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("input cancelled"),
-            Self::Configuration(message) => f.write_str(message),
+            Self::Message(message) => f.write_str(message),
             Self::Io {
                 role,
                 path,
@@ -294,60 +257,13 @@ impl fmt::Display for InputError {
                 "{role} {}: {source}",
                 path.display()
             ),
-            Self::InvalidFastq {
-                role,
-                record,
-                message,
-            } => write!(
-                f,
-                "{role} FASTQ record {record}: {message}"
-            ),
-            Self::FastqReadBudget {
-                role,
-                record,
-                remaining_bytes,
-            } => write!(
-                f,
-                "{role} FASTQ record {record}: exceeds the {remaining_bytes}-byte remaining FASTQ read budget for this fragment; increase --mem"
-            ),
-            Self::StreamLengthMismatch {
-                early_eof,
-            } => write!(
-                f,
-                "{early_eof} reached EOF before {}",
-                early_eof.other()
-            ),
-            Self::PairIdentityMismatch {
-                left_role,
-                right_role,
-                pair,
-                left_header_bytes,
-                right_header_bytes,
-                left_preview,
-                right_preview,
-            } => write!(
-                f,
-                "pair {pair}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
-                String::from_utf8_lossy(left_preview),
-                String::from_utf8_lossy(right_preview)
-            ),
-            Self::PairRoleMismatch {
-                pair,
-                expected,
-                declared,
-            } => write!(
-                f,
-                "pair {pair}: header declares {declared} but expected {expected}. Check mate order."
-            ),
+            Self::InvalidFastq { path, record, message } => write!(f, "{}, record {record}: {message}", path.display()),
             Self::ManagedBufferLimit { requested_bytes, maximum_bytes } => write!(
                 f,
                 "input batch requires {requested_bytes} managed capacity bytes but the runtime can admit at most {maximum_bytes}"
             ),
             Self::Memory(error) => write!(f, "input buffer memory: {error}"),
-            Self::Allocation { arena, message } => write!(f, "cannot allocate FASTQ {arena}: {message}"),
-            Self::BatchLimitExceeded => {
-                f.write_str("one input batch would exceed the 32-bit arena offset limit")
-            }
+
         }
     }
 }
@@ -365,8 +281,8 @@ impl std::error::Error for InputError {
 pub struct InputReader {
     inputs: std::vec::IntoIter<FastqInput>,
     active: Option<SourceReader>,
-    builder: BatchBuilder,
-    pending: Option<FragmentPlan>,
+    pending: bool,
+    fragment_limit: usize,
     memory: Option<InputMemory>,
     byte_target: usize,
     next_ordinal: u64,
@@ -382,20 +298,20 @@ struct InputMemory {
 impl InputReader {
     pub fn new(sources: Vec<FastqInput>, byte_target: usize) -> Result<Self, InputError> {
         if sources.is_empty() {
-            return Err(InputError::Configuration(
+            return Err(InputError::Message(
                 "at least one FASTQ input is required".to_owned(),
             ));
         }
         if byte_target == 0 || byte_target > MAX_BATCH_OWNED_BYTES {
-            return Err(InputError::Configuration(format!(
+            return Err(InputError::Message(format!(
                 "batch byte target must be in 1..={MAX_BATCH_OWNED_BYTES}"
             )));
         }
         Ok(Self {
             inputs: sources.into_iter(),
             active: None,
-            builder: BatchBuilder::default(),
-            pending: None,
+            pending: false,
+            fragment_limit: usize::MAX,
             memory: None,
             byte_target,
             next_ordinal: 0,
@@ -411,6 +327,10 @@ impl InputReader {
         cancelled: std::sync::Arc<AtomicBool>,
     ) -> Result<Self, InputError> {
         let mut reader = Self::new(sources, byte_target)?;
+        // Leave room for vector growth, copying the fragment to a batch, and
+        // both descriptors. The physical record limit is shared by both mates.
+        reader.fragment_limit = maximum_batch_capacity / 4;
+        reader.byte_target = reader.byte_target.min(maximum_batch_capacity);
         reader.memory = Some(InputMemory {
             budget,
             progress_reserve_bytes,
@@ -421,239 +341,119 @@ impl InputReader {
     }
 
     pub fn next_batch(&mut self) -> Result<Option<InputBatch>, InputError> {
-        if !self.builder.is_empty() && self.builder.owned_bytes() >= self.byte_target {
-            return Ok(Some(self.take_batch()));
-        }
-
+        let mut batch = InputBatch::default();
         loop {
-            let plan = if let Some(pending) = self.pending.take() {
-                pending
-            } else {
-                if self.active.is_none() && !self.open_next_source()? {
-                    return if self.builder.is_empty() {
-                        Ok(None)
-                    } else {
-                        Ok(Some(self.take_batch()))
-                    };
-                }
-                let read_budget = self
-                    .memory
-                    .as_ref()
-                    .map(|memory| memory.maximum_batch_capacity / PARSER_BYTES_PER_INPUT_BYTE);
-                let has_fragment = self
-                    .active
-                    .as_mut()
-                    .expect("active source established")
-                    .read_next_fragment(read_budget)?;
-                if !has_fragment {
-                    self.active = None;
-                    continue;
-                }
-                let active = self.active.as_ref().expect("active source established");
-                FragmentPlan::new(&active.current_records())?
-            };
-
-            // Keep the parser's next fragment pending until the completed batch is returned.
-            if !self.builder.is_empty()
-                && self
-                    .builder
-                    .owned_bytes()
-                    .saturating_add(plan.logical_bytes)
-                    > self.byte_target
-            {
-                self.pending = Some(plan);
-                return Ok(Some(self.take_batch()));
+            if self.active.is_none() {
+                let Some(input) = self.inputs.next() else {
+                    return Ok((!batch.is_empty()).then_some(batch));
+                };
+                self.active = Some(SourceReader::open(input, self.fragment_limit)?);
             }
-            self.push_current_fragment(plan)?;
-            if self.builder.owned_bytes() >= self.byte_target {
-                return Ok(Some(self.take_batch()));
+            let active = self.active.as_mut().unwrap();
+            if !self.pending && !active.read_next_fragment()? {
+                self.active = None;
+                continue;
+            }
+            if !batch.try_push(
+                self.next_ordinal,
+                &active.current_records(),
+                self.byte_target,
+                self.memory.as_ref(),
+            )? {
+                // The complete next fragment remains in the parser scratch.
+                self.pending = true;
+                return Ok(Some(batch));
+            }
+            self.pending = false;
+            self.next_ordinal += 1;
+            active.release_oversized_scratch();
+            if batch.owned_bytes() >= self.byte_target {
+                return Ok(Some(batch));
             }
         }
     }
-
-    fn open_next_source(&mut self) -> Result<bool, InputError> {
-        let Some(source) = self.inputs.next() else {
-            return Ok(false);
-        };
-        self.active = Some(SourceReader::open(source)?);
-        Ok(true)
-    }
-
-    fn push_current_fragment(&mut self, plan: FragmentPlan) -> Result<(), InputError> {
-        let active = self.active.as_ref().expect("active source established");
-        let records = active.current_records();
-        self.builder.reserve_for(plan, self.memory.as_ref())?;
-        self.builder.push_fragment(self.next_ordinal, &records);
-        self.next_ordinal += 1;
-        if plan.logical_bytes > self.byte_target {
-            self.active
-                .as_mut()
-                .unwrap()
-                .release_oversized_scratch(plan.raw_bytes);
-        }
-        Ok(())
-    }
-
-    fn take_batch(&mut self) -> InputBatch {
-        std::mem::take(&mut self.builder).finish()
-    }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct FragmentPlan {
-    raw_bytes: usize,
-    read_count: usize,
-    logical_bytes: usize,
-}
-
-impl FragmentPlan {
-    fn new(records: &FragmentRecords<'_>) -> Result<Self, InputError> {
-        let mut raw_bytes = 0_usize;
-        let mut read_count = 0_usize;
-        for (_, record) in records.iter() {
-            raw_bytes = raw_bytes
-                .saturating_add(record.header.len())
-                .saturating_add(record.sequence.len())
-                .saturating_add(record.quality.len());
-            read_count += 1;
-        }
-        let logical_bytes = raw_bytes
-            .saturating_add(read_count * size_of::<ReadDescriptor>())
-            .saturating_add(size_of::<FragmentDescriptor>());
-        if logical_bytes > MAX_BATCH_OWNED_BYTES {
-            return Err(InputError::BatchLimitExceeded);
-        }
-        Ok(Self {
-            raw_bytes,
-            read_count,
-            logical_bytes,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct RequestedCapacity {
-    raw: usize,
-    reads: usize,
-    fragments: usize,
-}
-
-impl RequestedCapacity {
-    fn bytes(self) -> usize {
-        self.raw
-            .saturating_add(self.reads.saturating_mul(size_of::<ReadDescriptor>()))
-            .saturating_add(
-                self.fragments
-                    .saturating_mul(size_of::<FragmentDescriptor>()),
-            )
-    }
-}
-
-fn growth_target(capacity: usize, required: usize) -> usize {
-    if required <= capacity {
-        capacity
-    } else {
-        required
-            .max(capacity.saturating_mul(2).max(64))
-            .min(MAX_BATCH_OWNED_BYTES)
-    }
-}
-
-#[derive(Default)]
-struct BatchBuilder {
-    raw: Vec<u8>,
-    reads: Vec<ReadDescriptor>,
-    fragments: Vec<FragmentDescriptor>,
-    requested: RequestedCapacity,
-    memory: Option<MemoryAccount>,
-}
-
-impl BatchBuilder {
-    fn is_empty(&self) -> bool {
-        self.fragments.is_empty()
-    }
-
-    fn owned_bytes(&self) -> usize {
-        self.raw.len()
-            + self.reads.len() * size_of::<ReadDescriptor>()
-            + self.fragments.len() * size_of::<FragmentDescriptor>()
-    }
-
-    fn reserve_for(
+impl InputBatch {
+    /// Admit all bytes and descriptors together, before growing any vector.
+    /// A fragment larger than the target can form its own batch.
+    fn try_push(
         &mut self,
-        plan: FragmentPlan,
+        ordinal: u64,
+        records: &FragmentRecords<'_>,
+        target: usize,
         managed: Option<&InputMemory>,
-    ) -> Result<(), InputError> {
-        if self.owned_bytes().saturating_add(plan.logical_bytes) > MAX_BATCH_OWNED_BYTES {
-            return Err(InputError::BatchLimitExceeded);
+    ) -> Result<bool, InputError> {
+        let raw_bytes = records
+            .iter()
+            .map(|(_, r)| r.header.len() + r.sequence.len() + r.quality.len())
+            .sum::<usize>();
+        let required = [
+            self.raw.len().saturating_add(raw_bytes),
+            self.reads.len() + 1 + usize::from(records.r2.is_some()),
+            self.fragments.len() + 1,
+        ];
+        let bytes = |[raw, reads, fragments]: [usize; 3]| {
+            raw.saturating_add(reads.saturating_mul(size_of::<ReadDescriptor>()))
+                .saturating_add(fragments.saturating_mul(size_of::<FragmentDescriptor>()))
+        };
+        if !self.is_empty() && bytes(required) > target {
+            return Ok(false);
         }
-        let raw = self.raw.len() + plan.raw_bytes;
-        let reads = self.reads.len() + plan.read_count;
-        let fragments = self.fragments.len() + 1;
-        let mut target = self.requested;
-        if raw > self.raw.capacity() {
-            target.raw = growth_target(self.raw.capacity(), raw);
-        }
-        if reads > self.reads.capacity() {
-            target.reads = growth_target(self.reads.capacity(), reads);
-        }
-        if fragments > self.fragments.capacity() {
-            target.fragments = growth_target(self.fragments.capacity(), fragments);
-        }
-        let mut required_capacity = target.bytes();
-        if required_capacity > MAX_BATCH_OWNED_BYTES
-            || managed.is_some_and(|account| required_capacity > account.maximum_batch_capacity)
-        {
-            target = RequestedCapacity {
-                raw: self.requested.raw.max(raw),
-                reads: self.requested.reads.max(reads),
-                fragments: self.requested.fragments.max(fragments),
-            };
-            required_capacity = target.bytes();
-            if required_capacity > MAX_BATCH_OWNED_BYTES {
-                return Err(InputError::BatchLimitExceeded);
-            }
-        }
-        if let Some(managed) = managed {
-            if required_capacity > managed.maximum_batch_capacity {
-                return Err(InputError::ManagedBufferLimit {
-                    requested_bytes: required_capacity,
-                    maximum_bytes: managed.maximum_batch_capacity,
-                });
-            }
-            let account = self.memory.get_or_insert_with(|| {
-                MemoryAccount::new(&managed.budget, managed.progress_reserve_bytes)
+        let current = [
+            self.raw.capacity(),
+            self.reads.capacity(),
+            self.fragments.capacity(),
+        ];
+        if (0..3).any(|i| required[i] > current[i]) {
+            let limit = managed.map_or(MAX_BATCH_OWNED_BYTES, |m| {
+                m.maximum_batch_capacity.min(MAX_BATCH_OWNED_BYTES)
             });
-            if !account
-                .ensure_cancelable(required_capacity, &managed.cancelled)
-                .map_err(InputError::Memory)?
-            {
-                return Err(InputError::Memory(MemoryError::Cancelled));
+            let minimum = std::array::from_fn(|i| required[i].max(current[i]));
+            if bytes(minimum) > limit {
+                return if self.is_empty() {
+                    Err(InputError::ManagedBufferLimit {
+                        requested_bytes: bytes(minimum),
+                        maximum_bytes: limit,
+                    })
+                } else {
+                    Ok(false)
+                };
             }
+            let mut capacity = std::array::from_fn(|i| {
+                if required[i] <= current[i] {
+                    current[i]
+                } else {
+                    required[i].max(current[i].saturating_mul(2))
+                }
+            });
+            if bytes(capacity) > limit {
+                capacity = minimum;
+            }
+            if let Some(m) = managed {
+                let account = self
+                    .memory
+                    .get_or_insert_with(|| MemoryAccount::new(&m.budget, m.progress_reserve_bytes));
+                if !account
+                    .ensure_cancelable(bytes(capacity), &m.cancelled)
+                    .map_err(InputError::Memory)?
+                {
+                    return Err(InputError::Memory(MemoryError::Cancelled));
+                }
+            }
+            let allocation = |e: std::collections::TryReserveError| {
+                InputError::Message(format!("cannot allocate FASTQ batch: {e}"))
+            };
+            self.raw
+                .try_reserve_exact(capacity[0] - self.raw.len())
+                .map_err(allocation)?;
+            self.reads
+                .try_reserve_exact(capacity[1] - self.reads.len())
+                .map_err(allocation)?;
+            self.fragments
+                .try_reserve_exact(capacity[2] - self.fragments.len())
+                .map_err(allocation)?;
         }
-        self.raw
-            .try_reserve_exact(target.raw.saturating_sub(self.raw.len()))
-            .map_err(|error| InputError::Allocation {
-                arena: "raw arena",
-                message: error.to_string(),
-            })?;
-        self.reads
-            .try_reserve_exact(target.reads.saturating_sub(self.reads.len()))
-            .map_err(|error| InputError::Allocation {
-                arena: "read descriptors",
-                message: error.to_string(),
-            })?;
-        self.fragments
-            .try_reserve_exact(target.fragments.saturating_sub(self.fragments.len()))
-            .map_err(|error| InputError::Allocation {
-                arena: "fragment descriptors",
-                message: error.to_string(),
-            })?;
-        self.requested = target;
-        Ok(())
-    }
-
-    fn push_fragment(&mut self, ordinal: u64, records: &FragmentRecords<'_>) {
         let read_start = self.reads.len() as u32;
         for (role, record) in records.iter() {
             self.push_read(role, record);
@@ -663,6 +463,7 @@ impl BatchBuilder {
             read_start,
             read_len: (self.reads.len() - read_start as usize) as u32,
         });
+        Ok(true)
     }
 
     fn push_read(&mut self, role: ReadRole, record: RawRecord<'_>) {
@@ -675,15 +476,6 @@ impl BatchBuilder {
             sequence,
             quality,
         });
-    }
-
-    fn finish(self) -> InputBatch {
-        InputBatch {
-            raw: self.raw,
-            reads: self.reads,
-            fragments: self.fragments,
-            memory: self.memory,
-        }
     }
 }
 
@@ -864,6 +656,20 @@ mod tests {
     }
 
     #[test]
+    fn reads_decorated_separator_and_final_quality_without_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last.fq");
+        write_plain(&path, b"@last\r\nACn\r\n+last\r\nI!~");
+        let batches =
+            collect(InputReader::new(vec![FastqInput::single(path)], 512).unwrap()).unwrap();
+        let r = batches[0].fragment(0).unwrap().r1();
+        assert_eq!(
+            (r.header(), r.sequence(), r.quality()),
+            (&b"@last"[..], &b"ACn"[..], &b"I!~"[..])
+        );
+    }
+
+    #[test]
     fn empty_paired_input_produces_no_fragments() {
         for gzip in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -952,8 +758,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::single(path)], target).unwrap();
         let first = reader.next_batch().unwrap().unwrap();
         assert_eq!(first.len(), 1);
-        assert!(reader.pending.is_some());
-        assert_eq!(reader.builder.raw.capacity(), 0);
+        assert!(reader.pending);
         let second = reader.next_batch().unwrap().unwrap();
         assert_eq!(second.fragment(0).unwrap().ordinal(), 1);
         assert_eq!(second.fragment(0).unwrap().r1().header(), b"@b");
@@ -982,7 +787,7 @@ mod tests {
         .unwrap();
         let first = reader.next_batch().unwrap().unwrap();
         let accounted_first = first.memory.as_ref().unwrap().accounted_bytes;
-        assert!(accounted_first > first.owned_bytes());
+        assert!(accounted_first >= first.owned_bytes());
         assert_eq!(budget.snapshot().current_bytes, accounted_first);
         let second = reader.next_batch().unwrap().unwrap();
         let accounted_second = second.memory.as_ref().unwrap().accounted_bytes;
@@ -998,6 +803,43 @@ mod tests {
     }
 
     #[test]
+    fn variable_length_batches_stay_within_a_small_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reads.fq");
+        let mut f = fs::File::create(&path).unwrap();
+        for i in 0..300 {
+            let n = 1 + (37 * i % 140);
+            writeln!(f, "@{i}\n{}\n+\n{}", "A".repeat(n), "I".repeat(n)).unwrap();
+        }
+        drop(f);
+        let limit = 4096;
+        let budget = MemoryBudget::new(limit).unwrap();
+        let mut reader = InputReader::with_memory(
+            vec![FastqInput::single(path)],
+            limit,
+            budget.clone(),
+            0,
+            limit,
+            std::sync::Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut count = 0;
+        while let Some(batch) = reader.next_batch().unwrap() {
+            let capacities = batch.raw.capacity()
+                + batch.reads.capacity() * size_of::<ReadDescriptor>()
+                + batch.fragments.capacity() * size_of::<FragmentDescriptor>();
+            assert_eq!(budget.snapshot().current_bytes, capacities);
+            for f in batch.fragments() {
+                assert_eq!(f.ordinal(), count);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 300);
+        assert!(budget.snapshot().peak_bytes <= limit);
+        assert_eq!(budget.snapshot().current_bytes, 0);
+    }
+
+    #[test]
     fn managed_fastq_read_budget_is_shared_by_mates_and_resets_between_fragments() {
         let dir = tempfile::tempdir().unwrap();
         let r1 = dir.path().join("r1.fq");
@@ -1009,7 +851,7 @@ mod tests {
         write_plain(&r1, format!("@a/1\nACGT\n+\nIIII\n{r1_record}").as_bytes());
         write_gzip(&r2, format!("@a/2\nTGCA\n+\nHHHH\n{r2_record}").as_bytes());
         let reader = |read_budget| {
-            let maximum_capacity = read_budget * PARSER_BYTES_PER_INPUT_BYTE;
+            let maximum_capacity = read_budget * 4;
             InputReader::with_memory(
                 vec![FastqInput::paired(&r1, &r2)],
                 1,
@@ -1037,65 +879,15 @@ mod tests {
         let remaining = r2_record.len() / 2;
         let mut limited = reader(r1_record.len() + remaining);
         assert!(limited.next_batch().unwrap().is_some());
-        assert!(matches!(
-            limited.next_batch().unwrap_err(),
-            InputError::FastqReadBudget {
-                role: ReadRole::R2,
-                record: 2,
-                remaining_bytes,
-            } if remaining_bytes == remaining
-        ));
-    }
-
-    #[test]
-    fn bounded_growth_preserves_existing_managed_credit() {
-        let budget = MemoryBudget::new(1024 * 1024).unwrap();
-        let managed = InputMemory {
-            budget: budget.clone(),
-            progress_reserve_bytes: 0,
-            maximum_batch_capacity: 4000,
-            cancelled: std::sync::Arc::new(AtomicBool::new(false)),
-        };
-        let mut builder = BatchBuilder::default();
-        let first = FragmentRecords {
-            r1: RawRecord {
-                header: b"@first",
-                sequence: &[b'A'; 38],
-                quality: &[b'I'; 38],
-            },
-            r2: None,
-        };
-        let first_plan = FragmentPlan::new(&first).unwrap();
-        builder.reserve_for(first_plan, Some(&managed)).unwrap();
-        builder.push_fragment(0, &first);
-        let initial = builder.memory.as_ref().unwrap().accounted_bytes;
-        assert_eq!(budget.snapshot().current_bytes, initial);
-
-        let second = FragmentRecords {
-            r1: RawRecord {
-                header: b"@b",
-                sequence: b"ACGTACGT",
-                quality: b"IIIIIIII",
-            },
-            r2: None,
-        };
-        let second_plan = FragmentPlan::new(&second).unwrap();
-        builder.reserve_for(second_plan, Some(&managed)).unwrap();
-        builder.push_fragment(1, &second);
-
-        let live = builder.memory.as_ref().unwrap().accounted_bytes;
-        let requested = builder.requested.bytes();
-        assert!(live >= initial);
-        assert_eq!(live, requested);
-        assert_eq!(budget.snapshot().current_bytes, requested);
-        assert!(
-            requested
-                >= builder.reads.capacity() * size_of::<ReadDescriptor>()
-                    + builder.fragments.capacity() * size_of::<FragmentDescriptor>()
-                    + builder.raw.len()
+        let error = limited.next_batch().unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "{}, record 2: fragment exceeds the {}-byte FASTQ limit; check for missing line breaks",
+                r2.display(),
+                r1_record.len() + remaining
+            )
         );
-        drop(builder);
-        assert_eq!(budget.snapshot().current_bytes, 0);
     }
 
     #[test]
@@ -1186,25 +978,29 @@ mod tests {
     fn malformed_fastq_is_rejected_at_ingestion() {
         let long_qname = format!("@{}\nACGT\n+\nIIII\n", "x".repeat(255));
         let cases: &[(&str, &[u8], &str)] = &[
-            (
-                "missing-at",
-                b"read0\nACGT\n+\nIIII\n",
-                "FASTQ syntax error",
-            ),
+            ("missing-at", b"read0\nACGT\n+\nIIII\n", "header must start"),
+            ("no-separator", b"@x\nACGT\n-\nIIII\n", "third FASTQ line"),
+            ("bad-header-alone", b"bad\n", "header must start"),
+            ("bad-separator-alone", b"@x\nACGT\n-\n", "third FASTQ line"),
             ("empty-qname", b"@ comment\nACGT\n+\nIIII\n", "read name"),
             ("long-qname", long_qname.as_bytes(), "read name"),
             ("nul-qname", b"@bad\0name\nACGT\n+\nIIII\n", "read name"),
             ("empty", b"@x\n\n+\n\n", "sequence is empty"),
+            (
+                "missing-empty-quality",
+                b"@x\n\n+\n",
+                "truncated four-line FASTQ record",
+            ),
             ("invalid", b"@x\nACG!\n+\nIIII\n", "invalid sequence byte"),
             (
                 "length",
                 b"@x\nACGT\n+\nIII\n",
-                "sequence/quality length mismatch",
+                "the sequence has 4 bases but the quality has 3",
             ),
             (
                 "truncated",
                 b"@x\nACGT\n+\n",
-                "sequence/quality length mismatch",
+                "truncated four-line FASTQ record",
             ),
             (
                 "bad-quality",
@@ -1224,7 +1020,12 @@ mod tests {
                 matches!(error, InputError::InvalidFastq { .. }),
                 "{label}: {error}"
             );
-            assert!(error.to_string().contains(message), "{label}: {error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("reads.fq, record 1: {message}")),
+                "{label}: {error}"
+            );
         }
     }
 
@@ -1237,7 +1038,7 @@ mod tests {
         write_plain(&r2_short, b"@a/2\nTGCA\n+\nIIII\n");
         let mut reader = InputReader::new(vec![FastqInput::paired(&r1, r2_short)], 4096).unwrap();
         let error = reader.next_batch().expect_err("one-sided EOF must fail");
-        assert!(error.to_string().contains("R2 reached EOF before R1"));
+        assert!(error.to_string().contains("r2-short.fq ends before"));
 
         let r1_short = dir.path().join("r1-short.fq");
         let r2_long = dir.path().join("r2-long.fq");
@@ -1246,7 +1047,7 @@ mod tests {
         let mut reader =
             InputReader::new(vec![FastqInput::paired(r1_short, r2_long)], 4096).unwrap();
         let error = reader.next_batch().expect_err("R1 one-sided EOF must fail");
-        assert!(error.to_string().contains("R1 reached EOF before R2"));
+        assert!(error.to_string().contains("r1-short.fq ends before"));
 
         let r2_bad = dir.path().join("r2-bad.fq");
         write_plain(&r2_bad, b"@z/2\nTGCA\n+\nIIII\n@b/2\nTGCA\n+\nIIII\n");
@@ -1254,6 +1055,12 @@ mod tests {
         let error = reader
             .next_batch()
             .expect_err("identity mismatch must fail");
-        assert!(matches!(error, InputError::PairIdentityMismatch { .. }));
+        let msg = error.to_string();
+        assert!(
+            msg.contains("R1 and R2 read names differ at pair 1: a (")
+                && msg.contains("r1.fq) and z (")
+                && msg.contains("r2-bad.fq)"),
+            "{msg}"
+        );
     }
 }

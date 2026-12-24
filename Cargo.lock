@@ -156,7 +156,6 @@ dependencies = [
  "noodles-core",
  "noodles-csi",
  "noodles-fasta",
- "noodles-fastq",
  "noodles-sam",
  "postcard",
  "rayon",
@@ -577,16 +576,6 @@ dependencies = [
  "memchr",
  "noodles-bgzf",
  "noodles-core",
-]
-
-[[package]]
-name = "noodles-fastq"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1bd7ca5f1595f089e7373da29fbcda325e05f02ca130424b09e9a877f9de9f9"
-dependencies = [
- "bstr",
- "memchr",
 ]
 
 [[package]]

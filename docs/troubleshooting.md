@@ -2,7 +2,7 @@
 
 ## My input pairs do not match
 
-CITLALI reads R1 and R2 together; it does not repair or re-pair separate files. If it reports an identifier mismatch or one mate file ending first, check that the files are the two mates **from the same library in the same order**, not two runs of R1. If one file was sorted or filtered independently, start from the matched originals or regenerate both together. When the header declares `/1`, `/2`, or an Illumina read number, it must agree with `-1` or `-2`. Do not supply the same file twice, including via a symlink.
+CITLALI reads R1 and R2 together; it does not repair or re-pair separate files. If it reports an identifier mismatch or one mate file ending first, check that the files are the two mates **from the same library in the same order**, not two runs of R1. If one file was sorted or filtered independently, start from the matched originals or regenerate both together. When the header declares `/1`, `/2`, or an Illumina read number, it must agree with `-1` or `-2`. Do not supply the same file twice: distinct paths can still refer to one file, for example through a symlink. For malformed FASTQ content, the error gives the path and the record number within that file.
 
 ## The run finished, but mapping or CpG coverage is unexpected
 
