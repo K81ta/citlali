@@ -423,7 +423,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
     let ends = &ends[..if single_end { 1 } else { 2 }];
     html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there.");
     if !single_end {
-        html.push_str(" It is the place where the other mate starts, so R1 at its actual 3′ end and R2 at its 5′ end show the same bias. The lines should be flat. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 but keeps the bases that R1 reads at the same place. <code>--ignore 0,10 --ignore-3p 10,0 --end-3p fragment</code> leaves out both.");
+        html.push_str(" The other mate starts there, but its 5′ chart counts all of its reads, so the two charts can differ. The lines should be flat. Compare each end with the level further inside the read, and check the number of calls in the table. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 but keeps the bases that R1 reads at the same place. <code>--ignore 0,10 --ignore-3p 10,0 --end-3p fragment</code> leaves out both.");
     }
     if [five, three] != [[0; 2]; 2] {
         html.push_str(" Shaded bases were left out of the calls.");
