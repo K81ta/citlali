@@ -2,8 +2,6 @@
 
 For a single-end library, supply its original FASTQ with `-1` and omit `-2`. The paired-only options `--adapter2` and `--max-mate-gap` do not apply. For a paired-end library, supply the original, untrimmed R1 and R2 FASTQ files, with matching identifiers and in the same order. If a header labels a mate (`/1`, `/2`, or an Illumina read-number comment), it must agree with the record's role. When a producer emits R1 and R2 alternately in a single stream, use `--interleaved FILE` or `--interleaved -` instead of `-1` and `-2`.
 
-Reads with no bases (for example, after adapter trimming) are kept as unmapped; a nonempty mate can still map.
-
 ## Library settings
 
 | Reads from… | Use | Strand orientations considered |
@@ -20,6 +18,8 @@ Choose the direction from the strands retained by the library protocol. `-d` sel
 For standard single-end MspI RRBS with adapters still present, run [Trim Galore with `--rrbs`](https://www.trimgalore.com/modes/rrbs/) before mapping. In directional libraries it removes two additional 3′ bases from adapter-trimmed reads so the library's fill-in bases are not counted as methylation evidence. Follow the library protocol for other orientations or kits. Pass the processed FASTQ to `run meth -1` with `--no-dedup`. Single-end duplicate marking uses the mapped 5′ end, orientation and conversion strand, not the fragment length. Independent molecules starting at the same restriction site can be collapsed, even if they have different lengths. Disabling duplicate marking keeps these molecules separate, but also retains true PCR copies.
 
 ## Read ends and fragment intervals
+
+Reads with no bases (for example, after adapter trimming) are kept as unmapped; a nonempty mate can still map.
 
 R1 and R2 start at the two opposite ends of the fragment and read toward each other. The first base (5′ end) of each read is therefore a fragment end. The last base (3′ end) usually is not: the read stops somewhere inside the fragment. Only when the fragment is shorter than the read does it reach the other end, where the other mate starts, and continue into the adapter.
 
