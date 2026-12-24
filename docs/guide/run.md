@@ -38,6 +38,8 @@ The ordinary BAM preserves the original reads. Bases withheld from placement can
 
 For conventional directional single-end MspI RRBS, run [Trim Galore in RRBS mode](https://www.trimgalore.com/modes/rrbs/) before CITLALI (`trim_galore --rrbs sample.fastq.gz`). Use the trimmed FASTQ for both `run meth` and `calibrate meth`. Do not substitute a fixed `--ignore-3p 2`: it would also exclude calls at the ends of reads that stop inside the fragment.
 
+For these libraries without unique molecular identifiers (UMIs), use `--no-dedup` in both `run meth` and `calibrate meth`. The restriction enzyme cuts at fixed sites, so independent molecules can have the same aligned 5′ end. Coordinate-based duplicate grouping can collapse those molecules into one. Turning it off also keeps true PCR copies.
+
 ## Command output and exit status
 
 Normal execution leaves stdout empty. Status, warnings and errors go to stderr. When `run`, `export` or `calibrate meth` finishes, it names every file it wrote, the HTML report first. Help and version go to stdout. Exit status 0 is success; 2 indicates command-line usage and 1 indicates an input, runtime, resource or output failure. See [troubleshooting](../troubleshooting.md).

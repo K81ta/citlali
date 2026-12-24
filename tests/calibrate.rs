@@ -106,6 +106,15 @@ fn sweep_defaults_depend_on_input_and_keep_3p_diagnostics() {
             let report = fs::read_to_string(out.join("calibrate.html")).unwrap();
             assert!(report.contains("3′ ordinary read end"));
             assert!(report.contains("3′ read-through template boundary"));
+            let cycles = fs::read_to_string(out.join("calibrate-cycles.tsv")).unwrap();
+            assert!(
+                cycles.lines().any(|line| {
+                    let fields: Vec<_> = line.split('\t').collect();
+                    matches!(fields.as_slice(), ["0", "R1", "ordinary-3p", _, _, _, cpg_n, ..]
+                    if cpg_n.parse::<u64>().is_ok_and(|n| n > 0))
+                }),
+                "the untrimmed placement must retain ordinary 3′ CpG observations"
+            );
         }
     }
 }

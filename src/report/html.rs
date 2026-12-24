@@ -427,6 +427,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
         html.push_str(" At this end the other mate starts. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same fragment positions in R1 where it covers them.");
     }
     html.push_str(" In contrast, <code>--ignore-3p</code> also excludes bases from reads that stop inside the fragment. Use the ordinary 3′ profiles in <code>citlali calibrate meth</code> to inspect those ends.");
+    html.push_str(" A methylation shift between well-covered positions near an end and the interior can indicate library preparation or sequencing bias. Check the observation counts before choosing how many bases to exclude.");
     if [five, three] != [[0; 2]; 2] {
         html.push_str(" Shaded bases were left out of the calls.");
     }
