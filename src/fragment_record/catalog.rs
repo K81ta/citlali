@@ -84,8 +84,7 @@ struct CatalogData {
     reference_identity: String,
     producer_version: String,
     analysis_mode: AnalysisMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_mate_gap: Option<u64>,
+    max_mate_gap: u64,
     library: LibraryMetadata,
 }
 
@@ -104,7 +103,7 @@ impl RunSemanticCatalog {
             reference_identity: reference_identity.into(),
             producer_version: crate::version().to_owned(),
             analysis_mode,
-            max_mate_gap: None,
+            max_mate_gap: crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
             library,
         })
     }
@@ -143,15 +142,12 @@ impl RunSemanticCatalog {
     }
 
     pub(crate) fn with_max_mate_gap(mut self, gap: u64) -> Self {
-        self.data.max_mate_gap =
-            (gap != crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP).then_some(gap);
+        self.data.max_mate_gap = gap;
         self
     }
 
     pub(crate) fn max_mate_gap(&self) -> u64 {
-        self.data
-            .max_mate_gap
-            .unwrap_or(crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP)
+        self.data.max_mate_gap
     }
 
     pub const fn analysis_mode(&self) -> AnalysisMode {
