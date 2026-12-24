@@ -31,26 +31,41 @@ pub(crate) struct WordQuery<'a> {
     pub(crate) min_flank_score: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct WordHit {
     /// Reference coordinate of the word itself before extension.
     pub(crate) global: u64,
     pub(crate) left: u8,
     pub(crate) right: u8,
     pub(crate) score: u8,
+    left_errors: u8,
+    right_errors: u8,
 }
 
 impl WordHit {
     #[inline]
-    fn scored(global: u64, left: u8, right: u8) -> Self {
-        let left = LEFT_SCORES[usize::from(left)];
-        let right = RIGHT_SCORES[usize::from(right)];
+    fn scored(global: u64, left_errors: u8, right_errors: u8) -> Self {
+        let left = LEFT_SCORES[usize::from(left_errors)];
+        let right = RIGHT_SCORES[usize::from(right_errors)];
         Self {
             global,
             left: left.length,
             right: right.length,
             score: left.value + right.value,
+            left_errors,
+            right_errors,
         }
+    }
+
+    /// Mismatches inside the winning flank prefixes, anchored at the end
+    /// of the hit: bit zero corresponds to its last base.
+    pub(crate) fn mismatch_mask(self, k: usize) -> u32 {
+        if self.score == self.left + self.right {
+            return 0;
+        }
+        let left = u32::from(self.left_errors) & ((1 << self.left) - 1);
+        let right = u32::from(self.right_errors) >> (8 - self.right);
+        left << (k + usize::from(self.right)) | right
     }
 }
 
@@ -412,6 +427,15 @@ impl SearchIndex {
         limit: usize,
     ) -> bool {
         let width = self.seed_window(step);
+        // The lookahead below starts at DIRECTORY_LEAD, so warm up the
+        // directory once for the earlier slots in the sampled query.
+        for &key in keys
+            .iter()
+            .take(DIRECTORY_LEAD)
+            .filter(|&&key| key != NO_KEY)
+        {
+            self.prefetch(key);
+        }
         let (mut run, mut windows, mut free) = (0, 0, 0);
         for (i, &key) in keys.iter().enumerate() {
             if let Some(&key) = keys.get(i + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
@@ -429,6 +453,16 @@ impl SearchIndex {
             }
         }
         windows >= COMPLETE_WINDOWS
+    }
+
+    #[inline]
+    fn prefetch_postings(&self, key: u32, limit: usize, skip_common: bool) {
+        if key != NO_KEY {
+            let bucket = self.bucket(key);
+            if !skip_common || bucket.len() <= limit {
+                bucket.prefetch(limit);
+            }
+        }
     }
 
     /// Look up even starts unless the sequence is shorter than two sparse
@@ -487,6 +521,10 @@ impl SearchIndex {
         }
         let keys = scratch.keys.as_slice();
         let skip_common = self.has_complete_windows(keys, step, query.len(), limit);
+        // Warm up the posting lists that the lookahead below cannot reach.
+        for &key in keys.iter().take(POSTINGS_LEAD) {
+            self.prefetch_postings(key, limit, skip_common);
+        }
         // With a word of at most 15 bases and two eight-base flanks the
         // window fits in 62 bits. Mark padding and ambiguous bases separately.
         let (mut context, mut gaps, mut loaded) = (0_u64, u32::MAX, 0);
@@ -499,11 +537,8 @@ impl SearchIndex {
                 gaps = (gaps << 1) | u32::from(base == AMBIGUOUS);
                 loaded += 1;
             }
-            if let Some(&key) = keys.get(i + POSTINGS_LEAD).filter(|&&key| key != NO_KEY) {
-                let bucket = self.bucket(key);
-                if !skip_common || bucket.len() <= limit {
-                    bucket.prefetch(limit);
-                }
+            if let Some(&key) = keys.get(i + POSTINGS_LEAD) {
+                self.prefetch_postings(key, limit, skip_common);
             }
             if key == NO_KEY {
                 continue;
@@ -564,7 +599,13 @@ impl SearchIndex {
                     #[cfg(feature = "diagnostics")]
                     &mut tally,
                 )?;
-                assert_eq!(*hits, confirmed);
+                // Confirmation does not inspect bases beyond the winning
+                // prefix, so compare only the bits that affect the emitted hit.
+                assert_eq!(hits.len(), confirmed.len());
+                let result = |h: WordHit| (h.global, h.left, h.right, h.score, h.mismatch_mask(k));
+                for (&packed, verified) in hits.iter().zip(confirmed) {
+                    assert_eq!(result(packed), result(verified));
+                }
                 #[cfg(feature = "diagnostics")]
                 tally.finish(bucket.len(), available, examined);
             }
@@ -696,6 +737,19 @@ mod tests {
                                 .iter()
                                 .map(|h| {
                                     let (contig, position) = cursor.locate(h.global, k).unwrap();
+                                    let seq = sequences[contig as usize];
+                                    let query_end = word.start + k + usize::from(h.right);
+                                    let reference_end =
+                                        position as usize + k + usize::from(h.right);
+                                    let expected_errors = (0..usize::from(h.left + h.right) + k)
+                                        .filter(|&i| {
+                                            !same(
+                                                query[query_end - i - 1],
+                                                seq[reference_end - i - 1],
+                                            )
+                                        })
+                                        .fold(0_u32, |mask, i| mask | (1 << i));
+                                    assert_eq!(h.mismatch_mask(k), expected_errors, "{space:?}");
                                     (contig, position, h.left, h.right, h.score)
                                 })
                                 .collect();
