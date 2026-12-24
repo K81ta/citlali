@@ -597,7 +597,7 @@ fn write_fastq(path: &std::path::Path, sequence: &[u8], quality: &[u8]) {
 
 #[test]
 fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use crate::mapper::align::MethConversion;
 
@@ -683,7 +683,7 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -810,7 +810,7 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
 
 #[test]
 fn separated_overlapping_spans_require_a_source_change() {
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
 
     let temp = tempfile::tempdir().unwrap();
@@ -826,7 +826,7 @@ fn separated_overlapping_spans_require_a_source_change() {
     let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
         .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -883,7 +883,7 @@ fn separated_overlapping_spans_require_a_source_change() {
 
 #[test]
 fn compatible_mates_extend_the_same_source() {
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
 
     let temp = tempfile::tempdir().unwrap();
@@ -899,7 +899,7 @@ fn compatible_mates_extend_the_same_source() {
     let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
         .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -954,7 +954,7 @@ fn compatible_mates_extend_the_same_source() {
 
 #[test]
 fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use crate::mapper::policy::ProductionMappingPolicy;
 
@@ -985,7 +985,7 @@ fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
     let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
         .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &interpretation);

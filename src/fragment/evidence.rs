@@ -69,7 +69,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     }
 
     pub(crate) fn physical_overlap(self) -> Option<usize> {
-        // A unique adapter can establish the length of a single-end fragment,
+        // An adapter match can establish the length of a single-end fragment,
         // but there is no mate overlap to search or project.
         self.extent()
             .length()
@@ -182,7 +182,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use std::fs;
 
@@ -199,7 +199,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);

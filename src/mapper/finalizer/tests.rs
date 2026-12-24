@@ -1,5 +1,5 @@
 use super::*;
-use crate::fragment::{AdapterProfile, FragmentInterpretation, FragmentInterpreter};
+use crate::fragment::{adapters::MateAdapter, FragmentInterpretation, FragmentInterpreter};
 use crate::fragment_record::{
     AnalysisMode, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
     ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy,
@@ -65,7 +65,7 @@ fn fixture(
 }
 
 fn interpretation(batch: &crate::input::InputBatch) -> FragmentInterpretation {
-    FragmentInterpreter::new(AdapterProfile::none())
+    FragmentInterpreter::new([MateAdapter::None; 2])
         .interpret(batch.fragment(0).unwrap())
         .unwrap()
 }
@@ -75,12 +75,9 @@ fn a_mate_made_of_adapter_does_not_shorten_its_partner() {
     let adapter = b"AGATCGGA";
     let (_, _, batch) = fixture(b"CCGGTTAA", adapter, Some(b"CCGGTTAA"));
     let raw = batch.fragment(0).unwrap();
-    let input = FragmentInterpreter::new(AdapterProfile {
-        r1: Some(adapter),
-        r2: None,
-    })
-    .interpret(raw)
-    .unwrap();
+    let input = FragmentInterpreter::new([MateAdapter::Sequence(adapter), MateAdapter::None])
+        .interpret(raw)
+        .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &input);
     let (_, first, second, annotations, facts) = build_record_shell(evidence);
     assert_eq!(facts.resolution, PhysicalResolution::AdapterSupported);
@@ -108,14 +105,11 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
     let raw = batch.fragment(0).unwrap();
     for (profile, expected) in [
         (
-            AdapterProfile {
-                r1: Some(adapter),
-                r2: None,
-            },
+            [MateAdapter::Sequence(adapter), MateAdapter::None],
             PhysicalResolution::AdapterSupported,
         ),
         (
-            AdapterProfile::none(),
+            [MateAdapter::None; 2],
             PhysicalResolution::ReferenceSupported,
         ),
     ] {
@@ -126,7 +120,10 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
         let (_, _, _, annotations, facts) = build_record_shell(selected);
         assert_eq!(facts.resolution, expected);
         assert_eq!(facts.fragment_length, Some(4));
-        assert_eq!(facts.adapter_read_through, profile.r1.is_some());
+        assert_eq!(
+            facts.adapter_read_through,
+            matches!(profile[0], MateAdapter::Sequence(_))
+        );
         assert_eq!(
             annotations,
             [ObservationAnnotation {
@@ -137,7 +134,7 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
         );
         assert_eq!(
             selected.input_technical(ReadRole::R1, 4),
-            profile.r1.is_some()
+            matches!(profile[0], MateAdapter::Sequence(_))
         );
     }
 }

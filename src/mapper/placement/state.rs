@@ -344,7 +344,7 @@ pub(crate) fn is_cpg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use GenomicOrientation::{Forward, Reverse};
     use MethConversion::{C2T, G2A};
@@ -405,7 +405,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);

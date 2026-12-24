@@ -1,9 +1,6 @@
 //! Reference-free physical geometry; coordinates precede provenance masking.
 
-use super::{
-    definite_base, for_each_adapter_match, AdapterCandidateSource, FragmentExtent,
-    ADAPTER_MIN_ALIGNED_BASES,
-};
+use super::{definite_base, FragmentExtent, MateAdapter, ADAPTER_MIN_ALIGNED_BASES};
 use crate::input::{FragmentView, ReadRole, ReadView};
 use std::ops::Range;
 
@@ -49,16 +46,6 @@ impl<'a> MateEvidence<'a> {
             })
             .collect()
     }
-
-    fn adapter_lengths(&self, adapters: AdapterCandidateSource<'_>) -> Vec<usize> {
-        let mut lengths = Vec::new();
-        for_each_adapter_match(self.read.sequence(), adapters, self.role, |length| {
-            if let Err(index) = lengths.binary_search(&length) {
-                lengths.insert(index, length);
-            }
-        });
-        lengths
-    }
 }
 
 pub(super) struct OverlapBase {
@@ -69,14 +56,7 @@ pub(super) struct OverlapBase {
 #[derive(Default, Clone, Copy)]
 struct OverlapComparison {
     informative: usize,
-    mismatches: usize,
     score: i64,
-}
-
-impl OverlapComparison {
-    fn adapter_compatible(&self) -> bool {
-        self.mismatches <= (self.informative / 4).max(1) && self.score >= -24
-    }
 }
 
 fn compare(
@@ -110,7 +90,6 @@ fn compare_range(
             if left.base == right.base {
                 result.score += MATCH_SCORE;
             } else {
-                result.mismatches += 1;
                 // Integer approximation to the paired-error evidence
                 // ratio: low-Q disagreement costs less than high-Q.
                 result.score -= i64::from(phred) * 2 - 8;
@@ -137,16 +116,14 @@ const fn complement(base: u8) -> u8 {
 
 pub(super) fn infer(
     fragment: FragmentView<'_>,
-    adapters: AdapterCandidateSource<'_>,
+    adapters: [MateAdapter<'_>; 2],
     primer_lengths: [usize; 2],
 ) -> (FragmentExtent, bool) {
     let r1 = MateEvidence::new(fragment.r1(), ReadRole::R1);
     let Some(read) = fragment.read(ReadRole::R2) else {
-        let lengths = r1.adapter_lengths(adapters);
-        let extent = match lengths.as_slice() {
-            &[length] => FragmentExtent::Adapter(length),
-            _ => FragmentExtent::OPEN,
-        };
+        let extent = adapters[0]
+            .first_match(r1.read.sequence(), ReadRole::R1)
+            .map_or(FragmentExtent::OPEN, FragmentExtent::Adapter);
         return (extent, false);
     };
     let r2 = MateEvidence::new(read, ReadRole::R2);
@@ -216,56 +193,29 @@ pub(super) fn infer(
         return (FragmentExtent::Direct(length), false);
     }
 
-    let first = r1.adapter_lengths(adapters);
-    let second = r2.adapter_lengths(adapters);
-    let empty_terminal = [
-        first.binary_search(&0).is_ok().then_some(0),
-        second.binary_search(&0).is_ok().then_some(0),
+    let ends = [
+        adapters[0].first_match(r1.read.sequence(), ReadRole::R1),
+        adapters[1].first_match(r2.read.sequence(), ReadRole::R2),
     ];
-    let adapter_lengths = match (first.is_empty(), second.is_empty()) {
-        (true, true) => return (FragmentExtent::OPEN, false),
-        (false, true) => first,
-        (true, false) => second,
-        (false, false) => {
-            let joint: Vec<_> = first
-                .into_iter()
-                .filter(|length| second.binary_search(length).is_ok())
-                .collect();
-            if joint.is_empty() {
-                return (FragmentExtent::OPEN, true);
-            }
-            joint
-        }
+    let length = match ends {
+        [None, None] => return (FragmentExtent::OPEN, false),
+        [Some(first), Some(second)] if first != second => return (FragmentExtent::OPEN, true),
+        [Some(length), _] | [None, Some(length)] => length,
     };
-    let mut supported = None;
-    for length in adapter_lengths {
-        if compare(reads, length, i64::MIN, primer_lengths).adapter_compatible() {
-            if supported.replace(length).is_some() {
-                return (FragmentExtent::OPEN, true);
-            }
-        }
-    }
-    let Some(length) = supported else {
+    if compare(reads, length, i64::MIN, primer_lengths).score < 0 {
         return (FragmentExtent::OPEN, true);
-    };
-    // Zero-length adapter-only fragments carry no physical nucleotide evidence.
-    // Without a physical relation, one mate's end cannot clip an available mate.
-    if length == 0 {
-        return (
-            FragmentExtent::Open {
-                mate_ends: empty_terminal,
-            },
-            false,
-        );
     }
-    // A matching adapter starts inside at least one of the two reads.
+    // A mate consisting entirely of adapter cannot clip its partner.
+    if length == 0 {
+        return (FragmentExtent::Open { mate_ends: ends }, false);
+    }
     (FragmentExtent::Adapter(length), false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{AdapterProfile, FragmentEvidenceView, FragmentInterpreter};
+    use crate::fragment::{FragmentEvidenceView, FragmentInterpreter};
     use crate::input::{FastqInput, InputBatch, InputReader};
     use std::fs;
 
@@ -310,7 +260,7 @@ mod tests {
         short_second.extend_from_slice(b"GGCCTTAA");
         let unconfirmed = input(&short_first, &short_second, b'I');
         let raw = unconfirmed.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -334,7 +284,7 @@ mod tests {
         ] {
             let batch = input(&first, &second, b'I');
             let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -365,7 +315,7 @@ mod tests {
         }
         let batch = input(&first, &second, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpreter = FragmentInterpreter::new(AdapterProfile::none());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
         assert!(interpreter
             .interpret(raw)
             .unwrap()
@@ -390,7 +340,7 @@ mod tests {
     fn five_prime_trim_excludes_only_bases_of_its_own_read() {
         let batch = input(TEMPLATE, &reverse_complement(TEMPLATE), b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_primer_lengths([9, 16])
             .interpret(raw)
             .unwrap();
@@ -420,11 +370,10 @@ mod tests {
         second.extend_from_slice(b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAAAAA");
         let batch = input(&first, &second, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpretation =
-            FragmentInterpreter::new_with_source(AdapterCandidateSource::KnownIllumina)
-                .with_primer_lengths([6; 2])
-                .interpret(raw)
-                .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::Known; 2])
+            .with_primer_lengths([6; 2])
+            .interpret(raw)
+            .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(62));
         assert_eq!(evidence.terminal_start(ReadRole::R1), Some(62));
@@ -450,7 +399,7 @@ mod tests {
         ] {
             let batch = input(&first, &second, quality);
             let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -465,11 +414,72 @@ mod tests {
         qualities[0][10] = b'+';
         let batch = input_qualities(repeat, &reverse_complement(repeat), &qualities);
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(24));
+    }
+
+    #[test]
+    fn takes_the_first_adapter_when_a_later_short_match_also_fits() {
+        let adapter = b"AGATCGGAAGAGCACA";
+        let tail = [adapter.as_slice(), b"NNNN", &adapter[..6]].concat();
+        let first = [&TEMPLATE[..8], &tail].concat();
+        let second = [reverse_complement(&TEMPLATE[..8]).as_slice(), &tail].concat();
+        let source = MateAdapter::Sequence(adapter);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r1.fq");
+        fs::write(
+            &path,
+            format!(
+                "@r\n{}\n+\n{}\n",
+                std::str::from_utf8(&first).unwrap(),
+                "I".repeat(first.len())
+            ),
+        )
+        .unwrap();
+        let single = InputReader::new(vec![FastqInput::single(path)], 65536)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = single.fragment(0).unwrap();
+        let interpretation = FragmentInterpreter::new([source, MateAdapter::None])
+            .interpret(raw)
+            .unwrap();
+        assert_eq!(interpretation.extent, FragmentExtent::Adapter(8));
+
+        let paired = input(&first, &second, b'I');
+        let raw = paired.fragment(0).unwrap();
+        for adapters in [[source; 2], [source, MateAdapter::None]] {
+            let interpretation = FragmentInterpreter::new(adapters).interpret(raw).unwrap();
+            assert_eq!(interpretation.extent, FragmentExtent::Adapter(8));
+        }
+    }
+
+    #[test]
+    fn mates_must_agree_at_the_first_adapter_boundary() {
+        let adapter = b"AGATCGGAAGAGCACA";
+        let source = MateAdapter::Sequence(adapter);
+        let first = [&TEMPLATE[..8], adapter.as_slice()].concat();
+        let second = reverse_complement(&TEMPLATE[..8]);
+        let offset_mate = [second.as_slice(), b"N", adapter.as_slice()].concat();
+        let mut disagreeing_mate = second;
+        for base in &mut disagreeing_mate[..2] {
+            *base = complement(*base);
+        }
+        disagreeing_mate.extend_from_slice(adapter);
+        for second in [offset_mate, disagreeing_mate] {
+            // At Phred 26 two differences outweigh six matches (72 - 88).
+            let paired = input(&first, &second, b';');
+            let raw = paired.fragment(0).unwrap();
+            let interpretation = FragmentInterpreter::new([source; 2])
+                .interpret(raw)
+                .unwrap();
+            assert_eq!(interpretation.extent, FragmentExtent::OPEN);
+            assert!(interpretation.overlap_adapter_conflict);
+        }
     }
 
     #[test]
@@ -481,10 +491,10 @@ mod tests {
         second.extend_from_slice(adapter);
         let batch = input(&first, &second, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpreter = FragmentInterpreter::new(AdapterProfile {
-            r1: Some(adapter),
-            r2: Some(adapter),
-        });
+        let interpreter = FragmentInterpreter::new([
+            MateAdapter::Sequence(adapter),
+            MateAdapter::Sequence(adapter),
+        ]);
         let interpretation = interpreter.interpret(raw).unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(8));
@@ -523,10 +533,10 @@ mod tests {
         let second = [mate.as_slice(), adapter].concat();
         let batch = input(&first, &second, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpreter = FragmentInterpreter::new(AdapterProfile {
-            r1: Some(adapter),
-            r2: Some(adapter),
-        })
+        let interpreter = FragmentInterpreter::new([
+            MateAdapter::Sequence(adapter),
+            MateAdapter::Sequence(adapter),
+        ])
         .with_primer_lengths([0, 1])
         .with_trim_lengths_3p([3, 0], crate::fragment::End3p::Read);
         let interpretation = interpreter.interpret(raw).unwrap();
@@ -570,13 +580,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile {
-                r1: Some(adapter),
-                r2: None,
-            })
-            .with_trim_lengths_3p([3, 0], end)
-            .interpret(raw)
-            .unwrap();
+            let interpretation =
+                FragmentInterpreter::new([MateAdapter::Sequence(adapter), MateAdapter::None])
+                    .with_trim_lengths_3p([3, 0], end)
+                    .interpret(raw)
+                    .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             let block = evidence.mapping_blocks(ReadRole::R1).next().unwrap();
             assert_eq!((block.start, block.end), (0, kept), "{end:?}");
@@ -588,7 +596,7 @@ mod tests {
         let batch = input(&TEMPLATE[..46], &reverse_complement(TEMPLATE), b'I');
         let raw = batch.fragment(0).unwrap();
         for (end, kept) in [(Fragment, [43, 43]), (Read, [41, 43])] {
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .with_trim_lengths_3p([5; 2], end)
                 .interpret(raw)
                 .unwrap();
@@ -627,7 +635,7 @@ mod tests {
                 }
                 let batch = input_qualities(&first, &second, &qualities);
                 let raw = batch.fragment(0).unwrap();
-                let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+                let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                     .interpret(raw)
                     .unwrap();
                 let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -646,7 +654,7 @@ mod tests {
             let second = reverse_complement(&template[length - 150..length]);
             let batch = input(first, &second, b'I');
             let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -661,12 +669,10 @@ mod tests {
         let second = reverse_complement(&first);
         let batch = input(&first, &second, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile {
-            r1: None,
-            r2: Some(adapter),
-        })
-        .interpret(raw)
-        .unwrap();
+        let interpretation =
+            FragmentInterpreter::new([MateAdapter::None, MateAdapter::Sequence(adapter)])
+                .interpret(raw)
+                .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(48));
         assert_eq!(evidence.terminal_start(ReadRole::R2), None);
@@ -675,10 +681,10 @@ mod tests {
 
         let batch = input(adapter, adapter, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile {
-            r1: Some(adapter),
-            r2: Some(adapter),
-        })
+        let interpretation = FragmentInterpreter::new([
+            MateAdapter::Sequence(adapter),
+            MateAdapter::Sequence(adapter),
+        ])
         .interpret(raw)
         .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);

@@ -324,6 +324,26 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
         2,
         "possible values: bam",
     );
+    let default = dir.path().join("default-adapters");
+    cli::assert_success(&run_read(
+        "meth",
+        &ref_path,
+        [&r1, &r2],
+        &default,
+        &["-d", "directional", "-e", "bam"],
+    ));
+    let report = read_report(&default, "run");
+    let candidates = report["mapping_summary"]["adapter_candidates"]
+        .as_array()
+        .unwrap();
+    assert_eq!(candidates.len(), 6);
+    for role in ["r1", "r2"] {
+        assert_eq!(
+            candidates.iter().filter(|row| row["role"] == role).count(),
+            3
+        );
+    }
+
     for (ordinal, opts, expect_r2) in [
         ("automatic-r2", &["--adapter1", "ACGTACGT"][..], true),
         (

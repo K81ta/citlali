@@ -673,7 +673,7 @@ impl From<crate::mapper::error::MapperError> for RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::{run_captured_records, MapperRunContext, RuntimeConfig, RuntimeError};
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::fragment_record::{AnalysisMode, FragmentRecord};
     use crate::input::FastqInput;
     use crate::mapper::score::WholeFragmentScorePolicy;
@@ -753,7 +753,7 @@ mod tests {
             let source = FastqInput::paired(r1, r2);
             let context = MapperRunContext {
                 scratch_dir: self.dir.path(),
-                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
                 reference: &self.reference,
                 index: std::slice::from_ref(&self.index),
@@ -805,7 +805,7 @@ mod tests {
         ] {
             let context = MapperRunContext {
                 scratch_dir: dir.path(),
-                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode,
                 reference: &reference,
                 index: &indexes,
@@ -852,7 +852,7 @@ mod tests {
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
@@ -1024,7 +1024,7 @@ mod tests {
                 SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
             let context = MapperRunContext {
                 scratch_dir: dir.path(),
-                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
                 reference: &reference,
                 index: std::slice::from_ref(&index),
@@ -1058,7 +1058,7 @@ mod tests {
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
@@ -1090,7 +1090,7 @@ mod tests {
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
@@ -1126,7 +1126,7 @@ mod tests {
         let workers = super::MappingWorkers {
             context: MapperRunContext {
                 scratch_dir: pairs.dir.path(),
-                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
                 reference: &pairs.reference,
                 index: std::slice::from_ref(&pairs.index),
@@ -1173,7 +1173,7 @@ mod tests {
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
@@ -1288,7 +1288,7 @@ mod tests {
         ] {
             let context = MapperRunContext {
                 scratch_dir: dir.path(),
-                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode,
                 reference: &reference,
                 index: &indexes,
@@ -1433,7 +1433,7 @@ mod tests {
         };
         let context = MapperRunContext {
             scratch_dir: pairs.dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &pairs.reference,
             index: std::slice::from_ref(&pairs.index),
@@ -1536,7 +1536,7 @@ mod tests {
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
