@@ -185,6 +185,20 @@ class PlacementTest(Bench):
                 self.assertEqual(audit['wrong_loci_at_mapq20']['different_locus'], [1, 2])
                 self.assertEqual(audit['wrong_locus_search_evidence_whole_read']['trace_unavailable'], [1, 1])
 
+    def test_clipping_one_base_does_not_change_whole_read_errors_to_partial(self):
+        truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
+        for length in (100, 99):
+            with self.subTest(length=length):
+                cases = []
+                counts, audit = self.loci(truth, (1, 'one', 1000, False, 'DNA', 0, 100),
+                                         (2, 'two', 2000, True, 'DNA', 0, length, 42), cases=cases)
+                self.assertEqual(counts['bases']['unmapped'], [100 - length, 200])
+                self.assertEqual(audit['wrong_locus_search_evidence_whole_read']['trace_unavailable'], [1, 1])
+                self.assertEqual(audit['wrong_locus_search_evidence_partial_read']['trace_unavailable'], [0, 0])
+                [case] = cases
+                self.assertEqual((case['scope'], case['affected_bases'], case['mate_placed_genomic_bases']),
+                                 ('whole_read', length, length))
+
     def test_local_deletion_reports_signed_displacement_without_a_size_cutoff(self):
         ref = self.sequences['one']
         for shift in (1, 9, 10):
@@ -216,7 +230,7 @@ class PlacementTest(Bench):
                 self.loci(truth, (1, contig, 1000 + shift, reverse, 'DNA', 0, 100), cases=cases)
                 [case] = cases
                 self.assertEqual((case['min_displacement_bp'], case['max_displacement_bp']), (expected, expected))
-                self.assertEqual((case['affected_bases'], case['mate_genomic_bases']), (100, 100))
+                self.assertEqual((case['affected_bases'], case['mate_placed_genomic_bases']), (100, 100))
 
     def test_partial_overlap_without_path_support_is_ambiguous(self):
         truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
@@ -242,9 +256,9 @@ class PlacementTest(Bench):
         truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
         records = ((1, 'one', 1000, False, 'DNA', 0, 100), (2, 'two', 2000, True, 'DNA', 0, 100, 42))
 
-        def span(contig, start, end, mate, *, gap_band=(0, 0)):
+        def span(contig, start, end, mate, *, gap_band=(0, 0), raw_start=0):
             reads = [None, None]
-            reads[mate] = dict(start=0, end=end - start, component_offset=0)
+            reads[mate] = dict(start=raw_start, end=raw_start + end - start, component_offset=0)
             return dict(contig=contig, start=start, end=end, orientation='+', comparison='DNA', reads=reads,
                         query_length=end - start, gap_band=gap_band)
 
@@ -278,8 +292,10 @@ class PlacementTest(Bench):
         for start, rival in ((2050, 'same_as_bam'), (2051, 'different_from_bam')):
             witnesses[1]['components'] = [r1, span('two', start, start + 100, 1)]
             expect('anchor_no_ranked_span', rival)
-        witnesses[1]['components'] = [r1, span('two', 2000, 2060, 1)]
-        expect('anchor_no_ranked_span', 'mixed_mate_locus')
+        for raw_count, rival in ((99, 'same_as_bam'), (60, 'same_as_bam'),
+                                 (50, 'same_as_bam'), (49, 'unplaced')):
+            witnesses[1]['components'] = [r1, span('two', 2000, 2000 + raw_count, 1)]
+            expect('anchor_no_ranked_span', rival)
         joint_decoy = span('two', 1950, 2150, 1, gap_band=(20, 20))
         joint_decoy['reads'] = [dict(start=0, end=100, component_offset=0)] * 2
         witnesses[1]['components'] = [joint_decoy]
@@ -297,6 +313,11 @@ class PlacementTest(Bench):
         split_record = (records[0], (2, 'one', 1320, True, 'DNA', 0, 80),
                         (2, 'two', 2000, True, 'DNA', 80, 20, 42))
         expect('retained_true_span', 'different_from_bam', split_record, 'partial_read')
+        # The erroneous mate/source record has 20 raw bases. Count the union of two rival pieces.
+        for second, rival in ((3, 'same_as_bam'), (2, 'unplaced')):
+            witnesses[1]['components'] = [r1, span('two', 2013, 2020, 1, raw_start=80),
+                                          span('two', 2013 - second, 2013, 1, raw_start=87)]
+            expect('anchor_no_ranked_span', rival, split_record, 'partial_read')
         witnesses[1]['components'] = [span('one', 1300, 1400, 1, gap_band=(20, 20))]
         expect('retained_true_span', 'different_from_bam')
         joint = span('one', 1200, 1400, 1, gap_band=(60, 60))
@@ -711,6 +732,8 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual((case['read'], case['mate'], case['scope']), ('probe', '2', 'whole_read'))
                 self.assertEqual(case['min_displacement_bp'], '.')
                 self.assertEqual(case['competitor'], 'unplaced')
+                self.assertNotIn('unresolved_competitor', case)
+                self.assertEqual(case['mate_placed_genomic_bases'], '32')
                 self.assertEqual(case['truth_0based'], 'truth:270-302:-')
                 self.assertEqual(case['bam_0based'], 'decoy:48-80:-')
             if cases:
