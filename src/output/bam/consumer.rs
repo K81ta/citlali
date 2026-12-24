@@ -25,6 +25,23 @@ pub struct BamOutputStats {
     pub index_sha256: [u8; 32],
 }
 
+/// Projects records without the state of the ordered consumer.
+#[derive(Clone, Copy)]
+pub(crate) struct BamProjector<'a> {
+    reference: &'a CanonicalReference,
+    projection: super::BamProjection,
+}
+
+impl BamProjector<'_> {
+    pub(crate) fn project(
+        &self,
+        record: &FragmentRecord,
+    ) -> Result<Vec<BamProjectedRecord>, BamOutputError> {
+        project_record_fragment(record, self.reference, self.projection)
+            .map_err(BamOutputError::Projection)
+    }
+}
+
 pub struct BamConsumer<'a> {
     reference: &'a CanonicalReference,
     sources: Vec<SourceCatalogEntry>,
@@ -65,20 +82,11 @@ impl<'a> BamConsumer<'a> {
         })
     }
 
-    pub(crate) fn project(
-        &mut self,
-        record: &FragmentRecord,
-    ) -> Result<Vec<BamProjectedRecord>, BamOutputError> {
-        project_record_fragment(record, self.reference, self.config.options.projection)
-            .map_err(BamOutputError::Projection)
-    }
-
-    pub(crate) fn push_unresolved(
-        &mut self,
-        record: &FragmentRecord,
-    ) -> Result<(), BamOutputError> {
-        let projected = self.project(record)?;
-        self.push_projected(projected, false, BamDuplicateState::Unresolved)
+    pub(crate) fn projector(&self) -> BamProjector<'a> {
+        BamProjector {
+            reference: self.reference,
+            projection: self.config.options.projection,
+        }
     }
 
     pub(crate) fn push_projected(

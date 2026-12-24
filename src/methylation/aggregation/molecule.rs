@@ -706,18 +706,27 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
     }
 }
 
-pub struct MolecularMethylationConsumer<'a> {
+/// Turns one record at a time into evidence, away from the ordered consumer.
+pub(crate) struct EvidenceBuilder<'a> {
     reference: &'a CanonicalReference,
-    coverage: BismarkCoverageConfig,
     settings: MethylationSettings,
     /// The 3′ lengths of trim and then of ignore.
     three_prime: [([u64; 2], End3p); 2],
+    cpg_only: bool,
+    pat: bool,
+    length_bins: bool,
+    metrics: MolecularMethylationMetrics,
+    mbias: Option<MbiasAccumulator>,
+}
+
+pub struct MolecularMethylationConsumer<'a> {
+    reference: &'a CanonicalReference,
+    coverage: BismarkCoverageConfig,
+    builder: EvidenceBuilder<'a>,
     sorter: ExternalSorter<'a, SiteRow, EvidenceCodec>,
     memory: &'a MemoryBudget,
-    metrics: MolecularMethylationMetrics,
     calibration: Option<CallRecords<'a>>,
     pat: Option<PatOutput<'a>>,
-    mbias: Option<MbiasAccumulator>,
     length_cpg: Option<Box<LengthCpg>>,
     _length_cpg_credit: Option<MemoryCredit>,
 }
@@ -765,34 +774,46 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let length_cpg = length_cpg_credit.as_ref().map(|_| Box::default());
         Ok(Self {
             reference,
-            settings: MethylationSettings {
-                coverage_target: coverage.target,
-                ignore: ends.ignore,
-                ignore_3p: ends.ignore_3p,
-                end_3p: ignore_end_3p,
-                end_excluded_bases: ends.methylation_exclusion(),
-                end_excluded_bases_3p: ends.methylation_exclusion_3p(),
+            builder: EvidenceBuilder {
+                reference,
+                settings: MethylationSettings {
+                    coverage_target: coverage.target,
+                    ignore: ends.ignore,
+                    ignore_3p: ends.ignore_3p,
+                    end_3p: ignore_end_3p,
+                    end_excluded_bases: ends.methylation_exclusion(),
+                    end_excluded_bases_3p: ends.methylation_exclusion_3p(),
+                },
+                three_prime: [
+                    (ends.trim_3p.0.map(u64::from), ends.end_3p),
+                    (ends.ignore_3p.0.map(u64::from), ignore_end_3p),
+                ],
+                cpg_only: coverage.cpg_only,
+                pat: pat.is_some(),
+                length_bins: length_cpg.is_some(),
+                metrics: MolecularMethylationMetrics::default(),
+                mbias,
             },
-            three_prime: [
-                (ends.trim_3p.0.map(u64::from), ends.end_3p),
-                (ends.ignore_3p.0.map(u64::from), ignore_end_3p),
-            ],
             coverage,
             sorter,
             memory,
-            metrics: MolecularMethylationMetrics::default(),
             calibration,
             pat,
-            mbias,
             length_cpg,
             _length_cpg_credit: length_cpg_credit,
         })
     }
 
     pub(crate) fn settings(&self) -> MethylationSettings {
-        self.settings
+        self.builder.settings
     }
 
+    pub(crate) fn builder(&mut self) -> &mut EvidenceBuilder<'a> {
+        &mut self.builder
+    }
+}
+
+impl EvidenceBuilder<'_> {
     pub(crate) fn unavailable(&mut self) {
         self.metrics.fragments += 1;
         self.metrics.unavailable_keys += 1;
@@ -818,7 +839,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let opposite = partial_end
             .filter(|_| record.physical.fragment_length.is_none())
             .and_then(|_| record.separated_length_lower_bound(common));
-        let super::CoverageTarget::Sample(report_sample) = self.coverage.target;
+        let super::CoverageTarget::Sample(report_sample) = self.settings.coverage_target;
         let mut mbias = self
             .mbias
             .as_mut()
@@ -840,7 +861,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
 
         // A whole pattern represents one independent source. Partial-end
         // evidence can be valid for site totals without establishing that.
-        let pat_candidate = if self.pat.is_some()
+        let pat_candidate = if self.pat
             && partial_end.is_none()
             && !record.equal_best_distinct_identity
             && let Some(placement) = &record.representative
@@ -899,7 +920,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
 
             // A calibration reports native CpG calls only. Different contexts
             // cannot contribute to the same site or partial-site collision.
-            if self.coverage.cpg_only && context != CytosineContext::Cg {
+            if self.cpg_only && context != CytosineContext::Cg {
                 continue;
             }
 
@@ -964,7 +985,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
             if terminal_excluded {
                 continue;
             }
-            let observed = observed.map(|found| found.filter(|&(key, _)| !excludes(key)));
 
             let partial = if let Some(end) = partial_end {
                 let raw = invariant.raw;
@@ -1002,7 +1022,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
             let mut observations = [None, None];
             let mut raw_keys: Option<RawKeys> =
                 (mbias.is_some() && context != CytosineContext::Unresolved).then_some([None; 2]);
-            for (next, (key, observation)) in observed.into_iter().flatten().enumerate() {
+            let kept = observed
+                .into_iter()
+                .flatten()
+                .filter(|&(key, _)| !excludes(key));
+            for (next, (key, observation)) in kept.enumerate() {
                 observations[next] = Some(observation);
                 if let Some(raw_keys) = &mut raw_keys {
                     raw_keys[next] = Some(key);
@@ -1046,13 +1070,15 @@ impl<'a> MolecularMethylationConsumer<'a> {
         } else {
             let mut molecular = MolecularEvidence::new(weights, supporters);
             molecular.pat_window = pat_window;
-            if self.length_cpg.is_some() {
+            if self.length_bins {
                 molecular.length_bin = Some(LengthBin::of(record.physical.fragment_length));
             }
             Ok(molecular)
         }
     }
+}
 
+impl<'a> MolecularMethylationConsumer<'a> {
     /// Capture native complete calls only after production has chosen its duplicate representative.
     pub(crate) fn compare_complete_member(
         &mut self,
@@ -1133,11 +1159,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
             }
             report.record_complete(bin, counts[0], counts[1]);
         }
-        self.metrics.evidence_rows += evidence.complete_rows;
+        self.builder.metrics.evidence_rows += evidence.complete_rows;
         match evidence.details {
             SiteDetails::None => {}
             SiteDetails::Partial(rows) => {
-                self.metrics.evidence_rows += rows.len() as u64;
+                self.builder.metrics.evidence_rows += rows.len() as u64;
                 for row in rows {
                     self.sorter
                         .push(SiteRow::Partial(row, group_ordinal))
@@ -1145,7 +1171,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 }
             }
             SiteDetails::Contributors(rows) => {
-                if let Some(report) = &mut self.mbias {
+                if let Some(report) = &mut self.builder.mbias {
                     observe_complete_support(report, self.coverage.target, &evidence.tiles, rows)?;
                 }
             }
@@ -1202,7 +1228,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut reducer = Reducer::new(writer, contig_calls);
         let super::CoverageTarget::Sample(sample) = coverage.target;
         reducer.length_cpg = self.length_cpg.take().map(|report| (sample, report));
-        reducer.mbias = self.mbias.take().map(|report| {
+        reducer.mbias = self.builder.mbias.take().map(|report| {
             let super::CoverageTarget::Sample(sample) = coverage.target;
             (sample, report)
         });
@@ -1310,14 +1336,15 @@ impl<'a> MolecularMethylationConsumer<'a> {
             )?;
         }
         drop(_cx_report_writer);
-        self.metrics.molecule_site_calls = calls;
-        self.metrics.coverage_sha256 = coverage_stats.digest;
-        self.metrics.cx_report = coverage_stats.cx_report;
-        self.metrics.cpg_report = coverage_stats.cpg_report;
-        self.metrics.merged_coverage = coverage_stats.merged_coverage;
-        self.metrics.path = coverage.coverage_path;
-        self.metrics.no_calls = no_calls;
-        self.metrics.sites = coverage_stats.records_written;
+        let mut metrics = self.builder.metrics;
+        metrics.molecule_site_calls = calls;
+        metrics.coverage_sha256 = coverage_stats.digest;
+        metrics.cx_report = coverage_stats.cx_report;
+        metrics.cpg_report = coverage_stats.cpg_report;
+        metrics.merged_coverage = coverage_stats.merged_coverage;
+        metrics.path = coverage.coverage_path;
+        metrics.no_calls = no_calls;
+        metrics.sites = coverage_stats.records_written;
         if let Some(calibration) = self.calibration {
             calibration.finish(
                 coverage
@@ -1327,11 +1354,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 context_calls.cg,
             )?;
         }
-        self.metrics.details.context_calls = context_calls;
-        self.metrics.details.site_depth_histogram = site_depth_histogram;
-        self.metrics.pat = self.pat.map(|pat| pat.finish(output_threads)).transpose()?;
-        self.metrics.mbias = mbias.map(|(_, report)| report.into_data());
-        Ok(self.metrics)
+        metrics.details.context_calls = context_calls;
+        metrics.details.site_depth_histogram = site_depth_histogram;
+        metrics.pat = self.pat.map(|pat| pat.finish(output_threads)).transpose()?;
+        metrics.mbias = mbias.map(|(_, report)| report.into_data());
+        Ok(metrics)
     }
 }
 

@@ -7,8 +7,10 @@ use crate::fragment_record::{
     FragmentRecord, JunctionCut, KeyUnavailableReason, MoleculeGroupingPolicy,
     MoleculeKeyDerivability, SourceCatalogEntry,
 };
-use crate::methylation::aggregation::{MolecularEvidence, MolecularMethylationConsumer};
-use crate::output::{BamConsumer, BamProjectedRecord};
+use crate::methylation::aggregation::{
+    EvidenceBuilder, MolecularEvidence, MolecularMethylationConsumer,
+};
+use crate::output::{BamConsumer, BamProjectedRecord, BamProjector};
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
@@ -147,52 +149,69 @@ impl<'a> MoleculeConsumer<'a> {
         })
     }
 
-    pub(crate) fn push(
-        &mut self,
+    pub(crate) fn grouping(&self) -> Grouping {
+        Grouping {
+            sample: self.sample,
+            library: self.library,
+            coordinate: self.sorter.is_some(),
+        }
+    }
+}
+
+/// What `prepare` needs to know about the consumer. Without one, nothing is grouped.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Grouping {
+    sample: u64,
+    library: u64,
+    coordinate: bool,
+}
+
+/// The rows of one record, ready for the ordered consumers.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    /// Projections that bypass grouping.
+    pub(crate) unresolved: Vec<BamProjectedRecord>,
+    /// Endpoints of a complete pair, which block partial copies.
+    blocked: [Option<Vec<u8>>; 2],
+    candidate: Option<Candidate>,
+    /// Evidence that bypasses grouping, with the ordinal of its record.
+    ungrouped: Option<(MolecularEvidence, u64)>,
+}
+
+impl Grouping {
+    /// Changes nothing but the counts in `meth`.
+    pub(crate) fn prepare(
+        self,
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
-        bam: Option<&mut BamConsumer<'a>>,
-        meth: Option<&mut MolecularMethylationConsumer<'a>>,
-    ) -> Result<(), String> {
-        let Some(sorter) = self.sorter.as_mut() else {
-            if let Some(bam) = bam {
-                bam.push_unresolved(record)
-                    .map_err(|error| error.to_string())?;
-            }
+        bam: Option<BamProjector<'_>>,
+        meth: Option<&mut EvidenceBuilder<'_>>,
+    ) -> Result<Prepared, String> {
+        let mut prepared = Prepared::default();
+        let projected = match bam {
+            Some(bam) => bam.project(record).map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
+        if !self.coordinate {
+            prepared.unresolved = projected;
             if let Some(meth) = meth {
                 if record.state == crate::fragment_record::MappingState::Mapped
                     && !record.equal_best_distinct_identity
                 {
                     let evidence = meth.prepare(record, self.sample, self.library, None)?;
-                    meth.compare_complete_member(
-                        &record.global_ordinal.to_be_bytes(),
-                        record.global_ordinal,
-                        &[],
-                        Some(&evidence),
-                    )?;
-                    #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::grouped(
-                        record.global_ordinal,
-                        record.global_ordinal,
-                        false,
-                    );
-                    meth.push_group(evidence, record.global_ordinal)?;
-                    self.eligible_fragments += 1;
+                    prepared.ungrouped = Some((evidence, record.global_ordinal));
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::quantification_unavailable(record.global_ordinal);
                     meth.unavailable();
                 }
             }
-            return Ok(());
-        };
+            return Ok(prepared);
+        }
         let key = match derivability {
             MoleculeKeyDerivability::Complete(key) => key,
             MoleculeKeyDerivability::Unavailable(reason) => {
-                if let Some(bam) = bam {
-                    bam.push_unresolved(record)
-                        .map_err(|error| error.to_string())?;
-                }
+                prepared.unresolved = projected;
                 if let Some(meth) = meth {
                     if matches!(
                         reason,
@@ -201,59 +220,77 @@ impl<'a> MoleculeConsumer<'a> {
                     {
                         let evidence =
                             meth.prepare(record, self.sample, self.library, Some(endpoint.role))?;
-                        sorter
-                            .push(Candidate {
-                                key: endpoint.collision_key(),
-                                payload: CandidatePayload::Partial {
-                                    phred_total: template_phred_total(record),
-                                    ordinal: record.global_ordinal,
-                                    evidence,
-                                },
-                            })
-                            .map_err(|error| error.to_string())?;
+                        prepared.candidate = Some(Candidate {
+                            key: endpoint.collision_key(),
+                            payload: CandidatePayload::Partial {
+                                phred_total: template_phred_total(record),
+                                ordinal: record.global_ordinal,
+                                evidence,
+                            },
+                        });
                     } else {
                         #[cfg(feature = "diagnostics")]
                         crate::diagnostics::quantification_unavailable(record.global_ordinal);
                         meth.unavailable();
                     }
                 }
-                return Ok(());
+                return Ok(prepared);
             }
         };
         let (encoded, junction_cuts) = key.encode_for_grouping();
-        let projected = if let Some(bam) = bam {
-            bam.project(record).map_err(|error| error.to_string())?
-        } else {
-            Vec::new()
-        };
         let evidence = if let Some(meth) = meth {
             if record.r2.is_some() {
-                for endpoint in key.endpoints {
-                    sorter
-                        .push(Candidate {
-                            key: endpoint.collision_key(),
-                            payload: CandidatePayload::EndpointBlocked,
-                        })
-                        .map_err(|error| error.to_string())?;
+                for (blocked, endpoint) in prepared.blocked.iter_mut().zip(key.endpoints) {
+                    *blocked = Some(endpoint.collision_key());
                 }
             }
             meth.prepare(record, self.sample, self.library, None)?
         } else {
             MolecularEvidence::default()
         };
-        sorter
-            .push(Candidate {
-                key: encoded,
-                payload: CandidatePayload::Complete {
-                    junction_cuts,
-                    phred_total: template_phred_total(record),
-                    ordinal: record.global_ordinal,
-                    bam: projected,
-                    evidence,
-                },
-            })
-            .map_err(|error| error.to_string())?;
-        self.eligible_fragments += 1;
+        prepared.candidate = Some(Candidate {
+            key: encoded,
+            payload: CandidatePayload::Complete {
+                junction_cuts,
+                phred_total: template_phred_total(record),
+                ordinal: record.global_ordinal,
+                bam: projected,
+                evidence,
+            },
+        });
+        Ok(prepared)
+    }
+}
+
+impl<'a> MoleculeConsumer<'a> {
+    /// Takes all but the unresolved projections.
+    pub(crate) fn push(
+        &mut self,
+        prepared: Prepared,
+        meth: Option<&mut MolecularMethylationConsumer<'a>>,
+    ) -> Result<(), String> {
+        if let Some((evidence, ordinal)) = prepared.ungrouped {
+            let meth = meth.expect("evidence has a consumer");
+            meth.compare_complete_member(&ordinal.to_be_bytes(), ordinal, &[], Some(&evidence))?;
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::grouped(ordinal, ordinal, false);
+            meth.push_group(evidence, ordinal)?;
+            self.eligible_fragments += 1;
+        }
+        let Some(sorter) = &mut self.sorter else {
+            return Ok(());
+        };
+        let blocked = prepared.blocked.into_iter().flatten().map(|key| Candidate {
+            key,
+            payload: CandidatePayload::EndpointBlocked,
+        });
+        for candidate in blocked.chain(prepared.candidate) {
+            self.eligible_fragments += u64::from(matches!(
+                candidate.payload,
+                CandidatePayload::Complete { .. }
+            ));
+            sorter.push(candidate).map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 
