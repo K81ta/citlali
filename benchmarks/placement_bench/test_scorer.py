@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import generate
 import score
-from common import TRUTH_COLUMNS, Alignment, Block, Fasta, parse_segments, revcomp, rows
+from common import TRUTH_COLUMNS, Alignment, Block, Fasta, parse_segments, read_fastq, revcomp, rows, write_gzip
 from oracle import CONVERT, ROUTES, SmallReference, equivalent_shifts, mismatches, path_cost
 from split_calls import audit
 
@@ -148,6 +148,83 @@ class PlacementTest(Bench):
         self.assertEqual((result['units']['correct'], result['units']['unmapped']), ([1, 2], [1, 2]))
         # The unmapped mate is not admitted to any bin.
         self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], [0, 1])
+
+    def loci(self, truth, *records, trace=()):
+        truths, mapped = {truth.name: truth}, {truth.name: self.alignments(truth, records)}
+        counts, details = score.score_placement(truths, mapped)
+        wrong, admitted = counts['units_by_mapq']['wrong_at_mapq20']
+        audit = score.score_wrong_loci(truths, mapped, details, trace, admitted)
+        bins = audit['wrong_loci_at_mapq20'].values()
+        self.assertEqual({d for _, d in bins}, {admitted})
+        self.assertEqual(sum(n for n, _ in bins), wrong)
+        return counts, audit
+
+    def test_wrong_locus_uses_the_failed_mates_truth_interval(self):
+        truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
+        for contig, start in (('two', 2000), ('one', 1120)):
+            with self.subTest(contig=contig, start=start):
+                # 1120 is on the truth segment, but in the unread gap, not where mate 2 belongs.
+                counts, audit = self.loci(truth, (1, 'one', 1000, False, 'DNA', 0, 100),
+                                         (2, contig, start, True, 'DNA', 0, 100, 42))
+                self.assertEqual(counts['units_by_mapq']['wrong_at_mapq20'], [1, 2])
+                self.assertEqual(audit['wrong_loci_at_mapq20']['different_locus'], [1, 2])
+                self.assertEqual(audit['wrong_locus_search_evidence']['trace_unavailable'], [1, 1])
+
+    def test_local_deletion_is_not_a_different_locus(self):
+        ref = self.sequences['one']
+        start = next(s for s in range(1000, 1200)
+                     if all(a != b for a, b in zip(ref[s + 29:s + 32], ref[s + 30:s + 33])))
+        truth = self.truth('r', f'one:{start}-{start + 33}:+:DNA:29=1D3=', read=32, mates=1)
+        for mapq in (19, 20, 58):
+            with self.subTest(mapq=mapq):
+                counts, audit = self.loci(truth, (1, 'one', start, False, 'DNA', 0, 32, mapq))
+                self.assertEqual(counts['bases']['separable_wrong'], [3, 32])
+                self.assertEqual(audit['wrong_loci_at_mapq20']['local_alignment'], [int(mapq >= 20)] * 2)
+                self.assertEqual(audit['wrong_loci_at_mapq20']['different_locus'], [0, int(mapq >= 20)])
+
+    def test_partial_overlap_without_path_support_is_ambiguous(self):
+        truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
+        for start, reverse in ((1080, False), (1000, True)):
+            with self.subTest(start=start, reverse=reverse):
+                _, audit = self.loci(truth, (1, 'one', start, reverse, 'DNA', 0, 100, 35))
+                self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 1])
+
+    def test_split_boundary_overrun_is_not_evidence_of_a_missed_locus(self):
+        truth = self.truth('r', 'one:1000-1097:+:DNA:97=;two:2000-2100:+:DNA:100=', mates=1)
+        counts, audit = self.loci(truth, (1, 'one', 1000, False, 'DNA', 0, 100))
+        self.assertEqual(counts['units_by_mapq']['wrong_at_mapq20'], [1, 2])
+        self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 2])
+
+    def test_search_evidence_uses_the_off_locus_unit_and_keeps_score_ties(self):
+        truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
+        records = ((1, 'one', 1000, False, 'DNA', 0, 100), (2, 'two', 2000, True, 'DNA', 0, 100, 42))
+
+        def span(contig, start, end):
+            return dict(contig=contig, start=start, end=end, orientation='+', comparison='DNA')
+
+        r1, r2, decoy = span('one', 1000, 1100), span('one', 1300, 1400), span('two', 2000, 2100)
+        witnesses = [dict(score=9, components=[r1, decoy]), dict(score=7, components=[r1])]
+        mapping = dict(anchors=[r1 | {'origin': 'primary'}], placement={'witnesses': witnesses})
+        evidence = dict(best_score=9, best_competitor_score=7, observed_competitors=1, unresolved_competitor=False)
+        trace = [dict(name='r', mapping=mapping, report=dict(mapq_evidence=evidence, search_limited=True))]
+
+        def expect(stage, rival):
+            _, audit = self.loci(truth, *records, trace=trace)
+            self.assertEqual(audit['wrong_locus_search_evidence'][stage], [1, 1])
+            self.assertEqual(audit['wrong_locus_competitor_evidence'][rival], [1, 1])
+            self.assertEqual(audit['wrong_locus_competitor_evidence']['search_limited'], [1, 1])
+
+        expect('no_anchor_or_ranked_span', 'subset_of_selected')
+        mapping['anchors'].append(r2 | {'origin': 'rescue'})
+        expect('anchor_no_ranked_span', 'subset_of_selected')
+        witnesses.append(dict(score=7, components=[r2]))
+        evidence['observed_competitors'] += 1
+        expect('lower_score_span', 'mixed_spans')
+        evidence['best_competitor_score'] = 8
+        expect('lower_score_span', 'untraced_at_score')
+        witnesses[1], witnesses[-1] = witnesses[-1], witnesses[1]
+        witnesses[1]['score'] = evidence['best_competitor_score'] = 9
+        expect('top_score_span', 'different_spans')
 
     def test_one_right_base_is_not_complete(self):
         truth = self.truth('r', 'one:1000-1100:+:C2T:100=', mates=1)
@@ -475,8 +552,70 @@ def binaries():
     return None
 
 
+def write_seed_miss_fixture(out):
+    """One error every 8 bases at the true R2 locus; five differences but one long match at a decoy."""
+    rng = random.Random(184)
+
+    def bases(n):
+        return ''.join(rng.choices('ACGT', k=n))
+
+    def mutate(sequence, offsets):
+        changed = list(sequence)
+        for offset in offsets:
+            changed[offset] = 'CGTA'['ACGT'.index(changed[offset])]
+        return ''.join(changed)
+
+    truth = bases(400)
+    clean = truth[270:302]
+    noisy = mutate(clean, (7, 15, 23, 31))
+    decoy = bases(48) + mutate(noisy, (15, 17, 20, 24, 29)) + bases(40)
+    out.mkdir(parents=True)
+    (out / 'genome.fa').write_text(f'>truth\n{truth}\n>decoy\n{decoy}\n')
+    table, fastqs = ['\t'.join(TRUTH_COLUMNS)], [[], []]
+    for name, mate in [('probe', noisy), ('control', clean)]:
+        row = dict.fromkeys(TRUTH_COLUMNS, '.')
+        row.update(read_name=name, original_molecule_id=name, panel='seed_miss', mode='dna', strand_protocol='DNA',
+                   primer_trim=0, true_fragment_len=270, segments='truth:32-302:+:DNA:270=')
+        table.append('\t'.join(str(row[c]) for c in TRUTH_COLUMNS))
+        for reads, seq in zip(fastqs, [truth[32:64], revcomp(mate)]):
+            reads.append(f'@{name}\n{seq}\n+\n{"I" * len(seq)}\n')
+    for i, reads in enumerate(fastqs, 1):
+        write_gzip(out / f'R{i}.fastq.gz', ''.join(reads))
+    write_gzip(out / 'truth.tsv.gz', '\n'.join(table) + '\n')
+
+
 @unittest.skipUnless(binaries(), 'citlali and citlali-bench-diag are not built')
 class EndToEndTest(unittest.TestCase):
+    def test_seed_miss_fixture_with_score_command(self):
+        citlali, diagnostic = binaries()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            panel, index, run = tmp / 'panel', tmp / 'ref', tmp / 'run'
+            write_seed_miss_fixture(panel)
+            ref = panel / 'genome.fa'
+            fasta = Fasta(ref)
+            with fasta.data:
+                self.assertEqual(fasta.contigs, {'truth': 400, 'decoy': 120})
+                source, decoy = fasta.fetch('truth', 270, 302), fasta.fetch('decoy', 48, 80)
+                mates = {n: revcomp(b) for n, b, _ in read_fastq(panel / 'R2.fastq.gz')}
+                probe = mates['probe']
+                self.assertEqual(source, mates['control'])
+                self.assertEqual([i for i, (a, b) in enumerate(zip(source, probe)) if a != b], [7, 15, 23, 31])
+                self.assertEqual(sum(a != b for a, b in zip(decoy, probe)), 5)
+                self.assertEqual(decoy[:15], probe[:15])
+            subprocess.run([citlali, 'prepare', ref, '--indexes', 'dna', '-o', index,
+                            '-t', '1', '-m', '1GiB'], check=True, capture_output=True)
+            subprocess.run([diagnostic, '--mode', 'dna', '-r', index, '-1', panel / 'R1.fastq.gz',
+                            '-2', panel / 'R2.fastq.gz', '-o', run, '-t', '1', '-m', '1GiB'],
+                           check=True, capture_output=True)
+            subprocess.run([sys.executable, score.__file__, ref, panel, run, '-o', tmp / 'score'],
+                           check=True, capture_output=True)
+            result = json.loads((tmp / 'score' / 'score.json').read_text())
+            wrong, admitted = result['units_by_mapq']['wrong_at_mapq20']
+            # This is a reproducible challenge, not a requirement for the mapper to keep making the error.
+            self.assertEqual(result['wrong_loci_at_mapq20']['different_locus'], [wrong, admitted])
+            self.assertEqual(sum(n for n, _ in result['wrong_locus_search_evidence'].values()), wrong)
+
     def test_run(self):
         citlali, diagnostic = binaries()
         with tempfile.TemporaryDirectory() as temp:

@@ -109,8 +109,28 @@ fn exact(query: usize, contig_id: u64, start: usize, length: usize) -> Candidate
         query_end: length,
         support_reference_start: start as u64,
         support_reference_end: (start + length) as u64,
-        subsampled: false,
+        sampling: Sampling::NONE,
         max_word_conflicts: 0,
+    }
+}
+
+#[test]
+fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
+    let mut short = exact(0, 0, 44, 12);
+    short.sampling = Sampling::WORD_TIES_DROPPED;
+    let mut long = exact(0, 0, 44, 18);
+    for (mark, expected) in [
+        (
+            Sampling::WORD_UNEXAMINED,
+            Sampling::WORD_UNEXAMINED.union(short.sampling),
+        ),
+        (Sampling::NONE, Sampling::NONE),
+    ] {
+        long.sampling = mark;
+        let mut seeds = vec![short, long];
+        merge(&mut seeds);
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].sampling, expected);
     }
 }
 
@@ -146,7 +166,7 @@ fn a_mate_without_an_anchor_is_found_beside_the_other() {
     let queries = pair(&bases[2000..2060], &mate);
     let found = beside(&genome, &queries, &[exact(0, 0, 2000, 60)]);
     let found = on(&found, 1, 0, 2300).expect("mate in the corridor");
-    assert!(!found.subsampled);
+    assert!(!found.sampling.marked());
     // The anchor itself is an exact run.
     let span = found.query_start..found.query_end;
     let start = found.support_reference_start as usize;
@@ -180,10 +200,13 @@ fn a_mate_beside_unsearched_copies_stays_uncertain() {
     // As many copies as are searched: the only match is the mate.
     let found = beside(&genome, &queries, &seeds[..per_mate]);
     assert_eq!(found.len(), 1);
-    assert!(!on(&found, 1, 0, 300).unwrap().subsampled);
+    assert!(!on(&found, 1, 0, 300).unwrap().sampling.marked());
     // One copy more could hold another.
     let found = beside(&genome, &queries, &seeds);
-    assert!(on(&found, 1, 0, 300).unwrap().subsampled);
+    assert_eq!(
+        on(&found, 1, 0, 300).unwrap().sampling,
+        Sampling::MATE_COMPETITORS
+    );
 }
 
 /// A mate with this many equal copies after the only locus of the other.
@@ -206,25 +229,28 @@ fn equal_copies_of_a_mate_in_one_corridor_compete() {
     let found = beside(&genome, &queries, &seeds);
     assert_eq!(found.len(), 2);
     for start in [240, 340] {
-        assert!(!on(&found, 1, 0, start).unwrap().subsampled);
+        assert!(!on(&found, 1, 0, start).unwrap().sampling.marked());
     }
     // One slot cannot show the tie.
     let found = beside_within(&genome, &queries, &seeds, 1);
     assert_eq!(found.len(), 1);
-    assert!(found[0].subsampled);
+    assert_eq!(found[0].sampling, Sampling::MATE_COMPETITORS);
 
     let (genome, queries, seeds) = tandem(SearchPolicy::LOCAL_COPIES + 1);
     let found = beside(&genome, &queries, &seeds);
     assert_eq!(found.len(), SearchPolicy::LOCAL_COPIES);
-    assert!(found.iter().all(|a| a.subsampled));
+    assert!(found.iter().all(|a| a.sampling == Sampling::MATE_CORRIDOR));
 }
 
 #[test]
 fn a_mate_beside_a_sampled_locus_is_uncertain() {
     let (genome, queries, mut seeds) = tandem(1);
-    assert!(!beside(&genome, &queries, &seeds)[0].subsampled);
-    seeds[0].subsampled = true;
-    assert!(beside(&genome, &queries, &seeds)[0].subsampled);
+    assert!(!beside(&genome, &queries, &seeds)[0].sampling.marked());
+    seeds[0].sampling = Sampling::WORD_TIES_DROPPED;
+    assert_eq!(
+        beside(&genome, &queries, &seeds)[0].sampling,
+        Sampling::MATE_CORRIDOR
+    );
 }
 
 #[test]

@@ -1,7 +1,9 @@
 //! Build one search problem per fragment. Raw and shared queries use the
 //! same discovery and retain their raw provenance through the selected seeds.
 pub(super) mod candidate;
+mod sampling;
 pub(crate) use candidate::search_space;
+pub(super) use sampling::Sampling;
 
 use self::candidate::CandidateWindow;
 use super::error::MapperError;
@@ -93,7 +95,7 @@ impl SearchRoute {
             contig_id: seed.contig_id,
             support_reference_start: seed.support_reference_start,
             support_reference_end: seed.support_reference_end,
-            subsampled: seed.subsampled,
+            sampling: seed.sampling,
         }
     }
 }
@@ -109,7 +111,7 @@ pub(super) struct SeedAnchor {
     pub(super) contig_id: u64,
     pub(super) support_reference_start: u64,
     pub(super) support_reference_end: u64,
-    pub(super) subsampled: bool,
+    pub(super) sampling: Sampling,
 }
 
 pub(crate) struct CandidateWindows {
@@ -143,7 +145,7 @@ impl CandidateWindows {
     /// Keep only the anchors that a questioned overlap still needs. Returns
     /// how many of the reserved bytes are free then.
     pub(super) fn keep_subsampled(&mut self) -> usize {
-        self.anchors.retain(|anchor| anchor.subsampled);
+        self.anchors.retain(|anchor| anchor.sampling.marked());
         self.anchors.shrink_to_fit();
         let used = self.seed_observations.iter().map(Vec::len).sum::<usize>()
             + self.anchors.len() * std::mem::size_of::<SeedAnchor>();
@@ -397,7 +399,7 @@ fn trace_anchor(a: &SeedAnchor) -> crate::diagnostics::AnchorTrace {
         mate: a.mate,
         orientation: strand(a.orientation),
         comparison: comparison_name(a.comparison),
-        subsampled: a.subsampled,
+        subsampled: a.sampling.marked(),
     }
 }
 
