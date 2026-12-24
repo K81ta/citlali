@@ -42,3 +42,15 @@ fn only_paired_libraries_can_supply_a_second_mate_adapter() {
         );
     }
 }
+
+#[test]
+fn the_catalog_stores_the_default_mate_gap_explicitly() {
+    let library = LibraryMetadata::new(true, FragmentEndIntervals::default());
+    let catalog = RunSemanticCatalog::new("ref:test", AnalysisMode::Dna, library).unwrap();
+    let encoded = catalog.encode_json().unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(data["max_mate_gap"], 1_000);
+    data.as_object_mut().unwrap().remove("max_mate_gap");
+    let missing = serde_json::to_vec(&data).unwrap();
+    assert!(RunSemanticCatalog::decode_json(&missing, 1 << 20).is_err());
+}
