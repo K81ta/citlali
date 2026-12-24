@@ -2,8 +2,8 @@
 
 use super::artifact::ArtifactContig;
 use super::{
-    EvidenceRole, FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead,
-    RunSemanticCatalog, SamePhysicalInvariant,
+    FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead, RunSemanticCatalog,
+    SamePhysicalInvariant,
 };
 
 impl FragmentRecord {
@@ -205,11 +205,8 @@ impl FragmentRecord {
     }
 
     pub(crate) fn validate_catalog(&self, catalog: &RunSemanticCatalog) -> Result<(), String> {
-        let source = catalog
-            .source(self.fragment_id.source_id())
-            .map_err(|error| error.to_string())?;
-        if source.roles.contains(&EvidenceRole::R2) != self.r2.is_some() {
-            return Err("owned read roles differ from source catalog".to_owned());
+        if catalog.library().paired != self.r2.is_some() {
+            return Err("record layout differs from the library layout".to_owned());
         }
         Ok(())
     }

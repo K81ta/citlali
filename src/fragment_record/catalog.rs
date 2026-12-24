@@ -1,13 +1,12 @@
 //! Run metadata stored with the fragment records.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use super::AnalysisMode;
-use crate::input::{IdentifiedInputSource, ReadRole};
+use crate::input::ReadRole;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticError(String);
@@ -44,17 +43,14 @@ impl From<ReadRole> for EvidenceRole {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SourceCatalogEntry {
-    pub source_id: u64,
-    pub sample_id: u64,
-    pub library_id: u64,
+pub struct LibraryMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_label: Option<String>,
-    pub roles: Vec<EvidenceRole>,
+    pub paired: bool,
     pub molecule_grouping: super::MoleculeGroupingPolicy,
     pub end_intervals: FragmentEndIntervals,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
@@ -68,28 +64,13 @@ pub struct AdapterCandidateSummary {
     pub sequence: String,
 }
 
-impl SourceCatalogEntry {
-    pub(crate) fn is_paired(&self) -> bool {
-        self.roles.contains(&EvidenceRole::R2)
-    }
-
-    pub fn from_identified_source(
-        source: &IdentifiedInputSource,
-        end_intervals: FragmentEndIntervals,
-    ) -> Self {
-        let input = source.input_source();
-        let mut roles = vec![EvidenceRole::R1];
-        if input.has_r2() {
-            roles.push(EvidenceRole::R2);
-        }
+impl LibraryMetadata {
+    pub fn new(paired: bool, end_intervals: FragmentEndIntervals) -> Self {
         Self {
-            source_id: source.source_id(),
-            sample_id: source.assignment().sample_id().get(),
-            library_id: source.assignment().library_id().get(),
             read_group: None,
-            sample_label: source.assignment().sample_label().map(str::to_owned),
-            library_label: source.assignment().library_label().map(str::to_owned),
-            roles,
+            sample_label: None,
+            library_label: None,
+            paired,
             molecule_grouping: super::MoleculeGroupingPolicy::None,
             end_intervals,
             adapter_candidates: Vec::new(),
@@ -103,11 +84,8 @@ struct CatalogData {
     reference_identity: String,
     producer_version: String,
     analysis_mode: AnalysisMode,
-    // The original format used a fixed 1,000 bp gap. Omit that value to keep
-    // default artifacts byte-compatible.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_mate_gap: Option<u64>,
-    sources: Vec<SourceCatalogEntry>,
+    max_mate_gap: u64,
+    library: LibraryMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,83 +97,57 @@ impl RunSemanticCatalog {
     pub fn new(
         reference_identity: impl Into<String>,
         analysis_mode: AnalysisMode,
-        sources: Vec<SourceCatalogEntry>,
+        library: LibraryMetadata,
     ) -> Result<Self, SemanticError> {
         Self::from_data(CatalogData {
             reference_identity: reference_identity.into(),
             producer_version: crate::version().to_owned(),
             analysis_mode,
-            max_mate_gap: None,
-            sources,
+            max_mate_gap: crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+            library,
         })
     }
 
-    fn from_data(mut data: CatalogData) -> Result<Self, SemanticError> {
-        let sources = &mut data.sources;
-        sources.sort_by_key(|source| source.source_id);
-        if sources.is_empty() {
-            return Err(invalid("source catalog is empty"));
-        }
-        let mut previous_source = None;
-        let mut libraries = BTreeMap::<u64, u64>::new();
-        for source in sources {
-            if previous_source == Some(source.source_id) {
-                return Err(invalid("duplicate source id in catalog"));
-            }
-            previous_source = Some(source.source_id);
-            if let Some(sample_id) = libraries.insert(source.library_id, source.sample_id) {
-                if sample_id != source.sample_id {
-                    return Err(invalid("one library id maps to multiple sample ids"));
-                }
-            }
-            for (kind, label) in [
-                ("read group", source.read_group.as_deref()),
-                ("sample", source.sample_label.as_deref()),
-                ("library", source.library_label.as_deref()),
-            ] {
-                if label.is_some_and(|value| {
-                    value.is_empty()
-                        || value
-                            .bytes()
-                            .any(|byte| byte < 0x20 || byte == 0x7f || byte == b'\t')
-                }) {
-                    return Err(invalid(format!(
-                        "{kind} label must be printable text without tabs"
-                    )));
-                }
-            }
-            source.roles.sort();
-            source.roles.dedup();
-            if source.roles.first() != Some(&EvidenceRole::R1) {
-                return Err(invalid("source catalog must contain R1"));
-            }
-            for candidate in &source.adapter_candidates {
-                if !matches!(candidate.role, EvidenceRole::R1 | EvidenceRole::R2)
-                    || !source.roles.contains(&candidate.role)
-                    || candidate.name.is_empty()
-                    || candidate.sequence.is_empty()
-                    || candidate
-                        .sequence
+    fn from_data(data: CatalogData) -> Result<Self, SemanticError> {
+        let library = &data.library;
+        for (kind, label) in [
+            ("read group", library.read_group.as_deref()),
+            ("sample", library.sample_label.as_deref()),
+            ("library", library.library_label.as_deref()),
+        ] {
+            if label.is_some_and(|value| {
+                value.is_empty()
+                    || value
                         .bytes()
-                        .any(|base| !crate::fragment::adapters::is_adapter_base(base))
-                {
-                    return Err(invalid("catalog adapter candidate is invalid"));
-                }
+                        .any(|byte| byte < 0x20 || byte == 0x7f || byte == b'\t')
+            }) {
+                return Err(invalid(format!(
+                    "{kind} label must be printable text without tabs"
+                )));
+            }
+        }
+        for candidate in &library.adapter_candidates {
+            if (candidate.role == EvidenceRole::R2 && !library.paired)
+                || candidate.name.is_empty()
+                || candidate.sequence.is_empty()
+                || candidate
+                    .sequence
+                    .bytes()
+                    .any(|base| !crate::fragment::adapters::is_adapter_base(base))
+            {
+                return Err(invalid("catalog adapter candidate is invalid"));
             }
         }
         Ok(Self { data })
     }
 
     pub(crate) fn with_max_mate_gap(mut self, gap: u64) -> Self {
-        self.data.max_mate_gap =
-            (gap != crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP).then_some(gap);
+        self.data.max_mate_gap = gap;
         self
     }
 
     pub(crate) fn max_mate_gap(&self) -> u64 {
-        self.data
-            .max_mate_gap
-            .unwrap_or(crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP)
+        self.data.max_mate_gap
     }
 
     pub const fn analysis_mode(&self) -> AnalysisMode {
@@ -210,60 +162,39 @@ impl RunSemanticCatalog {
         &self.data.producer_version
     }
 
-    pub fn sources(&self) -> &[SourceCatalogEntry] {
-        &self.data.sources
+    pub fn library(&self) -> &LibraryMetadata {
+        &self.data.library
     }
     pub(crate) fn owned_bytes(&self) -> usize {
         let mut bytes = self
             .data
             .reference_identity
             .capacity()
-            .saturating_add(self.data.producer_version.capacity())
-            .saturating_add(
-                self.data
-                    .sources
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<SourceCatalogEntry>()),
-            );
-        for source in &self.data.sources {
-            for label in [
-                &source.read_group,
-                &source.sample_label,
-                &source.library_label,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                bytes = bytes.saturating_add(label.capacity());
-            }
-            bytes = bytes.saturating_add(
-                source
-                    .roles
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<EvidenceRole>()),
-            );
-            bytes = bytes.saturating_add(
-                source
-                    .adapter_candidates
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<AdapterCandidateSummary>()),
-            );
-            for adapter in &source.adapter_candidates {
-                bytes = bytes
-                    .saturating_add(adapter.name.capacity())
-                    .saturating_add(adapter.sequence.capacity());
-            }
+            .saturating_add(self.data.producer_version.capacity());
+        let library = &self.data.library;
+        for label in [
+            &library.read_group,
+            &library.sample_label,
+            &library.library_label,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes = bytes.saturating_add(label.capacity());
+        }
+        bytes = bytes.saturating_add(
+            library
+                .adapter_candidates
+                .capacity()
+                .saturating_mul(std::mem::size_of::<AdapterCandidateSummary>()),
+        );
+        for adapter in &library.adapter_candidates {
+            bytes = bytes
+                .saturating_add(adapter.name.capacity())
+                .saturating_add(adapter.sequence.capacity());
         }
         bytes
     }
-    pub fn source(&self, source_id: u64) -> Result<&SourceCatalogEntry, SemanticError> {
-        self.data
-            .sources
-            .binary_search_by_key(&source_id, |source| source.source_id)
-            .map(|index| &self.data.sources[index])
-            .map_err(|_| invalid("source id is absent from the catalog"))
-    }
-
     pub fn encode_json(&self) -> Result<Vec<u8>, SemanticError> {
         serde_json::to_vec(&self.data).map_err(|error| invalid(error.to_string()))
     }

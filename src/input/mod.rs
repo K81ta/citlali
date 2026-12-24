@@ -1,5 +1,4 @@
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryError};
-use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
@@ -7,10 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 mod fastq;
-mod metadata;
 pub(crate) use self::fastq::{fastq_prefix, is_iupac_dna};
 use self::fastq::{read_identity, FragmentRecords, RawRecord, SourceReader};
-pub use self::metadata::{IdentifiedInputSource, LibraryId, SampleId, SampleLibraryAssignment};
 
 pub const MAX_BATCH_OWNED_BYTES: usize = u32::MAX as usize;
 // The header goes to both noodles and the raw capture. Each Vec can grow
@@ -62,56 +59,19 @@ pub enum FastqInput {
 }
 
 impl FastqInput {
-    pub(crate) fn is_paired(&self) -> bool {
+    pub fn is_paired(&self) -> bool {
         !matches!(self, Self::Single(_))
     }
 
-    pub(crate) fn source(self, id: u64) -> InputSource {
-        InputSource { id, files: self }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct InputSource {
-    id: u64,
-    files: FastqInput,
-}
-
-impl InputSource {
-    pub fn single(id: u64, r1: impl Into<PathBuf>) -> Self {
-        FastqInput::Single(r1.into()).source(id)
+    pub fn single(path: impl Into<PathBuf>) -> Self {
+        Self::Single(path.into())
     }
 
-    pub fn paired(id: u64, r1: impl Into<PathBuf>, r2: impl Into<PathBuf>) -> Self {
-        FastqInput::Paired {
+    pub fn paired(r1: impl Into<PathBuf>, r2: impl Into<PathBuf>) -> Self {
+        Self::Paired {
             r1: r1.into(),
             r2: r2.into(),
         }
-        .source(id)
-    }
-
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub(crate) fn has_r2(&self) -> bool {
-        self.files.is_paired()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct FragmentId {
-    source_id: u64,
-    source_ordinal: u64,
-}
-
-impl FragmentId {
-    pub const fn source_id(self) -> u64 {
-        self.source_id
-    }
-
-    pub const fn source_ordinal(self) -> u64 {
-        self.source_ordinal
     }
 }
 
@@ -152,8 +112,7 @@ pub struct ReadDescriptor {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FragmentDescriptor {
-    id: FragmentId,
-    global_ordinal: u64,
+    ordinal: u64,
     read_start: u32,
     read_len: u32,
 }
@@ -214,12 +173,8 @@ impl<'a> FragmentView<'a> {
         &self.batch.fragments[self.index]
     }
 
-    pub fn id(self) -> FragmentId {
-        self.descriptor().id
-    }
-
-    pub fn global_ordinal(self) -> u64 {
-        self.descriptor().global_ordinal
+    pub fn ordinal(self) -> u64 {
+        self.descriptor().ordinal
     }
 
     pub fn reads(self) -> impl ExactSizeIterator<Item = ReadView<'a>> + 'a {
@@ -282,29 +237,24 @@ pub enum InputError {
     Cancelled,
     Configuration(String),
     Io {
-        source_id: u64,
         role: ReadRole,
         path: PathBuf,
         source: io::Error,
     },
     InvalidFastq {
-        source_id: u64,
         role: ReadRole,
         record: u64,
         message: String,
     },
     FastqReadBudget {
-        source_id: u64,
         role: ReadRole,
         record: u64,
         remaining_bytes: usize,
     },
     StreamLengthMismatch {
-        source_id: u64,
         early_eof: ReadRole,
     },
     PairIdentityMismatch {
-        source_id: u64,
         left_role: ReadRole,
         right_role: ReadRole,
         pair: u64,
@@ -314,7 +264,6 @@ pub enum InputError {
         right_preview: Vec<u8>,
     },
     PairRoleMismatch {
-        source_id: u64,
         pair: u64,
         expected: ReadRole,
         declared: ReadRole,
@@ -337,43 +286,38 @@ impl fmt::Display for InputError {
             Self::Cancelled => f.write_str("input cancelled"),
             Self::Configuration(message) => f.write_str(message),
             Self::Io {
-                source_id,
                 role,
                 path,
                 source,
             } => write!(
                 f,
-                "input source {source_id} {role} {}: {source}",
+                "{role} {}: {source}",
                 path.display()
             ),
             Self::InvalidFastq {
-                source_id,
                 role,
                 record,
                 message,
             } => write!(
                 f,
-                "input source {source_id} {role} FASTQ record {record}: {message}"
+                "{role} FASTQ record {record}: {message}"
             ),
             Self::FastqReadBudget {
-                source_id,
                 role,
                 record,
                 remaining_bytes,
             } => write!(
                 f,
-                "input source {source_id} {role} FASTQ record {record}: exceeds the {remaining_bytes}-byte remaining FASTQ read budget for this fragment; increase --memory"
+                "{role} FASTQ record {record}: exceeds the {remaining_bytes}-byte remaining FASTQ read budget for this fragment; increase --mem"
             ),
             Self::StreamLengthMismatch {
-                source_id,
                 early_eof,
             } => write!(
                 f,
-                "input source {source_id}: {early_eof} reached EOF before {}",
+                "{early_eof} reached EOF before {}",
                 early_eof.other()
             ),
             Self::PairIdentityMismatch {
-                source_id,
                 left_role,
                 right_role,
                 pair,
@@ -383,18 +327,17 @@ impl fmt::Display for InputError {
                 right_preview,
             } => write!(
                 f,
-                "input source {source_id} pair {pair}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
+                "pair {pair}: {left_role}/{right_role} identity mismatch (headers {left_header_bytes}/{right_header_bytes} bytes): {} vs {}",
                 String::from_utf8_lossy(left_preview),
                 String::from_utf8_lossy(right_preview)
             ),
             Self::PairRoleMismatch {
-                source_id,
                 pair,
                 expected,
                 declared,
             } => write!(
                 f,
-                "input source {source_id} pair {pair}: header declares {declared} but expected {expected}. Check mate order."
+                "pair {pair}: header declares {declared} but expected {expected}. Check mate order."
             ),
             Self::ManagedBufferLimit { requested_bytes, maximum_bytes } => write!(
                 f,
@@ -420,14 +363,13 @@ impl std::error::Error for InputError {
 }
 
 pub struct InputReader {
-    sources: Vec<InputSource>,
-    next_source: usize,
+    inputs: std::vec::IntoIter<FastqInput>,
     active: Option<SourceReader>,
     builder: BatchBuilder,
     pending: Option<FragmentPlan>,
     memory: Option<InputMemory>,
     byte_target: usize,
-    next_global_ordinal: u64,
+    next_ordinal: u64,
 }
 
 struct InputMemory {
@@ -438,10 +380,10 @@ struct InputMemory {
 }
 
 impl InputReader {
-    pub fn new(sources: Vec<InputSource>, byte_target: usize) -> Result<Self, InputError> {
+    pub fn new(sources: Vec<FastqInput>, byte_target: usize) -> Result<Self, InputError> {
         if sources.is_empty() {
             return Err(InputError::Configuration(
-                "at least one input source is required".to_owned(),
+                "at least one FASTQ input is required".to_owned(),
             ));
         }
         if byte_target == 0 || byte_target > MAX_BATCH_OWNED_BYTES {
@@ -449,29 +391,19 @@ impl InputReader {
                 "batch byte target must be in 1..={MAX_BATCH_OWNED_BYTES}"
             )));
         }
-        let mut ids = HashSet::with_capacity(sources.len());
-        for source in &sources {
-            if !ids.insert(source.id) {
-                return Err(InputError::Configuration(format!(
-                    "duplicate input source id {}",
-                    source.id
-                )));
-            }
-        }
         Ok(Self {
-            sources,
-            next_source: 0,
+            inputs: sources.into_iter(),
             active: None,
             builder: BatchBuilder::default(),
             pending: None,
             memory: None,
             byte_target,
-            next_global_ordinal: 0,
+            next_ordinal: 0,
         })
     }
 
     pub(crate) fn with_memory(
-        sources: Vec<InputSource>,
+        sources: Vec<FastqInput>,
         byte_target: usize,
         budget: MemoryBudget,
         progress_reserve_bytes: usize,
@@ -540,10 +472,9 @@ impl InputReader {
     }
 
     fn open_next_source(&mut self) -> Result<bool, InputError> {
-        let Some(source) = self.sources.get(self.next_source).cloned() else {
+        let Some(source) = self.inputs.next() else {
             return Ok(false);
         };
-        self.next_source += 1;
         self.active = Some(SourceReader::open(source)?);
         Ok(true)
     }
@@ -551,11 +482,9 @@ impl InputReader {
     fn push_current_fragment(&mut self, plan: FragmentPlan) -> Result<(), InputError> {
         let active = self.active.as_ref().expect("active source established");
         let records = active.current_records();
-        let id = active.current_id();
         self.builder.reserve_for(plan, self.memory.as_ref())?;
-        self.builder
-            .push_fragment(id, self.next_global_ordinal, &records);
-        self.next_global_ordinal += 1;
+        self.builder.push_fragment(self.next_ordinal, &records);
+        self.next_ordinal += 1;
         if plan.logical_bytes > self.byte_target {
             self.active
                 .as_mut()
@@ -724,19 +653,13 @@ impl BatchBuilder {
         Ok(())
     }
 
-    fn push_fragment(
-        &mut self,
-        id: FragmentId,
-        global_ordinal: u64,
-        records: &FragmentRecords<'_>,
-    ) {
+    fn push_fragment(&mut self, ordinal: u64, records: &FragmentRecords<'_>) {
         let read_start = self.reads.len() as u32;
         for (role, record) in records.iter() {
             self.push_read(role, record);
         }
         self.fragments.push(FragmentDescriptor {
-            id,
-            global_ordinal,
+            ordinal,
             read_start,
             read_len: (self.reads.len() - read_start as usize) as u32,
         });
@@ -814,16 +737,13 @@ mod tests {
                 write_plain(&path, single_fastq());
             }
 
-            let batches = collect(
-                InputReader::new(vec![InputSource::single(7, path)], 4096).expect("reader"),
-            )
-            .expect("ingest");
+            let batches =
+                collect(InputReader::new(vec![FastqInput::single(path)], 4096).expect("reader"))
+                    .expect("ingest");
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].len(), 2);
             let first = batches[0].fragment(0).expect("first fragment");
-            assert_eq!(first.id().source_id(), 7);
-            assert_eq!(first.id().source_ordinal(), 0);
-            assert_eq!(first.global_ordinal(), 0);
+            assert_eq!(first.ordinal(), 0);
             let read = first.read(ReadRole::R1).expect("R1");
             assert_eq!(read.header(), b"@a");
             assert_eq!(read.sequence(), b"ACGTN");
@@ -840,7 +760,7 @@ mod tests {
         fs::write(&path, bytes).expect("write concatenated gzip FASTQ");
 
         let batches =
-            collect(InputReader::new(vec![InputSource::single(7, path)], 4096).expect("reader"))
+            collect(InputReader::new(vec![FastqInput::single(path)], 4096).expect("reader"))
                 .expect("ingest");
         let fragments = batches
             .iter()
@@ -860,7 +780,7 @@ mod tests {
         bytes.truncate(bytes.len() / 2);
         fs::write(&path, bytes).expect("write truncated gzip FASTQ");
 
-        let reader = InputReader::new(vec![InputSource::single(7, path)], 4096).expect("reader");
+        let reader = InputReader::new(vec![FastqInput::single(path)], 4096).expect("reader");
         assert!(collect(reader).is_err());
     }
 
@@ -873,7 +793,7 @@ mod tests {
         bytes[last] ^= 0xff;
         fs::write(&path, bytes).expect("write corrupt gzip FASTQ");
 
-        let reader = InputReader::new(vec![InputSource::single(7, path)], 4096).expect("reader");
+        let reader = InputReader::new(vec![FastqInput::single(path)], 4096).expect("reader");
         assert!(collect(reader).is_err());
     }
 
@@ -893,10 +813,9 @@ mod tests {
                 write_plain(&r2, r2_bytes);
             }
 
-            let batches = collect(
-                InputReader::new(vec![InputSource::paired(9, r1, r2)], 4096).expect("reader"),
-            )
-            .expect("ingest");
+            let batches =
+                collect(InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).expect("reader"))
+                    .expect("ingest");
             let fragments: Vec<_> = batches.iter().flat_map(|batch| batch.fragments()).collect();
             assert_eq!(fragments.len(), 2);
             assert_eq!(fragments[0].read(ReadRole::R1).unwrap().sequence(), b"ACGT");
@@ -924,7 +843,7 @@ mod tests {
             b"@A00123:1:FC:1:1101:1000:1000/2\t2:N:0:ATCACG\nTGCAN\n+\nIIIII\n",
         );
 
-        let mut reader = InputReader::new(vec![InputSource::paired(7, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let fragment = batch.fragment(0).unwrap();
         let first = fragment.read(ReadRole::R1).unwrap();
@@ -957,22 +876,19 @@ mod tests {
                 write_plain(&r1, b"");
                 write_plain(&r2, b"");
             }
-            let mut reader = InputReader::new(vec![InputSource::paired(3, r1, r2)], 4096).unwrap();
+            let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
             assert!(reader.next_batch().unwrap().is_none());
         }
     }
 
     #[test]
-    fn multiple_sources_and_batch_targets_keep_fragment_identity_stable() {
+    fn fragment_ordinals_continue_across_files_and_batches() {
         let dir = tempfile::tempdir().unwrap();
         let lane1 = dir.path().join("lane1.fq");
         let lane2 = dir.path().join("lane2.fq");
         write_plain(&lane1, single_fastq());
         write_plain(&lane2, b"@c\nCCCC\n+\nIIII\n@d\nGGGG\n+\nJJJJ\n");
-        let sources = vec![
-            InputSource::single(101, lane1),
-            InputSource::single(202, lane2),
-        ];
+        let sources = vec![FastqInput::single(lane1), FastqInput::single(lane2)];
 
         let small = collect(InputReader::new(sources.clone(), 120).expect("small reader"))
             .expect("small batches");
@@ -987,8 +903,7 @@ mod tests {
                 .map(|fragment| {
                     let read = fragment.read(ReadRole::R1).unwrap();
                     (
-                        fragment.id(),
-                        fragment.global_ordinal(),
+                        fragment.ordinal(),
                         read.header().to_vec(),
                         read.sequence().to_vec(),
                         read.quality().to_vec(),
@@ -997,9 +912,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(project(&small), project(&large));
-        assert_eq!(project(&large)[2].0.source_id(), 202);
-        assert_eq!(project(&large)[2].0.source_ordinal(), 0);
-        assert_eq!(project(&large)[2].1, 2);
+        assert_eq!(project(&large)[2].0, 2);
     }
 
     #[test]
@@ -1007,7 +920,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reads.fq");
         write_plain(&path, single_fastq());
-        let batches = collect(InputReader::new(vec![InputSource::single(1, path)], 4096).unwrap())
+        let batches = collect(InputReader::new(vec![FastqInput::single(path)], 4096).unwrap())
             .expect("ingest");
         let batch = &batches[0];
         let expected = batch.raw.len()
@@ -1034,13 +947,15 @@ mod tests {
             &path,
             b"@a\nACGT\n+\nIIII\n@b\nTGCATGCATGCA\n+\nHHHHHHHHHHHH\n@c\nACG!\n+\nIIII\n",
         );
-        let mut reader = InputReader::new(vec![InputSource::single(5, path)], 75).unwrap();
+        // Admit the first fragment plus part of the second without depending on descriptor sizes.
+        let target = size_of::<FragmentDescriptor>() + size_of::<ReadDescriptor>() + 16;
+        let mut reader = InputReader::new(vec![FastqInput::single(path)], target).unwrap();
         let first = reader.next_batch().unwrap().unwrap();
         assert_eq!(first.len(), 1);
         assert!(reader.pending.is_some());
         assert_eq!(reader.builder.raw.capacity(), 0);
         let second = reader.next_batch().unwrap().unwrap();
-        assert_eq!(second.fragment(0).unwrap().global_ordinal(), 1);
+        assert_eq!(second.fragment(0).unwrap().ordinal(), 1);
         assert_eq!(second.fragment(0).unwrap().r1().header(), b"@b");
         assert!(reader
             .next_batch()
@@ -1057,7 +972,7 @@ mod tests {
         let budget = MemoryBudget::new(1024 * 1024).unwrap();
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let mut reader = InputReader::with_memory(
-            vec![InputSource::single(5, path)],
+            vec![FastqInput::single(path)],
             60,
             budget.clone(),
             0,
@@ -1096,7 +1011,7 @@ mod tests {
         let reader = |read_budget| {
             let maximum_capacity = read_budget * PARSER_BYTES_PER_INPUT_BYTE;
             InputReader::with_memory(
-                vec![InputSource::paired(7, &r1, &r2)],
+                vec![FastqInput::paired(&r1, &r2)],
                 1,
                 MemoryBudget::new(maximum_capacity).unwrap(),
                 0,
@@ -1111,7 +1026,7 @@ mod tests {
         assert_eq!(first.fragment(0).unwrap().r1().header(), b"@a/1");
         let second = exact.next_batch().unwrap().unwrap();
         let fragment = second.fragment(0).unwrap();
-        assert_eq!(fragment.global_ordinal(), 1);
+        assert_eq!(fragment.ordinal(), 1);
         assert_eq!(fragment.r1().header(), r1_header.as_bytes());
         assert_eq!(
             fragment.read(ReadRole::R2).unwrap().header(),
@@ -1125,7 +1040,6 @@ mod tests {
         assert!(matches!(
             limited.next_batch().unwrap_err(),
             InputError::FastqReadBudget {
-                source_id: 7,
                 role: ReadRole::R2,
                 record: 2,
                 remaining_bytes,
@@ -1153,14 +1067,7 @@ mod tests {
         };
         let first_plan = FragmentPlan::new(&first).unwrap();
         builder.reserve_for(first_plan, Some(&managed)).unwrap();
-        builder.push_fragment(
-            FragmentId {
-                source_id: 1,
-                source_ordinal: 0,
-            },
-            0,
-            &first,
-        );
+        builder.push_fragment(0, &first);
         let initial = builder.memory.as_ref().unwrap().accounted_bytes;
         assert_eq!(budget.snapshot().current_bytes, initial);
 
@@ -1174,14 +1081,7 @@ mod tests {
         };
         let second_plan = FragmentPlan::new(&second).unwrap();
         builder.reserve_for(second_plan, Some(&managed)).unwrap();
-        builder.push_fragment(
-            FragmentId {
-                source_id: 1,
-                source_ordinal: 1,
-            },
-            1,
-            &second,
-        );
+        builder.push_fragment(1, &second);
 
         let live = builder.memory.as_ref().unwrap().accounted_bytes;
         let requested = builder.requested.bytes();
@@ -1203,8 +1103,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reads.fq");
         write_plain(&path, b"@x\nACGTACGT\n+\nIIIIIIII\n");
-        let batches = collect(InputReader::new(vec![InputSource::single(1, path)], 1).unwrap())
-            .expect("ingest");
+        let batches =
+            collect(InputReader::new(vec![FastqInput::single(path)], 1).unwrap()).expect("ingest");
         assert_eq!(batches.len(), 1);
         assert!(batches[0].owned_bytes() > 1);
         assert_eq!(
@@ -1225,9 +1125,8 @@ mod tests {
         let header = format!("@read {}", "x".repeat(16_384));
         let fastq = format!("{header}\nACGT\n+\nIIII\n");
         write_plain(&path, fastq.as_bytes());
-        let batches =
-            collect(InputReader::new(vec![InputSource::single(1, path)], 65_536).unwrap())
-                .expect("ingest");
+        let batches = collect(InputReader::new(vec![FastqInput::single(path)], 65_536).unwrap())
+            .expect("ingest");
         assert_eq!(
             batches[0]
                 .fragment(0)
@@ -1249,7 +1148,7 @@ mod tests {
             &too_long,
             format!("@{}a\nACGT\n+\nIIII\n", max_qname).as_bytes(),
         );
-        let error = InputReader::new(vec![InputSource::single(1, &too_long)], 4096)
+        let error = InputReader::new(vec![FastqInput::single(&too_long)], 4096)
             .unwrap()
             .next_batch()
             .unwrap_err();
@@ -1262,7 +1161,7 @@ mod tests {
             format!("@{max_qname} {comment}\nACGT\n+\nIIII\n").as_bytes(),
         );
         let batches =
-            collect(InputReader::new(vec![InputSource::single(1, &with_comment)], 4096).unwrap())
+            collect(InputReader::new(vec![FastqInput::single(&with_comment)], 4096).unwrap())
                 .unwrap();
         assert_eq!(
             batches[0].fragment(0).unwrap().r1().identity(),
@@ -1274,8 +1173,7 @@ mod tests {
         write_plain(&r1, format!("@{max_qname}/1\nACGT\n+\nIIII\n").as_bytes());
         write_plain(&r2, format!("@{max_qname}/2\nTGCA\n+\nIIII\n").as_bytes());
         let batches =
-            collect(InputReader::new(vec![InputSource::paired(1, &r1, &r2)], 4096).unwrap())
-                .unwrap();
+            collect(InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096).unwrap()).unwrap();
         let fragment = batches[0].fragment(0).unwrap();
         assert_eq!(fragment.r1().identity(), max_qname.as_bytes());
         assert_eq!(
@@ -1318,7 +1216,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("reads.fq");
             write_plain(&path, bytes);
-            let mut reader = InputReader::new(vec![InputSource::single(1, path)], 4096).unwrap();
+            let mut reader = InputReader::new(vec![FastqInput::single(path)], 4096).unwrap();
             let error = reader
                 .next_batch()
                 .expect_err(&format!("{label}: malformed input must fail"));
@@ -1337,8 +1235,7 @@ mod tests {
         let r2_short = dir.path().join("r2-short.fq");
         write_plain(&r1, b"@a/1\nACGT\n+\nIIII\n@b/1\nACGT\n+\nIIII\n");
         write_plain(&r2_short, b"@a/2\nTGCA\n+\nIIII\n");
-        let mut reader =
-            InputReader::new(vec![InputSource::paired(1, &r1, r2_short)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(&r1, r2_short)], 4096).unwrap();
         let error = reader.next_batch().expect_err("one-sided EOF must fail");
         assert!(error.to_string().contains("R2 reached EOF before R1"));
 
@@ -1347,13 +1244,13 @@ mod tests {
         write_plain(&r1_short, b"@a/1\nACGT\n+\nIIII\n");
         write_plain(&r2_long, b"@a/2\nTGCA\n+\nIIII\n@b/2\nTGCA\n+\nIIII\n");
         let mut reader =
-            InputReader::new(vec![InputSource::paired(3, r1_short, r2_long)], 4096).unwrap();
+            InputReader::new(vec![FastqInput::paired(r1_short, r2_long)], 4096).unwrap();
         let error = reader.next_batch().expect_err("R1 one-sided EOF must fail");
         assert!(error.to_string().contains("R1 reached EOF before R2"));
 
         let r2_bad = dir.path().join("r2-bad.fq");
         write_plain(&r2_bad, b"@z/2\nTGCA\n+\nIIII\n@b/2\nTGCA\n+\nIIII\n");
-        let mut reader = InputReader::new(vec![InputSource::paired(2, r1, r2_bad)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2_bad)], 4096).unwrap();
         let error = reader
             .next_batch()
             .expect_err("identity mismatch must fail");

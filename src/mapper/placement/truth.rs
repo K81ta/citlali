@@ -1,7 +1,7 @@
 //! Small known-origin study through finite discovery and fragment selection.
 use super::*;
 use crate::fragment::{AdapterProfile, FragmentInterpreter};
-use crate::input::{InputReader, InputSource};
+use crate::input::{FastqInput, InputReader};
 use crate::mapper::align::MethConversion;
 use crate::mapper::policy::ProductionMappingPolicy;
 
@@ -94,10 +94,10 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
             let r2 = temp.path().join("r2.fq");
             fastq(&r1, &fragment[..24]);
             let source = if layout == 0 {
-                InputSource::single(1, r1)
+                FastqInput::single(r1)
             } else {
                 fastq(&r2, &reverse_complement(&fragment[length - 24..]));
-                InputSource::paired(1, r1, r2)
+                FastqInput::paired(r1, r2)
             };
             let mut reader = InputReader::new(vec![source], 4096).unwrap();
             let batch = reader.next_batch().unwrap().unwrap();
@@ -247,9 +247,9 @@ fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
                     &r2,
                     &reverse_complement(&right.iter().map(|v| v.0).collect::<Vec<_>>()),
                 );
-                InputSource::paired(1, r1, r2)
+                FastqInput::paired(r1, r2)
             } else {
-                InputSource::single(1, r1)
+                FastqInput::single(r1)
             };
             let mut reader = InputReader::new(vec![source], 4096).unwrap();
             let batch = reader.next_batch().unwrap().unwrap();
@@ -419,9 +419,9 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         fastq(&r1, &sequence);
         fastq(&r2, &reverse_complement(&sequence));
         let source = if paired {
-            InputSource::paired(1, r1, r2)
+            FastqInput::paired(r1, r2)
         } else {
-            InputSource::single(1, r1)
+            FastqInput::single(r1)
         };
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
@@ -705,7 +705,7 @@ fn complete_overlaps_score_every_informative_observation() {
             .unwrap();
         }
         let mut reader =
-            InputReader::new(vec![InputSource::paired(1, &r1_path, &r2_path)], 8192).unwrap();
+            InputReader::new(vec![FastqInput::paired(&r1_path, &r2_path)], 8192).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -873,7 +873,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         }
         fastq(&r1, &first);
         fastq(&r2, &second);
-        let batch = InputReader::new(vec![InputSource::paired(1, &r1, &r2)], 4096)
+        let batch = InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096)
             .unwrap()
             .next_batch()
             .unwrap()
@@ -966,7 +966,7 @@ fn periodic_sequence_needs_independent_flanking_support() {
     let read = temp.path().join("read.fq");
     for (bases, ambiguous) in [(repeat.as_slice(), true), (sequence.as_slice(), false)] {
         fastq(&read, bases);
-        let batch = InputReader::new(vec![InputSource::single(1, &read)], 4096)
+        let batch = InputReader::new(vec![FastqInput::single(&read)], 4096)
             .unwrap()
             .next_batch()
             .unwrap()
@@ -1056,9 +1056,9 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
         fastq(&read, &[left.as_slice(), middle, end].concat());
         let source = if paired {
             fastq(&mate, &reverse_complement(suffix));
-            InputSource::paired(1, &read, &mate)
+            FastqInput::paired(&read, &mate)
         } else {
-            InputSource::single(1, &read)
+            FastqInput::single(&read)
         };
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
@@ -1155,7 +1155,7 @@ fn a_short_unseeded_flank_can_extend_the_seeded_mate_across_a_deletion() {
         }
         fastq(&r1, &left);
         fastq(&r2, &reverse_complement(&right));
-        let mut reader = InputReader::new(vec![InputSource::paired(1, &r1, &r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())

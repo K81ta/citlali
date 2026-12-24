@@ -5,10 +5,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use serde::Serialize;
-
 use crate::fragment_record::GenomicOrientation;
-use crate::input::SampleId;
 use crate::methylation::CytosineContext;
 
 pub(crate) mod call_records;
@@ -27,18 +24,11 @@ pub(crate) use molecule::{EvidenceBuilder, MolecularEvidence, RawCycleEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethylationSiteKey {
-    pub sample_id: SampleId,
     pub contig_id: u64,
     pub reference_coordinate: u64,
     /// Canonical cytosine strand: forward C2T or reverse G2A.
     pub genomic_orientation: GenomicOrientation,
     pub context: CytosineContext,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverageTarget {
-    Sample(SampleId),
 }
 
 #[derive(Debug, Clone)]
@@ -52,28 +42,27 @@ pub struct BismarkCoverageConfig {
     pub(crate) merged_coverage_path: Option<PathBuf>,
     pub(crate) fragment_length_methylation_path: Option<PathBuf>,
     pub mbias_report: bool,
-    pub target: CoverageTarget,
     pub compression_level: u32,
     pub output_threads: usize,
 }
 
 impl BismarkCoverageConfig {
-    pub(crate) fn cpg(coverage_path: Option<PathBuf>, target: CoverageTarget) -> Self {
+    pub(crate) fn cpg(coverage_path: Option<PathBuf>) -> Self {
         Self {
             coverage_path,
-            ..Self::new(target)
+            ..Self::new()
         }
     }
 
-    pub(crate) fn calibration(target: CoverageTarget, comparison: Option<PathBuf>) -> Self {
+    pub(crate) fn calibration(comparison: Option<PathBuf>) -> Self {
         Self {
             cpg_only: true,
             calibration_calls: comparison,
-            ..Self::new(target)
+            ..Self::new()
         }
     }
 
-    fn new(target: CoverageTarget) -> Self {
+    fn new() -> Self {
         Self {
             coverage_path: None,
             cpg_only: false,
@@ -84,7 +73,6 @@ impl BismarkCoverageConfig {
             merged_coverage_path: None,
             fragment_length_methylation_path: None,
             mbias_report: false,
-            target,
             compression_level: 6,
             output_threads: 1,
         }

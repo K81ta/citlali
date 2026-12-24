@@ -23,7 +23,7 @@ class SplitCallTests(unittest.TestCase):
                 out.write(json.dumps({'ordinal': ordinal, 'name': name,
                                       'report': {'mapped': True, 'segments': [{}] * n, 'transitions': transitions}}) + '\n')
         with gzip.open(self.run_dir / 'molecule_cpg_calls.tsv.gz', 'wt') as out:
-            out.write('read_name\tglobal_ordinal\tgroup_ordinal\tcontig\tpos_0based\tstrand\tstate\tattribution_kind\n')
+            out.write('read_name\tordinal\tgroup_ordinal\tcontig\tpos_0based\tstrand\tstate\tattribution_kind\n')
             for fields in (
                 ('shared_name', 1, 20, 'one', 2, '+', 'M', 'complete'),
                 ('shared_name', 1, 20, 'one', 8, '-', 'U', 'complete'),

@@ -384,7 +384,7 @@ impl<'a> Profiles<'a> {
 mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
     use crate::mapper::evidence::can_exceed_floor;
 
     #[test]
@@ -394,7 +394,7 @@ mod tests {
         let r2 = dir.path().join("r2.fq");
         std::fs::write(&r1, b"@pair/1\nAACCGATT\n+\nIIIIIIII\n").unwrap();
         std::fs::write(&r2, b"@pair/2\nACGTTTCC\n+\nIIIIIIII\n").unwrap();
-        let batch = InputReader::new(vec![InputSource::paired(1, &r1, &r2)], 4096)
+        let batch = InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096)
             .unwrap()
             .next_batch()
             .unwrap()
@@ -461,10 +461,7 @@ mod tests {
         std::fs::write(&r1, b"@pair/1\nAACCG\n+\nIIIII\n").unwrap();
         std::fs::write(&r2, b"@pair/2\nTTTTCCCG\n+\nIIIIIIII\n").unwrap();
 
-        for source in [
-            InputSource::single(1, &r1),
-            InputSource::paired(1, &r1, &r2),
-        ] {
+        for source in [FastqInput::single(&r1), FastqInput::paired(&r1, &r2)] {
             let batch = InputReader::new(vec![source], 4096)
                 .unwrap()
                 .next_batch()
@@ -561,7 +558,7 @@ mod tests {
         let r2 = temp.path().join("r2.fq");
         std::fs::write(&r1, b"@pair/1\nAACCGGTTACGA\n+\nIIIIIIIIIIII\n").unwrap();
         std::fs::write(&r2, b"@pair/2\nTTTTCCCCGGGG\n+\nIIIIIIIIIIII\n").unwrap();
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -638,7 +635,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -732,7 +729,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())

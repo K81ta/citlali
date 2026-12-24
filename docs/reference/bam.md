@@ -85,14 +85,13 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `ZC` | Every record | `mapped` or `unmapped` |
 | `ZT` | Every record | `1` if different placements tie, otherwise `0` |
 | `ZY` | Every record | Conversion summary, such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The list joins resolved values with `+`, or is `none`. |
-| `ZP` | Every record | Input source, as `source=<source_id>` |
 | `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
 | `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
 | `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |
 | `XR` | Mapped methylation records | Read conversion, `CT` or `GA` |
 | `YD` | Mapped methylation records | Bisulfite strand: `f` for `XG:Z:CT`, `r` for `XG:Z:GA` |
-| `RG` | Every record | Read-group ID from `--rg`, or `citlali-source-<source_id>` |
+| `RG` | Every record | Read-group ID from `--rg`, or `citlali` |
 
 `NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
 

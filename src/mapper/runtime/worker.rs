@@ -284,7 +284,7 @@ impl MappingWorkers<'_> {
         };
 
         #[cfg(feature = "diagnostics")]
-        crate::diagnostics::finish_mapping(evidence.global_ordinal());
+        crate::diagnostics::finish_mapping(evidence.ordinal());
         Ok(Some(mapped))
     }
 }
@@ -445,7 +445,7 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        let batch = InputReader::new(vec![InputSource::single(1, reads)], 4096)
+        let batch = InputReader::new(vec![FastqInput::single(reads)], 4096)
             .unwrap()
             .next_batch()
             .unwrap()
@@ -552,7 +552,7 @@ mod tests {
             index: std::slice::from_ref(&index),
             scratch_dir: dir.path(),
         };
-        let source = InputSource::paired(1, path("1.fq"), path("2.fq"));
+        let source = FastqInput::paired(path("1.fq"), path("2.fq"));
         let batch = InputReader::new(vec![source], 4096)
             .unwrap()
             .next_batch()

@@ -131,10 +131,7 @@ impl Fixture {
         let mut writer = ArtifactWriter::create(&path, &metadata, block_bytes, &memory).unwrap();
         for (i, record) in self.records.iter().cycle().take(count).enumerate() {
             let mut record = record.clone();
-            record.global_ordinal = i as u64;
-            let mut id = serde_json::to_value(record.fragment_id).unwrap();
-            id["source_ordinal"] = i.into();
-            record.fragment_id = serde_json::from_value(id).unwrap();
+            record.ordinal = i as u64;
             writer.push(&record).unwrap();
         }
         writer.complete().unwrap();

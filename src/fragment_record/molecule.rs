@@ -467,11 +467,7 @@ mod tests {
             }
         }
         FragmentRecord {
-            fragment_id: serde_json::from_value(
-                serde_json::json!({"source_id": 1, "source_ordinal": 0}),
-            )
-            .unwrap(),
-            global_ordinal: 0,
+            ordinal: 0,
             qname: b"fragment".to_vec(),
             r1: read(),
             r2: paired.then(read),

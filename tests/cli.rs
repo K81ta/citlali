@@ -491,7 +491,7 @@ fn missing_fastq_still_names_the_read_and_source() {
         map_input(&["run", "dna"], &reference, &read, &out),
         &out,
         &read,
-        &["input source 1 R1", &missing_reason(&read)],
+        &["R1", &missing_reason(&read)],
     );
 }
 
@@ -683,7 +683,7 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     )
     .unwrap();
     let record = reader.next_record().unwrap().unwrap();
-    assert_eq!(record.global_ordinal, 0);
+    assert_eq!(record.ordinal, 0);
     assert_eq!(record.qname, b"physical");
     assert_eq!(record.r1.sequence, fasta_reads[0]);
     assert_eq!(record.r1.quality, qualities[0]);
@@ -706,7 +706,7 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     failure(
         run_read("dna", &reference, paths, &output, &[]),
         1,
-        "input source 1",
+        "R2 reached EOF before R1",
     );
     assert!(!output.exists());
 }
@@ -722,12 +722,12 @@ fn invalid_fastq_mates_prevent_publication() {
         (
             "@read/2",
             "@read/1",
-            "input source 1 pair 1: header declares R2 but expected R1. Check mate order.",
+            "pair 1: header declares R2 but expected R1. Check mate order.",
         ),
         (
             "@read 1:N:0:ACGT",
             "@read 1:N:0:ACGT",
-            "input source 1 pair 1: header declares R1 but expected R2. Check mate order.",
+            "pair 1: header declares R1 but expected R2. Check mate order.",
         ),
     ] {
         fs::write(&r1, format!("{left}\nACGT\n+\nIIII\n")).unwrap();
@@ -1748,7 +1748,7 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
             &[],
         ));
 
-        let id = read_group.unwrap_or("citlali-source-1");
+        let id = read_group.unwrap_or("citlali");
         for output in [&mapped, &replay] {
             let mut reader = noodles_bam::io::reader::Builder
                 .build_from_path(output.join("alignments.bam"))
@@ -1770,6 +1770,7 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
             assert_eq!(records.len(), 2);
             for record in &mut records {
                 assert!(record.flags().is_properly_segmented());
+                assert!(record.data().get(b"ZP").is_none());
                 let (_, tag) = record.data_mut().remove(b"RG").expect("missing BAM RG tag");
                 assert_eq!(tag, Value::from(id));
             }
@@ -1852,7 +1853,6 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     assert_eq!(
         asymmetric_run["execution_summary"]["methylation_settings"],
         serde_json::json!({
-            "coverage_target": {"sample": 1},
             "end_3p": "read",
             "end_excluded_bases": [23, 7],
             "ignore": [17, 4],

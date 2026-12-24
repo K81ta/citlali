@@ -5,4 +5,4 @@ CITLALI is at version 0.x. Any 0.x release can change commands, output files and
 - **Prepared references** carry a format number. When a release cannot read an older reference, the command says so and you run `citlali prepare` again.
 - **Fragment files** also carry a format number. `citlali export` reads only the current format.
 
-The BAM header and the JSON report record the CITLALI version that wrote them. The report also gives identifiers for the reference and the FASTQ content, which stay the same when a file is moved or compressed again.
+The BAM header and the JSON report record the CITLALI version that wrote them. The report includes the [reference ID](reference-artifact.md#reference-identity), which identifies the ordered contig names and sequences independently of the FASTA path or compression.

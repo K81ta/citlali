@@ -10,13 +10,11 @@ use super::command::{
 };
 use crate::fragment::AdapterCandidateSource;
 use crate::fragment_record::{
-    AnalysisMode, FragmentEndIntervals, MoleculeGroupingPolicy, SourceCatalogEntry,
+    AnalysisMode, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
 };
-use crate::input::{FastqInput, LibraryId, SampleId, SampleLibraryAssignment};
+use crate::input::FastqInput;
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
-use crate::methylation::aggregation::{
-    BismarkCoverageConfig, CoverageTarget, MolecularMethylationConsumer,
-};
+use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
 use crate::molecule::MoleculeConsumer;
 use crate::reference::CanonicalReference;
 use crate::runtime::{
@@ -106,7 +104,7 @@ fn native_args(request: &Request) -> Vec<String> {
 
 fn quantify(
     reference: &CanonicalReference,
-    source: &SourceCatalogEntry,
+    source: &LibraryMetadata,
     records: &PlacementRecords,
     scratch: &Path,
     limit: usize,
@@ -114,8 +112,7 @@ fn quantify(
     spill: &SpillDiskTracker,
 ) -> Result<Counts, String> {
     let memory = MemoryBudget::new(limit).map_err(|e| e.to_string())?;
-    let coverage =
-        BismarkCoverageConfig::calibration(CoverageTarget::Sample(SampleId::new(1)), calls_path);
+    let coverage = BismarkCoverageConfig::calibration(calls_path);
     let ends = source.end_intervals;
     let mut meth = MolecularMethylationConsumer::new(
         reference,
@@ -127,7 +124,6 @@ fn quantify(
         spill,
     )?;
     let mut groups = MoleculeConsumer::new(
-        source,
         source.molecule_grouping,
         external_sort_config(scratch.join("molecule-sort")),
         &memory,
@@ -194,15 +190,11 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let scratch = temp.path();
     let (prefix, actual, prefix_id) = crate::input::fastq_prefix(
-        request.input.source(1),
+        request.input,
         scratch,
         request.pairs,
         opened.with_indexes / 4,
     )?;
-    let source = prefix.with_sample_library(SampleLibraryAssignment::new(
-        SampleId::new(1),
-        LibraryId::new(1),
-    ));
     let n = plan.conditions.len();
     let mut at = vec![0; n];
     let mut profiles: Vec<PlacementProfile> = Vec::new();
@@ -232,9 +224,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let catalog = make_catalog(
             request.mode,
             &opened.reference,
-            &source,
-            None,
-            setting,
+            LibraryMetadata::new(prefix.is_paired(), setting),
             request.molecule_grouping,
             adapters,
         )?
@@ -252,7 +242,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let mut cache = PlacementRecords::new(dir.path());
         let mut diagnostics = PlacementDiagnostics::new(scratch, setting)?;
         let start = Instant::now();
-        run_captured_records(vec![source.clone()], ctx, opened.runtime, |record| {
+        run_captured_records(vec![prefix.clone()], ctx, opened.runtime, |record| {
             // Mapping preserves the raw FASTQ bytes, including unmapped mates.
             if j == 0 {
                 input_cycles.observe(record.as_record());
@@ -268,9 +258,9 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         for &id in members {
             at[id] = j;
             let must_compare = !neighbors[id].is_empty();
-            let source = SourceCatalogEntry {
+            let source = LibraryMetadata {
                 end_intervals: plan.conditions[id].intervals(end_3p),
-                ..catalog.sources()[0].clone()
+                ..catalog.library().clone()
             };
             counts[id] = quantify(
                 &opened.reference,

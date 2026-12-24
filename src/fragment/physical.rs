@@ -266,7 +266,7 @@ pub(super) fn infer(
 mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentEvidenceView, FragmentInterpreter};
-    use crate::input::{InputBatch, InputReader, InputSource};
+    use crate::input::{FastqInput, InputBatch, InputReader};
     use std::fs;
 
     const TEMPLATE: &[u8] = b"GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCA";
@@ -294,7 +294,7 @@ mod tests {
             fastq.push(b'\n');
             fs::write(&paths[index], fastq).unwrap();
         }
-        let source = InputSource::paired(0, &paths[0], &paths[1]);
+        let source = FastqInput::paired(&paths[0], &paths[1]);
         InputReader::new(vec![source], 65536)
             .unwrap()
             .next_batch()
@@ -564,7 +564,7 @@ mod tests {
                 format!("@r\n{bases}\n+\n{}\n", "I".repeat(bases.len())),
             )
             .unwrap();
-            let batch = InputReader::new(vec![InputSource::single(0, &path)], 65536)
+            let batch = InputReader::new(vec![FastqInput::single(&path)], 65536)
                 .unwrap()
                 .next_batch()
                 .unwrap()

@@ -110,7 +110,7 @@ pub(super) struct ProjectedRecord {
     pub(super) mate_cigar: Option<String>,
     pub(super) component_primary: bool,
     pub(super) state: MappingState,
-    pub(super) global_ordinal: u64,
+    pub(super) ordinal: u64,
     pub(super) mate_rank: u8,
     pub(super) segment_rank: u32,
     pub(super) piece_rank: u32,
@@ -144,7 +144,6 @@ impl ProjectedRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BamProjectedRecord {
     pub(super) record: ProjectedRecord,
-    pub(super) source_id: u64,
     pub(super) chemistry: ChemistryTag,
     pub(super) duplicate_state: BamDuplicateState,
     pub(super) conversion: Option<ChemistryComparison>,
@@ -186,7 +185,7 @@ impl SortRecordCodec<BamProjectedRecord> for BamProjectedRecordCodec {
         record: &BamProjectedRecord,
         output: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        output.extend(&record.record.global_ordinal.to_be_bytes())?;
+        output.extend(&record.record.ordinal.to_be_bytes())?;
         output.push(record.record.mate_rank)?;
         output.extend(&record.record.segment_rank.to_be_bytes())?;
         output.extend(&record.record.piece_rank.to_be_bytes())?;
@@ -237,12 +236,11 @@ mod tests {
                 mate_cigar: None,
                 component_primary: false,
                 state: MappingState::Unmapped,
-                global_ordinal: 7,
+                ordinal: 7,
                 mate_rank: 0,
                 segment_rank: 0,
                 piece_rank: 0,
             },
-            source_id: 1,
             chemistry,
             duplicate_state: BamDuplicateState::Unresolved,
             multi_source: false,

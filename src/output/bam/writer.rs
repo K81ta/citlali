@@ -1,6 +1,5 @@
 //! SAM projection encoding, BGZF BAM, and synchronized BAI/CSI output.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -34,7 +33,7 @@ use noodles_sam::{
 };
 
 use crate::fragment_record::MappingState;
-use crate::fragment_record::{ChemistryComparison, SourceCatalogEntry};
+use crate::fragment_record::{ChemistryComparison, LibraryMetadata};
 use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::{hex_lower, Sha256Writer};
@@ -46,7 +45,6 @@ use super::{io_error, BamIndexKind, BamOutputError, SamPlatform};
 const EQUAL_BEST_TAG: Tag = Tag::new(b'Z', b'T');
 const STATE_TAG: Tag = Tag::new(b'Z', b'C');
 const CHEMISTRY_TAG: Tag = Tag::new(b'Z', b'Y');
-const PROVENANCE_TAG: Tag = Tag::new(b'Z', b'P');
 const DUPLICATE_STATE_TAG: Tag = Tag::new(b'Z', b'D');
 const COMPONENT_TAG: Tag = Tag::new(b'Z', b'K');
 const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
@@ -58,11 +56,8 @@ const HTS_INDEX_ENTRY_RESERVATION_BYTES: usize = 256;
 // chunk. Include spare capacity and the copies noodles makes during optimization.
 pub(super) const HTS_INDEX_CROSSING_RESERVATION_BYTES: usize = 128;
 
-fn read_group_id(source: &SourceCatalogEntry) -> String {
-    source
-        .read_group
-        .clone()
-        .unwrap_or_else(|| format!("citlali-source-{}", source.source_id))
+fn read_group_id(library: &LibraryMetadata) -> &str {
+    library.read_group.as_deref().unwrap_or("citlali")
 }
 
 pub(super) fn hts_base_bytes(
@@ -115,7 +110,7 @@ pub(super) struct BamWriter {
     reference_sequence_count: usize,
     records: u64,
     mapped_records: u64,
-    read_groups: BTreeMap<u64, String>,
+    read_group: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,13 +212,13 @@ impl BamWriter {
     pub(super) fn create(
         path: &Path,
         reference: &CanonicalReference,
-        sources: &[SourceCatalogEntry],
+        library: &LibraryMetadata,
         compression_level: u32,
         worker_count: usize,
         index_kind: BamIndexKind,
         platform: Option<SamPlatform>,
     ) -> Result<Self, BamOutputError> {
-        let header = build_sam_header(reference, sources, platform)?;
+        let header = build_sam_header(reference, library, platform)?;
         if compression_level > 9 {
             return Err(BamOutputError::Configuration(
                 "compression_level must be in 0..=9".to_owned(),
@@ -250,10 +245,7 @@ impl BamWriter {
             reference_sequence_count: reference.contigs().len(),
             records: 0,
             mapped_records: 0,
-            read_groups: sources
-                .iter()
-                .map(|source| (source.source_id, read_group_id(source)))
-                .collect(),
+            read_group: read_group_id(library).to_owned(),
         })
     }
 
@@ -263,7 +255,7 @@ impl BamWriter {
     ) -> Result<(), BamOutputError> {
         let start = self.writer.get_ref().position();
         let alignment_context = index_alignment_context(&projected.record)?;
-        let read_group = &self.read_groups[&projected.source_id];
+        let read_group = &self.read_group;
         let sam_record = projected_to_sam_record(projected, read_group)?;
         self.writer
             .write_alignment_record(&self.header, &sam_record)
@@ -313,7 +305,7 @@ impl BamWriter {
 
 fn build_sam_header(
     reference: &CanonicalReference,
-    sources: &[SourceCatalogEntry],
+    library: &LibraryMetadata,
     platform: Option<SamPlatform>,
 ) -> Result<sam::Header, BamOutputError> {
     let mut text = String::from("@HD\tVN:1.6\tSO:coordinate\n");
@@ -328,28 +320,26 @@ fn build_sam_header(
         )
         .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
     }
-    for source in sources {
-        let read_group = read_group_id(source);
-        validate_header_field(&read_group)?;
-        write!(&mut text, "@RG\tID:{read_group}")
-            .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
-        for (tag, label) in [
-            ("SM", source.sample_label.as_deref()),
-            ("LB", source.library_label.as_deref()),
-        ] {
-            if let Some(label) = label {
-                validate_header_field(label)?;
-                write!(&mut text, "\t{tag}:{label}").map_err(|_| {
-                    BamOutputError::Projection("SAM header formatting failed".to_owned())
-                })?;
-            }
+    let read_group = read_group_id(library);
+    validate_header_field(read_group)?;
+    write!(&mut text, "@RG\tID:{read_group}")
+        .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
+    for (tag, label) in [
+        ("SM", library.sample_label.as_deref()),
+        ("LB", library.library_label.as_deref()),
+    ] {
+        if let Some(label) = label {
+            validate_header_field(label)?;
+            write!(&mut text, "\t{tag}:{label}").map_err(|_| {
+                BamOutputError::Projection("SAM header formatting failed".to_owned())
+            })?;
         }
-        if let Some(platform) = platform {
-            text.push_str("\tPL:");
-            text.push_str(platform.0);
-        }
-        text.push('\n');
     }
+    if let Some(platform) = platform {
+        text.push_str("\tPL:");
+        text.push_str(platform.0);
+    }
+    text.push('\n');
     writeln!(
         &mut text,
         "@PG\tID:CITLALI\tPN:CITLALI\tVN:{}\tCL:{}",
@@ -491,10 +481,6 @@ fn projected_data(
     fields.push((STATE_TAG, SamValue::from(mapping_state)));
     fields.push((CHEMISTRY_TAG, SamValue::from(projected.chemistry.tag())));
     fields.push((
-        PROVENANCE_TAG,
-        SamValue::from(format!("source={}", projected.source_id)),
-    ));
-    fields.push((
         DUPLICATE_STATE_TAG,
         SamValue::from(projected.duplicate_state.tag()),
     ));
@@ -563,7 +549,6 @@ mod tests {
 
     #[test]
     fn multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries() {
-        use crate::fragment_record::EvidenceRole;
         use crate::output::bam::sort_record::{BamDuplicateState, ChemistryTag};
         use crate::reference::CanonicalReference;
 
@@ -576,25 +561,22 @@ mod tests {
         crate::reference::test_support::prepare_reference_base(&fasta, &ref_dir).unwrap();
         let reference = CanonicalReference::open(&ref_dir).unwrap();
 
-        let sources = vec![SourceCatalogEntry {
-            source_id: 1,
-            sample_id: 1,
+        let library = LibraryMetadata {
             sample_label: Some("sample1".to_owned()),
-            library_id: 1,
+
             library_label: Some("lib1".to_owned()),
             read_group: Some("rg1".to_owned()),
-            roles: vec![EvidenceRole::R1],
+            paired: false,
             end_intervals: Default::default(),
             molecule_grouping: Default::default(),
             adapter_candidates: Vec::new(),
-        }];
+        };
 
         let high_pos: i32 = (1 << 29) + 100;
         let make_records = || -> Vec<BamProjectedRecord> {
             // Write 2,500 records so the BGZF stream spans multiple 64 KiB blocks.
             (0..2500_i32)
                 .map(|i| BamProjectedRecord {
-                    source_id: 1,
                     chemistry: ChemistryTag::default(),
                     conversion: None,
                     duplicate_state: BamDuplicateState::Singleton,
@@ -621,7 +603,7 @@ mod tests {
                         mate_cigar: None,
                         component_primary: false,
                         segment_rank: 0,
-                        global_ordinal: i as u64,
+                        ordinal: i as u64,
                         mate_rank: 0,
                         piece_rank: 0,
                         state: MappingState::Mapped,
@@ -639,7 +621,7 @@ mod tests {
             let bam_path = tmp.path().join(format!("w{workers}.bam"));
             let csi_path = tmp.path().join(format!("w{workers}.bam.csi"));
             let mut writer =
-                BamWriter::create(&bam_path, &reference, &sources, 6, workers, kind, None).unwrap();
+                BamWriter::create(&bam_path, &reference, &library, 6, workers, kind, None).unwrap();
             for rec in make_records() {
                 writer.write_record(rec).unwrap();
             }

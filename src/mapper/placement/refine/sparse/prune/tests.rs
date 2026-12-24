@@ -1,6 +1,6 @@
 use super::*;
 use crate::fragment::{AdapterProfile, FragmentInterpreter};
-use crate::input::{InputReader, InputSource};
+use crate::input::{FastqInput, InputReader};
 use crate::mapper::mapq::{margin_phred, negligible};
 use crate::mapper::policy::ProductionMappingPolicy;
 use std::cell::Cell;
@@ -242,8 +242,8 @@ fn each_case(
             })
             .collect();
         let source = match paths.as_slice() {
-            [r1] => InputSource::single(1, r1),
-            [r1, r2] => InputSource::paired(1, r1, r2),
+            [r1] => FastqInput::single(r1),
+            [r1, r2] => FastqInput::paired(r1, r2),
             _ => unreachable!(),
         };
         let mut reader = InputReader::new(vec![source], 4096).unwrap();

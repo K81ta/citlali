@@ -10,10 +10,8 @@ use std::thread;
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 
 use super::{DownstreamConsumers, PreparedRecord, Preparer};
-use crate::fragment_record::artifact::{
-    add_input_identity, ArtifactMetadata, ArtifactReader, MappingTally, StoredBlock,
-};
-use crate::fragment_record::MoleculeGroupingPolicy;
+use crate::fragment_record::artifact::{ArtifactMetadata, ArtifactReader, StoredBlock};
+use crate::fragment_record::{MappingSummary, MoleculeGroupingPolicy};
 use crate::methylation::aggregation::EvidenceBuilder;
 use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget};
 
@@ -35,9 +33,7 @@ struct Context<'a> {
 
 struct PreparedBlock<'a> {
     records: Vec<PreparedRecord>,
-    tally: MappingTally,
-    /// For the digest of the input, which only the caller can continue.
-    input: Vec<u8>,
+    tally: MappingSummary,
     meth: Option<EvidenceBuilder<'a>>,
     _credit: MemoryAccount,
 }
@@ -56,28 +52,25 @@ impl<'a> Context<'a> {
 
     fn prepare(&self, block: &StoredBlock) -> Result<PreparedBlock<'a>, String> {
         let mut credit = MemoryAccount::new(&self.memory, 0);
-        let mut tally = MappingTally::new();
+        let mut tally = MappingSummary::default();
         let mut meth = self.meth.as_ref().map(|meth| meth.fork(&self.memory));
         let mut decoded = block.decode(&self.memory)?;
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
-        let mut input = Vec::new();
         while let Some((record, _scratch)) = decoded.next(&self.metadata, &self.memory)? {
             let key = tally
-                .count(&record, &self.metadata.catalog)
+                .push(&record, &self.metadata.catalog)
                 .map_err(|error| error.to_string())?;
-            add_input_identity(&record, |bytes| input.extend_from_slice(bytes));
             let key = self.rekey.map_or(key, |policy| record.molecule_key(policy));
             let prepared = self.preparer.prepare(&record, key, meth.as_mut())?;
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
             credit
-                .ensure(rows_bytes + vec_bytes(&records) + vec_bytes(&input))
+                .ensure(rows_bytes + vec_bytes(&records))
                 .map_err(|error| error.to_string())?;
         }
         Ok(PreparedBlock {
             records,
             tally,
-            input,
             meth,
             _credit: credit,
         })
@@ -166,7 +159,7 @@ pub(super) fn blocks(
                 }
                 continue;
             };
-            reader.tally_block(prepared.tally, &prepared.input)?;
+            reader.tally_block(prepared.tally)?;
             if let (Some(meth), Some(counts)) = (&mut downstream.meth, prepared.meth) {
                 meth.builder().join(counts)?;
             }

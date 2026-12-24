@@ -11,7 +11,6 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `citlali_version` | CITLALI software version that mapped the fragments |
 | `methylation_directionality` | Original WGBS library setting (`directional`, `non-directional`, or `pbat`), or null for DNA |
 | `reference_identity` | Canonical reference identity |
-| `logical_input_identity` | Semantic FASTQ input-content identity |
 | `artifact_integrity` | Completed artifact digest, or null for a run with `--no-fragments` |
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
@@ -22,9 +21,9 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
 | `adapter_candidates` | Adapter sequences considered for each input read role |
 | `single_end` | True for single-end input; omitted for paired-end libraries. R2 lengths in the fixed-width end arrays are zero for single-end input. |
-| `sample_library` | `sample_id` and `library_id` from the run catalog, plus `sample_label` and `library_label` when supplied |
+| `sample_library` | Sample and library names (`sample_label` and `library_label`) when supplied |
 
-The IDs identify the sample and library within the run. Both reports include the labels supplied by `--sample` and `--library` verbatim as text. Leave those options unset if the reports will be shared without those labels. Unset labels are null in JSON.
+Both reports include the labels supplied by `--sample` and `--library` verbatim as text. Leave those options unset if the reports will be shared without those labels. Unset labels are null in JSON.
 
 ### `counts.physical`
 
@@ -115,7 +114,7 @@ With `policy: coordinate`, `eligible_fragments` counts fragments with complete k
 
 ### `methylation_settings`
 
-`coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero, and `end_3p` tells where `ignore_3p` starts. `trim_3p` always keeps the start in `mapping_summary.end_intervals`. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
+`end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero, and `end_3p` tells where `ignore_3p` starts. `trim_3p` always keeps the start in `mapping_summary.end_intervals`. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
 
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
 

@@ -107,12 +107,7 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
 
     use BaseEvent::{Deletion, Exact, Insertion, OtherSubstitution};
     let record = FragmentRecord {
-        fragment_id: serde_json::from_value(serde_json::json!({
-            "source_id": 1,
-            "source_ordinal": 0,
-        }))
-        .unwrap(),
-        global_ordinal: 0,
+        ordinal: 0,
         qname: b"junction".to_vec(),
         r1: read(sequence.clone(), b'I'),
         r2: Some(read(oriented_sequence(&sequence, true).unwrap(), b'J')),
