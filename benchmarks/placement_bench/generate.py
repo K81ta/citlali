@@ -51,11 +51,15 @@ PANELS = {
     'paralog_mu': ('directional', 100, True),
     'indels_and_splits': ('directional', 100, True),
     'false_controls': ('directional', 100, True),
+    'false_overlap_short': ('dna', 100, True),
     'pbat': ('pbat', 100, True),
     'non_directional': ('non-directional', 100, True),
     'single_end': ('directional', 100, False),
     'dna': ('dna', 100, True),
 }
+
+# This control needs an eligible direct repeat, which some mined references lack.
+DEFAULT_PANELS = [panel for panel in PANELS if panel != 'false_overlap_short']
 
 
 def substitute(rng, base):
@@ -594,6 +598,28 @@ class Panel:
                 source = self.source(source.contig, source.start, source.end, source.reverse, variants)
                 yield self.molecule([source]), 'false_split', {'note': f'clustered_{len(variants)}'}
 
+    def false_overlap_short(self):
+        """A long fragment with matching outer ends looks shorter than either read."""
+        n = self.read_length
+        repeats = []
+        for contig, first, distance, size in self.regions['direct']:
+            # Use the same slice of each copy for the two outer ends. There
+            # must be no real overlap and at least six bases of apparent tail.
+            first_offset = max(0, 50 - first)
+            size = min(size, self.fasta.contigs[contig] - 50 - first - distance)
+            low = max(12, 2 * n - distance)
+            high = min(size - first_offset, n - 6)
+            if low <= high:
+                repeats.append((contig, first, distance, size, first_offset, low, high))
+        if not repeats:
+            raise ValueError('false_overlap_short needs direct repeats spanning at least two read lengths')
+        while True:
+            contig, first, distance, size, first_offset, low, high = self.rng.choice(repeats)
+            overlap = self.rng.randint(low, high)
+            start = first + self.rng.randint(first_offset, size - overlap)
+            source = self.source(contig, start, start + distance + overlap, self.rng.random() < 0.5, False)
+            yield self.molecule([source]), 'false_overlap_short', {'note': f'outer_homology_{overlap}'}
+
     def pbat(self):
         rng = self.rng
         while True:
@@ -695,7 +721,7 @@ def main():
     parser.add_argument('paths', nargs='+', type=Path)
     parser.add_argument('--make-small-ref', action='store_true')
     parser.add_argument('--mine-regions', action='store_true')
-    parser.add_argument('--panels', nargs='+', choices=PANELS, default=list(PANELS))
+    parser.add_argument('--panels', nargs='+', choices=PANELS, default=DEFAULT_PANELS)
     parser.add_argument('--split', choices=REGIMES, default='dev')
     parser.add_argument('--pairs', type=int, default=2000)
     parser.add_argument('--seed', type=int, default=1)
