@@ -57,11 +57,11 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 ## Duplicate marking
 
-DNA and WGBS fragments are duplicates when they have the same template 5′ ends, orientations and, for WGBS, conversion strand. MAPQ plays no role. If a fragment has several best placements, the ends must agree in all of them.
+Duplicate marking uses the mapped template 5′ ends and orientations, and the conversion strand for WGBS. Paired-end input requires both reads’ 5′ ends. Single-end input uses only the read’s own 5′ end, even if an adapter reveals the fragment length. MAPQ plays no role. If a fragment has several best placements, the required ends must agree in all of them.
 
 One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
-If the identity of a fragment is incomplete, for example because one end is unknown, its duplicate status is unresolved and the flag is not set. Different molecules with the same ends and junctions cannot be told apart and are grouped together.
+If the identity of a fragment is incomplete, for example because one mate’s required 5′ end is unresolved, the duplicate flag is not set and `ZD` is `unresolved`. A fragment with a complete key and no matching copy has `ZD:Z:singleton`. Different molecules with matching keys cannot be told apart and are grouped together.
 
 For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
 

@@ -83,7 +83,7 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 **CpG numbers are not base-pair coordinates.** They start at 1 and count the CpGs of the whole reference, in contig order and forward coordinate order. The index uses the number of the first CpG, as in wgbstools.
 
 - Each molecule contributes once. Evidence from both mates is combined.
-- A pattern must come from one genomic source on one contig. Split fragments and fragments with only one known end can count in the site files, but they are not in the PAT file.
+- A pattern can come from a single-end or paired-end fragment mapped to one genomic source on one contig. Split fragments and paired-end fragments counted from only one resolved 5′ end can contribute to site files, but not to PAT.
 - Calls on the two strands of a CpG share one symbol. If they disagree, the symbol is `.`.
 - A pattern runs from the first to the last confidently placed CpG of the fragment. Excluded ends and unobserved CpGs in between are dots.
 - A fragment without any call has no pattern.
@@ -177,7 +177,7 @@ A base counts only when its position in the reference is certain enough. Normall
 
 **Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. A competitor is close when its margin is below 20, or below 30 after a [limited search](placement.md#limits-of-the-search). All close competitors must share the interval. The source must have enough aligned, seed-supported positions and no unresolved competitor.
 
-**Tied placements.** Fragments with equally good placements have MAPQ 0 in the BAM. With coordinate grouping, one source of such a fragment can still count when exactly one fragment end is known and all of these hold:
+**Tied placements.** Fragments with equally good placements have MAPQ 0 in the BAM. With coordinate grouping, one source of a tied pair can still count when exactly one 5′ end is known and all of these hold:
 
 - The source has the same span, strand, chemistry and read bases in every best placement.
 - Its quality against competitors that change this source reaches 20.
@@ -197,7 +197,7 @@ The BAM alignment, its MAPQ and the other bases of the source stay the same. If 
 
 ### Fragments with one known end
 
-A fragment with exactly one resolved end can add evidence, even when it is split over several genomic sources. Its duplicate status in the BAM stays unresolved.
+For paired-end input, a fragment with one resolved and one unresolved 5′ end can add evidence, even when it is split over several genomic sources. Its duplicate status in the BAM stays unresolved.
 
 - If a complete group shares the known end, the fragment is not used.
 - Otherwise, fragments that share the known end are compared as possible copies. Only positions shared by all of them can count, and the highest-ranked copy supplies the bases.
