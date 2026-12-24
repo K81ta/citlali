@@ -22,7 +22,9 @@ use crate::runtime::memory::{
 };
 use crate::search::SearchIndex;
 
+mod preparation;
 mod worker;
+pub(crate) use preparation::{ChunkPreparation, OrderedSink};
 use worker::{DiscoveryAdmission, MappedFragmentWork, MappingWorkers};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
@@ -105,6 +107,22 @@ pub(crate) fn run_captured_records(
     config: RuntimeConfig,
     mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<RuntimeStats, RuntimeError> {
+    run_ordered(
+        sources,
+        context,
+        config,
+        &preparation::KeepRecords,
+        &mut sink,
+    )
+}
+
+pub(crate) fn run_ordered<P: ChunkPreparation>(
+    sources: Vec<FastqInput>,
+    context: MapperRunContext<'_>,
+    config: RuntimeConfig,
+    preparation: &P,
+    sink: &mut impl OrderedSink<P::Chunk>,
+) -> Result<RuntimeStats, RuntimeError> {
     validate_run_context(context)?;
     let active_workers = active_workers(config)?;
     let window = if active_workers == 1 {
@@ -117,8 +135,10 @@ pub(crate) fn run_captured_records(
     // Account for bounded scheduler storage as well as record allocations.
     // Threads and their stacks are budgeted in production::runtime_config.
     let progress = SCHEDULER_PROGRESS_RESERVE_BYTES
-        .checked_add(window.saturating_mul(size_of::<ChunkMessage>() + 4 * size_of::<usize>()))
-        .and_then(|n| n.checked_add(btree_bytes::<u64, ChunkResult>(window)))
+        .checked_add(
+            window.saturating_mul(size_of::<ChunkMessage<P::Chunk>>() + 4 * size_of::<usize>()),
+        )
+        .and_then(|n| n.checked_add(btree_bytes::<u64, ChunkResult<P::Chunk>>(window)))
         .filter(|&bytes| bytes < config.memory_budget_bytes)
         .ok_or_else(|| {
             RuntimeError::Configuration(
@@ -148,7 +168,7 @@ pub(crate) fn run_captured_records(
             let (batch, error, _) = reader.next_mapping_batch(BatchMode::Serial);
             let mut scratch = FinalizerScratch::in_dir(context.scratch_dir);
             map_chunk(&workers, &batch, &mut scratch, |mapped| {
-                deliver(mapped, &mut sink)
+                sink.one(mapped.record).map_err(RuntimeError::Sink)
             })?;
             if let Some(error) = error {
                 return Err(error.into());
@@ -174,7 +194,8 @@ pub(crate) fn run_captured_records(
             &workers,
             active_workers,
             window,
-            &mut sink,
+            preparation,
+            &mut |chunk| sink.chunk(chunk).map_err(RuntimeError::Sink),
         )?;
     }
     let memory = memory.snapshot();
@@ -229,18 +250,6 @@ fn map_chunk(
         emit(mapped)?;
     }
     Ok(())
-}
-
-fn deliver(
-    mapped: MappedFragmentWork,
-    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
-) -> Result<(), RuntimeError> {
-    // Hold the record credit until the consumer has finished with it.
-    let MappedFragmentWork {
-        record,
-        record_memory: _credit,
-    } = mapped;
-    sink(record).map_err(RuntimeError::Sink)
 }
 
 /// The reader assigns consecutive chunk numbers. An issued chunk occupies its
@@ -329,57 +338,22 @@ impl ChunkReader {
     }
 }
 
-struct ChunkResult {
-    records: Vec<MappedFragmentWork>,
+struct ChunkResult<T> {
+    output: Option<T>,
     error: Option<RuntimeError>,
-    _storage: MemoryAccount,
 }
 
-impl ChunkResult {
-    fn new(workers: &MappingWorkers<'_>) -> Self {
-        Self {
-            records: Vec::new(),
-            error: None,
-            _storage: MemoryAccount::new(workers.memory, workers.progress_reserve_bytes),
-        }
-    }
-
-    fn push(&mut self, record: MappedFragmentWork) -> Result<(), RuntimeError> {
-        if self.records.len() == self.records.capacity() {
-            let next = self.records.capacity().max(1).saturating_mul(2);
-            self._storage
-                .ensure(next.saturating_mul(size_of::<MappedFragmentWork>()))?;
-            self.records
-                .try_reserve_exact(next - self.records.len())
-                .map_err(|error| {
-                    RuntimeError::Mapper(format!("cannot allocate mapping chunk: {error}"))
-                })?;
-        }
-        self.records.push(record);
-        Ok(())
-    }
-
-    fn deliver(
-        self,
-        sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
-    ) -> Result<(), RuntimeError> {
-        for record in self.records {
-            deliver(record, sink)?;
-        }
-        self.error.map_or(Ok(()), Err)
-    }
-}
-
-enum ChunkMessage {
-    Mapped(u64, ChunkResult),
+enum ChunkMessage<T> {
+    Mapped(u64, ChunkResult<T>),
     Panic,
 }
 
-fn map_chunks(
+fn map_chunks<P: ChunkPreparation>(
     reader: &Mutex<ChunkReader>,
     workers: &MappingWorkers<'_>,
     window: &ChunkWindow,
-    results: &channel::Sender<ChunkMessage>,
+    results: &channel::Sender<ChunkMessage<P::Chunk>>,
+    preparation: &P,
 ) {
     loop {
         let next = reader
@@ -389,16 +363,30 @@ fn map_chunks(
         let Some((index, batch, parse_error)) = next else {
             break;
         };
-        let mut result = ChunkResult::new(workers);
-        {
-            // A worker waiting to read its next chunk must not keep mapper
-            // scratch live. In particular, draining to process a jumbo chunk
-            // exclusively must free more than just the input and output rows.
-            let mut scratch = FinalizerScratch::in_dir(workers.context.scratch_dir);
-            result.error = map_chunk(workers, &batch, &mut scratch, |record| result.push(record))
-                .err()
-                .or_else(|| parse_error.map(RuntimeError::from));
-        }
+        // Drop mapper scratch before this worker asks for the next chunk.
+        let mut scratch = FinalizerScratch::in_dir(workers.context.scratch_dir);
+        let mut output = None;
+        let error = map_chunk(workers, &batch, &mut scratch, |mapped| {
+            if output.is_none() {
+                let credit = MemoryAccount::new(workers.memory, workers.progress_reserve_bytes);
+                output = Some(preparation.start(
+                    mapped.record.as_record().ordinal,
+                    batch.len(),
+                    credit,
+                )?);
+            }
+            let chunk = output.as_mut().expect("chunk initialized");
+            preparation
+                .add(chunk, mapped.record, mapped.record_memory)
+                .inspect_err(|_| {
+                    // An incompletely prepared record must not reach the writer.
+                    output = None;
+                })
+        })
+        .err()
+        .or_else(|| parse_error.map(RuntimeError::from));
+        drop(scratch);
+        let result = ChunkResult { output, error };
         drop(batch);
         let terminal = result.error.is_some();
         if results.send(ChunkMessage::Mapped(index, result)).is_err() || terminal {
@@ -419,12 +407,13 @@ impl Drop for StopWorkers<'_, '_> {
     }
 }
 
-fn run_parallel(
+fn run_parallel<P: ChunkPreparation>(
     reader: ChunkReader,
     workers: &MappingWorkers<'_>,
     worker_count: usize,
     window: usize,
-    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+    preparation: &P,
+    sink: &mut impl FnMut(P::Chunk) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
     let reader = Mutex::new(reader);
     let window = ChunkWindow::new(window);
@@ -446,7 +435,7 @@ fn run_parallel(
                 .stack_size(THREAD_STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        map_chunks(reader, workers, window, &sender)
+                        map_chunks(reader, workers, window, &sender, preparation)
                     }))
                     .is_err()
                     {
@@ -471,10 +460,10 @@ fn run_parallel(
     })
 }
 
-fn receive_chunks(
-    results: &channel::Receiver<ChunkMessage>,
+fn receive_chunks<T>(
+    results: &channel::Receiver<ChunkMessage<T>>,
     window: &ChunkWindow,
-    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+    sink: &mut impl FnMut(T) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
     let mut pending = BTreeMap::new();
     let mut next = 0;
@@ -487,7 +476,12 @@ fn receive_chunks(
             continue;
         }
         loop {
-            chunk.deliver(sink)?;
+            if let Some(out) = chunk.output {
+                sink(out)?;
+            }
+            if let Some(error) = chunk.error {
+                return Err(error);
+            }
             next += 1;
             window.delivered(next);
             let Some(waiting) = pending.remove(&next) else {
@@ -1338,30 +1332,19 @@ mod tests {
 
     #[test]
     fn delayed_head_holds_the_window_until_ordered_delivery() {
-        let (template, _) = Pairs::new(b"CCAACACCAACCCC")
-            .run(b"AACACC", b"GGTGTT", 16 << 20)
-            .unwrap();
         let memory = super::MemoryBudget::new(4).unwrap();
         let window = super::ChunkWindow::new(4);
         let (result_tx, result_rx) = super::channel::unbounded();
         // The head cannot finish until all three later results are waiting.
         for ordinal in [3, 1, 2, 0] {
-            let mut record = template.clone();
-            record.ordinal = ordinal;
             let mut credit = super::MemoryAccount::new(&memory, 0);
             credit.ensure(1).unwrap();
             result_tx
                 .send(super::ChunkMessage::Mapped(
                     ordinal,
                     super::ChunkResult {
-                        records: vec![super::MappedFragmentWork {
-                            record: crate::fragment_record::CapturedFragmentRecord::from_mapper(
-                                record,
-                            ),
-                            record_memory: credit,
-                        }],
+                        output: Some((ordinal, credit)),
                         error: None,
-                        _storage: super::MemoryAccount::new(&memory, 0),
                     },
                 ))
                 .ok()
@@ -1369,10 +1352,10 @@ mod tests {
         }
         drop(result_tx);
         let mut observed = Vec::new();
-        super::receive_chunks(&result_rx, &window, &mut |record| {
+        super::receive_chunks(&result_rx, &window, &mut |(ordinal, _credit)| {
             assert_eq!(*window.delivered.lock().unwrap(), observed.len() as u64);
             assert_eq!(memory.snapshot().current_bytes, 4 - observed.len());
-            observed.push(record.as_record().ordinal);
+            observed.push(ordinal);
             Ok(())
         })
         .unwrap();

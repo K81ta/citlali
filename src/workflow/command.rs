@@ -13,7 +13,7 @@ use crate::fragment_record::{
 use crate::input::{FastqInput, ReadRole};
 use crate::mapper::policy::ProductionMappingPolicy;
 use crate::mapper::production::runtime_config;
-use crate::mapper::runtime::{run_captured_records, MapperRunContext};
+use crate::mapper::runtime::MapperRunContext;
 use crate::output::bam::BamOptions;
 use crate::reference::CanonicalReference;
 use crate::runtime::budget::{resolve_memory_budget, MemoryPlan};
@@ -367,7 +367,7 @@ fn execute_run_inner(
                         reference,
                         index: &indexes,
                     };
-                    run_captured_records(vec![source], context, runtime, sink)
+                    sink.map(vec![source], context, runtime)
                         .map_err(|error| error.to_string())
                 },
             )
@@ -548,6 +548,74 @@ pub fn execute_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_preparation_error_discards_the_staged_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("ref.fa"), ">chr1\nACGTTGCAACGTACGTTGCAACGT\n").unwrap();
+        std::fs::write(at("input.fq"), "@single\nACGTTGCA\n+\nIIIIIIII\n").unwrap();
+        crate::reference::prepare_reference(&at("ref.fa"), &at("ref")).unwrap();
+        let budget = resolve_memory_budget(Some(256 << 20)).unwrap();
+        let mode = AnalysisMode::Dna;
+        let mapping = open_mapping(&at("ref"), mode, Some(2), budget.budget_bytes, 1000).unwrap();
+        // Exercise the real preparation failure before any frame can be published.
+        // A normal CLI request derives these two layouts from the same input.
+        let catalog = RunSemanticCatalog::new(
+            mapping.reference.reference_id(),
+            mode,
+            LibraryMetadata::new(true, Default::default()),
+        )
+        .unwrap();
+        let error = publish(
+            &at("out"),
+            None,
+            budget,
+            mapping.without_indexes,
+            mapping.threads,
+            OutputRequest::default(),
+            true,
+            |config, tracker, complete| {
+                crate::workflow::run(
+                    &mapping.reference,
+                    &catalog,
+                    config,
+                    (BamOptions::default(), Outputs::default()),
+                    tracker,
+                    mapping.streaming_bytes,
+                    complete,
+                    |sink| {
+                        sink.map(
+                            vec![FastqInput::single(at("input.fq"))],
+                            MapperRunContext {
+                                scratch_dir: &config.temp_root,
+                                interpreter: FragmentInterpreter::new(Default::default()),
+                                mode,
+                                reference: &mapping.reference,
+                                index: &mapping.indexes,
+                            },
+                            mapping.runtime,
+                        )
+                        .map_err(|error| error.to_string())
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("record layout differs from the library layout"),
+            "{error}"
+        );
+        assert!(!at("out").exists());
+        assert!(!at("out.recovered.citlali-fragments").exists());
+        assert!(dir.path().read_dir().unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".citlali-")
+        }));
+    }
 
     #[test]
     fn failed_recovery_preserves_the_original_error_without_an_export_hint() {

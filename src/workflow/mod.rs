@@ -10,13 +10,14 @@ use contigs::ContigTally;
 
 mod contigs;
 mod parallel_export;
+mod prepared_run;
 
 use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
 };
 use crate::fragment_record::{
-    AnalysisMode, CapturedFragmentRecord, FragmentRecord, MappingSummary, MoleculeGroupingPolicy,
-    MoleculeKeyDerivability, RunSemanticCatalog,
+    AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+    RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{
@@ -494,39 +495,33 @@ fn run(
     spill_tracker: &SpillDiskTracker,
     streaming_bytes: usize,
     archive_complete: &mut bool,
-    map: impl FnOnce(
-        &mut dyn FnMut(CapturedFragmentRecord) -> Result<(), String>,
-    ) -> Result<RuntimeStats, String>,
+    map: impl FnOnce(&mut prepared_run::RunOutput<'_>) -> Result<RuntimeStats, String>,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
     let memory = MemoryBudget::new(streaming_bytes).map_err(|error| error.to_string())?;
     let path = config.save_fragments.then(|| archive_path(&config.root));
-    let mut downstream =
-        make_consumers(reference, catalog, config, output, &memory, spill_tracker)?;
-    // Both routes stream records directly to consumers. When an archive is
-    // requested, its writer tallies the mapping statistics.
-    let (mapping, stats) = if let Some(path) = &path {
-        let metadata = ArtifactMetadata::new(catalog, reference, &memory)?;
-        let mut writer = ArtifactWriter::create(path, &metadata, 1024 * 1024, &memory)?;
-        drop(metadata);
-        let stats = map(&mut |record| {
-            let derivability = writer.push_captured(&record)?;
-            downstream.push(record.as_record(), derivability)
-        })?;
+    let downstream = make_consumers(reference, catalog, config, output, &memory, spill_tracker)?;
+    let archive = path
+        .as_ref()
+        .map(|path| {
+            let metadata = ArtifactMetadata::new(catalog, reference, &memory)?;
+            ArtifactWriter::create(path, &metadata, 1024 * 1024, &memory)
+        })
+        .transpose()?;
+    let mut run = prepared_run::RunOutput {
+        downstream,
+        archive,
+        tally: MappingSummary::default(),
+        catalog,
+    };
+    let stats = map(&mut run)?;
+    let mapping = if let Some(writer) = run.archive {
         let summary = writer.complete()?;
         // The trailer and file sync succeeded; later failures may retain it.
         *archive_complete = true;
-        (MappingReport::from_artifact(catalog, summary), stats)
+        MappingReport::from_artifact(catalog, summary)
     } else {
-        let mut tally = MappingSummary::default();
-        let stats = map(&mut |record| {
-            let record = record.as_record();
-            let derivability = tally
-                .push(record, catalog)
-                .map_err(|error| error.to_string())?;
-            downstream.push(record, derivability)
-        })?;
-        (MappingReport::new(catalog, tally, None), stats)
+        MappingReport::new(catalog, run.tally, None)
     };
     // The mapping job owned the search indexes and joined its workers.
     memory.grow_to(config.memory_bytes);
@@ -534,7 +529,7 @@ fn run(
         Some(&stats),
         path,
         mapping,
-        downstream,
+        run.downstream,
         &memory,
         spill_tracker,
         config.output_threads,

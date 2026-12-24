@@ -779,7 +779,9 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .as_ref()
             .map(|_| CallRecords::new(external_sort, memory, spill_tracker))
             .transpose()?;
-        let mbias = coverage.mbias_report.then(|| MbiasAccumulator::new(memory));
+        let mbias = coverage
+            .mbias_report
+            .then(|| MbiasAccumulator::new(memory, 0));
         let length_cpg_credit = coverage
             .fragment_length_methylation_path
             .as_ref()
@@ -822,6 +824,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.builder.settings
     }
 
+    pub(crate) fn fork_builder(&self) -> EvidenceBuilder<'a> {
+        self.builder.fork(self.memory)
+    }
+
     pub(crate) fn builder(&mut self) -> &mut EvidenceBuilder<'a> {
         &mut self.builder
     }
@@ -830,10 +836,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
 impl EvidenceBuilder<'_> {
     /// A builder with the same settings and its own counts, charged to `memory`.
     pub(crate) fn fork(&self, memory: &MemoryBudget) -> Self {
+        self.fork_with_reserve(memory, 0)
+    }
+
+    pub(crate) fn fork_with_reserve(&self, memory: &MemoryBudget, reserve: usize) -> Self {
         let mbias = self.mbias.as_ref();
         Self {
             metrics: MolecularMethylationMetrics::default(),
-            mbias: mbias.map(|_| MbiasAccumulator::new(memory)),
+            mbias: mbias.map(|_| MbiasAccumulator::new(memory, reserve)),
             ..*self
         }
     }
@@ -1762,7 +1772,7 @@ mod tests {
         let mut weights = Vec::new();
         let mut candidates = BTreeMap::<_, SupportCandidates>::new();
         let memory = MemoryBudget::new(1 << 20).unwrap();
-        let mut report = MbiasAccumulator::new(&memory);
+        let mut report = MbiasAccumulator::new(&memory, 0);
         // Unsorted input, two tiles, a no-call and a called but unresolved context.
         for (start, offset, orientation, context, direction, role, raw_offset, quality) in [
             (TILE_SIZE, 1, Reverse, Chh, U, R2, 70_000, 40),

@@ -22,10 +22,10 @@ pub(super) struct MbiasAccumulator {
 }
 
 impl MbiasAccumulator {
-    pub(super) fn new(memory: &MemoryBudget) -> Self {
+    pub(super) fn new(memory: &MemoryBudget, reserve: usize) -> Self {
         Self {
             data: MbiasData::default(),
-            memory: MemoryAccount::new(memory, 0),
+            memory: MemoryAccount::new(memory, reserve),
         }
     }
 
