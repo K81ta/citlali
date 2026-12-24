@@ -1058,9 +1058,13 @@ fn copied_primers_cannot_establish_a_genomic_insert() {
     let second = [reverse_complement(template).as_slice(), adapter].concat();
     write_pair(paths, [&first, &second]);
     // The adapters establish the same physical length in both runs.
-    // Only the first interpretation leaves a stretch beyond the primers.
-    for (lengths, expected_mapped) in [("4,5", true), ("9,16", false)] {
-        let output = dir.path().join(lengths);
+    // Without both copies of both primers, the last case has no base left.
+    for (name, lengths, three, expected_mapped) in [
+        ("short", "4,5", "5,4", true),
+        ("5p-only", "9,16", "0", true),
+        ("both-copies", "9,16", "16,9", false),
+    ] {
+        let output = dir.path().join(name);
         cli::assert_success(&run_read(
             "meth",
             &reference,
@@ -1071,6 +1075,10 @@ fn copied_primers_cannot_establish_a_genomic_insert() {
                 "pbat",
                 "--trim",
                 lengths,
+                "--trim-3p",
+                three,
+                "--end-3p",
+                "fragment",
                 "--adapter1",
                 "AGATCGGAAGAGC",
                 "--adapter2",
@@ -1084,7 +1092,7 @@ fn copied_primers_cannot_establish_a_genomic_insert() {
         let records: Vec<_> = bam.records().map(Result::unwrap).collect();
         assert_eq!(records.len(), 2);
         for record in records {
-            assert_eq!(!record.flags().is_unmapped(), expected_mapped, "{lengths}");
+            assert_eq!(!record.flags().is_unmapped(), expected_mapped, "{name}");
         }
     }
 }
@@ -1708,6 +1716,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         asymmetric_run["execution_summary"]["methylation_settings"],
         serde_json::json!({
             "coverage_target": {"sample": 1},
+            "end_3p": "read",
             "end_excluded_bases": [23, 7],
             "ignore": [17, 4],
             "ignore_3p": [0, 0]
@@ -1735,14 +1744,14 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     flate2::read::MultiGzDecoder::new(&saved[..])
         .read_to_string(&mut adjusted)
         .unwrap();
-    // Excluding 23 positions at R1 masks both observations of CpG 31.
-    // Seven positions at R2 leave CpG 46 accessible.
+    // Excluding 23 bases of R1 leaves CpG 21 without a base. R2 still
+    // covers CpG 31, and its own seven bases leave CpG 46 accessible.
     assert_eq!(
         adjusted
             .lines()
             .map(|line| line.split('\t').nth(1).unwrap())
             .collect::<Vec<_>>(),
-        ["38", "46"]
+        ["31", "38", "46"]
     );
     let regenerated = dir.path().join("export");
     cli::assert_success(&export(

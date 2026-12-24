@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::fragment_record::{
-    ChemistryComparison, FragmentRecord, FragmentRelation, GenomicOrientation, MappingState,
-    PhysicalResolution, RawObservationKey, SamePhysicalInvariant,
+    ChemistryComparison, End3p, FragmentEndIntervals, FragmentRecord, FragmentRelation,
+    GenomicOrientation, MappingState, PhysicalResolution, RawObservationKey, SamePhysicalInvariant,
 };
 use crate::input::ReadRole;
 use crate::methylation::context::{reference_context, reference_strand_base, Conversion};
@@ -203,7 +203,7 @@ impl PlacementProfile {
 
 pub(super) struct PlacementDiagnostics {
     trim5: [u64; 2],
-    trim3: [u64; 2],
+    trim3: ([u64; 2], End3p),
     counts: DiagnosticCounts,
     bins: [[Vec<DiagnosticCycle>; 4]; 2],
     writer: BufWriter<NamedTempFile>,
@@ -279,10 +279,10 @@ impl InputCycles {
 }
 
 impl PlacementDiagnostics {
-    pub(super) fn new(scratch: &Path, trim5: [u32; 2], trim3: [u32; 2]) -> Result<Self, String> {
+    pub(super) fn new(scratch: &Path, ends: FragmentEndIntervals) -> Result<Self, String> {
         Ok(Self {
-            trim5: trim5.map(u64::from),
-            trim3: trim3.map(u64::from),
+            trim5: ends.trim.0.map(u64::from),
+            trim3: (ends.trim_3p.0.map(u64::from), ends.end_3p),
             counts: DiagnosticCounts::default(),
             bins: Default::default(),
             writer: BufWriter::new(NamedTempFile::new_in(scratch).map_err(io)?),
@@ -385,7 +385,7 @@ impl PlacementDiagnostics {
             }
         }
 
-        let mask = record.end_mask(self.trim5, self.trim3);
+        let mask = record.end_mask(self.trim5, &[self.trim3]);
         if let Some(common) = &record.all_best {
             for item in &common.raw_reference {
                 let (Some(id), Some(coord), Some(orientation)) =
@@ -400,16 +400,7 @@ impl PlacementDiagnostics {
                 {
                     continue;
                 }
-                let physical_known = match item.same_physical {
-                    SamePhysicalInvariant::Single => true,
-                    SamePhysicalInvariant::Paired(other) => {
-                        if !mask.retains(other.role, other.raw_offset) {
-                            continue;
-                        }
-                        true
-                    }
-                    SamePhysicalInvariant::Unresolved => false,
-                };
+                let physical_known = item.same_physical != SamePhysicalInvariant::Unresolved;
                 Anchor::append(&mut snapshot.anchors, item.raw, id, coord, orientation);
                 let Some(raw) = record.raw_observation(item.raw) else {
                     continue;
@@ -577,7 +568,7 @@ mod tests {
         std::fs::write(&fasta, ">c\nACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let mut diagnostics = PlacementDiagnostics::new(temp.path(), [0; 2], [0; 2]).unwrap();
+        let mut diagnostics = PlacementDiagnostics::new(temp.path(), Default::default()).unwrap();
         diagnostics.observe(&record, &reference).unwrap();
         diagnostics.bins.map(|ends| {
             let cycles = ends[0].iter().enumerate();

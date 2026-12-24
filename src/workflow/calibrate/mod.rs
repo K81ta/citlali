@@ -95,6 +95,9 @@ fn native_args(request: &Request) -> Vec<String> {
             request.max_mate_gap.to_string(),
         ]);
     }
+    let end_3p = clap::ValueEnum::to_possible_value(&request.end_intervals.end_3p);
+    let end_3p = end_3p.expect("listed value").get_name().to_owned();
+    argv.extend(["--end-3p".to_owned(), end_3p]);
     if request.molecule_grouping == MoleculeGroupingPolicy::None {
         argv.push("--no-dedup".to_owned());
     }
@@ -118,6 +121,7 @@ fn quantify(
         reference,
         coverage,
         ends,
+        ends.end_3p,
         &external_sort_config(scratch.join("quant-sort")),
         &memory,
         spill,
@@ -208,6 +212,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         neighbors[edge.from].insert((edge.from, edge.to));
         neighbors[edge.to].insert((edge.from, edge.to));
     }
+    let end_3p = request.end_intervals.end_3p;
     let call_file = |id| scratch.join(format!("calls-{id}"));
     let spill = SpillDiskTracker::new();
     let mut map_elapsed = std::time::Duration::ZERO;
@@ -220,7 +225,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             trim: *trim,
             ignore: [0; 4],
         }
-        .intervals();
+        .intervals(end_3p);
         let catalog = make_catalog(
             request.mode,
             &opened.reference,
@@ -242,8 +247,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let capture_budget =
             MemoryBudget::new(opened.streaming_bytes).map_err(|e| e.to_string())?;
         let mut cache = PlacementRecords::new(dir.path());
-        let mut diagnostics =
-            PlacementDiagnostics::new(scratch, setting.trim.0, setting.trim_3p.0)?;
+        let mut diagnostics = PlacementDiagnostics::new(scratch, setting)?;
         let start = Instant::now();
         run_captured_records(vec![source.clone()], ctx, opened.runtime, |record| {
             // Mapping preserves the raw FASTQ bytes, including unmapped mates.
@@ -262,7 +266,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             at[id] = j;
             let must_compare = !neighbors[id].is_empty();
             let source = SourceCatalogEntry {
-                end_intervals: plan.conditions[id].intervals(),
+                end_intervals: plan.conditions[id].intervals(end_3p),
                 ..catalog.sources()[0].clone()
             };
             counts[id] = quantify(
@@ -332,6 +336,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .collect();
     let report = Report {
         paired,
+        end_3p,
         molecule_grouping: request.molecule_grouping,
         reference: opened.reference.reference_id().to_owned(),
         requested_pairs: request.pairs,

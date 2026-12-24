@@ -170,6 +170,7 @@ fn make_consumers<'a>(
             reference,
             coverage,
             applied,
+            requested.end_3p.unwrap_or(saved.end_3p),
             &config.meth_sort,
             memory,
             spill_tracker,

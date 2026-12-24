@@ -123,11 +123,12 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
             .parse::<u64>()
             .unwrap()
     };
-    for (mate, end) in [("R1", "read-through-3p"), ("R2", "5p")] {
+    // Trimming R1 3′ leaves the bases of R2 at the same place.
+    for (mate, end, trimmed) in [("R1", "read-through-3p", 0), ("R2", "5p", 1)] {
         assert_eq!(value("0", mate, end, "1", "cpg_m"), 1);
         assert_eq!(value("0", mate, end, "1", "cpg_u"), 1);
-        assert_eq!(value("1", mate, end, "1", "cpg_m"), 0);
-        assert_eq!(value("1", mate, end, "1", "cpg_u"), 0);
+        assert_eq!(value("1", mate, end, "1", "cpg_m"), trimmed);
+        assert_eq!(value("1", mate, end, "1", "cpg_u"), trimmed);
         for (column, n) in [
             ("cpg_n", 2),
             ("chg_m", 1),
@@ -140,7 +141,7 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
             assert_eq!(value("0", mate, end, "1", column), n, "{mate} {column}");
             assert_eq!(
                 value("1", mate, end, "1", column),
-                0,
+                n * trimmed,
                 "trimmed {mate} {column}"
             );
         }

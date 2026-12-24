@@ -139,10 +139,9 @@ fn mask_unconverted_edge(
         {
             break;
         }
-        let masked = atom.observations().any(|raw| {
-            let r = &common.raw_reference[raw_index(common, raw)];
-            r.primer || r.technical
-        });
+        let masked = atom
+            .observations()
+            .all(|raw| !evidence.mapping_eligible(raw.mate(), raw.raw_offset()));
         if masked || col.event == BaseEvent::Unresolved {
             continue;
         }
