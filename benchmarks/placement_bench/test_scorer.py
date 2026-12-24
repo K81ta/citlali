@@ -6,6 +6,7 @@ test needs `citlali` and `citlali-bench-diag` in target/release or target/debug,
 without them. If CITLALI_BIN names their directory, a missing binary is an error instead.
 """
 
+import csv
 import gzip
 import json
 import os
@@ -21,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import generate
 import score
-from common import TRUTH_COLUMNS, Alignment, Block, Fasta, parse_segments, revcomp, rows
+from common import TRUTH_COLUMNS, Alignment, Block, Fasta, parse_segments, read_fastq, revcomp, rows, write_gzip
 from oracle import CONVERT, ROUTES, SmallReference, equivalent_shifts, mismatches, path_cost
 from split_calls import audit
 
@@ -36,6 +37,20 @@ class TraceVersion(unittest.TestCase):
         for other, field in ((mapping | {'rescue_words': {}}, 'rescue_words'), (missing, 'thinned_hits')):
             with self.assertRaisesRegex(ValueError, f'{field}.*version that wrote it'):
                 score.check_trace([{'name': 'a', 'mapping': mapping}, {'name': 'b', 'mapping': other}])
+
+    def test_old_witness_coordinates_require_a_new_trace(self):
+        mapping = dict.fromkeys(score.MAPPING_FIELDS)
+        read = {'start': 0, 'end': 10, 'reference_at_start': None}
+        component = {'reads': [read, None]}
+        trace = [{'name': 'a', 'mapping': mapping}]
+        mapping['placement'] = {'witnesses': [{'components': [component]}]}
+        with self.assertRaisesRegex(ValueError, 'lacks current mate span fields'):
+            score.check_trace(trace)
+        component.update(query_length=10, gap_band=[0, 0])
+        with self.assertRaisesRegex(ValueError, 'lacks current mate span fields'):
+            score.check_trace(trace)
+        read['component_offset'] = 0
+        score.check_trace(trace)
 
 
 class Bench(unittest.TestCase):
@@ -148,6 +163,178 @@ class PlacementTest(Bench):
         self.assertEqual((result['units']['correct'], result['units']['unmapped']), ([1, 2], [1, 2]))
         # The unmapped mate is not admitted to any bin.
         self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], [0, 1])
+
+    def loci(self, truth, *records, trace=(), cases=None):
+        truths, mapped = {truth.name: truth}, {truth.name: self.alignments(truth, records)}
+        counts, details = score.score_placement(truths, mapped)
+        wrong, admitted = counts['units_by_mapq']['wrong_at_mapq20']
+        audit = score.score_wrong_loci(truths, mapped, details, trace, admitted, cases)
+        bins = audit['wrong_loci_at_mapq20'].values()
+        self.assertEqual({d for _, d in bins}, {admitted})
+        self.assertEqual(sum(n for n, _ in bins), wrong)
+        return counts, audit
+
+    def test_wrong_locus_uses_the_failed_mates_truth_interval(self):
+        truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
+        for contig, start in (('two', 2000), ('one', 1120)):
+            with self.subTest(contig=contig, start=start):
+                # 1120 is on the truth segment, but in the unread gap, not where mate 2 belongs.
+                counts, audit = self.loci(truth, (1, 'one', 1000, False, 'DNA', 0, 100),
+                                         (2, contig, start, True, 'DNA', 0, 100, 42))
+                self.assertEqual(counts['units_by_mapq']['wrong_at_mapq20'], [1, 2])
+                self.assertEqual(audit['wrong_loci_at_mapq20']['different_locus'], [1, 2])
+                self.assertEqual(audit['wrong_locus_search_evidence_whole_read']['trace_unavailable'], [1, 1])
+
+    def test_clipping_one_base_does_not_change_whole_read_errors_to_partial(self):
+        truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
+        for length in (100, 99):
+            with self.subTest(length=length):
+                cases = []
+                counts, audit = self.loci(truth, (1, 'one', 1000, False, 'DNA', 0, 100),
+                                         (2, 'two', 2000, True, 'DNA', 0, length, 42), cases=cases)
+                self.assertEqual(counts['bases']['unmapped'], [100 - length, 200])
+                self.assertEqual(audit['wrong_locus_search_evidence_whole_read']['trace_unavailable'], [1, 1])
+                self.assertEqual(audit['wrong_locus_search_evidence_partial_read']['trace_unavailable'], [0, 0])
+                [case] = cases
+                self.assertEqual((case['scope'], case['affected_bases'], case['mate_placed_genomic_bases']),
+                                 ('whole_read', length, length))
+
+    def test_local_deletion_reports_signed_displacement_without_a_size_cutoff(self):
+        ref = self.sequences['one']
+        for shift in (1, 9, 10):
+            start = next(s for s in range(1000, 1200)
+                         if all(a != b for a, b in zip(ref[s + 29:s + 32], ref[s + 29 + shift:s + 32 + shift])))
+            end = start + 32 + shift
+            truth = self.truth('r', f'one:{start}-{end}:+:DNA:29={shift}D3=', read=32, mates=1)
+            for mapq in (19, 20, 58):
+                with self.subTest(shift=shift, mapq=mapq):
+                    cases = []
+                    counts, audit = self.loci(truth, (1, 'one', start, False, 'DNA', 0, 32, mapq), cases=cases)
+                    self.assertEqual(counts['bases']['separable_wrong'], [3, 32])
+                    self.assertEqual(counts['units']['wrong_under_10_bases'], [1, 1])
+                    self.assertEqual(audit['wrong_loci_at_mapq20']['local_alignment'], [int(mapq >= 20)] * 2)
+                    if mapq >= 20:
+                        [case] = cases
+                        self.assertEqual((case['read'], case['scope'], case['mapq']), ('r', 'partial_read', mapq))
+                        self.assertEqual((case['min_displacement_bp'], case['max_displacement_bp']), (-shift, -shift))
+                    else:
+                        self.assertEqual(cases, [])
+
+    def test_displacement_is_available_for_unconfirmed_locus_but_not_other_contigs_or_strands(self):
+        truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
+        for contig, shift, reverse, expected in (('one', 5, False, 5), ('one', 10, False, 10),
+                                                 ('one', -9, False, -9), ('two', 5, False, None),
+                                                 ('one', 0, True, None)):
+            with self.subTest(contig=contig, shift=shift, reverse=reverse):
+                cases = []
+                self.loci(truth, (1, contig, 1000 + shift, reverse, 'DNA', 0, 100), cases=cases)
+                [case] = cases
+                self.assertEqual((case['min_displacement_bp'], case['max_displacement_bp']), (expected, expected))
+                self.assertEqual((case['affected_bases'], case['mate_placed_genomic_bases']), (100, 100))
+
+    def test_partial_overlap_without_path_support_is_ambiguous(self):
+        truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
+        for start, reverse in ((1080, False), (1000, True)):
+            with self.subTest(start=start, reverse=reverse):
+                _, audit = self.loci(truth, (1, 'one', start, reverse, 'DNA', 0, 100, 35))
+                self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 1])
+
+    def test_split_boundary_overrun_is_not_evidence_of_a_missed_locus(self):
+        ref = self.sequences['one']
+        start = next(s for s in range(1000, 1200)
+                     if all(a != b for a, b in zip(ref[s + 97:s + 100], ref[s + 106:s + 109])))
+        # Both a different-contig overrun and a same-contig overrun displaced by nine bases.
+        for contig, second in (('two', 2000), ('one', start + 106)):
+            with self.subTest(contig=contig, second=second):
+                truth = self.truth('r', f'one:{start}-{start + 97}:+:DNA:97=;{contig}:{second}-{second + 100}:+:DNA:100=',
+                                   mates=1)
+                counts, audit = self.loci(truth, (1, 'one', start, False, 'DNA', 0, 100))
+                self.assertEqual(counts['units_by_mapq']['wrong_at_mapq20'], [1, 2])
+                self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 2])
+
+    def test_search_and_competitor_evidence_use_the_offending_mate_offsets(self):
+        truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
+        records = ((1, 'one', 1000, False, 'DNA', 0, 100), (2, 'two', 2000, True, 'DNA', 0, 100, 42))
+
+        def span(contig, start, end, mate, *, gap_band=(0, 0), raw_start=0):
+            reads = [None, None]
+            reads[mate] = dict(start=raw_start, end=raw_start + end - start, component_offset=0)
+            return dict(contig=contig, start=start, end=end, orientation='+', comparison='DNA', reads=reads,
+                        query_length=end - start, gap_band=gap_band)
+
+        r1 = span('one', 1000, 1100, 0)
+        r2 = span('one', 1300, 1400, 1)
+        decoy = span('two', 2000, 2100, 1)
+        witnesses = [dict(score=9, components=[r1, decoy]), dict(score=7, components=[r1])]
+        mapping = dict(anchors=[r1 | {'origin': 'primary'}], placement={'witnesses': witnesses})
+        evidence = dict(best_score=9, best_competitor_score=7, observed_competitors=1, unresolved_competitor=False)
+        trace = [dict(name='r', mapping=mapping, report=dict(mapq_evidence=evidence, search_limited=True))]
+
+        def expect(stage, rival, reads=records, scope='whole_read'):
+            cases = []
+            _, audit = self.loci(truth, *reads, trace=trace, cases=cases)
+            [case] = cases
+            self.assertEqual(audit[f'wrong_locus_search_evidence_{scope}'][stage], [1, 1])
+            self.assertEqual(audit[f'wrong_locus_competitor_evidence_{scope}'][rival], [1, 1])
+            self.assertEqual(audit[f'wrong_locus_competitor_evidence_{scope}']['search_limited'], [1, 1])
+            other = 'partial_read' if scope == 'whole_read' else 'whole_read'
+            self.assertEqual(set(map(tuple, audit[f'wrong_locus_search_evidence_{other}'].values())), {(0, 0)})
+            self.assertEqual((case['mate'], case['mapq'], case['scope']), (2, 42, scope))
+            return case['contender_witnesses']
+
+        expect('no_anchor_or_ranked_span', 'unplaced')
+        mapping['anchors'].append(r2 | {'origin': 'rescue'})
+        expect('anchor_no_ranked_span', 'unplaced')
+        # Only R1 moves; R2 keeps the area of the erroneous BAM mate.
+        witnesses[1]['components'] = [span('two', 2000, 2100, 0), decoy]
+        expect('anchor_no_ranked_span', 'same_as_bam')
+        # Denominator is R2's 100 bp BAM interval, not both mates or the candidate.
+        for start, rival in ((2050, 'same_as_bam'), (2051, 'different_from_bam')):
+            witnesses[1]['components'] = [r1, span('two', start, start + 100, 1)]
+            expect('anchor_no_ranked_span', rival)
+        for raw_count, rival in ((99, 'same_as_bam'), (60, 'same_as_bam'),
+                                 (50, 'same_as_bam'), (49, 'unplaced')):
+            witnesses[1]['components'] = [r1, span('two', 2000, 2000 + raw_count, 1)]
+            expect('anchor_no_ranked_span', rival)
+        joint_decoy = span('two', 1950, 2150, 1, gap_band=(20, 20))
+        joint_decoy['reads'] = [dict(start=0, end=100, component_offset=0)] * 2
+        witnesses[1]['components'] = [joint_decoy]
+        expect('anchor_no_ranked_span', 'unknown_mate_locus')
+        witnesses[1]['components'] = [r1, decoy]
+        witnesses.append(dict(score=7, components=[r2]))
+        evidence['observed_competitors'] += 1
+        self.assertEqual(expect('retained_true_span', 'mixed_mate_locus'), '2:same_as_bam,3:different_from_bam')
+        evidence['best_competitor_score'] = 8
+        expect('retained_true_span', 'untraced_at_score')
+        evidence['best_competitor_score'] = 7
+        witnesses.pop(1)
+        evidence['observed_competitors'] -= 1
+        expect('retained_true_span', 'different_from_bam')
+        split_record = (records[0], (2, 'one', 1320, True, 'DNA', 0, 80),
+                        (2, 'two', 2000, True, 'DNA', 80, 20, 42))
+        expect('retained_true_span', 'different_from_bam', split_record, 'partial_read')
+        # The erroneous mate/source record has 20 raw bases. Count the union of two rival pieces.
+        for second, rival in ((3, 'same_as_bam'), (2, 'unplaced')):
+            witnesses[1]['components'] = [r1, span('two', 2013, 2020, 1, raw_start=80),
+                                          span('two', 2013 - second, 2013, 1, raw_start=87)]
+            expect('anchor_no_ranked_span', rival, split_record, 'partial_read')
+        witnesses[1]['components'] = [span('one', 1300, 1400, 1, gap_band=(20, 20))]
+        expect('retained_true_span', 'different_from_bam')
+        joint = span('one', 1200, 1400, 1, gap_band=(60, 60))
+        joint['reads'] = [dict(start=0, end=100, component_offset=0)] * 2
+        witnesses[1]['components'] = [joint]
+        expect('ranked_support_unknown', 'different_from_bam')
+
+    def test_joint_gapped_witness_subintervals_follow_the_mate_raw_direction(self):
+        read = dict(start=0, end=100, component_offset=0)
+        component = dict(start=1000, end=1100, orientation='+', query_length=100, gap_band=(4, 4),
+                         reads=[read, read])
+        witness = {'components': [component]}
+        [_, _, inner, outer], = score.project_witness(witness, 1, [(20, 40)])
+        self.assertEqual((inner, outer), ((1064, 1076), (1056, 1084)))
+        self.assertEqual(score.project_witness(witness, 1, [(0, 100)])[0][2:], ((1000, 1100), (1000, 1100)))
+        component['orientation'] = '-'
+        self.assertEqual(score.project_witness(witness, 1, [(20, 40)])[0][2:], ((1024, 1036), (1016, 1044)))
 
     def test_one_right_base_is_not_complete(self):
         truth = self.truth('r', 'one:1000-1100:+:C2T:100=', mates=1)
@@ -475,8 +662,107 @@ def binaries():
     return None
 
 
+def write_seed_miss_fixture(out):
+    """One error every 8 bases at the true R2 locus; five differences but one long match at a decoy."""
+    rng = random.Random(184)
+
+    def bases(n):
+        return ''.join(rng.choices('ACGT', k=n))
+
+    def mutate(sequence, offsets):
+        changed = list(sequence)
+        for offset in offsets:
+            changed[offset] = 'CGTA'['ACGT'.index(changed[offset])]
+        return ''.join(changed)
+
+    truth = bases(400)
+    clean = truth[270:302]
+    noisy = mutate(clean, (7, 15, 23, 31))
+    decoy = bases(48) + mutate(noisy, (15, 17, 20, 24, 29)) + bases(40)
+    out.mkdir(parents=True)
+    (out / 'genome.fa').write_text(f'>truth\n{truth}\n>decoy\n{decoy}\n')
+    table, fastqs = ['\t'.join(TRUTH_COLUMNS)], [[], []]
+    for name, mate in [('probe', noisy), ('control', clean)]:
+        row = dict.fromkeys(TRUTH_COLUMNS, '.')
+        row.update(read_name=name, original_molecule_id=name, panel='seed_miss', mode='dna', strand_protocol='DNA',
+                   primer_trim=0, true_fragment_len=270, segments='truth:32-302:+:DNA:270=')
+        table.append('\t'.join(str(row[c]) for c in TRUTH_COLUMNS))
+        for reads, seq in zip(fastqs, [truth[32:64], revcomp(mate)]):
+            reads.append(f'@{name}\n{seq}\n+\n{"I" * len(seq)}\n')
+    for i, reads in enumerate(fastqs, 1):
+        write_gzip(out / f'R{i}.fastq.gz', ''.join(reads))
+    write_gzip(out / 'truth.tsv.gz', '\n'.join(table) + '\n')
+
+
 @unittest.skipUnless(binaries(), 'citlali and citlali-bench-diag are not built')
 class EndToEndTest(unittest.TestCase):
+    def test_seed_miss_fixture_with_score_command(self):
+        citlali, diagnostic = binaries()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            panel, index, run = tmp / 'panel', tmp / 'ref', tmp / 'run'
+            write_seed_miss_fixture(panel)
+            ref = panel / 'genome.fa'
+            fasta = Fasta(ref)
+            with fasta.data:
+                self.assertEqual(fasta.contigs, {'truth': 400, 'decoy': 120})
+                source, decoy = fasta.fetch('truth', 270, 302), fasta.fetch('decoy', 48, 80)
+                mates = {n: revcomp(b) for n, b, _ in read_fastq(panel / 'R2.fastq.gz')}
+                probe = mates['probe']
+                self.assertEqual(source, mates['control'])
+                self.assertEqual([i for i, (a, b) in enumerate(zip(source, probe)) if a != b], [7, 15, 23, 31])
+                self.assertEqual(sum(a != b for a, b in zip(decoy, probe)), 5)
+                self.assertEqual(decoy[:15], probe[:15])
+            subprocess.run([citlali, 'prepare', ref, '--indexes', 'dna', '-o', index,
+                            '-t', '1', '-m', '1GiB'], check=True, capture_output=True)
+            subprocess.run([diagnostic, '--mode', 'dna', '-r', index, '-1', panel / 'R1.fastq.gz',
+                            '-2', panel / 'R2.fastq.gz', '-o', run, '-t', '1', '-m', '1GiB'],
+                           check=True, capture_output=True)
+            subprocess.run([sys.executable, score.__file__, ref, panel, run, '-o', tmp / 'score'],
+                           check=True, capture_output=True)
+            result = json.loads((tmp / 'score' / 'score.json').read_text())
+            wrong, admitted = result['units_by_mapq']['wrong_at_mapq20']
+            # This is a reproducible challenge, not a requirement for the mapper to keep making the error.
+            self.assertEqual(result['wrong_loci_at_mapq20']['different_locus'], [wrong, admitted])
+            self.assertEqual(sum(n for n, _ in result['wrong_locus_search_evidence_whole_read'].values()), wrong)
+            with (tmp / 'score' / 'wrong-mapq20.tsv').open() as file:
+                cases = list(csv.DictReader(file, delimiter='\t'))
+            self.assertEqual(len(cases), wrong)
+            for case in cases:
+                self.assertEqual((case['read'], case['mate'], case['scope']), ('probe', '2', 'whole_read'))
+                self.assertEqual(case['min_displacement_bp'], '.')
+                self.assertEqual(case['competitor'], 'unplaced')
+                self.assertNotIn('unresolved_competitor', case)
+                self.assertEqual(case['mate_placed_genomic_bases'], '32')
+                self.assertEqual(case['truth_0based'], 'truth:270-302:-')
+                self.assertEqual(case['bam_0based'], 'decoy:48-80:-')
+            if cases:
+                with gzip.open(run / 'stage_trace.jsonl.gz', 'rt') as lines:
+                    probe_trace = next(f for f in map(json.loads, lines) if f['name'] == 'probe')
+                witness = probe_trace['mapping']['placement']['witnesses'][0]
+                for component, _, inner, outer in score.project_witness(witness, 1, [(0, 32)]):
+                    if component['contig'] == 'decoy':
+                        # Five high-quality mismatches: this is a footprint, not a proven fixed diagonal.
+                        self.assertEqual((inner, outer), ((48, 80), (48, 80)))
+                        break
+                else:
+                    self.fail('R2 footprint of the decoy witness was not traced')
+
+            for mode in ('enlarged', 'injected'):
+                arm = tmp / mode
+                extra = ['--enlarge-budget'] if mode == 'enlarged' else ['--inject-truth', panel / 'truth.tsv.gz']
+                subprocess.run([diagnostic, '--mode', 'dna', '-r', index, '-1', panel / 'R1.fastq.gz',
+                                '-2', panel / 'R2.fastq.gz', '-o', arm, '-t', '1', '-m', '1GiB', *extra],
+                               check=True, capture_output=True)
+                subprocess.run([sys.executable, score.__file__, ref, panel, arm, '-o', arm],
+                               check=True, capture_output=True)
+                arm_result = json.loads((arm / 'score.json').read_text())
+                self.assertEqual('wrong_loci_at_mapq20' in arm_result, mode == 'enlarged')
+                with (arm / 'wrong-mapq20.tsv').open() as file:
+                    n = len(list(csv.DictReader(file, delimiter='\t')))
+                self.assertEqual(n, arm_result['units_by_mapq']['wrong_at_mapq20'][0] if mode == 'enlarged' else 0)
+
+
     def test_run(self):
         citlali, diagnostic = binaries()
         with tempfile.TemporaryDirectory() as temp:

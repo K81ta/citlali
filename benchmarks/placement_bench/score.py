@@ -6,10 +6,14 @@
 RUN is an output directory of `citlali-bench-diag`, or a tool directory in the layout that
 `../compare.py` writes. Every metric is a pair [count, denominator]. `SECTIONS` defines
 what each one counts. `--exhaustive` searches the whole reference for rival placements and is
-meant for the small reference only.
+meant for the small reference only. With -o, wrong-mapq20.tsv lists wrong mate/source units
+from uninjected CITLALI runs, including enlarged-budget runs (header only for other inputs).
+Genomic spans of the affected bases are 0-based half-open, with contig and read strand. Signed
+displacements are reported minus true reference coordinates, or '.' for incompatible frames.
 """
 
 import argparse
+import csv
 import gzip
 import json
 import re
@@ -60,6 +64,32 @@ SECTIONS = {
         'Wrong units, of the units with a placed base in that MAPQ bin. A unit has the MAPQ of its own record: '
         'the wrong one if it is wrong, else the one with most of its bases. `wrong_at_mapq20` pools every unit '
         'with MAPQ 20 or more.'),
+    'wrong_loci_at_mapq20': (
+        'Which locus was reported for wrong units at MAPQ ≥ 20?',
+        'Of all admitted mate/source units, as in `wrong_at_mapq20`. A wrong record disjoint from the '
+        'observed true interval can be at a `different_locus`, including on the same contig. An extension '
+        'of the same record across a split can be a wrong breakpoint instead; it is ambiguous. '
+        '`local_alignment` requires the same contig, strand and chemistry and containment in the true range '
+        'of the reported offsets, or a right base on that record with all its spans touching the true interval. '
+        'Uncertain overlaps and mixed or incompatible assignments are `ambiguous_locus`. The classes sum to the '
+        'existing high-MAPQ wrong-unit count; there is no distance cutoff. See `wrong-mapq20.tsv` for individual cases.'),
+    **{f'wrong_locus_search_evidence_{scope}': (
+        f'Retained search evidence for {label} different-locus errors at MAPQ ≥ 20',
+        'Of the different-locus units in this scope. A whole-read error covers all BAM-placed scored genomic '
+        'bases of that mate in one offending unit; clipped bases do not affect this split. A retained true span covers at least '
+        'half the affected true coordinates on the same mate. An anchor supports a region, not a mate assignment. '
+        'A missing retained span does not distinguish never discovered from dropped earlier.')
+        for scope, label in (('whole_read', 'whole-read'), ('partial_read', 'partial-read'))},
+    **{f'wrong_locus_competitor_evidence_{scope}': (
+        f'Best fragment competitor for {label} different-locus errors',
+        'Of the different-locus units in this scope. For each offending mate/source BAM record, compare its '
+        'aligned reference interval with where score-matched retained witnesses put the same raw interval. '
+        'If fewer than half of the raw offsets are covered, count the interval as unplaced. Otherwise at least '
+        'half of the BAM reference interval is needed to count as the same locus. If even the outer bound falls '
+        'short, the locus is different; if only the outer bound reaches half, it is unknown. Mixed means '
+        'records or witnesses disagree. Bounds use the affine gap band and express spans, not individual alignments. '
+        '`search_limited` is fragment-wide and can overlap other classes.')
+        for scope, label in (('whole_read', 'whole-read'), ('partial_read', 'partial-read'))},
     'fragments_majority': (
         'Fragments by majority of bases (auxiliary)',
         'The most frequent class among the placed bases. This hides a wrong or unmapped mate behind a correct '
@@ -237,9 +267,10 @@ def load_truth(panel, fasta):
 # ---- Placement -----------------------------------------------------------------------
 
 
-def place_bases(truth, alignments):
-    """Class, MAPQ and record of every scored genomic base, and the placed inserted bases."""
-    placed = {}
+def place_bases(truth, alignments, *, placed=None):
+    """Class and MAPQ of scored bases; optionally collect their primary-first BAM assignments."""
+    if placed is None:
+        placed = {}
     for index, a in enumerate(sorted(alignments, key=lambda a: a.supplementary)):
         for b in a.blocks:
             for i in range(b.length):
@@ -505,6 +536,226 @@ def truth_rank(truth, extents, placement):
     return None
 
 
+def wrong_record_locus(segment, seen, observations, also_places_other_source):
+    """Classify the record's locus using only offsets belonging to the offending mate/source."""
+    start, end = seen[0][0], seen[-1][1]
+    spans = merge((pos, pos + 1) for _, _, (contig, pos, *_) in observations if contig == segment.contig)
+    if not shared(spans, ((start, end),)):
+        return 'ambiguous_locus' if also_places_other_source else 'different_locus'
+    if any(contig != segment.contig or reverse != segment.reverse or chemistry not in (None, segment.chemistry)
+           for _, _, (contig, _, reverse, chemistry, *_) in observations):
+        return 'ambiguous_locus'
+    # A deletion can open a hole in the true path. With overhangs, require right bases on this
+    # record and no separate distant span. Do not decide from a chosen displacement threshold.
+    expected = [pos for pos, _, _ in observations]
+    contained = min(expected) <= spans[0][0] and spans[-1][1] <= max(expected) + 1
+    anchored = (any(label in RIGHT for _, label, _ in observations)
+                and all(a < end and start < b for a, b in spans))
+    return 'local_alignment' if contained or anchored else 'ambiguous_locus'
+
+
+def wrong_unit_loci(truth, labels, placed, wrong_units):
+    """Yield locus class, affected raw offsets and the mate's number of placed scored genomic bases."""
+    seen, records = defaultdict(list), defaultdict(lambda: defaultdict(list))
+    right_sources, mate_placed_bases = defaultdict(set), Counter()
+    for (mate, offset), (label, _) in labels.items():
+        index, _, pos = truth.places[truth.fragment_offset(mate, offset)]
+        unit = mate, index
+        assignment = placed.get((mate, offset))
+        if assignment is not None:
+            mate_placed_bases[mate] += 1
+            if label in RIGHT:
+                right_sources[assignment[-1]].add(index)
+        if unit in wrong_units:
+            seen[unit].append((pos, pos + 1))
+            if assignment:
+                records[unit][assignment[-1]].append((offset, pos, label, assignment))
+    for unit in sorted(wrong_units):
+        mate, index = unit
+        extents = merge(seen[unit])
+        kinds, affected, reported = set(), {}, {}
+        for rec, record in records[unit].items():
+            wrong = {q: (pos, a) for q, pos, label, a in record if label in WRONG and a[4] >= 20}
+            if not wrong:
+                continue
+            affected.update(wrong)
+            positions = [a[1] for _, _, _, a in record]
+            reported[rec] = ((min(positions), max(positions) + 1), merge((q, q + 1) for q, *_ in record))
+            kinds.add(wrong_record_locus(truth.segments[index], extents, [item[1:] for item in record],
+                                         bool(right_sources[rec] - {index})))
+        kind = next(iter(kinds)) if len(kinds) == 1 else 'ambiguous_locus'
+        yield unit, kind, affected, reported, mate_placed_bases[mate]
+
+
+def reference_span_bounds(component, mate, read, first, last):
+    """Guaranteed inner and possible outer spans of this raw mate slice, not an exact traceback."""
+    n, m = component['query_length'], component['end'] - component['start']
+    ins, delete = component['gap_band']
+
+    def boundary(raw):
+        q = read['component_offset'] + raw - read['start']
+        # Both paths consume the full component; only internal boundaries can move.
+        if q == 0 or q == n:
+            return (0, 0) if q == 0 else (m, m)
+        return max(0, q - ins), min(m, q + delete)
+
+    low, high = boundary(first)
+    end_low, end_high = boundary(last)
+    reverse = (component['orientation'] == '-') != bool(mate)
+    origin = component['end'] if reverse else component['start']
+
+    def oriented(a, b):
+        return (origin - b, origin - a) if reverse else (origin + a, origin + b)
+
+    return oriented(high, end_low) if high < end_low else None, oriented(low, end_high)
+
+
+def project_witness(witness, mate, raw_intervals):
+    """Project only the relevant raw mate intervals, including slices of a joint component."""
+    projected = []
+    for component in witness['components']:
+        if (read := component['reads'][mate]) is None:
+            continue
+        for a, b in raw_intervals:
+            first, last = max(a, read['start']), min(b, read['end'])
+            if first < last:
+                inner, outer = reference_span_bounds(component, mate, read, first, last)
+                projected.append((component, (first, last), inner, outer))
+    return projected
+
+
+def half_overlap(candidates, target):
+    """True if mandated, false if impossible, or None when the gap band straddles half."""
+    denominator = sum(b - a for a, b in target)
+    inner = merge(inner for _, _, inner, _ in candidates if inner is not None)
+    outer = merge(outer for _, _, _, outer in candidates)
+    if 2 * shared(target, inner) >= denominator:
+        return True
+    return None if 2 * shared(target, outer) >= denominator else False
+
+
+def same_route(component, contig, reverse, comparison):
+    return (component['contig'] == contig and (component['orientation'] == '-') == reverse
+            and component['comparison'] == comparison)
+
+
+def mate_competitor_locus(witness, mate, affected, reported):
+    """Where the competing witness puts the erroneous BAM raw intervals, relative to those BAM loci."""
+    routes = {a[-1]: (a[0], a[2], a[3] or 'DNA') for _, a in affected.values()}
+    states = set()
+    for record, (ref, raw) in reported.items():
+        projected = project_witness(witness, mate, raw)
+        if 2 * shared(raw, merge(p[1] for p in projected)) < sum(b - a for a, b in raw):
+            states.add('unplaced')
+            continue
+        comparable = [p for p in projected if same_route(p[0], *routes[record])]
+        same = half_overlap(comparable, (ref,))
+        states.add('same_as_bam' if same else 'unknown_mate_locus' if same is None else 'different_from_bam')
+    return next(iter(states)) if len(states) == 1 else 'mixed_mate_locus'
+
+
+def wrong_locus_evidence(segment, mate, affected, reported, fragment):
+    result = dict(truth_support='trace_unavailable', competitor='trace_unavailable', contender_witnesses='.',
+                  competitor_score=None, search_limited=None)
+    if fragment is None:
+        return result
+    mapping, report = fragment['mapping'], fragment['report']
+    placement, evidence = mapping['placement'], report['mapq_evidence']
+    witnesses = placement['witnesses'] if placement else ()
+    if (not evidence or not witnesses or witnesses[0]['score'] != evidence['best_score']
+            or len(witnesses) != evidence['observed_competitors'] + 1):
+        return result
+    seen = merge((p, p + 1) for p, _ in affected.values())
+    raw = merge((q, q + 1) for q in affected)
+    target, support, kinds = evidence['best_competitor_score'], set(), {}
+    for rank, witness in enumerate(witnesses, 1):
+        projected = project_witness(witness, mate, raw)
+        in_region = [p for p in projected if same_route(p[0], segment.contig, segment.reverse, segment.chemistry)]
+        support.add(half_overlap(in_region, seen))
+        if rank > 1 and witness['score'] == target:
+            kinds[rank] = mate_competitor_locus(witness, mate, affected, reported)
+    stage = ('retained_true_span' if True in support else 'ranked_support_unknown' if None in support else
+             'anchor_no_ranked_span' if any(on_segment(a, segment, seen) for a in mapping['anchors'])
+             else 'no_anchor_or_ranked_span')
+    options = set(kinds.values())
+    rival = ('none' if target is None else 'untraced_at_score' if not options else
+             next(iter(options)) if len(options) == 1 else 'mixed_mate_locus')
+    return dict(truth_support=stage, competitor=rival, competitor_score=target,
+                contender_witnesses=','.join(f'{rank}:{kind}' for rank, kind in kinds.items()) or '.',
+                search_limited=report['search_limited'])
+
+
+def displacement(segment, affected):
+    """Signed reference displacement; all erroneous positions need a shared coordinate frame."""
+    distances = []
+    for expected, (contig, pos, reverse, chemistry, _, _) in affected.values():
+        if contig != segment.contig or reverse != segment.reverse or chemistry not in (None, segment.chemistry):
+            return None, None
+        distances.append(pos - expected)
+    return (min(distances), max(distances)) if distances else (None, None)
+
+
+def display_loci(bases, mate):
+    groups = defaultdict(list)
+    for contig, pos, reverse in bases:
+        groups[contig, '-' if reverse != bool(mate) else '+'].append((pos, pos + 1))
+    return ','.join(f'{contig}:{a}-{b}:{strand}' for (contig, strand), spans in sorted(groups.items())
+                    for a, b in merge(spans)) or '.'
+
+
+def score_wrong_loci(truths, alignments, details, trace, admitted, case_rows=None):
+    """Attribute existing high-MAPQ wrong-unit counts, without changing the definition of 'wrong'."""
+    traces = {f['name']: f for f in trace}
+    loci, stages, rivals, off_locus = Counter(), defaultdict(Counter), defaultdict(Counter), Counter()
+    for name, units in details.items():
+        wrong = {u for u, (label, mapq, *_) in units.items() if label in WRONG and mapq >= 20}
+        if not wrong:
+            continue
+        truth = truths[name]
+        records = [a for a in alignments.get(name, ()) if not a.secondary]
+        placed = {}
+        labels, _ = place_bases(truth, records, placed=placed)
+        for (mate, index), kind, affected, reported, mate_placed_bases in wrong_unit_loci(truth, labels, placed, wrong):
+            loci[kind] += 1
+            if kind != 'different_locus' and case_rows is None:
+                continue
+            scope = 'whole_read' if len(affected) == mate_placed_bases else 'partial_read'
+            segment = truth.segments[index]
+            evidence = wrong_locus_evidence(segment, mate, affected, reported, traces.get(name))
+            if kind == 'different_locus':
+                off_locus[scope] += 1
+                stages[scope][evidence['truth_support']] += 1
+                rivals[scope][evidence['competitor']] += 1
+                rivals[scope]['search_limited'] += bool(evidence['search_limited'])
+            if case_rows is not None:
+                lo, hi = displacement(segment, affected)
+                truth_locus = display_loci(((segment.contig, p, segment.reverse) for p, _ in affected.values()), mate)
+                bam_locus = display_loci((a[:3] for _, a in affected.values()), mate)
+                case_rows.append(dict(read=name, mate=mate + 1, source=index + 1, mapq=units[mate, index][1],
+                                      locus=kind, scope=scope, affected_bases=len(affected), mate_placed_genomic_bases=mate_placed_bases,
+                                      truth_0based=truth_locus, bam_0based=bam_locus,
+                                      min_displacement_bp=lo, max_displacement_bp=hi, **evidence))
+    result = {'wrong_loci_at_mapq20': table(loci, ('local_alignment', 'different_locus', 'ambiguous_locus'), admitted)}
+    for scope in ('whole_read', 'partial_read'):
+        result[f'wrong_locus_search_evidence_{scope}'] = table(stages[scope], ('no_anchor_or_ranked_span',
+            'anchor_no_ranked_span', 'retained_true_span', 'ranked_support_unknown', 'trace_unavailable'), off_locus[scope])
+        result[f'wrong_locus_competitor_evidence_{scope}'] = table(rivals[scope], ('none', 'untraced_at_score',
+            'same_as_bam', 'unplaced', 'different_from_bam', 'mixed_mate_locus', 'unknown_mate_locus',
+            'trace_unavailable', 'search_limited'), off_locus[scope])
+    return result
+
+
+def write_wrong_mapq20(out, case_rows):
+    fields = ('read', 'mate', 'source', 'mapq', 'locus', 'scope', 'affected_bases', 'mate_placed_genomic_bases',
+              'truth_0based', 'bam_0based', 'min_displacement_bp', 'max_displacement_bp',
+              'truth_support', 'competitor', 'competitor_score',
+              'contender_witnesses', 'search_limited')
+    with (out / 'wrong-mapq20.tsv').open('w', newline='') as file:
+        writer = csv.writer(file, delimiter='\t', lineterminator='\n')
+        writer.writerow(fields)
+        writer.writerows(['.' if row[f] is None else row[f] for f in fields] for row in case_rows)
+
+
 def score_stages(truths, trace, injected=False):
     ends, shown, shown_of = Counter(), Counter(), Counter()
     found, found_of, limits, ranks = Counter(), Counter(), Counter(), Counter()
@@ -737,6 +988,16 @@ def check_trace(trace):
             raise ValueError(f"the stage trace of {fragment['name']} is from another version of citlali-bench-diag "
                              f"(different fields: {', '.join(sorted(different))}); "
                              'score it with the score.py of the version that wrote it')
+        placement = fragment['mapping']['placement'] or {}
+        for witness in placement.get('witnesses', ()):
+            for component in witness['components']:
+                if (not {'reads', 'query_length', 'gap_band'} <= component.keys()
+                        or len(component['reads']) != 2
+                        or any(read is not None and not {'start', 'end', 'component_offset'} <= read.keys()
+                               for read in component['reads'])):
+                    raise ValueError(f"the stage trace of {fragment['name']} lacks current mate span fields; "
+                                     'rerun with the matching citlali-bench-diag')
+
 
 
 def read_citlali(run):
@@ -826,7 +1087,7 @@ def read_biscuit(run, truths, fasta):
     return alignments, calls, discarded, totals, difference
 
 
-def evaluate(fasta, panel, tool, run, exhaustive=None):
+def evaluate(fasta, panel, tool, run, exhaustive=None, *, case_rows=None):
     """All sections for one run. `exhaustive` is a SmallReference or None."""
     truths = load_truth(Path(panel), fasta)
     run, trace, notes = Path(run), None, []
@@ -844,8 +1105,11 @@ def evaluate(fasta, panel, tool, run, exhaustive=None):
     if exhaustive:
         result |= score_exhaustive(truths, details, exhaustive)
     if trace is not None:
-        injected = json.loads((run / 'summary.json').read_text())['options']['inject_truth']
-        result |= score_stages(truths, trace, injected)
+        options = json.loads((run / 'summary.json').read_text())['options']
+        result |= score_stages(truths, trace, options['inject_truth'])
+        if not options['inject_truth']:
+            result |= score_wrong_loci(truths, alignments, details, trace,
+                                       result['units_by_mapq']['wrong_at_mapq20'][1], case_rows)
     if calls is not None and any(t.row['mode'] != 'dna' for t in truths.values()):
         result |= score_calls(truths, calls, discarded)
     elif notes:
@@ -887,15 +1151,18 @@ def main():
     parser.add_argument('run', type=Path)
     parser.add_argument('--tool', choices=('citlali', 'bismark', 'biscuit'), default='citlali')
     parser.add_argument('--exhaustive', action='store_true', help='small reference only')
-    parser.add_argument('-o', '--out', type=Path, help='write score.json and score.md here')
+    parser.add_argument('-o', '--out', type=Path, help='write score.json, score.md and wrong-mapq20.tsv')
     args = parser.parse_args()
     fasta = Fasta(args.fasta)
-    result = evaluate(fasta, args.panel, args.tool, args.run, SmallReference(fasta) if args.exhaustive else None)
+    case_rows = [] if args.out else None
+    result = evaluate(fasta, args.panel, args.tool, args.run, SmallReference(fasta) if args.exhaustive else None,
+                      case_rows=case_rows)
     report = markdown({f'{args.panel.name}, {args.tool}': result})
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / 'score.json').write_text(json.dumps(result, indent=1) + '\n')
         (args.out / 'score.md').write_text(report)
+        write_wrong_mapq20(args.out, case_rows)
     sys.stdout.write(report)
 
 

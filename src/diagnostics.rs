@@ -285,12 +285,28 @@ pub(crate) struct SpanTrace {
     end: u64,
     orientation: char,
     comparison: &'static str,
+    /// Physical query length and the affine bounds on total inserted/deleted bases.
+    query_length: usize,
+    gap_band: [usize; 2],
+    /// Raw query intervals in R1, R2 order for this witness's physical relation.
+    reads: [Option<WitnessReadTrace>; 2],
+}
+
+#[derive(Serialize)]
+pub(crate) struct WitnessReadTrace {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Offset of the first raw base in the component, in this mate's read direction.
+    pub(crate) component_offset: usize,
 }
 
 impl SpanTrace {
     pub(crate) fn new(
         span: crate::mapper::placement::CanonicalSpan,
         comparison: ComparisonPolicy,
+        query_length: usize,
+        gap_band: [usize; 2],
+        reads: [Option<WitnessReadTrace>; 2],
     ) -> Self {
         Self {
             contig: contig_name(span.contig),
@@ -298,6 +314,9 @@ impl SpanTrace {
             end: span.end,
             orientation: strand(span.orientation),
             comparison: comparison_name(comparison),
+            query_length,
+            gap_band,
+            reads,
         }
     }
 }
@@ -324,8 +343,9 @@ pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 
 }
 
 /// The witnesses that all searches of the fragment left.
-pub(crate) fn placement(value: PlacementTrace) {
+pub(crate) fn placement(build: impl FnOnce() -> PlacementTrace) {
     mapping(|trace| {
+        let value = build();
         let placement = trace.placement.get_or_insert_default();
         placement.selected_relation = value.selected_relation;
         placement.witnesses = value.witnesses;
