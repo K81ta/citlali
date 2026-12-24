@@ -94,7 +94,7 @@ SECTIONS = {
         'limited by the mapper. `rescue_eligible`: a primary anchor could seed a rescue. Causes can overlap.'),
     'words': (
         'Stage 2: occurrences of the searched words',
-        'Of all occurrences of the primary and rescue words. `true_truncation`: never examined. `flank_rejected`: '
+        'Of all occurrences of the searched words. `true_truncation`: never examined. `flank_rejected`: '
         'extend worse than the examined ones. `maximal_flank_dropped`: examined and not kept, because another hit '
         'extends further. `below_minimum_flank`: the part of these with a flank too short to be kept.'),
     'ranking': (
@@ -538,16 +538,14 @@ def score_stages(truths, trace, injected=False):
             found_of['rivals'] += 1
             found['rival_anchor'] += rival
             found['truth_without_rival'] += complete and not rival
-        words = [mapping['primary_words'], mapping['rescue_words']]
-        for w in words:
-            searched.update(w)
-        truncated, rejected = (any(w[k] for w in words) for k in ('true_truncation_occurrences',
-                                                                  'flank_rejected_occurrences'))
+        words = mapping['primary_words']
+        searched.update(words)
+        truncated, rejected = words['true_truncation_occurrences'] > 0, words['flank_rejected_occurrences'] > 0
         limits['search_limited'] += report['search_limited']
         limits['limited_true_truncation'] += truncated
         limits['limited_flank_rejection_only'] += rejected and not truncated
         limits['limited_anchor_budget'] += report['anchor_budget_reached'] or mapping['seed_limit_reached']
-        limits['maximal_flank_drop'] += any(w['maximal_flank_dropped_hits'] for w in words)
+        limits['maximal_flank_drop'] += words['maximal_flank_dropped_hits'] > 0
         limits['rescue_eligible'] += mapping['rescue']['eligible_primary_anchors'] > 0
         limits['rescue_ran'] += mapping['rescue']['ran']
         limits['rescue_truncated'] += mapping['rescue']['truncated']

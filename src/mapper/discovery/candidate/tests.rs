@@ -375,7 +375,7 @@ fn a_locus_of_one_mate_passes_the_gate_for_what_the_other_may_add() {
 }
 
 #[test]
-fn a_neighbourhood_search_needs_information_and_reliable_words() {
+fn a_rescue_needs_information_and_reliable_words() {
     let genome = genome(&[random(130, 400)]);
     let k = genome.index.key_len();
     let starts = |query: &SearchRoute, explained: std::ops::Range<usize>| {
@@ -403,7 +403,7 @@ fn a_neighbourhood_search_needs_information_and_reliable_words() {
     assert!(any(starts(&query, 0..50)));
     query.quality.fill(9);
     assert!(!any(starts(&query, 0..50)));
-    // One bad base leaves a word reachable. A second one does not.
+    // One bad base leaves a word reliable. A second one does not.
     query.quality.fill(40);
     query.quality[60] = 2;
     assert!(starts(&query, 0..50)[51]);
@@ -414,7 +414,7 @@ fn a_neighbourhood_search_needs_information_and_reliable_words() {
 }
 
 #[test]
-fn a_well_explained_pair_needs_no_neighbourhood_search() {
+fn a_well_explained_pair_needs_no_rescue() {
     let bases = random(140, 600);
     let genome = genome(std::slice::from_ref(&bases));
     let identified = |queries: &[SearchRoute], seeds: &[CandidateWindow]| {
@@ -550,7 +550,6 @@ fn thinned_hits_are_counted_without_resolving_them() {
                 bases: &repeat,
                 limit: max_postings(),
                 min_flank: (genome.index.stride() - 1).min(3),
-                substitution_starts: None,
             },
             &mut state.scratch,
             |word| {

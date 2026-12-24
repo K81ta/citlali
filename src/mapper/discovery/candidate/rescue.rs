@@ -1,13 +1,14 @@
-//! Spend additional seed work only on the portions left unexplained by
-//! long primary anchors. These ranks never enter the alignment objective.
+//! Give additional anchors to short exact seeds in the portions left
+//! unexplained by long primary anchors. These ranks never enter the
+//! alignment objective.
 use super::packed::{PackedQuery, Scan, MISMATCH};
-use super::{CandidateWindow, CanonicalReference, SearchIndex, SearchRoute, PREFETCH_LEAD};
+use super::{CandidateWindow, CanonicalReference, SearchIndex, SearchRoute};
 use crate::search::Result;
 use std::cmp::Reverse;
 use std::ops::Range;
 
 /// A primary anchor can stop at an error within a continuous match. Extend
-/// it once on its own strand before deciding which regions merit new seeds.
+/// it once on its own strand before deciding which regions merit more anchors.
 /// The extra bases never become anchor support for scoring or confidence.
 /// A short anchor explains nothing unless it accounts for its whole query.
 pub(super) fn explained(
@@ -23,11 +24,11 @@ pub(super) fn explained(
 }
 
 /// Sampling periods and matched bits that an unexplained part beside an anchor
-/// needs for a search of its own.
+/// needs for anchors of its own.
 const GAP_PERIODS: usize = 6;
 const GAP_BITS: i32 = 45;
-/// Least probability that a searched word has at most one error.
-const MIN_REACHABLE: f64 = 0.8;
+/// Least probability that a word has at most one error.
+const MIN_RELIABLE: f64 = 0.8;
 
 /// The probability that at most one base of these qualities is wrong.
 fn at_most_one_error(quality: &[u8]) -> f64 {
@@ -41,9 +42,9 @@ fn at_most_one_error(quality: &[u8]) -> f64 {
 }
 
 /// Coverage belongs to a physical block or to its original mate, regardless
-/// of which strand or conversion found the anchor. Probe one sampling period
-/// at each end and in the middle. An insert or errors near both ends can
-/// leave the only usable word in the interior.
+/// of which strand or conversion found the anchor. Take the words of one
+/// sampling period at each end and in the middle. An insert or errors near
+/// both ends can leave the only usable word in the interior.
 pub(super) fn targets(
     query: &SearchRoute,
     packed: &PackedQuery<'_>,
@@ -74,8 +75,8 @@ pub(super) fn targets(
             continue;
         }
         // An unexplained mate or physical block needs a single sampling
-        // period. Beside an existing anchor, reserve the more expensive
-        // extra-source search for a gap that could identify another source.
+        // period. Beside an existing anchor, reserve the additional anchors
+        // for a gap that could identify another source.
         let whole = first == 0 && end == n;
         let periods = if whole { 1 } else { GAP_PERIODS };
         if first + k + periods * stride - 1 <= end
@@ -91,9 +92,9 @@ pub(super) fn targets(
         }
         first = end + 1;
     }
-    // One substitution must be likely to reach the true word.
+    // Words of unreliable bases rarely show the true source.
     for (start, wanted) in starts.iter_mut().enumerate().filter(|(_, wanted)| **wanted) {
-        *wanted = at_most_one_error(&query.quality[start..start + k]) >= MIN_REACHABLE;
+        *wanted = at_most_one_error(&query.quality[start..start + k]) >= MIN_RELIABLE;
     }
     starts
 }
@@ -106,8 +107,6 @@ pub(super) struct Rescue<'a> {
     reference: &'a CanonicalReference,
     primary: &'a [CandidateWindow],
     limit: usize,
-    /// Seeds whose reference bases are on their way to the caches.
-    pending: Vec<CandidateWindow>,
     pub(super) ranked: Vec<(i32, CandidateWindow)>,
     pub(super) truncated: bool,
 }
@@ -122,39 +121,18 @@ impl<'a> Rescue<'a> {
             reference,
             primary,
             limit,
-            pending: Vec::with_capacity(PREFETCH_LEAD),
             ranked: Vec::with_capacity(limit),
             truncated: false,
         }
     }
 
-    /// Take a seed of a query. Seeds are compared in this order, a few at a
-    /// time, and all of them after `finish` at the end of the query.
+    /// Keep a seed if it is among the best on diagonals of their own.
     pub(super) fn offer(
         &mut self,
         seed: CandidateWindow,
         query: &PackedQuery<'_>,
         k: usize,
     ) -> Result<()> {
-        let contig = &self.reference.contigs()[seed.contig_id as usize];
-        self.reference
-            .prefetch(contig.base_offset + seed.support_reference_start);
-        self.pending.push(seed);
-        if self.pending.len() == PREFETCH_LEAD {
-            self.finish(query, k)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish(&mut self, query: &PackedQuery<'_>, k: usize) -> Result<()> {
-        for i in 0..self.pending.len() {
-            self.compare(self.pending[i], query, k)?;
-        }
-        self.pending.clear();
-        Ok(())
-    }
-
-    fn compare(&mut self, seed: CandidateWindow, query: &PackedQuery<'_>, k: usize) -> Result<()> {
         let score = extend(self.reference, query, seed)?.1
             + matched(
                 self.reference,

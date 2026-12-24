@@ -159,7 +159,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
 }
 
 #[test]
-fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
+fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
     use crate::fragment_record::SamePhysicalInvariant;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
     let temp = tempfile::tempdir().unwrap();
@@ -185,7 +185,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
         } else {
             AnalysisMode::Dna
         };
-        for case in 0..5 {
+        for case in 0..4 {
             let mut fragment: Vec<_> = genome[128..192]
                 .iter()
                 .enumerate()
@@ -205,7 +205,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                     fragment[..36].to_vec(),
                     Some(fragment[fragment.len() - 36..].to_vec()),
                 )
-            } else if case >= 3 {
+            } else if case == 3 {
                 let l = genome[64..96]
                     .iter()
                     .enumerate()
@@ -216,10 +216,8 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                     .enumerate()
                     .map(|(i, &b)| (b, Some(256 + i as u64)))
                     .collect();
-                // Both corruptions break every exact seed. Only the first
-                // leaves any true word with just one substitution.
-                let spacing = if case == 3 { 7 } else { 3 };
-                for i in (spacing - 1..r.len()).step_by(spacing) {
+                // Break every exact seed.
+                for i in (2..r.len()).step_by(3) {
                     r[i].0 = match r[i].0 {
                         b'A' => b'C',
                         b'C' => b'A',
@@ -261,7 +259,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
             let windows =
                 discover_candidate_windows(evidence, &reference, &indexes, mode, &memory, 0)
                     .unwrap();
-            if case >= 3 {
+            if case == 3 {
                 let recovered = windows.anchors.iter().any(|anchor| {
                     anchor.raw_role == Some(ReadRole::R2)
                         && anchor.orientation == GenomicOrientation::Forward
@@ -271,7 +269,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                                     - evidence.template_offsets(ReadRole::R1).len())
                                     as u64
                 });
-                assert_eq!(recovered, case == 3, "case {case}, meth={meth}");
+                assert!(!recovered, "meth={meth}");
             }
             let p = ProductionMappingPolicy::for_reference(
                 mode,
@@ -307,7 +305,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
                 if let Some(coordinate) = raw.reference_coordinate {
                     // Insertions in a homopolymer can choose different physical
                     // labels; invariant coordinates outside that ambiguity must be true.
-                    if case != 4 || raw.raw.role == ReadRole::R1 {
+                    if case != 3 || raw.raw.role == ReadRole::R1 {
                         assert_eq!(
                             Some(coordinate),
                             expected,
@@ -328,7 +326,7 @@ fn indels_and_rescued_mates_preserve_truth_and_unplaced_observations() {
             }
             assert!(
                 known
-                    >= if case == 4 {
+                    >= if case == 3 {
                         left.len()
                     } else {
                         left.len() + right.as_ref().map_or(0, Vec::len) - 8

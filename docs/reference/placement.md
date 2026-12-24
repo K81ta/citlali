@@ -48,7 +48,7 @@ When the mates are searched separately, one mate can have hits at a place where 
 
 A source supported by such a hit has an [unresolved competitor](bam.md#estimated-mapq), so its MAPQ is at most 19.
 
-A well-supported interval can start an extra search for a shorter piece of the fragment. This search uses exact words and words with one substitution. It is skipped if the leading pair of hits, or the leading hit of a resolved fragment, already matches at least 60 bits of each mate. Otherwise it needs
+A well-supported interval can lead to extra hits for a shorter piece of the fragment. They come from the short exact hits that the first selection left out. This step is skipped if the leading pair of hits, or the leading hit of a resolved fragment, already matches at least 60 bits of each mate. Otherwise it needs
 
 - enough unexplained sequence: six sampling periods of the index and 45 bits in a partly explained block, or one period in a wholly unexplained block; and
 - words that have at most one sequencing error with a probability of at least 0.8, by their base qualities.
@@ -69,7 +69,7 @@ At a junction, inserted bases can come from a short periodic pattern or from ano
 
 The search is heuristic, so a better place can be missed. It limits
 
-- the index entries examined for repetitive words: 256 for each word, and 8 for each word with a substitution;
+- the index entries examined for repetitive words: 256 for each word;
 - the chains compared: 512 per search;
 - the hits kept: 48 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
 - the competing placements kept.

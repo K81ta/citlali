@@ -148,8 +148,8 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         * (std::mem::size_of::<crate::search::batch::WordHit>()
             + std::mem::size_of::<(usize, usize)>());
     // Query digits, keys, packed bases, covered positions, the best bits at
-    // each position and neighbourhood starts. Only a bounded set of distinct
-    // extra diagonals survives streaming selection.
+    // each position and rescue starts. Only a bounded set of distinct extra
+    // diagonals survives the rescue.
     contexts
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
@@ -163,10 +163,9 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         )
 }
 
-enum Probe<'a> {
+enum Probe {
     Independent,
     Paired,
-    Neighbourhood(&'a [bool]),
 }
 
 #[derive(Default)]
@@ -180,18 +179,13 @@ fn collect(
     index: &SearchIndex,
     id: usize,
     query: &SearchRoute,
-    probe: Probe<'_>,
+    probe: Probe,
     state: &mut DiscoverState,
     mut consume: impl FnMut(CandidateWindow) -> crate::search::Result<()>,
 ) -> Result<(), MapperError> {
     let k = index.key_len();
     let min_flank = (index.stride() - 1).min(3);
-    // A neighbourhood probes k * (radix - 1) keys per start. Share
-    // the posting work across those keys.
-    let (substitution_starts, limit) = match probe {
-        Probe::Neighbourhood(starts) => (Some(starts), max_postings() / 32),
-        _ => (None, max_postings()),
-    };
+    let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
     let discriminating = match query.space() {
@@ -209,7 +203,6 @@ fn collect(
                 bases: &query.bases,
                 limit,
                 min_flank,
-                substitution_starts,
             },
             &mut state.scratch,
             |word| {
@@ -784,7 +777,7 @@ pub(super) fn discover(
     )?;
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
-    // The neighbourhood search keeps its slots. Both draw on the same budget.
+    // The rescue of short arms keeps its slots. Both draw on the same budget.
     let additional = budget.saturating_sub(SearchPolicy::primary_anchors());
     let extra = additional.min(SearchPolicy::rescue_anchors());
     let local = (additional - extra).min(SearchPolicy::local_anchors());
@@ -820,9 +813,8 @@ pub(super) fn discover(
                 rescue_trace.ran = true;
             }
             let k = index.key_len();
-            // A low-ranked exact word can support the same short arm as a
-            // neighbouring key. They compete for the same additional slots.
-            for seed in seeds
+            // A low-ranked exact word can support a short arm.
+            for &seed in seeds
                 .iter()
                 .filter(|s| s.query == id && s.query_end - s.query_start < 2 * k)
             {
@@ -831,22 +823,10 @@ pub(super) fn discover(
                     .any(|&x| x)
                 {
                     rescue
-                        .offer(*seed, &ranking.packed[id], k)
+                        .offer(seed, &ranking.packed[id], k)
                         .map_err(MapperError::Search)?;
                 }
             }
-            collect(
-                reference,
-                index,
-                id,
-                query,
-                Probe::Neighbourhood(&starts),
-                &mut state,
-                |s| rescue.offer(s, &ranking.packed[id], k),
-            )?;
-            rescue
-                .finish(&ranking.packed[id], k)
-                .map_err(MapperError::Search)?;
         }
         state.diagnostics.anchor_budget_reached |= rescue.truncated;
         #[cfg(feature = "diagnostics")]
