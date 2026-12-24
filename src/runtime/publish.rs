@@ -62,10 +62,16 @@ impl StagedDir {
         &self.parent
     }
 
-    pub(crate) fn publish(self) -> io::Result<()> {
+    pub(crate) fn publish(mut self) -> io::Result<()> {
+        self.try_publish()
+    }
+
+    /// Keep ownership of the staging directory on failure so its caller may
+    /// recover a completed file before the rest of the stage is discarded.
+    pub(crate) fn try_publish(&mut self) -> io::Result<()> {
         crate::runtime::cancel::check().map_err(io::Error::other)?;
         renamore::rename_exclusive(self.temp.path(), &self.target)?;
-        let _ = self.temp.keep();
+        self.temp.disable_cleanup(true);
         // Atomic rename already made the published directory visible.
         // Parent directory sync improves durability where supported, but
         // must not turn a published directory into a reported failure.
