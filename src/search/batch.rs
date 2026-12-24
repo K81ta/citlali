@@ -31,26 +31,41 @@ pub(crate) struct WordQuery<'a> {
     pub(crate) min_flank_score: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct WordHit {
     /// Reference coordinate of the word itself before extension.
     pub(crate) global: u64,
     pub(crate) left: u8,
     pub(crate) right: u8,
     pub(crate) score: u8,
+    left_errors: u8,
+    right_errors: u8,
 }
 
 impl WordHit {
     #[inline]
-    fn scored(global: u64, left: u8, right: u8) -> Self {
-        let left = LEFT_SCORES[usize::from(left)];
-        let right = RIGHT_SCORES[usize::from(right)];
+    fn scored(global: u64, left_errors: u8, right_errors: u8) -> Self {
+        let left = LEFT_SCORES[usize::from(left_errors)];
+        let right = RIGHT_SCORES[usize::from(right_errors)];
         Self {
             global,
             left: left.length,
             right: right.length,
             score: left.value + right.value,
+            left_errors,
+            right_errors,
         }
+    }
+
+    /// Mismatches inside the winning flank prefixes, anchored at the end
+    /// of the hit: bit zero corresponds to its last base.
+    pub(crate) fn mismatch_mask(self, k: usize) -> u32 {
+        if self.score == self.left + self.right {
+            return 0;
+        }
+        let left = u32::from(self.left_errors) & ((1 << self.left) - 1);
+        let right = u32::from(self.right_errors) >> (8 - self.right);
+        left << (k + usize::from(self.right)) | right
     }
 }
 
@@ -551,7 +566,13 @@ impl SearchIndex {
                     #[cfg(feature = "diagnostics")]
                     &mut tally,
                 )?;
-                assert_eq!(*hits, confirmed);
+                // Confirmation does not inspect bases beyond the winning
+                // prefix, so compare only the bits that affect the emitted hit.
+                assert_eq!(hits.len(), confirmed.len());
+                let result = |h: WordHit| (h.global, h.left, h.right, h.score, h.mismatch_mask(k));
+                for (&packed, verified) in hits.iter().zip(confirmed) {
+                    assert_eq!(result(packed), result(verified));
+                }
                 #[cfg(feature = "diagnostics")]
                 tally.finish(bucket.len(), available, examined);
             }
@@ -677,6 +698,15 @@ mod tests {
                             .iter()
                             .map(|h| {
                                 let (contig, position) = cursor.locate(h.global, k).unwrap();
+                                let seq = sequences[contig as usize];
+                                let query_end = word.start + k + usize::from(h.right);
+                                let reference_end = position as usize + k + usize::from(h.right);
+                                let expected_errors = (0..usize::from(h.left + h.right) + k)
+                                    .filter(|&i| {
+                                        !same(query[query_end - i - 1], seq[reference_end - i - 1])
+                                    })
+                                    .fold(0_u32, |mask, i| mask | (1 << i));
+                                assert_eq!(h.mismatch_mask(k), expected_errors, "{space:?}");
                                 (contig, position, h.left, h.right, h.score)
                             })
                             .collect();

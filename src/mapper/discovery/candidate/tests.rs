@@ -114,7 +114,7 @@ fn exact(query: usize, contig_id: u64, start: usize, length: usize) -> Candidate
         support_reference_start: start as u64,
         support_reference_end: (start + length) as u64,
         sampling: Sampling::NONE,
-        mismatches: 0,
+        mismatches: Mismatches::default(),
         max_word_conflicts: 0,
     }
 }
@@ -132,7 +132,7 @@ fn work_ranking_uses_evidence_not_raw_window_length() {
     short.query_start = 6;
     short.query_end = 25;
     let mut long = exact(0, 1, 0, 31);
-    long.mismatches = 4;
+    long.mismatches = Mismatches(1 << 24 | 1 << 23 | 1 << 7 | 1 << 6);
     let mut seeds = vec![short, long];
     let ranks = chain(&g.reference, &q, &seeds).unwrap();
     assert_eq!((ranks[0].score, ranks[1].score), (19, 19));
@@ -152,11 +152,11 @@ fn coalesced_windows_charge_each_transformed_difference_once() {
     let g = genome(&[vec![b'T'; 5], genome_bases.to_vec()]);
     let q = [route(ReadRole::R1, &query)];
     let mut first = exact(0, 1, 0, 12);
-    first.mismatches = 1;
+    first.mismatches = Mismatches(1 << 1);
     let mut second = exact(0, 1, 8, 12);
     second.query_start = 8;
     second.query_end = 20;
-    second.mismatches = 2;
+    second.mismatches = Mismatches(1 << 9 | 1 << 1);
     let mut seeds = vec![first, second, second];
     merge(&g.reference, &q, &mut seeds).unwrap();
     assert_eq!(seeds.len(), 1);
@@ -165,7 +165,7 @@ fn coalesced_windows_charge_each_transformed_difference_once() {
         (
             merged.query_start,
             merged.query_end,
-            merged.mismatches,
+            merged.mismatches.total(),
             merged.score()
         ),
         (0, 20, 2, 14)
@@ -180,6 +180,51 @@ fn coalesced_windows_charge_each_transformed_difference_once() {
 }
 
 #[test]
+fn repeated_compaction_preserves_suffix_counts_when_a_mask_overflows() {
+    let query = [b'A'; 50];
+    let mut sequence = query;
+    for q in [1, 27, 39, 48] {
+        sequence[q] = b'C';
+    }
+    let g = genome(&[vec![b'T'; 9], sequence.to_vec()]);
+    let q = [route(ReadRole::R1, &query)];
+    let seed = |start: usize, end: usize, errors: &[usize]| {
+        let mut s = exact(0, 1, start, end - start);
+        s.query_start = start;
+        s.query_end = end;
+        s.mismatches = Mismatches(
+            errors
+                .iter()
+                .fold(0, |mask, &p| mask | (1 << (end - p - 1))),
+        );
+        s
+    };
+    let mut seeds = vec![seed(0, 31, &[1, 27])];
+    for (start, end, errors, expected_mask) in [
+        (20, 32, &[27][..], Some(1 << 30 | 1 << 4)),
+        (22, 33, &[27][..], None),
+        (24, 43, &[27, 39][..], None),
+        (36, 50, &[39, 48][..], None),
+    ] {
+        seeds.push(seed(start, end, errors));
+        merge(&g.reference, &q, &mut seeds).unwrap();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].mismatches.mask(), expected_mask);
+        assert_eq!(seeds[0].query_end, end);
+        for n in 0..=end {
+            let expected = sequence[end - n..end]
+                .iter()
+                .filter(|&&b| b == b'C')
+                .count();
+            assert_eq!(
+                seeds[0].suffix_mismatches(n, &g.reference, &q).unwrap() as usize,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn chaining_charges_only_discrepancies_in_new_query_and_reference_support() {
     let mut seq = vec![b'A'; 32];
     // The second diagonal has one mismatch in its five newly credited bases.
@@ -190,7 +235,7 @@ fn chaining_charges_only_discrepancies_in_new_query_and_reference_support() {
     let mut second = exact(0, 0, 11, 11);
     second.query_start = 10;
     second.query_end = 21;
-    second.mismatches = 1;
+    second.mismatches = Mismatches(1 << 3);
     let ranks = chain(&g.reference, &q, &[first, second]).unwrap();
     // 16 previous, +2 newly covered, -4 for the one-base diagonal shift.
     assert_eq!((ranks[1].parent, ranks[1].score), (0, 14));

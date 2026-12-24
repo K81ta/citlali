@@ -33,11 +33,53 @@ pub(super) struct CandidateWindow {
     pub support_reference_start: u64,
     pub support_reference_end: u64,
     pub sampling: Sampling,
-    // Mismatches in the search alphabet, counting each covered position once.
-    mismatches: u32,
+    mismatches: Mismatches,
     // An extended word is at most 31 bases. Merged words overlap, so a
     // sum would count the same incompatible observation repeatedly.
     max_word_conflicts: u8,
+}
+
+/// Bit zero is the last base in the window. Exact windows need no positions,
+/// and a long merged window can still have all of its errors near the end.
+/// Only when a mismatch moves past the 31 stored positions is its position
+/// dropped. The total remains exact, and a partial count can still be read
+/// from the query and reference as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Mismatches(u32);
+
+impl Mismatches {
+    const COUNT_ONLY: u32 = 1 << 31;
+
+    fn total(self) -> u32 {
+        if self.0 < Self::COUNT_ONLY {
+            self.0.count_ones()
+        } else {
+            self.0 ^ Self::COUNT_ONLY
+        }
+    }
+
+    fn mask(self) -> Option<u32> {
+        (self.0 < Self::COUNT_ONLY).then_some(self.0)
+    }
+
+    fn suffix(mask: u32, n: usize) -> u32 {
+        mask & ((1 << n.min(31)) - 1)
+    }
+
+    fn append(
+        self,
+        other: Self,
+        length: usize,
+        count_added: impl FnOnce() -> crate::search::Result<u32>,
+    ) -> crate::search::Result<Self> {
+        // A shift must not move an error into the count-only marker.
+        if length < self.0.leading_zeros() as usize {
+            if let Some(mask) = other.mask() {
+                return Ok(Self((self.0 << length) | Self::suffix(mask, length)));
+            }
+        }
+        Ok(Self(Self::COUNT_ONLY | (self.total() + count_added()?)))
+    }
 }
 
 impl CandidateWindow {
@@ -46,11 +88,11 @@ impl CandidateWindow {
     }
 
     fn score(&self) -> i64 {
-        (self.query_end - self.query_start) as i64 - 3 * i64::from(self.mismatches)
+        (self.query_end - self.query_start) as i64 - 3 * i64::from(self.mismatches.total())
     }
 
-    /// Mismatches in the newly covered end of a seed. The count from the
-    /// lookup is sufficient except when a non-exact seed is split by overlap.
+    /// Mismatches in the newly covered end of a seed. Only a partial
+    /// count in a merged window that has lost its mask needs a comparison.
     fn suffix_mismatches(
         &self,
         n: usize,
@@ -58,11 +100,16 @@ impl CandidateWindow {
         queries: &[SearchRoute],
     ) -> crate::search::Result<u32> {
         let len = self.query_end - self.query_start;
-        if n == 0 || self.mismatches == 0 {
-            return Ok(0);
+        if let Some(mask) = self.mismatches.mask() {
+            return Ok(if mask == 0 {
+                0
+            } else {
+                Mismatches::suffix(mask, n).count_ones()
+            });
         }
-        if n == len {
-            return Ok(self.mismatches);
+        let mismatches = self.mismatches.total();
+        if n == 0 || n == len {
+            return Ok(if n == 0 { 0 } else { mismatches });
         }
         // Compare whichever is shorter: the new suffix or its complement.
         let split = self.query_end - n;
@@ -85,16 +132,12 @@ impl CandidateWindow {
             let x = space.digit(query.bases[q]);
             if x.is_none() || x != space.digit(y) {
                 count += 1;
-                if count == self.mismatches {
+                if count == mismatches {
                     break;
                 }
             }
         }
-        Ok(if prefix {
-            self.mismatches - count
-        } else {
-            count
-        })
+        Ok(if prefix { mismatches - count } else { count })
     }
 
     /// An anchor on a true diagonal that discovery did not retain.
@@ -113,7 +156,7 @@ impl CandidateWindow {
             support_reference_start: reference_start,
             support_reference_end: reference_start + query_range.len() as u64,
             sampling: Sampling::NONE,
-            mismatches: 0,
+            mismatches: Mismatches::default(),
             max_word_conflicts: 0,
         };
         let known = retained
@@ -290,7 +333,7 @@ fn collect(
                         sampling: Sampling::WORD_UNEXAMINED
                             .when(word.unexamined() > 0)
                             .union(Sampling::WORD_TIES_DROPPED.when(tied_omissions)),
-                        mismatches: u32::from(hit.left + hit.right - hit.score) / 3,
+                        mismatches: Mismatches(hit.mismatch_mask(k)),
                         max_word_conflicts: conflicts,
                     })
                 };
@@ -381,12 +424,17 @@ fn merge(
                 && last.query_end >= seed.query_start
             {
                 if seed.query_end > last.query_end {
-                    last.mismatches += if last.mismatches == 0 {
-                        // The shared part is exact on the same diagonal.
-                        seed.mismatches
+                    let extension = seed.query_end - last.query_end;
+                    if last.mismatches.0 == 0 {
+                        // On the same diagonal, the shared part cannot have
+                        // errors if the earlier window is exact.
+                        last.mismatches = seed.mismatches;
                     } else {
-                        seed.suffix_mismatches(seed.query_end - last.query_end, reference, queries)?
-                    };
+                        last.mismatches =
+                            last.mismatches.append(seed.mismatches, extension, || {
+                                seed.suffix_mismatches(extension, reference, queries)
+                            })?;
+                    }
                     last.query_end = seed.query_end;
                 }
                 last.support_reference_end =
