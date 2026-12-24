@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn retained_chunk_headroom_only_limits_memory_bound_parallelism() {
-        let plan = |mib, threads| {
+        let plan = |mib: usize, threads: usize| {
             runtime_config(
                 ProductionMappingPolicy::for_reference(AnalysisMode::Dna, 1_000_000),
                 SearchPolicy::DEFAULT_MAX_MATE_GAP,
