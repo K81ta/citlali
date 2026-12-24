@@ -18,9 +18,6 @@ use crate::runtime::memory::btree_bytes;
 
 trait Heap {
     fn heap(&self) -> usize;
-    fn observations(&self) -> usize {
-        0
-    }
 }
 
 macro_rules! plain {
@@ -30,6 +27,7 @@ plain!(
     u8,
     u64,
     usize,
+    RawAtom,
     RawInterval,
     ObservationAnnotation,
     RawReferenceInvariant,
@@ -39,14 +37,6 @@ plain!(
     ComponentMapqEvidence,
     PhysicalFragmentFacts
 );
-impl Heap for RawAtom {
-    fn heap(&self) -> usize {
-        0
-    }
-    fn observations(&self) -> usize {
-        2
-    }
-}
 impl<T> Heap for super::compact::RowCount<T> {
     fn heap(&self) -> usize {
         if self.count == 0 {
@@ -58,17 +48,11 @@ impl<T> Heap for super::compact::RowCount<T> {
                 .saturating_mul(size_of::<T>())
         }
     }
-    fn observations(&self) -> usize {
-        self.count.saturating_mul(2)
-    }
 }
 
 impl<T: Heap> Heap for Option<T> {
     fn heap(&self) -> usize {
         self.as_ref().map_or(0, Heap::heap)
-    }
-    fn observations(&self) -> usize {
-        self.as_ref().map_or(0, Heap::observations)
     }
 }
 
@@ -79,15 +63,12 @@ fn add(a: usize, b: usize) -> usize {
 struct Seq<T, Owned = T> {
     count: usize,
     bytes: usize,
-    observations: usize,
-    marker: PhantomData<(T, Owned)>,
+    last: Option<T>,
+    marker: PhantomData<Owned>,
 }
 impl<T, Owned> Heap for Seq<T, Owned> {
     fn heap(&self) -> usize {
         self.bytes
-    }
-    fn observations(&self) -> usize {
-        self.observations
     }
 }
 impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> {
@@ -104,7 +85,7 @@ impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> 
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut count = 0usize;
                 let mut nested = 0usize;
-                let mut observations = 0usize;
+                let mut last = None;
                 while let Some(value) = seq.next_element::<T>()? {
                     count = count
                         .checked_add(1)
@@ -112,9 +93,7 @@ impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> 
                     nested = nested
                         .checked_add(value.heap())
                         .ok_or_else(|| A::Error::custom("nested allocation size overflow"))?;
-                    observations = observations
-                        .checked_add(value.observations())
-                        .ok_or_else(|| A::Error::custom("observation count overflow"))?;
+                    last = Some(value);
                 }
                 let slots = if count == 0 {
                     0
@@ -131,7 +110,7 @@ impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> 
                 Ok(Seq {
                     count,
                     bytes,
-                    observations,
+                    last,
                     marker: PhantomData,
                 })
             }
@@ -172,7 +151,6 @@ macro_rules! layout {
         struct $name { $($field: $ty),* }
         impl Heap for $name {
             fn heap(&self) -> usize { let bytes = 0usize; $(let bytes = add(bytes, self.$heap.heap());)* bytes }
-            fn observations(&self) -> usize { let count = 0usize; $(let count = add(count, self.$heap.observations());)* count }
         }
     };
 }
@@ -203,9 +181,17 @@ pub(super) fn record(bytes: &[u8]) -> Result<(usize, usize)> {
     if !trailing.is_empty() {
         return Err(err("artifact record has trailing bytes"));
     }
+    let end = |read: &ReadLayout| {
+        let interval = read.template_intervals.last;
+        template_bases(interval.map_or(0, |last| last.end), read.sequence.count)
+    };
     let scratch = validation_bytes(
-        layout.representative.observations(),
-        layout.all_best.as_ref().map(|c| c.raw_reference.count),
+        add(end(&layout.r1), layout.r2.as_ref().map_or(0, end)),
+        layout.representative.is_some(),
+        layout
+            .all_best
+            .as_ref()
+            .map_or(0, |c| c.raw_reference.count),
     );
     let owned = layout.heap();
     let admission = owned
@@ -215,25 +201,37 @@ pub(super) fn record(bytes: &[u8]) -> Result<(usize, usize)> {
 }
 
 pub(super) fn validation_for_record(record: &FragmentRecord) -> usize {
-    let observations = record
-        .representative
-        .as_ref()
-        .map_or(0, |r| r.max_validation_observations());
+    let bases = crate::input::ReadRole::ALL.map(|role| {
+        let length = record.raw_read(role).map_or(0, |read| read.sequence.len());
+        template_bases(record.raw_template_end(role), length)
+    });
     validation_bytes(
-        observations,
-        record.all_best.as_ref().map(|c| c.raw_reference.len()),
+        add(bases[0], bases[1]),
+        record.representative.is_some(),
+        record
+            .all_best
+            .as_ref()
+            .map_or(0, |c| c.raw_reference.len()),
     )
 }
 
-fn validation_bytes(observations: usize, raw: Option<usize>) -> usize {
-    // Representative scratch is reserved once for at most two observations per
-    // column or insertion. All-best checks the sorted raw correspondence view.
-    let representative = observations.saturating_mul(size_of::<RawObservationKey>());
-    let all_best = raw
-        .unwrap_or(0)
-        .saturating_mul(size_of::<&RawReferenceInvariant>());
+/// The intervals are not validated yet. One that passes the read end is
+/// rejected before any table is made.
+fn template_bases(end: u64, length: usize) -> usize {
+    usize::try_from(end).map_or(length, |end| end.min(length))
+}
+
+fn validation_bytes(bases: usize, representative: bool, all_best_rows: usize) -> usize {
+    // Each table has one entry for every base up to the Template end: a
+    // reference to an all-best row, or one byte for the representative. The
+    // second is freed before the first is made.
+    let entry = if all_best_rows > 0 {
+        size_of::<Option<&RawReferenceInvariant>>()
+    } else {
+        usize::from(representative)
+    };
     add(
-        representative.max(all_best),
+        bases.saturating_mul(entry),
         2 * size_of::<super::super::MoleculeEndpoint>(),
     )
 }
