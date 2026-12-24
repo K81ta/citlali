@@ -420,7 +420,8 @@ mod tests {
         let overlap = profiles.relation(RelationKey::Overlap {
             raw_fragment_length: 6,
         });
-        let resolved = evidence.for_physical_overlap(6);
+        let chosen = evidence.resolved_interpretation(6);
+        let resolved = FragmentEvidenceView::new(raw, &chosen);
         assert_eq!(resolved.template_offsets(ReadRole::R1), 0..6);
         assert!(resolved.mapping_eligible(ReadRole::R1, 3));
         assert!(!resolved.mapping_eligible(ReadRole::R1, 4));
@@ -478,8 +479,9 @@ mod tests {
             if evidence.read(ReadRole::R2).is_some() {
                 check(evidence, RelationKey::Separated);
                 // A known short insert trims both template prefixes before profiling.
+                let chosen = evidence.resolved_interpretation(3);
                 check(
-                    evidence.for_physical_overlap(3),
+                    FragmentEvidenceView::new(raw, &chosen),
                     RelationKey::Overlap {
                         raw_fragment_length: 3,
                     },
@@ -585,7 +587,8 @@ mod tests {
         };
         let relation = profiles.relation(key);
         assert_eq!(relation.length, 8);
-        let evidence = profiles.evidence.for_physical_overlap(8);
+        let chosen = profiles.evidence.resolved_interpretation(8);
+        let evidence = FragmentEvidenceView::new(profiles.evidence.raw(), &chosen);
         assert_eq!(evidence.terminal_start(ReadRole::R1), Some(8));
         assert_eq!(evidence.terminal_start(ReadRole::R2), Some(8));
         let observations: Vec<_> = (0..relation.length)

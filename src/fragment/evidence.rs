@@ -1,6 +1,6 @@
-//! Borrowed raw observations and their one reference-independent interpretation.
+//! Borrowed raw observations and the currently selected fragment interpretation.
 
-use super::{FragmentInterpretation, PhysicalOrigin, RawProvenanceInterval};
+use super::{FragmentExtent, FragmentInterpretation};
 use crate::input::{FragmentId, FragmentView, ReadRole, ReadView};
 
 #[derive(Clone, Copy)]
@@ -20,7 +20,6 @@ impl ObservedBlock {
 pub(crate) struct FragmentEvidenceView<'a, 'i> {
     raw: FragmentView<'a>,
     interpretation: &'i FragmentInterpretation,
-    resolved_overlap: Option<usize>,
 }
 
 impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
@@ -31,7 +30,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         Self {
             raw,
             interpretation,
-            resolved_overlap: None,
         }
     }
 
@@ -47,10 +45,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         self.raw.global_ordinal()
     }
 
-    pub(crate) fn annotations(self) -> &'i [RawProvenanceInterval] {
-        &self.interpretation.annotations
-    }
-
     pub(crate) fn read(self, role: ReadRole) -> Option<ReadView<'a>> {
         match role {
             ReadRole::R1 => Some(self.raw.r1()),
@@ -59,17 +53,19 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     }
 
     pub(crate) fn terminal_start(self, role: ReadRole) -> Option<usize> {
-        self.resolved_overlap.map_or_else(
-            || self.interpretation.terminal_start(role),
-            |length| {
-                self.read(role)
-                    .and_then(|read| (length < read.sequence().len()).then_some(length))
-            },
-        )
+        let end = self.extent().end(role)?;
+        (end < self.read(role)?.sequence().len()).then_some(end)
     }
 
-    pub(crate) fn physical_origin(self) -> PhysicalOrigin {
-        self.interpretation.physical_origin
+    pub(crate) fn extent(self) -> FragmentExtent {
+        self.interpretation.extent
+    }
+
+    /// Raw adapter/overlap evidence, not a terminal bound inferred by mapping.
+    pub(crate) fn input_technical(self, role: ReadRole, offset: usize) -> bool {
+        let extent = self.extent();
+        !matches!(extent, FragmentExtent::Reference(_))
+            && extent.end(role).is_some_and(|end| offset >= end)
     }
 
     pub(crate) fn overlap_adapter_conflict(self) -> bool {
@@ -77,8 +73,11 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     }
 
     pub(crate) fn physical_overlap(self) -> Option<usize> {
-        self.resolved_overlap
-            .or(self.interpretation.physical_overlap)
+        // A unique adapter can establish the length of a single-end fragment,
+        // but there is no mate overlap to search or project.
+        self.extent()
+            .length()
+            .filter(|_| self.raw.reads().len() == 2)
     }
 
     pub(crate) fn has_end_trim(self) -> bool {
@@ -91,26 +90,23 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         raw_offset < self.interpretation.primer_lengths[role.index()]
     }
 
-    /// Reference-supported relation resolution uses the same physical owner
-    /// for finalization and record capture as direct inference.
-    pub(crate) fn for_physical_overlap(self, length: usize) -> Self {
-        Self {
-            resolved_overlap: Some(length),
-            ..self
+    /// Selecting the same input length preserves its evidence source. Only an
+    /// open pair with observations on both mates can propose a reference overlap.
+    pub(crate) fn resolved_interpretation(self, length: usize) -> FragmentInterpretation {
+        let extent = match self.extent() {
+            FragmentExtent::Open { mate_ends } => {
+                debug_assert_eq!(mate_ends, [None; 2]);
+                FragmentExtent::Reference(length)
+            }
+            known => {
+                debug_assert_eq!(known.length(), Some(length));
+                known
+            }
+        };
+        FragmentInterpretation {
+            extent,
+            ..*self.interpretation
         }
-    }
-
-    pub(crate) fn resolved_terminal_annotations(
-        self,
-    ) -> impl Iterator<Item = RawProvenanceInterval> + use<'a, 'i> {
-        let length = self
-            .resolved_overlap
-            .filter(|_| self.interpretation.physical_overlap.is_none());
-        ReadRole::ALL.into_iter().filter_map(move |role| {
-            let start = length?;
-            let end = self.read(role)?.sequence().len();
-            RawProvenanceInterval::terminal_technical(role, start, end)
-        })
     }
 
     pub(crate) fn trim_mask(self, length: Option<usize>) -> super::FragmentEndMask {
@@ -154,9 +150,11 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     pub(crate) fn template_offsets(self, role: ReadRole) -> std::ops::Range<usize> {
         // Primer and technical annotations affect use of individual observations.
         // Only a terminal suffix shortens the prefix retained for the template.
+        let read_len = self.read(role).map_or(0, |read| read.sequence().len());
         0..self
-            .terminal_start(role)
-            .unwrap_or_else(|| self.read(role).map_or(0, |read| read.sequence().len()))
+            .extent()
+            .end(role)
+            .map_or(read_len, |end| end.min(read_len))
     }
 
     /// A physical piece intersects each read's template prefix in at most one
@@ -211,7 +209,7 @@ mod tests {
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.fragment_id(), raw.id());
         assert_eq!(evidence.global_ordinal(), raw.global_ordinal());
-        assert!(evidence.annotations().is_empty());
+        assert_eq!(evidence.extent(), FragmentExtent::OPEN);
         for role in ReadRole::ALL {
             let observed = evidence.read(role).unwrap();
             let original = raw.read(observed.role()).unwrap();

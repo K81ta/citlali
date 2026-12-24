@@ -398,16 +398,8 @@ fn record_memory_upper_bound(
     }
     raw_bytes
         .checked_mul(48)
-        .and_then(|n| {
-            evidence
-                .annotations()
-                .len()
-                // Reference-supported raw overlap can add one terminal
-                // annotation per mate before owned capture.
-                .checked_add(2)
-                .and_then(|count| count.checked_mul(std::mem::size_of::<ObservationAnnotation>()))
-                .and_then(|annotations| n.checked_add(annotations))
-        })
+        // The captured record has at most one terminal suffix per mate.
+        .and_then(|n| n.checked_add(2 * std::mem::size_of::<ObservationAnnotation>()))
         .and_then(|n| {
             // A source has at least one assigned atom. Even one source per
             // observation needs only its confidence, one endpoint piece and
