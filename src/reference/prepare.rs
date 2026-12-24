@@ -138,40 +138,12 @@ fn parse_fasta_streaming(
     bases: &mut GlobalBaseWriter,
     mut rank: Option<&mut RankWriter>,
 ) -> Result<Vec<ContigRecord>> {
-    let source = open_fasta(input)?;
-    let bounded = crate::runtime::parser_io::BoundedBufRead::new(source);
-    let mut reader = fasta::io::Reader::new(bounded);
-    let mut definition = fasta::record::Definition::default();
+    let mut reader = fasta::io::Reader::new(open_fasta(input)?);
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
     let mut until_check = 0;
 
-    loop {
-        reader
-            .get_mut()
-            .begin_unit(false, crate::runtime::parser_io::MAX_PARSER_UNIT_BYTES);
-        let definition_bytes = match reader.read_definition(&mut definition) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                reader.get_mut().finish_unit();
-                if let Some(limit) = crate::runtime::parser_io::parser_unit_limit(&error) {
-                    return Err(invalid(format!(
-                        "FASTA definition exceeds parser workspace limit of {limit} bytes"
-                    )));
-                }
-                if error.kind() == std::io::ErrorKind::InvalidData {
-                    return Err(invalid(format!("invalid FASTA definition: {error}")));
-                }
-                return Err(error.into());
-            }
-        };
-        reader.get_mut().finish_unit();
-
-        if definition_bytes == 0 {
-            break;
-        }
-
-        let name = validate_contig_name(definition.name().as_ref())?;
+    while let Some(name) = read_contig_name(reader.get_mut())? {
         if !seen.insert(name.clone()) {
             return Err(invalid(format!("duplicate contig ID: {name}")));
         }
@@ -220,6 +192,37 @@ fn parse_fasta_streaming(
     }
 
     Ok(contigs)
+}
+
+/// Only the identifier is stored in the reference. Skip the description in
+/// the stream instead of constructing and retaining an arbitrary-sized line.
+fn read_contig_name(reader: &mut impl BufRead) -> Result<Option<String>> {
+    match reader.fill_buf()?.first() {
+        None => return Ok(None),
+        Some(b'>') => reader.consume(1),
+        _ => return Err(invalid("invalid FASTA definition: expected '>'")),
+    }
+    let mut name = Vec::new();
+    loop {
+        let part = reader.fill_buf()?;
+        if part.is_empty() {
+            break;
+        }
+        let end = part.iter().position(u8::is_ascii_whitespace);
+        let n = end.unwrap_or(part.len());
+        // Keep the existing allocation guard for the identifier itself, not
+        // the ignored description, whose length need not be bounded.
+        if name.len() + n > 64 * 1024 * 1024 {
+            return Err(invalid("FASTA contig ID exceeds 64 MiB"));
+        }
+        name.extend_from_slice(&part[..n]);
+        reader.consume(n);
+        if end.is_some() {
+            reader.skip_until(b'\n')?;
+            break;
+        }
+    }
+    validate_contig_name(&name).map(Some)
 }
 
 fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
@@ -276,6 +279,20 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fasta_descriptions_do_not_have_to_fit_in_memory() {
+        // Split the identifier and its delimiters across buffer boundaries.
+        let input = b">chromosome ignored description\r\nACGT";
+        let mut reader = io::BufReader::with_capacity(3, input.as_slice());
+        assert_eq!(
+            read_contig_name(&mut reader).unwrap().as_deref(),
+            Some("chromosome")
+        );
+        let mut seq = Vec::new();
+        reader.read_to_end(&mut seq).unwrap();
+        assert_eq!(seq, b"ACGT");
+    }
 
     #[test]
     fn sam_reference_name_contract() {

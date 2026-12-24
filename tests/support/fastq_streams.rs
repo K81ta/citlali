@@ -174,7 +174,7 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
         (
             Some([r1[0].as_slice(), b"@bad/1\nA\n+\n!bad\n"].concat()),
             None,
-            "sequence/quality length mismatch",
+            "the sequence has",
         ),
         (
             Some(truncated[..truncated.len() - 2].to_vec()),
@@ -189,12 +189,12 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
         (
             Some(r1[0].clone()),
             Some(r2_path.as_path()),
-            "R1 reached EOF before R2",
+            "- ends before",
         ),
         (
             Some([r1[0].as_slice(), b"@different/1\nA\n+\nI\n"].concat()),
             Some(r2_path.as_path()),
-            "pair 2: R1/R2 identity mismatch (headers 12/9 bytes): different vs second",
+            "R1 and R2 read names differ at pair 2: different (-) and second",
         ),
         (
             None,
@@ -213,6 +213,30 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
             1,
             message,
         );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn invalid_structural_lines_do_not_wait_for_the_next_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let (reference, _, _) = fixture(temp.path());
+    let out = temp.path().join("invalid-stream");
+    for (data, reason) in [
+        (b"not-a-header\n".as_slice(), "header must start"),
+        (b"@read\nACGT\nnot-a-separator\n", "third FASTQ line"),
+    ] {
+        let mut child = mapping("dna", &reference, Path::new("-"), None, &out)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(data).unwrap();
+        // Keep the writer open. Reading another line would wait for its producer.
+        let exited = wait(&mut child);
+        let result = child.wait_with_output().unwrap();
+        assert!(exited, "waited for input after {reason}");
+        failure(result, 1, &format!("-, record 1: {reason}"));
         assert!(!out.exists());
     }
 }
@@ -287,18 +311,18 @@ fn interleaved_rejects_incomplete_mismatched_reversed_and_conflicting_input() {
         c
     };
     for (input, error) in [
-        (r1[0].clone(), "R2 reached EOF"),
+        (r1[0].clone(), "missing R2 in interleaved FASTQ"),
         (
             [&r1[0][..], &r2[0], &r1[1], &r2[0]].concat(),
-            "pair 2: R1/R2 identity mismatch (headers 9/8 bytes): second vs first",
+            "R1 and R2 read names differ at pair 2: second (-) and first (-)",
         ),
         (
             [&r1[0][..], &r2[0], &r2[1], &r1[1]].concat(),
-            "pair 2: header declares R2 but expected R1. Check mate order.",
+            "-, pair 2: header declares R2 but expected R1. Check mate order.",
         ),
         (
             [&r1[0][..], &r2[0], &r1[1], b"@second/2\nAC\n+\nI\n"].concat(),
-            "R2 FASTQ record 4: sequence/quality length mismatch",
+            "-, record 4: the sequence has 2 bases but the quality has 1",
         ),
     ] {
         failure(pipe(&mut command(), Some(input), false), 1, error);

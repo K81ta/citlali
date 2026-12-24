@@ -1,360 +1,289 @@
-//! Open FASTQ streams and retain raw mate evidence at the parser boundary.
+//! Read complete FASTQ fragments, preserving headers and mate order.
 use super::{FastqInput, InputError, ReadRole};
-use crate::runtime::parser_io::{
-    buffer_sequence, parser_unit_limit, BoundedBufRead, MAX_PARSER_UNIT_BYTES,
-};
+use crate::runtime::parser_io::buffer_sequence;
 use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
-const FASTQ_IO_BUFFER_BYTES: usize = 64 * 1024;
-const PARSER_SCRATCH_RELEASE_BYTES: usize = 1024 * 1024;
-
 pub(super) struct SourceReader {
-    r1: FastqReader,
-    r1_scratch: FastqScratch,
-    // Paired input always has a second record buffer but only split files
-    // need a second underlying reader.
-    r2_reader: Option<FastqReader>,
-    r2_scratch: Option<FastqScratch>,
-    next_ordinal: u64,
+    first: FastqReader,
+    second: Option<FastqReader>,
+    paired: bool,
+    pairs_read: u64,
+    scratch: Vec<u8>,
+    r1: RecordLines,
+    r2: Option<RecordLines>,
+    limit: FragmentLimit,
 }
 
 impl SourceReader {
-    pub(super) fn open(files: FastqInput) -> Result<Self, InputError> {
+    pub(super) fn open(files: FastqInput, budget: usize) -> Result<Self, InputError> {
         let paired = files.is_paired();
-        let (r1, r2) = match files {
+        // One scratch allocation serves both mates. Preserve the former 64 MiB
+        // allowance per read without letting a malformed fragment consume GiBs.
+        let ceiling = (1 + usize::from(paired)) * 64 * 1024 * 1024;
+        let (left, right) = match files {
             FastqInput::Single(path) | FastqInput::Interleaved(path) => (path, None),
             FastqInput::Paired { r1, r2 } => (r1, Some(r2)),
         };
-        let same_file = || {
-            InputError::Configuration(
-                "R1 and R2 use the same FASTQ file. Supply separate mate files.".to_owned(),
-            )
-        };
-        if r2
+        if right
             .as_ref()
-            .is_some_and(|path| path.as_os_str() == r1.as_os_str())
+            .is_some_and(|r| r.as_os_str() == left.as_os_str())
         {
-            return Err(if is_stdin(&r1) {
-                InputError::Configuration(
-                    "R1 and R2 cannot both read from standard input (-). Supply a separate input for one mate."
-                        .to_owned(),
-                )
+            let message = if left.as_os_str() == "-" {
+                "R1 and R2 cannot both read from standard input (-).".to_owned()
             } else {
-                same_file()
-            });
+                format!("R1 and R2 use the same FASTQ file: {}", left.display())
+            };
+            return Err(InputError::Message(message));
         }
 
-        // Open both handles before reading either compression signature. A FIFO
-        // producer may open both outputs before it starts sending their data.
-        let first = open_stream(ReadRole::R1, &r1)?;
-        let second = r2
-            .map(|path| open_stream(ReadRole::R2, &path).map(|stream| (path, stream)))
-            .transpose()?;
-        if let Some((_, stream)) = &second {
-            if first.identity.is_some() && first.identity == stream.identity {
-                return Err(same_file());
+        // A FIFO producer may open both outputs before writing either signature.
+        let open = |p: &Path, role| -> Result<Box<dyn Read>, InputError> {
+            if p.as_os_str() == "-" {
+                Ok(Box::new(io::stdin()))
+            } else {
+                File::open(p)
+                    .map(|f| Box::new(f) as Box<dyn Read>)
+                    .map_err(|source| InputError::Io {
+                        role,
+                        path: p.to_owned(),
+                        source,
+                    })
             }
-        }
-        let r1 = FastqReader::new(ReadRole::R1, r1, first.input)?;
-        let r2_reader = second
-            .map(|(path, stream)| FastqReader::new(ReadRole::R2, path, stream.input))
+        };
+        let first = open(&left, ReadRole::R1)?;
+        let second = right
+            .map(|p| open(&p, ReadRole::R2).map(|s| (p, s)))
             .transpose()?;
         Ok(Self {
-            r1,
-            r1_scratch: FastqScratch::default(),
-            r2_reader,
-            r2_scratch: paired.then(FastqScratch::default),
-            next_ordinal: 0,
+            first: FastqReader::new(left, first, ReadRole::R1)?,
+            second: second
+                .map(|(p, s)| FastqReader::new(p, s, ReadRole::R2))
+                .transpose()?,
+            paired,
+            limit: FragmentLimit {
+                bytes: ceiling.min(budget),
+                memory_bound: budget < ceiling,
+            },
+            pairs_read: 0,
+            scratch: Vec::new(),
+            r1: RecordLines::default(),
+            r2: None,
         })
     }
 
-    pub(super) fn read_next_fragment(
-        &mut self,
-        read_budget: Option<usize>,
-    ) -> Result<bool, InputError> {
+    pub(super) fn read_next_fragment(&mut self) -> Result<bool, InputError> {
         crate::runtime::cancel::check().map_err(|_| InputError::Cancelled)?;
-        let r1_bytes = self
-            .r1
-            .read_record(ReadRole::R1, &mut self.r1_scratch, read_budget)?;
-        if let Some(r2_scratch) = &mut self.r2_scratch {
-            let r2 = self.r2_reader.as_mut().unwrap_or(&mut self.r1);
-            let r2_bytes = r2.read_record(
-                ReadRole::R2,
-                r2_scratch,
-                read_budget.map(|limit| limit - r1_bytes),
-            )?;
-            match (r1_bytes != 0, r2_bytes != 0) {
-                (false, false) => return Ok(false),
-                (true, true) => check_paired_headers(
-                    self.next_ordinal + 1,
-                    self.r1_scratch.record().header,
-                    r2_scratch.record().header,
-                )?,
-                (true, false) => {
-                    return Err(InputError::StreamLengthMismatch {
-                        early_eof: ReadRole::R2,
-                    });
+        self.scratch.clear();
+        let first = self.first.read_record(&mut self.scratch, self.limit)?;
+        if self.paired {
+            let second = self
+                .second
+                .as_mut()
+                .unwrap_or(&mut self.first)
+                .read_record(&mut self.scratch, self.limit)?;
+            let left = &self.first.path;
+            let right = self.second.as_ref().map_or(left, |r| &r.path);
+            let pair = self.pairs_read + 1;
+            match (first, second) {
+                (Some(r1), Some(r2)) => {
+                    check_paired_headers(
+                        pair,
+                        (left, r1.record(&self.scratch).header),
+                        (right, r2.record(&self.scratch).header),
+                    )?;
+                    self.r2 = Some(r2);
                 }
-                (false, true) => {
-                    return Err(InputError::StreamLengthMismatch {
-                        early_eof: ReadRole::R1,
-                    });
+                (None, None) => return Ok(false),
+                _ if self.second.is_none() => {
+                    return Err(InputError::Message(format!(
+                        "{}, pair {pair}: missing R2 in interleaved FASTQ",
+                        left.display()
+                    )))
+                }
+                _ => {
+                    let (short, long) = if first.is_none() {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    return Err(InputError::Message(format!(
+                        "{} ends before {}, after {} complete pair{}",
+                        short.display(),
+                        long.display(),
+                        self.pairs_read,
+                        if self.pairs_read == 1 { "" } else { "s" }
+                    )));
                 }
             }
-        } else if r1_bytes == 0 {
-            return Ok(false);
         }
-
-        self.next_ordinal += 1;
+        let Some(r1) = first else { return Ok(false) };
+        self.r1 = r1;
+        self.pairs_read += 1;
         Ok(true)
     }
 
     pub(super) fn current_records(&self) -> FragmentRecords<'_> {
         FragmentRecords {
-            r1: self.r1_scratch.record(),
-            r2: self.r2_scratch.as_ref().map(FastqScratch::record),
+            r1: self.r1.record(&self.scratch),
+            r2: self.r2.map(|r| r.record(&self.scratch)),
         }
     }
 
-    pub(super) fn release_oversized_scratch(&mut self, raw_bytes: usize) {
-        if raw_bytes >= PARSER_SCRATCH_RELEASE_BYTES {
-            self.r1_scratch = FastqScratch::default();
-            if let Some(scratch) = &mut self.r2_scratch {
-                *scratch = FastqScratch::default();
-            }
+    pub(super) fn release_oversized_scratch(&mut self) {
+        if self.scratch.capacity() >= 1024 * 1024 {
+            self.scratch = Vec::new();
         }
     }
 }
 
-fn is_stdin(path: &Path) -> bool {
-    path.as_os_str() == "-"
-}
+// Both mates share one reusable byte buffer. Store line boundaries, not a
+// normalized header or a second copy of the sequence.
+#[derive(Clone, Copy, Default)]
+struct RecordLines([usize; 5]);
 
-#[cfg(unix)]
-type FileIdentity = (u64, u64);
-#[cfg(not(unix))]
-type FileIdentity = PathBuf;
-
-struct OpenFastqStream {
-    input: Box<dyn Read>,
-    identity: Option<FileIdentity>,
-}
-
-fn open_stream(role: ReadRole, path: &Path) -> Result<OpenFastqStream, InputError> {
-    if is_stdin(path) {
-        return Ok(OpenFastqStream {
-            input: Box::new(io::stdin()),
-            identity: None,
-        });
+impl RecordLines {
+    fn line<'a>(&self, bytes: &'a [u8], i: usize) -> &'a [u8] {
+        let s = &bytes[self.0[i]..self.0[i + 1]];
+        s.strip_suffix(b"\r\n")
+            .or_else(|| s.strip_suffix(b"\n"))
+            .unwrap_or(s)
     }
-    let io_error = |source| InputError::Io {
-        role,
-        path: path.to_owned(),
-        source,
-    };
-    let file = File::open(path).map_err(io_error)?;
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().map_err(io_error)?;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = path.canonicalize().map_err(io_error)?;
-    Ok(OpenFastqStream {
-        input: Box::new(file),
-        identity: Some(identity),
-    })
+
+    fn record<'a>(&self, bytes: &'a [u8]) -> RawRecord<'a> {
+        RawRecord {
+            header: self.line(bytes, 0),
+            sequence: self.line(bytes, 1),
+            quality: self.line(bytes, 3),
+        }
+    }
 }
 
-type MaintainedFastqReader = noodles_fastq::io::Reader<BoundedBufRead<Box<dyn BufRead>>>;
+#[derive(Clone, Copy)]
+struct FragmentLimit {
+    bytes: usize,
+    memory_bound: bool,
+}
 
 struct FastqReader {
     path: PathBuf,
-    reader: MaintainedFastqReader,
-    record_number: u64,
+    reader: Box<dyn BufRead>,
+    records_read: u64,
 }
 
 impl FastqReader {
-    fn new(role: ReadRole, path: PathBuf, input: Box<dyn Read>) -> Result<Self, InputError> {
-        let reader = buffer_sequence(input, Some(FASTQ_IO_BUFFER_BYTES)).map_err(|source| {
-            InputError::Io {
-                role,
-                path: path.clone(),
-                source,
-            }
+    fn new(path: PathBuf, input: Box<dyn Read>, role: ReadRole) -> Result<Self, InputError> {
+        let reader = buffer_sequence(input, Some(64 * 1024)).map_err(|source| InputError::Io {
+            role,
+            path: path.clone(),
+            source,
         })?;
         Ok(Self {
             path,
-            reader: noodles_fastq::io::Reader::new(BoundedBufRead::new(reader)),
-            record_number: 0,
+            reader,
+            records_read: 0,
         })
     }
 
     fn read_record(
         &mut self,
-        role: ReadRole,
-        scratch: &mut FastqScratch,
-        read_budget: Option<usize>,
-    ) -> Result<usize, InputError> {
-        scratch.clear();
-        let record_number = self.record_number + 1;
-        self.reader.get_mut().begin_unit(
-            true,
-            read_budget.unwrap_or(usize::MAX).min(MAX_PARSER_UNIT_BYTES),
-        );
-
-        let bytes = match self.reader.read_record(&mut scratch.record) {
-            Ok(bytes) => bytes,
-            Err(source) => {
-                self.reader.get_mut().finish_unit();
-                return Err(self.parser_error(role, record_number, read_budget, source));
-            }
+        bytes: &mut Vec<u8>,
+        limit: FragmentLimit,
+    ) -> Result<Option<RecordLines>, InputError> {
+        let record = self.records_read + 1;
+        let invalid = |message: String| InputError::InvalidFastq {
+            path: self.path.clone(),
+            record,
+            message,
         };
-
-        if bytes == 0 {
-            self.reader.get_mut().finish_unit();
-            return Ok(0);
-        }
-
-        self.reader.get_mut().swap_first_line(&mut scratch.header);
-        self.reader.get_mut().finish_unit();
-        self.validate_record(role, scratch, record_number)?;
-        self.record_number = record_number;
-        Ok(bytes)
-    }
-
-    fn parser_error(
-        &self,
-        role: ReadRole,
-        record_number: u64,
-        read_budget: Option<usize>,
-        source: io::Error,
-    ) -> InputError {
-        if let Some(limit) = parser_unit_limit(&source) {
-            if read_budget == Some(limit) {
-                return InputError::FastqReadBudget {
-                    role,
-                    record: record_number,
-                    remaining_bytes: limit,
+        let mut lines = RecordLines::default();
+        lines.0[0] = bytes.len();
+        for i in 0..4 {
+            let n = self
+                .reader
+                .by_ref()
+                .take((limit.bytes - bytes.len()) as u64)
+                .read_until(b'\n', bytes)
+                .map_err(|e| invalid(e.to_string()))?;
+            // At an exact boundary distinguish a complete line or EOF from a
+            // line that continues. Do not grow the scratch just to read a sentinel.
+            if bytes.len() == limit.bytes
+                && (n == 0 || bytes.last() != Some(&b'\n'))
+                && !self
+                    .reader
+                    .fill_buf()
+                    .map_err(|e| invalid(e.to_string()))?
+                    .is_empty()
+            {
+                let advice = if limit.memory_bound {
+                    "increase --mem"
+                } else {
+                    "check for missing line breaks; --mem cannot raise this format-reader limit"
+                };
+                return Err(invalid(format!(
+                    "fragment exceeds the {}-byte FASTQ limit; {advice}",
+                    limit.bytes
+                )));
+            }
+            if n == 0 {
+                return if i == 0 {
+                    Ok(None)
+                } else {
+                    Err(invalid("truncated four-line FASTQ record".into()))
                 };
             }
-            return self.invalid(
-                role,
-                record_number,
-                format!("FASTQ parser workspace exceeds {limit} bytes"),
-            );
-        }
-
-        match source.kind() {
-            io::ErrorKind::InvalidData => {
-                self.invalid(role, record_number, format!("FASTQ syntax error: {source}"))
+            lines.0[i + 1] = bytes.len();
+            // Validate each structural line before waiting for more pipe data.
+            if i == 0 {
+                let header = lines.line(bytes, i);
+                if !header.starts_with(b"@") {
+                    return Err(invalid("header must start with '@'".into()));
+                }
+                let (name, _, _) = read_identity(header);
+                if name.is_empty() || name.len() > 254 || name.contains(&0) {
+                    return Err(invalid(
+                        "read name must be 1..=254 bytes without NUL".into(),
+                    ));
+                }
+            } else if i == 2 && !lines.line(bytes, i).starts_with(b"+") {
+                return Err(invalid("third FASTQ line must start with '+'".into()));
             }
-            io::ErrorKind::UnexpectedEof => {
-                self.invalid(role, record_number, "truncated four-line FASTQ record")
-            }
-            _ => InputError::Io {
-                role,
-                path: self.path.clone(),
-                source,
-            },
         }
-    }
-
-    fn validate_record(
-        &self,
-        role: ReadRole,
-        scratch: &FastqScratch,
-        record_number: u64,
-    ) -> Result<(), InputError> {
-        if scratch.header.first() != Some(&b'@') || scratch.header.len() == 1 {
-            return Err(self.invalid(
-                role,
-                record_number,
-                "header must start with '@' and contain an id",
-            ));
+        let raw = lines.record(bytes);
+        if raw.sequence.is_empty() {
+            return Err(invalid("sequence is empty".into()));
         }
-        let (qname, _, _) = read_identity(&scratch.header);
-        if qname.is_empty() || qname.len() > 254 || qname.contains(&0) {
-            return Err(self.invalid(
-                role,
-                record_number,
-                "read name must be 1..=254 bytes without NUL",
-            ));
+        if let Some((index, base)) = raw
+            .sequence
+            .iter()
+            .enumerate()
+            .find(|(_, b)| !is_iupac_dna(**b))
+        {
+            return Err(invalid(format!(
+                "invalid sequence byte 0x{base:02x} at offset {index}"
+            )));
         }
-        if scratch.record.sequence().is_empty() {
-            return Err(self.invalid(role, record_number, "sequence is empty"));
+        if raw.sequence.len() != raw.quality.len() {
+            return Err(invalid(format!(
+                "the sequence has {} bases but the quality has {}",
+                raw.sequence.len(),
+                raw.quality.len()
+            )));
         }
-        if let Some((index, base)) = scratch
-            .record
-            .sequence()
+        if let Some((index, quality)) = raw
+            .quality
             .iter()
             .copied()
             .enumerate()
-            .find(|(_, base)| !is_iupac_dna(*base))
+            .find(|(_, q)| !(33..=126).contains(q))
         {
-            return Err(self.invalid(
-                role,
-                record_number,
-                format!("invalid sequence byte 0x{base:02x} at offset {index}"),
-            ));
+            return Err(invalid(format!(
+                "invalid Phred+33 quality byte 0x{quality:02x} at offset {index}"
+            )));
         }
-        if scratch.record.sequence().len() != scratch.record.quality_scores().len() {
-            return Err(self.invalid(
-                role,
-                record_number,
-                format!(
-                    "sequence/quality length mismatch: {} vs {}",
-                    scratch.record.sequence().len(),
-                    scratch.record.quality_scores().len()
-                ),
-            ));
-        }
-        if let Some((index, quality)) = scratch
-            .record
-            .quality_scores()
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, quality)| !(33..=126).contains(quality))
-        {
-            return Err(self.invalid(
-                role,
-                record_number,
-                format!("invalid Phred+33 quality byte 0x{quality:02x} at offset {index}"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn invalid(&self, role: ReadRole, record: u64, message: impl Into<String>) -> InputError {
-        InputError::InvalidFastq {
-            role,
-            record,
-            message: message.into(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct FastqScratch {
-    header: Vec<u8>,
-    record: noodles_fastq::Record,
-}
-
-impl FastqScratch {
-    fn clear(&mut self) {
-        self.header.clear();
-    }
-
-    fn record(&self) -> RawRecord<'_> {
-        RawRecord {
-            header: &self.header,
-            sequence: self.record.sequence(),
-            quality: self.record.quality_scores(),
-        }
+        self.records_read += 1;
+        Ok(Some(lines))
     }
 }
 
@@ -379,36 +308,31 @@ impl<'a> FragmentRecords<'a> {
 
 fn check_paired_headers(
     pair: u64,
-    left_header: &[u8],
-    right_header: &[u8],
+    (left_path, left_header): (&Path, &[u8]),
+    (right_path, right_header): (&Path, &[u8]),
 ) -> Result<(), InputError> {
     let (left, left_suffix, left_comment) = read_identity(left_header);
     let (right, right_suffix, right_comment) = read_identity(right_header);
     if left != right {
-        return Err(InputError::PairIdentityMismatch {
-            pair,
-            left_role: ReadRole::R1,
-            right_role: ReadRole::R2,
-            left_header_bytes: left_header.len(),
-            right_header_bytes: right_header.len(),
-            left_preview: left.iter().copied().take(80).collect(),
-            right_preview: right.iter().copied().take(80).collect(),
-        });
+        return Err(InputError::Message(format!(
+            "R1 and R2 read names differ at pair {pair}: {} ({}) and {} ({})",
+            String::from_utf8_lossy(left),
+            left_path.display(),
+            String::from_utf8_lossy(right),
+            right_path.display()
+        )));
     }
-    for (role, suffix, comment) in [
-        (ReadRole::R1, left_suffix, left_comment),
-        (ReadRole::R2, right_suffix, right_comment),
+    for (role, suffix, comment, path) in [
+        (ReadRole::R1, left_suffix, left_comment, left_path),
+        (ReadRole::R2, right_suffix, right_comment, right_path),
     ] {
         if let Some(declared) = suffix
             .into_iter()
             .chain(illumina_comment_role(comment))
             .find(|&declared| declared != role)
         {
-            return Err(InputError::PairRoleMismatch {
-                pair,
-                expected: role,
-                declared,
-            });
+            return Err(InputError::Message(format!(
+                "{}, pair {pair}: header declares {declared} but expected {role}. Check mate order.", path.display())));
         }
     }
     Ok(())
@@ -490,7 +414,7 @@ pub(crate) fn fastq_prefix(
     });
     let r1_path = scratch_dir.join("prefix1.fq");
     let r2_path = source.is_paired().then(|| scratch_dir.join("prefix2.fq"));
-    let mut reader = SourceReader::open(source).map_err(|e| e.to_string())?;
+    let mut reader = SourceReader::open(source, record_budget).map_err(|e| e.to_string())?;
     let create = |p| {
         File::create(p)
             .map(BufWriter::new)
@@ -499,11 +423,7 @@ pub(crate) fn fastq_prefix(
     let mut r1 = create(&r1_path)?;
     let mut r2 = r2_path.as_ref().map(create).transpose()?;
     let mut actual = 0;
-    while actual < pairs
-        && reader
-            .read_next_fragment(Some(record_budget))
-            .map_err(|e| e.to_string())?
-    {
+    while actual < pairs && reader.read_next_fragment().map_err(|e| e.to_string())? {
         for (role, raw) in reader.current_records().iter() {
             identity.update([role.index() as u8]);
             for field in [raw.header, raw.sequence, raw.quality] {
