@@ -1328,6 +1328,44 @@ mod tests {
         assert!(total >= owned);
     }
 
+    #[test]
+    fn validation_reserves_only_the_tables_it_makes() {
+        let scratch = |record: &FragmentRecord| {
+            let (owned, total) = admission::record(&owned_record_bytes(record)).unwrap();
+            assert_eq!(total - owned, admission::validation_for_record(record));
+            total - owned
+        };
+        let lengthen = |mut record: FragmentRecord, template: bool| {
+            record.r1.sequence.resize(100_000, b'A');
+            record.r1.quality.resize(100_000, 63);
+            if template {
+                record.r1.template_intervals[0].end = 100_000;
+            }
+            record.validate().unwrap();
+            record
+        };
+        // An unplaced read needs no table, whatever its length.
+        let unplaced = fixture_record(0);
+        assert_eq!(
+            scratch(&lengthen(unplaced.clone(), true)),
+            scratch(&unplaced)
+        );
+        // Bases after the Template end, such as an adapter, need no entry.
+        let mapped = mapped_fixture_record(0);
+        assert_eq!(scratch(&lengthen(mapped.clone(), false)), scratch(&mapped));
+        let entry = size_of::<Option<&RawReferenceInvariant>>();
+        assert_eq!(
+            scratch(&lengthen(mapped.clone(), true)) - scratch(&mapped),
+            (100_000 - 4) * entry
+        );
+        assert_eq!(scratch(&mapped) - scratch(&unplaced), 8 * entry);
+        // An interval past the read end is rejected without a larger request.
+        let mut malformed = mapped.clone();
+        malformed.r1.template_intervals[0].end = u64::MAX;
+        assert_eq!(scratch(&malformed), scratch(&mapped));
+        malformed.validate().unwrap_err();
+    }
+
     fn owned_wire(record: &FragmentRecord) -> WireRecord {
         WireRecord {
             fragment_id: record.fragment_id,

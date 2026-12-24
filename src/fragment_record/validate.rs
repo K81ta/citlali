@@ -90,7 +90,9 @@ impl FragmentRecord {
                 return Err("representative repeats raw evidence".to_owned());
             }
         }
-        if let Some(common) = &self.all_best {
+        if let Some(common) = &self.all_best
+            && !common.raw_reference.is_empty()
+        {
             let mut by_base = self.per_base(None);
             for invariant in &common.raw_reference {
                 let raw = invariant.raw;
@@ -182,12 +184,11 @@ impl FragmentRecord {
         Ok(())
     }
 
-    /// One value for each raw base of R1 and R2.
+    /// One value for each raw base of R1 and R2 up to its Template end. The
+    /// intervals must have passed `validate_read`.
     fn per_base<T: Clone>(&self, value: T) -> [Vec<T>; 2] {
-        crate::input::ReadRole::ALL.map(|role| {
-            let bases = self.raw_read(role).map_or(0, |read| read.sequence.len());
-            vec![value.clone(); bases]
-        })
+        crate::input::ReadRole::ALL
+            .map(|role| vec![value.clone(); self.raw_template_end(role) as usize])
     }
 
     fn validate_atom(&self, atom: RawAtom) -> Result<(), String> {

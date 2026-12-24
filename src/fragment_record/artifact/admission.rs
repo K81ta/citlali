@@ -63,7 +63,8 @@ fn add(a: usize, b: usize) -> usize {
 struct Seq<T, Owned = T> {
     count: usize,
     bytes: usize,
-    marker: PhantomData<(T, Owned)>,
+    last: Option<T>,
+    marker: PhantomData<Owned>,
 }
 impl<T, Owned> Heap for Seq<T, Owned> {
     fn heap(&self) -> usize {
@@ -84,6 +85,7 @@ impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> 
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut count = 0usize;
                 let mut nested = 0usize;
+                let mut last = None;
                 while let Some(value) = seq.next_element::<T>()? {
                     count = count
                         .checked_add(1)
@@ -91,6 +93,7 @@ impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> 
                     nested = nested
                         .checked_add(value.heap())
                         .ok_or_else(|| A::Error::custom("nested allocation size overflow"))?;
+                    last = Some(value);
                 }
                 let slots = if count == 0 {
                     0
@@ -107,6 +110,7 @@ impl<'de, T: Deserialize<'de> + Heap, Owned> Deserialize<'de> for Seq<T, Owned> 
                 Ok(Seq {
                     count,
                     bytes,
+                    last,
                     marker: PhantomData,
                 })
             }
@@ -177,9 +181,17 @@ pub(super) fn record(bytes: &[u8]) -> Result<(usize, usize)> {
     if !trailing.is_empty() {
         return Err(err("artifact record has trailing bytes"));
     }
+    let end = |read: &ReadLayout| {
+        let interval = read.template_intervals.last;
+        template_bases(interval.map_or(0, |last| last.end), read.sequence.count)
+    };
     let scratch = validation_bytes(
-        layout.r1.sequence.count,
-        layout.r2.as_ref().map(|read| read.sequence.count),
+        add(end(&layout.r1), layout.r2.as_ref().map_or(0, end)),
+        layout.representative.is_some(),
+        layout
+            .all_best
+            .as_ref()
+            .map_or(0, |c| c.raw_reference.count),
     );
     let owned = layout.heap();
     let admission = owned
@@ -189,18 +201,39 @@ pub(super) fn record(bytes: &[u8]) -> Result<(usize, usize)> {
 }
 
 pub(super) fn validation_for_record(record: &FragmentRecord) -> usize {
+    let bases = crate::input::ReadRole::ALL.map(|role| {
+        let length = record.raw_read(role).map_or(0, |read| read.sequence.len());
+        template_bases(record.raw_template_end(role), length)
+    });
     validation_bytes(
-        record.r1.sequence.len(),
-        record.r2.as_ref().map(|read| read.sequence.len()),
+        add(bases[0], bases[1]),
+        record.representative.is_some(),
+        record
+            .all_best
+            .as_ref()
+            .map_or(0, |c| c.raw_reference.len()),
     )
 }
 
-fn validation_bytes(r1: usize, r2: Option<usize>) -> usize {
-    // The largest scratch holds one reference to an all-best row for each raw
-    // base. The representative check needs one byte for each, and frees it first.
-    add(r1, r2.unwrap_or(0))
-        .saturating_mul(size_of::<Option<&RawReferenceInvariant>>())
-        .saturating_add(2 * size_of::<super::super::MoleculeEndpoint>())
+/// The intervals are not validated yet. One that passes the read end is
+/// rejected before any table is made.
+fn template_bases(end: u64, length: usize) -> usize {
+    usize::try_from(end).map_or(length, |end| end.min(length))
+}
+
+fn validation_bytes(bases: usize, representative: bool, all_best_rows: usize) -> usize {
+    // Each table has one entry for every base up to the Template end: a
+    // reference to an all-best row, or one byte for the representative. The
+    // second is freed before the first is made.
+    let entry = if all_best_rows > 0 {
+        size_of::<Option<&RawReferenceInvariant>>()
+    } else {
+        usize::from(representative)
+    };
+    add(
+        bases.saturating_mul(entry),
+        2 * size_of::<super::super::MoleculeEndpoint>(),
+    )
 }
 
 layout!(AdapterLayout { role: EvidenceRole, name: Text, sequence: Text } => name, sequence);
