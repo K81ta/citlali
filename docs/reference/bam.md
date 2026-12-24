@@ -57,11 +57,11 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 ## Duplicate marking
 
-Duplicate marking uses the mapped template 5′ ends and orientations, and the conversion strand for WGBS. Paired-end input requires both reads’ 5′ ends. Single-end input uses only the read’s own 5′ end, even if an adapter reveals the fragment length. MAPQ plays no role. If a fragment has several best placements, the required ends must agree in all of them.
+Fragments are grouped as duplicates if they have the same mapped template 5′ ends and orientations and, for WGBS, the same conversion strand. [Chimeric fragments](#chimeric-fragments) must also agree on their sources and junctions. Paired-end input requires both reads’ 5′ ends. Single-end input uses only the read’s own 5′ end, even if an adapter reveals the fragment length. MAPQ plays no role. A tie between distinct placement identities makes duplicate status unresolved before the endpoints are checked. For other mapped fragments, each required endpoint must be supported by all optimal alignments.
 
 One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
-If the identity of a fragment is incomplete, for example because one mate’s required 5′ end is unresolved, the duplicate flag is not set and `ZD` is `unresolved`. A fragment with a complete key and no matching copy has `ZD:Z:singleton`. Different molecules with matching keys cannot be told apart and are grouped together.
+If the identity of a fragment is incomplete, for example because one mate’s required 5′ end is unresolved, the duplicate flag is not set and `ZD` is `unresolved`. A fragment with a complete key and no matching copy has `ZD:Z:singleton`. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
 
 For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
 

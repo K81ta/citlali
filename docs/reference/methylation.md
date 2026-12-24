@@ -197,7 +197,7 @@ The BAM alignment, its MAPQ and the other bases of the source stay the same. If 
 
 ### Fragments with one known end
 
-For paired-end input, a fragment with one resolved and one unresolved 5′ end can add evidence, even when it is split over several genomic sources. Its duplicate status in the BAM stays unresolved.
+For paired-end input, a fragment with one resolved and one unresolved 5′ end can add evidence, even when it is split over several genomic sources. Its duplicate status in the BAM stays unresolved. With coordinate grouping enabled, a single-end read whose 5′ end is unresolved does not contribute methylation calls.
 
 - If a complete group shares the known end, the fragment is not used.
 - Otherwise, fragments that share the known end are compared as possible copies. Only positions shared by all of them can count, and the highest-ranked copy supplies the bases.
