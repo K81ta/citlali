@@ -702,9 +702,11 @@ impl ArtifactReader {
         account
             .ensure(IO_BUFFER_BYTES)
             .map_err(ArtifactError::Resource)?;
-        let mut input = BufReader::with_capacity(IO_BUFFER_BYTES, File::open(path).map_err(err)?);
+        let file_error = |e| err(crate::runtime::input_file_error("fragment file", path, e));
+        let file = File::open(path).map_err(file_error)?;
+        let mut input = BufReader::with_capacity(IO_BUFFER_BYTES, file);
         let mut magic = [0u8; 8];
-        input.read_exact(&mut magic).map_err(err)?;
+        input.read_exact(&mut magic).map_err(file_error)?;
         if &magic != MAGIC {
             return Err(err("invalid FragmentRecord artifact magic"));
         }

@@ -118,16 +118,17 @@ pub(super) fn read_rank(
     count: usize,
     prefixes: &mut Vec<u64>,
 ) -> Result<Option<u64>> {
+    let file_error = |e| crate::runtime::input_file_error("CpG rank file", path, e);
     let mut input = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(file_error(e).into()),
     };
     let expected = (count as u64)
         .checked_mul(8)
         .and_then(|n| n.checked_add(FOOTER_SIZE as u64))
         .ok_or_else(|| invalid("CpG rank byte count overflow"))?;
-    if input.metadata()?.len() != expected {
+    if input.metadata().map_err(file_error)?.len() != expected {
         return Err(invalid("CpG rank byte count mismatch"));
     }
     let mut digest = Sha256::new();
@@ -136,7 +137,7 @@ pub(super) fn read_rank(
     while remaining != 0 {
         let take = remaining.min(block.len() / 8);
         let bytes = &mut block[..take * 8];
-        input.read_exact(bytes)?;
+        input.read_exact(bytes).map_err(file_error)?;
         digest.update(&*bytes);
         prefixes.extend(
             bytes
@@ -149,7 +150,7 @@ pub(super) fn read_rank(
         remaining -= take;
     }
     let mut footer = [0; FOOTER_SIZE];
-    input.read_exact(&mut footer)?;
+    input.read_exact(&mut footer).map_err(file_error)?;
     let total = footer[..8].try_into().unwrap();
     if footer[8..] != rank_digest(digest, total, reference_digest) {
         return Err(invalid("CpG rank checksum or reference identity mismatch"));

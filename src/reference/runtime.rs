@@ -50,13 +50,8 @@ impl CanonicalReference {
         let mut bytes = canonical;
         for &space in spaces {
             let path = crate::search::index_path(root, space);
-            let component = std::fs::metadata(path).map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => invalid(format!(
-                    "prepared reference lacks the {} search component",
-                    space.directory_name()
-                )),
-                _ => e.into(),
-            })?;
+            let component = std::fs::metadata(&path)
+                .map_err(|e| crate::search::index_file_error(space, &path, e))?;
             bytes = bytes
                 .checked_add(component.len())
                 .ok_or_else(|| resource("prepared reference size overflows"))?;

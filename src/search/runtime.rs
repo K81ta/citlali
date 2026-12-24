@@ -15,10 +15,12 @@ pub struct SearchIndex {
 
 impl SearchIndex {
     pub fn open(root: &Path, space: SearchSpace, reference: &CanonicalReference) -> Result<Self> {
-        let file = File::open(index_path(root, space))?;
+        let path = index_path(root, space);
+        let file_error = |e| super::index_file_error(space, &path, e);
+        let file = File::open(&path).map_err(file_error)?;
         let geometry = Geometry::new(space, reference.base_count());
         // Completed reference artifacts are immutable for the lifetime of the mapping.
-        let mapped = unsafe { MmapOptions::new().map(&file)? };
+        let mapped = unsafe { MmapOptions::new().map(&file) }.map_err(file_error)?;
         if mapped.len() < geometry.directory_bytes() + 32 {
             return Err(invalid("truncated search index"));
         }
