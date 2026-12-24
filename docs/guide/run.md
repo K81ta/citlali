@@ -13,6 +13,10 @@ For a single-end library, supply its original FASTQ with `-1` and omit `-2`. The
 
 Choose the direction from the strands retained by the library protocol. `-d` selects eligible strand orientations; it does not change which bases represent methylation. CITLALI tests known Illumina adapters by default. To replace those candidates for one mate, give its adapter sequence with `--adapter1` or `--adapter2`; `none` disables adapter matching on that mate. If another program requires the sequencing platform in the BAM header, supply the real technology, for example `--platform ILLUMINA`.
 
+### Single-end MspI RRBS
+
+For standard single-end MspI RRBS with adapters still present, run [Trim Galore with `--rrbs`](https://www.trimgalore.com/modes/rrbs/) before mapping. In directional libraries it removes two additional 3′ bases from adapter-trimmed reads so the library's fill-in bases are not counted as methylation evidence. Follow the library protocol for other orientations or kits. Pass the processed FASTQ to `run meth -1` with `--no-dedup`. Single-end duplicate marking uses the mapped 5′ end, orientation and conversion strand, not the fragment length. Independent molecules starting at the same restriction site can be collapsed, even if they have different lengths. Disabling duplicate marking keeps these molecules separate, but also retains true PCR copies.
+
 ## Read ends and fragment intervals
 
 R1 and R2 start at the two opposite ends of the fragment and read toward each other. The first base (5′ end) of each read is therefore a fragment end. The last base (3′ end) usually is not: the read stops somewhere inside the fragment. Only when the fragment is shorter than the read does it reach the other end, where the other mate starts, and continue into the adapter.

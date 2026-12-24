@@ -2,8 +2,8 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "preparation; the mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0. Trim lengths and cfDNA insert sizes are recorded from the 500k calibration runs (2026-12-23). No evaluation panel has been started",
-  "execution": "Smoke test (2026-12-23) and 500k calibration slices (2026-12-23) are complete; no evaluation panel has been started. The smoke test used the first 20,000 pairs of one run per library on one chromosome, to check commands and evaluation code. The calibration used the first 500,000 pairs of six libraries on full GRCh38 and full GRCm38.p3, and a uniform 500,000-pair sample of the EM-seq run, to choose trim lengths, confirm the strands of GSE76261 and measure cfDNA insert sizes. Neither gives an accuracy result. The mapper under test is frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0",
+  "status": "Historical preparation and a preliminary subset comparison are complete; the final evaluation mapper is not pinned.",
+  "execution": "Smoke test (2026-12-23) and 500k calibration slices (2026-12-23) used the historical preparation revision in tools.citlali. The smoke test used the first 20,000 pairs of one run per library on one chromosome. The calibration used the first 500,000 pairs of six libraries on full GRCh38 and full GRCm38.p3, and a uniform 500,000-pair sample of the EM-seq run, to choose trim lengths, confirm the strands of GSE76261 and measure cfDNA insert sizes. Neither was an accuracy evaluation. The later subset comparison and the final evaluation are recorded separately under evaluation.",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
@@ -2155,11 +2155,13 @@
     "environments": "Install fastp 0.20.1 and bwa-mem2 2.3 in two separate pixi or conda environments, because they need different zlib versions. The bwa-mem2 2.3 package reports its version as 2.2.1, so record the package version.",
     "citlali": {
       "commit": "50f4aed254b5be990e4d6dde6c06effd127f80e0",
-      "state": "Frozen at 50f4aed254b5be990e4d6dde6c06effd127f80e0: main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. The calibration used the prebuilt binary with the SHA-256 in binary_sha256, which is also the panel binary. main has moved past 50f4aed since then (PRs #87, #89, #90 and #93 change src/), so do not rebuild the #72 panel binary from a later main commit unless a new commit is explicitly frozen here. Trim lengths are run settings and are recorded per panel. The documented_per_tool options apply to this commit only: since #179, a length no longer excludes the bases of the other mate at the same place. README.md gives the options that target the same physical ends in later versions.",
+      "role": "historical_preparation",
+      "state": "This was main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. The binary SHA-256 is for reproducing preparation, not the preliminary comparison or the final evaluation. The CITLALI command templates and documented_per_tool options record historical settings; since #179, a length no longer excludes the bases of the other mate at the same place. README.md gives the options that target the same physical ends in later versions.",
       "binary_sha256": "acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472"
     }
   },
   "commands": {
+    "citlali_meth_note": "Historical preparation template for tools.citlali.commit. Review command and trim semantics before using a later commit.",
     "citlali_meth": [
       "citlali prepare {fasta} -i meth -t {threads} -o {citlali_ref}",
       "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d {direction} --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}"
@@ -2217,6 +2219,23 @@
     ]
   },
   "evaluation": {
+    "preliminary_subset": {
+      "mapper_commit": "f6ca86f0789c40db9a8ea1ac97f427f982285898",
+      "pairs_per_library": 100000,
+      "seed": 72,
+      "runs": {
+        "wgbs": "SRR13051081",
+        "em_seq": "SRR13051260",
+        "pbat_1": "SRR19268566",
+        "pbat_2": "SRR3088018"
+      },
+      "results": "https://github.com/K81ta/citlali/issues/72#issuecomment-8022875733",
+      "scope": "Separate specimens or libraries from the calibration studies, not independent studies. These inputs and results must not be used for tuning or treated as the final evaluation."
+    },
+    "final_evaluation": {
+      "mapper_commit": null,
+      "shared_pin_with_issue": 73
+    },
     "rules": [
       "Give every tool the same input fragments. If a subset is needed, draw it once by a fixed seed and record its SHA-256 before mapping.",
       "Mapping rate, agreement between tools and replicate concordance are not per-read truth.",
@@ -2229,7 +2248,7 @@
     "remaining_issue_72_work": [
       "resolve manual_confirmation",
       "check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file",
-      "run every evaluation panel with the frozen commit and report the results; none has been started"
+      "record the exact mapper commit jointly with issue #73, verify the command settings, and run the final held-out panels"
     ],
     "true_3p_endpoints": "evaluate.py endpoints classifies pairs from the raw FASTQ alone. Take the adapter of each mate from the library protocol; an adapter in a CITLALI report is not independent evidence.",
     "dna_placement": "evaluate.py dna compares CITLALI with BWA-MEM2 (standard_dna) or Bowtie 2 (short_fragment_dna, short_read_dna) on the pairs of the raw FASTQ. No aligner is the truth. Use bases and bases_by_stratum only when both tools receive the exact same preprocessed FASTQ: evaluate.py checks BAM read lengths only and cannot distinguish 5′-trimmed from 3′-trimmed reads of equal length. Do not report per-base coordinate agreement for tool-specific preprocessing arms unless the offsets are aligned back to the raw FASTQ."
