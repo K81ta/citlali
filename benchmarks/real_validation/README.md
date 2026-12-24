@@ -172,9 +172,9 @@ In the documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `
 | EpiQC EM-seq | `--trim 0,3 --trim-3p 0` |
 | Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 0` |
 
-These options are for the frozen mapper, where a length also excludes the other mate's bases at the same place. Do not reuse them with a later version. There, each length applies to its own read only, so `--trim 10,10` keeps the primer bases that the other mate reads at the end of a short fragment. The equivalent options name both ends, with the lengths of the other mate at 3′:
+These options are for the frozen mapper, where a length also excludes the other mate's bases at the same place. Do not reuse them with a later version. There, each length applies to its own read only, so `--trim 10,10` keeps the primer bases that the other mate reads at the end of a short fragment. To target the same physical ends, name both ends, with the lengths of the other mate at 3′. This matches the excluded range; it is not a claim that the mapping results are the same:
 
-| Library | Equivalent options with independent read ends (#179) |
+| Library | Options for the same physical ends with independent read ends (#179) |
 | --- | --- |
 | EpiQC WGBS | `--trim 3,20 --trim-3p 20,3 --end-3p fragment` |
 | EpiQC EM-seq | `--trim 0,3 --trim-3p 3,0 --end-3p fragment` |
