@@ -22,7 +22,7 @@ pub struct MethCalibration {
     meth: MethSettings,
     #[arg(
         long,
-        default_value = "1024",
+        default_value = "40000",
         value_name = "N",
         help = "Number of fragments (pairs or single reads) from the start of the input"
     )]
@@ -37,16 +37,15 @@ pub struct MethCalibration {
     ends: Vec<Axis>,
     #[arg(
         long,
-        default_value = "0:15:1",
         value_name = "START:END:STEP",
-        help = "--trim or --trim-3p lengths to test at each end, END included"
+        help = "Trim lengths to test at each end, including END (default: keep --trim and --trim-3p fixed)"
     )]
-    trim_range: SweepRange,
+    trim_range: Option<SweepRange>,
     #[arg(
         long,
         default_value = "0:15:1",
         value_name = "START:END:STEP",
-        help = "--ignore or --ignore-3p lengths to test with each trim length, END included"
+        help = "Ignore lengths to test at each end for each placement, including END"
     )]
     ignore_range: SweepRange,
     #[arg(

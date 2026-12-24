@@ -50,7 +50,7 @@ pub(crate) struct Request {
     pub end_intervals: FragmentEndIntervals,
     pub pairs: u64,
     pub ends: Vec<Axis>,
-    pub trim_range: SweepRange,
+    pub trim_range: Option<SweepRange>,
     pub ignore_range: SweepRange,
     pub cases: Option<PathBuf>,
     pub molecule_grouping: MoleculeGroupingPolicy,
