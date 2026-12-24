@@ -111,7 +111,7 @@ pub use crate::fragment_record::EndLengths;
 pub struct AnalysisRunRequest {
     pub mode: AnalysisMode,
     pub reference: PathBuf,
-    pub input: FastqInput,
+    pub input: FastqInput<Vec<PathBuf>>,
     pub output: PathBuf,
     pub adapter_r1: Option<String>,
     pub adapter_r2: Option<String>,
@@ -299,6 +299,8 @@ pub fn execute_run(
 fn execute_run_inner(
     request: AnalysisRunRequest,
 ) -> Result<crate::workflow::WorkflowSummary, String> {
+    let paired = request.input.is_paired();
+    let inputs = request.input.into_lanes()?;
     let products = request.outputs.resolve(request.mode)?;
     if products.contains(OutputKind::FragmentLengthMethylation) {
         return Err("--emit fragment-length-methylation is only supported by export".to_owned());
@@ -326,7 +328,6 @@ fn execute_run_inner(
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::set_contigs(&reference);
     let end_intervals = request.end_intervals;
-    let source = request.input;
     let catalog = make_catalog(
         request.mode,
         &reference,
@@ -334,7 +335,7 @@ fn execute_run_inner(
             read_group: request.read_group,
             sample_label: request.sample,
             library_label: request.library,
-            ..LibraryMetadata::new(source.is_paired(), end_intervals)
+            ..LibraryMetadata::new(paired, end_intervals)
         },
         request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
         adapters,
@@ -367,7 +368,7 @@ fn execute_run_inner(
                         reference,
                         index: &indexes,
                     };
-                    run_captured_records(vec![source], context, runtime, sink)
+                    run_captured_records(inputs, context, runtime, sink)
                         .map_err(|error| error.to_string())
                 },
             )
