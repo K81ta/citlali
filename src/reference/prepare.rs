@@ -16,7 +16,7 @@ use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::BufRead;
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -204,6 +204,7 @@ fn parse_fasta_streaming(
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
     let mut total_base_count = 0_u64;
+    let mut until_check = 0;
 
     loop {
         reader
@@ -247,6 +248,13 @@ fn parse_fasta_streaming(
                     break;
                 }
                 let chunk_len = chunk.len();
+                // Count decoded bytes too: highly compressed FASTA can yield
+                // many sequence buffers between reads of the compressed file.
+                if chunk_len >= until_check {
+                    crate::runtime::cancel::check().map_err(invalid)?;
+                    until_check = 64 * 1024;
+                }
+                until_check = until_check.saturating_sub(chunk_len);
                 for &base in chunk {
                     let uppercase = base.to_ascii_uppercase();
                     let code = base_code(uppercase)
@@ -278,7 +286,21 @@ fn parse_fasta_streaming(
 }
 
 fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
-    Ok(buffer_sequence(File::open(path)?, None)?)
+    // Poll on actual reads, not on each base or line. This covers headers
+    // and blank lines consumed inside the parser as well as sequence data.
+    struct Input(File);
+
+    impl Read for Input {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            crate::runtime::cancel::check().map_err(io::Error::other)?;
+            let result = self.0.read(output);
+            // A stopped FIFO producer may wake an interrupted read with EOF.
+            crate::runtime::cancel::check().map_err(io::Error::other)?;
+            result
+        }
+    }
+
+    Ok(buffer_sequence(Input(File::open(path)?), None)?)
 }
 
 fn validate_contig_name(name: &[u8]) -> Result<String> {

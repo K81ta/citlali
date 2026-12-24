@@ -1,4 +1,4 @@
-//! Signal the actual CLI only after its external sorter has written data.
+//! Signal the actual CLI only after its workspace contains unfinished data.
 #![cfg(target_os = "linux")]
 
 use signal_hook::{
@@ -70,14 +70,26 @@ fn wait_until(child: &mut Child, group: bool, ready: impl Fn() -> bool) {
             return;
         }
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("workflow exited before a spill was observed: {status}");
+            panic!("workflow exited before the expected workspace data appeared: {status}");
         }
         if Instant::now() >= deadline {
             stop_test_process(child, group);
-            panic!("workflow did not spill within the timeout");
+            panic!("workspace data did not appear within the timeout");
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn wait_for_signal_exit(mut child: Child, group: bool) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            stop_test_process(&mut child, group);
+            panic!("failed to exit cooperatively");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -155,15 +167,7 @@ done"#,
             stop_test_process(&mut child, shell);
             panic!("could not deliver signal {signal} to test process");
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                stop_test_process(&mut child, shell);
-                panic!("{signal}: failed to exit cooperatively");
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let result = child.wait_with_output().unwrap();
+        let result = wait_for_signal_exit(child, shell);
         feed.join().unwrap();
         if shell {
             assert!(!result.status.success());
@@ -188,5 +192,62 @@ done"#,
             b"completed output"
         );
         assert_eq!(fs::read_dir(&outputs).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn interrupted_prepare_removes_its_stage_and_preserves_its_siblings() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let fasta = root.join("input.fa");
+    assert!(Command::new("mkfifo")
+        .arg(&fasta)
+        .status()
+        .unwrap()
+        .success());
+    let sibling = root.join(".citlali-ref-prepare-tmp-other");
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("keep"), b"another job").unwrap();
+    let target = root.join("reference");
+    for signal in [SIGINT, SIGTERM] {
+        let mut child = Command::new(CLI)
+            .arg("prepare")
+            .arg(&fasta)
+            .args(["-i", "dna", "-t", "1", "-o"])
+            .arg(&target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = fasta.clone();
+        let feed = thread::spawn(move || {
+            let mut writer = fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            writer.write_all(b">contig\n").unwrap();
+            let block = b"ACGT".repeat(4096);
+            while writer.write_all(&block).is_ok() {}
+        });
+        wait_until(&mut child, false, || {
+            root.read_dir().unwrap().flatten().any(|entry| {
+                entry
+                    .path()
+                    .join("reference/bases.bin")
+                    .metadata()
+                    .is_ok_and(|m| m.len() > 0)
+            })
+        });
+        if !send_signal(&child, false, signal) {
+            stop_test_process(&mut child, false);
+            panic!("could not deliver signal {signal}");
+        }
+        let result = wait_for_signal_exit(child, false);
+        feed.join().unwrap();
+        assert_eq!(result.status.signal(), Some(signal));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("cancelled"));
+        assert!(!target.exists());
+        assert!(fasta.metadata().unwrap().file_type().is_fifo());
+        assert_eq!(fs::read(sibling.join("keep")).unwrap(), b"another job");
+        assert_eq!(root.read_dir().unwrap().count(), 2);
     }
 }
