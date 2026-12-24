@@ -15,9 +15,8 @@ use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufRead};
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -29,8 +28,6 @@ pub struct PrepareOutcome {
     pub resource_plan: ResourcePlanSummary,
 }
 
-const PREPARE_LOCK_PREFIX: &str = ".citlali-ref-prepare-";
-const PREPARE_LOCK_SUFFIX: &str = ".lock";
 const PREPARE_TEMP_PREFIX: &str = ".citlali-ref-prepare-tmp-";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,173 +46,6 @@ impl PrepareComponents {
             Self::Dna => &[SearchSpace::Dna],
             Self::Meth => &[SearchSpace::C2t, SearchSpace::G2a],
         }
-    }
-}
-
-struct PrepareTargetLock {
-    target: PathBuf,
-    parent: PathBuf,
-    lock: File,
-}
-
-impl PrepareTargetLock {
-    fn acquire(requested_target: &Path) -> Result<Self> {
-        let parent = requested_target
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let parent = parent.canonicalize()?;
-        let file_name = requested_target
-            .file_name()
-            .ok_or_else(|| invalid("reference artifact target must end in a directory name"))?;
-        let target = parent.join(file_name);
-        let lock_path = prepare_lock_path(&parent, file_name);
-        let lock = open_prepare_lock(&lock_path)?;
-        let owner = match lock.try_lock() {
-            Ok(()) => Self {
-                target,
-                parent,
-                lock,
-            },
-            Err(TryLockError::WouldBlock) => {
-                return Err(invalid(format!(
-                    "reference preparation is already running for target: {}",
-                    requested_target.display()
-                )))
-            }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        };
-        ensure_target_absent(&owner.target)?;
-        ensure_atomic_publish_supported(&owner.parent)?;
-        Ok(owner)
-    }
-}
-
-impl Drop for PrepareTargetLock {
-    fn drop(&mut self) {
-        let _ = self.lock.unlock();
-    }
-}
-
-struct PrepareWorkspace {
-    requested_output: PathBuf,
-    staged: StagedDir,
-    _lock: PrepareTargetLock,
-}
-
-impl PrepareWorkspace {
-    fn create(requested_output: PathBuf) -> Result<Self> {
-        let lock = PrepareTargetLock::acquire(&requested_output)?;
-        let staged = StagedDir::in_parent(
-            lock.target.clone(),
-            lock.parent.clone(),
-            PREPARE_TEMP_PREFIX,
-        )?;
-        Ok(Self {
-            requested_output,
-            staged,
-            _lock: lock,
-        })
-    }
-
-    fn root(&self) -> &Path {
-        self.staged.path()
-    }
-
-    fn publish(self) -> Result<PathBuf> {
-        match self.staged.publish() {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(invalid(format!(
-                    "reference artifact target already exists: {}",
-                    self.requested_output.display()
-                )))
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(self.requested_output)
-    }
-}
-
-fn prepare_lock_path(parent: &Path, file_name: &OsStr) -> PathBuf {
-    let mut name = OsString::from(PREPARE_LOCK_PREFIX);
-    name.push(file_name);
-    name.push(PREPARE_LOCK_SUFFIX);
-    parent.join(name)
-}
-
-fn open_prepare_lock(path: &Path) -> Result<File> {
-    let create = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(path);
-    let file = match create {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(invalid(format!(
-                    "reference preparation lock path is not a regular file: {}",
-                    path.display()
-                )));
-            }
-            OpenOptions::new().read(true).write(true).open(path)?
-        }
-        Err(error) => return Err(error.into()),
-    };
-
-    let opened = file.metadata()?;
-    let current = fs::symlink_metadata(path)?;
-    if !opened.is_file() || current.file_type().is_symlink() || !current.is_file() {
-        return Err(invalid(format!(
-            "reference preparation lock path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.dev() != current.dev() || opened.ino() != current.ino() {
-            return Err(invalid(format!(
-                "reference preparation lock path changed while opening: {}",
-                path.display()
-            )));
-        }
-    }
-    Ok(file)
-}
-
-fn ensure_atomic_publish_supported(parent: &Path) -> Result<()> {
-    // Probe the actual output filesystem. Capability tables can lag filesystem
-    // implementations; this uses the same operation as final publication.
-    let source = tempfile::Builder::new()
-        .prefix(".citlali-ref-publish-probe-src-")
-        .tempdir_in(parent)?;
-    let destination_holder = tempfile::Builder::new()
-        .prefix(".citlali-ref-publish-probe-dst-")
-        .tempdir_in(parent)?;
-    let destination = destination_holder.path().to_path_buf();
-    destination_holder.close()?;
-
-    match renamore::rename_exclusive(source.path(), &destination) {
-        Ok(()) => {
-            fs::remove_dir(&destination)?;
-            Ok(())
-        }
-        // A concurrent creator winning this random destination still proves that
-        // the exclusive operation refused replacement atomically.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "atomic no-replace publication is unsupported for output parent {}: {error}",
-                parent.display()
-            ),
-        )
-        .into()),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -238,28 +68,33 @@ pub fn prepare_reference_with_components(
     components: PrepareComponents,
 ) -> Result<PrepareOutcome> {
     validate_resource_request(resources)?;
-    let workspace = PrepareWorkspace::create(output.to_path_buf())?;
+    if output.as_os_str().is_empty() {
+        return Err(invalid(
+            "reference artifact target must end in a directory name",
+        ));
+    }
+    let workspace = StagedDir::create(output, PREPARE_TEMP_PREFIX)?;
     let (mut manifest, header, reference_digest) = write_canonical_artifact(
         input,
-        workspace.root(),
+        workspace.path(),
         components != PrepareComponents::Dna,
     )?;
     let resource_plan = crate::reference::build::build_with_resources(
-        workspace.root(),
+        workspace.path(),
         resources,
         &mut manifest,
         &header,
         reference_digest,
         components.search_spaces(),
     )?;
-    write_manifest(workspace.root(), &manifest)?;
+    write_manifest(workspace.path(), &manifest)?;
     #[cfg(unix)]
-    sync_artifact_directories(workspace.root())?;
+    sync_artifact_directories(workspace.path())?;
 
     let reference = manifest.reference.clone();
-    let output = workspace.publish()?;
+    workspace.publish()?;
     Ok(PrepareOutcome {
-        output,
+        output: output.to_path_buf(),
         reference_id: reference.id,
         contig_count: reference.contig_count,
         base_count: reference.base_count,
@@ -340,17 +175,6 @@ fn write_canonical_artifact(
     Ok((manifest, header, reference_digest))
 }
 
-fn ensure_target_absent(target: &Path) -> Result<()> {
-    match fs::symlink_metadata(target) {
-        Ok(_) => Err(invalid(format!(
-            "reference artifact target already exists: {}",
-            target.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 #[cfg(unix)]
 fn sync_artifact_directories(root: &Path) -> Result<()> {
     use crate::runtime::publish::sync_directory;
@@ -380,6 +204,7 @@ fn parse_fasta_streaming(
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
     let mut total_base_count = 0_u64;
+    let mut until_check = 0;
 
     loop {
         reader
@@ -423,6 +248,13 @@ fn parse_fasta_streaming(
                     break;
                 }
                 let chunk_len = chunk.len();
+                // Count decoded bytes too: highly compressed FASTA can yield
+                // many sequence buffers between reads of the compressed file.
+                if chunk_len >= until_check {
+                    crate::runtime::cancel::check().map_err(invalid)?;
+                    until_check = 64 * 1024;
+                }
+                until_check = until_check.saturating_sub(chunk_len);
                 for &base in chunk {
                     let uppercase = base.to_ascii_uppercase();
                     let code = base_code(uppercase)
@@ -454,7 +286,21 @@ fn parse_fasta_streaming(
 }
 
 fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
-    Ok(buffer_sequence(File::open(path)?, None)?)
+    // Poll on actual reads, not on each base or line. This covers headers
+    // and blank lines consumed inside the parser as well as sequence data.
+    struct Input(File);
+
+    impl Read for Input {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            crate::runtime::cancel::check().map_err(io::Error::other)?;
+            let result = self.0.read(output);
+            // A stopped FIFO producer may wake an interrupted read with EOF.
+            crate::runtime::cancel::check().map_err(io::Error::other)?;
+            result
+        }
+    }
+
+    Ok(buffer_sequence(Input(File::open(path)?), None)?)
 }
 
 fn validate_contig_name(name: &[u8]) -> Result<String> {
@@ -474,7 +320,6 @@ pub(crate) mod test_support {
     use super::*;
 
     pub(crate) fn prepare_reference_base(input: &Path, output: &Path) -> Result<()> {
-        ensure_target_absent(output)?;
         let parent = output
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -492,109 +337,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn target_lock_is_retained_and_reacquired_after_release() {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("reference");
-        let lock_path = prepare_lock_path(temp.path(), target.file_name().unwrap());
-        let owner = PrepareTargetLock::acquire(&target).unwrap();
-        let retained = owner.lock.try_clone().unwrap();
-        assert!(lock_path.is_file());
-        assert!(PrepareTargetLock::acquire(&target).is_err());
-        drop(owner);
-        let next = PrepareTargetLock::acquire(&target).unwrap();
-        drop(next);
-        assert!(lock_path.is_file());
-        drop(retained);
-    }
-
-    #[test]
-    fn different_targets_can_hold_prepare_locks_together() {
-        let temp = tempfile::tempdir().unwrap();
-        let first = PrepareTargetLock::acquire(&temp.path().join("first")).unwrap();
-        let second = PrepareTargetLock::acquire(&temp.path().join("second")).unwrap();
-        drop(second);
-        drop(first);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn target_lock_rejects_symlink_and_non_regular_paths() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().canonicalize().unwrap();
-        let target = parent.join("reference");
-        let lock_path = prepare_lock_path(&parent, target.file_name().unwrap());
-        let other = parent.join("other");
-        fs::write(&other, b"not a lock").unwrap();
-        symlink(&other, &lock_path).unwrap();
-        assert!(PrepareTargetLock::acquire(&target).is_err());
-        fs::remove_file(&lock_path).unwrap();
-        fs::create_dir(&lock_path).unwrap();
-        assert!(PrepareTargetLock::acquire(&target).is_err());
-    }
-
-    #[test]
-    fn atomic_publish_probe_uses_and_cleans_output_filesystem() {
-        let temp = tempfile::tempdir().unwrap();
-        match ensure_atomic_publish_supported(temp.path()) {
-            Ok(()) => assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0),
-            Err(crate::reference::ReferenceError::Io(error))
-                if error.kind() == io::ErrorKind::Unsupported => {}
-            Err(error) => panic!("unexpected publication probe error: {error}"),
-        }
-    }
-
-    #[test]
-    fn exclusive_publish_preserves_existing_target() {
-        let temp = tempfile::tempdir().unwrap();
-        match ensure_atomic_publish_supported(temp.path()) {
-            Ok(()) => {}
-            Err(crate::reference::ReferenceError::Io(error))
-                if error.kind() == io::ErrorKind::Unsupported =>
-            {
-                return;
-            }
-            Err(error) => panic!("unexpected publication probe error: {error}"),
-        }
-        let source = temp.path().join("source");
-        let target = temp.path().join("target");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("new"), b"new").unwrap();
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("existing"), b"existing").unwrap();
-
-        let error = renamore::rename_exclusive(&source, &target).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(target.join("existing")).unwrap(), b"existing");
-        assert!(source.join("new").is_file());
-    }
-
-    #[test]
-    fn publish_refuses_target_created_after_workspace_start() {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("reference");
-        let workspace = match PrepareWorkspace::create(target.clone()) {
-            Ok(workspace) => workspace,
-            Err(crate::reference::ReferenceError::Io(error))
-                if error.kind() == io::ErrorKind::Unsupported =>
-            {
-                return;
-            }
-            Err(error) => panic!("unexpected workspace creation error: {error}"),
-        };
-        fs::write(workspace.root().join("completed"), b"new").unwrap();
-
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("sentinel"), b"existing").unwrap();
-
-        let error = workspace.publish().unwrap_err();
-        assert!(error.to_string().contains("already exists"));
-        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"existing");
-        assert!(!target.join("completed").exists());
-    }
 
     #[test]
     fn sam_reference_name_contract() {

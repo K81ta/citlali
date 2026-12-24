@@ -565,11 +565,8 @@ pub(crate) fn run_arguments(arguments: &[String]) -> Result<(), String> {
 }
 
 fn run_command(cli: Cli) -> Result<(), String> {
-    // Only commands that own workflow scratch install interruption handlers.
     #[cfg(target_os = "linux")]
-    if !matches!(cli.command, TopLevelCommand::Prepare(_)) {
-        crate::runtime::cancel::install().map_err(|e| format!("install signal handlers: {e}"))?;
-    }
+    crate::runtime::cancel::install().map_err(|e| format!("install signal handlers: {e}"))?;
     dispatch(cli)
 }
 

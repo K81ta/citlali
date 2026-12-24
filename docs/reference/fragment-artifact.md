@@ -10,7 +10,10 @@ outputs in a new directory without remapping. To match the original outputs,
 repeat any options supported by `export`, such as `--emit bam,coverage,pat`,
 `--no-mbias` or `--platform ILLUMINA`. No partial output directory is
 published. Interrupted runs, incomplete archives and runs with `--no-fragments`
-do not create a recovery file.
+do not create a recovery file. If the recovery name is occupied, CITLALI tries
+the next numbered name (for example, `sample.recovered-1.citlali-fragments`).
+Use separate output paths for concurrent runs: a competing recovery can replace
+a file created between the name check and the rename.
 
 ## Semantic layers
 

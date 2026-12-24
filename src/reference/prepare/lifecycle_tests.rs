@@ -1,4 +1,4 @@
-use super::{prepare_lock_path, PREPARE_TEMP_PREFIX};
+use super::PREPARE_TEMP_PREFIX;
 use crate::reference::{load_manifest, prepare_reference, CanonicalReference};
 use crate::search::{SearchIndex, SearchSpace};
 use flate2::write::GzEncoder;
@@ -16,16 +16,10 @@ fn write_fixture(path: &Path) {
     .unwrap();
 }
 
-fn temp_siblings(parent: &Path) -> Vec<PathBuf> {
+fn entries(parent: &Path) -> std::collections::BTreeSet<PathBuf> {
     fs::read_dir(parent)
         .unwrap()
-        .filter_map(|entry| {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            name.to_string_lossy()
-                .starts_with(PREPARE_TEMP_PREFIX)
-                .then(|| entry.path())
-        })
+        .map(|entry| entry.unwrap().path())
         .collect()
 }
 
@@ -47,10 +41,12 @@ fn fresh_prepare_ignores_stale_sibling_and_publishes_one_complete_artifact() {
     fs::write(stale.join("prepare.json"), b"legacy state").unwrap();
     fs::write(stale.join("sentinel"), b"keep").unwrap();
 
+    let mut expected = entries(temp.path());
+    expected.insert(target.clone());
     prepare_reference(&fasta, &target).unwrap();
 
     assert_eq!(fs::read(stale.join("sentinel")).unwrap(), b"keep");
-    assert_eq!(temp_siblings(temp.path()), vec![stale]);
+    assert_eq!(entries(temp.path()), expected);
     assert!(!target.join("prepare.json").exists());
     let manifest = load_manifest(&target).unwrap();
     assert!(manifest.components.dna.is_complete());
@@ -73,11 +69,11 @@ fn failed_prepare_removes_only_its_own_temporary_artifact() {
     fs::create_dir(&stale).unwrap();
     fs::write(stale.join("sentinel"), b"keep").unwrap();
 
+    let expected = entries(temp.path());
     assert!(prepare_reference(&fasta, &target).is_err());
     assert!(!target.exists());
     assert_eq!(fs::read(stale.join("sentinel")).unwrap(), b"keep");
-    assert_eq!(temp_siblings(temp.path()), vec![stale]);
-    assert!(prepare_lock_path(temp.path(), target.file_name().unwrap()).is_file());
+    assert_eq!(entries(temp.path()), expected);
 }
 
 #[test]
@@ -88,7 +84,11 @@ fn existing_file_and_directory_targets_are_preserved() {
 
     let file_target = temp.path().join("file.ref");
     fs::write(&file_target, b"existing file").unwrap();
-    assert!(prepare_reference(&fasta, &file_target).is_err());
+    let error = prepare_reference(&fasta, &file_target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already exists"), "{error}");
+    assert!(error.contains(&*file_target.to_string_lossy()), "{error}");
     assert_eq!(fs::read(&file_target).unwrap(), b"existing file");
 
     let empty_dir_target = temp.path().join("empty-directory.ref");

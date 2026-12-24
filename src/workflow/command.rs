@@ -18,7 +18,7 @@ use crate::output::bam::BamOptions;
 use crate::reference::CanonicalReference;
 use crate::runtime::budget::{resolve_memory_budget, MemoryPlan};
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use crate::runtime::publish::StagedDir;
+use crate::runtime::publish::{require_absent, sync_directory, StagedDir};
 use crate::search::{SearchError, SearchIndex, SearchSpace};
 const DEFAULT_COMPRESSION_LEVEL: u32 = 6;
 
@@ -490,8 +490,8 @@ fn recover_completed_archive(
 ) -> String {
     use crate::fragment_record::artifact::EXTENSION;
 
-    // The stage is already a sibling of output. Never replace an earlier
-    // recovery, even if another run claims the same name concurrently.
+    // Plain rename keeps recovery on the same filesystem as the output.
+    // A file created between the absence check and rename can be replaced.
     for n in 0..=u32::MAX {
         if crate::runtime::cancel::check().is_err() {
             return error;
@@ -502,19 +502,18 @@ fn recover_completed_archive(
             format!("recovered-{n}.{EXTENSION}")
         };
         let destination = output.with_added_extension(suffix);
-        match renamore::rename_exclusive(archive, &destination) {
-            Ok(()) => {
-                let _ = crate::runtime::publish::sync_directory(parent);
-                return format!(
-                    "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform.",
-                    destination.display()
-                );
-            }
+        match require_absent(&destination).and_then(|()| std::fs::rename(archive, &destination)) {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return format!("{error}\nCould not recover the completed fragment archive: {e}")
             }
         }
+        let _ = sync_directory(parent);
+        return format!(
+            "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform.",
+            destination.display()
+        );
     }
     error
 }

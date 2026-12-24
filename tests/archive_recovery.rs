@@ -111,6 +111,14 @@ fn replay_sealed_archive_after_late_errors_only() {
     // while generating a staged report or BAM. None may publish partial files.
     let existing = root.join("late.recovered.citlali-fragments");
     fs::write(&existing, b"previous recovery").unwrap();
+    #[cfg(unix)]
+    let (link, missing) = {
+        let link = root.join("late.recovered-1.citlali-fragments");
+        let missing = root.join("missing");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        (link, missing)
+    };
+    let expected_number = if cfg!(unix) { 2 } else { 1 };
     for (file, out) in [
         (Some("alignments.bam"), "bam"),
         (Some("citlali.json"), "report"),
@@ -140,7 +148,21 @@ fn replay_sealed_archive_after_late_errors_only() {
         } else {
             assert_eq!(fs::read(root.join(out)).unwrap(), b"keep");
         }
+        if out == "late" {
+            assert_eq!(
+                Path::new(recovered).file_name().unwrap(),
+                Path::new(&format!(
+                    "late.recovered-{expected_number}.citlali-fragments"
+                ))
+                .as_os_str()
+            );
+        }
         assert_eq!(fs::read(&existing).unwrap(), b"previous recovery");
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::read_link(&link).unwrap(), missing);
+            assert!(!missing.exists());
+        }
         assert_eq!(
             fs::read(root.join(recovered)).unwrap(),
             fs::read(root.join("control/mapping.citlali-fragments")).unwrap()
