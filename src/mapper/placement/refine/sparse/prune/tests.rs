@@ -628,9 +628,9 @@ fn retained_bytes(found: &Witnesses) -> usize {
 
 #[test]
 fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
-    // The dropped domains of the shorter reads fit in place of the anchors.
-    // Those of the longer reads do not, so all domains are solved.
-    for (length, read, fits) in [(120, 80, true), (400, 250, false)] {
+    // The anchors that are no longer needed leave enough room for the dropped
+    // domains of the shorter reads, but not for those of the longer reads.
+    for (length, read) in [(120, 80), (400, 250)] {
         let (reference, mut case) = distant_copies(3, length, 4);
         let fragment = &case.reads[0];
         case.reads = vec![
@@ -644,18 +644,18 @@ fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
                 let mut mapper = mapper(&memory, false);
                 let found = mapper.search().unwrap();
                 assert_eq!(found.unsolved.bytes() > 0, !disabled);
-                let Incumbent { windows, found, .. } = mapper.question(found).unwrap();
-                let unsolved = found.unsolved.bytes();
-                assert!(windows.spare_bytes() >= unsolved);
-                assert!(found._memory.accounted_bytes >= retained_bytes(&found) - unsolved);
-                (found.ranked.len(), unsolved, found._memory.accounted_bytes)
+                let mut incumbent = mapper.question(found).unwrap();
+                let spare = incumbent.windows.keep_subsampled();
+                let found = incumbent.found;
+                assert_eq!(found.unsolved.bytes() > 0, !disabled);
+                assert!(found._memory.accounted_bytes + spare >= retained_bytes(&found));
+                (found.ranked.len(), found._memory.accounted_bytes)
             };
             let full = question(true);
             let pruned = question(false);
-            assert_eq!(pruned.1 > 0, fits);
             // The dropped domains leave fewer witnesses.
-            assert_eq!(pruned.0 < full.0, fits);
-            assert_eq!(pruned.2 < full.2, fits);
+            assert!(pruned.0 < full.0);
+            assert!(pruned.1 <= full.1);
         });
     }
 }
