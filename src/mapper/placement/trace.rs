@@ -38,20 +38,23 @@ impl Mapper<'_> {
     }
 
     fn trace_witness_span(&self, c: &Component, relation: &Relation) -> SpanTrace {
-        let diagonal = c.end - c.first == (c.span.end - c.span.start) as usize && {
-            let upper = (c.first..c.end)
-                .map(|q| {
-                    let scores = self.profiles.genomic_likelihoods(
-                        relation,
-                        q,
-                        c.span.orientation,
-                        c.comparison,
-                    );
-                    Cost::from(scores.into_iter().max().unwrap().max(0))
-                })
-                .sum();
-            c.fixed_diagonal(upper, self.policy)
-        };
+        use crate::mapper::alignment_semantics::{gap_band, EmissionUpper};
+        let query_length = c.end - c.first;
+        let mut upper = EmissionUpper::default();
+        for q in c.first..c.end {
+            let scores =
+                self.profiles
+                    .genomic_likelihoods(relation, q, c.span.orientation, c.comparison);
+            upper.include(scores.into_iter().max().unwrap());
+        }
+        let (ins, del) = gap_band(
+            query_length,
+            (c.span.end - c.span.start) as usize,
+            upper,
+            c.score,
+            self.policy.gap_open_cost,
+            self.policy.gap_extend_cost,
+        );
         let reads = ReadRole::ALL.map(|role| {
             let range = self.profiles.evidence.observation_interval(
                 role,
@@ -61,23 +64,18 @@ impl Mapper<'_> {
             // A competing overlap can trim different offsets from the selected relation.
             let start = range.clone().find(|&q| relation.retains(role, q))?;
             let end = range.rev().find(|&q| relation.retains(role, q))? + 1;
-            let reference_at_start = diagonal
-                .then(|| crate::fragment::physical_position(role, start, relation.length))
-                .flatten()
-                .map(|q| {
-                    let offset = (q - c.first) as u64;
-                    match c.span.orientation {
-                        GenomicOrientation::Forward => c.span.start + offset,
-                        GenomicOrientation::Reverse => c.span.end - 1 - offset,
-                    }
-                });
+            let physical = crate::fragment::physical_position(role, start, relation.length)?;
+            let component_offset = match role {
+                ReadRole::R1 => physical - c.first,
+                ReadRole::R2 => c.end - 1 - physical,
+            };
             Some(WitnessReadTrace {
                 start,
                 end,
-                reference_at_start,
+                component_offset,
             })
         });
-        SpanTrace::new(c.span, c.comparison, reads)
+        SpanTrace::new(c.span, c.comparison, query_length, [ins, del], reads)
     }
 
     pub(super) fn trace_components(

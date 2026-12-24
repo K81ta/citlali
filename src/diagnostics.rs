@@ -285,6 +285,9 @@ pub(crate) struct SpanTrace {
     end: u64,
     orientation: char,
     comparison: &'static str,
+    /// Physical query length and the affine bounds on total inserted/deleted bases.
+    query_length: usize,
+    gap_band: [usize; 2],
     /// Raw query intervals in R1, R2 order for this witness's physical relation.
     reads: [Option<WitnessReadTrace>; 2],
 }
@@ -293,14 +296,16 @@ pub(crate) struct SpanTrace {
 pub(crate) struct WitnessReadTrace {
     pub(crate) start: usize,
     pub(crate) end: usize,
-    /// Reference position of the first raw base, only for a proven fixed diagonal.
-    pub(crate) reference_at_start: Option<u64>,
+    /// Offset of the first raw base in the component, in this mate's read direction.
+    pub(crate) component_offset: usize,
 }
 
 impl SpanTrace {
     pub(crate) fn new(
         span: crate::mapper::placement::CanonicalSpan,
         comparison: ComparisonPolicy,
+        query_length: usize,
+        gap_band: [usize; 2],
         reads: [Option<WitnessReadTrace>; 2],
     ) -> Self {
         Self {
@@ -309,6 +314,8 @@ impl SpanTrace {
             end: span.end,
             orientation: strand(span.orientation),
             comparison: comparison_name(comparison),
+            query_length,
+            gap_band,
             reads,
         }
     }

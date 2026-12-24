@@ -8,7 +8,7 @@
 Writes `manifest.json` (revision, versions, reference, seeds, split, denominators),
 `breakdown.json` and `breakdown.md` to OUT, next to the reads and runs. The arms with an enlarged
 search budget or injected true loci are diagnostic: they locate a loss, and no release does them.
-Each natural run also gets wrong-mapq20.tsv: one row per wrong mate/source unit. Displacement is
+Each uninjected run also gets wrong-mapq20.tsv: one row per wrong mate/source unit. Displacement is
 reported minus true coordinate (forward reference direction), with missing values for incomparable loci.
 """
 
