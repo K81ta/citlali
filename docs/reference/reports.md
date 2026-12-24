@@ -58,7 +58,7 @@ Physical counts describe the original observations and inferred geometry of each
 | `seed_occurrences` | Pooled occurrence counts from the probed words |
 | `retained_anchors` | Anchors kept for placement |
 | `genomic_candidates` | Merged reference windows across the considered physical relations |
-| `unlocated_occurrences` | Occurrences left unexamined at the limit per word. Those already ruled out because the bases that follow match worse are not counted. |
+| `unlocated_occurrences` | Occurrences left unexamined at the limit per word, or because [rarer words suffice](placement.md#searching-for-candidates). Those already ruled out because the bases that follow match worse are not counted. |
 | `anchor_budget_reached` | Fragments that reached the anchor allowance |
 | `route_anchors` | Retained anchors indexed in R1/R2/shared, forward/reverse, and DNA/C2T/G2A order |
 
