@@ -91,7 +91,7 @@ fn active_workers(config: RuntimeConfig) -> Result<usize, RuntimeError> {
 
 pub(crate) const CHUNK_BYTES: usize = 24 * 1024;
 pub(crate) const PARALLEL_MEMORY_FLOOR: usize = 32 * 1024 * 1024;
-const CHUNKS_PER_WORKER: usize = 4;
+pub(crate) const CHUNKS_PER_WORKER: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeStats {
@@ -103,22 +103,37 @@ pub(crate) fn run_captured_records(
     sources: Vec<FastqInput>,
     context: MapperRunContext<'_>,
     config: RuntimeConfig,
-    mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+    sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<RuntimeStats, RuntimeError> {
     validate_run_context(context)?;
     let active_workers = active_workers(config)?;
-    let window = if active_workers == 1 {
-        0
-    } else {
-        active_workers
-            .checked_mul(CHUNKS_PER_WORKER)
-            .ok_or(RuntimeError::CounterOverflow("chunk window"))?
-    };
+    run_with_window(
+        sources,
+        context,
+        config,
+        active_workers,
+        &ChunkWindow::for_workers(active_workers)?,
+        sink,
+    )
+}
+
+fn run_with_window(
+    sources: Vec<FastqInput>,
+    context: MapperRunContext<'_>,
+    config: RuntimeConfig,
+    active_workers: usize,
+    window: &ChunkWindow,
+    mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+) -> Result<RuntimeStats, RuntimeError> {
     // Account for bounded scheduler storage as well as record allocations.
     // Threads and their stacks are budgeted in production::runtime_config.
     let progress = SCHEDULER_PROGRESS_RESERVE_BYTES
-        .checked_add(window.saturating_mul(size_of::<ChunkMessage>() + 4 * size_of::<usize>()))
-        .and_then(|n| n.checked_add(btree_bytes::<u64, ChunkResult>(window)))
+        .checked_add(
+            window
+                .limit
+                .saturating_mul(size_of::<ChunkMessage>() + 4 * size_of::<usize>()),
+        )
+        .and_then(|n| n.checked_add(btree_bytes::<u64, ChunkResult>(window.limit)))
         .filter(|&bytes| bytes < config.memory_budget_bytes)
         .ok_or_else(|| {
             RuntimeError::Configuration(
@@ -246,26 +261,45 @@ fn deliver(
 /// The reader assigns consecutive chunk numbers. An issued chunk occupies its
 /// slot until its last record has been delivered, not merely until it is mapped.
 struct ChunkWindow {
-    limit: u64,
+    limit: usize,
     delivered: Mutex<u64>,
     changed: Condvar,
+    #[cfg(test)]
+    on_wait: Option<channel::Sender<u64>>,
 }
 
 impl ChunkWindow {
+    fn for_workers(workers: usize) -> Result<Self, RuntimeError> {
+        let limit = if workers == 1 {
+            0
+        } else {
+            workers
+                .checked_mul(CHUNKS_PER_WORKER)
+                .ok_or(RuntimeError::CounterOverflow("chunk window"))?
+        };
+        Ok(Self::new(limit))
+    }
+
     fn new(limit: usize) -> Self {
         Self {
-            limit: limit as u64,
+            limit,
             delivered: Mutex::new(0),
             changed: Condvar::new(),
+            #[cfg(test)]
+            on_wait: None,
         }
     }
 
     fn wait(&self, issued: u64, drain: bool, cancelled: &AtomicBool) -> bool {
         let mut head = self.delivered.lock().expect("chunk window poisoned");
-        let allowance = if drain { 1 } else { self.limit };
+        let allowance = if drain { 1 } else { self.limit as u64 };
         while !cancelled.load(Ordering::Acquire) {
             if issued - *head < allowance {
                 return true;
+            }
+            #[cfg(test)]
+            if let Some(observer) = &self.on_wait {
+                let _ = observer.try_send(issued);
             }
             head = self.changed.wait(head).expect("chunk window poisoned");
         }
@@ -423,25 +457,21 @@ fn run_parallel(
     reader: ChunkReader,
     workers: &MappingWorkers<'_>,
     worker_count: usize,
-    window: usize,
+    window: &ChunkWindow,
     sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<(), RuntimeError> {
     let reader = Mutex::new(reader);
-    let window = ChunkWindow::new(window);
     // At most one message per numbered chunk (plus one panic per worker).
     // The window's head advances only once its chunk has been delivered.
     let (result_tx, result_rx) = channel::unbounded();
     thread::scope(|scope| {
         // A consumer can unwind as well as return an error. Wake both sets
         // of waiters before the scope tries to join the workers.
-        let _stop = StopWorkers {
-            window: &window,
-            workers,
-        };
+        let _stop = StopWorkers { window, workers };
         // Do not allow any worker to open an input until all have started.
         let start = reader.lock().expect("chunk reader mutex poisoned");
         for _ in 0..worker_count {
-            let (sender, reader, window) = (result_tx.clone(), &reader, &window);
+            let (sender, reader) = (result_tx.clone(), &reader);
             if let Err(source) = thread::Builder::new()
                 .stack_size(THREAD_STACK_BYTES)
                 .spawn_scoped(scope, move || {
@@ -465,7 +495,7 @@ fn run_parallel(
         }
         drop(start);
         drop(result_tx);
-        let result = receive_chunks(&result_rx, &window, sink);
+        let result = receive_chunks(&result_rx, window, sink);
         drop(result_rx);
         result
     })
@@ -1379,6 +1409,62 @@ mod tests {
         assert_eq!(observed, [0, 1, 2, 3]);
         assert_eq!(*window.delivered.lock().unwrap(), 4);
         assert_eq!(memory.snapshot().current_bytes, 0);
+    }
+
+    #[test]
+    fn a_stalled_first_delivery_bounds_fastq_chunk_read_ahead() {
+        const WORKERS: usize = 2;
+        const RECORDS: u64 = 25;
+        let pairs = Pairs::new(b"CCAACACCAACCCC");
+        let path = pairs.dir.path().join("reads.fq");
+        fs::write(
+            &path,
+            b"@read\nAACACC\n+\nIIIIII\n".repeat(RECORDS as usize),
+        )
+        .unwrap();
+        // Each identical input record occupies exactly one non-exclusive chunk.
+        let source = FastqInput::single(path);
+        let chunk_bytes = super::InputReader::new(vec![source.clone()], 1)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap()
+            .owned_bytes();
+        let config = RuntimeConfig {
+            worker_count: WORKERS,
+            input_batch_byte_target: chunk_bytes,
+            ..config(64 << 20)
+        };
+        let context = MapperRunContext {
+            scratch_dir: pairs.dir.path(),
+            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            mode: AnalysisMode::Dna,
+            reference: &pairs.reference,
+            index: std::slice::from_ref(&pairs.index),
+        };
+        let (on_wait, blocked) = super::channel::bounded(1);
+        let mut window = super::ChunkWindow::for_workers(WORKERS).unwrap();
+        window.on_wait = Some(on_wait);
+        let mut ordinals = Vec::new();
+        let stats =
+            super::run_with_window(vec![source], context, config, WORKERS, &window, |record| {
+                if ordinals.is_empty() {
+                    // Keep the head in the sink until the actual FASTQ reader tries
+                    // to read another chunk. A timeout is a failure, not evidence
+                    // that the reader stopped.
+                    let issued = blocked
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("FASTQ reader did not stop at the window");
+                    assert_eq!(issued, 4 * WORKERS as u64);
+                    assert_eq!(*window.delivered.lock().unwrap(), 0);
+                }
+                ordinals.push(record.as_record().ordinal);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ordinals, (0..RECORDS).collect::<Vec<_>>());
+        assert_eq!(*window.delivered.lock().unwrap(), RECORDS);
+        assert_eq!(stats.memory.current_bytes, 0);
     }
 
     #[test]

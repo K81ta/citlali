@@ -752,6 +752,239 @@ fn invalid_fastq_mates_prevent_publication() {
 }
 
 #[test]
+fn empty_reads_are_retained_through_mapping_export_and_calibration() {
+    use std::io::{Read as _, Write as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = sample_reference(root);
+    let execute = |command: &[&str], out: &str, input: &[&str], extra: &[&str]| {
+        let result = Command::new(binary())
+            .current_dir(root)
+            .args(command)
+            .args(["-r", "reference", "-o", out, "-m", "256MiB", "-t", "1"])
+            .args(input)
+            .args(extra)
+            .output()
+            .unwrap();
+        cli::assert_success(&result);
+    };
+    const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
+    for mode in ["dna", "meth"] {
+        let mut top = str::from_utf8(PAIRED_REFERENCE).unwrap().to_owned();
+        if mode == "meth" {
+            top = top.replace('C', "T");
+        }
+        let left = [&top.as_bytes()[..43], ADAPTER.as_bytes()].concat();
+        let right = reverse_complement(&top.as_bytes()[24..]);
+        for (file, seqs) in [
+            (
+                "r1.fq",
+                [b"".as_slice(), &left, b"", &left, &top.as_bytes()[9..49]],
+            ),
+            ("r2.fq", [right.as_slice(), b"", b"", b"", b""]),
+        ] {
+            let mut file = fs::File::create(root.join(file)).unwrap();
+            for (name, read) in ["only-r2", "only-r1", "both-empty", "copy-r1", "plain-r1"]
+                .into_iter()
+                .zip(seqs)
+            {
+                let seq = str::from_utf8(read).unwrap();
+                let qual = "I".repeat(read.len());
+                writeln!(file, "@{name}\n{seq}\n+\n{qual}").unwrap();
+            }
+        }
+        for paired in [false, true] {
+            let out = format!("{mode}-{}", if paired { "pe" } else { "se" });
+            let output = root.join(&out);
+            let mut input = vec!["-1", "r1.fq", "--adapter1", ADAPTER];
+            if paired {
+                input.extend(["-2", "r2.fq"]);
+            }
+            let emit = if mode == "meth" {
+                input.extend(["-d", "directional"]);
+                "bam,coverage"
+            } else {
+                "bam"
+            };
+            execute(&["run", mode], &out, &input, &["-e", emit]);
+            assert_eq!(
+                read_report(&output, "run")["mapping_summary"]["fragments"],
+                5
+            );
+
+            let mut reader = noodles_bam::io::reader::Builder
+                .build_from_path(output.join("alignments.bam"))
+                .unwrap();
+            let header = reader.read_header().unwrap();
+            let mut flags = Vec::new();
+            for row in reader.record_bufs(&header) {
+                let read = row.unwrap();
+                let unmapped = read.flags().is_unmapped();
+                assert_eq!(read.sequence().is_empty(), unmapped);
+                assert_eq!(read.quality_scores().is_empty(), unmapped);
+                assert_eq!(read.cigar().as_ref().is_empty(), unmapped);
+                if paired && unmapped != read.flags().is_mate_unmapped() {
+                    assert!(read.alignment_start().is_some());
+                    assert_eq!(read.alignment_start(), read.mate_alignment_start());
+                    assert_eq!(
+                        read.reference_sequence_id(),
+                        read.mate_reference_sequence_id()
+                    );
+                }
+                flags.push((read.name().unwrap().to_string(), read.flags().bits()));
+            }
+            flags.sort();
+            let actual: Vec<_> = flags
+                .iter()
+                .map(|(name, flag)| format!("{name}:{flag}"))
+                .collect();
+            let expected = if paired {
+                "both-empty:77 both-empty:141 copy-r1:73 copy-r1:133 only-r1:73 only-r1:133 only-r2:101 only-r2:153 plain-r1:73 plain-r1:133"
+            } else {
+                "both-empty:4 copy-r1:1024 only-r1:0 only-r2:4 plain-r1:0"
+            };
+            assert_eq!(actual.join(" "), expected, "{out}");
+
+            let replay = root.join(format!("replay-{out}"));
+            let archive = output.join("mapping.citlali-fragments");
+            cli::assert_success(&export(&reference, &archive, &replay, &["-e", emit]));
+            assert_same_file("alignments.bam", &output, &replay);
+            if mode != "meth" {
+                continue;
+            }
+
+            let cov = "methylation.cov.gz";
+            assert_same_file(cov, &output, &replay);
+            let independent = root.join(format!("independent-{out}"));
+            cli::assert_success(&export(
+                &reference,
+                &archive,
+                &independent,
+                &["-e", "coverage", "--no-dedup"],
+            ));
+            // The R1 copy counts once under coordinate grouping and twice without it.
+            for (dir, copies) in [(&output, 1), (&independent, 2)] {
+                let mut actual = String::new();
+                flate2::read::MultiGzDecoder::new(fs::File::open(dir.join(cov)).unwrap())
+                    .read_to_string(&mut actual)
+                    .unwrap();
+                let mut expected = String::new();
+                for (pos, dinuc) in PAIRED_REFERENCE.windows(2).enumerate() {
+                    let depth = copies * usize::from(pos < 43)
+                        + usize::from((9..49).contains(&pos))
+                        + usize::from(paired && pos >= 24);
+                    if dinuc == b"CG" && depth > 0 {
+                        let coordinate = pos + 1;
+                        expected +=
+                            &format!("chr1\t{coordinate}\t{coordinate}\t0.000000\t0\t{depth}\n");
+                    }
+                }
+                assert_eq!(actual, expected, "{dir:?}");
+            }
+
+            let cal = format!("cal-{out}");
+            let settings = [
+                "--pairs",
+                "5",
+                "--trim-range",
+                "0:0:1",
+                "--ignore-range",
+                "0:0:1",
+            ];
+            execute(&["calibrate", "meth"], &cal, &input, &settings);
+            let metadata =
+                fs::read_to_string(root.join(cal).join("calibrate-metadata.tsv")).unwrap();
+            let unit = if paired { "pairs" } else { "reads" };
+            assert!(metadata
+                .lines()
+                .any(|line| line == format!("prefix_observed_{unit}\t5")));
+        }
+    }
+}
+
+#[test]
+fn an_adapter_only_r2_counts_the_mapped_end_like_an_empty_r2() {
+    use citlali::fragment_record::{artifact::ArtifactReader, FragmentRelation};
+    use citlali::runtime::memory::MemoryBudget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let left: Vec<_> = PAIRED_REFERENCE[..43]
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
+    let reference_data = CanonicalReference::open(&reference).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+
+    for (name, right) in [("empty", b"".as_slice()), ("adapter", ADAPTER.as_bytes())] {
+        write_pair([&r1, &r2], [&left, right]);
+        let out = dir.path().join(name);
+        cli::assert_success(&run_read(
+            "meth",
+            &reference,
+            [&r1, &r2],
+            &out,
+            &[
+                "-d",
+                "directional",
+                "--adapter1",
+                "none",
+                "--adapter2",
+                ADAPTER,
+            ],
+        ));
+        let archive = out.join("mapping.citlali-fragments");
+        let mut reader = ArtifactReader::open(&archive, &reference_data, &memory).unwrap();
+        let record = reader.next_record().unwrap().unwrap();
+        assert_eq!(
+            record.representative.as_ref().unwrap().relation,
+            FragmentRelation::SingleEnd
+        );
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        assert!(bam.records().map(Result::unwrap).any(|read| {
+            read.flags().is_first_segment()
+                && !read.flags().is_unmapped()
+                && read.mapping_quality().is_some_and(|q| q.get() >= 20)
+        }));
+        let mate = record.r2.as_ref().unwrap();
+        assert_eq!(mate.sequence, right);
+        assert!(mate.template_intervals.is_empty());
+
+        let replay = dir.path().join(format!("replay-{name}"));
+        cli::assert_success(&export(&reference, &archive, &replay, &["-e", "coverage"]));
+        assert_same_file("methylation.cov.gz", &out, &replay);
+    }
+
+    let mut observed = String::new();
+    use std::io::Read as _;
+    flate2::read::MultiGzDecoder::new(
+        fs::File::open(dir.path().join("empty/methylation.cov.gz")).unwrap(),
+    )
+    .read_to_string(&mut observed)
+    .unwrap();
+    assert_eq!(
+        observed,
+        concat!(
+            "chr1\t21\t21\t0.000000\t0\t1\n",
+            "chr1\t31\t31\t0.000000\t0\t1\n",
+            "chr1\t38\t38\t0.000000\t0\t1\n",
+        )
+    );
+    assert_same_file(
+        "methylation.cov.gz",
+        &dir.path().join("empty"),
+        &dir.path().join("adapter"),
+    );
+}
+
+#[test]
 fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
     use noodles_csi::binning_index::ReferenceSequence as _;
     use noodles_csi::BinningIndex as _;
