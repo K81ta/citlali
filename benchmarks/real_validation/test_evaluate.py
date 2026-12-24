@@ -837,20 +837,23 @@ class Dna(Files):
 
 class Manifest(unittest.TestCase):
     def test_status_and_remaining_work(self):
-        self.assertTrue(self.manifest['status'].startswith('preparation'))
         self.assertIn('prepared_on', self.manifest)
-        citlali = self.manifest['tools']['citlali']
-        commit = '50f4aed254b5be990e4d6dde6c06effd127f80e0'
-        self.assertEqual(citlali['commit'], commit)
-        for text in (self.manifest['status'], self.manifest['execution'], citlali['state']):
-            self.assertIn(f'frozen at {commit}', text.lower())
-        self.assertEqual(citlali['binary_sha256'], 'acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472')
-        for text in ('#87', '#89', '#90', '#93', 'do not rebuild', 'explicitly frozen'):
-            self.assertIn(text, citlali['state'])
-        self.assertIn('recorded from the 500k calibration runs', self.manifest['status'])
-        self.assertIn('No evaluation panel has been started', self.manifest['status'])
-        for text in ('Smoke test', '500k calibration slices', 'complete; no evaluation panel has been started'):
-            self.assertIn(text, self.manifest['execution'])
+        preparation = self.manifest['tools']['citlali']
+        self.assertEqual(preparation['role'], 'historical_preparation')
+        self.assertEqual(preparation['commit'], '50f4aed254b5be990e4d6dde6c06effd127f80e0')
+        self.assertEqual(preparation['binary_sha256'],
+                         'acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472')
+        evaluation = self.manifest['evaluation']
+        subset = evaluation['preliminary_subset']
+        self.assertEqual(subset['mapper_commit'], 'f6ca86f0789c40db9a8ea1ac97f427f982285898')
+        self.assertEqual((subset['pairs_per_library'], subset['seed']), (100000, 72))
+        self.assertEqual(subset['runs'], dict(wgbs='SRR13051081', em_seq='SRR13051260', pbat_1='SRR19268566',
+                                              pbat_2='SRR3088018'))
+        self.assertEqual(subset['results'], 'https://github.com/K81ta/citlali/issues/72#issuecomment-8022875733')
+        final = evaluation['final_evaluation']
+        self.assertEqual(final['shared_pin_with_issue'], 73)
+        if (final_commit := final['mapper_commit']) is not None:
+            self.assertRegex(final_commit, r'^[a-f0-9]{40}$')
         verification = self.manifest['verification']
         self.assertIn('first 500,000 pairs', verification['not_done'])
         self.assertIn('public SRA bucket', verification['later_checks'])
@@ -861,10 +864,9 @@ class Manifest(unittest.TestCase):
         for text in ('500k calibration', '1.1-1.2%', '2.4-3.2%'):
             self.assertIn(text, confirm['PRJNA1338699 adapter state'])
         remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
-        self.assertNotIn('pin tools.citlali.commit', remaining)
         for done in ('trim lengths', 'insert size'):
             self.assertNotIn(done, remaining)
-        for text in ('sort order', 'uniformly across the full file', 'none has been started'):
+        for text in ('sort order', 'uniformly across the full file', 'issue #73', 'held-out panels'):
             self.assertIn(text, remaining)
         self.assertNotIn('3-prime clips', remaining)
         self.assertNotIn('endpoint', remaining)
