@@ -1,4 +1,4 @@
-use super::contigs::{ContigHeader, ContigRecord};
+use super::contigs::{base_count, ContigRecord};
 use super::error::{resource, Result};
 use crate::runtime::budget::{resolve_memory_budget, MemoryBudgetSource};
 use crate::search::{build_memory_bound, SearchSpace};
@@ -49,18 +49,18 @@ pub(crate) fn validate_resource_request(request: &PrepareResourceRequest) -> Res
     Ok(())
 }
 
-pub(super) fn canonical_memory_bytes(header: &ContigHeader) -> Result<u64> {
+pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
     // Each name is owned once. Include allocation overhead and parsing buffers.
     let per_contig = size_of::<ContigRecord>() + 32;
     checked_sum(
         &[
-            header.total_base_count.div_ceil(2),
+            base_count(contigs).div_ceil(2),
             checked_mul(
-                header.contig_count,
+                contigs.len() as u64,
                 per_contig as u64,
                 "contig metadata size",
             )?,
-            header.string_pool_size,
+            contigs.iter().map(|c| c.name.len() as u64).sum(),
             16 * KIB,
         ],
         "canonical reference memory estimate",
@@ -68,7 +68,7 @@ pub(super) fn canonical_memory_bytes(header: &ContigHeader) -> Result<u64> {
 }
 
 pub(super) fn plan_reference_resources<'a>(
-    header: &ContigHeader,
+    contigs: &[ContigRecord],
     selected: &'a [SearchSpace],
     request: &PrepareResourceRequest,
 ) -> Result<ReferenceBuildPlan<'a>> {
@@ -79,7 +79,7 @@ pub(super) fn plan_reference_resources<'a>(
         .threads
         .unwrap_or(available_threads)
         .min(available_threads);
-    let base_count = header.total_base_count;
+    let base_count = base_count(contigs);
     let bounds = selected
         .iter()
         .map(|&space| {
@@ -88,7 +88,7 @@ pub(super) fn plan_reference_resources<'a>(
         })
         .collect::<Result<Vec<_>>>()?;
     let index_bytes = bounds.iter().copied().max().unwrap();
-    let canonical_bytes = canonical_memory_bytes(header)?;
+    let canonical_bytes = canonical_memory_bytes(contigs)?;
     let fixed_bytes = checked_sum(
         &[canonical_bytes, index_bytes],
         "reference-build memory estimate",
@@ -167,9 +167,9 @@ mod tests {
     #[test]
     fn large_reference_build_fits_without_a_dense_sequence_copy() {
         let base_count = 3_000_000_000;
-        let header = fixture_header(base_count);
+        let contigs = fixture_contigs(base_count);
         let plan = plan_reference_resources(
-            &header,
+            &contigs,
             &SearchSpace::ALL,
             &PrepareResourceRequest {
                 memory_bytes: Some(16_000_000_000),
@@ -177,7 +177,7 @@ mod tests {
             },
         )
         .unwrap();
-        let largest_component = 80 + (4_u64.pow(12) + 1) * 4 + (base_count / 5) * 8;
+        let largest_component = (4_u64.pow(12) + 1) * 4 + (base_count / 5) * 8;
         assert_eq!(
             build_memory_bound(SearchSpace::Dna, base_count).unwrap(),
             largest_component
@@ -192,14 +192,14 @@ mod tests {
 
     #[test]
     fn planner_reports_the_current_floor_before_building() {
-        let header = fixture_header(10_000_000);
+        let contigs = fixture_contigs(10_000_000);
         let mut request = PrepareResourceRequest {
             memory_bytes: Some(4096 * MIB),
             threads: Some(4),
         };
-        let plan = plan_reference_resources(&header, &SearchSpace::ALL, &request).unwrap();
+        let plan = plan_reference_resources(&contigs, &SearchSpace::ALL, &request).unwrap();
         request.memory_bytes = Some(plan.summary.memory_floor_bytes);
-        let limited = plan_reference_resources(&header, &SearchSpace::ALL, &request).unwrap();
+        let limited = plan_reference_resources(&contigs, &SearchSpace::ALL, &request).unwrap();
         assert_eq!(limited.summary.worker_count, 1);
         assert!(limited.batches.iter().all(|batch| batch.len() == 1));
         assert_eq!(
@@ -207,21 +207,19 @@ mod tests {
             plan.summary.memory_floor_bytes
         );
         request.memory_bytes = Some(plan.summary.memory_floor_bytes - 1);
-        let error = plan_reference_resources(&header, &SearchSpace::ALL, &request).unwrap_err();
+        let error = plan_reference_resources(&contigs, &SearchSpace::ALL, &request).unwrap_err();
         assert!(error
             .to_string()
             .contains("below the current reference-build floor"));
     }
 
-    fn fixture_header(base_count: u64) -> ContigHeader {
-        ContigHeader {
-            format_version: 1,
-            header_size: 48,
-            record_size: 48,
-            contig_count: 10,
-            total_base_count: base_count,
-            string_pool_size: 50,
-            reserved: 0,
-        }
+    fn fixture_contigs(base_count: u64) -> Vec<ContigRecord> {
+        vec![ContigRecord {
+            internal_id: 0,
+            name: "chr1".into(),
+            base_offset: 0,
+            base_length: base_count,
+            m5: [0; 16],
+        }]
     }
 }

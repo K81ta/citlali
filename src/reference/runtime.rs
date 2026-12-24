@@ -1,25 +1,22 @@
-use super::contigs::{parse_sha256_label, read_contigs, ContigHeader, ContigRecord};
-use super::contract::{Manifest, ReferenceSummary, BASES_PATH, CONTIGS_PATH, MASK_PATH};
-use super::cpg_rank::RankFile;
+use super::contigs::{base_count, reference_digest, sha256_label, ContigRecord};
+use super::contract::{load_manifest, Manifest, BASES_PATH, CPG_RANK_PATH};
+use super::cpg_rank::read_rank;
 use super::error::{invalid, resource, Result};
-use super::metadata::load_artifact_metadata;
 use super::packing::{
-    decode_base, map_file, packed_base_at, validate_base_padding, validate_mask_padding,
-    IrregularBlocks,
+    decode_base, map_file, packed_base_at, validate_base_padding, IrregularBlocks,
 };
 use crate::runtime::prefetch::prefetch;
 use crate::search::SearchSpace;
 use memmap2::Mmap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub struct CanonicalReference {
     reference_id: String,
-    reference_digest: [u8; 32],
     contigs: Vec<ContigRecord>,
     bases: Mmap,
-    cpg_rank: Option<RankFile>,
+    cpg_rank: PathBuf,
     irregular: OnceLock<IrregularBlocks>,
 }
 
@@ -30,42 +27,37 @@ pub(crate) struct WorkingMemory {
 
 impl CanonicalReference {
     pub fn open(root: &Path) -> Result<Self> {
-        let (manifest, header) = load_artifact_metadata(root)?;
-        Self::from_manifest(root, &manifest, &header)
+        Self::from_manifest(root, load_manifest(root)?)
     }
 
-    /// Budget the resident components before allocating the contig dictionary.
+    /// Budget the packed bases and selected indexes before mapping them.
     /// Export only opens the canonical reference.
     pub(crate) fn open_budgeted(
         root: &Path,
         spaces: &[SearchSpace],
         budget_bytes: u64,
     ) -> Result<(Self, WorkingMemory)> {
-        let (manifest, header) = load_artifact_metadata(root)?;
-        let components = &manifest.components;
-        let mut canonical = super::resource::canonical_memory_bytes(&header)?;
+        let manifest = load_manifest(root)?;
+        let mut canonical = super::resource::canonical_memory_bytes(&manifest.contigs)?;
         if spaces.contains(&SearchSpace::Dna) {
             // The first DNA search marks the irregular blocks, which stay resident
             // after the search indexes are dropped.
             canonical = canonical
-                .checked_add(IrregularBlocks::bytes(header.total_base_count))
+                .checked_add(IrregularBlocks::bytes(base_count(&manifest.contigs)))
                 .ok_or_else(|| resource("prepared reference size overflows"))?;
         }
         let mut bytes = canonical;
         for &space in spaces {
-            let search = match space {
-                SearchSpace::Dna => &components.dna,
-                SearchSpace::C2t => &components.c2t,
-                SearchSpace::G2a => &components.g2a,
-            };
-            let component = search.complete().ok_or_else(|| {
-                invalid(format!(
+            let path = crate::search::index_path(root, space);
+            let component = std::fs::metadata(path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => invalid(format!(
                     "prepared reference lacks the {} search component",
                     space.directory_name()
-                ))
+                )),
+                _ => e.into(),
             })?;
             bytes = bytes
-                .checked_add(component.bytes)
+                .checked_add(component.len())
                 .ok_or_else(|| resource("prepared reference size overflows"))?;
         }
         let with_indexes = budget_bytes.checked_sub(bytes).ok_or_else(|| {
@@ -77,17 +69,24 @@ impl CanonicalReference {
             with_indexes: with_indexes as usize,
             without_indexes,
         };
-        Ok((Self::from_manifest(root, &manifest, &header)?, working))
+        Ok((Self::from_manifest(root, manifest)?, working))
     }
 
-    fn from_manifest(root: &Path, manifest: &Manifest, header: &ContigHeader) -> Result<Self> {
-        let mut reference = Self::from_generated(root, &manifest.reference, header)?;
-        reference.cpg_rank = manifest
-            .components
-            .cpg_rank
-            .as_ref()
-            .map(|part| RankFile::new(root, part));
-        Ok(reference)
+    pub(super) fn from_manifest(root: &Path, manifest: Manifest) -> Result<Self> {
+        let contigs = manifest.contigs;
+        let count = base_count(&contigs);
+        let bases = map_file(&root.join(BASES_PATH))?;
+        if bases.len() as u64 != count.div_ceil(2) {
+            return Err(invalid("bases.bin size does not match reference length"));
+        }
+        validate_base_padding(count, &bases)?;
+        Ok(Self {
+            reference_id: sha256_label(&reference_digest(&contigs)),
+            contigs,
+            bases,
+            cpg_rank: root.join(CPG_RANK_PATH),
+            irregular: OnceLock::new(),
+        })
     }
 
     pub(crate) fn load_cpg_rank(
@@ -95,38 +94,15 @@ impl CanonicalReference {
         count: usize,
         prefixes: &mut Vec<u64>,
     ) -> Result<Option<u64>> {
-        self.cpg_rank
-            .as_ref()
-            .map(|file| file.read(&self.reference_digest, count, prefixes))
-            .transpose()
+        read_rank(&self.cpg_rank, self.base_count(), count, prefixes)
     }
 
-    pub(super) fn from_generated(
-        root: &Path,
-        reference: &ReferenceSummary,
-        header: &ContigHeader,
-    ) -> Result<Self> {
-        let reference_digest = parse_sha256_label(&reference.id)?;
-        let contigs = read_contigs(&root.join(CONTIGS_PATH), header)?;
-        let bases = map_file(&root.join(BASES_PATH))?;
-        validate_base_padding(header.total_base_count, &bases)?;
-        validate_mask_padding(header.total_base_count, &root.join(MASK_PATH))?;
-        Ok(Self {
-            reference_id: reference.id.clone(),
-            reference_digest,
-            contigs,
-            bases,
-            cpg_rank: None,
-            irregular: OnceLock::new(),
-        })
+    pub fn base_count(&self) -> u64 {
+        base_count(&self.contigs)
     }
 
     pub fn reference_id(&self) -> &str {
         &self.reference_id
-    }
-
-    pub(crate) const fn reference_digest(&self) -> [u8; 32] {
-        self.reference_digest
     }
 
     pub fn contigs(&self) -> &[ContigRecord] {
@@ -248,18 +224,12 @@ mod tests {
         let bases = b"ACGTTGCATC".repeat(2000);
         std::fs::write(&fasta, [b">r\n", bases.as_slice(), b"\n"].concat()).unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
-        let (manifest, header) = load_artifact_metadata(&artifact).unwrap();
-        let canonical = super::super::resource::canonical_memory_bytes(&header).unwrap();
+        let manifest = load_manifest(&artifact).unwrap();
+        let canonical = super::super::resource::canonical_memory_bytes(&manifest.contigs).unwrap();
         let size = |space| {
-            let components = &manifest.components;
-            match space {
-                SearchSpace::Dna => &components.dna,
-                SearchSpace::C2t => &components.c2t,
-                SearchSpace::G2a => &components.g2a,
-            }
-            .complete()
-            .unwrap()
-            .bytes
+            std::fs::metadata(crate::search::index_path(&artifact, space))
+                .unwrap()
+                .len()
         };
         let budget = 1 << 30;
         let open = |spaces: &[SearchSpace], budget| {

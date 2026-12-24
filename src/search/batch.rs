@@ -560,7 +560,7 @@ mod tests {
         let reference = CanonicalReference::open(&artifact).unwrap();
         let query = b"TTTAGTACGTTTTNATACGCAACTACGCTTTTAGTACGTT";
         for space in SearchSpace::ALL {
-            let index = SearchIndex::open(&artifact, space, reference.reference_id()).unwrap();
+            let index = SearchIndex::open(&artifact, space, &reference).unwrap();
             let transform = |base| match (space, base) {
                 (SearchSpace::C2t, b'C') => b'T',
                 (SearchSpace::G2a, b'G') => b'A',
@@ -655,8 +655,7 @@ mod tests {
         std::fs::write(&path, fasta).unwrap();
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index =
-            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         assert_eq!(index.key_len(), word.len());
         for (limit, examined, unexamined) in [(8, 8, 0), (4, 4, 4)] {
             let mut seen = Vec::new();
@@ -707,8 +706,7 @@ mod tests {
         std::fs::write(&path, fasta).unwrap();
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index =
-            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         let width = index.key_len() + index.stride() - 1;
         let search = |query: &[u8]| {
             let (mut common, mut skipped, mut found) = (0, 0, false);
@@ -847,8 +845,7 @@ mod tests {
         std::fs::write(&path, fasta).unwrap();
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index =
-            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         Fixture {
             _directory: directory,
             reference,

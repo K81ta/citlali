@@ -437,8 +437,7 @@ mod tests {
         std::fs::write(&reads, b"@fragment\nAACACCAA\n+\nIIIIIIII\n").unwrap();
         prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index =
-            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -545,8 +544,7 @@ mod tests {
         std::fs::write(path("2.fq"), record(r2, &vec![b'I'; r2.len()])).unwrap();
         prepare_reference(&path("ref.fa"), &path("ref")).unwrap();
         let reference = CanonicalReference::open(&path("ref")).unwrap();
-        let index =
-            SearchIndex::open(&path("ref"), SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&path("ref"), SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
             mode: AnalysisMode::Dna,

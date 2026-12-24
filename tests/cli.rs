@@ -309,12 +309,7 @@ fn prepared_reference_is_shared_by_dna_and_meth() {
     let artifact = dir.path().join("reference.ref");
     prepare(&fasta, &artifact);
     let reference = CanonicalReference::open(&artifact).unwrap();
-    SearchIndex::open(
-        &artifact,
-        citlali::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    SearchIndex::open(&artifact, citlali::search::SearchSpace::Dna, &reference).unwrap();
     let prepare_help = String::from_utf8(run(&["prepare", "--help"]).stdout).unwrap();
     assert!(prepare_help.contains("--indexes"));
     assert!(prepare_help.contains("dna,meth"));
@@ -1753,9 +1748,23 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
             .collect::<Vec<_>>(),
         ["31", "38", "46"]
     );
+    // Lowercasing the sequence in the FASTA must not invalidate the saved run.
+    let lower_fasta = dir.path().join("lower.fa");
+    fs::write(
+        &lower_fasta,
+        [
+            b">chr1\n".as_slice(),
+            &PAIRED_REFERENCE.to_ascii_lowercase(),
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let lower_reference = dir.path().join("lower-ref");
+    prepare(&lower_fasta, &lower_reference);
     let regenerated = dir.path().join("export");
     cli::assert_success(&export(
-        &reference,
+        &lower_reference,
         &output.join("mapping.citlali-fragments"),
         &regenerated,
         &[],

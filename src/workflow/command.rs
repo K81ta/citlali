@@ -233,7 +233,7 @@ pub(super) fn open_mapping(
         CanonicalReference::open_budgeted(root, selected, budget).map_err(|e| e.to_string())?;
     let indexes = selected
         .iter()
-        .map(|&space| SearchIndex::open(root, space, reference.reference_id()))
+        .map(|&space| SearchIndex::open(root, space, &reference))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| match error {
             SearchError::Invalid(reason) => format!(

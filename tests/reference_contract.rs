@@ -2,10 +2,8 @@ use citlali::reference::{
     load_manifest, prepare_reference, prepare_reference_with_components, CanonicalReference,
     PrepareComponents, PrepareResourceRequest,
 };
-use citlali::search::{SearchIndex, SearchSpace};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -28,7 +26,10 @@ fn build(root: &TempDir, label: &str, fasta: &str) -> PathBuf {
 
 fn identity(root: &TempDir, label: &str, fasta: &str) -> String {
     let artifact = build(root, label, fasta);
-    load_manifest(&artifact).unwrap().reference.id
+    CanonicalReference::open(&artifact)
+        .unwrap()
+        .reference_id()
+        .to_owned()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -36,7 +37,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn masked_odd_contig_boundaries_keep_their_packed_and_reference_identities() {
+fn per_contig_m5_and_reference_id_span_buffer_and_contig_boundaries() {
     let temp = tempfile::tempdir().unwrap();
     let first = "AcgTn".repeat(1641);
     let second = "tAGn".repeat(1025);
@@ -47,8 +48,8 @@ fn masked_odd_contig_boundaries_keep_their_packed_and_reference_identities() {
     );
     let (reference, _) = check_artifact(&artifact).unwrap();
     assert_eq!(
-        reference.id,
-        "sha256:fd48b76650dad510dc25c3e2ae30fd3d62462a93aafed4aa0f35790bead62322"
+        reference,
+        "sha256:0473ce0b3e4f0dc0ac3bf784f16e1b529e80480c5892948e1873d4e76d7ebea0"
     );
     let reference = CanonicalReference::open(&artifact).unwrap();
     for (contig, bases) in reference.contigs().iter().zip([first, second]) {
@@ -106,11 +107,45 @@ fn iupac_change_changes_identity() {
 }
 
 #[test]
-fn lowercase_change_changes_identity() {
+fn contig_name_changes_identity() {
     let root = tempfile::tempdir().unwrap();
     let a = identity(&root, "a", ">chr1\nACGT\n");
-    let b = identity(&root, "b", ">chr1\nAcGT\n");
+    let b = identity(&root, "b", ">Chr1\nACGT\n");
     assert_ne!(a, b);
+}
+
+#[test]
+fn base_case_does_not_change_the_prepared_reference_or_indexes() {
+    let root = tempfile::tempdir().unwrap();
+    // Include every IUPAC code, and a definite stretch long enough to populate all three indexes.
+    let mixed = "aCmGrSvTwYhKdBnaCgTtGgCaAcTaCg";
+    let prepare = |name, sequence| build(&root, name, &format!(">chr1\n{sequence}\n"));
+    let upper = prepare("upper", mixed.to_ascii_uppercase());
+    for (label, sequence) in [
+        ("lower", mixed.to_ascii_lowercase()),
+        ("mixed", mixed.to_owned()),
+    ] {
+        let artifact = prepare(label, sequence);
+        assert_eq!(
+            load_manifest(&artifact).unwrap(),
+            load_manifest(&upper).unwrap()
+        );
+        for path in [
+            "manifest.json",
+            "reference/bases.bin",
+            "reference/cpg-rank.bin",
+            "reference/cpg-dictionary.tsv",
+            "search/dna/index.bin",
+            "search/c2t/index.bin",
+            "search/g2a/index.bin",
+        ] {
+            assert_eq!(
+                fs::read(artifact.join(path)).unwrap(),
+                fs::read(upper.join(path)).unwrap(),
+                "{label}: {path}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -172,22 +207,6 @@ fn all_fifteen_iupac_codes_roundtrip() {
 }
 
 #[test]
-fn soft_mask_roundtrip() {
-    let root = tempfile::tempdir().unwrap();
-    let sequence = "aCmGrSvTwYhKdBn";
-    let artifact = build(&root, "mask", &format!(">chr1\n{sequence}\n"));
-    let expected: Vec<bool> = sequence
-        .bytes()
-        .map(|byte| byte.is_ascii_lowercase())
-        .collect();
-    let mask = fs::read(artifact.join("reference/mask.bin")).unwrap();
-    let actual: Vec<_> = (0..sequence.len())
-        .map(|i| mask[i / 8] & (128 >> (i % 8)) != 0)
-        .collect();
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn odd_number_of_bases_uses_zero_low_nibble() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "odd", ">chr1\nACG\n");
@@ -199,27 +218,12 @@ fn odd_number_of_bases_uses_zero_low_nibble() {
 }
 
 #[test]
-fn non_multiple_of_eight_mask_uses_zero_unused_bits() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "mask", ">chr1\naCGTa\n");
-    assert_eq!(
-        fs::read(artifact.join("reference/mask.bin")).unwrap(),
-        [0x88]
-    );
-    check_artifact(&artifact).unwrap();
-}
-
-#[test]
-fn contig_boundary_has_no_base_or_mask_padding() {
+fn contig_boundary_has_no_base_padding() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "boundary", ">a\nA\n>b\nCg\n");
     assert_eq!(
         fs::read(artifact.join("reference/bases.bin")).unwrap(),
         [0x12, 0x40]
-    );
-    assert_eq!(
-        fs::read(artifact.join("reference/mask.bin")).unwrap(),
-        [0x20]
     );
     let reference = CanonicalReference::open(&artifact).unwrap();
     assert_eq!(reference.sequence_by_internal_id(0, 0, 1).unwrap(), b"A");
@@ -227,7 +231,7 @@ fn contig_boundary_has_no_base_or_mask_padding() {
 }
 
 #[test]
-fn string_pool_and_internal_ids_roundtrip() {
+fn contig_names_and_internal_ids_roundtrip() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(
         &root,
@@ -275,50 +279,61 @@ fn m5_known_answer() {
 }
 
 #[test]
-fn contig_header_known_answer() {
+fn manifest_contains_only_the_format_and_ordered_contig_dictionary() {
     let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "header", ">chr1\nACmR\n>chr2\ntN\n");
-    let bytes = fs::read(artifact.join("reference/contigs.bin")).unwrap();
+    let artifact = build(&root, "manifest", ">chr1\nACmR\n>chr2\ntN\n");
+    let json: Value =
+        serde_json::from_slice(&fs::read(artifact.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(
-        hex(&bytes[..48]),
-        "4349544c5245460001000000300000003000000002000000000000000600000000000000080000000000000000000000"
+        json,
+        serde_json::json!({
+            "format": 3,
+            "contigs": [
+                {"name": "chr1", "length": 4, "m5": format!("{:x}", md5::compute(b"ACMR"))},
+                {"name": "chr2", "length": 2, "m5": format!("{:x}", md5::compute(b"TN"))}
+            ]
+        })
     );
+    assert!(!artifact.join("reference/contigs.bin").exists());
 }
 
 #[test]
-fn unsupported_artifact_version_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "major", ">chr1\nACGT\n");
-    let path = artifact.join("reference/contigs.bin");
-    let mut file = OpenOptions::new().write(true).open(path).unwrap();
-    file.seek(SeekFrom::Start(8)).unwrap();
-    file.write_all(&2_u16.to_le_bytes()).unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
+fn unsupported_formats_report_how_to_rebuild_before_opening_components() {
+    let dir = tempfile::tempdir().unwrap();
+    for manifest in [
+        r#"{"components":{},"format":{"type":"reference","version":1}}"#,
+        r#"{"format":4,"contigs":[]}"#,
+    ] {
+        fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        let error = load_manifest(dir.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("unsupported") && error.contains("citlali prepare"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
-fn corrupt_header_is_rejected() {
+fn invalid_or_ambiguous_manifest_contig_dictionaries_are_rejected() {
     let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "corrupt", ">chr1\nACGT\n");
-    let path = artifact.join("reference/contigs.bin");
-    let mut file = OpenOptions::new().write(true).open(path).unwrap();
-    file.seek(SeekFrom::Start(0)).unwrap();
-    file.write_all(b"X").unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn truncated_contigs_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "truncated", ">chr1\nACGT\n");
-    let path = artifact.join("reference/contigs.bin");
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_len(47)
+    let record =
+        |name, length| serde_json::json!({"name":name, "length":length, "m5":"0".repeat(32)});
+    let first = record("chr1", 4u64);
+    for records in [
+        vec![],
+        vec![record("*", 1)],
+        vec![record("chr1", 0)],
+        vec![first.clone(), first],
+        vec![record("a", u64::MAX), record("b", 1)],
+        vec![serde_json::json!({"name":"chr1","length":1,"m5":"not-a-digest"})],
+    ] {
+        fs::write(
+            root.path().join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({"format":3,"contigs":records})).unwrap(),
+        )
         .unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
+        assert!(load_manifest(root.path()).is_err());
+    }
 }
 
 #[test]
@@ -336,46 +351,11 @@ fn truncated_bases_is_rejected() {
 }
 
 #[test]
-fn truncated_mask_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "truncated", ">chr1\nACGTACGTN\n");
-    let path = artifact.join("reference/mask.bin");
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_len(1)
-        .unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn nonzero_mask_padding_is_rejected_on_open() {
+fn malformed_packed_base_padding_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "padding", ">chr1\nACG\n");
-    fs::write(artifact.join("reference/mask.bin"), [1]).unwrap();
-    let Err(error) = CanonicalReference::open(&artifact) else {
-        panic!("nonzero mask padding was accepted");
-    };
-    assert!(error.to_string().contains("unused mask.bin bits"));
-}
-
-#[test]
-fn component_checksum_corruption_is_detected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "checksum", ">chr1\nACGT\n");
-    let path = artifact.join("reference/bases.bin");
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
-    let mut byte = [0_u8; 1];
-    file.read_exact(&mut byte).unwrap();
-    byte[0] ^= 0x10;
-    file.seek(SeekFrom::Start(0)).unwrap();
-    file.write_all(&byte).unwrap();
-    assert!(check_artifact(&artifact).is_err());
+    fs::write(artifact.join("reference/bases.bin"), [0x12, 0x41]).unwrap();
+    assert!(CanonicalReference::open(&artifact).is_err());
 }
 
 #[test]
@@ -383,8 +363,11 @@ fn reference_identity_known_answer() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "answer", ">chr1 description\nACmR\n>chr2\ntN\n");
     assert_eq!(
-        load_manifest(&artifact).unwrap().reference.id,
-        "sha256:54084f98485530fd02acc574bb600da17545bd9fc8d8967fe5f0308efa0c7bc1"
+        CanonicalReference::open(&artifact)
+            .unwrap()
+            .reference_id()
+            .to_owned(),
+        "sha256:98a8037ff98fd78da75d0a100a24f422d0e7d7ae628e89f55b3221a5e77d2d1d"
     );
     check_artifact(&artifact).unwrap();
 }
@@ -393,77 +376,7 @@ fn reference_identity_known_answer() {
 fn incomplete_artifact_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "incomplete", ">chr1\nACGT\n");
-    fs::remove_file(artifact.join("reference/mask.bin")).unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn search_component_header_reference_identity_mismatch_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "search", ">chr1\nACGT\n");
-    let path = artifact.join("search/dna/index.bin");
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
-    file.seek(SeekFrom::Start(24)).unwrap();
-    file.write_all(&[0_u8; 32]).unwrap();
-    let manifest = load_manifest(&artifact).unwrap();
-    assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &manifest.reference.id).is_err());
-}
-
-#[test]
-fn complete_search_component_missing_required_metadata_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "search", ">chr1\nACGT\n");
-    let manifest_path = artifact.join("manifest.json");
-    let mut value: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    value["components"]["dna"]["identity"]["sha256"] = Value::Null;
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn absent_search_component_with_completion_metadata_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "search", ">chr1\nACGT\n");
-    let manifest_path = artifact.join("manifest.json");
-    let mut value: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    value["components"]["dna"] = serde_json::json!({
-        "state": "absent",
-        "identity": {
-            "bytes": 0,
-            "sha256": format!("sha256:{}", "0".repeat(64))
-        }
-    });
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn completed_search_manifest_identity_is_minimal() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "search", ">chr1\nACGT\n");
-    let value: Value =
-        serde_json::from_slice(&fs::read(artifact.join("manifest.json")).unwrap()).unwrap();
-    let dna = value["components"]["dna"].as_object().unwrap();
-    assert_eq!(dna.len(), 2);
-    assert_eq!(dna["state"], Value::String("complete".to_owned()));
-    let identity = dna["identity"].as_object().unwrap();
-    assert_eq!(identity.len(), 2);
-    assert!(identity.contains_key("bytes"));
-    assert!(identity.contains_key("sha256"));
-}
-
-#[test]
-fn manifest_escape_path_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "escape", ">chr1\nACGT\n");
-    let manifest_path = artifact.join("manifest.json");
-    let mut value: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    value["components"]["bases"]["path"] = Value::String("../bases.bin".to_owned());
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    fs::remove_file(artifact.join("reference/bases.bin")).unwrap();
     assert!(CanonicalReference::open(&artifact).is_err());
 }
 
@@ -496,9 +409,12 @@ fn cli_prepare_smoke() {
     assert!(prepare.stdout.is_empty());
     let artifact = root.path().join("prepared-reference");
     assert!(artifact.join("manifest.json").is_file());
-    assert!(artifact.join("reference/contigs.bin").is_file());
-    assert!(artifact.join("reference/bases.bin").is_file());
-    assert!(artifact.join("reference/mask.bin").is_file());
+    let mut files: Vec<_> = fs::read_dir(artifact.join("reference"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["bases.bin", "cpg-dictionary.tsv", "cpg-rank.bin"]);
     assert!(artifact.join("search/dna/index.bin").is_file());
 }
 
@@ -537,14 +453,15 @@ fn prepare_component_selection_is_exact_and_verifiable() {
         (&dna, [true, false, false]),
         (&meth, [false, true, true]),
     ];
-    let id = load_manifest(&all).unwrap().reference.id;
+    let id = CanonicalReference::open(&all)
+        .unwrap()
+        .reference_id()
+        .to_owned();
     for (path, presence) in expected {
         let (summary, present) = check_artifact(path).unwrap();
         assert_eq!(present, presence);
-        assert_eq!(summary.id, id);
-        let manifest = load_manifest(path).unwrap();
+        assert_eq!(summary, id);
         let expected_rank = presence[1];
-        assert_eq!(manifest.components.cpg_rank.is_some(), expected_rank);
         assert_eq!(path.join("reference/cpg-rank.bin").is_file(), expected_rank);
         let dictionary = path.join("reference/cpg-dictionary.tsv");
         if expected_rank {

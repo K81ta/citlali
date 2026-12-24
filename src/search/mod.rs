@@ -7,7 +7,6 @@ use std::fmt;
 use std::io;
 
 pub const INDEX_FILE_NAME: &str = "index.bin";
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug)]
 pub enum SearchError {
@@ -74,11 +73,6 @@ impl SearchSpace {
     }
 }
 
-pub(crate) struct BuiltSearchComponent {
-    pub bytes: u64,
-    pub sha256: String,
-}
-
 pub(crate) use builder::build_component;
-pub(crate) use format::build_memory_bound;
+pub(crate) use format::{build_memory_bound, index_path};
 pub use runtime::SearchIndex;

@@ -53,7 +53,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
     let reference = CanonicalReference::open(&artifact).unwrap();
     let indexes: Vec<_> = crate::search::SearchSpace::ALL
         .into_iter()
-        .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap())
+        .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap())
         .collect();
     use AnalysisMode::{Dna, Meth, MethDirectional, MethPbat};
     use ComparisonPolicy::Meth as Chemical;
@@ -177,7 +177,7 @@ fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
     let reference = CanonicalReference::open(&artifact).unwrap();
     let indexes: Vec<_> = crate::search::SearchSpace::ALL
         .into_iter()
-        .map(|s| SearchIndex::open(&artifact, s, reference.reference_id()).unwrap())
+        .map(|s| SearchIndex::open(&artifact, s, &reference).unwrap())
         .collect();
     for meth in [false, true] {
         let mode = if meth {
@@ -395,7 +395,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
     let reference = CanonicalReference::open(&artifact).unwrap();
     let indexes: Vec<_> = crate::search::SearchSpace::ALL
         .into_iter()
-        .map(|s| SearchIndex::open(&artifact, s, reference.reference_id()).unwrap())
+        .map(|s| SearchIndex::open(&artifact, s, &reference).unwrap())
         .collect();
     for (mode, paired) in [
         (AnalysisMode::Dna, false),
@@ -679,12 +679,7 @@ fn complete_overlaps_score_every_informative_observation() {
     std::fs::write(&fasta, [b">r\n".as_slice(), &genome, b"\n"].concat()).unwrap();
     crate::reference::prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
-    let index = SearchIndex::open(
-        &artifact,
-        crate::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    let index = SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
     let r1_path = temp.path().join("a.fq");
     let r2_path = temp.path().join("b.fq");
     for unresolved in [false, true] {
@@ -836,7 +831,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
     crate::reference::prepare_reference(&fasta, &index_path).unwrap();
     let reference = CanonicalReference::open(&index_path).unwrap();
     let index = crate::search::SearchSpace::ALL
-        .map(|space| SearchIndex::open(&index_path, space, reference.reference_id()).unwrap());
+        .map(|space| SearchIndex::open(&index_path, space, &reference).unwrap());
     let memory = MemoryBudget::new(64 << 20).unwrap();
     for (source, expected_id, mode, tied, copied) in [
         (&unique[..], 0, AnalysisMode::Dna, false, false),
@@ -964,12 +959,7 @@ fn periodic_sequence_needs_independent_flanking_support() {
     std::fs::write(&fasta, [b">repeat\n".as_slice(), &sequence, b"\n"].concat()).unwrap();
     crate::reference::prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
-    let index = SearchIndex::open(
-        &artifact,
-        crate::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    let index = SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
     let memory = MemoryBudget::new(32 << 20).unwrap();
     let mode = AnalysisMode::Dna;
     let p = ProductionMappingPolicy::for_reference(mode, 119_667_750);
@@ -1042,12 +1032,7 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
     crate::reference::prepare_reference(&input, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
     let mode = AnalysisMode::Dna;
-    let index = SearchIndex::open(
-        &artifact,
-        crate::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    let index = SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
     let p = ProductionMappingPolicy::for_reference(mode, 119_667_750);
     let memory = MemoryBudget::new(64 << 20).unwrap();
     let read = temp.path().join("r1.fq");
@@ -1154,7 +1139,7 @@ fn a_short_unseeded_flank_can_extend_the_seeded_mate_across_a_deletion() {
     let reference = CanonicalReference::open(&artifact).unwrap();
     let indexes: Vec<_> = crate::search::SearchSpace::ALL
         .into_iter()
-        .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap())
+        .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap())
         .collect();
     let r1 = temp.path().join("r1.fq");
     let r2 = temp.path().join("r2.fq");

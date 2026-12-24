@@ -48,13 +48,9 @@ fn fresh_prepare_ignores_stale_sibling_and_publishes_one_complete_artifact() {
     assert_eq!(fs::read(stale.join("sentinel")).unwrap(), b"keep");
     assert_eq!(entries(temp.path()), expected);
     assert!(!target.join("prepare.json").exists());
-    let manifest = load_manifest(&target).unwrap();
-    assert!(manifest.components.dna.is_complete());
-    assert!(manifest.components.c2t.is_complete());
-    assert!(manifest.components.g2a.is_complete());
     let reference = CanonicalReference::open(&target).unwrap();
     for space in SearchSpace::ALL {
-        SearchIndex::open(&target, space, reference.reference_id()).unwrap();
+        SearchIndex::open(&target, space, &reference).unwrap();
     }
 }
 
@@ -161,9 +157,9 @@ fn concatenated_gzip_and_plain_fasta_produce_identical_artifacts() {
         load_manifest(&gzip_out).unwrap()
     );
     for path in [
-        "reference/contigs.bin",
+        "reference/cpg-rank.bin",
+        "reference/cpg-dictionary.tsv",
         "reference/bases.bin",
-        "reference/mask.bin",
         "search/dna/index.bin",
         "search/c2t/index.bin",
         "search/g2a/index.bin",
