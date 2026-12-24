@@ -1,12 +1,18 @@
 # Real-library validation
 
-Preparation for [issue #72](https://github.com/K81ta/citlali/issues/72): inputs, settings and evaluation code. **No evaluation panel has been run yet.** Two preparation steps are complete: a smoke test on the first 20,000 pairs per library and one chromosome, to check the commands and this code, and calibration runs on the first 500,000 pairs of six libraries and the full genomes, to choose the trim lengths and measure the cfDNA insert size. Neither gives an accuracy result. The mapper under test is **frozen** at commit `50f4aed254b5be990e4d6dde6c06effd127f80e0`, which is `main` after #70, #71 and the follow-up fixes to #71 in `state.rs` (PR #82). `manifest.json` pins it. Do not use these libraries to change the mapper policy.
+Inputs, settings and evaluation code for [issue #72](https://github.com/K81ta/citlali/issues/72). The preparation runs, preliminary comparison and final evaluation are separate:
 
-The prebuilt binary has the SHA-256 `acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472`. `main` has moved past `50f4aed` (PRs #87, #89, #90 and #93), so **do not rebuild the panel binary from a later `main` commit** unless a new commit is explicitly frozen in the manifest.
+| Stage | CITLALI revision | What it covers |
+| --- | --- | --- |
+| Historical preparation | `50f4aed254b5be990e4d6dde6c06effd127f80e0` | Smoke test on the first 20,000 pairs per library and one chromosome; calibration on the first 500,000 pairs of six libraries on full references, plus a genome-wide EM-seq sample. These runs checked commands, trim lengths, library orientation and insert size, not accuracy. |
+| [Preliminary subset comparison](https://github.com/K81ta/citlali/issues/72#issuecomment-8022875733) | `f6ca86f0789c40db9a8ea1ac97f427f982285898` | 100,000 pairs each of WGBS, EM-seq and two PBAT libraries, downsampled with seed 72. These were separate specimens or libraries from studies used in calibration, not independent studies. Do not use these results to tune the mapper or treat them as the final evaluation. |
+| Final evaluation | Not pinned | Record one exact mapper commit jointly with [issue #73](https://github.com/K81ta/citlali/issues/73) before running the final held-out panels. Do not tune on the holdouts. |
+
+The historical preparation binary has SHA-256 `acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472`. Use it only to reproduce the preparation runs. The historical CITLALI commands in `manifest.json` retain the settings for that revision; check that the final commands apply those settings as intended before running the final evaluation.
 
 | File | Role |
 | --- | --- |
-| `manifest.json` | Accessions, sizes, MD5, protocols, preprocessing arms and command templates |
+| `manifest.json` | Accessions, sizes, MD5, protocols, preprocessing arms, run provenance and command templates |
 | `evaluate.py` | Site, recovery, gain, true 3′ end, DNA placement and poly-G reports |
 | `endpoints.py` | Finds pairs that reach the true 3′ end, from the FASTQ sequences |
 | `hairpin_proxy.py` | Two-strand reconstruction and origin score for hairpin reads |
@@ -78,11 +84,11 @@ The EM-seq calibration run SRR13051147 is **sorted by coordinate**: 99.9% of the
 
 The EM-seq lengths were therefore checked again on 500,000 pairs drawn uniformly from all 170,047,747 (seed 72). There, 0.28% of the confident reads lie on chr1:0.8–9.9 Mb. The run came from SRA, not ENA, and was checked by its MD5 and pair count; `calibration_sample` in the manifest records the source, the method and the SHA-256 of the sample.
 
-## Before the first run
+## Before the final evaluation
 
 1. Resolve `manual_confirmation`. The main gaps are the EpiQC ONT files, which are not in the accessions the paper cites, and the clip length of GSE203292.
 2. Check the sort order of the EM-seq evaluation runs (above).
-3. Use the frozen binary, and check its SHA-256.
+3. Record the shared mapper commit and the SHA-256 of the evaluation binary. Verify that the command and read-end settings match the intended preprocessing arm.
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
@@ -108,7 +114,7 @@ Matched lengths. The 5′ clips are **measured** on `calibration_runs`. There ar
 | Mouse PBAT 1 | 10 | 10 | 0 | 0 | | 25.1% → 43.0% |
 | Mouse PBAT 2 | 10 | 10 | 0 | 0 | | 15.6% → 22.1% |
 
-- **Basis:** 500,000 pairs of one run per library, on full GRCh38 or GRCm38.p3, with the frozen CITLALI and Bismark 3.6.0. The thresholds were set after inspecting the curves, and `citlali calibrate meth` does not recommend lengths.
+- **Basis:** 500,000 pairs of one run per library, on full GRCh38 or GRCm38.p3, with CITLALI at the historical preparation revision and Bismark 3.6.0. The thresholds were set after inspecting the curves, and `citlali calibrate meth` does not recommend lengths.
 - **WGBS R2:** 15 left 2.3% CHH at the first remaining cycle, against a plateau of 0.4%. With 20 it is 0.8%.
 - **EM-seq R2:** the CpG level is low at the first cycles. At cycle 3 it is 8.5–8.8 points below the plateau in the first 500,000 pairs and 5.4–5.8 points genome-wide, so 3 holds genome-wide.
 - **EM-seq `--trim-n`:** it gains 3,881 Bismark unique pairs on the first 500,000 pairs (343,956 → 347,837, both with the mirrored 3′ clips).
@@ -162,9 +168,9 @@ Bismark level at the last base **that is left after trimming**, `CLIP3 = 0` → 
 | Mouse PBAT 1 | R1 CHH 11.9% → 2.4%; R2 CHH 15.2% → 1.9% | R1 CpG 89.8% → 73.2% |
 | Mouse PBAT 2 | R1 CHH 17.8% → 3.6%; R2 CHH 17.6% → 4.2% | R1 CpG 83.5% → 66.7% |
 
-### Documented arm
+### Documented arm used in preparation
 
-In the documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `--trim-3p` also cuts reads that end inside the fragment, so it stays 0:
+In the historical documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `--trim-3p` also cuts reads that end inside the fragment, so it stays 0:
 
 | Library | CITLALI options |
 | --- | --- |
@@ -172,7 +178,7 @@ In the documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `
 | EpiQC EM-seq | `--trim 0,3 --trim-3p 0` |
 | Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 0` |
 
-These options are for the frozen mapper, where a length also excludes the other mate's bases at the same place. Do not reuse them with a later version. There, each length applies to its own read only, so `--trim 10,10` keeps the primer bases that the other mate reads at the end of a short fragment. To target the same physical ends, name both ends, with the lengths of the other mate at 3′. This matches the excluded range; it is not a claim that the mapping results are the same:
+These options are for the historical preparation mapper, where a length also excludes the other mate's bases at the same place. Do not reuse them with a later version. There, each length applies to its own read only, so `--trim 10,10` keeps the primer bases that the other mate reads at the end of a short fragment. To target the same physical ends, name both ends, with the lengths of the other mate at 3′. This matches the excluded range; it is not a claim that the mapping results are the same:
 
 | Library | Options for the same physical ends with independent read ends (#179) |
 | --- | --- |
@@ -379,8 +385,8 @@ In the smoke test, 91.2% of the first 20,000 pairs of GSE48229 were recovered.
 
 ## Remaining work for #72
 
-The evaluation code and the calibration (trim lengths and cfDNA insert size) are complete. What remains needs real data:
+The evaluation scripts, calibration and preliminary subset comparison are complete. The final evaluation remains:
 
 - Resolve `manual_confirmation`.
 - Check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file.
-- Run every evaluation panel with the frozen commit and report the results, including null and unfavourable ones. None has been started.
+- Pin one exact mapper commit jointly with #73, verify the inputs and settings, and run the final panels. Report null and unfavourable results too.
