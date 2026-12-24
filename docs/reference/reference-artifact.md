@@ -29,7 +29,7 @@ The reference ID identifies the ordered contigs, regardless of FASTA line wrappi
 
 The ID is `sha256:` followed by the lowercase hexadecimal digest. Changing a base (including an IUPAC ambiguity code), a contig name or the contig order changes the ID.
 
-Rebuild older prepared references from the original FASTA in a new directory. Format 3 preserves format 2 reference IDs, so an archive saved with format 2 can be exported against that rebuilt reference. To export a fragment file saved using a version 1 reference, use the matching version of CITLALI and the original prepared reference.
+Rebuild older prepared references from the original FASTA in a new directory. To export a fragment file saved using a version 1 reference, use the matching version of CITLALI and the original prepared reference.
 
 ## Sampling and coordinates
 
@@ -49,15 +49,15 @@ Sampling begins at position zero of each contig. The word length is the floor of
 
 The manifest contains only `format` (the integer `3`) and `contigs`. Each contig has a `name`, a `length` in bases, and an `m5` field containing the 32 hexadecimal digits of its SAM M5. In array order, each contig begins where its predecessor ends; packing continues across contig boundaries.
 
-Each binary index has a 32-byte footer. The component identity is the SHA-256 of the ASCII string `CITLALI-REFERENCE-COMPONENT`, a zero byte, the raw 32-byte reference digest, and the ASCII role (`dna`, `c2t`, `g2a` or `cpg-rank`). This rejects an index from another genome of the same length as well as a C2T index placed at the G2A path. The search indexes store that identity directly; it does not checksum the postings. Keep the directory together; use an external checksum if verifying a copy or transfer.
+The binary components do not contain checksums or reference IDs. Checks catch malformed structure and truncation, but cannot detect all altered bytes or distinguish files from different references that have the same layout. Keep the directory together and use an external checksum to verify a transfer.
 
 ## Optional CpG rank component
 
-When Meth is selected, preparation writes one little-endian u64 cumulative CpG count at each 512-base boundary, starting at position zero of each contig. A CG spanning a block boundary is included in the next checkpoint; bases from different contigs never form a CpG. The last checkpoint is followed by the total CpG count (u64) and a 32-byte footer: SHA-256 of the checkpoint bytes, the total in its on-disk encoding, then the raw CpG-rank component identity. PAT verifies that digest when loading the table, so an altered checkpoint cannot silently shift CpG ordinals. Only PAT opens this file. A missing file is rebuilt in memory from the canonical bases, while a malformed file produces an error.
+When Meth is selected, preparation writes one little-endian u64 cumulative CpG count at each 512-base boundary, starting at position zero of each contig. A CG spanning a block boundary is included in the next checkpoint; bases from different contigs never form a CpG. The last checkpoint is followed by the total CpG count as a little-endian u64. Only PAT opens this file. If the file is absent, PAT computes the checkpoints from the canonical bases. If it is present, PAT requires the expected byte length, nondecreasing checkpoints starting at zero, and a plausible total.
 
 ## Search component layout
 
-Each index consists of a dense directory, a packed array of postings, and its component identity. Geometry is calculated from the search alphabet and total reference length. Opening an index checks its byte length and requires nondecreasing directory offsets from zero to the exact posting count.
+Each index consists of a dense directory followed by a packed array of postings, with no header or footer. Geometry is calculated from the search alphabet and total reference length. Opening an index checks its byte length and requires nondecreasing directory offsets from zero to the exact posting count.
 
 Each transformed word is a radix-encoded key with its first digit most significant. The directory stores the start index of each key's bucket and the end index of the final bucket. Empty buckets have equal start and end indices. Directory entries occupy four bytes when the upper bound on the count fits in an unsigned 32-bit integer and eight bytes otherwise.
 

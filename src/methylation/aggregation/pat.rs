@@ -504,7 +504,14 @@ impl<'a> CpgRank<'a> {
                 contig.name
             ));
         }
-        Ok(rank + 1)
+        let ordinal = rank + 1;
+        if ordinal > self.total || previous.is_some_and(|(_, prior)| ordinal <= prior) {
+            return Err(format!(
+                "inconsistent PAT CpG rank for {}:{position}; rebuild the reference with `citlali prepare`",
+                contig.name
+            ));
+        }
+        Ok(ordinal)
     }
 }
 
@@ -651,30 +658,55 @@ mod tests {
 
         let rank = prepared.join("reference/cpg-rank.bin");
         let original = std::fs::read(&rank).unwrap();
-        let mut corrupt = original.clone();
-        // 1 -> 0 remains a nondecreasing checkpoint sequence with the same length.
-        assert_eq!(corrupt[8], 1);
-        corrupt[8] = 0;
-        std::fs::write(&rank, &corrupt).unwrap();
-        assert!(matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("checksum")));
-        // A same-size checkpoint table from another genome is not interchangeable.
-        let other_fasta = dir.join("other.fa");
-        let other_ref = dir.join("other-ref");
-        let altered = std::fs::read_to_string(&fasta)
-            .unwrap()
-            .replace("chrZ", "chrY");
-        std::fs::write(&other_fasta, altered).unwrap();
-        crate::reference::prepare_reference(&other_fasta, &other_ref).unwrap();
-        let wrong_reference = std::fs::read(other_ref.join("reference/cpg-rank.bin")).unwrap();
-        assert_eq!(original.len(), wrong_reference.len());
-        std::fs::write(&rank, wrong_reference).unwrap();
-        assert!(
-            matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("reference identity mismatch"))
+        // Each LE u64 is a checkpoint except the last, which is the total.
+        let words = original.as_chunks::<8>();
+        assert!(words.1.is_empty());
+        assert_eq!(
+            words
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .collect::<Vec<_>>(),
+            [0, 1, 3, 5]
         );
-        std::fs::write(&rank, &original[..original.len() - 1]).unwrap();
+        let mut unordered = original.clone();
+        unordered[8..16].copy_from_slice(&4_u64.to_le_bytes());
+        std::fs::write(&rank, unordered).unwrap();
         assert!(
-            matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("byte count mismatch"))
+            matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("checkpoints or total"))
         );
+        // A stale cache can pass the structural checks but still assign
+        // the same ordinal to two different CpGs across a block boundary.
+        let mut stale = original.clone();
+        stale[8..16].copy_from_slice(&0_u64.to_le_bytes());
+        std::fs::write(&rank, &stale).unwrap();
+        let checked = CpgRank::build(&cached, &memory).unwrap();
+        let (ctg, prefixes) = checked.contig(0).unwrap();
+        let first = checked.position(ctg, prefixes, 511, None).unwrap();
+        assert!(
+            matches!(checked.position(ctg, prefixes, 514, Some((511, first))), Err(e) if e.contains("citlali prepare"))
+        );
+        drop(checked);
+
+        // A plausible but too-small total is likewise detected at use.
+        let mut low_total = original.clone();
+        let total_offset = low_total.len() - 8;
+        low_total[total_offset..].copy_from_slice(&3_u64.to_le_bytes());
+        std::fs::write(&rank, low_total).unwrap();
+        let checked = CpgRank::build(&cached, &memory).unwrap();
+        let (ctg, prefixes) = checked.contig(1).unwrap();
+        assert!(
+            matches!(checked.position(ctg, prefixes, 1, None), Err(e) if e.contains("citlali prepare"))
+        );
+        drop(checked);
+
+        for n in [original.len() - 1, original.len() - 8] {
+            std::fs::write(&rank, &original[..n]).unwrap();
+            assert!(
+                matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("byte count mismatch"))
+            );
+        }
         std::fs::remove_file(&rank).unwrap();
         assert!(CpgRank::build(&cached, &memory).is_ok());
     }

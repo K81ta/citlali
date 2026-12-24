@@ -67,14 +67,9 @@ pub(crate) struct MapperRunContext<'a> {
 
 fn validate_run_context(context: MapperRunContext<'_>) -> Result<(), RuntimeError> {
     let expected_reference_id = context.reference.reference_id();
-    let expected_digest = context.reference.reference_digest();
     for &comparison in context.mode.comparisons() {
         let space = crate::mapper::discovery::search_space(comparison);
-        if !context
-            .index
-            .iter()
-            .any(|index| index.space() == space && index.reference_digest() == expected_digest)
-        {
+        if !context.index.iter().any(|index| index.space() == space) {
             return Err(RuntimeError::Mapper(format!(
                 "missing {space:?} index for canonical reference {expected_reference_id}"
             )));

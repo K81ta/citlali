@@ -1,6 +1,6 @@
 use super::format::{index_path, invalid, number, posting, Geometry};
 use super::{Result, SearchSpace};
-use crate::reference::{component_id, CanonicalReference, ComponentRole};
+use crate::reference::CanonicalReference;
 use crate::runtime::prefetch::prefetch;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
@@ -10,7 +10,6 @@ pub struct SearchIndex {
     mapped: Mmap,
     space: SearchSpace,
     geometry: Geometry,
-    reference_digest: [u8; 32],
 }
 
 impl SearchIndex {
@@ -19,17 +18,10 @@ impl SearchIndex {
         let geometry = Geometry::new(space, reference.base_count());
         // Completed reference artifacts are immutable for the lifetime of the mapping.
         let mapped = unsafe { MmapOptions::new().map(&file)? };
-        if mapped.len() < geometry.directory_bytes() + 32 {
+        if mapped.len() < geometry.directory_bytes() {
             return Err(invalid("truncated search index"));
         }
-        let (payload, footer) = mapped.split_at(mapped.len() - 32);
-        let reference_digest = reference.reference_digest();
-        if footer != component_id(reference_digest, ComponentRole::Search(space)) {
-            return Err(invalid(
-                "search index reference identity or search space mismatch",
-            ));
-        }
-        let (directory, postings) = payload.split_at(geometry.directory_bytes());
+        let (directory, postings) = mapped.split_at(geometry.directory_bytes());
         let width = geometry.posting_width();
         let count = (postings.len() / width) as u64;
         if !postings.len().is_multiple_of(width) || count > geometry.posting_bound {
@@ -40,12 +32,7 @@ impl SearchIndex {
             mapped,
             space,
             geometry,
-            reference_digest,
         })
-    }
-
-    pub(crate) fn reference_digest(&self) -> &[u8] {
-        &self.reference_digest
     }
 
     pub(crate) fn space(&self) -> SearchSpace {

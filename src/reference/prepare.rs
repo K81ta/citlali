@@ -1,6 +1,4 @@
-use super::contigs::{
-    base_count, reference_digest, valid_sam_reference_name, ContigAccumulator, ContigRecord,
-};
+use super::contigs::{base_count, valid_sam_reference_name, ContigAccumulator, ContigRecord};
 use super::contract::{write_manifest, Manifest, ARTIFACT_FORMAT_VERSION, BASES_PATH};
 use super::cpg_rank::RankWriter;
 use super::error::{invalid, Result};
@@ -111,7 +109,7 @@ fn write_canonical_artifact(input: &Path, root: &Path, include_cpg_rank: bool) -
     let contigs = parse_fasta_streaming(input, &mut bases, rank.as_mut())?;
     bases.finish()?;
     if let Some(writer) = rank {
-        writer.finish(reference_digest(&contigs))?;
+        writer.finish()?;
     }
     Ok(Manifest {
         format: ARTIFACT_FORMAT_VERSION,
