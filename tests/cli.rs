@@ -2426,3 +2426,219 @@ fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
     assert!(!replay.join("methylation.cov.gz").exists());
     assert!(!replay.join("alignments.bam").exists());
 }
+
+#[test]
+fn rrbs_end_mask_changes_only_supported_single_end_methylation() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let prefix = b"TAGGATAGCTAGTCTCAGTAGGTATCCAGGTA";
+    let suffix = b"TCTGGTCCACGATACTCGGTAGATGTATCCTA";
+    let adapter = "AGATCGGA";
+    let mut state = 148u32;
+    let mut fasta = String::new();
+    let mut fastq = String::new();
+    let mut targets = Vec::new();
+    for (name, tail, reverse) in [
+        ("adapter", "AGATCGGATTTT", false),
+        ("reverse", "AGATCGGATTTT", true),
+        ("internal", "", false),
+        ("weak", "AG", false),
+        ("ambiguous", "AGATCGGAAGATCG", false),
+    ] {
+        let mut template = (0..55)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b"ACGT"[(state >> 30) as usize]
+            })
+            .collect::<Vec<_>>();
+        // Adjacent CpGs expose any accidental addition of the mask lengths.
+        template.extend(b"CGCGCG");
+        let core_len = prefix.len() + template.len();
+        let mut contig = [prefix.as_slice(), &template, suffix.as_slice()].concat();
+        if reverse {
+            contig = reverse_complement(&contig);
+        }
+        fasta.push_str(&format!(
+            ">{name}\n{}\n",
+            std::str::from_utf8(&contig).unwrap()
+        ));
+        let read = format!("{}{tail}", std::str::from_utf8(&template).unwrap());
+        for id in std::iter::once(name).chain((name == "adapter").then_some("duplicate")) {
+            fastq.push_str(&format!("@{id}\n{read}\n+\n{}\n", "I".repeat(read.len())));
+        }
+        let pos = |distance| {
+            if reverse {
+                contig.len() - core_len + distance
+            } else {
+                core_len - distance + 1
+            }
+        };
+        targets.push((name, pos(2), pos(4), pos(6)));
+    }
+    let fasta_path = path("ref.fa");
+    let reference = path("ref");
+    let reads = path("reads.fq");
+    fs::write(&fasta_path, fasta).unwrap();
+    fs::write(&reads, fastq).unwrap();
+    prepare(&fasta_path, &reference);
+
+    let run_mode = |out: &Path, mode, flags: &[&str]| {
+        Command::new(binary())
+            .args(["run", "meth", "-r"])
+            .arg(&reference)
+            .arg("-1")
+            .arg(&reads)
+            .arg("-o")
+            .arg(out)
+            .args(["-d", mode, "-t", "1", "-m", "512MiB", "--adapter1", adapter])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let run = |name: &str, flags: &[&str]| {
+        let out = path(name);
+        cli::assert_success(&run_mode(&out, "directional", flags));
+        out
+    };
+    let calls = |folder: &Path| {
+        let mut rows = String::new();
+        flate2::read::MultiGzDecoder::new(
+            fs::File::open(folder.join("methylation.cov.gz")).unwrap(),
+        )
+        .read_to_string(&mut rows)
+        .unwrap();
+        rows.lines()
+            .map(|line| {
+                let f: Vec<_> = line.split('\t').collect();
+                (
+                    (f[0].to_owned(), f[1].parse::<usize>().unwrap()),
+                    f[4].parse::<usize>().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let on = ["--rrbs-end-mask", "on"];
+    let off = ["--rrbs-end-mask", "off"];
+    let baseline = run("baseline", &[]);
+    let enabled = run("enabled", &on);
+    let explicit_off = run("explicit-off", &off);
+    let archive = "mapping.citlali-fragments";
+    assert_same_file(archive, &baseline, &explicit_off);
+
+    let replay = |name: &str, source: &Path, flags: &[&str]| {
+        let out = path(name);
+        cli::assert_success(&export(&reference, &source.join(archive), &out, flags));
+        out
+    };
+    let override_off = replay("override-off", &enabled, &off);
+    for (a, b) in [
+        (replay("replay", &enabled, &[]), &enabled),
+        (replay("override-on", &baseline, &on), &enabled),
+        (override_off.clone(), &baseline),
+    ] {
+        assert_same_file("methylation.cov.gz", &a, b);
+    }
+
+    let before = calls(&baseline);
+    let after = calls(&enabled);
+    let count = |values: &std::collections::BTreeMap<_, _>, name: &str, p| {
+        values.get(&(name.to_owned(), p)).copied().unwrap_or(0)
+    };
+    for &(name, tip, next, interior) in &targets {
+        if name == "weak" || name == "ambiguous" {
+            let on_contig = |&(key, _): &(&(String, usize), &usize)| key.0 == name;
+            assert!(
+                before
+                    .iter()
+                    .filter(on_contig)
+                    .eq(after.iter().filter(on_contig)),
+                "{name}"
+            );
+            assert_eq!(count(&before, name, interior), 1, "{name}");
+        } else {
+            assert_eq!(count(&before, name, tip), 1, "{name}");
+            assert_eq!(
+                count(&after, name, tip),
+                usize::from(name == "internal"),
+                "{name}"
+            );
+            assert_eq!(count(&after, name, next), 1, "{name}");
+        }
+    }
+
+    assert_same_file("alignments.bam", &baseline, &enabled);
+    let quant = |name: &str, v| {
+        let out = replay(
+            name,
+            &enabled,
+            &["--projection", "quantification", "--rrbs-end-mask", v],
+        );
+        bam::content(&out.join("quantification.bam"))
+    };
+    assert_eq!(quant("quant-off", "off"), quant("quant-on", "on"));
+    let old = read_report(&baseline, "run");
+    let new = read_report(&enabled, "run");
+    let e = "execution_summary";
+    for view in ["pre_exclusion", "far_end"] {
+        assert_eq!(old[e]["mbias"][view], new[e]["mbias"][view]);
+    }
+    assert_ne!(
+        old[e]["mbias"]["final_support"],
+        new[e]["mbias"]["final_support"]
+    );
+    assert_eq!(old[e]["molecule_summary"], new[e]["molecule_summary"]);
+    assert_eq!(
+        new["mapping_summary"]["counts"]["physical"]["adapter_read_through"],
+        3
+    );
+    assert_eq!(new[e]["methylation_settings"]["rrbs_end_mask"], true);
+    let changed = read_report(&override_off, "export");
+    assert!(changed[e]["methylation_settings"]
+        .get("rrbs_end_mask")
+        .is_none());
+    assert_eq!(
+        changed["mapping_summary"]["end_intervals"]["rrbs_end_mask"],
+        true
+    );
+
+    let fixed = ["--trim-3p", "1", "--ignore-3p", "1"];
+    let trim_fixed = run("trim-fixed", &fixed);
+    let trim_mask = run("trim-mask", &[fixed.as_slice(), &on].concat());
+    assert_same_file("methylation.cov.gz", &trim_fixed, &trim_mask);
+    let more = calls(&replay("fixed-four", &trim_mask, &["--ignore-3p", "3"]));
+    for &(name, _, next, interior) in &targets[..2] {
+        assert_eq!(
+            (count(&more, name, next), count(&more, name, interior)),
+            (0, 1),
+            "{name}"
+        );
+    }
+
+    let pbat = path("pbat");
+    let error = "--rrbs-end-mask requires single-end directional methylation data";
+    failure(run_mode(&pbat, "pbat", &on), 1, error);
+    let paired = path("paired");
+    failure(
+        run_read(
+            "meth",
+            &reference,
+            [&reads, &reads],
+            &paired,
+            &["-d", "directional", "--rrbs-end-mask", "on"],
+        ),
+        1,
+        error,
+    );
+    assert!(!paired.exists());
+    cli::assert_success(&run_mode(&pbat, "pbat", &[]));
+    let pbat_out = path("pbat-export");
+    failure(
+        export(&reference, &pbat.join(archive), &pbat_out, &on),
+        1,
+        error,
+    );
+    assert!(!pbat_out.exists());
+}

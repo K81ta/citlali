@@ -68,6 +68,7 @@ pub struct OutputRequest {
     pub emit: Option<Outputs>,
     pub ignore: Option<crate::fragment_record::EndLengthArg>,
     pub ignore_3p: Option<crate::fragment_record::EndLengthArg>,
+    pub rrbs_end_mask: Option<bool>,
     pub mbias_report: bool,
     pub grouping_override: Option<MoleculeGroupingPolicy>,
 }
@@ -299,11 +300,19 @@ pub fn execute_run(
 }
 
 fn execute_run_inner(
-    request: AnalysisRunRequest,
+    mut request: AnalysisRunRequest,
 ) -> Result<crate::workflow::WorkflowSummary, String> {
     let products = request.outputs.resolve(request.mode)?;
     if products.contains(OutputKind::FragmentLengthMethylation) {
         return Err("--emit fragment-length-methylation is only supported by export".to_owned());
+    }
+    // Resolve the run option into its saved provenance. Replay overrides are
+    // applied to a copy of these settings instead.
+    let rrbs_override = request.outputs.rrbs_end_mask.take();
+    if rrbs_override.is_some() || request.end_intervals.rrbs_end_mask {
+        crate::fragment_record::validate_rrbs_end_mask(request.mode, request.input.is_paired())?;
+        request.end_intervals.rrbs_end_mask =
+            rrbs_override.unwrap_or(request.end_intervals.rrbs_end_mask);
     }
     let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
     let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;

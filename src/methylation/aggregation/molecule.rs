@@ -204,6 +204,8 @@ pub struct MethylationSettings {
     pub end_excluded_bases: [u64; 2],
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub end_excluded_bases_3p: [u64; 2],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rrbs_end_mask: bool,
 }
 
 fn is_zero_pair(ends: &[u64; 2]) -> bool {
@@ -769,6 +771,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 ignore_3p: ends.ignore_3p,
                 end_excluded_bases: ends.methylation_exclusion(),
                 end_excluded_bases_3p: ends.methylation_exclusion_3p(),
+                rrbs_end_mask: ends.rrbs_end_mask,
             },
             coverage,
             sorter,
@@ -828,10 +831,16 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut confidence_eligible = false;
         #[cfg(feature = "diagnostics")]
         let mut acceptance = crate::diagnostics::AcceptanceTally::default();
-        let end_mask = record.end_mask(
-            self.settings.end_excluded_bases,
-            self.settings.end_excluded_bases_3p,
-        );
+        let mut three = self.settings.end_excluded_bases_3p;
+        if self.settings.rrbs_end_mask
+            && record.physical.adapter_read_through
+            && record.raw_template_end(ReadRole::R1) < record.r1.sequence.len() as u64
+        {
+            // Both masks count back from the untrimmed template end, not the
+            // end of the aligned sequence. Mask their union, not their sum.
+            three[ReadRole::R1.index()] = three[ReadRole::R1.index()].max(2);
+        }
+        let end_mask = record.end_mask(self.settings.end_excluded_bases, three);
         // The fragment length, for each read that reaches the far end of the fragment.
         let reached_length = ReadRole::ALL.map(|role| {
             let read = record.raw_read(role)?;

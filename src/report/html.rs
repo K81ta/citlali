@@ -843,6 +843,27 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             add(label, format!("R1 {r1}, R2 {r2} bases"));
         }
     }
+    if let Some(settings) = run.methylation_settings
+        && (settings.rrbs_end_mask || ends.rrbs_end_mask)
+    {
+        let mask_name = |enabled| {
+            if enabled {
+                "On (adapter-supported ends only)"
+            } else {
+                "Off"
+            }
+        };
+        add(
+            "RRBS end mask",
+            mask_name(settings.rrbs_end_mask).to_owned(),
+        );
+        if settings.rrbs_end_mask != ends.rrbs_end_mask {
+            add(
+                "Original RRBS end mask",
+                mask_name(ends.rrbs_end_mask).to_owned(),
+            );
+        }
+    }
     let grouping_name = |policy| match policy {
         MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
         MoleculeGroupingPolicy::None => "Off (fragments counted separately)",

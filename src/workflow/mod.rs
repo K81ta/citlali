@@ -137,6 +137,12 @@ fn make_consumers<'a>(
     let requested = &config.outputs;
     let source = &catalog.sources()[0];
     let saved = source.end_intervals;
+    if requested.rrbs_end_mask.is_some() {
+        crate::fragment_record::validate_rrbs_end_mask(
+            catalog.analysis_mode(),
+            source.is_paired(),
+        )?;
+    }
     let apply = |flag: &str, requested: Option<crate::fragment_record::EndLengthArg>, saved| {
         requested.map_or(Ok(saved), |v| {
             v.for_input(source.is_paired())
@@ -146,6 +152,7 @@ fn make_consumers<'a>(
     let applied = crate::fragment_record::FragmentEndIntervals {
         ignore: apply("--ignore", requested.ignore, saved.ignore)?,
         ignore_3p: apply("--ignore-3p", requested.ignore_3p, saved.ignore_3p)?,
+        rrbs_end_mask: requested.rrbs_end_mask.unwrap_or(saved.rrbs_end_mask),
         ..saved
     };
     let meth = products.has_methylation();

@@ -117,6 +117,8 @@ With `policy: coordinate`, `eligible_fragments` counts fragments with complete k
 
 `coverage_target.sample` is the sample ID used for coverage aggregation. `end_excluded_bases` gives the combined 5′ `trim` and `ignore` lengths in R1,R2 order. `end_excluded_bases_3p`, when nonzero, gives the combined 3′ lengths in the same order. The `ignore` and `ignore_3p` fields record the applied ignore lengths, even when zero. In an export these may differ from the original values in `mapping_summary.end_intervals`. The HTML Settings section shows both, and the M-bias shading uses the applied combined exclusions.
 
+When applied, `execution_summary.methylation_settings.rrbs_end_mask: true` records the conditional MspI RRBS mask. `mapping_summary.end_intervals` records the original choice; the field is absent when off. These two conditional bases are not included in the combined fixed lengths or the M-bias shading. The pre-exclusion and far-end M-bias counts are unchanged; final support reflects the filtered calls.
+
 The settings are null when coverage processing is skipped. When coverage runs and no CpG has a methylated or unmethylated call, the report records zero coverage sites and the coverage file is empty after decompression. The methylated fraction is undefined.
 
 ### `per_contig`

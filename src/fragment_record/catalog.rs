@@ -169,6 +169,10 @@ impl RunSemanticCatalog {
             if source.roles.first() != Some(&EvidenceRole::R1) {
                 return Err(invalid("source catalog must contain R1"));
             }
+            if source.end_intervals.rrbs_end_mask {
+                super::validate_rrbs_end_mask(data.analysis_mode, source.is_paired())
+                    .map_err(invalid)?;
+            }
             for candidate in &source.adapter_candidates {
                 if !matches!(candidate.role, EvidenceRole::R1 | EvidenceRole::R2)
                     || !source.roles.contains(&candidate.role)

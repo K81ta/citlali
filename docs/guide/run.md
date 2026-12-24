@@ -34,6 +34,14 @@ Bias at the start of R2, common after end repair, is therefore removed with `--i
 
 The ordinary BAM preserves the original reads. Bases withheld from placement can still have aligned coordinates inferred from the rest of the fragment. To inspect the calls after end masking, use the [molecular coverage table](../reference/methylation.md), not a pileup of every base in the standard BAM. To compare candidate settings, use [`calibrate meth`](calibrate.md).
 
+#### Single-end MspI RRBS
+
+Use `run meth -d directional --rrbs-end-mask on` for conventional MspI RRBS with end repair and a 3′ adapter detectable in the original single-end reads. When CITLALI finds a unique adapter boundary, it excludes the last two template bases immediately before the adapter from its own methylation calls. Without a detected boundary it does not mask those bases. Reads that end inside a longer fragment, reads that end exactly at the fragment boundary without exposing an adapter, and reads with ambiguous adapter boundaries get no extra mask.
+
+This is opt-in, not library detection. Do not use it for other chemistries or to repeat an RRBS trim that was already performed. It is not available for paired or non-directional reads. For the usual 5′ fill-in bases in directional paired-end R2, use `--ignore 0,2` instead.
+
+The two-base mask does not add to `--trim-3p` and `--ignore-3p`: where the adapter is detected, the longer of their combined exclusion and two bases applies. Placement, duplicate grouping, both BAM projections, and the pre-exclusion M-bias profiles are unchanged. Do not use the BAM alone to reproduce the mask with an external caller. The fragment file stores the choice. `export` uses it by default; `export --rrbs-end-mask on` or `off` overrides it without remapping.
+
 ## Command output and exit status
 
 Normal execution leaves stdout empty. Status, warnings and errors go to stderr. When `run`, `export` or `calibrate meth` finishes, it names every file it wrote, the HTML report first. Help and version go to stdout. Exit status 0 is success; 2 indicates command-line usage and 1 indicates an input, runtime, resource or output failure. See [troubleshooting](../troubleshooting.md).

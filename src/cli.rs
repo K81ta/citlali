@@ -335,6 +335,7 @@ impl MappingArgs {
                 .map_err(|e| format!("--trim-3p: {e}"))?,
             ignore,
             ignore_3p,
+            ..Default::default()
         })
     }
 }
@@ -345,6 +346,12 @@ pub struct MethRunArgs {
     pub common: RunArgs,
     #[command(flatten)]
     pub settings: MethSettings,
+    #[arg(
+        long,
+        value_enum,
+        help = "Mask the last two template bases at adapter-supported 3′ ends for single-end directional MspI RRBS (default: off)"
+    )]
+    rrbs_end_mask: Option<RrbsEndMask>,
     #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
 }
@@ -390,6 +397,12 @@ impl MethSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RrbsEndMask {
+    On,
+    Off,
+}
+
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
 pub struct ExportArgs {
@@ -411,6 +424,12 @@ pub struct ExportArgs {
         help = "Override the saved 3′ methylation ignore length: one value or R1,R2"
     )]
     pub ignore_3p: Option<EndLengthArg>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Override the saved 3′ MspI RRBS methylation mask (single-end directional only)"
+    )]
+    rrbs_end_mask: Option<RrbsEndMask>,
     #[command(flatten)]
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
@@ -590,7 +609,12 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
     fn try_from(args: MethRunArgs) -> Result<Self, Self::Error> {
         let paired = args.common.input.fastq.is_paired();
         let mode = args.settings.directionality.mode();
-        let outputs = args.common.emit.request(!args.no_mbias)?;
+        let outputs = OutputRequest {
+            rrbs_end_mask: args
+                .rrbs_end_mask
+                .map(|mask| matches!(mask, RrbsEndMask::On)),
+            ..args.common.emit.request(!args.no_mbias)?
+        };
         let ignore = args.settings.ignore_lengths(paired)?;
         analysis_request(args.common, mode, ignore, outputs)
     }
@@ -658,6 +682,9 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     let mut outputs = OutputRequest {
         ignore: args.ignore,
         ignore_3p: args.ignore_3p,
+        rrbs_end_mask: args
+            .rrbs_end_mask
+            .map(|mask| matches!(mask, RrbsEndMask::On)),
         ..args.emit.request(!args.no_mbias)?
     };
     if args.dedup {

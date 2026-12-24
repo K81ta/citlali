@@ -24,6 +24,8 @@ The catalog records a nondefault `--max-mate-gap`. If no value is recorded, the 
 
 Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
+The catalog records `rrbs_end_mask: true` under the read-end settings only when the [MspI RRBS end mask](../guide/run.md#single-end-mspi-rrbs) was enabled. If the field is absent, the mask is off. This optional catalog field does not change the fragment record layout. An older CITLALI that does not recognize the field rejects archives produced with the mask enabled. Use a version supporting the mask to export those archives, including when overriding the mask to `off`.
+
 Export applies the saved trim lengths and the requested ignore lengths (saved values by default) to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
 
 ## Framing

@@ -74,6 +74,20 @@ pub struct FragmentEndIntervals {
     pub ignore: EndLengths,
     pub trim_3p: EndLengths,
     pub ignore_3p: EndLengths,
+    /// Additional 3′ mask for conventional, directional single-end MspI RRBS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rrbs_end_mask: bool,
+}
+
+pub(crate) fn validate_rrbs_end_mask(
+    mode: super::AnalysisMode,
+    paired: bool,
+) -> Result<(), &'static str> {
+    if mode == super::AnalysisMode::MethDirectional && !paired {
+        Ok(())
+    } else {
+        Err("--rrbs-end-mask requires single-end directional methylation data")
+    }
 }
 
 impl FragmentEndIntervals {
