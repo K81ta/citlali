@@ -138,27 +138,15 @@ pub(super) fn infer(
     if let Some((length, _)) = best.filter(|(_, score)| {
         *score >= MIN_OVERLAP_SCORE && runner_score <= *score - MIN_OVERLAP_MARGIN
     }) {
-        let supports_end = |mate: &MateEvidence<'_>| {
+        let supported = [&r1, &r2].into_iter().any(|mate| {
             adapters[mate.role.index()].matches_at(mate.read.sequence(), mate.role, length)
+        });
+        let extent = if supported {
+            FragmentExtent::Adapter(length)
+        } else {
+            FragmentExtent::Direct(length)
         };
-        let boundary = |mate: &MateEvidence<'_>| {
-            adapters[mate.role.index()].first_match(mate.read.sequence(), mate.role)
-        };
-        // A hit at the selected boundary is not independent support if
-        // the other mate indicates a different end. Only the single-hit
-        // case needs to look beyond the selected boundary.
-        return match (supports_end(&r1), supports_end(&r2)) {
-            (true, true) => (FragmentExtent::Adapter(length), false),
-            (false, false) => (FragmentExtent::Direct(length), false),
-            (true, false) => match boundary(&r2) {
-                Some(_) => (FragmentExtent::Direct(length), true),
-                None => (FragmentExtent::Adapter(length), false),
-            },
-            (false, true) => match boundary(&r1) {
-                Some(_) => (FragmentExtent::Direct(length), true),
-                None => (FragmentExtent::Adapter(length), false),
-            },
-        };
+        return (extent, false);
     }
 
     let ends = [
@@ -294,29 +282,6 @@ mod tests {
                 .interpret(batch.fragment(0).unwrap())
                 .unwrap();
             assert_eq!(interpretation.extent, expected);
-        }
-    }
-
-    #[test]
-    fn contradictory_mate_adapter_keeps_a_clear_overlap_withdrawable() {
-        let adapter = b"AGATCGGAAGAGCACA";
-        let later = b"CCAGATCGGAAGAGCACA";
-        let other = reverse_complement(&TEMPLATE[..32]);
-        for (tail1, tail2) in [
-            (adapter.as_slice(), later.as_slice()),
-            (later.as_slice(), adapter.as_slice()),
-        ] {
-            let batch = input(
-                &[&TEMPLATE[..32], tail1].concat(),
-                &[other.as_slice(), tail2].concat(),
-                b'I',
-            );
-            let interpretation = FragmentInterpreter::new([MateAdapter::Sequence(adapter); 2])
-                .interpret(batch.fragment(0).unwrap())
-                .unwrap();
-            assert_eq!(interpretation.extent, FragmentExtent::Direct(32));
-            assert!(interpretation.overlap_adapter_conflict);
-            assert!(interpretation.without_direct_overlap().is_some());
         }
     }
 
