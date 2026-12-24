@@ -57,6 +57,8 @@ pub(super) const NO_DEDUP_HELP: &str =
     "Keep fragments with matching endpoints separate; do not mark PCR duplicates";
 const THREADS_HELP: &str =
     "Maximum CPU threads. Low memory can reduce the number used (default: available CPUs)";
+const MAPPING_THREADS_HELP: &str =
+    "Mapping threads (default: available CPUs; may be reduced by memory). One extra thread orders output when more than one mapper is used";
 const MEMORY_HELP: &str = "Memory budget, e.g. 12GiB (default: most of the detected memory)";
 const TEMP_HELP: &str = "Existing directory for temporary files (default: beside --out)";
 
@@ -234,7 +236,7 @@ pub struct MappingArgs {
         short = 't',
         long,
         value_name = "N",
-        help = THREADS_HELP
+        help = MAPPING_THREADS_HELP
     )]
     pub threads: Option<usize>,
     #[arg(

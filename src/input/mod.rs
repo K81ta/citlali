@@ -353,6 +353,13 @@ impl std::error::Error for InputError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchMode {
+    Serial,
+    ReadAhead { max_bases: usize },
+    OneFragment,
+}
+
 pub struct InputReader {
     inputs: std::vec::IntoIter<FastqInput>,
     active: Option<SourceReader>,
@@ -417,11 +424,42 @@ impl InputReader {
     }
 
     pub fn next_batch(&mut self) -> Result<Option<InputBatch>, InputError> {
+        let (batch, error, _) = self.next_mapping_batch(BatchMode::Serial);
+        match error {
+            Some(error) => Err(error),
+            None => Ok((!batch.is_empty()).then_some(batch)),
+        }
+    }
+
+    /// Keep successfully read fragments when a later record in this batch is
+    /// malformed. The mapper delivers the valid prefix before the input error.
+    ///
+    /// A deferred fragment is still in parser scratch. When reading ahead,
+    /// leave an oversized fragment there until the earlier chunks are delivered.
+    pub(crate) fn next_mapping_batch(
+        &mut self,
+        mode: BatchMode,
+    ) -> (InputBatch, Option<InputError>, bool) {
         let mut batch = InputBatch::default();
+        let (error, deferred) = match self.fill_batch(&mut batch, mode) {
+            Ok(deferred) => (None, deferred),
+            Err(error) => (Some(error), false),
+        };
+        (batch, error, deferred)
+    }
+
+    fn fill_batch(&mut self, batch: &mut InputBatch, mode: BatchMode) -> Result<bool, InputError> {
         loop {
+            if self
+                .memory
+                .as_ref()
+                .is_some_and(|m| m.cancelled.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(InputError::Cancelled);
+            }
             if self.active.is_none() {
                 let Some(input) = self.inputs.next() else {
-                    return Ok((!batch.is_empty()).then_some(batch));
+                    return Ok(false);
                 };
                 self.active = Some(SourceReader::open(input, self.fragment_limit)?);
             }
@@ -430,21 +468,33 @@ impl InputReader {
                 self.active = None;
                 continue;
             }
+            let records = active.current_records();
+            let read_ahead = if let BatchMode::ReadAhead { max_bases } = mode {
+                let bases = records.iter().map(|(_, r)| r.sequence.len()).sum::<usize>();
+                if bases > max_bases {
+                    self.pending = true;
+                    return Ok(batch.is_empty());
+                }
+                true
+            } else {
+                false
+            };
             if !batch.try_push(
                 self.next_ordinal,
-                &active.current_records(),
+                &records,
                 self.byte_target,
                 self.memory.as_ref(),
+                !read_ahead,
             )? {
                 // The complete next fragment remains in the parser scratch.
                 self.pending = true;
-                return Ok(Some(batch));
+                return Ok(batch.is_empty());
             }
             self.pending = false;
             self.next_ordinal += 1;
             active.release_oversized_scratch();
-            if batch.owned_bytes() >= self.byte_target {
-                return Ok(Some(batch));
+            if mode == BatchMode::OneFragment || batch.owned_bytes() >= self.byte_target {
+                return Ok(false);
             }
         }
     }
@@ -459,6 +509,7 @@ impl InputBatch {
         records: &FragmentRecords<'_>,
         target: usize,
         managed: Option<&InputMemory>,
+        isolated: bool,
     ) -> Result<bool, InputError> {
         let raw_bytes = records
             .iter()
@@ -473,7 +524,7 @@ impl InputBatch {
             raw.saturating_add(reads.saturating_mul(size_of::<ReadDescriptor>()))
                 .saturating_add(fragments.saturating_mul(size_of::<FragmentDescriptor>()))
         };
-        if !self.is_empty() && bytes(required) > target {
+        if bytes(required) > target && (!self.is_empty() || !isolated) {
             return Ok(false);
         }
         let current = [
@@ -510,11 +561,21 @@ impl InputBatch {
                 let account = self
                     .memory
                     .get_or_insert_with(|| MemoryAccount::new(&m.budget, m.progress_reserve_bytes));
-                if !account
-                    .ensure_cancelable(bytes(capacity), &m.cancelled)
-                    .map_err(InputError::Memory)?
-                {
-                    return Err(InputError::Memory(MemoryError::Cancelled));
+                // The shared reader must not block while holding its lock:
+                // completed chunks can hold credits needed by this allocation.
+                if let Err(error) = account.ensure(bytes(capacity)) {
+                    if !matches!(error, MemoryError::MemoryUnavailable { .. }) {
+                        return Err(InputError::Memory(error));
+                    }
+                    capacity = minimum;
+                    if let Err(error) = account.ensure(bytes(minimum)) {
+                        if (!self.fragments.is_empty() || !isolated)
+                            && matches!(error, MemoryError::MemoryUnavailable { .. })
+                        {
+                            return Ok(false);
+                        }
+                        return Err(InputError::Memory(error));
+                    }
                 }
             }
             let allocation = |e: std::collections::TryReserveError| {
@@ -912,6 +973,46 @@ mod tests {
         }
         assert_eq!(count, 300);
         assert!(budget.snapshot().peak_bytes <= limit);
+        assert_eq!(budget.snapshot().current_bytes, 0);
+    }
+
+    #[test]
+    fn blocked_first_fragment_can_be_retried_without_rereading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reads.fq");
+        write_plain(&path, b"@first\nACGT\n+\nIIII\n@second\nTGCA\n+\nHHHH\n");
+        let limit = 8 * 1024;
+        let budget = MemoryBudget::new(limit).unwrap();
+        let held_by_an_earlier_chunk = budget.reserve_now(limit - 16).unwrap();
+        let mut reader = InputReader::with_memory(
+            vec![FastqInput::single(path)],
+            1024,
+            budget.clone(),
+            0,
+            limit,
+            std::sync::Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let (batch, error, deferred) = reader.next_mapping_batch(BatchMode::ReadAhead {
+            max_bases: usize::MAX,
+        });
+        assert!(batch.is_empty() && error.is_none() && deferred);
+        assert!(reader.pending);
+        drop(held_by_an_earlier_chunk);
+        let (batch, error, deferred) = reader.next_mapping_batch(BatchMode::OneFragment);
+        assert!(error.is_none() && !deferred);
+        assert_eq!(
+            batch.len(),
+            1,
+            "nothing can share an isolated mapping batch"
+        );
+        assert_eq!(batch.fragment(0).unwrap().r1().header(), b"@first");
+        assert_eq!(batch.fragment(0).unwrap().ordinal(), 0);
+        drop(batch);
+        let batch = reader.next_batch().unwrap().unwrap();
+        assert_eq!(batch.fragment(0).unwrap().r1().header(), b"@second");
+        assert_eq!(batch.fragment(0).unwrap().ordinal(), 1);
+        drop(batch);
         assert_eq!(budget.snapshot().current_bytes, 0);
     }
 

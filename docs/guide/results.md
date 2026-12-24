@@ -121,4 +121,6 @@ It leaves one quarter of that limit, up to 4 GiB, for other use. For example, a 
 
 Set `--mem` when you share a machine with other jobs. CITLALI uses this value as it is. The budget covers the reference and the working memory, including sorting. The memory measured for the process can be higher, because it also includes program code, allocator overhead and cached pages.
 
+During mapping, `-t` is an upper bound. CITLALI can use fewer workers on a tight budget to leave room for completed chunks that are waiting for earlier input to be written. A fragment whose estimated search space exceeds its share of memory runs on its own after earlier chunks are delivered. A library of such long reads can therefore use only one mapping worker at a time.
+
 A larger budget can reduce temporary file traffic. The budget and the number of threads do not change placements or molecular counts.

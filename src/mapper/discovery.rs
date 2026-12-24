@@ -163,10 +163,11 @@ fn read_lengths(evidence: FragmentEvidenceView<'_, '_>) -> [usize; 2] {
 }
 
 fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>) -> usize {
-    read_lengths(evidence)
-        .into_iter()
-        .sum::<usize>()
-        .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<SeedAnchor>())
+    retained_bytes_for_raw(read_lengths(evidence).into_iter().sum())
+}
+
+fn retained_bytes_for_raw(raw_bases: usize) -> usize {
+    raw_bases.saturating_add(SearchPolicy::anchors() * std::mem::size_of::<SeedAnchor>())
 }
 
 fn discovery_scratch(
@@ -176,6 +177,10 @@ fn discovery_scratch(
 ) -> usize {
     let raw = evidence.template_observation_count();
     let per_route = evidence.physical_overlap().unwrap_or(raw);
+    scratch_for_template(per_route, mode, max_mate_gap)
+}
+
+fn scratch_for_template(per_route: usize, mode: AnalysisMode, max_mate_gap: u64) -> usize {
     let symbols = per_route.saturating_mul(if mode == AnalysisMode::Meth { 4 } else { 2 });
     let projection = 3 * std::mem::size_of::<PhysicalSearchObservation>()
         + 2 * std::mem::size_of::<SearchRoute>()
@@ -183,6 +188,17 @@ fn discovery_scratch(
     candidate::workspace_bytes(symbols, max_mate_gap)
         .saturating_add(symbols.saturating_mul(projection))
         .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<CandidateWindow>())
+}
+
+/// Bound discovery before interpretation using untrimmed lengths. The
+/// scheduler uses this only to choose whether to run an expensive fragment
+/// without read-ahead. The mapper still admits its actual interpretation.
+pub(crate) fn discovery_bound(raw_bases: usize, mode: AnalysisMode, max_mate_gap: u64) -> usize {
+    retained_bytes_for_raw(raw_bases).saturating_add(scratch_for_template(
+        raw_bases,
+        mode,
+        max_mate_gap,
+    ))
 }
 
 #[cfg(test)]

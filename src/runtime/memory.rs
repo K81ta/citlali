@@ -180,7 +180,8 @@ impl MemoryBudget {
         })
     }
 
-    pub(crate) fn acquire_cancelable(
+    #[cfg(test)]
+    fn acquire_cancelable(
         &self,
         bytes: usize,
         reserve_bytes: usize,
@@ -324,26 +325,6 @@ impl MemoryAccount {
             budget: self.budget.clone(),
             bytes,
         })
-    }
-
-    pub(crate) fn ensure_cancelable(
-        &mut self,
-        required_bytes: usize,
-        cancelled: &AtomicBool,
-    ) -> Result<bool, MemoryError> {
-        if required_bytes <= self.accounted_bytes {
-            self.ensure(required_bytes)?;
-            return Ok(true);
-        }
-        let additional = required_bytes - self.accounted_bytes;
-        let Some(credit) =
-            self.budget
-                .acquire_cancelable(additional, self.progress_reserve_bytes, cancelled)?
-        else {
-            return Ok(false);
-        };
-        self.absorb(credit);
-        Ok(true)
     }
 
     pub(crate) fn ensure(&mut self, required_bytes: usize) -> Result<(), MemoryError> {

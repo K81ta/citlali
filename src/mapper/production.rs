@@ -1,7 +1,10 @@
 //! Resource planning for production mapping.
 
 use super::policy::{scaled, ProductionMappingPolicy};
-use super::runtime::{RunStages, RuntimeConfig, THREAD_STACK_BYTES};
+use super::runtime::{
+    RuntimeConfig, CHUNKS_PER_WORKER, CHUNK_BYTES, PARALLEL_MEMORY_FLOOR, THREAD_STACK_BYTES,
+};
+use crate::fragment_record::{RawAtom, RawReferenceInvariant};
 
 pub(crate) fn runtime_config(
     policy: ProductionMappingPolicy,
@@ -11,41 +14,35 @@ pub(crate) fn runtime_config(
 ) -> Result<(RuntimeConfig, usize), String> {
     const MIB: usize = 1024 * 1024;
     const HEAP_PER_WORKER: usize = 6 * MIB;
-    const ITEM_BYTES: usize = 2 * MIB;
-    const MAX_ITEMS_PER_WORKER: usize = 12;
-    let stages = RunStages::for_threads(threads);
-    let worker_count = threads.saturating_sub(1).max(1);
-    // Once the scheduling window is full, more memory is useful for
-    // sorting. Leave at least a quarter of working memory for output.
+    // Plan room for the full window of regular chunks in addition to each worker's
+    // active mapping storage. The FASTQ payload has a base and a quality byte;
+    // a typical placed base can also retain a column and a raw-reference row.
+    // This is headroom for selecting worker count, not an admission limit.
+    const RETAINED_CHUNK_BYTES: usize = CHUNK_BYTES
+        + CHUNK_BYTES / 2
+            * (size_of::<(Option<RawAtom>, Option<u64>)>() + size_of::<RawReferenceInvariant>());
+    // Once the scheduling window is full, more memory is useful for sorting.
+    // Leave at least a quarter of working memory for output.
     let mapping_target = 64 * MIB + threads.max(1) * scaled(32, 24) * MIB;
     let total_bytes = mapping_target.min(working_bytes - working_bytes / 4);
-    // The caller's stack already exists; account only for spawned stages.
-    let producer_stack = usize::from(stages == RunStages::Pipelined) * THREAD_STACK_BYTES;
-    // The input thread can also map already-admitted groups, so its scratch
-    // counts alongside the caller and the dedicated mapping workers.
-    let producer_heap = usize::from(stages == RunStages::Pipelined) * HEAP_PER_WORKER;
-    let worker_stack = THREAD_STACK_BYTES;
-    let worker_count = worker_count.min(
-        1 + (total_bytes.saturating_sub(producer_stack + producer_heap + HEAP_PER_WORKER)
-            / (worker_stack + HEAP_PER_WORKER)),
-    );
+    let possible = (total_bytes
+        / (THREAD_STACK_BYTES + HEAP_PER_WORKER + CHUNKS_PER_WORKER * RETAINED_CHUNK_BYTES))
+        .max(1);
+    let mut worker_count = threads.min(possible);
+    let mut stack_bytes = worker_count * THREAD_STACK_BYTES;
+    if worker_count == 1 || total_bytes.saturating_sub(stack_bytes) < PARALLEL_MEMORY_FLOOR {
+        // Inline mapping uses the existing caller stack, and delivers each
+        // record before admitting the next one.
+        worker_count = 1;
+        stack_bytes = 0;
+    }
     let memory_budget_bytes = total_bytes
-        .checked_sub(producer_stack + (worker_count - 1) * worker_stack)
-        .ok_or("memory budget cannot hold the mapping and producer thread stacks")?;
-    // A slow placement can leave several finished work items waiting for
-    // ordered delivery. Allow a wider scheduling window when there is space
-    // for these records. Their actual allocations still charge the budget.
-    let queue_items = (memory_budget_bytes / ITEM_BYTES)
-        .clamp(2 * worker_count, MAX_ITEMS_PER_WORKER * worker_count);
+        .checked_sub(stack_bytes)
+        .ok_or("memory budget cannot hold the mapping worker stacks")?;
     let runtime = RuntimeConfig {
-        stages,
         worker_count,
-        input_batch_byte_target: (memory_budget_bytes / 32).clamp(64 * 1024, 8 * MIB),
+        input_batch_byte_target: CHUNK_BYTES,
         memory_budget_bytes,
-        work_queue_item_limit: queue_items,
-        work_queue_byte_limit: (memory_budget_bytes / 32).clamp(128 * 1024, 64 * MIB),
-        result_queue_item_limit: queue_items,
-        result_queue_byte_limit: (memory_budget_bytes / 16).clamp(256 * 1024, 128 * MIB),
         score_policy: policy.score,
         search_policy: super::policy::SearchPolicy {
             validity_floor: policy.validity_floor,
@@ -53,4 +50,30 @@ pub(crate) fn runtime_config(
         },
     };
     Ok((runtime, working_bytes - total_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapper::model::AnalysisMode;
+    use crate::mapper::policy::SearchPolicy;
+
+    #[test]
+    fn retained_chunk_headroom_only_limits_memory_bound_parallelism() {
+        let plan = |mib: usize, threads: usize| {
+            runtime_config(
+                ProductionMappingPolicy::for_reference(AnalysisMode::Dna, 1_000_000),
+                SearchPolicy::DEFAULT_MAX_MATE_GAP,
+                threads,
+                mib * (1024 * 1024),
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(plan(51, 8).worker_count, 3);
+        assert_eq!(plan(128, 8).worker_count, 7);
+        assert_eq!(plan(160, 8).worker_count, 8);
+        assert_eq!(plan(512, 32).worker_count, 30);
+        assert_eq!(plan(1024, 32).worker_count, 32);
+    }
 }

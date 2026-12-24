@@ -139,10 +139,11 @@ done"#,
         // Feeding a flow of unmapped reads keeps the run alive until signalled,
         // regardless of CI speed. It exercises ordering and sorting without
         // spending test time on alignment.
+        let memory = if threads == "1" { "12MiB" } else { "48MiB" };
         command
             .args(["run", "dna", "-1", "-", "-r"])
             .arg(&reference)
-            .args(["-t", threads, "-m", "12MiB", "--no-fragments", "--tmp"])
+            .args(["-t", threads, "-m", memory, "--no-fragments", "--tmp"])
             .arg(&shared);
         if !shell {
             command.arg("-o").arg(outputs.join("first"));
