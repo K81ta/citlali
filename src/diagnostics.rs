@@ -137,11 +137,11 @@ struct WordCounts {
     occurrences: u64,
     /// Located by no one: available after the flank search but not examined.
     true_truncation_occurrences: u64,
-    /// Outside the matching right-flank range, so known to extend worse.
+    /// Outside the exact right-flank range used to narrow the list.
     flank_rejected_occurrences: u64,
-    /// Examined, then displaced by a longer flank match.
+    /// Examined but below the highest or minimum flank score.
     maximal_flank_dropped_hits: u64,
-    /// The part of the dropped hits that missed even the minimum flank.
+    /// The part of the dropped hits below the minimum flank score.
     below_minimum_flank_hits: u64,
 }
 
@@ -164,9 +164,9 @@ pub(crate) struct WordTally {
 }
 
 impl WordTally {
-    pub(crate) fn dropped(&mut self, flank: usize, minimum: usize) {
+    pub(crate) fn dropped(&mut self, score: usize, minimum: usize) {
         self.dropped += 1;
-        self.below_minimum += u64::from(flank < minimum);
+        self.below_minimum += u64::from(score < minimum);
     }
 
     pub(crate) fn displaced(&mut self, hits: usize) {

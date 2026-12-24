@@ -40,6 +40,10 @@ struct Genome {
 }
 
 fn genome(contigs: &[Vec<u8>]) -> Genome {
+    genome_in(contigs, DNA)
+}
+
+fn genome_in(contigs: &[Vec<u8>], space: SearchSpace) -> Genome {
     let dir = tempfile::tempdir().unwrap();
     let (fasta, artifact) = (dir.path().join("r.fa"), dir.path().join("ref"));
     let mut text = Vec::new();
@@ -51,7 +55,7 @@ fn genome(contigs: &[Vec<u8>]) -> Genome {
     std::fs::write(&fasta, text).unwrap();
     prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
-    let index = SearchIndex::open(&artifact, DNA, &reference).unwrap();
+    let index = SearchIndex::open(&artifact, space, &reference).unwrap();
     Genome {
         _dir: dir,
         reference,
@@ -498,6 +502,42 @@ fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     assert!(at(0) >= seeds * (std::mem::size_of::<CandidateWindow>() + remembered) + selection);
 }
 
+#[test]
+fn converted_score_ties_use_each_hits_own_flanks() {
+    let seed = b"CGTTAGCG".as_slice();
+    let with_flank = |flank: &[u8]| [seed, flank].concat();
+    let genome = genome_in(
+        &[with_flank(b"ACGAGGCC"), with_flank(b"TCGTATGT")],
+        SearchSpace::C2t,
+    );
+    let mut query = route(ReadRole::R1, &with_flank(b"ACNTACGT"));
+    query.comparison = ComparisonPolicy::Meth(MethConversion::C2T);
+    let mut found = Vec::new();
+    collect(
+        &genome.reference,
+        &genome.index,
+        0,
+        &query,
+        Probe::Independent,
+        &mut DiscoverState::default(),
+        |window| {
+            if window.query_start == 0 && window.support_reference_start == 0 {
+                found.push((
+                    window.contig_id,
+                    window.query_end,
+                    window.max_word_conflicts,
+                ));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    // Both flanks score two. Only the longer extent reaches the C/T
+    // difference at query offset 13.
+    assert!(found.contains(&(0, 10, 0)));
+    assert!(found.contains(&(1, 16, 1)));
+}
+
 #[cfg(feature = "diagnostics")]
 #[test]
 fn thinned_hits_are_counted_without_resolving_them() {
@@ -507,7 +547,6 @@ fn thinned_hits_are_counted_without_resolving_them() {
         .map(|i| [random(700 + i, 20), repeat.clone(), random(900 + i, 20)].concat())
         .collect();
     let genome = genome(&contigs);
-    let k = genome.index.key_len();
     // Every word extends over more than two bases. All copies extend equally.
     let period = genome.index.stride() + 1;
     let (mut thinned, mut next, mut found) = (0, 0, 0);
@@ -519,15 +558,14 @@ fn thinned_hits_are_counted_without_resolving_them() {
             crate::search::batch::WordQuery {
                 bases: &repeat,
                 limit: max_postings(),
-                min_flank: (genome.index.stride() - 1).min(3),
+                min_flank_score: (genome.index.stride() - 1).min(3),
             },
             &mut state.scratch,
             |word| {
                 let Some(hit) = word.hits.first() else {
                     return Ok(());
                 };
-                let length = k + usize::from(hit.left + hit.right);
-                let keep = if length < k + 3 { 2 } else { PER_WORD };
+                let keep = if hit.score < 3 { 2 } else { PER_WORD };
                 let kept = if word.hits.len() <= keep {
                     word.hits.len()
                 } else if word.start < next {

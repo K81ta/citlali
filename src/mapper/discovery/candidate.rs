@@ -175,7 +175,7 @@ fn collect(
     mut consume: impl FnMut(CandidateWindow) -> crate::search::Result<()>,
 ) -> Result<(), MapperError> {
     let k = index.key_len();
-    let min_flank = (index.stride() - 1).min(3);
+    let min_flank_score = (index.stride() - 1).min(3);
     let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
@@ -193,7 +193,7 @@ fn collect(
             crate::search::batch::WordQuery {
                 bases: &query.bases,
                 limit,
-                min_flank,
+                min_flank_score,
             },
             &mut state.scratch,
             |word| {
@@ -202,8 +202,7 @@ fn collect(
                 let Some(sample) = word.hits.first() else {
                     return Ok(());
                 };
-                let length = k + usize::from(sample.left) + usize::from(sample.right);
-                let mut keep = if length < k + 3 { 2 } else { PER_WORD };
+                let mut keep = if sample.score < 3 { 2 } else { PER_WORD };
                 if word.hits.len() > keep {
                     if word.start < next_probe {
                         #[cfg(feature = "diagnostics")]
@@ -253,20 +252,21 @@ fn collect(
                 } else {
                     // C and G that survived conversion distinguish some copies
                     // of the same transformed word. Inspect them before thinning.
-                    // Equally long flanks can divide differently on both sides.
-                    let mut left = sample.left;
-                    let conserved = |left: u8| {
+                    // A tied score can come from different extents on either side.
+                    let mut span = (sample.left, sample.right);
+                    let conserved = |(left, right): (u8, u8)| {
                         let start = word.start - usize::from(left);
-                        Conserved::new(&query.bases[start..start + length], base)
+                        let end = word.start + k + usize::from(right);
+                        Conserved::new(&query.bases[start..end], base)
                     };
-                    let mut bases = conserved(left);
+                    let mut bases = conserved(span);
                     for (i, hit) in word.hits.iter().enumerate() {
                         if let Some(later) = word.hits.get(i + PREFETCH_LEAD) {
                             reference.prefetch(later.global - u64::from(later.left));
                         }
-                        if hit.left != left {
-                            left = hit.left;
-                            bases = conserved(left);
+                        if (hit.left, hit.right) != span {
+                            span = (hit.left, hit.right);
+                            bases = conserved(span);
                         }
                         let first = hit.global - u64::from(hit.left);
                         ranked.push((bases.conflicts(reference, first)?, i));

@@ -126,8 +126,8 @@ SECTIONS = {
     'words': (
         'Stage 2: occurrences of the searched words',
         'Of all occurrences of the searched words. `true_truncation`: never examined. `flank_rejected`: '
-        'extend worse than the examined ones. `maximal_flank_dropped`: examined and not kept, because another hit '
-        'extends further. `below_minimum_flank`: the part of these with a flank too short to be kept.'),
+        'outside the exact right-flank range. `maximal_flank_dropped`: examined but below the best or minimum '
+        'flank score. `below_minimum_flank`: the part of these below the minimum flank score.'),
     'ranking': (
         'Stage 3: refinement and ranking',
         'Best rank of a candidate that covers at least half of each truth segment, of the fragments with such a '
