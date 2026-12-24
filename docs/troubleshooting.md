@@ -23,7 +23,6 @@ If a write fails for lack of disk space, check **both the output filesystem and 
 | Symptom | What to do |
 | --- | --- |
 | Output path exists | Reuse a completed reference with `-r`; for a new preparation, run, or export choose a new output path. |
-| Another preparation owns the target | Let it finish or stop it before retrying. The presence of the sibling lock file alone does not mean a process is still running. |
 | Preparation stopped before completing | Rerun from the FASTA. A forced stop may leave a temporary directory; it is not a completed reference. |
 | Invalid FASTA name or sequence | Check for empty, duplicate or invalid SAM contig names and unsupported sequence characters, then prepare again. |
 | Required index missing or incompatible | Prepare the original FASTA with the indexes needed for the assay, at a new path. |

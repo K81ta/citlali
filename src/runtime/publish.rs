@@ -24,11 +24,6 @@ impl StagedDir {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         fs::create_dir_all(&parent)?;
-        Self::in_parent(target, parent, prefix)
-    }
-
-    // Called by prepare with the canonical parent and target from its lock.
-    pub(crate) fn in_parent(target: PathBuf, parent: PathBuf, prefix: &str) -> io::Result<Self> {
         let mut builder = Builder::new();
         builder.prefix(prefix);
         // The published directory keeps this mode; the umask still applies.
