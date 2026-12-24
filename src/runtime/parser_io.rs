@@ -3,10 +3,13 @@ use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 /// Detect gzip without seeking, returning the signature bytes to the stream.
 pub(crate) fn buffer_sequence(
-    mut source: impl Read + 'static,
+    mut source: impl Read + Send + 'static,
     capacity: Option<usize>,
-) -> io::Result<Box<dyn BufRead>> {
-    fn buffered(reader: impl Read + 'static, capacity: Option<usize>) -> Box<dyn BufRead> {
+) -> io::Result<Box<dyn BufRead + Send>> {
+    fn buffered(
+        reader: impl Read + Send + 'static,
+        capacity: Option<usize>,
+    ) -> Box<dyn BufRead + Send> {
         match capacity {
             Some(bytes) => Box::new(BufReader::with_capacity(bytes, reader)),
             None => Box::new(BufReader::new(reader)),

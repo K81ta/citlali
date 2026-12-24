@@ -225,7 +225,7 @@ fn read_contig_name(reader: &mut impl BufRead) -> Result<Option<String>> {
     validate_contig_name(&name).map(Some)
 }
 
-fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
+fn open_fasta(path: &Path) -> Result<Box<dyn BufRead + Send>> {
     // Poll on actual reads, not on each base or line. This covers headers
     // and blank lines consumed inside the parser as well as sequence data.
     struct Input(File);

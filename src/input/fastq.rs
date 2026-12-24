@@ -39,12 +39,12 @@ impl SourceReader {
         }
 
         // A FIFO producer may open both outputs before writing either signature.
-        let open = |p: &Path, role| -> Result<Box<dyn Read>, InputError> {
+        let open = |p: &Path, role| -> Result<Box<dyn Read + Send>, InputError> {
             if p.as_os_str() == "-" {
                 Ok(Box::new(io::stdin()))
             } else {
                 File::open(p)
-                    .map(|f| Box::new(f) as Box<dyn Read>)
+                    .map(|f| Box::new(f) as Box<dyn Read + Send>)
                     .map_err(|source| InputError::Io {
                         role,
                         path: p.to_owned(),
@@ -159,12 +159,12 @@ impl RecordLines {
 
 struct FastqReader {
     path: PathBuf,
-    reader: Box<dyn BufRead>,
+    reader: Box<dyn BufRead + Send>,
     records_read: u64,
 }
 
 impl FastqReader {
-    fn new(path: PathBuf, input: Box<dyn Read>, role: ReadRole) -> Result<Self, InputError> {
+    fn new(path: PathBuf, input: Box<dyn Read + Send>, role: ReadRole) -> Result<Self, InputError> {
         let reader = buffer_sequence(input, Some(64 * 1024)).map_err(|source| InputError::Io {
             role,
             path: path.clone(),

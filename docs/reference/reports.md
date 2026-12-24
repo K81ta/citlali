@@ -96,7 +96,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `bam`, `bam_index`, `coverage` | Published output paths |
 | `bam_sha256`, `bam_index_sha256`, `coverage_sha256` | SHA-256 digests of the corresponding files |
 | `memory` | Command-wide memory plan. `budget_bytes` includes resident reference data. `source` is `explicit`, `physical`, `process`, `cgroup` or `fallback`. `detected_ceiling_bytes` is null for explicit and fallback budgets. |
-| `mapping_workers` | Active mapping workers for this run. Null on export. |
+| `mapping_workers` | Mapping threads used, limited by available memory. The thread that orders results does not count; with one mapping thread, it does both. Null on export. |
 | `mapper_memory_budget_bytes`, `mapper_memory_budget_high_water_bytes` | Managed working memory limit and peak for the mapping runtime, excluding worker stacks and reference data. Null on export. |
 | `downstream_memory_budget_bytes` | Memory available to output stages after streaming has ended and any search indexes have closed |
 | `downstream_memory_budget_high_water_bytes` | Managed downstream memory peak |

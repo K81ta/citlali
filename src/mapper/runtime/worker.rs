@@ -1,4 +1,4 @@
-//! Worker-side discovery and mapping with memory and queue admission.
+//! Worker-side discovery and mapping with memory admission.
 
 use super::*;
 use crate::fragment::FragmentEvidenceView;
@@ -25,6 +25,15 @@ impl DiscoveryAdmission {
             active: Mutex::new(0),
             released: Condvar::new(),
         }
+    }
+
+    pub(super) fn wake_waiters(&self) {
+        // Synchronize with a worker entering the wait after checking stop.
+        let _active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.released.notify_all();
     }
 
     fn admit<'a>(
@@ -58,11 +67,10 @@ impl DiscoveryAdmission {
                 Err(MemoryError::MemoryUnavailable { .. }) if *active > 0 => {
                     // A peer holds search scratch and can release it without
                     // needing a queue or mapping resource from this worker.
-                    let (next, _) = self
+                    active = self
                         .released
-                        .wait_timeout(active, std::time::Duration::from_millis(10))
+                        .wait(active)
                         .expect("discovery admission mutex poisoned");
-                    active = next;
                 }
                 Err(error) => return Err(RuntimeError::memory_at(error, "candidate discovery")),
             }
@@ -90,60 +98,10 @@ pub(super) struct MappingWorkers<'a> {
     pub(super) progress_reserve_bytes: usize,
     pub(super) memory: &'a MemoryBudget,
     pub(super) discovery_admission: DiscoveryAdmission,
-    pub(super) result_byte_gate: &'a Arc<CapacityGate>,
-    pub(super) result_item_gate: &'a Arc<CapacityGate>,
     pub(super) cancelled: &'a AtomicBool,
 }
 
 impl MappingWorkers<'_> {
-    pub(super) fn run(
-        &self,
-        work_rx: channel::Receiver<WorkItem>,
-        result_tx: channel::Sender<RuntimeMessage>,
-    ) {
-        let mut scratch = FinalizerScratch::in_dir(self.context.scratch_dir);
-        while !self.cancelled.load(Ordering::Acquire) {
-            let Ok(item) = work_rx.recv() else {
-                break;
-            };
-            if let Err(error) = self.process_item(item, &result_tx, &mut scratch) {
-                send_runtime_error(&result_tx, self.cancelled, error);
-                return;
-            }
-        }
-    }
-
-    pub(super) fn process_item(
-        &self,
-        item: WorkItem,
-        result_tx: &channel::Sender<RuntimeMessage>,
-        scratch: &mut FinalizerScratch,
-    ) -> Result<(), RuntimeError> {
-        let WorkItem {
-            batch,
-            start,
-            end,
-            mut in_flight,
-            queued_item,
-        } = item;
-        drop(queued_item);
-        for index in start..end {
-            if self.cancelled.load(Ordering::Acquire) {
-                break;
-            }
-            let credit = in_flight
-                .split_off(1)
-                .expect("each group owns its fragment credits");
-            self.process_fragment(
-                batch.batch.fragment(index).unwrap(),
-                credit,
-                result_tx,
-                scratch,
-            )?;
-        }
-        Ok(())
-    }
-
     /// Search one interpretation of the fragment ends. `None` if the run was
     /// cancelled while waiting for memory.
     fn discover(
@@ -169,68 +127,6 @@ impl MappingWorkers<'_> {
             self.config.search_policy,
             credit,
         )?))
-    }
-
-    pub(super) fn process_fragment(
-        &self,
-        fragment: FragmentView<'_>,
-        in_flight: CapacityCredit,
-        result_tx: &channel::Sender<RuntimeMessage>,
-        scratch: &mut FinalizerScratch,
-    ) -> Result<(), RuntimeError> {
-        let Some((mut envelope, record_bytes)) = self.map_envelope(fragment, in_flight, scratch)?
-        else {
-            return Ok(());
-        };
-        // The queue watermark is not a record size limit. A larger record
-        // can use the queue alone; its actual bytes are already accounted.
-        let Some(result_bytes_credit) =
-            self.result_byte_gate
-                .acquire(record_bytes, true, self.cancelled)?
-        else {
-            return Ok(());
-        };
-        let Some(queued_item) = self.result_item_gate.acquire(1, false, self.cancelled)? else {
-            return Ok(());
-        };
-        envelope.queued_bytes = Some(result_bytes_credit);
-        envelope.queued_item = Some(queued_item);
-        if result_tx
-            .send(RuntimeMessage::Mapped(Box::new(envelope)))
-            .is_err()
-        {
-            self.cancelled.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    pub(super) fn map_envelope(
-        &self,
-        fragment: FragmentView<'_>,
-        in_flight: CapacityCredit,
-        scratch: &mut FinalizerScratch,
-    ) -> Result<Option<(ResultEnvelope, usize)>, RuntimeError> {
-        let Some(mut mapped) = self.map_record(fragment, scratch)? else {
-            return Ok(None);
-        };
-        let record_bytes = Self::delivery_bytes(&mapped.record);
-        mapped.record_memory.ensure(record_bytes)?;
-        Ok(Some((
-            ResultEnvelope {
-                record: mapped.record,
-                _record_memory: mapped.record_memory,
-                _in_flight: in_flight,
-                queued_bytes: None,
-                queued_item: None,
-            },
-            record_bytes,
-        )))
-    }
-
-    fn delivery_bytes(record: &CapturedFragmentRecord) -> usize {
-        record.as_record().owned_heap_bytes()
-            + std::mem::size_of::<ResultEnvelope>()
-            + crate::runtime::memory::btree_bytes::<u64, Box<ResultEnvelope>>(1)
     }
 
     pub(super) fn map_record(

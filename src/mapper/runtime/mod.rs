@@ -8,49 +8,31 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crossbeam_channel as channel;
 use std::thread;
-use std::time::Duration;
 
 use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::CapturedFragmentRecord;
-use crate::input::{FastqInput, InputBatch, InputError, InputReader};
+use crate::input::{BatchMode, FastqInput, InputBatch, InputError, InputReader};
+use crate::mapper::finalizer::FinalizerScratch;
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
-use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryBudgetSnapshot, MemoryError};
+use crate::runtime::memory::{
+    btree_bytes, MemoryAccount, MemoryBudget, MemoryBudgetSnapshot, MemoryError,
+};
 use crate::search::SearchIndex;
 
 mod worker;
-use worker::{DiscoveryAdmission, MappingWorkers};
+use worker::{DiscoveryAdmission, MappedFragmentWork, MappingWorkers};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
 const SCHEDULER_PROGRESS_RESERVE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunStages {
-    Serial,
-    Pipelined,
-}
-
-impl RunStages {
-    pub(crate) fn for_threads(threads: usize) -> Self {
-        match threads {
-            1 => Self::Serial,
-            _ => Self::Pipelined,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeConfig {
-    pub stages: RunStages,
     pub worker_count: usize,
     pub input_batch_byte_target: usize,
     pub memory_budget_bytes: usize,
-    pub work_queue_item_limit: usize,
-    pub work_queue_byte_limit: usize,
-    pub result_queue_item_limit: usize,
-    pub result_queue_byte_limit: usize,
 
     pub score_policy: WholeFragmentScorePolicy,
     pub search_policy: SearchPolicy,
@@ -78,89 +60,43 @@ fn validate_run_context(context: MapperRunContext<'_>) -> Result<(), RuntimeErro
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ValidatedConfig {
-    active_workers: usize,
-    progress_reserve_bytes: usize,
-}
-
-fn validate_config(config: RuntimeConfig) -> Result<ValidatedConfig, RuntimeError> {
+fn active_workers(config: RuntimeConfig) -> Result<usize, RuntimeError> {
     if config.worker_count == 0 {
         return Err(RuntimeError::Configuration(
             "worker count must be greater than zero".to_owned(),
         ));
     }
-    if config.input_batch_byte_target == 0 {
+    if !(1..=crate::input::MAX_BATCH_OWNED_BYTES).contains(&config.input_batch_byte_target) {
         return Err(RuntimeError::Configuration(
-            "input batch byte target must be greater than zero".to_owned(),
-        ));
-    }
-    if config.work_queue_item_limit == 0
-        || config.work_queue_byte_limit == 0
-        || config.result_queue_item_limit == 0
-        || config.result_queue_byte_limit == 0
-    {
-        return Err(RuntimeError::Configuration(
-            "runtime queue limits must be greater than zero".to_owned(),
-        ));
-    }
-    if config.memory_budget_bytes == 0 {
-        return Err(RuntimeError::Configuration(
-            "memory budget must be greater than zero".to_owned(),
+            "invalid mapping chunk byte target".to_owned(),
         ));
     }
     config
         .score_policy
         .validate()
-        .map_err(|message| RuntimeError::Configuration(message.to_owned()))?;
-
-    // sync_channel allocates every slot on construction. Account for its
-    // sequence counter as well as the message before asking std to allocate.
-    let queue_bytes = config
-        .work_queue_item_limit
-        .checked_mul(size_of::<(usize, WorkItem)>())
-        .and_then(|work| {
-            config
-                .result_queue_item_limit
-                .checked_mul(size_of::<(usize, RuntimeMessage)>())
-                .and_then(|result| work.checked_add(result))
-        })
-        .ok_or(RuntimeError::CounterOverflow("channel storage"))?;
-    let progress_reserve_bytes = SCHEDULER_PROGRESS_RESERVE_BYTES
-        .checked_add(queue_bytes)
-        .ok_or(RuntimeError::CounterOverflow("scheduler reservation"))?;
-    if progress_reserve_bytes >= config.memory_budget_bytes {
+        .map_err(|e| RuntimeError::Configuration(e.to_owned()))?;
+    if config.memory_budget_bytes <= SCHEDULER_PROGRESS_RESERVE_BYTES {
         return Err(RuntimeError::Configuration(
             "memory budget must exceed durable sink and scheduler progress reservation".to_owned(),
         ));
     }
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let active_workers = config.worker_count.min(available);
-    Ok(ValidatedConfig {
-        active_workers,
-        progress_reserve_bytes,
-    })
+    // Preserve the low-memory path: it never retains multiple finalized records
+    // or waits for a credit held by another chunk.
+    if config.memory_budget_bytes < PARALLEL_MEMORY_FLOOR {
+        return Ok(1);
+    }
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    Ok(config.worker_count.min(available))
 }
 
-const FRAGMENTS_PER_ITEM: usize = 8;
+pub(crate) const CHUNK_BYTES: usize = 24 * 1024;
+pub(crate) const PARALLEL_MEMORY_FLOOR: usize = 32 * 1024 * 1024;
+const CHUNKS_PER_WORKER: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeStats {
     pub(crate) memory: MemoryBudgetSnapshot,
     pub(crate) active_worker_count: usize,
-}
-
-struct BatchLease {
-    batch: InputBatch,
-    _work_bytes: CapacityCredit,
-}
-
-struct WorkItem {
-    batch: Arc<BatchLease>,
-    start: usize,
-    end: usize,
-    in_flight: CapacityCredit,
-    queued_item: CapacityCredit,
 }
 
 pub(crate) fn run_captured_records(
@@ -170,528 +106,403 @@ pub(crate) fn run_captured_records(
     mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<RuntimeStats, RuntimeError> {
     validate_run_context(context)?;
-    let validated = validate_config(config)?;
-    let memory = MemoryBudget::new(config.memory_budget_bytes)?;
-    let work_item_gate = CapacityGate::new(config.work_queue_item_limit, "work queue item limit")?;
-    let work_byte_gate = CapacityGate::new(config.work_queue_byte_limit, "work queue byte limit")?;
-    let result_item_gate =
-        CapacityGate::new(config.result_queue_item_limit, "result queue item limit")?;
-    let result_byte_gate =
-        CapacityGate::new(config.result_queue_byte_limit, "result queue byte limit")?;
-    let in_flight_limit = config
-        .work_queue_item_limit
-        .saturating_mul(FRAGMENTS_PER_ITEM)
-        .max(FRAGMENTS_PER_ITEM);
-    let in_flight_gate = CapacityGate::new(in_flight_limit, "in-flight fragment limit")?;
-    let cancelled = Arc::new(AtomicBool::new(false));
-
-    let maximum_admissible_input = config
-        .memory_budget_bytes
-        .checked_sub(validated.progress_reserve_bytes)
+    let active_workers = active_workers(config)?;
+    let window = if active_workers == 1 {
+        0
+    } else {
+        active_workers
+            .checked_mul(CHUNKS_PER_WORKER)
+            .ok_or(RuntimeError::CounterOverflow("chunk window"))?
+    };
+    // Account for bounded scheduler storage as well as record allocations.
+    // Threads and their stacks are budgeted in production::runtime_config.
+    let progress = SCHEDULER_PROGRESS_RESERVE_BYTES
+        .checked_add(window.saturating_mul(size_of::<ChunkMessage>() + 4 * size_of::<usize>()))
+        .and_then(|n| n.checked_add(btree_bytes::<u64, ChunkResult>(window)))
+        .filter(|&bytes| bytes < config.memory_budget_bytes)
         .ok_or_else(|| {
             RuntimeError::Configuration(
-                "memory budget cannot preserve sink, input, and scheduler progress".to_owned(),
+                "memory budget cannot hold chunk scheduling state".to_owned(),
             )
         })?;
-
-    let workers = MappingWorkers {
-        context,
-        config,
-        progress_reserve_bytes: validated.progress_reserve_bytes,
-        memory: &memory,
-        discovery_admission: DiscoveryAdmission::new(),
-        result_byte_gate: &result_byte_gate,
-        result_item_gate: &result_item_gate,
-        cancelled: &cancelled,
-    };
-    if config.stages == RunStages::Serial {
-        map_input(
-            sources,
-            &workers,
-            maximum_admissible_input,
-            &cancelled,
-            |fragment, scratch| {
-                if let Some(mut mapped) = workers.map_record(fragment, scratch)? {
-                    mapped
-                        .record_memory
-                        .ensure(mapped.record.as_record().owned_heap_bytes())?;
-                    sink(mapped.record).map_err(RuntimeError::Sink)?;
-                }
-                Ok(())
-            },
-        )?;
-        let snapshot = memory.snapshot();
-        debug_assert_eq!(snapshot.current_bytes, 0);
-        return Ok(RuntimeStats {
-            memory: snapshot,
-            active_worker_count: 1,
-        });
-    }
-    let (work_tx, work_rx) = channel::bounded::<WorkItem>(config.work_queue_item_limit);
-    let (result_tx, result_rx) = channel::bounded::<RuntimeMessage>(config.result_queue_item_limit);
-
-    let mut delivery = OrderedDelivery::default();
-    let mut first_error: Option<RuntimeError> = None;
-
-    thread::scope(|scope| {
-        let producer_result_tx = result_tx.clone();
-        let producer_work_rx = work_rx.clone();
-        let workers = &workers;
-        let (input_memory, input_bytes, input_items, input_in_flight, input_cancelled) = (
-            &memory,
-            &work_byte_gate,
-            &work_item_gate,
-            &in_flight_gate,
-            &cancelled,
-        );
-        // Only the input producer owns the work sender. Its exit wakes every
-        // idle worker, including on a parse error or cancellation.
-        let producer_handle = thread::Builder::new()
-            .stack_size(THREAD_STACK_BYTES)
-            .spawn_scoped(scope, move || {
-                let errors = producer_result_tx;
-                if let Err(error) = producer_loop(
-                    sources,
-                    config,
-                    maximum_admissible_input,
-                    validated.progress_reserve_bytes,
-                    input_memory,
-                    input_bytes,
-                    input_items,
-                    input_in_flight,
-                    input_cancelled,
-                    work_tx,
-                    &producer_work_rx,
-                    &errors,
-                    workers,
-                ) {
-                    send_runtime_error(&errors, input_cancelled, error);
-                }
-            })
-            .map_err(|source| RuntimeError::ThreadSpawn {
-                role: "input producer",
-                source,
-            })?;
-
-        let separate_workers = validated.active_workers - 1;
-        let mut worker_handles = Vec::with_capacity(separate_workers);
-        for _ in 0..separate_workers {
-            let worker_rx = work_rx.clone();
-            let worker_result_tx = result_tx.clone();
-            let started = thread::Builder::new()
-                .stack_size(THREAD_STACK_BYTES)
-                .spawn_scoped(scope, || workers.run(worker_rx, worker_result_tx));
-            match started {
-                Ok(handle) => worker_handles.push(handle),
-                Err(source) => {
-                    cancelled.store(true, Ordering::Release);
-                    drop(result_rx);
-                    return Err(RuntimeError::ThreadSpawn {
-                        role: "mapping worker",
-                        source,
-                    });
-                }
-            }
-        }
-        drop(result_tx);
-
-        let mut handle = |message: RuntimeMessage| {
-            let outcome = match message {
-                RuntimeMessage::Error(error) => Err(error),
-                RuntimeMessage::Mapped(envelope) if first_error.is_none() => {
-                    delivery.accept(envelope, &mut sink)
-                }
-                RuntimeMessage::Mapped(_) => Ok(()),
-            };
-            if let Err(error) = outcome {
-                first_error.get_or_insert(error);
-                cancelled.store(true, Ordering::Release);
-            }
-        };
-        let mut scratch =
-            crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
-        let no_work = channel::never();
-        let no_results = channel::never();
-        let mut work = &work_rx;
-        let mut results = &result_rx;
-        let (mut work_open, mut results_open) = (true, true);
-        while work_open || results_open {
-            let item = channel::select_biased! {
-                recv(results) -> message => {
-                    match message {
-                        Ok(message) => handle(message),
-                        Err(_) => {
-                            results_open = false;
-                            results = &no_results;
-                        }
-                    }
-                    continue;
-                },
-                recv(work) -> item => {
-                    match item {
-                        Ok(item) => item,
-                        Err(_) => {
-                            work_open = false;
-                            work = &no_work;
-                            continue;
-                        }
-                    }
-                },
-            };
-            let WorkItem {
-                batch,
-                start,
-                end,
-                mut in_flight,
-                queued_item,
-            } = item;
-            drop(queued_item);
-            for index in start..end {
-                // Only the caller can publish results. Check for them between
-                // fragments, not just when an entire work group finishes.
-                while let Ok(message) = results.try_recv() {
-                    handle(message);
-                }
-                if cancelled.load(Ordering::Acquire) {
-                    break;
-                }
-                let credit = in_flight
-                    .split_off(1)
-                    .expect("each group owns its fragment credits");
-                match workers.map_envelope(
-                    batch.batch.fragment(index).unwrap(),
-                    credit,
-                    &mut scratch,
-                ) {
-                    Ok(Some((envelope, _))) => handle(RuntimeMessage::Mapped(Box::new(envelope))),
-                    Ok(None) => {}
-                    Err(error) => handle(RuntimeMessage::Error(error)),
-                }
-            }
-        }
-
-        if producer_handle.join().is_err() && first_error.is_none() {
-            first_error = Some(RuntimeError::ProducerPanic);
-            cancelled.store(true, Ordering::Release);
-        }
-        for handle in worker_handles {
-            if handle.join().is_err() && first_error.is_none() {
-                first_error = Some(RuntimeError::WorkerPanic);
-                cancelled.store(true, Ordering::Release);
-            }
-        }
-        Ok(())
-    })?;
-
-    if let Some(error) = first_error {
-        return Err(error);
-    }
-
-    let memory_snapshot = memory.snapshot();
-    debug_assert_eq!(memory_snapshot.current_bytes, 0);
-    Ok(RuntimeStats {
-        memory: memory_snapshot,
-        active_worker_count: validated.active_workers + 1,
-    })
-}
-
-// The serial configuration uses the same admitted batches and mapper.
-fn map_input(
-    sources: Vec<FastqInput>,
-    workers: &MappingWorkers<'_>,
-    maximum_admissible_input: usize,
-    cancelled: &Arc<AtomicBool>,
-    mut map: impl FnMut(
-        crate::input::FragmentView<'_>,
-        &mut crate::mapper::finalizer::FinalizerScratch,
-    ) -> Result<(), RuntimeError>,
-) -> Result<(), RuntimeError> {
-    let mut reader = InputReader::with_memory(
-        sources,
-        workers.config.input_batch_byte_target,
-        workers.memory.clone(),
-        workers.progress_reserve_bytes,
-        maximum_admissible_input,
-        cancelled.clone(),
-    )?;
-    while !cancelled.load(Ordering::Acquire) {
-        let Some(batch) = reader.next_batch()? else {
-            break;
-        };
-        // Drop scratch before admitting another batch on this thread.
-        let mut scratch =
-            crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
-        for fragment in batch.fragments() {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            map(fragment, &mut scratch)?;
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn producer_loop(
-    sources: Vec<FastqInput>,
-    config: RuntimeConfig,
-    maximum_admissible_input: usize,
-    progress_reserve_bytes: usize,
-    memory: &MemoryBudget,
-    work_byte_gate: &Arc<CapacityGate>,
-    work_item_gate: &Arc<CapacityGate>,
-    in_flight_gate: &Arc<CapacityGate>,
-    cancelled: &Arc<AtomicBool>,
-    work_tx: channel::Sender<WorkItem>,
-    work_rx: &channel::Receiver<WorkItem>,
-    result_tx: &channel::Sender<RuntimeMessage>,
-    workers: &MappingWorkers<'_>,
-) -> Result<(), RuntimeError> {
+    let memory = MemoryBudget::new(config.memory_budget_bytes)?;
+    let cancelled = Arc::new(AtomicBool::new(false));
     let mut reader = InputReader::with_memory(
         sources,
         config.input_batch_byte_target,
         memory.clone(),
-        progress_reserve_bytes,
-        maximum_admissible_input,
+        progress,
+        config.memory_budget_bytes - progress,
         cancelled.clone(),
     )?;
-    let mut scratch =
-        crate::mapper::finalizer::FinalizerScratch::in_dir(workers.context.scratch_dir);
-    while !cancelled.load(Ordering::Acquire) {
-        let Some(batch) = reader.next_batch()? else {
-            break;
-        };
-        let batch_bytes = batch.owned_bytes();
-        let Some(work_bytes) = work_byte_gate.acquire(batch_bytes, true, cancelled)? else {
-            break;
-        };
-        let batch_len = batch.len();
-        let batch = Arc::new(BatchLease {
-            batch,
-            _work_bytes: work_bytes,
-        });
-        for start in (0..batch_len).step_by(FRAGMENTS_PER_ITEM) {
-            let end = (start + FRAGMENTS_PER_ITEM).min(batch_len);
-            // At the existing in-flight limit, consume already-admitted work
-            // rather than leaving this thread idle. The caller drains results.
-            let in_flight = loop {
-                if cancelled.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if let Some(credit) = in_flight_gate.try_acquire(end - start)? {
-                    break credit;
-                }
-                if let Ok(item) = work_rx.try_recv() {
-                    workers.process_item(item, result_tx, &mut scratch)?;
-                } else if let Some(credit) =
-                    in_flight_gate.acquire(end - start, false, cancelled)?
-                {
-                    break credit;
-                } else {
-                    return Ok(());
-                }
-            };
-            let Some(queued_item) = work_item_gate.acquire(1, false, cancelled)? else {
-                return Ok(());
-            };
-            let item = WorkItem {
-                batch: batch.clone(),
-                start,
-                end,
-                in_flight,
-                queued_item,
-            };
-            if work_tx.send(item).is_err() {
-                return Ok(());
+    let workers = MappingWorkers {
+        context,
+        config,
+        progress_reserve_bytes: progress,
+        memory: &memory,
+        discovery_admission: DiscoveryAdmission::new(),
+        cancelled: &cancelled,
+    };
+    if active_workers == 1 {
+        loop {
+            let (batch, error, _) = reader.next_mapping_batch(BatchMode::Serial);
+            let mut scratch = FinalizerScratch::in_dir(context.scratch_dir);
+            map_chunk(&workers, &batch, &mut scratch, |mapped| {
+                deliver(mapped, &mut sink)
+            })?;
+            if let Some(error) = error {
+                return Err(error.into());
+            }
+            if batch.is_empty() {
+                break;
             }
         }
+    } else {
+        run_parallel(
+            ChunkReader {
+                reader,
+                next: 0,
+                done: false,
+                exclusive: false,
+                max_parallel_bases: parallel_discovery_limit(
+                    config,
+                    context.mode,
+                    active_workers,
+                    progress,
+                ),
+            },
+            &workers,
+            active_workers,
+            window,
+            &mut sink,
+        )?;
     }
-    drop(work_tx);
-    // EOF also frees the reader to help with the last batch.
-    while !cancelled.load(Ordering::Acquire) {
-        let Ok(item) = work_rx.recv() else {
-            break;
+    let memory = memory.snapshot();
+    debug_assert_eq!(memory.current_bytes, 0);
+    Ok(RuntimeStats {
+        memory,
+        active_worker_count: active_workers,
+    })
+}
+
+fn parallel_discovery_limit(
+    config: RuntimeConfig,
+    mode: AnalysisMode,
+    workers: usize,
+    progress_bytes: usize,
+) -> usize {
+    // Allow independent discovery on all mapping threads without planning
+    // away the space needed for placement or live results. Rare fragments
+    // above this estimate take the same drained slot as an oversized input.
+    let share = (config.memory_budget_bytes - progress_bytes) / 2 / workers;
+    let mut fit = 0;
+    let mut over = config.input_batch_byte_target / 2 + 1;
+    while over - fit > 1 {
+        let bases = fit + (over - fit) / 2;
+        if crate::mapper::discovery::discovery_bound(bases, mode, config.search_policy.max_mate_gap)
+            <= share
+        {
+            fit = bases;
+        } else {
+            over = bases;
+        }
+    }
+    fit
+}
+
+fn map_chunk(
+    workers: &MappingWorkers<'_>,
+    batch: &InputBatch,
+    scratch: &mut FinalizerScratch<'_>,
+    mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    for fragment in batch.fragments() {
+        if workers.cancelled.load(Ordering::Acquire) {
+            return Err(RuntimeError::Cancelled);
+        }
+        let Some(mut mapped) = workers.map_record(fragment, scratch)? else {
+            return Err(RuntimeError::Cancelled);
         };
-        workers.process_item(item, result_tx, &mut scratch)?;
+        mapped
+            .record_memory
+            .ensure(mapped.record.as_record().owned_heap_bytes())?;
+        emit(mapped)?;
     }
     Ok(())
 }
 
-struct ResultEnvelope {
-    record: CapturedFragmentRecord,
-    _record_memory: MemoryAccount,
-    _in_flight: CapacityCredit,
-    queued_bytes: Option<CapacityCredit>,
-    queued_item: Option<CapacityCredit>,
+fn deliver(
+    mapped: MappedFragmentWork,
+    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+) -> Result<(), RuntimeError> {
+    // Hold the record credit until the consumer has finished with it.
+    let MappedFragmentWork {
+        record,
+        record_memory: _credit,
+    } = mapped;
+    sink(record).map_err(RuntimeError::Sink)
 }
 
-enum RuntimeMessage {
-    Mapped(Box<ResultEnvelope>),
-    Error(RuntimeError),
-}
-
-#[derive(Default)]
-struct OrderedDelivery {
-    reorder: BTreeMap<u64, Box<ResultEnvelope>>,
-    next_ordinal: u64,
-}
-
-impl OrderedDelivery {
-    fn accept(
-        &mut self,
-        mut envelope: Box<ResultEnvelope>,
-        sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
-    ) -> Result<(), RuntimeError> {
-        // Channel credit ends at receipt. Keep the fragment's memory and
-        // in-flight credit until delivery, including during reordering.
-        drop(envelope.queued_item.take());
-        drop(envelope.queued_bytes.take());
-        let ordinal = envelope.record.as_record().ordinal;
-        if ordinal != self.next_ordinal {
-            self.reorder.insert(ordinal, envelope);
-            return Ok(());
-        }
-        loop {
-            sink(envelope.record).map_err(RuntimeError::Sink)?;
-            self.next_ordinal += 1;
-            let Some(next) = self.reorder.remove(&self.next_ordinal) else {
-                return Ok(());
-            };
-            envelope = next;
-        }
-    }
-}
-
-fn send_runtime_error<E>(
-    result_tx: &channel::Sender<RuntimeMessage>,
-    cancelled: &AtomicBool,
-    error: E,
-) where
-    E: Into<RuntimeError>,
-{
-    cancelled.store(true, Ordering::Release);
-    let _ = result_tx.send(RuntimeMessage::Error(error.into()));
-}
-
-const CANCEL_POLL: Duration = Duration::from_millis(10);
-
-struct CapacityGate {
-    limit: usize,
-    current: Mutex<usize>,
+/// The reader assigns consecutive chunk numbers. An issued chunk occupies its
+/// slot until its last record has been delivered, not merely until it is mapped.
+struct ChunkWindow {
+    limit: u64,
+    delivered: Mutex<u64>,
     changed: Condvar,
 }
 
-impl CapacityGate {
-    fn new(limit: usize, label: &'static str) -> Result<Arc<Self>, RuntimeError> {
-        if limit == 0 {
-            return Err(RuntimeError::Configuration(format!(
-                "{label} must be greater than zero"
-            )));
-        }
-        Ok(Arc::new(Self {
-            limit,
-            current: Mutex::new(0),
+impl ChunkWindow {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit as u64,
+            delivered: Mutex::new(0),
             changed: Condvar::new(),
-        }))
+        }
     }
 
-    fn acquire(
-        self: &Arc<Self>,
-        units: usize,
-        allow_single_oversize: bool,
-        cancelled: &AtomicBool,
-    ) -> Result<Option<CapacityCredit>, RuntimeError> {
-        if units == 0 {
-            return Ok(Some(CapacityCredit {
-                gate: self.clone(),
-                units: 0,
-            }));
-        }
-        if units > self.limit && !allow_single_oversize {
-            return Ok(None);
-        }
-        let mut state = self.current.lock().expect("capacity gate mutex poisoned");
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(None);
+    fn wait(&self, issued: u64, drain: bool, cancelled: &AtomicBool) -> bool {
+        let mut head = self.delivered.lock().expect("chunk window poisoned");
+        let allowance = if drain { 1 } else { self.limit };
+        while !cancelled.load(Ordering::Acquire) {
+            if issued - *head < allowance {
+                return true;
             }
-            if Self::admissible(*state, self.limit, units, allow_single_oversize) {
-                return Self::take(self, state, units).map(Some);
-            }
-            let (next, _) = self
-                .changed
-                .wait_timeout(state, CANCEL_POLL)
-                .expect("capacity gate mutex poisoned");
-            state = next;
+            head = self.changed.wait(head).expect("chunk window poisoned");
         }
+        false
     }
 
-    fn try_acquire(self: &Arc<Self>, units: usize) -> Result<Option<CapacityCredit>, RuntimeError> {
-        let state = self.current.lock().expect("capacity gate mutex poisoned");
-        if Self::admissible(*state, self.limit, units, false) {
-            return Self::take(self, state, units).map(Some);
-        }
-        Ok(None)
+    fn delivered(&self, count: u64) {
+        *self.delivered.lock().expect("chunk window poisoned") = count;
+        self.changed.notify_all();
     }
 
-    fn admissible(current: usize, limit: usize, units: usize, allow_single_oversize: bool) -> bool {
-        if units > limit {
-            allow_single_oversize && current == 0
-        } else {
-            current
-                .checked_add(units)
-                .is_some_and(|value| value <= limit)
-        }
-    }
-
-    fn take(
-        this: &Arc<Self>,
-        mut state: std::sync::MutexGuard<'_, usize>,
-        units: usize,
-    ) -> Result<CapacityCredit, RuntimeError> {
-        *state = state
-            .checked_add(units)
-            .ok_or(RuntimeError::CounterOverflow("queue capacity"))?;
-        Ok(CapacityCredit {
-            gate: this.clone(),
-            units,
-        })
-    }
-
-    fn release(&self, units: usize) {
-        if units == 0 {
-            return;
-        }
-        let mut state = self.current.lock().expect("capacity gate mutex poisoned");
-        debug_assert!(*state >= units);
-        *state -= units;
+    fn stop(&self, cancelled: &AtomicBool) {
+        let _head = self
+            .delivered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cancelled.store(true, Ordering::Release);
         self.changed.notify_all();
     }
 }
 
-struct CapacityCredit {
-    gate: Arc<CapacityGate>,
-    units: usize,
+struct ChunkReader {
+    reader: InputReader,
+    next: u64,
+    done: bool,
+    exclusive: bool,
+    max_parallel_bases: usize,
 }
 
-impl CapacityCredit {
-    fn split_off(&mut self, units: usize) -> Option<Self> {
-        if units > self.units {
+impl ChunkReader {
+    fn next(
+        &mut self,
+        window: &ChunkWindow,
+        cancelled: &AtomicBool,
+    ) -> Option<(u64, InputBatch, Option<InputError>)> {
+        if self.done || !window.wait(self.next, self.exclusive, cancelled) {
             return None;
         }
-        self.units -= units;
-        Some(Self {
-            gate: self.gate.clone(),
-            units,
-        })
+        self.exclusive = false;
+        let (mut batch, mut error, deferred) =
+            self.reader.next_mapping_batch(BatchMode::ReadAhead {
+                max_bases: self.max_parallel_bases,
+            });
+        if deferred {
+            // The parser still owns the next complete fragment. An oversized
+            // fragment, or a first fragment that could not be admitted, gets
+            // the same working budget as a serial chunk, without reading again.
+            if !window.wait(self.next, true, cancelled) {
+                return None;
+            }
+            (batch, error, _) = self.reader.next_mapping_batch(BatchMode::OneFragment);
+            self.exclusive = true;
+        }
+        self.done = batch.is_empty() || error.is_some();
+        if batch.is_empty() && error.is_none() {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        Some((index, batch, error))
     }
 }
 
-impl Drop for CapacityCredit {
-    fn drop(&mut self) {
-        self.gate.release(self.units);
+struct ChunkResult {
+    records: Vec<MappedFragmentWork>,
+    error: Option<RuntimeError>,
+    _storage: MemoryAccount,
+}
+
+impl ChunkResult {
+    fn new(workers: &MappingWorkers<'_>) -> Self {
+        Self {
+            records: Vec::new(),
+            error: None,
+            _storage: MemoryAccount::new(workers.memory, workers.progress_reserve_bytes),
+        }
+    }
+
+    fn push(&mut self, record: MappedFragmentWork) -> Result<(), RuntimeError> {
+        if self.records.len() == self.records.capacity() {
+            let next = self.records.capacity().max(1).saturating_mul(2);
+            self._storage
+                .ensure(next.saturating_mul(size_of::<MappedFragmentWork>()))?;
+            self.records
+                .try_reserve_exact(next - self.records.len())
+                .map_err(|error| {
+                    RuntimeError::Mapper(format!("cannot allocate mapping chunk: {error}"))
+                })?;
+        }
+        self.records.push(record);
+        Ok(())
+    }
+
+    fn deliver(
+        self,
+        sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+    ) -> Result<(), RuntimeError> {
+        for record in self.records {
+            deliver(record, sink)?;
+        }
+        self.error.map_or(Ok(()), Err)
     }
 }
+
+enum ChunkMessage {
+    Mapped(u64, ChunkResult),
+    Panic,
+}
+
+fn map_chunks(
+    reader: &Mutex<ChunkReader>,
+    workers: &MappingWorkers<'_>,
+    window: &ChunkWindow,
+    results: &channel::Sender<ChunkMessage>,
+) {
+    loop {
+        let next = reader
+            .lock()
+            .expect("chunk reader mutex poisoned")
+            .next(window, workers.cancelled);
+        let Some((index, batch, parse_error)) = next else {
+            break;
+        };
+        let mut result = ChunkResult::new(workers);
+        {
+            // A worker waiting to read its next chunk must not keep mapper
+            // scratch live. In particular, draining to process a jumbo chunk
+            // exclusively must free more than just the input and output rows.
+            let mut scratch = FinalizerScratch::in_dir(workers.context.scratch_dir);
+            result.error = map_chunk(workers, &batch, &mut scratch, |record| result.push(record))
+                .err()
+                .or_else(|| parse_error.map(RuntimeError::from));
+        }
+        drop(batch);
+        let terminal = result.error.is_some();
+        if results.send(ChunkMessage::Mapped(index, result)).is_err() || terminal {
+            break;
+        }
+    }
+}
+
+struct StopWorkers<'a, 'ctx> {
+    window: &'a ChunkWindow,
+    workers: &'a MappingWorkers<'ctx>,
+}
+
+impl Drop for StopWorkers<'_, '_> {
+    fn drop(&mut self) {
+        self.window.stop(self.workers.cancelled);
+        self.workers.discovery_admission.wake_waiters();
+    }
+}
+
+fn run_parallel(
+    reader: ChunkReader,
+    workers: &MappingWorkers<'_>,
+    worker_count: usize,
+    window: usize,
+    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+) -> Result<(), RuntimeError> {
+    let reader = Mutex::new(reader);
+    let window = ChunkWindow::new(window);
+    // At most one message per numbered chunk (plus one panic per worker).
+    // The window's head advances only once its chunk has been delivered.
+    let (result_tx, result_rx) = channel::unbounded();
+    thread::scope(|scope| {
+        // A consumer can unwind as well as return an error. Wake both sets
+        // of waiters before the scope tries to join the workers.
+        let _stop = StopWorkers {
+            window: &window,
+            workers,
+        };
+        // Do not allow any worker to open an input until all have started.
+        let start = reader.lock().expect("chunk reader mutex poisoned");
+        for _ in 0..worker_count {
+            let (sender, reader, window) = (result_tx.clone(), &reader, &window);
+            if let Err(source) = thread::Builder::new()
+                .stack_size(THREAD_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        map_chunks(reader, workers, window, &sender)
+                    }))
+                    .is_err()
+                    {
+                        let _ = sender.send(ChunkMessage::Panic);
+                    }
+                })
+            {
+                // Mark stop before releasing the startup reader guard. A
+                // sibling must not enter a blocking open after a spawn error.
+                drop(_stop);
+                return Err(RuntimeError::ThreadSpawn {
+                    role: "mapping worker",
+                    source,
+                });
+            }
+        }
+        drop(start);
+        drop(result_tx);
+        let result = receive_chunks(&result_rx, &window, sink);
+        drop(result_rx);
+        result
+    })
+}
+
+fn receive_chunks(
+    results: &channel::Receiver<ChunkMessage>,
+    window: &ChunkWindow,
+    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+) -> Result<(), RuntimeError> {
+    let mut pending = BTreeMap::new();
+    let mut next = 0;
+    while let Ok(message) = results.recv() {
+        let ChunkMessage::Mapped(index, mut chunk) = message else {
+            return Err(RuntimeError::WorkerPanic);
+        };
+        if index != next {
+            pending.insert(index, chunk);
+            continue;
+        }
+        loop {
+            chunk.deliver(sink)?;
+            next += 1;
+            window.delivered(next);
+            let Some(waiting) = pending.remove(&next) else {
+                break;
+            };
+            chunk = waiting;
+        }
+    }
+    if pending.is_empty() {
+        Ok(())
+    } else {
+        Err(RuntimeError::WorkerPanic)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum RuntimeError {
     Configuration(String),
@@ -720,7 +531,6 @@ pub(crate) enum RuntimeError {
         source: std::io::Error,
     },
     WorkerPanic,
-    ProducerPanic,
     Cancelled,
 }
 
@@ -759,7 +569,6 @@ impl fmt::Display for RuntimeError {
             Self::CounterOverflow(name) => write!(f, "runtime {name} overflow"),
             Self::ThreadSpawn { role, source } => write!(f, "could not start {role} thread: {source}"),
             Self::WorkerPanic => write!(f, "mapping worker panicked"),
-            Self::ProducerPanic => write!(f, "input producer panicked"),
             Self::Cancelled => write!(f, "runtime operation cancelled"),
         }
     }
@@ -850,14 +659,9 @@ mod tests {
 
     pub(super) fn config(memory_budget_bytes: usize) -> RuntimeConfig {
         RuntimeConfig {
-            stages: super::RunStages::Pipelined,
             worker_count: 1,
             input_batch_byte_target: 128,
             memory_budget_bytes,
-            work_queue_item_limit: 1,
-            work_queue_byte_limit: 64 * 1024,
-            result_queue_item_limit: 1,
-            result_queue_byte_limit: 128 * 1024,
 
             score_policy: WholeFragmentScorePolicy {
                 substitution_cost: 4 * (1_u64 << 32),
@@ -1042,8 +846,6 @@ mod tests {
         let mut large_config = config(16 * 1024 * 1024);
         large_config.worker_count = 2;
         large_config.input_batch_byte_target = 256;
-        large_config.work_queue_item_limit = 4;
-        large_config.result_queue_item_limit = 4;
         let large_stats = run_captured_records(vec![source()], context, large_config, |record| {
             large.push(record.into_record());
             Ok::<(), String>(())
@@ -1269,13 +1071,9 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        for (stages, worker_count) in [
-            (super::RunStages::Serial, 1),
-            (super::RunStages::Pipelined, 1),
-            (super::RunStages::Pipelined, 4),
-        ] {
-            let mut runtime = config(16 << 20);
-            runtime.stages = stages;
+        for worker_count in [1, 4] {
+            let mut runtime = config(64 << 20);
+            runtime.input_batch_byte_target = 1;
             runtime.worker_count = worker_count;
             let source = FastqInput::single(reads.clone());
             let mut emitted = 0;
@@ -1293,7 +1091,50 @@ mod tests {
     }
 
     #[test]
-    fn a_late_fastq_error_stops_each_stage_layout() {
+    fn sink_panic_wakes_a_full_window() {
+        if super::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        let window = super::ChunkWindow::new(1);
+        let stop = super::AtomicBool::new(false);
+        let memory = super::MemoryBudget::new(64 << 20).unwrap();
+        let pairs = Pairs::new(b"CCAACACCAACCCC");
+        let workers = super::MappingWorkers {
+            context: MapperRunContext {
+                scratch_dir: pairs.dir.path(),
+                interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+                mode: AnalysisMode::Dna,
+                reference: &pairs.reference,
+                index: std::slice::from_ref(&pairs.index),
+            },
+            config: config(64 << 20),
+            progress_reserve_bytes: 0,
+            memory: &memory,
+            discovery_admission: super::DiscoveryAdmission::new(),
+            cancelled: &stop,
+        };
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::thread::scope(|scope| {
+                let _stop = super::StopWorkers {
+                    window: &window,
+                    workers: &workers,
+                };
+                let (entered, ready) = super::channel::bounded(0);
+                let (waiting_window, stopped) = (&window, &stop);
+                scope.spawn(move || {
+                    entered.send(()).unwrap();
+                    assert!(!waiting_window.wait(1, false, stopped));
+                });
+                ready.recv().unwrap();
+                panic!("sink panic");
+            });
+        }));
+        assert!(panic.is_err());
+        assert!(stop.load(super::Ordering::Acquire));
+    }
+
+    #[test]
+    fn parse_failure_is_ordered_after_the_valid_prefix_and_earlier_sink_failure() {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
@@ -1313,22 +1154,32 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        for (stages, worker_count) in [
-            (super::RunStages::Serial, 1),
-            (super::RunStages::Pipelined, 1),
-            (super::RunStages::Pipelined, 4),
-        ] {
-            let mut runtime = config(4 << 20);
-            runtime.stages = stages;
-            runtime.input_batch_byte_target = 1;
+        for worker_count in [1, 4] {
+            let mut runtime = config(64 << 20);
+            // Multiple chunks, with valid records in the malformed chunk too.
+            runtime.input_batch_byte_target = 272;
             runtime.worker_count = worker_count;
-            let source = FastqInput::single(reads.clone());
-            let error =
-                run_captured_records(vec![source], context, runtime, |_| Ok(())).unwrap_err();
+            let source = || FastqInput::single(reads.clone());
+            let mut ordinals = Vec::new();
+            let error = run_captured_records(vec![source()], context, runtime, |record| {
+                ordinals.push(record.as_record().ordinal);
+                Ok(())
+            })
+            .unwrap_err();
             assert!(
                 matches!(error, RuntimeError::Input(_)),
-                "{stages:?}: {error}"
+                "{worker_count}: {error}"
             );
+            assert_eq!(ordinals, (0..16).collect::<Vec<_>>());
+            let error = run_captured_records(vec![source()], context, runtime, |record| {
+                if record.as_record().ordinal == 3 {
+                    Err("sink failed earlier".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(matches!(error, RuntimeError::Sink(_)));
         }
     }
 
@@ -1352,8 +1203,7 @@ mod tests {
         let r2 = dir.path().join("r2.fq");
         let mut first = String::new();
         let mut second = String::new();
-        // Put repeat-heavy work first and cheap records behind it. With a one-item
-        // result queue this exercises ordered progress when later fragments finish first.
+        // Put repeat-heavy work first and cheap records behind it, across chunks.
         for (ordinal, sequence) in [
             "ACGTAC",
             "NNNNNN",
@@ -1420,17 +1270,16 @@ mod tests {
                 index: &indexes,
             };
             let mut expected = None;
-            for (stages, memory, workers, batch) in [
-                (super::RunStages::Serial, 4 << 20, 1, 1),
-                (super::RunStages::Pipelined, 4 << 20, 1, 1),
-                (super::RunStages::Pipelined, 4 << 20, 1, 4096),
-                (super::RunStages::Pipelined, 32 << 20, 2, 4096),
-                (super::RunStages::Pipelined, 32 << 20, 4, 4096),
+            for (memory, workers, batch) in [
+                (4 << 20, 1, 1),
+                (4 << 20, 8, 4096),
+                (32 << 20, 2, 128),
+                (32 << 20, 8, 128),
             ] {
                 let mut runtime = config(memory);
-                runtime.stages = stages;
+
                 runtime.worker_count = workers;
-                runtime.result_queue_byte_limit = 256 * 1024;
+
                 runtime.input_batch_byte_target = batch;
                 let source = if paired {
                     FastqInput::paired(r1.clone(), r2.clone())
@@ -1488,60 +1337,96 @@ mod tests {
     }
 
     #[test]
-    fn delayed_heads_drain_in_order_and_release_credits_after_the_sink() {
+    fn delayed_head_holds_the_window_until_ordered_delivery() {
         let (template, _) = Pairs::new(b"CCAACACCAACCCC")
             .run(b"AACACC", b"GGTGTT", 16 << 20)
             .unwrap();
-        let memory = super::MemoryBudget::new(3).unwrap();
-        let in_flight = super::CapacityGate::new(3, "in flight").unwrap();
-        let queue = super::CapacityGate::new(1, "queued").unwrap();
-        let mut delivery = super::OrderedDelivery::default();
-        let mut emitted = 0;
-        // Reuse the same three credits over successive admission windows.
-        for start in (0..24).step_by(3) {
-            for ordinal in [start + 2, start + 1, start] {
-                let mut record = template.clone();
-                record.ordinal = ordinal;
-                let mut account = super::MemoryAccount::new(&memory, 0);
-                account.ensure(1).unwrap();
-                let envelope = super::ResultEnvelope {
-                    record: crate::fragment_record::CapturedFragmentRecord::from_mapper(record),
-                    _record_memory: account,
-                    _in_flight: in_flight.try_acquire(1).unwrap().unwrap(),
-                    queued_bytes: Some(queue.try_acquire(1).unwrap().unwrap()),
-                    queued_item: None,
-                };
-                delivery
-                    .accept(Box::new(envelope), &mut |record| {
-                        assert_eq!(record.as_record().ordinal, emitted);
-                        assert_eq!(
-                            memory.snapshot().current_bytes,
-                            (start + 3 - emitted) as usize
-                        );
-                        assert_eq!(
-                            *in_flight.current.lock().unwrap(),
-                            memory.snapshot().current_bytes
-                        );
-                        emitted += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                assert!(queue.try_acquire(1).unwrap().is_some());
-                assert_eq!(emitted, if ordinal == start { start + 3 } else { start });
-            }
-            assert_eq!(memory.snapshot().current_bytes, 0);
-            assert!(in_flight.try_acquire(3).unwrap().is_some());
+        let memory = super::MemoryBudget::new(4).unwrap();
+        let window = super::ChunkWindow::new(4);
+        let (result_tx, result_rx) = super::channel::unbounded();
+        // The head cannot finish until all three later results are waiting.
+        for ordinal in [3, 1, 2, 0] {
+            let mut record = template.clone();
+            record.ordinal = ordinal;
+            let mut credit = super::MemoryAccount::new(&memory, 0);
+            credit.ensure(1).unwrap();
+            result_tx
+                .send(super::ChunkMessage::Mapped(
+                    ordinal,
+                    super::ChunkResult {
+                        records: vec![super::MappedFragmentWork {
+                            record: crate::fragment_record::CapturedFragmentRecord::from_mapper(
+                                record,
+                            ),
+                            record_memory: credit,
+                        }],
+                        error: None,
+                        _storage: super::MemoryAccount::new(&memory, 0),
+                    },
+                ))
+                .ok()
+                .unwrap();
+        }
+        drop(result_tx);
+        let mut observed = Vec::new();
+        super::receive_chunks(&result_rx, &window, &mut |record| {
+            assert_eq!(*window.delivered.lock().unwrap(), observed.len() as u64);
+            assert_eq!(memory.snapshot().current_bytes, 4 - observed.len());
+            observed.push(record.as_record().ordinal);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(observed, [0, 1, 2, 3]);
+        assert_eq!(*window.delivered.lock().unwrap(), 4);
+        assert_eq!(memory.snapshot().current_bytes, 0);
+    }
+
+    #[test]
+    fn expensive_discovery_is_isolated_below_the_input_chunk_size() {
+        let mut runtime = config(35 << 20);
+        runtime.input_batch_byte_target = super::CHUNK_BYTES;
+        let expensive_bases = 4000;
+        let limit = super::parallel_discovery_limit(runtime, AnalysisMode::Dna, 5, 256 << 10);
+        assert!(
+            limit >= 2 * 151,
+            "ordinary pairs should use read-ahead: {limit}"
+        );
+        assert!(
+            limit < expensive_bases && expensive_bases * 2 + 128 < runtime.input_batch_byte_target,
+            "discovery, not the input chunk size, should cause isolation: {limit}"
+        );
+
+        runtime.memory_budget_bytes = 128 << 20;
+        for mode in [
+            AnalysisMode::Meth,
+            AnalysisMode::MethDirectional,
+            AnalysisMode::MethPbat,
+        ] {
+            let limit = super::parallel_discovery_limit(runtime, mode, 8, 256 << 10);
+            assert!(
+                limit >= 2 * 151,
+                "ordinary {mode:?} pairs should use read-ahead: {limit}"
+            );
         }
     }
 
     #[test]
-    fn records_larger_than_the_result_queue_are_delivered_in_order() {
+    fn a_fragment_larger_than_the_chunk_target_is_not_split() {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
         let reads = dir.path().join("reads.fq");
         fs::write(&fasta, b">chr1\nC\n").unwrap();
-        fs::write(&reads, b"@fragment\nC\n+\nI\n".repeat(64)).unwrap();
+        let bases = super::CHUNK_BYTES;
+        fs::write(
+            &reads,
+            format!(
+                "@start\nN\n+\nI\n@large\n{}\n+\n{}\n@end\nN\n+\nI\n",
+                "N".repeat(bases),
+                "I".repeat(bases)
+            ),
+        )
+        .unwrap();
         prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let index =
@@ -1553,40 +1438,26 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        for (stages, workers) in [
-            (super::RunStages::Pipelined, 1),
-            (super::RunStages::Pipelined, 4),
-            (super::RunStages::Serial, 1),
-        ] {
-            let mut runtime = config(16 * 1024 * 1024);
-            runtime.stages = stages;
-            runtime.worker_count = workers;
-            runtime.result_queue_byte_limit = 64;
-            let mut emitted = 0;
-            let outcome = run_captured_records(
-                vec![FastqInput::single(reads.clone())],
+        for worker_count in [1, 4] {
+            let mut runtime = config(64 << 20);
+            runtime.worker_count = worker_count;
+            runtime.input_batch_byte_target = super::CHUNK_BYTES;
+            let mut observed = Vec::new();
+            let stats = run_captured_records(
+                vec![FastqInput::single(&reads)],
                 context,
                 runtime,
                 |record| {
-                    assert_eq!(record.as_record().ordinal, emitted);
-                    emitted += 1;
-                    Ok::<(), String>(())
+                    observed.push((
+                        record.as_record().ordinal,
+                        record.as_record().r1.sequence.len(),
+                    ));
+                    Ok(())
                 },
-            );
-            assert_eq!(outcome.unwrap().memory.current_bytes, 0);
-            assert_eq!(emitted, 64);
+            )
+            .unwrap();
+            assert_eq!(stats.memory.current_bytes, 0);
+            assert_eq!(observed, [(0, 1), (1, bases), (2, 1)]);
         }
-    }
-
-    #[test]
-    fn an_oversize_result_exclusively_occupies_the_queue_byte_budget() {
-        use std::sync::atomic::AtomicBool;
-
-        let gate = super::CapacityGate::new(64, "result queue byte limit").unwrap();
-        let cancelled = AtomicBool::new(false);
-        let oversize = gate.acquire(65, true, &cancelled).unwrap().unwrap();
-        assert!(gate.try_acquire(1).unwrap().is_none());
-        drop(oversize);
-        assert!(gate.try_acquire(64).unwrap().is_some());
     }
 }
