@@ -28,13 +28,6 @@ impl ReadRole {
             Self::R2 => 1,
         }
     }
-
-    pub const fn other(self) -> Self {
-        match self {
-            Self::R1 => Self::R2,
-            Self::R2 => Self::R1,
-        }
-    }
 }
 
 impl fmt::Display for ReadRole {
@@ -887,11 +880,14 @@ mod tests {
         let mut limited = reader(r1_record.len() + remaining);
         assert!(limited.next_batch().unwrap().is_some());
         let error = limited.next_batch().unwrap_err().to_string();
-        assert!(
-            error.contains(&format!("{}, record 2:", r2.display())),
-            "{error}"
+        assert_eq!(
+            error,
+            format!(
+                "{}, record 2: fragment exceeds the {}-byte FASTQ limit; check for missing line breaks",
+                r2.display(),
+                r1_record.len() + remaining
+            )
         );
-        assert!(error.contains("increase --mem"), "{error}");
     }
 
     #[test]

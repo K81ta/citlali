@@ -13,7 +13,7 @@ pub(super) struct SourceReader {
     scratch: Vec<u8>,
     r1: RecordLines,
     r2: Option<RecordLines>,
-    limit: FragmentLimit,
+    limit: usize,
 }
 
 impl SourceReader {
@@ -62,10 +62,7 @@ impl SourceReader {
                 .map(|(p, s)| FastqReader::new(p, s, ReadRole::R2))
                 .transpose()?,
             paired,
-            limit: FragmentLimit {
-                bytes: ceiling.min(budget),
-                memory_bound: budget < ceiling,
-            },
+            limit: ceiling.min(budget),
             pairs_read: 0,
             scratch: Vec::new(),
             r1: RecordLines::default(),
@@ -160,12 +157,6 @@ impl RecordLines {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FragmentLimit {
-    bytes: usize,
-    memory_bound: bool,
-}
-
 struct FastqReader {
     path: PathBuf,
     reader: Box<dyn BufRead>,
@@ -189,7 +180,7 @@ impl FastqReader {
     fn read_record(
         &mut self,
         bytes: &mut Vec<u8>,
-        limit: FragmentLimit,
+        limit: usize,
     ) -> Result<Option<RecordLines>, InputError> {
         let record = self.records_read + 1;
         let invalid = |message: String| InputError::InvalidFastq {
@@ -203,12 +194,12 @@ impl FastqReader {
             let n = self
                 .reader
                 .by_ref()
-                .take((limit.bytes - bytes.len()) as u64)
+                .take((limit - bytes.len()) as u64)
                 .read_until(b'\n', bytes)
                 .map_err(|e| invalid(e.to_string()))?;
             // At an exact boundary distinguish a complete line or EOF from a
             // line that continues. Do not grow the scratch just to read a sentinel.
-            if bytes.len() == limit.bytes
+            if bytes.len() == limit
                 && (n == 0 || bytes.last() != Some(&b'\n'))
                 && !self
                     .reader
@@ -216,14 +207,8 @@ impl FastqReader {
                     .map_err(|e| invalid(e.to_string()))?
                     .is_empty()
             {
-                let advice = if limit.memory_bound {
-                    "increase --mem"
-                } else {
-                    "check for missing line breaks; --mem cannot raise this format-reader limit"
-                };
                 return Err(invalid(format!(
-                    "fragment exceeds the {}-byte FASTQ limit; {advice}",
-                    limit.bytes
+                    "fragment exceeds the {limit}-byte FASTQ limit; check for missing line breaks"
                 )));
             }
             if n == 0 {

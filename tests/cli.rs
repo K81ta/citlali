@@ -904,6 +904,87 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
 }
 
 #[test]
+fn an_adapter_only_r2_counts_the_mapped_end_like_an_empty_r2() {
+    use citlali::fragment_record::{artifact::ArtifactReader, FragmentRelation};
+    use citlali::runtime::memory::MemoryBudget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference(dir.path());
+    let r1 = dir.path().join("r1.fq");
+    let r2 = dir.path().join("r2.fq");
+    let left: Vec<_> = PAIRED_REFERENCE[..43]
+        .iter()
+        .map(|&base| if base == b'C' { b'T' } else { base })
+        .collect();
+    const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
+    let reference_data = CanonicalReference::open(&reference).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+
+    for (name, right) in [("empty", b"".as_slice()), ("adapter", ADAPTER.as_bytes())] {
+        write_pair([&r1, &r2], [&left, right]);
+        let out = dir.path().join(name);
+        cli::assert_success(&run_read(
+            "meth",
+            &reference,
+            [&r1, &r2],
+            &out,
+            &[
+                "-d",
+                "directional",
+                "--adapter1",
+                "none",
+                "--adapter2",
+                ADAPTER,
+            ],
+        ));
+        let archive = out.join("mapping.citlali-fragments");
+        let mut reader = ArtifactReader::open(&archive, &reference_data, &memory).unwrap();
+        let record = reader.next_record().unwrap().unwrap();
+        assert_eq!(
+            record.representative.as_ref().unwrap().relation,
+            FragmentRelation::SingleEnd
+        );
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        assert!(bam.records().map(Result::unwrap).any(|read| {
+            read.flags().is_first_segment()
+                && !read.flags().is_unmapped()
+                && read.mapping_quality().is_some_and(|q| q.get() >= 20)
+        }));
+        let mate = record.r2.as_ref().unwrap();
+        assert_eq!(mate.sequence, right);
+        assert!(mate.template_intervals.is_empty());
+
+        let replay = dir.path().join(format!("replay-{name}"));
+        cli::assert_success(&export(&reference, &archive, &replay, &["-e", "coverage"]));
+        assert_same_file("methylation.cov.gz", &out, &replay);
+    }
+
+    let mut observed = String::new();
+    use std::io::Read as _;
+    flate2::read::MultiGzDecoder::new(
+        fs::File::open(dir.path().join("empty/methylation.cov.gz")).unwrap(),
+    )
+    .read_to_string(&mut observed)
+    .unwrap();
+    assert_eq!(
+        observed,
+        concat!(
+            "chr1\t21\t21\t0.000000\t0\t1\n",
+            "chr1\t31\t31\t0.000000\t0\t1\n",
+            "chr1\t38\t38\t0.000000\t0\t1\n",
+        )
+    );
+    assert_same_file(
+        "methylation.cov.gz",
+        &dir.path().join("empty"),
+        &dir.path().join("adapter"),
+    );
+}
+
+#[test]
 fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
     use noodles_csi::binning_index::ReferenceSequence as _;
     use noodles_csi::BinningIndex as _;
