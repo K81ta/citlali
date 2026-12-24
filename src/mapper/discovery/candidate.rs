@@ -377,13 +377,41 @@ fn outer(seed: &CandidateWindow, query: &SearchRoute) -> i128 {
     }
 }
 
-// Field order is the deterministic scan order. A seed index resolves exact ties.
+/// The outer end of a mate by contig, orientation, space, position, strand and
+/// seed, in one integer that sorts without branches. A seed index resolves exact ties.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PairEnd {
-    group: (u64, crate::mapper::model::GenomicOrientation, SearchSpace),
-    outer: i128,
-    reverse: bool,
-    seed: usize,
+struct PairEnd(u128);
+
+impl PairEnd {
+    /// Positions fit these bits once moved by half their range, even those of a
+    /// read that begins before its contig.
+    const POSITION_BITS: u32 = 48;
+
+    fn new(seed: usize, contig: u64, query: &SearchRoute, outer: i128) -> Self {
+        let position = (outer + (1 << (Self::POSITION_BITS - 1))) as u128;
+        debug_assert!(position >> Self::POSITION_BITS == 0);
+        let group =
+            (u128::from(contig) << 1 | query.orientation as u128) << 2 | query.space() as u128;
+        let place = (group << Self::POSITION_BITS | position) << 1 | u128::from(query.reverse());
+        Self(place << 32 | seed as u128)
+    }
+
+    fn seed(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    fn reverse(self) -> bool {
+        self.0 >> 32 & 1 != 0
+    }
+
+    fn place(self) -> u128 {
+        self.0 >> 33
+    }
+
+    fn joins(self, other: Self, limit: u128) -> bool {
+        self.place() >> Self::POSITION_BITS == other.place() >> Self::POSITION_BITS
+            && self.place().abs_diff(other.place()) <= limit
+    }
 }
 
 /// Join the two sets of observations before selecting the retained genomic
@@ -397,19 +425,13 @@ fn pair_support(
 ) {
     // Project the two outermost bases once per seed, before ordering them.
     // Negative gaps allow overlap or unresolved read-through.
-    let limit = template_bases as i128 + i128::from(max_mate_gap) - 1;
+    let limit = template_bases as u128 + u128::from(max_mate_gap) - 1;
     let mut order: Vec<_> = seeds
         .iter()
         .enumerate()
         .map(|(i, seed)| {
             let query = &queries[seed.query];
-            let reverse = query.reverse();
-            PairEnd {
-                group: (seed.contig_id, query.orientation, query.space()),
-                outer: outer(seed, query),
-                reverse,
-                seed: i,
-            }
+            PairEnd::new(i, seed.contig_id, query, outer(seed, query))
         })
         .collect();
     order.sort_unstable();
@@ -417,21 +439,20 @@ fn pair_support(
     for forward in [true, false] {
         active.clear();
         for (offset, end) in order.iter().enumerate() {
-            while active.front().is_some_and(|&j| {
-                end.group != order[j].group || (end.outer - order[j].outer).abs() > limit
-            }) {
+            while active.front().is_some_and(|&j| !end.joins(order[j], limit)) {
                 active.pop_front();
             }
-            if end.reverse != forward {
+            let score = |end: PairEnd| chains[end.seed()].score;
+            if end.reverse() != forward {
                 while active
                     .back()
-                    .is_some_and(|&j| chains[order[j].seed].score <= chains[end.seed].score)
+                    .is_some_and(|&j| score(order[j]) <= score(*end))
                 {
                     active.pop_back();
                 }
                 active.push_back(offset);
             } else if let Some(&j) = active.front() {
-                chains[end.seed].partner = Some(order[j].seed);
+                chains[end.seed()].partner = Some(order[j].seed());
             }
         }
         if forward {
