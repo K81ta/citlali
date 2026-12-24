@@ -26,18 +26,6 @@ impl SourceReader {
             FastqInput::Single(path) | FastqInput::Interleaved(path) => (path, None),
             FastqInput::Paired { r1, r2 } => (r1, Some(r2)),
         };
-        if right
-            .as_ref()
-            .is_some_and(|r| r.as_os_str() == left.as_os_str())
-        {
-            let message = if left.as_os_str() == "-" {
-                "R1 and R2 cannot both read from standard input (-).".to_owned()
-            } else {
-                format!("R1 and R2 use the same FASTQ file: {}", left.display())
-            };
-            return Err(InputError::Message(message));
-        }
-
         // A FIFO producer may open both outputs before writing either signature.
         let open = |p: &Path, role| -> Result<Box<dyn Read>, InputError> {
             if p.as_os_str() == "-" {
@@ -381,22 +369,25 @@ pub(crate) fn is_iupac_dna(base: u8) -> bool {
 
 /// Snapshot only the requested fragments, preserving the input layout for replays.
 pub(crate) fn fastq_prefix(
-    source: FastqInput,
+    inputs: Vec<FastqInput>,
     scratch_dir: &Path,
     pairs: u64,
     record_budget: usize,
 ) -> Result<(FastqInput, u64, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
     use std::io::{BufWriter, Write};
+    let paired = inputs
+        .first()
+        .ok_or("at least one FASTQ is required")?
+        .is_paired();
     let mut identity = Sha256::new();
-    identity.update(if source.is_paired() {
+    identity.update(if paired {
         b"citlali-paired-prefix\0".as_slice()
     } else {
         b"citlali-single-prefix\0"
     });
     let r1_path = scratch_dir.join("prefix1.fq");
-    let r2_path = source.is_paired().then(|| scratch_dir.join("prefix2.fq"));
-    let mut reader = SourceReader::open(source, record_budget).map_err(|e| e.to_string())?;
+    let r2_path = paired.then(|| scratch_dir.join("prefix2.fq"));
     let create = |p| {
         File::create(p)
             .map(BufWriter::new)
@@ -405,29 +396,35 @@ pub(crate) fn fastq_prefix(
     let mut r1 = create(&r1_path)?;
     let mut r2 = r2_path.as_ref().map(create).transpose()?;
     let mut actual = 0;
-    while actual < pairs && reader.read_next_fragment().map_err(|e| e.to_string())? {
-        for (role, raw) in reader.current_records().iter() {
-            identity.update([role.index() as u8]);
-            for field in [raw.header, raw.sequence, raw.quality] {
-                identity.update((field.len() as u64).to_le_bytes());
-                identity.update(field);
-            }
-            let file = match role {
-                ReadRole::R1 => &mut r1,
-                ReadRole::R2 => r2.as_mut().expect("prefix layout matches input"),
-            };
-            for part in [
-                raw.header,
-                b"\n",
-                raw.sequence,
-                b"\n+\n",
-                raw.quality,
-                b"\n",
-            ] {
-                file.write_all(part).map_err(|e| e.to_string())?;
-            }
+    for input in inputs {
+        if actual == pairs {
+            break;
         }
-        actual += 1;
+        let mut reader = SourceReader::open(input, record_budget).map_err(|e| e.to_string())?;
+        while actual < pairs && reader.read_next_fragment().map_err(|e| e.to_string())? {
+            for (role, raw) in reader.current_records().iter() {
+                identity.update([role.index() as u8]);
+                for field in [raw.header, raw.sequence, raw.quality] {
+                    identity.update((field.len() as u64).to_le_bytes());
+                    identity.update(field);
+                }
+                let file = match role {
+                    ReadRole::R1 => &mut r1,
+                    ReadRole::R2 => r2.as_mut().expect("prefix layout matches input"),
+                };
+                for part in [
+                    raw.header,
+                    b"\n",
+                    raw.sequence,
+                    b"\n+\n",
+                    raw.quality,
+                    b"\n",
+                ] {
+                    file.write_all(part).map_err(|e| e.to_string())?;
+                }
+            }
+            actual += 1;
+        }
     }
     for w in std::iter::once(&mut r1).chain(r2.as_mut()) {
         w.flush().map_err(|e| e.to_string())?;

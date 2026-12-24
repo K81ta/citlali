@@ -2,6 +2,19 @@
 
 For a single-end library, supply its original FASTQ with `-1` and omit `-2`. The paired-only options `--adapter2` and `--max-mate-gap` do not apply. For a paired-end library, supply the original, untrimmed R1 and R2 FASTQ files, with matching identifiers and in the same order. If a header labels a mate (`/1`, `/2`, or an Illumina read-number comment), it must agree with the record's role. When a producer emits R1 and R2 alternately in a single stream, use `--interleaved FILE` or `--interleaved -` instead of `-1` and `-2`.
 
+## Multiple lanes from one library
+
+List the FASTQs in lane order. The first R1 file is paired with the first R2 file, the second with the second, and so on. Each pair of files must contain the same number of reads.
+
+```bash
+citlali run meth -r refs/meth -d directional \
+  -1 S1_L001_R1.fastq.gz S1_L002_R1.fastq.gz \
+  -2 S1_L001_R2.fastq.gz S1_L002_R2.fastq.gz \
+  -o results/S1
+```
+
+Map all lanes of one library together so coordinate-based duplicate grouping can group PCR copies across lanes. Use separate runs for independently prepared libraries, even from the same sample. For single-end reads, list only the R1 files; for interleaved pairs, list the files after `--interleaved`. Plain and gzip files can be mixed.
+
 ## Library settings
 
 | Reads from… | Use | Strand orientations considered |
