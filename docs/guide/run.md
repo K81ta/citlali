@@ -2,6 +2,8 @@
 
 For a single-end library, supply its original FASTQ with `-1` and omit `-2`. The paired-only options `--adapter2` and `--max-mate-gap` do not apply. For a paired-end library, supply the original, untrimmed R1 and R2 FASTQ files, with matching identifiers and in the same order. If a header labels a mate (`/1`, `/2`, or an Illumina read-number comment), it must agree with the record's role. When a producer emits R1 and R2 alternately in a single stream, use `--interleaved FILE` or `--interleaved -` instead of `-1` and `-2`.
 
+Reads with no bases (for example, after adapter trimming) are kept as unmapped; a nonempty mate can still map.
+
 ## Library settings
 
 | Reads from… | Use | Strand orientations considered |

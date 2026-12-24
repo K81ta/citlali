@@ -251,9 +251,6 @@ impl FastqReader {
             }
         }
         let raw = lines.record(bytes);
-        if raw.sequence.is_empty() {
-            return Err(invalid("sequence is empty".into()));
-        }
         if let Some((index, base)) = raw
             .sequence
             .iter()

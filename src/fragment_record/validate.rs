@@ -283,9 +283,6 @@ fn contig_length(contigs: &[ArtifactContig], contig_id: u64) -> Result<u64, Stri
 }
 
 fn validate_read(read: &RawTemplateRead) -> Result<(), String> {
-    if read.sequence.is_empty() {
-        return Err("owned SEQ is empty".to_owned());
-    }
     if read
         .sequence
         .iter()
