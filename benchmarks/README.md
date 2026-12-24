@@ -28,6 +28,8 @@ Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page
 
 The stage trace comes from `citlali-bench-diag`, which exists only with `--features diagnostics` and runs the same pipeline as `citlali run`.
 
+In `stage_trace.jsonl.gz`, `mapping.placement.components` lists the selected sources in the same order as `report.segments`. For each source, `marked_anchor_reasons` lists the discovery limits that marked its supporting anchors; `periodic_competitor` is checked independently. These reasons can coexist. `unmarked_anchor_support` records whether an unmarked retained anchor also supports the source, or `null` if a questioned overlap won after its unmarked anchors had been discarded. Compare natural support in runs **without** injected truth. The marks explain the unresolved-competitor flag, not every low MAPQ or a competing origin discovery never saw.
+
 ```bash
 cd benchmarks/placement_bench
 OUT=../../results/small  # ignored by git

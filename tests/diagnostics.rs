@@ -210,6 +210,19 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(!mapping["anchors"].as_array().unwrap().is_empty());
         let witnesses = &mapping["placement"]["witnesses"];
         assert!(!witnesses.as_array().unwrap().is_empty());
+        for source in mapping["placement"]["components"].as_array().unwrap() {
+            assert_eq!(
+                source["unresolved_competitor"],
+                source["periodic_competitor"] == true
+                    || !source["marked_anchor_reasons"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+            );
+            if source["unmarked_anchor_support"].is_null() {
+                assert_eq!(mapping["separated_fallback"], true);
+            }
+        }
         assert!(fragment["report"]["mapq"].is_u64());
         assert!(fragment["quantification"]["route"].is_string());
     }
@@ -226,6 +239,12 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     ));
     // A tied overlap is compared with the separated mates, a clear one is not.
     assert!(some(&|f| f["mapping"]["separated_fallback"] == true));
+    // A questioned overlap that wins retained only its marked anchors.
+    assert!(some(&|f| f["mapping"]["placement"]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["unmarked_anchor_support"].is_null())));
     assert!(some(&|f| {
         f["mapping"]["separated_fallback"] == false
             && f["report"]["physical_resolution"] == "direct_overlap"
@@ -257,4 +276,80 @@ fn overrides_are_explicit_and_keep_the_coverage_consistent() {
     };
     assert_eq!(injected("enlarged"), 0);
     assert!(injected("injected") > 0);
+}
+
+#[test]
+fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let unique = bases(2873311, 60);
+    let periodic = b"AC".repeat(20);
+    let crowded = b"ACG".repeat(14);
+    let mut reference = [
+        bases(31, 120),
+        unique.clone(),
+        bases(50, 120),
+        periodic.clone(),
+    ]
+    .concat();
+    for i in 0..800 {
+        reference.extend(bases(1100 + i, 60));
+        reference.extend(&crowded);
+    }
+    let mut fasta = b">chrA\n".to_vec();
+    fasta.extend(&reference);
+    fasta.push(b'\n');
+    fs::write(root.join("ref.fa"), fasta).unwrap();
+    let mut reads = String::new();
+    for (name, read) in [
+        ("unique", &unique),
+        ("periodic", &periodic),
+        ("crowded", &crowded),
+    ] {
+        reads += &format!(
+            "@{name}\n{}\n+\n{}\n",
+            std::str::from_utf8(read).unwrap(),
+            "I".repeat(read.len())
+        );
+    }
+    fs::write(root.join("reads.fq"), reads).unwrap();
+    run(
+        env!("CARGO_BIN_EXE_citlali"),
+        root,
+        &["prepare", "ref.fa", "-o", "ref", "--indexes", "dna"],
+    );
+    run(
+        env!("CARGO_BIN_EXE_citlali-bench-diag"),
+        root,
+        &[
+            "--mode", "dna", "-r", "ref", "-1", "reads.fq", "-t", "1", "-o", "trace",
+        ],
+    );
+    let fragments = trace(&root.join("trace"));
+    let sources: Vec<_> = fragments
+        .iter()
+        .map(|f| &f["mapping"]["placement"]["components"][0])
+        .collect();
+    let [clean, simple, both] = sources.as_slice() else {
+        panic!("three test sources")
+    };
+    assert_eq!(clean["unresolved_competitor"], false);
+    assert_eq!(clean["unmarked_anchor_support"], true);
+    assert_eq!(clean["marked_anchor_reasons"], serde_json::json!([]));
+    assert_eq!(simple["periodic_competitor"], true);
+    assert_eq!(simple["marked_anchor_reasons"], serde_json::json!([]));
+    assert_eq!(fragments[1]["report"]["mapq"], 19);
+    // The periodic explanation remains visible even when a retained marked
+    // anchor would already short-circuit the production unresolved check.
+    assert_eq!(both["unresolved_competitor"], true);
+    assert_eq!(both["periodic_competitor"], true);
+    let reasons = both["marked_anchor_reasons"].as_array().unwrap();
+    assert!(
+        reasons.contains(&Value::from("word_occurrences_unexamined")),
+        "{both}"
+    );
+    assert!(
+        reasons.contains(&Value::from("equally_good_word_hits_dropped")),
+        "{both}"
+    );
 }
