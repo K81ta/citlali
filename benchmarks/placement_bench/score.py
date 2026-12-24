@@ -725,10 +725,25 @@ def relocate(a, reads):
     raise ValueError(f'{a.name}: the record is not a part of its read')
 
 
+# The fields of `mapping` in the stage trace, as `src/diagnostics.rs` writes them.
+MAPPING_FIELDS = {'primary_words', 'thinned_hits', 'seed_limit_reached', 'rescued_anchors', 'separated_fallback',
+                  'anchors', 'placement', 'masked_atoms'}
+
+
+def check_trace(trace):
+    """A trace of another version would be scored with parts of it silently left out."""
+    for fragment in trace:
+        if different := MAPPING_FIELDS ^ set(fragment['mapping']):
+            raise ValueError(f"the stage trace of {fragment['name']} is from another version of citlali-bench-diag "
+                             f"(different fields: {', '.join(sorted(different))}); "
+                             'score it with the score.py of the version that wrote it')
+
+
 def read_citlali(run):
     """Alignments, calls, discarded reads and the stage trace of a `citlali-bench-diag` run."""
     with gzip.open(run / 'stage_trace.jsonl.gz', 'rt') as lines:
         trace = [json.loads(line) for line in lines]
+    check_trace(trace)
     names = {t['ordinal']: t['name'] for t in trace}
     discarded = {t['name']: names[t['quantification']['duplicate_of']] for t in trace
                  if t['quantification']['duplicate_of'] is not None}

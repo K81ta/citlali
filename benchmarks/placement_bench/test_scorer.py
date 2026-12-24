@@ -28,6 +28,16 @@ from split_calls import audit
 ROOT = Path(__file__).parents[2]
 
 
+class TraceVersion(unittest.TestCase):
+    def test_a_trace_of_another_version_is_refused(self):
+        mapping = dict.fromkeys(score.MAPPING_FIELDS)
+        score.check_trace([{'name': 'a', 'mapping': mapping}])
+        missing = {k: v for k, v in mapping.items() if k != 'thinned_hits'}
+        for other, field in ((mapping | {'rescue_words': {}}, 'rescue_words'), (missing, 'thinned_hits')):
+            with self.assertRaisesRegex(ValueError, f'{field}.*version that wrote it'):
+                score.check_trace([{'name': 'a', 'mapping': mapping}, {'name': 'b', 'mapping': other}])
+
+
 class Bench(unittest.TestCase):
     """A reference of random contigs `one` and `two`, where `two` holds a copy of one[200:600]."""
 
