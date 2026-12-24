@@ -160,12 +160,7 @@ pub(super) fn blocks(
                 continue;
             };
             reader.tally_block(prepared.tally)?;
-            if let (Some(meth), Some(counts)) = (&mut downstream.meth, prepared.meth) {
-                meth.builder().join(counts)?;
-            }
-            for record in prepared.records {
-                downstream.push_prepared(record)?;
-            }
+            downstream.push_batch(prepared.records, prepared.meth)?;
         }
     })
 }

@@ -822,6 +822,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
         self.builder.settings
     }
 
+    pub(crate) fn fork_builder(&self) -> EvidenceBuilder<'a> {
+        self.builder.fork(self.memory)
+    }
+
     pub(crate) fn builder(&mut self) -> &mut EvidenceBuilder<'a> {
         &mut self.builder
     }
@@ -830,10 +834,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
 impl EvidenceBuilder<'_> {
     /// A builder with the same settings and its own counts, charged to `memory`.
     pub(crate) fn fork(&self, memory: &MemoryBudget) -> Self {
+        self.fork_with_reserve(memory, 0)
+    }
+
+    pub(crate) fn fork_with_reserve(&self, memory: &MemoryBudget, reserve: usize) -> Self {
         let mbias = self.mbias.as_ref();
         Self {
             metrics: MolecularMethylationMetrics::default(),
-            mbias: mbias.map(|_| MbiasAccumulator::new(memory)),
+            mbias: mbias.map(|_| MbiasAccumulator::for_preparation(memory, reserve)),
             ..*self
         }
     }

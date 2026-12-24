@@ -1,0 +1,81 @@
+use super::{MappedFragmentWork, RuntimeError};
+use crate::fragment_record::CapturedFragmentRecord;
+use crate::runtime::memory::{vec_bytes, MemoryAccount};
+
+/// Single-worker runs stream records directly to their consumer.
+pub(crate) trait OrderedSink<T> {
+    fn one(&mut self, record: CapturedFragmentRecord) -> Result<(), String>;
+    fn chunk(&mut self, chunk: T) -> Result<(), String>;
+}
+
+/// The worker owns a chunk exclusively from its first mapped record to delivery.
+pub(crate) trait ChunkPreparation: Sync {
+    type Chunk: Send;
+
+    fn start(
+        &self,
+        first: u64,
+        len: usize,
+        credit: MemoryAccount,
+    ) -> Result<Self::Chunk, RuntimeError>;
+    fn add(
+        &self,
+        chunk: &mut Self::Chunk,
+        captured: CapturedFragmentRecord,
+        credit: MemoryAccount,
+    ) -> Result<(), RuntimeError>;
+}
+
+/// Calibration needs the unchanged records for subsequent policy comparisons.
+pub(super) struct KeepRecords;
+pub(super) struct CapturedChunk {
+    pub(super) records: Vec<MappedFragmentWork>,
+    _storage: MemoryAccount,
+}
+
+impl ChunkPreparation for KeepRecords {
+    type Chunk = CapturedChunk;
+    fn start(
+        &self,
+        _first: u64,
+        len: usize,
+        mut credit: MemoryAccount,
+    ) -> Result<Self::Chunk, RuntimeError> {
+        credit.ensure(len.saturating_mul(size_of::<MappedFragmentWork>()))?;
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(len)
+            .map_err(|e| RuntimeError::Mapper(format!("cannot allocate mapping chunk: {e}")))?;
+        credit.ensure(vec_bytes(&records))?;
+        Ok(CapturedChunk {
+            records,
+            _storage: credit,
+        })
+    }
+    fn add(
+        &self,
+        chunk: &mut Self::Chunk,
+        record: CapturedFragmentRecord,
+        record_memory: MemoryAccount,
+    ) -> Result<(), RuntimeError> {
+        chunk.records.push(MappedFragmentWork {
+            record,
+            record_memory,
+        });
+        Ok(())
+    }
+}
+
+impl<F: FnMut(CapturedFragmentRecord) -> Result<(), String>> OrderedSink<CapturedChunk> for F {
+    fn one(&mut self, record: CapturedFragmentRecord) -> Result<(), String> {
+        self(record)
+    }
+
+    fn chunk(&mut self, chunk: CapturedChunk) -> Result<(), String> {
+        for mapped in chunk.records {
+            // The captured record retains its credit through the callback.
+            self(mapped.record)?;
+        }
+        Ok(())
+    }
+}

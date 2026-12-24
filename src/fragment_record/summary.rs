@@ -299,7 +299,7 @@ impl MappingSummary {
         Ok(derivability)
     }
 
-    pub(super) fn append(&mut self, block: Self) -> Result<(), TallyError> {
+    pub(crate) fn append(&mut self, block: Self) -> Result<(), TallyError> {
         self.counts.merge(block.counts)?;
         for (total, value) in self.states.iter_mut().zip(block.states) {
             *total += value;

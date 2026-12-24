@@ -381,12 +381,88 @@ fn decode_block(compressed: &[u8], output: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Length-prefixed postcard records. The unused tail is initialized so the next
+/// record usually fits without a sizing pass. Only the used frames are written.
+#[derive(Default)]
+pub(crate) struct EncodedRecords {
+    buffer: Vec<u8>,
+    used: usize,
+}
+
+impl EncodedRecords {
+    pub(crate) fn capacity(&self) -> usize {
+        self.buffer.capacity()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        record: &FragmentRecord,
+        account: &mut MemoryAccount,
+        other: usize,
+    ) -> Result<()> {
+        let start = self.used.checked_add(4).ok_or("artifact size overflow")?;
+        let wire = WireRecordRef::from(record);
+        let encoded_len =
+            match postcard::to_slice(&wire, self.buffer.get_mut(start..).unwrap_or_default()) {
+                Ok(bytes) => bytes.len(),
+                Err(postcard::Error::SerializeBufferFull) => {
+                    let len = wire_size(&wire)?;
+                    if len > MAX_RECORD || len + 4 > MAX_BLOCK {
+                        return Err(err("FragmentRecord exceeds block limit"));
+                    }
+                    let required = start.checked_add(len).ok_or("artifact size overflow")?;
+                    // Amortize chunk growth, but never require spare capacity.
+                    // Single-record callers grow only to the largest record seen.
+                    let target = if self.used != 0 {
+                        self.buffer.len().saturating_mul(2).max(required)
+                    } else {
+                        required
+                    };
+                    let target = if target > required
+                        && account
+                            .ensure(other.checked_add(target).ok_or("artifact size overflow")?)
+                            .is_ok()
+                    {
+                        target
+                    } else {
+                        required
+                    };
+                    grow_buffer(&mut self.buffer, target, account, other)?;
+                    postcard::to_slice(&wire, &mut self.buffer[start..])
+                        .map_err(err)?
+                        .len()
+                }
+                Err(error) => return Err(err(error)),
+            };
+        if encoded_len > MAX_BLOCK - 4 {
+            return Err(err("FragmentRecord exceeds block limit"));
+        }
+        self.buffer[self.used..start].copy_from_slice(&(encoded_len as u32).to_le_bytes());
+        self.used = start + encoded_len;
+        Ok(())
+    }
+
+    fn frames(&self) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.buffer[..self.used];
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            // Only push() above produces this internal buffer.
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (frame, tail) = rest.split_at(4 + len);
+            rest = tail;
+            Some(frame)
+        })
+    }
+}
+
 pub struct ArtifactWriter {
     out: BufWriter<File>,
     artifact_hash: Sha256,
     tally: MappingSummary,
     block: Vec<u8>,
-    record_buffer: Vec<u8>,
+    record_buffer: EncodedRecords,
     block_count: u32,
     block_first: u64,
     catalog: RunSemanticCatalog,
@@ -464,7 +540,7 @@ impl ArtifactWriter {
             artifact_hash,
             tally: MappingSummary::default(),
             block: Vec::new(),
-            record_buffer: Vec::new(),
+            record_buffer: EncodedRecords::default(),
             block_count: 0,
             block_first: 0,
             catalog: metadata.catalog.clone(),
@@ -502,69 +578,68 @@ impl ArtifactWriter {
 
     fn write_record(&mut self, record: &FragmentRecord) -> Result<MoleculeKeyDerivability> {
         record.validate_catalog(&self.catalog)?;
-        let wire = WireRecordRef::from(record);
-        let encoded_len = match postcard::to_slice(&wire, &mut self.record_buffer) {
-            Ok(bytes) => bytes.len(),
-            Err(postcard::Error::SerializeBufferFull) => {
-                // Keep the initialized slice for the next record. Recount only
-                // when the previously admitted space is too small.
-                let length = wire_size(&wire)?;
-                if length > MAX_RECORD {
-                    return Err(err("FragmentRecord exceeds wire size limit"));
-                }
-                grow_buffer(
-                    &mut self.record_buffer,
-                    length,
-                    &mut self.account,
-                    self.metadata_bytes
-                        .checked_add(self.block.capacity())
-                        .ok_or("artifact allocation overflow")?,
-                )?;
-                postcard::to_slice(&wire, &mut self.record_buffer)
-                    .map_err(err)?
-                    .len()
+        self.record_buffer.used = 0;
+        self.record_buffer.push(
+            record,
+            &mut self.account,
+            self.metadata_bytes
+                .checked_add(self.block.capacity())
+                .ok_or("artifact allocation overflow")?,
+        )?;
+        let range = self.begin_frame(record.ordinal, self.record_buffer.used)?;
+        let key = match self.tally.push(record, &self.catalog) {
+            Ok(key) => key,
+            Err(error) => {
+                self.block.truncate(range.start);
+                return Err(error.into());
             }
-            Err(error) => return Err(err(error)),
         };
-        let extra = 4usize
-            .checked_add(encoded_len)
-            .ok_or("record size overflow")?;
-        if extra > MAX_BLOCK {
-            return Err(err("FragmentRecord exceeds block limit"));
-        }
-        if !self.block.is_empty() && self.block.len() + extra > self.target_bytes {
+        self.block[range].copy_from_slice(&self.record_buffer.buffer[..self.record_buffer.used]);
+        self.block_count += 1;
+        Ok(key)
+    }
+
+    /// Reserve one whole frame by the same rule for streaming and prepared records.
+    fn begin_frame(&mut self, ordinal: u64, len: usize) -> Result<std::ops::Range<usize>> {
+        if !self.block.is_empty() && self.block.len() + len > self.target_bytes {
             self.flush_block()?;
         }
         if self.block_count == 0 {
-            self.block_first = record.ordinal;
+            self.block_first = ordinal;
         }
-        let old_length = self.block.len();
-        let new_length = old_length
-            .checked_add(extra)
+        let start = self.block.len();
+        let end = start
+            .checked_add(len)
             .ok_or("artifact block allocation overflow")?;
         grow_buffer(
             &mut self.block,
-            new_length,
+            end,
             &mut self.account,
             self.metadata_bytes
-                .checked_add(self.record_buffer.capacity())
+                .checked_add(self.record_buffer.buffer.capacity())
                 .ok_or("artifact allocation overflow")?,
         )?;
-        let derivability = match self
-            .tally
-            .push(record, &self.catalog)
-            .map_err(ArtifactError::from)
-        {
-            Ok(derivability) => derivability,
-            Err(error) => {
-                self.block.truncate(old_length);
-                return Err(error);
-            }
-        };
-        self.block[old_length..old_length + 4].copy_from_slice(&(encoded_len as u32).to_le_bytes());
-        self.block[old_length + 4..].copy_from_slice(&self.record_buffer[..encoded_len]);
-        self.block_count += 1;
-        Ok(derivability)
+        Ok(start..end)
+    }
+
+    pub(crate) fn push_chunk(
+        &mut self,
+        first: u64,
+        encoded: &EncodedRecords,
+        tally: MappingSummary,
+    ) -> Result<()> {
+        if first != self.tally.fragments {
+            return Err(err("FragmentRecord ordinals must be contiguous"));
+        }
+        let mut ordinal = first;
+        for frame in encoded.frames() {
+            let range = self.begin_frame(ordinal, frame.len())?;
+            self.block[range].copy_from_slice(frame);
+            self.block_count += 1;
+            ordinal += 1;
+        }
+        debug_assert_eq!(ordinal - first, tally.fragments);
+        self.tally.append(tally).map_err(ArtifactError::from)
     }
     fn flush_block(&mut self) -> Result<()> {
         if self.block_count == 0 {
@@ -583,7 +658,7 @@ impl ArtifactWriter {
         } else {
             &self.block
         };
-        let last = self.tally.fragments - 1;
+        let last = self.block_first + u64::from(self.block_count) - 1;
         let header = block_header(
             self.block_count,
             self.block_first,
@@ -602,7 +677,7 @@ impl ArtifactWriter {
     pub fn complete(mut self) -> Result<ArtifactSummary> {
         self.flush_block()?;
         self.block = Vec::new();
-        self.record_buffer = Vec::new();
+        self.record_buffer = EncodedRecords::default();
         self.account
             .ensure(self.metadata_bytes)
             .map_err(ArtifactError::Resource)?;
@@ -1272,6 +1347,45 @@ mod tests {
         assert_eq!(
             reader.next_record().unwrap_err().to_string(),
             "artifact summary mismatch"
+        );
+    }
+
+    #[test]
+    fn prepared_frames_preserve_archive_bytes_across_chunk_and_block_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let reference = fixture_reference(temp.path());
+        let catalog = fixture_catalog(&reference);
+        let memory = MemoryBudget::new(8 * 1024 * 1024).unwrap();
+        let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
+        let records: Vec<_> = (0..17).map(fixture_record).collect();
+        let block_target = (4 + owned_record_bytes(&records[0]).len()) * 3;
+        let direct = temp.path().join("direct.citlali-fragments");
+        let chunked = temp.path().join("chunked.citlali-fragments");
+        let mut writer = ArtifactWriter::create(&direct, &metadata, block_target, &memory).unwrap();
+        for record in &records {
+            writer.push(record).unwrap();
+        }
+        let expected = writer.complete().unwrap();
+
+        let mut writer =
+            ArtifactWriter::create(&chunked, &metadata, block_target, &memory).unwrap();
+        for group in records.chunks(5) {
+            let mut credit = MemoryAccount::new(&memory, 0);
+            let mut frames = EncodedRecords::default();
+            let mut counts = MappingSummary::default();
+            for record in group {
+                frames.push(record, &mut credit, 0).unwrap();
+                counts.push(record, &catalog).unwrap();
+            }
+            assert!(credit.accounted_bytes >= frames.buffer.capacity());
+            writer
+                .push_chunk(group[0].ordinal, &frames, counts)
+                .unwrap();
+        }
+        assert_eq!(writer.complete().unwrap(), expected);
+        assert_eq!(
+            std::fs::read(direct).unwrap(),
+            std::fs::read(chunked).unwrap()
         );
     }
 
