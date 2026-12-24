@@ -412,7 +412,11 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
     let element = random.bases(120);
     let mut reference = random.bases(300);
     for rate in [1000, 5, 5, 5] {
-        reference.extend(mutate(&mut random, &element, rate));
+        let mut copy = mutate(&mut random, &element, rate);
+        // Give every competing copy an exact word and both scored flanks.
+        // The test is about pruning domains after discovery has found them.
+        copy[48..72].copy_from_slice(&element[48..72]);
+        reference.extend(copy);
         reference.extend(random.bases(300));
     }
     let case = Case {
