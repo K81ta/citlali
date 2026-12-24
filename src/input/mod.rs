@@ -1061,7 +1061,11 @@ mod tests {
             ("empty-qname", b"@ comment\nACGT\n+\nIIII\n", "read name"),
             ("long-qname", long_qname.as_bytes(), "read name"),
             ("nul-qname", b"@bad\0name\nACGT\n+\nIIII\n", "read name"),
-            ("empty", b"@x\n\n+\n\n", "sequence is empty"),
+            (
+                "empty-with-quality",
+                b"@x\n\n+\nI\n",
+                "the sequence has 0 bases but the quality has 1",
+            ),
             (
                 "missing-empty-quality",
                 b"@x\n\n+\n",

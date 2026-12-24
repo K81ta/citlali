@@ -250,14 +250,21 @@ impl FragmentRecord {
             .representative
             .as_ref()
             .expect("mapped record has a placement");
+        let mate = self.r2.as_ref()?;
         match placement.relation {
+            // Placement can use only R1 when R2 has no template bases,
+            // even if the saved R2 still contains adapter sequence.
+            FragmentRelation::SingleEnd => {}
+            // An adapter on the observed read can establish a fragment
+            // length without shared bases when the other read is empty.
             FragmentRelation::Overlap { .. }
                 if self.physical.fragment_length.is_some()
-                    && self.physical.same_physical_observations != 0 => {}
+                    && (self.physical.same_physical_observations != 0
+                        || self.r1.sequence.is_empty()
+                        || mate.sequence.is_empty()) => {}
             FragmentRelation::Separated if self.physical.fragment_length.is_none() => {}
             _ => return None,
         }
-        self.r2.as_ref()?;
         let common = self
             .all_best
             .as_ref()

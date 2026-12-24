@@ -32,6 +32,8 @@ For standard single-end MspI RRBS with adapters still present, run [Trim Galore 
 
 ## Read ends and fragment intervals
 
+Reads with no bases (for example, after adapter trimming) are kept as unmapped; a nonempty mate can still map.
+
 R1 and R2 start at the two opposite ends of the fragment and read toward each other. The first base (5′ end) of each read is therefore a fragment end. The last base (3′ end) usually is not: the read stops somewhere inside the fragment. Only when the fragment is shorter than the read does it reach the other end, where the other mate starts, and continue into the adapter.
 
 ![Two mates overlap inside a longer fragment, whereas a short insert lets R1 continue into an adapter beyond the physical end shared with R2’s 5′ end.](../assets/fragment-ends.svg)
