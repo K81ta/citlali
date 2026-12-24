@@ -130,7 +130,6 @@ impl Unsolved {
         (raw_length + endings) * size_of::<i64>()
     }
 
-    #[cfg(test)]
     fn bytes(&self) -> usize {
         (self.endings.capacity() + self.explaining.capacity()) * size_of::<i64>()
     }
@@ -191,6 +190,8 @@ pub(crate) struct Mapper<'a> {
     incumbent: Option<Incumbent>,
     /// Whether the search is limited, or may be compared with one that is.
     limited: bool,
+    /// Whether domains too weak to matter are left out.
+    prune: bool,
 }
 impl Incumbent {
     pub(crate) fn limited(&self) -> bool {
@@ -221,6 +222,7 @@ impl<'a> Mapper<'a> {
             memory,
             windows,
             incumbent: None,
+            prune: true,
         })
     }
 
@@ -290,20 +292,23 @@ impl<'a> Mapper<'a> {
     /// Keep what a questioned overlap needs to compete, and release the
     /// working storage before the separated mates are searched.
     pub(crate) fn question(mut self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
+        // The competitors that were left out take the place of the anchors that
+        // are no longer needed. If they do not fit, solve all domains instead.
+        found.unsolved.endings.shrink_to_fit();
+        if found.unsolved.bytes() > self.windows.spare_bytes() {
+            drop(found);
+            self.prune = false;
+            found = self.search()?;
+        }
+        self.windows.keep_subsampled();
         for witness in &mut found.ranked {
             witness.components.shrink_to_fit();
         }
         found.ranked.shrink_to_fit();
-        found.unsolved.endings.shrink_to_fit();
         let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
-        // The anchors that are no longer needed usually leave enough room for
-        // the competitors that were left out. Room for them is reserved even
-        // if there are none, so that dropping domains needs no more memory.
-        let bytes = found.ranked.len() * size_of::<Ranked>()
-            + components * size_of::<Component>()
-            + Unsolved::room(self.profiles.raw_length(), SearchPolicy::witnesses());
-        let spare = self.windows.keep_subsampled();
-        found._memory.ensure(bytes.saturating_sub(spare))?;
+        found._memory.ensure(
+            found.ranked.len() * size_of::<Ranked>() + components * size_of::<Component>(),
+        )?;
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
             windows: self.windows,
@@ -424,8 +429,11 @@ impl<'a> Mapper<'a> {
         }
         drop(windows);
         drop(reference_windows);
+        // A search that solves all domains repeats one that is counted.
         #[cfg(feature = "diagnostics")]
-        crate::diagnostics::searched([domains.len(), overlaps, relations]);
+        if self.prune {
+            crate::diagnostics::searched([domains.len(), overlaps, relations]);
+        }
         Ok(found)
     }
 

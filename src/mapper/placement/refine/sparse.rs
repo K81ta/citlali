@@ -581,7 +581,7 @@ pub(in crate::mapper::placement) fn solve(
     // the budget. The lattice of all lines stays next to the estimate.
     let base = shared + size.lattice_bytes();
     let passes = base + size.estimate_bytes(mapper, prep, windows.len());
-    let estimated = passes <= full && mapper.has_room_for_unsolved(windows.len());
+    let estimated = mapper.prune && passes <= full && mapper.has_room_for_unsolved(windows.len());
     let background =
         JunctionBackground::new(mapper, &prep.relation, 0..n, windows[0].domain.comparison);
     let all = Lattice::new(prep, windows, diagonals, mapper.policy);

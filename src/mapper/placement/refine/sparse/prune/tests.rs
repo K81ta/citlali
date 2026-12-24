@@ -255,15 +255,16 @@ fn each_case(
             r2: adapter,
         };
         let interpretation = FragmentInterpreter::new(adapters).interpret(raw).unwrap();
-        let open = interpretation.without_direct_overlap();
+        // An adapter proves where the insert ends, so the mapper never searches
+        // such mates apart. The memory test does.
+        let open = (interpretation.without_direct_overlap()).unwrap_or_else(|| {
+            let unknown = FragmentInterpreter::new(AdapterProfile::none());
+            unknown.interpret(raw).unwrap()
+        });
         let bases = reference.contigs().iter().map(|c| c.base_length).sum();
         let policy = ProductionMappingPolicy::for_reference(mode, bases);
         check(index, &|memory, apart| {
-            let interpretation = if apart {
-                open.as_ref().unwrap()
-            } else {
-                &interpretation
-            };
+            let interpretation = if apart { &open } else { &interpretation };
             let evidence = FragmentEvidenceView::new(raw, interpretation);
             let windows =
                 discover_candidate_windows(evidence, &reference, &indexes, mode, &discovery, 0)
@@ -466,7 +467,7 @@ fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
 
 #[test]
 fn dropped_domains_do_not_displace_a_solved_competitor() {
-    let (reference, case) = distant_copies(3, 1);
+    let (reference, case) = distant_copies(3, 120, 1);
     each_case(&reference, vec![case], |_, mapper| {
         let memory = MemoryBudget::new(256 << 20).unwrap();
         let mut found = mapper(&memory, false).search().unwrap();
@@ -481,10 +482,10 @@ fn dropped_domains_do_not_displace_a_solved_competitor() {
     });
 }
 
-/// A read of an element with `copies` distant copies.
-fn distant_copies(seed: u64, copies: usize) -> (Vec<u8>, Case) {
+/// A read of an element of this length with `copies` distant copies.
+fn distant_copies(seed: u64, length: usize, copies: usize) -> (Vec<u8>, Case) {
     let mut random = Random(seed);
-    let element = random.bases(120);
+    let element = random.bases(length);
     let mut reference = random.bases(300);
     for copy in 0..=copies {
         let rate = if copy == 0 { 1000 } else { 12 };
@@ -493,7 +494,7 @@ fn distant_copies(seed: u64, copies: usize) -> (Vec<u8>, Case) {
     }
     let case = Case {
         mode: AnalysisMode::Dna,
-        reads: vec![reference[300..420].to_vec()],
+        reads: vec![reference[300..300 + length].to_vec()],
     };
     (reference, case)
 }
@@ -511,28 +512,35 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
     let read = |case: &Case| case.reads[0].clone();
     let ends = |case: &Case, n: usize| {
         let read = read(case);
-        vec![read[..n].to_vec(), reverse_complement(&read[120 - n..])]
+        vec![
+            read[..n].to_vec(),
+            reverse_complement(&read[read.len() - n..]),
+        ]
     };
     type Change<'a> = &'a dyn Fn(&mut Case);
     let same: Change = &|_| {};
     let pair: Change = &|case| case.reads = ends(case, 55);
     let overlap: Change = &|case| case.reads = ends(case, 80);
+    let long_overlap: Change = &|case| case.reads = ends(case, 250);
     let adapters: Change = &|case| case.reads = long_adapters(&read(case), 1500);
     let methylation: Change = &|case| {
         case.mode = AnalysisMode::MethDirectional;
         case.reads = vec![convert_unmethylated(&read(case))];
     };
-    for (name, seed, copies, change, questioned) in [
-        ("one domain", 2, 0, same, false),
-        ("two domains", 3, 1, same, false),
-        ("three domains", 3, 2, same, false),
-        ("more domains", 3, 8, same, false),
-        ("pair", 3, 8, pair, false),
-        ("questioned overlap", 3, 8, overlap, true),
-        ("methylation", 3, 8, methylation, false),
-        ("long adapters", 3, 8, adapters, false),
+    for (name, seed, length, copies, change, questioned) in [
+        ("one domain", 2, 120, 0, same, false),
+        ("two domains", 3, 120, 1, same, false),
+        ("three domains", 3, 120, 2, same, false),
+        ("more domains", 3, 120, 8, same, false),
+        ("pair", 3, 120, 8, pair, false),
+        ("methylation", 3, 120, 8, methylation, false),
+        ("long adapters", 3, 120, 8, adapters, false),
+        ("questioned overlap", 3, 120, 8, overlap, true),
+        ("questioned, no copies", 3, 400, 0, long_overlap, true),
+        ("questioned, longer reads", 3, 400, 8, long_overlap, true),
+        ("questioned, long adapters", 3, 120, 8, adapters, true),
     ] {
-        let (reference, mut case) = distant_copies(seed, copies);
+        let (reference, mut case) = distant_copies(seed, length, copies);
         change(&mut case);
         each_case(&reference, vec![case], |_, mapper| {
             let map = |disabled, bytes| {
@@ -540,13 +548,13 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
                 let memory = MemoryBudget::new(bytes).unwrap();
                 let mut mapper_of = mapper(&memory, false);
                 let mut found = mapper_of.search().ok()?;
-                let mut dropped = found.unsolved.endings.len();
+                let dropped = found.unsolved.endings.len();
                 if questioned {
                     let overlap = mapper_of.question(found).ok()?;
                     mapper_of = mapper(&memory, true);
                     found = mapper_of.search().ok()?;
-                    dropped += found.unsolved.endings.len();
                     mapper_of.compete(&mut found, overlap).ok()?;
+                    assert!(found._memory.accounted_bytes >= retained_bytes(&found));
                 }
                 let result = mapper_of.conclude(found, &std::env::temp_dir()).ok()?;
                 Some((result, dropped, memory.snapshot().peak_bytes))
@@ -566,7 +574,7 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
 
 #[test]
 fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
-    let (reference, mut case) = distant_copies(3, 8);
+    let (reference, mut case) = distant_copies(3, 120, 8);
     case.reads = long_adapters(&case.reads[0], 1500);
     each_case(&reference, vec![case], |_, mapper| {
         DISABLED.set(false);
@@ -620,18 +628,36 @@ fn retained_bytes(found: &Witnesses) -> usize {
 
 #[test]
 fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
-    let (reference, case) = distant_copies(3, 4);
-    each_case(&reference, vec![case], |_, mapper| {
-        DISABLED.set(false);
-        let memory = MemoryBudget::new(256 << 20).unwrap();
-        let mut mapper = mapper(&memory, false);
-        let found = mapper.search().unwrap();
-        let mut incumbent = mapper.question(found).unwrap();
-        let spare = incumbent.windows.keep_subsampled();
-        let found = incumbent.found;
-        assert!(found.unsolved.bytes() > 0);
-        assert!(found._memory.accounted_bytes + spare >= retained_bytes(&found));
-    });
+    // The dropped domains of the shorter reads fit in place of the anchors.
+    // Those of the longer reads do not, so all domains are solved.
+    for (length, read, fits) in [(120, 80, true), (400, 250, false)] {
+        let (reference, mut case) = distant_copies(3, length, 4);
+        let fragment = &case.reads[0];
+        case.reads = vec![
+            fragment[..read].to_vec(),
+            reverse_complement(&fragment[length - read..]),
+        ];
+        each_case(&reference, vec![case], |_, mapper| {
+            let question = |disabled| {
+                DISABLED.set(disabled);
+                let memory = MemoryBudget::new(256 << 20).unwrap();
+                let mut mapper = mapper(&memory, false);
+                let found = mapper.search().unwrap();
+                assert_eq!(found.unsolved.bytes() > 0, !disabled);
+                let Incumbent { windows, found, .. } = mapper.question(found).unwrap();
+                let unsolved = found.unsolved.bytes();
+                assert!(windows.spare_bytes() >= unsolved);
+                assert!(found._memory.accounted_bytes >= retained_bytes(&found) - unsolved);
+                (found.ranked.len(), unsolved, found._memory.accounted_bytes)
+            };
+            let full = question(true);
+            let pruned = question(false);
+            assert_eq!(pruned.1 > 0, fits);
+            // The dropped domains leave fewer witnesses.
+            assert_eq!(pruned.0 < full.0, fits);
+            assert_eq!(pruned.2 < full.2, fits);
+        });
+    }
 }
 
 /// Bisulfite conversion of a fragment strand whose CpGs are all methylated.
