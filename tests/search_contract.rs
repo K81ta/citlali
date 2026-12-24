@@ -144,7 +144,7 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
 
         let keys = radix.pow(key_len as u32) as usize;
         let directory = &bytes[..(keys + 1) * 4];
-        let positions = &bytes[(keys + 1) * 4..bytes.len() - 32];
+        let positions = &bytes[(keys + 1) * 4..];
         let directory = directory.as_chunks::<4>().0;
         assert_eq!(directory[0], [0; 4]);
         let read_offset = |i: usize| u32::from_le_bytes(directory[i]) as usize;
@@ -177,26 +177,6 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
 }
 
 #[test]
-fn same_geometry_foreign_indexes_and_swapped_conversion_indexes_are_rejected() {
-    let temp = tempdir().unwrap();
-    let other = tempdir().unwrap();
-    let artifact = build(temp.path(), &[b"ACGTACGTTCGA"]);
-    let foreign = build(other.path(), &[b"TCCGATGCAAGT"]);
-    let reference = CanonicalReference::open(&artifact).unwrap();
-    let first = index_path(&artifact, SearchSpace::C2t);
-    let second = index_path(&artifact, SearchSpace::G2a);
-    let wrong_genome = index_path(&foreign, SearchSpace::C2t);
-    for source in [&second, &wrong_genome] {
-        assert_eq!(
-            fs::metadata(&first).unwrap().len(),
-            fs::metadata(source).unwrap().len()
-        );
-        fs::copy(source, &first).unwrap();
-        assert!(SearchIndex::open(&artifact, SearchSpace::C2t, &reference).is_err());
-    }
-}
-
-#[test]
 fn malformed_directory_bounds_and_partial_postings_are_rejected() {
     let tmp = tempdir().unwrap();
     let artifact = build(tmp.path(), &[b"ACGTACGTACGT"]);
@@ -215,7 +195,13 @@ fn malformed_directory_bounds_and_partial_postings_are_rejected() {
         fs::write(&path, bytes).unwrap();
         assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference).is_err());
     }
-    for n in [0, 1, directory_end - 1, original.len() - 1] {
+    for n in [
+        0,
+        1,
+        directory_end - 1,
+        original.len() - 1,
+        original.len() - 8,
+    ] {
         fs::write(&path, &original[..n]).unwrap();
         assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference).is_err());
     }

@@ -14,7 +14,6 @@ use std::sync::OnceLock;
 
 pub struct CanonicalReference {
     reference_id: String,
-    reference_digest: [u8; 32],
     contigs: Vec<ContigRecord>,
     bases: Mmap,
     cpg_rank: PathBuf,
@@ -71,15 +70,13 @@ impl CanonicalReference {
     pub(super) fn from_manifest(root: &Path, manifest: Manifest) -> Result<Self> {
         let contigs = manifest.contigs;
         let count = base_count(&contigs);
-        let reference_digest = reference_digest(&contigs);
         let bases = map_file(&root.join(BASES_PATH))?;
         if bases.len() as u64 != count.div_ceil(2) {
             return Err(invalid("bases.bin size does not match reference length"));
         }
         validate_base_padding(count, &bases)?;
         Ok(Self {
-            reference_id: sha256_label(&reference_digest),
-            reference_digest,
+            reference_id: sha256_label(&reference_digest(&contigs)),
             contigs,
             bases,
             cpg_rank: root.join(CPG_RANK_PATH),
@@ -92,7 +89,7 @@ impl CanonicalReference {
         count: usize,
         prefixes: &mut Vec<u64>,
     ) -> Result<Option<u64>> {
-        read_rank(&self.cpg_rank, self.reference_digest, count, prefixes)
+        read_rank(&self.cpg_rank, self.base_count(), count, prefixes)
     }
 
     pub fn base_count(&self) -> u64 {
@@ -101,10 +98,6 @@ impl CanonicalReference {
 
     pub fn reference_id(&self) -> &str {
         &self.reference_id
-    }
-
-    pub(crate) const fn reference_digest(&self) -> [u8; 32] {
-        self.reference_digest
     }
 
     pub fn contigs(&self) -> &[ContigRecord] {

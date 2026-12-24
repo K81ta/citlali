@@ -8,7 +8,6 @@ mod prepare;
 mod resource;
 mod runtime;
 
-pub(crate) use contract::{component_id, ComponentRole};
 pub(crate) use cpg_rank::{CpgScan, RANK_BLOCK};
 pub(crate) use packing::{
     base_code, decode_base, occupied, packed_base_at, packed_word, BASE_CODE_T,
