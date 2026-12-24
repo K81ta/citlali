@@ -1,8 +1,6 @@
 use super::contigs::{valid_sam_reference_name, ContigRecord};
 use super::error::{invalid, Result};
-use crate::search::SearchSpace;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Seek, Write};
@@ -17,24 +15,6 @@ pub(super) const CPG_RANK_PATH: &str = "reference/cpg-rank.bin";
 pub struct Manifest {
     pub format: u32,
     pub contigs: Vec<ContigRecord>,
-}
-
-pub(crate) enum ComponentRole {
-    Search(SearchSpace),
-    CpgRank,
-}
-
-pub(crate) fn component_id(reference: [u8; 32], role: ComponentRole) -> [u8; 32] {
-    let label = match role {
-        ComponentRole::Search(space) => space.directory_name(),
-        ComponentRole::CpgRank => "cpg-rank",
-    };
-    Sha256::new()
-        .chain_update(b"CITLALI-REFERENCE-COMPONENT\0")
-        .chain_update(reference)
-        .chain_update(label.as_bytes())
-        .finalize()
-        .into()
 }
 
 pub(super) fn write_manifest(root: &Path, manifest: &Manifest) -> Result<()> {

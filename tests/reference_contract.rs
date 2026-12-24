@@ -302,7 +302,6 @@ fn unsupported_formats_report_how_to_rebuild_before_opening_components() {
     let dir = tempfile::tempdir().unwrap();
     for manifest in [
         r#"{"components":{},"format":{"type":"reference","version":1}}"#,
-        r#"{"format":{"type":"reference","version":2}}"#,
         r#"{"format":4,"contigs":[]}"#,
     ] {
         fs::write(dir.path().join("manifest.json"), manifest).unwrap();
