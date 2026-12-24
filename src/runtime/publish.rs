@@ -67,7 +67,7 @@ impl StagedDir {
     }
 }
 
-fn require_absent(target: &Path) -> io::Result<()> {
+pub(crate) fn require_absent(target: &Path) -> io::Result<()> {
     // A dangling symlink occupies the name too.
     match fs::symlink_metadata(target) {
         Ok(_) => Err(io::Error::new(

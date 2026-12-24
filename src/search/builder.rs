@@ -1,12 +1,10 @@
-use super::format::{index_path, number, put, Geometry, Header, PackedDigits, AMBIGUOUS};
+use super::format::{index_path, number, posting, put, Geometry, Header, PackedDigits, AMBIGUOUS};
 use super::{BuiltSearchComponent, Result, SearchError, SearchSpace};
 use crate::reference::{sha256_label, CanonicalReference};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-
-mod sort;
 
 const IO_CHUNK: usize = 1024 * 1024;
 const BATCH: usize = 64 * 1024;
@@ -67,7 +65,7 @@ pub(crate) fn build_component(
     directory.copy_within(width.., 0);
     let last = directory.len() - width;
     put(&mut directory[last..], width, posting_count);
-    sort::buckets(&directory, &mut postings, geometry, workers)?;
+    sort_buckets(&directory, &mut postings, geometry, workers)?;
     let path = index_path(root, space);
     fs::create_dir_all(path.parent().unwrap())?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -155,4 +153,111 @@ fn scan(
         }
     }
     Ok(())
+}
+
+fn sort_buckets(
+    directory: &[u8],
+    postings: &mut [u8],
+    geometry: Geometry,
+    groups: usize,
+) -> Result<()> {
+    check_cancelled()?;
+    if postings.is_empty() {
+        return Ok(());
+    }
+    let width = geometry.offset_width;
+    let posting_width = geometry.posting_width();
+    let first = geometry.offset(directory, 0);
+    let keys = directory.len() / width - 1;
+    if groups > 1 && keys > 1 {
+        let middle = keys / 2;
+        let split = geometry.offset(directory, middle) - first;
+        let (left, right) = postings.split_at_mut(split * posting_width);
+        let pivot = middle * width;
+        let half = groups / 2;
+        let (left, right) = rayon::join(
+            || sort_buckets(&directory[..pivot + width], left, geometry, half),
+            || sort_buckets(&directory[pivot..], right, geometry, groups - half),
+        );
+        left?;
+        return right;
+    }
+
+    let mut start = 0;
+    let mut checked_at = 0;
+    for block in directory[width..].chunks(BATCH * width) {
+        check_cancelled()?;
+        for offset in block.chunks_exact(width) {
+            let end = (number(offset, width) as usize - first) * posting_width;
+            if end - checked_at >= BATCH * posting_width {
+                check_cancelled()?;
+                // If this bucket is large, poll again as soon as its sort returns.
+                checked_at = start;
+            }
+            if end - start > posting_width {
+                let bucket = &mut postings[start..end];
+                if posting_width == 8 {
+                    // The compact little-endian integer orders by context, then position.
+                    bucket
+                        .as_chunks_mut::<8>()
+                        .0
+                        .sort_unstable_by_key(|r| u64::from_le_bytes(*r));
+                } else {
+                    bucket
+                        .as_chunks_mut::<12>()
+                        .0
+                        .sort_unstable_by_key(|r| posting(r, 8));
+                }
+            }
+            start = end;
+        }
+    }
+    check_cancelled()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_preserves_key_buckets_and_orders_by_context_then_coordinate() {
+        for base_count in [1_000, u64::from(u32::MAX) + 2] {
+            let geometry = Geometry::new(SearchSpace::Dna, base_count);
+            let width = geometry.offset_width;
+            let coordinate_width = geometry.coordinate_width;
+            let record_width = geometry.posting_width();
+            let mut directory = vec![0; 4 * width];
+            let mut bytes = Vec::new();
+            let mut expected = Vec::new();
+            for (bin, count) in [71, 0, 59].into_iter().enumerate() {
+                let mut bucket = Vec::new();
+                for i in (0..count).rev() {
+                    let coordinate = if coordinate_width == 8 && i % 3 == 0 {
+                        u64::from(u32::MAX) + 1
+                    } else {
+                        i as u64
+                    };
+                    let context = ((i + bin) % 4) as u32;
+                    let mut record = [0; 12];
+                    put(&mut record, coordinate_width, coordinate);
+                    put(&mut record[coordinate_width..], 4, u64::from(context));
+                    bytes.extend_from_slice(&record[..record_width]);
+                    bucket.push((context, coordinate));
+                }
+                bucket.sort_unstable();
+                expected.extend(bucket);
+                put(
+                    &mut directory[(bin + 1) * width..],
+                    width,
+                    expected.len() as u64,
+                );
+            }
+            sort_buckets(&directory, &mut bytes, geometry, 2).unwrap();
+            let actual: Vec<_> = bytes
+                .chunks_exact(record_width)
+                .map(|record| posting(record, coordinate_width))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
 }
