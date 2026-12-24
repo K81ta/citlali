@@ -166,7 +166,6 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let memory = resolve_memory_budget(request.memory)?;
     let paired = request.input.is_paired();
     let common_args = native_args(&request);
-    let inputs = request.input.into_lanes()?;
     let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
         Condition::from(request.end_intervals),
@@ -177,6 +176,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         paired,
         memory.budget_bytes,
     )?;
+    let inputs = request.input.into_lanes()?;
     eprintln!(
         "citlali: {} distinct placements, {} distinct quantifications on the same first {} {unit}",
         plan.groups.len(),
