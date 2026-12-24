@@ -2,7 +2,7 @@
 //! The corridor is short, so far less sequence identifies a position in it
 //! than in the genome.
 use super::packed::{base_score, PackedQuery, Scan, MISMATCH};
-use super::{outer, CandidateWindow, Ranking, SearchPolicy, SearchRoute, SearchSpace};
+use super::{outer, CandidateWindow, Ranking, Sampling, SearchPolicy, SearchRoute, SearchSpace};
 use crate::input::ReadRole;
 use crate::mapper::error::MapperError;
 use std::cmp::Reverse;
@@ -347,7 +347,7 @@ pub(super) fn rescue(
                     support_reference_start: first,
                     support_reference_end: first + run.len() as u64,
                     // Unseen copies of the locus have a mate of their own.
-                    subsampled: dropped || seed.subsampled,
+                    sampling: Sampling::MATE_CORRIDOR.when(dropped || seed.sampling.marked()),
                     max_word_conflicts: 0,
                 },
             });
@@ -359,13 +359,17 @@ pub(super) fn rescue(
     Ok(found
         .into_iter()
         .map(|mut f| {
-            f.anchor.subsampled |= loci[f.owner.index()]
+            let omitted_competitor = loci[f.owner.index()]
                 .iter()
                 .skip(per_mate)
                 .any(|&(_, other)| other + COMPETITIVE_BITS >= f.locus)
                 || omitted
                     .iter()
                     .any(|o| o.owner == f.owner && o.pair + COMPETITIVE_BITS >= f.pair);
+            f.anchor.sampling = f
+                .anchor
+                .sampling
+                .union(Sampling::MATE_COMPETITORS.when(omitted_competitor));
             f.anchor
         })
         .collect())

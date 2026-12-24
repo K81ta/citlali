@@ -6,27 +6,23 @@ Use `citlali calibrate meth` before mapping a large library when choosing how mu
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
 ```
 
-The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The settings work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of a read, and 3′ lengths count back from its last base before any adapter. Each length applies to the named read only. With `--end-3p fragment`, 3′ lengths count from the known fragment end instead. One value applies to the whole screen, including the case file, and it is recorded in `calibrate-metadata.tsv` and in `run_argv_json`.
+By default, the screen maps the **first 40,000 fragments** (pairs or single reads) once, using the supplied `--trim` and `--trim-3p` values (zero if omitted). It then tests ignore lengths from 0 to 15 bp, one end at a time, holding the other ends at their supplied settings. At all-zero settings this is one placement and 61 quantified conditions for paired reads. For single-end input, supply `-1` alone: only the two R1 ends are tested, giving 31 conditions. Use one length per option for single-end reads, including in a case file. For paired reads alternating in a single stream, use `--interleaved FILE` instead of `-1 R1 -2 R2`.
 
-Use `--interleaved FILE` instead of `-1 R1 -2 R2` for paired reads alternating in one stream. For single-end input, supply `-1` alone. Only R1 5′ and R1 3′ are swept (31 placements and 511 quantifications with the defaults). Use one length per option, including in a case file. An adapter-supported far end is profiled separately from the ordinary read end.
+End lengths work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of each read; 3′ lengths count back from its last base before any adapter. With `--end-3p fragment`, the 3′ lengths count from a known fragment end instead. This setting applies to the whole screen and is recorded in `calibrate-metadata.tsv` and `run_argv_json`.
+
+Use `--pairs N` to change the depth. All conditions in a report use the same fragments, read in input order. If the input is coordinate-sorted or starts with one lane, use a representative subset from across the library and keep mates paired.
 
 For fixed-end libraries such as RRBS or amplicons where fragments with matching endpoints should not be collapsed as PCR duplicates, pass `--no-dedup`. Fragments with identical genomic coordinates are then counted separately (while overlapping mates within a paired fragment still contribute at most one call per CpG). The grouping policy is recorded in `calibrate-metadata.tsv` (`molecule_grouping`), shown in `calibrate.html` and `calibrate-comparison.svg`, and forwarded as `--no-dedup` in the `run_argv_json` column of `calibrate.tsv`.
 
-## See individual end positions before testing trim lengths
+## Test trim lengths when needed
 
-The default tests many trim settings on the **first 1,024 fragments** (pairs or single reads). To see a small bias at one base, spend the mapping time on more fragments instead: map once without trimming and sweep only `ignore`. For example:
-
-```bash
-citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --pairs 40000 --trim-range 0:0:1 -o results/sample-profile
-```
-
-With no other end settings this gives one placement and 61 quantified settings for paired reads (31 for single-end). It can show a bias in the raw observations and how many molecule-level CpG calls ignoring those bases would cost. Unmapped bases cannot contribute to these methylation profiles: if an end maps poorly, test a trim even when the untrimmed profile looks flat. For example, to ask whether trimming R2 5′ helps placement, compare 0, 5 and 10 bases on a smaller sample, with ignore fixed at zero:
+Trimming changes placement and requires mapping again. The end profiles only count comparable bases, so a flat profile does not rule out losing bases to clipping or poor placement. To test 0, 5 and 10 bp of R2 5′ trim on a smaller prefix, with ignore set to zero:
 
 ```bash
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --ignore-range 0:0:1 --pairs 4000 -o results/sample-trim
 ```
 
-Conditions **within** each report use the same fragments. Compare trim lengths within the focused screen, not by subtracting totals from runs of different depths. The input is read in order, not randomly sampled. If it is coordinate-sorted or its first records all come from one lane, a longer prefix can still misrepresent the library. Use a representative subset drawn across the original input, keeping mates paired.
+With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. If you want the previous full sweep, use `--pairs 1024 --trim-range 0:15:1`. Compare trim settings within one report, not by comparing total counts between different prefixes.
 
 Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
 
@@ -43,7 +39,7 @@ Open `calibrate.html` in the output directory (for the first command, `results/s
 
 `calibrate-cycles.tsv` reports raw CpG, CHG, and CHH M and U counts after trim and before additional ignore, separately at each mate and end position. For each context, the denominator (`cpg_n`, `chg_n`, or `chh_n`) follows its M and U columns and equals their sum. These profiles describe observations, not final molecule counts; the per-setting molecular comparisons remain CpG-only.
 
-**How much depth is enough?** Read the count at the exact mate, end, position and context you want to interpret. As a scale for sampling noise, at 50% methylation, 25 independent observations give a standard error of about 10 percentage points; 100 give 5 points and 400 give 2.5. These are single-position standard errors, not cutoffs or confidence intervals. PCR copies and repeated observations of the same locus can make the effective count smaller. Compare several neighboring positions to the interior of the same profile. A single jump with few calls, or a flat line with very few methylated CHH calls, is not evidence for a trim length. Increase the sample if the difference of interest is smaller than this noise. High CHH depth does not make a sparse CpG or read-through profile more precise.
+**How much depth is enough?** Compare neighboring positions to the interior of the same mate, end and context. At 50% methylation, 25 independent observations give a sampling standard error of about 10 percentage points, 100 give 5, and 400 give 2.5. These are noise estimates, not cutoffs. Use that position's denominator; more CHH observations do not improve a sparse CpG profile. PCR copies and repeated sites can reduce the effective count.
 
 The two standalone vector figures, `calibrate-diagnostic.svg` and `calibrate-comparison.svg`, can be used in supplementary material. `calibrate.tsv` lists exact settings, native argument vectors (replace the input/output path placeholders), and measured counts. The companion TSVs identify the FASTQ prefix and reference, profile numerators and denominators, physical-length and boundary-support distributions, sweep membership, and changes from zero and between measured adjacent 1 bp settings. The zero of an end-specific curve fixes the other ends at their supplied values. Unmatched molecule groups and partial evidence are reported separately from call changes within a matched molecule and locus. No per-condition BAM or saved fragment file is published.
 

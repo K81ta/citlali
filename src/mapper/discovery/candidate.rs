@@ -6,7 +6,7 @@ mod packed;
 mod tests;
 
 use self::packed::{Conserved, PackedQuery};
-use super::SearchRoute;
+use super::{Sampling, SearchRoute};
 use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::error::MapperError;
@@ -32,7 +32,7 @@ pub(super) struct CandidateWindow {
     pub query_end: usize,
     pub support_reference_start: u64,
     pub support_reference_end: u64,
-    pub subsampled: bool,
+    pub sampling: Sampling,
     // An extended word is at most 31 bases. Merged words overlap, so a
     // sum would count the same incompatible observation repeatedly.
     max_word_conflicts: u8,
@@ -58,7 +58,7 @@ impl CandidateWindow {
             query_end: query_range.end,
             support_reference_start: reference_start,
             support_reference_end: reference_start + query_range.len() as u64,
-            subsampled: false,
+            sampling: Sampling::NONE,
             max_word_conflicts: 0,
         };
         let known = retained
@@ -231,7 +231,9 @@ fn collect(
                         query_end: word.start + k + usize::from(hit.right),
                         support_reference_start: position - u64::from(hit.left),
                         support_reference_end: position + k as u64 + u64::from(hit.right),
-                        subsampled: word.unexamined() > 0 || tied_omissions,
+                        sampling: Sampling::WORD_UNEXAMINED
+                            .when(word.unexamined() > 0)
+                            .union(Sampling::WORD_TIES_DROPPED.when(tied_omissions)),
                         max_word_conflicts: conflicts,
                     })
                 };
@@ -295,7 +297,7 @@ fn merge(seeds: &mut Vec<CandidateWindow>) {
                 last.query_end = last.query_end.max(seed.query_end);
                 last.support_reference_end =
                     last.support_reference_end.max(seed.support_reference_end);
-                last.subsampled &= seed.subsampled;
+                last.sampling = last.sampling.coalesced(seed.sampling);
                 last.max_word_conflicts = last.max_word_conflicts.max(seed.max_word_conflicts);
                 continue;
             }
@@ -734,7 +736,7 @@ pub(super) fn discover(
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::seed_limit_reached();
         for seed in &mut seeds {
-            seed.subsampled = true;
+            seed.sampling = seed.sampling.union(Sampling::HIT_LIMIT);
         }
     }
     seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
