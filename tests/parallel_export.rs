@@ -1,0 +1,290 @@
+//! `export` prepares archive blocks on several threads. It must behave as with one.
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactReader, ArtifactWriter};
+use citlali::fragment_record::{AnalysisMode, FragmentRecord, MoleculeGroupingPolicy};
+use citlali::reference::{
+    prepare_reference_with_components, CanonicalReference, PrepareComponents,
+    PrepareResourceRequest,
+};
+use citlali::runtime::{
+    external_sort::{ExternalSortConfig, SpillDiskTracker},
+    memory::MemoryBudget,
+};
+use citlali::workflow::command::{
+    execute_run, AnalysisRunRequest, OutputKind, OutputRequest, Outputs,
+};
+use citlali::workflow::{export, WorkflowOutputConfig};
+
+const READ: usize = 100;
+
+fn random_bases(len: usize, mut state: u64) -> Vec<u8> {
+    let next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        b"ACGT"[(state >> 40) as usize & 3]
+    };
+    std::iter::repeat_with(next).take(len).collect()
+}
+
+/// Bisulfite pairs with duplicates, two equal placements, and unmapped pairs.
+fn write_pairs(genome: &[u8], paths: [&Path; 2]) {
+    let mut fastq = [String::new(), String::new()];
+    for i in 0..600 {
+        let start = i / 2 * 97 % (genome.len() - 400);
+        let mut fragment = genome[start..start + 80 + i / 2 % 220].to_vec();
+        for (j, base) in fragment.iter_mut().enumerate() {
+            if *base == b'C' && (i + j) % 5 != 0 {
+                *base = b'T';
+            }
+        }
+        if i % 50 == 0 {
+            fragment = random_bases(300, i as u64);
+        }
+        let first = fragment.iter().map(|&base| char::from(base));
+        let second = fragment.iter().rev().map(|base| match base {
+            b'A' => 'T',
+            b'C' => 'G',
+            b'G' => 'C',
+            _ => 'A',
+        });
+        let reads: [String; 2] = [first.take(READ).collect(), second.take(READ).collect()];
+        for (text, read) in fastq.iter_mut().zip(reads) {
+            *text += &format!("@pair{i}\n{read}\n+\n{}\n", "I".repeat(read.len()));
+        }
+    }
+    for (path, text) in paths.iter().zip(fastq) {
+        fs::write(path, text).unwrap();
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    reference: CanonicalReference,
+    records: Vec<FragmentRecord>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let mut genome = random_bases(20_000, 7);
+        genome.extend_from_within(1_000..2_000);
+        let fasta = format!(">chr1\n{}\n", std::str::from_utf8(&genome).unwrap());
+        fs::write(at("ref.fa"), fasta).unwrap();
+        prepare_reference_with_components(
+            &at("ref.fa"),
+            &at("ref"),
+            &PrepareResourceRequest {
+                memory_bytes: Some(256 << 20),
+                threads: Some(2),
+            },
+            PrepareComponents::Meth,
+        )
+        .unwrap();
+        write_pairs(&genome, [&at("1.fq"), &at("2.fq")]);
+        execute_run(AnalysisRunRequest {
+            mode: AnalysisMode::MethDirectional,
+            reference: at("ref"),
+            input: citlali::input::FastqInput::Paired {
+                r1: at("1.fq"),
+                r2: at("2.fq"),
+            },
+            output: at("run"),
+            adapter_r1: None,
+            adapter_r2: None,
+            read_group: None,
+            sample: None,
+            library: None,
+            threads: Some(2),
+            memory_bytes: Some(256 << 20),
+            temp_dir: None,
+            end_intervals: Default::default(),
+            max_mate_gap: 1000,
+            outputs: OutputRequest {
+                emit: Some(Outputs::default()),
+                ..Default::default()
+            },
+            bam: Default::default(),
+            save_fragments: true,
+        })
+        .unwrap();
+        let reference = CanonicalReference::open(&at("ref")).unwrap();
+        let mut reader = open(&at("run/mapping.citlali-fragments"), &reference);
+        let records = std::iter::from_fn(|| reader.next_record().unwrap())
+            .map(|record| record.clone())
+            .collect();
+        Self {
+            root,
+            reference,
+            records,
+        }
+    }
+
+    /// Repeats the records up to `count`, in blocks of about `block_bytes`.
+    fn archive(&self, name: &str, count: usize, block_bytes: usize) -> PathBuf {
+        let source = self.root.path().join("run/mapping.citlali-fragments");
+        let path = self.root.path().join(format!("{name}.citlali-fragments"));
+        let memory = MemoryBudget::new(1 << 30).unwrap();
+        let catalog = open(&source, &self.reference).metadata().catalog.clone();
+        let metadata = ArtifactMetadata::new(&catalog, &self.reference, &memory).unwrap();
+        let mut writer = ArtifactWriter::create(&path, &metadata, block_bytes, &memory).unwrap();
+        for (i, record) in self.records.iter().cycle().take(count).enumerate() {
+            let mut record = record.clone();
+            record.global_ordinal = i as u64;
+            let mut id = serde_json::to_value(record.fragment_id).unwrap();
+            id["source_ordinal"] = i.into();
+            record.fragment_id = serde_json::from_value(id).unwrap();
+            writer.push(&record).unwrap();
+        }
+        writer.complete().unwrap();
+        path
+    }
+
+    /// The report without times, memory and the output path, then the files.
+    fn export(
+        &self,
+        archive: &Path,
+        threads: usize,
+        memory_bytes: usize,
+        grouping: Option<MoleculeGroupingPolicy>,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let root = self.root.path().join("export");
+        let sort = ExternalSortConfig {
+            temp_root: self.root.path().join("sort"),
+            run_budget_divisor: 4,
+            merge_fan_in: 4,
+        };
+        let kinds = [
+            OutputKind::Bam,
+            OutputKind::Coverage,
+            OutputKind::Pat,
+            OutputKind::CxReport,
+            OutputKind::FragmentLengthMethylation,
+        ];
+        let config = WorkflowOutputConfig {
+            root: root.clone(),
+            temp_root: sort.temp_root.clone(),
+            bam_sort: sort.clone(),
+            meth_sort: sort,
+            compression_level: 1,
+            output_threads: threads,
+            memory_bytes,
+            outputs: OutputRequest {
+                emit: Some(kinds.into_iter().collect()),
+                mbias_report: true,
+                grouping_override: grouping,
+                ..Default::default()
+            },
+            save_fragments: false,
+        };
+        let tracker = SpillDiskTracker::new();
+        let summary = export(
+            archive,
+            &self.reference,
+            &config,
+            Default::default(),
+            &tracker,
+        );
+        let mut outputs: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.display().to_string(), fs::read(path).unwrap()))
+            .collect();
+        fs::remove_dir_all(root).unwrap();
+        let summary = summary?;
+        let mut execution = serde_json::to_value(&summary.execution_summary).unwrap();
+        execution.as_object_mut().unwrap().retain(|key, _| {
+            !(key.ends_with("_ms") || key.contains("memory") || key.contains("spill"))
+        });
+        let mapping = serde_json::to_vec(&summary.mapping_summary).unwrap();
+        outputs.push(("mapping".into(), mapping));
+        outputs.push(("execution".into(), execution.to_string().into_bytes()));
+        outputs.sort();
+        Ok(outputs)
+    }
+}
+
+fn open(path: &Path, reference: &CanonicalReference) -> ArtifactReader {
+    ArtifactReader::open(path, reference, &MemoryBudget::new(1 << 30).unwrap()).unwrap()
+}
+
+fn assert_same(label: &str, actual: &[(String, Vec<u8>)], expected: &[(String, Vec<u8>)]) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.0, expected.0, "{label}");
+        assert!(actual.1 == expected.1, "{label}: {} differs", actual.0);
+    }
+}
+
+const AMPLE: usize = 2 << 30;
+
+#[test]
+fn threads_blocks_and_memory_do_not_change_the_outputs() {
+    let fixture = Fixture::new();
+    let small = fixture.archive("small", 3_000, 16 * 1024);
+    for grouping in [None, Some(MoleculeGroupingPolicy::None)] {
+        let expected = fixture.export(&small, 1, AMPLE, grouping).unwrap();
+        // 300 MB admit one extra thread, 32 MB none.
+        for (threads, memory) in [(2, AMPLE), (4, AMPLE), (4, 300 << 20), (4, 32 << 20)] {
+            let label = format!("{threads} threads, {memory} bytes, {grouping:?}");
+            let actual = fixture.export(&small, threads, memory, grouping).unwrap();
+            assert_same(&label, &actual, &expected);
+        }
+    }
+
+    // The rows of this single block exceed the memory of the extra thread, so that
+    // the caller has to take it over.
+    let large = fixture.archive("large", 16_000, 40 << 20);
+    let expected = fixture.export(&large, 1, AMPLE, None).unwrap();
+    let actual = fixture.export(&large, 2, AMPLE, None).unwrap();
+    assert_same("large block", &actual, &expected);
+}
+
+/// Replaces the payload of block `n` and gives it a valid checksum.
+fn edit_block(archive: &Path, n: usize, edit: impl FnOnce(&mut Vec<u8>)) {
+    let mut bytes = fs::read(archive).unwrap();
+    let field = |bytes: &[u8], at: usize| {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+    };
+    let mut block = 12 + field(&bytes, 8);
+    for _ in 0..n {
+        block += 36 + field(&bytes, block + 24);
+    }
+    assert_eq!(&bytes[block..block + 4], b"BLK1");
+    let payload = block + 36..block + 36 + field(&bytes, block + 24);
+    let mut decoded = vec![0; field(&bytes, block + 28)];
+    let length = zstd_safe::decompress(&mut decoded[..], &bytes[payload.clone()]).unwrap();
+    assert_eq!(length, decoded.len());
+    edit(&mut decoded);
+    // Equal lengths mark a block that is not compressed.
+    let length = (decoded.len() as u32).to_le_bytes();
+    bytes[block + 24..block + 28].copy_from_slice(&length);
+    bytes[block + 32..block + 36].copy_from_slice(&crc32fast::hash(&decoded).to_le_bytes());
+    bytes.splice(payload, decoded);
+    fs::write(archive, bytes).unwrap();
+}
+
+#[test]
+fn a_bad_block_ends_the_export_as_with_one_thread() {
+    let fixture = Fixture::new();
+    let archive = fixture.archive("bad", 3_000, 16 * 1024);
+    let export = |threads| fixture.export(&archive, threads, AMPLE, None).unwrap_err();
+
+    // A later defect, found first by the caller, must not hide the earlier one.
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+    let truncated = export(1);
+    assert_eq!(export(4), truncated);
+
+    edit_block(&archive, 5, |records| {
+        let quality = records.windows(20).rposition(|w| w == [b'I'; 20]).unwrap();
+        records[quality] = 1;
+    });
+    let invalid = export(1);
+    assert!(invalid.contains("QUAL"), "{invalid}");
+    assert_ne!(invalid, truncated);
+    for threads in [2, 4, 8] {
+        assert_eq!(export(threads), invalid);
+    }
+}

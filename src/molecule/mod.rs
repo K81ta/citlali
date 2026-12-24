@@ -14,7 +14,7 @@ use crate::output::{BamConsumer, BamProjectedRecord, BamProjector};
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::{vec_bytes, MemoryBudget};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MoleculeSummary {
@@ -176,6 +176,32 @@ pub(crate) struct Prepared {
     candidate: Option<Candidate>,
     /// Evidence that bypasses grouping, with the ordinal of its record.
     ungrouped: Option<(MolecularEvidence, u64)>,
+}
+
+impl Prepared {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes: usize = self.blocked.iter().flatten().map(Vec::capacity).sum();
+        let mut bam = &self.unresolved;
+        let mut evidence = self.ungrouped.as_ref().map(|(evidence, _)| evidence);
+        if let Some(candidate) = &self.candidate {
+            bytes += candidate.key.capacity();
+            match &candidate.payload {
+                CandidatePayload::Complete {
+                    junction_cuts,
+                    bam: rows,
+                    evidence: calls,
+                    ..
+                } => {
+                    bytes += vec_bytes(junction_cuts);
+                    (bam, evidence) = (rows, Some(calls));
+                }
+                CandidatePayload::Partial { evidence: rows, .. } => evidence = Some(rows),
+                CandidatePayload::EndpointBlocked => {}
+            }
+        }
+        let rows: usize = bam.iter().map(BamProjectedRecord::heap_bytes).sum();
+        bytes + vec_bytes(bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
+    }
 }
 
 impl Grouping {

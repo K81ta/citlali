@@ -2,11 +2,12 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::summary::MappingTally;
+pub(crate) use super::summary::{add_input_identity, MappingTally};
 use crate::fragment_record::{
     AllBestInvariant, CapturedFragmentRecord, ComponentConfidence, FragmentRecord, MappingState,
     MappingSummary, MapqEvidence, MoleculeGroupingPolicy, MoleculeKeyDerivability,
@@ -647,16 +648,33 @@ impl ArtifactWriter {
 
 pub struct ArtifactReader {
     input: BufReader<File>,
-    metadata: ArtifactMetadata,
+    metadata: Arc<ArtifactMetadata>,
     hash: Sha256,
-    block: Vec<u8>,
-    cursor: usize,
-    block_remaining: u32,
+    /// The first ordinal of the next block, or none after the last block.
+    next_ordinal: Option<u64>,
+    block: Option<BlockRecords>,
     tally: MappingTally,
     summary: Option<ArtifactSummary>,
     memory: MemoryBudget,
-    account: MemoryAccount,
-    metadata_bytes: usize,
+    _account: MemoryAccount,
+}
+
+/// A block as stored in the file, with a verified checksum.
+pub(crate) struct StoredBlock {
+    count: u32,
+    first: u64,
+    decoded_len: usize,
+    payload: Vec<u8>,
+    _credit: MemoryAccount,
+}
+
+/// The records of a decoded block.
+pub(crate) struct BlockRecords {
+    bytes: Vec<u8>,
+    cursor: usize,
+    remaining: u32,
+    ordinal: u64,
+    _credit: MemoryAccount,
 }
 
 pub struct AdmittedFragmentRecord {
@@ -738,19 +756,17 @@ impl ArtifactReader {
             .map_err(ArtifactError::Resource)?;
         Ok(Self {
             input,
-            metadata,
+            metadata: Arc::new(metadata),
             hash,
-            block: Vec::new(),
-            cursor: 0,
-            block_remaining: 0,
+            next_ordinal: Some(0),
+            block: None,
             tally: MappingTally::new(),
             summary: None,
             memory: memory.clone(),
-            account,
-            metadata_bytes,
+            _account: account,
         })
     }
-    pub fn metadata(&self) -> &ArtifactMetadata {
+    pub fn metadata(&self) -> &Arc<ArtifactMetadata> {
         &self.metadata
     }
     pub fn summary(&self) -> Option<&ArtifactSummary> {
@@ -772,108 +788,176 @@ impl ArtifactReader {
         if self.summary.is_some() {
             return Ok(None);
         }
-        if self.block_remaining == 0 {
-            self.block = Vec::new();
-            self.account
-                .ensure(self.metadata_bytes)
+        while self.block.is_some() || self.start_next_block()? {
+            if let Some(record) = self.next_in_block(rekey)? {
+                return Ok(Some(record));
+            }
+        }
+        self.read_trailer()?;
+        Ok(None)
+    }
+
+    fn start_next_block(&mut self) -> Result<bool> {
+        let block = self.next_block()?;
+        block.map(|block| self.start_block(block)).transpose()?;
+        Ok(self.block.is_some())
+    }
+
+    /// Lets `next_in_block` return the records of this block, the next one in input order.
+    pub(crate) fn start_block(&mut self, block: StoredBlock) -> Result<()> {
+        self.block = Some(block.decode(&self.memory)?);
+        Ok(())
+    }
+
+    pub(crate) fn next_in_block(
+        &mut self,
+        rekey: Option<MoleculeGroupingPolicy>,
+    ) -> Result<Option<(AdmittedFragmentRecord, MoleculeKeyDerivability)>> {
+        let Some(block) = &mut self.block else {
+            return Ok(None);
+        };
+        let Some((record, _scratch)) = block.next(&self.metadata, &self.memory)? else {
+            self.block = None;
+            return Ok(None);
+        };
+        // Verify the saved tally under the original policy. If export changes it,
+        // derive the output key while the per-record scratch credit is still held.
+        let key = self.tally.push(&record, &self.metadata.catalog)?;
+        let key = rekey.map_or(key, |policy| record.molecule_key(policy));
+        Ok(Some((record, key)))
+    }
+
+    fn read_trailer(&mut self) -> Result<()> {
+        let mut size = [0u8; 4];
+        self.input.read_exact(&mut size).map_err(err)?;
+        let n = u32::from_le_bytes(size) as usize;
+        if n > MAX_TRAILER {
+            return Err(err("artifact trailer exceeds size limit"));
+        }
+        let _encoded_credit = self
+            .memory
+            .reserve_now(n)
+            .map_err(ArtifactError::Resource)?;
+        let mut bytes = vec![0; n];
+        self.input.read_exact(&mut bytes).map_err(err)?;
+        let mut crc = [0u8; 4];
+        self.input.read_exact(&mut crc).map_err(err)?;
+        if u32::from_le_bytes(crc) != crc32fast::hash(&bytes) {
+            return Err(err("artifact trailer checksum mismatch"));
+        }
+        let summary: ArtifactSummary = postcard::from_bytes(&bytes).map_err(err)?;
+        if summary.artifact_integrity != digest(&self.hash)
+            || summary.logical_input_identity != self.tally.logical_input_identity()
+            || summary.mapping.fragments != self.tally.fragments()
+            || summary.mapping.states != self.tally.states()
+            || summary.mapping.counts != *self.tally.counts()
+        {
+            return Err(err("artifact summary mismatch"));
+        }
+        let mut extra = [0u8; 1];
+        if self.input.read(&mut extra).map_err(err)? != 0 {
+            return Err(err("trailing artifact bytes"));
+        }
+        self.tally = MappingTally::new();
+        self.summary = Some(summary);
+        Ok(())
+    }
+
+    /// Adds a block that was prepared elsewhere, in input order.
+    pub(crate) fn tally_block(&mut self, block: MappingTally, input: &[u8]) -> Result<()> {
+        Ok(self.tally.append(block, input)?)
+    }
+
+    /// Reads and checks the next block, up to the trailer.
+    pub(crate) fn next_block(&mut self) -> Result<Option<StoredBlock>> {
+        let Some(next_ordinal) = self.next_ordinal else {
+            return Ok(None);
+        };
+        let mut tag = [0u8; 4];
+        self.input
+            .read_exact(&mut tag)
+            .map_err(|_| err("truncated artifact block or trailer"))?;
+        if &tag == END {
+            self.next_ordinal = None;
+            return Ok(None);
+        }
+        if &tag != BLOCK {
+            return Err(err("invalid artifact block marker"));
+        }
+        let mut fields = [0u8; 32];
+        self.input.read_exact(&mut fields).map_err(err)?;
+        let count = u32::from_le_bytes(fields[0..4].try_into().unwrap());
+        let first = u64::from_le_bytes(fields[4..12].try_into().unwrap());
+        let last = u64::from_le_bytes(fields[12..20].try_into().unwrap());
+        let stored_len = u32::from_le_bytes(fields[20..24].try_into().unwrap()) as usize;
+        let decoded_len = u32::from_le_bytes(fields[24..28].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(fields[28..32].try_into().unwrap());
+        if count == 0
+            || first != next_ordinal
+            || last
+                != first
+                    .checked_add(count as u64 - 1)
+                    .ok_or("ordinal overflow")?
+            || stored_len == 0
+            || stored_len > decoded_len
+            || decoded_len > MAX_BLOCK
+            || decoded_len / 4 < count as usize
+        {
+            return Err(err("invalid artifact block bounds"));
+        }
+        let (mut payload, credit) = codec_buffer(&self.memory, stored_len, 0)?;
+        self.input.read_exact(&mut payload).map_err(err)?;
+        if crc32fast::hash(&payload) != crc {
+            return Err(err("artifact block checksum mismatch"));
+        }
+        self.hash.update(tag);
+        self.hash.update(fields);
+        self.hash.update(&payload);
+        self.next_ordinal = Some(last + 1);
+        Ok(Some(StoredBlock {
+            count,
+            first,
+            decoded_len,
+            payload,
+            _credit: credit,
+        }))
+    }
+}
+
+impl StoredBlock {
+    pub(crate) fn decode(&self, memory: &MemoryBudget) -> Result<BlockRecords> {
+        let (mut bytes, credit) = codec_buffer(memory, self.decoded_len, 0)?;
+        if self.payload.len() < self.decoded_len {
+            let _workspace = memory
+                .reserve_now(decompression_workspace())
                 .map_err(ArtifactError::Resource)?;
-            let mut tag = [0u8; 4];
-            self.input
-                .read_exact(&mut tag)
-                .map_err(|_| err("truncated artifact block or trailer"))?;
-            if &tag == END {
-                let mut size = [0u8; 4];
-                self.input.read_exact(&mut size).map_err(err)?;
-                let n = u32::from_le_bytes(size) as usize;
-                if n > MAX_TRAILER {
-                    return Err(err("artifact trailer exceeds size limit"));
-                }
-                let _encoded_credit = self
-                    .memory
-                    .reserve_now(n)
-                    .map_err(ArtifactError::Resource)?;
-                let mut bytes = vec![0; n];
-                self.input.read_exact(&mut bytes).map_err(err)?;
-                let mut crc = [0u8; 4];
-                self.input.read_exact(&mut crc).map_err(err)?;
-                if u32::from_le_bytes(crc) != crc32fast::hash(&bytes) {
-                    return Err(err("artifact trailer checksum mismatch"));
-                }
-                let summary: ArtifactSummary = postcard::from_bytes(&bytes).map_err(err)?;
-                if summary.artifact_integrity != digest(&self.hash)
-                    || summary.logical_input_identity != self.tally.logical_input_identity()
-                    || summary.mapping.fragments != self.tally.fragments()
-                    || summary.mapping.states != self.tally.states()
-                    || summary.mapping.counts != *self.tally.counts()
-                {
-                    return Err(err("artifact summary mismatch"));
-                }
-                let mut extra = [0u8; 1];
-                if self.input.read(&mut extra).map_err(err)? != 0 {
-                    return Err(err("trailing artifact bytes"));
-                }
-                self.tally = MappingTally::new();
-                self.summary = Some(summary);
-                return Ok(None);
-            }
-            if &tag != BLOCK {
-                return Err(err("invalid artifact block marker"));
-            }
-            let mut fields = [0u8; 32];
-            self.input.read_exact(&mut fields).map_err(err)?;
-            let count = u32::from_le_bytes(fields[0..4].try_into().unwrap());
-            let first = u64::from_le_bytes(fields[4..12].try_into().unwrap());
-            let last = u64::from_le_bytes(fields[12..20].try_into().unwrap());
-            let stored_len = u32::from_le_bytes(fields[20..24].try_into().unwrap()) as usize;
-            let decoded_len = u32::from_le_bytes(fields[24..28].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(fields[28..32].try_into().unwrap());
-            if count == 0
-                || first != self.tally.fragments()
-                || last
-                    != first
-                        .checked_add(count as u64 - 1)
-                        .ok_or("ordinal overflow")?
-                || stored_len == 0
-                || stored_len > decoded_len
-                || decoded_len > MAX_BLOCK
-                || decoded_len / 4 < count as usize
-            {
-                return Err(err("invalid artifact block bounds"));
-            }
-            grow_buffer(
-                &mut self.block,
-                decoded_len,
-                &mut self.account,
-                self.metadata_bytes,
-            )?;
-            let mut compressed = if stored_len < decoded_len {
-                Some(codec_buffer(
-                    &self.memory,
-                    stored_len,
-                    decompression_workspace(),
-                )?)
-            } else {
-                None
-            };
-            let payload = compressed
-                .as_mut()
-                .map_or(self.block.as_mut_slice(), |(bytes, _)| bytes.as_mut_slice());
-            self.input.read_exact(payload).map_err(err)?;
-            if crc32fast::hash(payload) != crc {
-                return Err(err("artifact block checksum mismatch"));
-            }
-            self.hash.update(tag);
-            self.hash.update(fields);
-            self.hash.update(payload);
-            if let Some((compressed, _)) = &compressed {
-                decode_block(compressed, &mut self.block)?;
-            }
-            self.cursor = 0;
-            self.block_remaining = count;
+            decode_block(&self.payload, &mut bytes)?;
+        } else {
+            bytes.copy_from_slice(&self.payload);
+        }
+        Ok(BlockRecords {
+            bytes,
+            cursor: 0,
+            remaining: self.count,
+            ordinal: self.first,
+            _credit: credit,
+        })
+    }
+}
+
+impl BlockRecords {
+    /// The next record, and the credit for its validation and molecule key.
+    pub(crate) fn next(
+        &mut self,
+        metadata: &ArtifactMetadata,
+        memory: &MemoryBudget,
+    ) -> Result<Option<(AdmittedFragmentRecord, MemoryCredit)>> {
+        if self.remaining == 0 {
+            return Ok(None);
         }
         let length_end = self.cursor.checked_add(4).ok_or("block length overflow")?;
         let length: [u8; 4] = self
-            .block
+            .bytes
             .get(self.cursor..length_end)
             .ok_or("truncated record length")?
             .try_into()
@@ -883,38 +967,32 @@ impl ArtifactReader {
         if n > MAX_RECORD {
             return Err(err("record exceeds size limit"));
         }
-        let encoded = self.block.get(length_end..end).ok_or("truncated record")?;
+        let encoded = self.bytes.get(length_end..end).ok_or("truncated record")?;
         let (owned_bytes, record_bytes) = admission::record(encoded)?;
-        let mut credit = self
-            .memory
+        let mut credit = memory
             .reserve_now(record_bytes)
             .map_err(ArtifactError::Resource)?;
         let record = decode_record(encoded)?;
-        record.validate_catalog(&self.metadata.catalog)?;
-        record.validate_reference_bounds(&self.metadata.contigs)?;
-        if record.global_ordinal != self.tally.fragments() {
+        record.validate_catalog(&metadata.catalog)?;
+        record.validate_reference_bounds(&metadata.contigs)?;
+        if record.global_ordinal != self.ordinal {
             return Err(err("artifact record ordinal mismatch"));
         }
         self.cursor = end;
-        self.block_remaining -= 1;
-        if self.block_remaining == 0 && self.cursor != self.block.len() {
+        self.ordinal += 1;
+        self.remaining -= 1;
+        if self.remaining == 0 && self.cursor != self.bytes.len() {
             return Err(err("artifact block has trailing bytes"));
         }
-        // Verify the saved tally under the original policy. If export changes it,
-        // derive the output key while the per-record scratch credit is still held.
-        let key = self.tally.push(&record, &self.metadata.catalog)?;
-        let key = rekey.map_or(key, |policy| record.molecule_key(policy));
-        drop(
-            credit
-                .split_off_bytes(record_bytes - owned_bytes)
-                .expect("admission covers owned decode"),
-        );
+        let scratch = credit
+            .split_off_bytes(record_bytes - owned_bytes)
+            .expect("admission covers owned decode");
         Ok(Some((
             AdmittedFragmentRecord {
                 record,
                 _memory: credit,
             },
-            key,
+            scratch,
         )))
     }
 }

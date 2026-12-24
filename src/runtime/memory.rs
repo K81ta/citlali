@@ -8,6 +8,10 @@ use std::time::Duration;
 
 const CANCEL_POLL: Duration = Duration::from_millis(10);
 
+pub(crate) fn vec_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
+
 pub(crate) fn btree_bytes<K, V>(entries: usize) -> usize {
     const {
         assert!(std::mem::align_of::<K>() <= 16);

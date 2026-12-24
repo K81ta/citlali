@@ -75,6 +75,28 @@ impl MbiasAccumulator {
         Ok(())
     }
 
+    /// Adds what another accumulator observed. It has no final support yet.
+    pub(super) fn append(&mut self, block: Self) -> Result<(), String> {
+        debug_assert!(block.data.final_support.is_empty());
+        for (cycle, counts) in block.data.pre_exclusion {
+            if !self.data.pre_exclusion.contains_key(&cycle) {
+                self.reserve(2 * 1024)?;
+            }
+            self.data
+                .pre_exclusion
+                .entry(cycle)
+                .or_default()
+                .add(counts);
+        }
+        for (cycle, counts) in block.data.far_end {
+            if !self.data.far_end.contains_key(&cycle) {
+                self.reserve(1024)?;
+            }
+            self.data.far_end.entry(cycle).or_default().add(counts);
+        }
+        Ok(())
+    }
+
     pub(super) fn into_data(self) -> MbiasData {
         self.data
     }

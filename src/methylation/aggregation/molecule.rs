@@ -16,7 +16,7 @@ use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+use crate::runtime::memory::{vec_bytes, MemoryBudget, MemoryCredit};
 
 use super::call_records::{CallRecords, GroupCalls, Item, Locus};
 use super::coverage::{CoverageWriter, TableStats};
@@ -186,6 +186,18 @@ pub struct RawCycleEvidence {
     /// Array index 0 = CG, 1 = CHG, 2 = CHH.
     pub r1: [ChemistryEvidenceCounts; 3],
     pub r2: [ChemistryEvidenceCounts; 3],
+}
+
+impl RawCycleEvidence {
+    pub(super) fn add(&mut self, other: Self) {
+        let totals = self.r1.iter_mut().chain(&mut self.r2);
+        for (total, counts) in totals.zip(other.r1.into_iter().chain(other.r2)) {
+            total.c2t_m += counts.c2t_m;
+            total.c2t_u += counts.c2t_u;
+            total.g2a_m += counts.g2a_m;
+            total.g2a_u += counts.g2a_u;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -542,6 +554,16 @@ fn canonical_cpg(pos: u64, orientation: GenomicOrientation) -> u64 {
 }
 
 impl MolecularEvidence {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let details = match &self.details {
+            SiteDetails::None => 0,
+            SiteDetails::Contributors(rows) => vec_bytes(rows),
+            SiteDetails::Partial(rows) => vec_bytes(rows),
+        };
+        let calls: usize = self.tiles.iter().map(|tile| vec_bytes(&tile.calls)).sum();
+        details + vec_bytes(&self.tiles) + calls
+    }
+
     pub(crate) fn length_tag(&self) -> Option<u8> {
         self.length_bin.map(|bin| bin as u8)
     }
@@ -814,6 +836,32 @@ impl<'a> MolecularMethylationConsumer<'a> {
 }
 
 impl EvidenceBuilder<'_> {
+    /// A builder with the same settings and its own counts, charged to `memory`.
+    pub(crate) fn fork(&self, memory: &MemoryBudget) -> Self {
+        let mbias = self.mbias.as_ref();
+        Self {
+            metrics: MolecularMethylationMetrics::default(),
+            mbias: mbias.map(|_| MbiasAccumulator::new(memory)),
+            ..*self
+        }
+    }
+
+    /// Adds the counts of a fork.
+    pub(crate) fn join(&mut self, fork: Self) -> Result<(), String> {
+        let (total, counts) = (&mut self.metrics, fork.metrics);
+        total.fragments += counts.fragments;
+        total.unavailable_keys += counts.unavailable_keys;
+        total.confidence_rejected_fragments += counts.confidence_rejected_fragments;
+        let (total, counts) = (&mut total.details, counts.details);
+        total.whole_confidence_rejected_fragments += counts.whole_confidence_rejected_fragments;
+        total.component_confidence_rejected_fragments +=
+            counts.component_confidence_rejected_fragments;
+        match (&mut self.mbias, fork.mbias) {
+            (Some(total), Some(counts)) => total.append(counts),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn unavailable(&mut self) {
         self.metrics.fragments += 1;
         self.metrics.unavailable_keys += 1;

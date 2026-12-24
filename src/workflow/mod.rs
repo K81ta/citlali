@@ -9,6 +9,7 @@ use command::{OutputKind, OutputRequest, Outputs};
 use contigs::ContigTally;
 
 mod contigs;
+mod parallel_export;
 
 use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
@@ -602,6 +603,14 @@ fn export_inner(
         .outputs
         .grouping_override
         .filter(|&policy| policy != catalog.sources()[0].molecule_grouping);
+    parallel_export::blocks(
+        &mut reader,
+        &mut downstream,
+        rekey,
+        &memory,
+        config.output_threads,
+    )?;
+    // With one thread all records, otherwise only the trailer.
     while let Some((record, key)) = reader.next_record_with_molecule_key(rekey)? {
         downstream.push(&record, key)?;
     }
