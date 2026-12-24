@@ -47,6 +47,12 @@ For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces 
 - **Exhaustive oracle.** Its scope is the small reference, ungapped, within `MAX_EDITS`. There, a true segment is `unique`, `tied` with another placement, or worse than one (`better_alt`).
 - **Fragments.** Each part of a true segment that a mate reads is judged alone, so a correct mate cannot hide a wrong or unmapped one. `complete_correct` needs every genomic base right. `all_units_touched_right` ignores clipping and is counted apart.
 
+### Do additional retained rivals predict incorrect placement?
+
+`python3 placement_bench/competitor_counts.py REFERENCE.fa PANEL BASELINE_RUN > rivals.tsv` joins each fragment's native MAPQ and truth outcome to the scores of the distinct placement identities actually retained. Run it separately on development and held-out panels, without enlarging the search or injecting truth. Count `any_wrong`, alternative/tied, partially recovered and fully correct fragments separately in each score bin. Keep search-limited and unlimited fragments separate.
+
+The trial lowers the best–runner-up margin by `round(10 log10(sum(exp(s_i - s_2))))`, with natural-log scores relative to the runner-up, then applies the native search allowance and confidence ceilings. Two equally strong rivals lower an uncapped margin by 3 Phred; a much weaker rival contributes little. If the strongest competitor is only an unsolved bound, no scored rival is available, the search has an unresolved competitor, or the top is tied, the trial leaves MAPQ alone. Report these strata separately. The retained list is capped and omits undiscovered placements: this comparison is not a normalized posterior. Its unit is the whole fragment, not a mate, component, or molecule-CpG call; no output or counting policy changes.
+
 ### External simulators
 
 `external_sim.py` runs an independent simulator and writes the reads and `truth.tsv.gz` that `score.py` reads. Read names become `ext_<n>` in random order, so they carry no truth. Its docstring lists the coordinate, strand and CIGAR conventions.
