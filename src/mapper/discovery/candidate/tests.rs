@@ -51,7 +51,7 @@ fn genome(contigs: &[Vec<u8>]) -> Genome {
     std::fs::write(&fasta, text).unwrap();
     prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
-    let index = SearchIndex::open(&artifact, DNA, reference.reference_id()).unwrap();
+    let index = SearchIndex::open(&artifact, DNA, &reference).unwrap();
     Genome {
         _dir: dir,
         reference,

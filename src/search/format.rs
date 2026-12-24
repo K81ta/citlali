@@ -1,8 +1,6 @@
-use super::{Result, SearchError, SearchSpace, INDEX_FILE_NAME, INDEX_SCHEMA_VERSION};
+use super::{SearchError, SearchSpace, INDEX_FILE_NAME};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"CITLSDX\0";
-const HEADER_BYTES: usize = 80;
 const CONTEXT_BASES: u64 = 8;
 pub(super) const AMBIGUOUS: u8 = u8::MAX;
 
@@ -10,7 +8,7 @@ pub(super) fn invalid(message: impl Into<String>) -> SearchError {
     SearchError::Invalid(message.into())
 }
 
-pub(super) fn index_path(root: &Path, space: SearchSpace) -> PathBuf {
+pub(crate) fn index_path(root: &Path, space: SearchSpace) -> PathBuf {
     root.join("search")
         .join(space.directory_name())
         .join(INDEX_FILE_NAME)
@@ -45,14 +43,6 @@ pub(super) fn posting(bytes: &[u8], coordinate_width: usize) -> (u32, u64) {
     }
 }
 
-fn space_code(space: SearchSpace) -> u8 {
-    match space {
-        SearchSpace::Dna => 0,
-        SearchSpace::C2t => 1,
-        SearchSpace::G2a => 2,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Geometry {
     pub key_len: usize,
@@ -60,7 +50,7 @@ pub(super) struct Geometry {
     pub key_count: u32,
     pub offset_width: usize,
     pub coordinate_width: usize,
-    posting_bound: u64,
+    pub posting_bound: u64,
 }
 
 impl Geometry {
@@ -89,18 +79,14 @@ impl Geometry {
         (self.key_count as usize + 1) * self.offset_width
     }
 
-    pub(super) fn directory_end(self) -> usize {
-        HEADER_BYTES + self.directory_bytes()
-    }
-
     pub(super) fn posting_width(self) -> usize {
         self.coordinate_width + 4
     }
 
-    pub(super) fn file_size(self, posting_count: u64) -> Option<usize> {
+    pub(super) fn payload_size(self, posting_count: u64) -> Option<usize> {
         posting_count
             .checked_mul(self.posting_width() as u64)
-            .and_then(|size| size.checked_add(self.directory_end() as u64))
+            .and_then(|size| size.checked_add(self.directory_bytes() as u64))
             .filter(|&size| size <= isize::MAX as u64)
             .map(|size| size as usize)
     }
@@ -112,88 +98,7 @@ impl Geometry {
 
 pub(crate) fn build_memory_bound(space: SearchSpace, base_count: u64) -> Option<u64> {
     let geometry = Geometry::new(space, base_count);
-    Some(geometry.file_size(geometry.posting_bound)? as u64)
-}
-
-pub(super) struct Header {
-    pub posting_count: usize,
-    pub geometry: Geometry,
-}
-
-impl Header {
-    pub(super) fn encode(
-        space: SearchSpace,
-        reference_digest: [u8; 32],
-        base_count: u64,
-        posting_count: u64,
-        geometry: Geometry,
-    ) -> [u8; HEADER_BYTES] {
-        let mut bytes = [0; HEADER_BYTES];
-        bytes[..8].copy_from_slice(MAGIC);
-        put(&mut bytes[8..], 4, u64::from(INDEX_SCHEMA_VERSION));
-        put(&mut bytes[12..], 4, HEADER_BYTES as u64);
-        bytes[16] = space_code(space);
-        bytes[17] = geometry.key_len as u8;
-        bytes[18] = geometry.stride as u8;
-        bytes[19] = geometry.offset_width as u8;
-        bytes[20] = geometry.coordinate_width as u8;
-        bytes[24..56].copy_from_slice(&reference_digest);
-        put(&mut bytes[56..], 8, base_count);
-        put(&mut bytes[64..], 8, posting_count);
-        bytes
-    }
-
-    pub(super) fn read(
-        bytes: &[u8],
-        space: SearchSpace,
-        expected_digest: [u8; 32],
-    ) -> Result<Self> {
-        if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
-            return Err(invalid("invalid search index header or magic"));
-        }
-        let version = number(&bytes[8..], 4);
-        if version != u64::from(INDEX_SCHEMA_VERSION) {
-            return Err(invalid(format!(
-                "unsupported search index schema version {version}"
-            )));
-        }
-        if number(&bytes[12..], 4) != HEADER_BYTES as u64
-            || bytes[21..24] != [0; 3]
-            || bytes[72..80] != [0; 8]
-        {
-            return Err(invalid(
-                "invalid search index header size or reserved fields",
-            ));
-        }
-        if bytes[16] != space_code(space) {
-            return Err(invalid("search index logical search space mismatch"));
-        }
-        if bytes[24..56] != expected_digest {
-            return Err(invalid(
-                "search index canonical reference identity mismatch",
-            ));
-        }
-        let base_count = number(&bytes[56..], 8);
-        let posting_count = number(&bytes[64..], 8);
-        let geometry = Geometry::new(space, base_count);
-        if bytes[17] as usize != geometry.key_len
-            || bytes[18] as usize != geometry.stride
-            || bytes[19] as usize != geometry.offset_width
-            || bytes[20] as usize != geometry.coordinate_width
-            || posting_count > geometry.posting_bound
-            || geometry.file_size(posting_count) != Some(bytes.len())
-        {
-            return Err(invalid("search index geometry or file size mismatch"));
-        }
-        Ok(Self {
-            posting_count: posting_count as usize,
-            geometry,
-        })
-    }
-}
-
-pub(super) fn directory(bytes: &[u8], geometry: Geometry) -> &[u8] {
-    &bytes[HEADER_BYTES..geometry.directory_end()]
+    Some(geometry.payload_size(geometry.posting_bound)? as u64)
 }
 
 pub(super) struct PackedDigits<'a> {

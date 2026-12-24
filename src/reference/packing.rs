@@ -1,7 +1,6 @@
 use super::error::{invalid, Result};
 use memmap2::{Mmap, MmapOptions};
-use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -37,37 +36,6 @@ impl ByteBatch {
     }
 }
 
-pub(super) struct DigestFile {
-    writer: BufWriter<File>,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl DigestFile {
-    pub(super) fn create(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-        Ok(Self {
-            writer: BufWriter::new(file),
-            hasher: Sha256::new(),
-            bytes: 0,
-        })
-    }
-
-    pub(super) fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer.write_all(bytes)?;
-        self.hasher.update(bytes);
-        self.bytes += bytes.len() as u64;
-        Ok(())
-    }
-
-    pub(super) fn finish(mut self) -> Result<(u64, [u8; 32])> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_all()?;
-        let digest: [u8; 32] = self.hasher.finalize().into();
-        Ok((self.bytes, digest))
-    }
-}
-
 #[derive(Default)]
 struct NibblePacker {
     pending_high: Option<u8>,
@@ -89,35 +57,32 @@ impl NibblePacker {
 }
 
 pub(super) struct GlobalBaseWriter {
-    file: DigestFile,
-    batch: ByteBatch,
+    file: BufWriter<File>,
     packer: NibblePacker,
 }
 
 impl GlobalBaseWriter {
     pub(super) fn new(path: &Path) -> Result<Self> {
         Ok(Self {
-            file: DigestFile::create(path)?,
-            batch: ByteBatch::new(),
+            file: BufWriter::new(File::create_new(path)?),
             packer: NibblePacker::default(),
         })
     }
 
     pub(super) fn push(&mut self, code: u8) -> Result<()> {
         if let Some(byte) = self.packer.push(code) {
-            if let Some(bytes) = self.batch.push(byte) {
-                self.file.write_all(bytes)?;
-            }
+            self.file.write_all(&[byte])?;
         }
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<(u64, [u8; 32])> {
-        self.file.write_all(self.batch.tail())?;
+    pub(super) fn finish(mut self) -> Result<()> {
         if let Some(byte) = self.packer.finish() {
             self.file.write_all(&[byte])?;
         }
-        self.file.finish()
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
+        Ok(())
     }
 }
 

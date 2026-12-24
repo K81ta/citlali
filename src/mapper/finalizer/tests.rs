@@ -297,12 +297,7 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
 fn exact_repeat_becomes_ambiguous_without_detail_changing_identity() {
     let (temp, reference, batch) = fixture(b"ACACACACACAC", b"ACACACAC", None);
     let artifact = temp.path().join("tiny.ref");
-    let index = SearchIndex::open(
-        &artifact,
-        crate::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    let index = SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
     let memory = MemoryBudget::new(128 << 20).unwrap();
@@ -337,12 +332,7 @@ fn exact_repeat_becomes_ambiguous_without_detail_changing_identity() {
 fn separated_pe_keeps_observed_pieces_separate() {
     let (temp, reference, batch) = fixture(b"AACCGGTTAATTCCGGTTAA", b"AACCGGTT", Some(b"TTAACCGG"));
     let artifact = temp.path().join("tiny.ref");
-    let index = SearchIndex::open(
-        &artifact,
-        crate::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    let index = SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
     let memory = MemoryBudget::new(128 << 20).unwrap();

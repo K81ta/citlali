@@ -1,7 +1,6 @@
-use super::format::{index_path, number, put, Geometry, Header, PackedDigits, AMBIGUOUS};
-use super::{BuiltSearchComponent, Result, SearchError, SearchSpace};
-use crate::reference::{sha256_label, CanonicalReference};
-use sha2::{Digest, Sha256};
+use super::format::{index_path, number, put, Geometry, PackedDigits, AMBIGUOUS};
+use super::{Result, SearchError, SearchSpace};
+use crate::reference::{component_id, CanonicalReference, ComponentRole};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -18,12 +17,10 @@ fn check_cancelled() -> Result<()> {
 pub(crate) fn build_component(
     root: &Path,
     reference: &CanonicalReference,
-    reference_digest: [u8; 32],
     space: SearchSpace,
-    base_count: u64,
     workers: usize,
-) -> Result<BuiltSearchComponent> {
-    let geometry = Geometry::new(space, base_count);
+) -> Result<()> {
+    let geometry = Geometry::new(space, reference.base_count());
     let digits = PackedDigits::new(reference.packed_bases(), space);
     let mut directory = zeroed(geometry.directory_bytes())?;
     let width = geometry.offset_width;
@@ -40,11 +37,10 @@ pub(crate) fn build_component(
             put(cell, width, posting_count);
         }
     }
-    let size = geometry.file_size(posting_count).ok_or_else(|| {
+    let size = geometry.payload_size(posting_count).ok_or_else(|| {
         SearchError::Resource("search index exceeds platform address space".into())
     })?;
-    let header = Header::encode(space, reference_digest, base_count, posting_count, geometry);
-    let mut postings = zeroed(size - geometry.directory_end())?;
+    let mut postings = zeroed(size - geometry.directory_bytes())?;
     let coordinate_width = geometry.coordinate_width;
     let posting_width = geometry.posting_width();
     scan(
@@ -71,20 +67,16 @@ pub(crate) fn build_component(
     let path = index_path(root, space);
     fs::create_dir_all(path.parent().unwrap())?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let mut digest = Sha256::new();
-    for part in [header.as_slice(), &directory, &postings] {
+    let footer = component_id(reference.reference_digest(), ComponentRole::Search(space));
+    for part in [&directory[..], &postings, &footer] {
         for bytes in part.chunks(IO_CHUNK) {
             check_cancelled()?;
             file.write_all(bytes)?;
-            digest.update(bytes);
         }
     }
     check_cancelled()?;
     file.sync_all()?;
-    Ok(BuiltSearchComponent {
-        bytes: size as u64,
-        sha256: sha256_label(&digest.finalize().into()),
-    })
+    Ok(())
 }
 
 fn zeroed(size: usize) -> Result<Vec<u8>> {

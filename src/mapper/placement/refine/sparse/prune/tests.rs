@@ -229,7 +229,7 @@ fn each_case(
     crate::reference::prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
     let indexes = crate::search::SearchSpace::ALL
-        .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap());
+        .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap());
     let discovery = MemoryBudget::new(256 << 20).unwrap();
     for (index, Case { mode, reads }) in cases.into_iter().enumerate() {
         let paths: Vec<_> = (reads.iter().enumerate())

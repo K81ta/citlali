@@ -1,6 +1,6 @@
-use super::format::{directory, index_path, invalid, number, posting, Header};
+use super::format::{index_path, invalid, number, posting, Geometry};
 use super::{Result, SearchSpace};
-use crate::reference::parse_sha256_label;
+use crate::reference::{component_id, CanonicalReference, ComponentRole};
 use crate::runtime::prefetch::prefetch;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
@@ -9,27 +9,43 @@ use std::path::Path;
 pub struct SearchIndex {
     mapped: Mmap,
     space: SearchSpace,
-    header: Header,
+    geometry: Geometry,
+    reference_digest: [u8; 32],
 }
 
 impl SearchIndex {
-    pub fn open(root: &Path, space: SearchSpace, expected_reference_id: &str) -> Result<Self> {
-        let expected_digest = parse_sha256_label(expected_reference_id)
-            .map_err(|error| invalid(error.to_string()))?;
+    pub fn open(root: &Path, space: SearchSpace, reference: &CanonicalReference) -> Result<Self> {
         let file = File::open(index_path(root, space))?;
+        let geometry = Geometry::new(space, reference.base_count());
         // Completed reference artifacts are immutable for the lifetime of the mapping.
         let mapped = unsafe { MmapOptions::new().map(&file)? };
-        let header = Header::read(&mapped, space, expected_digest)?;
-        validate_directory(directory(&mapped, header.geometry), &header)?;
+        if mapped.len() < geometry.directory_bytes() + 32 {
+            return Err(invalid("truncated search index"));
+        }
+        let (payload, footer) = mapped.split_at(mapped.len() - 32);
+        let reference_digest = reference.reference_digest();
+        if footer != component_id(reference_digest, ComponentRole::Search(space)) {
+            return Err(invalid(
+                "search index reference identity or search space mismatch",
+            ));
+        }
+        let (directory, postings) = payload.split_at(geometry.directory_bytes());
+        let width = geometry.posting_width();
+        let count = (postings.len() / width) as u64;
+        if !postings.len().is_multiple_of(width) || count > geometry.posting_bound {
+            return Err(invalid("search index posting size mismatch"));
+        }
+        validate_directory(directory, geometry.offset_width, count)?;
         Ok(Self {
             mapped,
             space,
-            header,
+            geometry,
+            reference_digest,
         })
     }
 
     pub(crate) fn reference_digest(&self) -> &[u8] {
-        &self.mapped[24..56]
+        &self.reference_digest
     }
 
     pub(crate) fn space(&self) -> SearchSpace {
@@ -37,27 +53,27 @@ impl SearchIndex {
     }
 
     pub(crate) fn key_len(&self) -> usize {
-        self.header.geometry.key_len
+        self.geometry.key_len
     }
 
     pub(crate) fn stride(&self) -> usize {
-        self.header.geometry.stride
+        self.geometry.stride
     }
 
     /// Announce a later `bucket` call with this key.
     #[inline]
     pub(crate) fn prefetch(&self, key: u32) {
-        let geometry = self.header.geometry;
+        let geometry = self.geometry;
         prefetch(
-            directory(&self.mapped, geometry),
+            &self.mapped[..geometry.directory_bytes()],
             key as usize * geometry.offset_width,
         );
     }
 
     #[inline]
     pub(crate) fn bucket(&self, key: u32) -> PostingList<'_> {
-        let geometry = self.header.geometry;
-        let directory = directory(&self.mapped, geometry);
+        let geometry = self.geometry;
+        let directory = &self.mapped[..geometry.directory_bytes()];
         let key = key as usize;
         let (start, end) = if geometry.offset_width == 4 {
             let offsets = number(&directory[key * 4..], 8);
@@ -69,7 +85,7 @@ impl SearchIndex {
             )
         };
         let width = geometry.posting_width();
-        let postings = &self.mapped[geometry.directory_end()..];
+        let postings = &self.mapped[geometry.directory_bytes()..];
         PostingList {
             bytes: &postings[start * width..end * width],
             coordinate_width: geometry.coordinate_width,
@@ -140,19 +156,18 @@ impl PostingList<'_> {
     }
 }
 
-fn validate_directory(directory: &[u8], header: &Header) -> Result<()> {
-    let width = header.geometry.offset_width;
+fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> {
     let mut previous = 0;
     for cell in directory.chunks_exact(width) {
         let offset = number(cell, width);
-        if offset < previous || offset > header.posting_count as u64 {
+        if offset < previous || offset > count {
             return Err(invalid(
                 "search index bucket offsets are out of order or range",
             ));
         }
         previous = offset;
     }
-    if number(directory, width) != 0 || previous != header.posting_count as u64 {
+    if number(directory, width) != 0 || previous != count {
         return Err(invalid(
             "search index directory endpoints do not delimit postings",
         ));

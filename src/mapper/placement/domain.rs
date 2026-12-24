@@ -338,8 +338,7 @@ mod tests {
         std::fs::write(&fasta, format!(">one\n{}\n", "ACGTACGTCCCCCCCCN".repeat(3))).unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index =
-            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         let r1 = temp.path().join("r1.fq");
         let r2 = temp.path().join("r2.fq");
         std::fs::write(&r1, b"@pair/1\nACGTCCCC\n+\nIIIIIIII\n").unwrap();

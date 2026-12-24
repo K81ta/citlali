@@ -1,12 +1,7 @@
 use super::contigs::{
-    reference_digest, sha256_label, valid_sam_reference_name, write_contigs, ContigAccumulator,
-    ContigBuildRecord, ContigHeader,
+    base_count, reference_digest, valid_sam_reference_name, ContigAccumulator, ContigRecord,
 };
-use super::contract::{
-    write_manifest, ArtifactFormat, Components, FileComponent, Manifest, Producer,
-    ReferenceSummary, SearchComponent, ARTIFACT_FORMAT_VERSION, ARTIFACT_TYPE, BASES_PATH,
-    CONTIGS_PATH,
-};
+use super::contract::{write_manifest, Manifest, ARTIFACT_FORMAT_VERSION, BASES_PATH};
 use super::cpg_rank::RankWriter;
 use super::error::{invalid, Result};
 use super::packing::{base_code, GlobalBaseWriter};
@@ -74,98 +69,54 @@ pub fn prepare_reference_with_components(
         ));
     }
     let workspace = StagedDir::create(output, PREPARE_TEMP_PREFIX)?;
-    let (mut manifest, header, reference_digest) = write_canonical_artifact(
+    let manifest = write_canonical_artifact(
         input,
         workspace.path(),
         components != PrepareComponents::Dna,
     )?;
-    let resource_plan = crate::reference::build::build_with_resources(
+    write_manifest(workspace.path(), &manifest)?;
+    let reference = super::CanonicalReference::from_manifest(workspace.path(), manifest)?;
+    let resource_plan = super::build::build_with_resources(
         workspace.path(),
         resources,
-        &mut manifest,
-        &header,
-        reference_digest,
+        &reference,
         components.search_spaces(),
     )?;
-    write_manifest(workspace.path(), &manifest)?;
     #[cfg(unix)]
     sync_artifact_directories(workspace.path())?;
-
-    let reference = manifest.reference.clone();
+    let reference_id = reference.reference_id().to_owned();
+    let contig_count = reference.contigs().len() as u64;
+    let base_count = reference.base_count();
+    drop(reference);
     workspace.publish()?;
     Ok(PrepareOutcome {
         output: output.to_path_buf(),
-        reference_id: reference.id,
-        contig_count: reference.contig_count,
-        base_count: reference.base_count,
+        reference_id,
+        contig_count,
+        base_count,
         resource_plan,
     })
 }
 
-fn write_canonical_artifact(
-    input: &Path,
-    root: &Path,
-    include_cpg_rank: bool,
-) -> Result<(Manifest, ContigHeader, [u8; 32])> {
+fn write_canonical_artifact(input: &Path, root: &Path, include_cpg_rank: bool) -> Result<Manifest> {
     let reference_dir = root.join("reference");
     let search_dir = root.join("search");
     fs::create_dir(&reference_dir)?;
     fs::create_dir(&search_dir)?;
 
-    let mut bases = GlobalBaseWriter::new(&reference_dir.join("bases.bin"))?;
+    let mut bases = GlobalBaseWriter::new(&root.join(BASES_PATH))?;
     let mut rank = include_cpg_rank
         .then(|| RankWriter::create(root))
         .transpose()?;
     let contigs = parse_fasta_streaming(input, &mut bases, rank.as_mut())?;
-    let (bases_bytes, bases_sha) = bases.finish()?;
-    let total_base_count = match contigs.last() {
-        Some(record) => record.base_offset + record.base_length,
-        None => 0,
-    };
-    let reference_digest = reference_digest(&contigs);
-    let reference_id = sha256_label(&reference_digest);
-    let cpg_rank = rank
-        .map(|writer| writer.finish(&reference_digest))
-        .transpose()?;
-    let (contigs_bytes, contigs_sha, header) = write_contigs(
-        &reference_dir.join("contigs.bin"),
-        &contigs,
-        total_base_count,
-    )?;
-
-    let manifest = Manifest {
-        format: ArtifactFormat {
-            kind: ARTIFACT_TYPE.to_owned(),
-            version: ARTIFACT_FORMAT_VERSION,
-        },
-        reference: ReferenceSummary {
-            id: reference_id,
-            contig_count: contigs.len() as u64,
-            base_count: total_base_count,
-        },
-        components: Components {
-            contigs: FileComponent {
-                path: CONTIGS_PATH.to_owned(),
-                bytes: contigs_bytes,
-                sha256: sha256_label(&contigs_sha),
-            },
-            bases: FileComponent {
-                path: BASES_PATH.to_owned(),
-                bytes: bases_bytes,
-                sha256: sha256_label(&bases_sha),
-            },
-            cpg_rank,
-            dna: SearchComponent::absent(),
-            c2t: SearchComponent::absent(),
-            g2a: SearchComponent::absent(),
-        },
-        producer: Producer {
-            name: "citlali".to_owned(),
-            version: crate::version().to_owned(),
-        },
-    };
-
-    Ok((manifest, header, reference_digest))
+    bases.finish()?;
+    if let Some(writer) = rank {
+        writer.finish(reference_digest(&contigs))?;
+    }
+    Ok(Manifest {
+        format: ARTIFACT_FORMAT_VERSION,
+        contigs,
+    })
 }
 
 #[cfg(unix)]
@@ -188,14 +139,13 @@ fn parse_fasta_streaming(
     input: &Path,
     bases: &mut GlobalBaseWriter,
     mut rank: Option<&mut RankWriter>,
-) -> Result<Vec<ContigBuildRecord>> {
+) -> Result<Vec<ContigRecord>> {
     let source = open_fasta(input)?;
     let bounded = crate::runtime::parser_io::BoundedBufRead::new(source);
     let mut reader = fasta::io::Reader::new(bounded);
     let mut definition = fasta::record::Definition::default();
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
-    let mut total_base_count = 0_u64;
     let mut until_check = 0;
 
     loop {
@@ -228,7 +178,7 @@ fn parse_fasta_streaming(
             return Err(invalid(format!("duplicate contig ID: {name}")));
         }
 
-        let mut contig = ContigAccumulator::new(name, total_base_count);
+        let mut contig = ContigAccumulator::new(name);
         if let Some(writer) = rank.as_mut() {
             writer.start_contig();
         }
@@ -253,7 +203,6 @@ fn parse_fasta_streaming(
                         .ok_or_else(|| invalid(format!("invalid FASTA base byte: 0x{base:02x}")))?;
                     bases.push(code)?;
                     contig.push(uppercase);
-                    total_base_count += 1;
                 }
                 if let Some(writer) = rank.as_mut() {
                     writer.push_sequence(chunk)?;
@@ -261,7 +210,7 @@ fn parse_fasta_streaming(
                 sequence_reader.consume(chunk_len);
             }
         }
-        let record = contig.finish()?;
+        let record = contig.finish(contigs.len() as u64, base_count(&contigs))?;
         if let Some(writer) = rank.as_mut() {
             writer.finish_contig(&record.name)?;
         }
@@ -316,7 +265,7 @@ pub(crate) mod test_support {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         fs::create_dir(output)?;
-        let (manifest, _, _) = write_canonical_artifact(input, output, false)?;
+        let manifest = write_canonical_artifact(input, output, false)?;
         write_manifest(output, &manifest)?;
         #[cfg(unix)]
         sync_artifact_directories(output)?;

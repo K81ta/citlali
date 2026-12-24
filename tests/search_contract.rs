@@ -1,7 +1,7 @@
 use citlali::reference::{
-    load_manifest, prepare_reference, prepare_reference_with_resources, PrepareResourceRequest,
+    prepare_reference, prepare_reference_with_resources, CanonicalReference, PrepareResourceRequest,
 };
-use citlali::search::{SearchIndex, SearchSpace, INDEX_FILE_NAME, INDEX_SCHEMA_VERSION};
+use citlali::search::{SearchIndex, SearchSpace, INDEX_FILE_NAME};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,8 +114,8 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
         serial_result.resource_plan.memory_budget_bytes,
         512 * 1024 * 1024
     );
-    let reference_id = load_manifest(&artifact).unwrap().reference.id;
-    assert_eq!(serial_result.reference_id, reference_id);
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    assert_eq!(serial_result.reference_id, reference.reference_id());
 
     for (space, key_len, stride, radix) in [
         (SearchSpace::Dna, 8, 1, 4_u32),
@@ -124,13 +124,12 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
     ] {
         let bytes = fs::read(index_path(&artifact, space)).unwrap();
         assert_eq!(bytes, fs::read(index_path(&serial, space)).unwrap());
-        SearchIndex::open(&artifact, space, &reference_id).unwrap();
+        SearchIndex::open(&artifact, space, &reference).unwrap();
         let mut expected = oracle(&contigs, space, key_len, stride, radix);
-        assert_eq!(bytes[17..21], [key_len as u8, stride as u8, 4, 4]);
 
         let keys = radix.pow(key_len as u32) as usize;
-        let directory = &bytes[80..80 + (keys + 1) * 4];
-        let positions = &bytes[80 + (keys + 1) * 4..];
+        let directory = &bytes[..(keys + 1) * 4];
+        let positions = &bytes[(keys + 1) * 4..bytes.len() - 32];
         let directory = directory.as_chunks::<4>().0;
         assert_eq!(directory[0], [0; 4]);
         let read_offset = |i: usize| u32::from_le_bytes(directory[i]) as usize;
@@ -161,46 +160,50 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
 }
 
 #[test]
-fn manifest_and_component_bytes_cover_all_search_spaces() {
+fn same_geometry_foreign_indexes_and_swapped_conversion_indexes_are_rejected() {
     let temp = tempdir().unwrap();
-    let artifact = build(temp.path(), &[b"ACGTNCCGT", b"TTAACC"]);
-    let manifest = load_manifest(&artifact).unwrap();
-    for component in [
-        manifest.components.dna,
-        manifest.components.c2t,
-        manifest.components.g2a,
-    ] {
-        let component = component.complete().unwrap();
-        assert!(component.bytes > 0);
-        assert!(component.sha256.starts_with("sha256:"));
+    let other = tempdir().unwrap();
+    let artifact = build(temp.path(), &[b"ACGTACGTTCGA"]);
+    let foreign = build(other.path(), &[b"TCCGATGCAAGT"]);
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    let first = index_path(&artifact, SearchSpace::C2t);
+    let second = index_path(&artifact, SearchSpace::G2a);
+    let wrong_genome = index_path(&foreign, SearchSpace::C2t);
+    for source in [&second, &wrong_genome] {
+        assert_eq!(
+            fs::metadata(&first).unwrap().len(),
+            fs::metadata(source).unwrap().len()
+        );
+        fs::copy(source, &first).unwrap();
+        assert!(SearchIndex::open(&artifact, SearchSpace::C2t, &reference).is_err());
     }
-    assert_eq!(check_artifact(&artifact).unwrap().1, [true; 3]);
 }
 
 #[test]
-fn unsupported_search_schema_version_is_rejected_on_open() {
-    let temp = tempdir().unwrap();
-    let artifact = build(temp.path(), &[b"ACGTACGT"]);
+fn malformed_directory_bounds_and_partial_postings_are_rejected() {
+    let tmp = tempdir().unwrap();
+    let artifact = build(tmp.path(), &[b"ACGTACGTACGT"]);
+    let reference = CanonicalReference::open(&artifact).unwrap();
     let path = index_path(&artifact, SearchSpace::Dna);
-    let mut bytes = fs::read(&path).unwrap();
-    bytes[8..12].copy_from_slice(&(INDEX_SCHEMA_VERSION + 1).to_le_bytes());
-    fs::write(path, bytes).unwrap();
-    let reference_id = load_manifest(&artifact).unwrap().reference.id;
-    assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference_id).is_err());
-}
-
-#[test]
-fn search_payload_corruption_disagrees_with_manifest_checksum() {
-    let temp = tempdir().unwrap();
-    let artifact = build(temp.path(), &[b"ACGTACGT"]);
-    let path = index_path(&artifact, SearchSpace::Dna);
-    let mut bytes = fs::read(&path).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    fs::write(&path, &bytes).unwrap();
-    assert!(check_artifact(&artifact).is_err());
-
-    let reference_id = load_manifest(&artifact).unwrap().reference.id;
-    bytes[80..84].copy_from_slice(&2_u32.to_le_bytes());
-    fs::write(path, &bytes).unwrap();
-    assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference_id).is_err());
+    let original = fs::read(&path).unwrap();
+    let directory_end = (4_usize.pow(8) + 1) * 4;
+    for (at, value) in [
+        (0, 1),
+        (8, 2),
+        (directory_end - 4, 0),
+        (directory_end - 4, u32::MAX),
+    ] {
+        let mut bytes = original.clone();
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference).is_err());
+    }
+    for n in [0, 1, directory_end - 1, original.len() - 1] {
+        fs::write(&path, &original[..n]).unwrap();
+        assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference).is_err());
+    }
+    let mut partial = original;
+    partial.remove(directory_end);
+    fs::write(&path, partial).unwrap();
+    assert!(SearchIndex::open(&artifact, SearchSpace::Dna, &reference).is_err());
 }

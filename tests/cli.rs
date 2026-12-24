@@ -309,12 +309,7 @@ fn prepared_reference_is_shared_by_dna_and_meth() {
     let artifact = dir.path().join("reference.ref");
     prepare(&fasta, &artifact);
     let reference = CanonicalReference::open(&artifact).unwrap();
-    SearchIndex::open(
-        &artifact,
-        citlali::search::SearchSpace::Dna,
-        reference.reference_id(),
-    )
-    .unwrap();
+    SearchIndex::open(&artifact, citlali::search::SearchSpace::Dna, &reference).unwrap();
     let prepare_help = String::from_utf8(run(&["prepare", "--help"]).stdout).unwrap();
     assert!(prepare_help.contains("--indexes"));
     assert!(prepare_help.contains("dna,meth"));

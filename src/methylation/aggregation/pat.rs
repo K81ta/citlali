@@ -652,14 +652,22 @@ mod tests {
         let rank = prepared.join("reference/cpg-rank.bin");
         let original = std::fs::read(&rank).unwrap();
         let mut corrupt = original.clone();
-        corrupt[8] ^= 1;
+        // 1 -> 0 remains a nondecreasing checkpoint sequence with the same length.
+        assert_eq!(corrupt[8], 1);
+        corrupt[8] = 0;
         std::fs::write(&rank, &corrupt).unwrap();
-        assert!(
-            matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("checksum mismatch"))
-        );
-        let mut wrong_reference = original.clone();
-        *wrong_reference.last_mut().unwrap() ^= 1;
-        std::fs::write(&rank, &wrong_reference).unwrap();
+        assert!(matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("checksum")));
+        // A same-size checkpoint table from another genome is not interchangeable.
+        let other_fasta = dir.join("other.fa");
+        let other_ref = dir.join("other-ref");
+        let altered = std::fs::read_to_string(&fasta)
+            .unwrap()
+            .replace("chrZ", "chrY");
+        std::fs::write(&other_fasta, altered).unwrap();
+        crate::reference::prepare_reference(&other_fasta, &other_ref).unwrap();
+        let wrong_reference = std::fs::read(other_ref.join("reference/cpg-rank.bin")).unwrap();
+        assert_eq!(original.len(), wrong_reference.len());
+        std::fs::write(&rank, wrong_reference).unwrap();
         assert!(
             matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("reference identity mismatch"))
         );
@@ -667,6 +675,8 @@ mod tests {
         assert!(
             matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("byte count mismatch"))
         );
+        std::fs::remove_file(&rank).unwrap();
+        assert!(CpgRank::build(&cached, &memory).is_ok());
     }
 
     #[test]

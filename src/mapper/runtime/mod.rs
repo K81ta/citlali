@@ -925,7 +925,7 @@ mod tests {
             prepare_reference(&fasta, &artifact).unwrap();
             let reference = CanonicalReference::open(&artifact).unwrap();
             let space = crate::search::SearchSpace::Dna;
-            let index = SearchIndex::open(&artifact, space, reference.reference_id()).unwrap();
+            let index = SearchIndex::open(&artifact, space, &reference).unwrap();
             Self {
                 dir,
                 reference,
@@ -993,7 +993,7 @@ mod tests {
         let reference = CanonicalReference::open(&artifact).unwrap();
         let indexes: Vec<_> = crate::search::SearchSpace::ALL
             .into_iter()
-            .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap())
+            .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap())
             .collect();
         for mode in [
             AnalysisMode::Dna,
@@ -1048,12 +1048,8 @@ mod tests {
         prepare_reference(&fasta, &artifact).unwrap();
         fs::write(&reads, b"@fragment\nAACACCAA\n+\nIIIIIIII\n").unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index = SearchIndex::open(
-            &artifact,
-            crate::search::SearchSpace::Dna,
-            reference.reference_id(),
-        )
-        .unwrap();
+        let index =
+            SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -1231,12 +1227,8 @@ mod tests {
             )
             .unwrap();
             let reference = CanonicalReference::open(&artifact).unwrap();
-            let index = SearchIndex::open(
-                &artifact,
-                crate::search::SearchSpace::Dna,
-                reference.reference_id(),
-            )
-            .unwrap();
+            let index =
+                SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
             let context = MapperRunContext {
                 scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -1271,12 +1263,8 @@ mod tests {
         prepare_reference(&fasta, &artifact).unwrap();
         fs::write(&reads, b"@fragment\nAACACCAA\n+\nIIIIIIII\n").unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index = SearchIndex::open(
-            &artifact,
-            crate::search::SearchSpace::Dna,
-            reference.reference_id(),
-        )
-        .unwrap();
+        let index =
+            SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -1309,12 +1297,8 @@ mod tests {
         prepare_reference(&fasta, &artifact).unwrap();
         fs::write(&reads, b"@fragment\nAACACCAA\n+\nIIIIIIII\n".repeat(128)).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index = SearchIndex::open(
-            &artifact,
-            crate::search::SearchSpace::Dna,
-            reference.reference_id(),
-        )
-        .unwrap();
+        let index =
+            SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -1359,12 +1343,8 @@ mod tests {
         input.extend_from_slice(b"@broken\nAACACCAA\n+\nII\n");
         fs::write(&reads, input).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index = SearchIndex::open(
-            &artifact,
-            crate::search::SearchSpace::Dna,
-            reference.reference_id(),
-        )
-        .unwrap();
+        let index =
+            SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -1407,7 +1387,7 @@ mod tests {
         let reference = CanonicalReference::open(&artifact).unwrap();
         let indexes: Vec<_> = crate::search::SearchSpace::ALL
             .into_iter()
-            .map(|space| SearchIndex::open(&artifact, space, reference.reference_id()).unwrap())
+            .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap())
             .collect();
         let r1 = dir.path().join("r1.fq");
         let r2 = dir.path().join("r2.fq");
@@ -1609,12 +1589,8 @@ mod tests {
         fs::write(&reads, b"@fragment\nC\n+\nI\n".repeat(64)).unwrap();
         prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let index = SearchIndex::open(
-            &artifact,
-            crate::search::SearchSpace::Dna,
-            reference.reference_id(),
-        )
-        .unwrap();
+        let index =
+            SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new(AdapterProfile::none()),
