@@ -21,7 +21,7 @@ a file created between the name check and the rename.
 | --- | --- |
 | Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, single-end or paired-end layout, trim and ignore lengths, where 3′ lengths start, adapter candidates, run metadata |
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
-| Final summary | Logical input identity, fragment/placement counts, whole-artifact integrity |
+| Final summary | Fragment/placement counts, whole-artifact integrity |
 
 The catalog records a nondefault `--max-mate-gap`. If no value is recorded, the gap limit is 1,000 bp. Export reports the saved setting without remapping.
 
@@ -51,7 +51,7 @@ A complete decode validates the following properties.
 - Annotation ranges, representative alignments, segment assignments, and confidence evidence
 - Common correspondence and boundary facts used to derive molecule identity
 - Reference identity and contig dictionary
-- Trailer checksum, summary counts, logical input identity, stream digest, and EOF
+- Trailer checksum, summary counts, stream digest, and EOF
 
 A consumer must reach the completed trailer for full artifact validation.
 

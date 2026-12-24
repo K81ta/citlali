@@ -97,7 +97,7 @@ so `samtools fastq` can reverse the original mate order.
 
 ### Read the result
 
-Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs** is the number of pairs you supplied, then look at the same values as for the example. The two mates of a pair, and PCR copies of it, count as one molecule at a CpG. The report needs no network and can be sent as a single file. [See the report of the example](assets/examples/directional-wgbs.html).
+Open **`results/sample/citlali.html`** in your browser. Check that **Read pairs** is the number of pairs you supplied, then look at the same values as for the example. The two mates of a pair, and PCR copies of it, count as one molecule at a CpG. The report needs no network and can be sent as a single file. [View the example report from CITLALI 0.3.0](assets/examples/directional-wgbs.html). That archived report includes a checksum of the reads; current reports omit it.
 
 | File in `results/sample/` | What you can do with it |
 | --- | --- |

@@ -1,7 +1,6 @@
-//! Run-level mapping summary, counts, and logical input identity tallying.
+//! Run-level mapping summary and counts.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{
     FragmentRecord, KeyUnavailableReason, LibraryMetadata, MappingState, MoleculeKeyDerivability,
@@ -65,29 +64,11 @@ pub struct MoleculeKeyCounts {
     pub endpoint_unresolved: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingSummary {
     pub fragments: u64,
     pub states: [u64; 2],
     pub counts: MappingCounts,
-}
-
-fn hash_bytes(add: &mut impl FnMut(&[u8]), bytes: &[u8]) {
-    add(&(bytes.len() as u64).to_le_bytes());
-    add(bytes);
-}
-
-/// Passes the bytes of the input digest to `add`, in order.
-pub(crate) fn add_input_identity(record: &FragmentRecord, mut add: impl FnMut(&[u8])) {
-    add(&record.ordinal.to_le_bytes());
-    hash_bytes(&mut add, &record.qname);
-    for read in [Some(&record.r1), record.r2.as_ref()] {
-        add(&[u8::from(read.is_some())]);
-        if let Some(read) = read {
-            hash_bytes(&mut add, &read.sequence);
-            hash_bytes(&mut add, &read.quality);
-        }
-    }
 }
 
 fn covered_observations(
@@ -305,37 +286,8 @@ impl MappingCounts {
     }
 }
 
-pub(crate) struct MappingTally {
-    input_hash: Sha256,
-    fragments: u64,
-    states: [u64; 2],
-    counts: MappingCounts,
-}
-
-impl MappingTally {
-    pub(crate) fn new() -> Self {
-        let mut input_hash = Sha256::new();
-        input_hash.update(b"CITLALI-LOGICAL-INPUT\0");
-        Self {
-            input_hash,
-            fragments: 0,
-            states: [0; 2],
-            counts: MappingCounts::default(),
-        }
-    }
-
+impl MappingSummary {
     pub(crate) fn push(
-        &mut self,
-        record: &FragmentRecord,
-        catalog: &RunSemanticCatalog,
-    ) -> Result<MoleculeKeyDerivability, TallyError> {
-        let derivability = self.count(record, catalog)?;
-        add_input_identity(record, |bytes| self.input_hash.update(bytes));
-        Ok(derivability)
-    }
-
-    /// Leaves out the input digest, which depends on the order of the records.
-    pub(crate) fn count(
         &mut self,
         record: &FragmentRecord,
         catalog: &RunSemanticCatalog,
@@ -347,42 +299,13 @@ impl MappingTally {
         Ok(derivability)
     }
 
-    /// Adds the counts of the next block and the bytes of its input digest.
-    pub(super) fn append(&mut self, block: Self, input: &[u8]) -> Result<(), TallyError> {
+    pub(super) fn append(&mut self, block: Self) -> Result<(), TallyError> {
         self.counts.merge(block.counts)?;
         for (total, value) in self.states.iter_mut().zip(block.states) {
             *total += value;
         }
-        self.input_hash.update(input);
         self.fragments += block.fragments;
         Ok(())
-    }
-
-    pub(crate) fn finish(self) -> ([u8; 32], MappingSummary) {
-        (
-            self.logical_input_identity(),
-            MappingSummary {
-                fragments: self.fragments,
-                states: self.states,
-                counts: self.counts,
-            },
-        )
-    }
-
-    pub(super) fn fragments(&self) -> u64 {
-        self.fragments
-    }
-
-    pub(super) fn states(&self) -> [u64; 2] {
-        self.states
-    }
-
-    pub(super) fn counts(&self) -> &MappingCounts {
-        &self.counts
-    }
-
-    pub(super) fn logical_input_identity(&self) -> [u8; 32] {
-        self.input_hash.clone().finalize().into()
     }
 }
 
@@ -488,12 +411,12 @@ mod tests {
                 mapq_evidence: None,
                 component_confidence: Vec::new(),
             };
-        let mut tally = MappingTally::new();
+        let mut tally = MappingSummary::default();
         tally.push(&make_record(0, u64::MAX, 0), &catalog).unwrap();
         let error = tally.push(&make_record(1, 1, 0), &catalog).unwrap_err();
         assert!(matches!(error, TallyError("search.seed_occurrences")));
 
-        let mut tally = MappingTally::new();
+        let mut tally = MappingSummary::default();
         tally.push(&make_record(0, 0, u64::MAX), &catalog).unwrap();
         let error = tally.push(&make_record(1, 0, 1), &catalog).unwrap_err();
         assert!(matches!(

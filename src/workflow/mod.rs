@@ -15,8 +15,8 @@ use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
 };
 use crate::fragment_record::{
-    AnalysisMode, CapturedFragmentRecord, FragmentRecord, MappingSummary, MappingTally,
-    MoleculeGroupingPolicy, MoleculeKeyDerivability, RunSemanticCatalog,
+    AnalysisMode, CapturedFragmentRecord, FragmentRecord, MappingSummary, MoleculeGroupingPolicy,
+    MoleculeKeyDerivability, RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{
@@ -442,17 +442,11 @@ fn finalize(
 
 impl MappingReport {
     fn from_artifact(catalog: &RunSemanticCatalog, summary: ArtifactSummary) -> Self {
-        Self::new(
-            catalog,
-            summary.logical_input_identity,
-            summary.mapping,
-            Some(summary.artifact_integrity),
-        )
+        Self::new(catalog, summary.mapping, Some(summary.artifact_integrity))
     }
 
     fn new(
         catalog: &RunSemanticCatalog,
-        logical_input_identity: [u8; 32],
         summary: MappingSummary,
         integrity: Option<[u8; 32]>,
     ) -> Self {
@@ -468,7 +462,6 @@ impl MappingReport {
                 AnalysisMode::MethPbat => Some("pbat"),
             },
             reference_identity: catalog.reference_identity().to_owned(),
-            logical_input_identity: hex_lower(&logical_input_identity),
             artifact_integrity: integrity.map(|digest| hex_lower(&digest)),
             fragments: summary.fragments,
             mapped: summary.states[0],
@@ -510,8 +503,8 @@ fn run(
     let path = config.save_fragments.then(|| archive_path(&config.root));
     let mut downstream =
         make_consumers(reference, catalog, config, output, &memory, spill_tracker)?;
-    // Both routes stream records directly to consumers. The archive, when
-    // requested, accounts for the same input and mapping statistics itself.
+    // Both routes stream records directly to consumers. When an archive is
+    // requested, its writer tallies the mapping statistics.
     let (mapping, stats) = if let Some(path) = &path {
         let metadata = ArtifactMetadata::new(catalog, reference, &memory)?;
         let mut writer = ArtifactWriter::create(path, &metadata, 1024 * 1024, &memory)?;
@@ -525,7 +518,7 @@ fn run(
         *archive_complete = true;
         (MappingReport::from_artifact(catalog, summary), stats)
     } else {
-        let mut tally = MappingTally::new();
+        let mut tally = MappingSummary::default();
         let stats = map(&mut |record| {
             let record = record.as_record();
             let derivability = tally
@@ -533,8 +526,7 @@ fn run(
                 .map_err(|error| error.to_string())?;
             downstream.push(record, derivability)
         })?;
-        let (input, summary) = tally.finish();
-        (MappingReport::new(catalog, input, summary, None), stats)
+        (MappingReport::new(catalog, tally, None), stats)
     };
     // The mapping job owned the search indexes and joined its workers.
     memory.grow_to(config.memory_bytes);

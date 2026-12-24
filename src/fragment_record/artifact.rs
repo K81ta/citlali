@@ -7,7 +7,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(crate) use super::summary::{add_input_identity, MappingTally};
 use crate::fragment_record::{
     AllBestInvariant, CapturedFragmentRecord, ComponentConfidence, FragmentRecord, MappingState,
     MappingSummary, MapqEvidence, MoleculeGroupingPolicy, MoleculeKeyDerivability,
@@ -335,7 +334,6 @@ fn decode_record(bytes: &[u8]) -> Result<FragmentRecord> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactSummary {
-    pub logical_input_identity: [u8; 32],
     pub artifact_integrity: [u8; 32],
     pub mapping: MappingSummary,
 }
@@ -386,7 +384,7 @@ fn decode_block(compressed: &[u8], output: &mut [u8]) -> Result<()> {
 pub struct ArtifactWriter {
     out: BufWriter<File>,
     artifact_hash: Sha256,
-    tally: MappingTally,
+    tally: MappingSummary,
     block: Vec<u8>,
     record_buffer: Vec<u8>,
     block_count: u32,
@@ -464,7 +462,7 @@ impl ArtifactWriter {
         Ok(Self {
             out,
             artifact_hash,
-            tally: MappingTally::new(),
+            tally: MappingSummary::default(),
             block: Vec::new(),
             record_buffer: Vec::new(),
             block_count: 0,
@@ -496,7 +494,7 @@ impl ArtifactWriter {
     }
 
     fn check_next_record(&self, record: &FragmentRecord) -> Result<()> {
-        if record.ordinal != self.tally.fragments() {
+        if record.ordinal != self.tally.fragments {
             return Err(err("FragmentRecord ordinals must be contiguous"));
         }
         Ok(())
@@ -585,7 +583,7 @@ impl ArtifactWriter {
         } else {
             &self.block
         };
-        let last = self.tally.fragments() - 1;
+        let last = self.tally.fragments - 1;
         let header = block_header(
             self.block_count,
             self.block_first,
@@ -608,11 +606,9 @@ impl ArtifactWriter {
         self.account
             .ensure(self.metadata_bytes)
             .map_err(ArtifactError::Resource)?;
-        let (logical_input_identity, mapping) = self.tally.finish();
         let summary = ArtifactSummary {
-            logical_input_identity,
             artifact_integrity: digest(&self.artifact_hash),
-            mapping,
+            mapping: self.tally,
         };
         let encoded_len = wire_size(&summary)?;
         if encoded_len > MAX_TRAILER {
@@ -648,7 +644,7 @@ pub struct ArtifactReader {
     /// The first ordinal of the next block, or none after the last block.
     next_ordinal: Option<u64>,
     block: Option<BlockRecords>,
-    tally: MappingTally,
+    tally: MappingSummary,
     summary: Option<ArtifactSummary>,
     memory: MemoryBudget,
     _account: MemoryAccount,
@@ -757,7 +753,7 @@ impl ArtifactReader {
             hash,
             next_ordinal: Some(0),
             block: None,
-            tally: MappingTally::new(),
+            tally: MappingSummary::default(),
             summary: None,
             memory: memory.clone(),
             _account: account,
@@ -843,26 +839,20 @@ impl ArtifactReader {
             return Err(err("artifact trailer checksum mismatch"));
         }
         let summary: ArtifactSummary = postcard::from_bytes(&bytes).map_err(err)?;
-        if summary.artifact_integrity != digest(&self.hash)
-            || summary.logical_input_identity != self.tally.logical_input_identity()
-            || summary.mapping.fragments != self.tally.fragments()
-            || summary.mapping.states != self.tally.states()
-            || summary.mapping.counts != *self.tally.counts()
-        {
+        if summary.artifact_integrity != digest(&self.hash) || summary.mapping != self.tally {
             return Err(err("artifact summary mismatch"));
         }
         let mut extra = [0u8; 1];
         if self.input.read(&mut extra).map_err(err)? != 0 {
             return Err(err("trailing artifact bytes"));
         }
-        self.tally = MappingTally::new();
         self.summary = Some(summary);
         Ok(())
     }
 
     /// Adds a block that was prepared elsewhere, in input order.
-    pub(crate) fn tally_block(&mut self, block: MappingTally, input: &[u8]) -> Result<()> {
-        Ok(self.tally.append(block, input)?)
+    pub(crate) fn tally_block(&mut self, block: MappingSummary) -> Result<()> {
+        Ok(self.tally.append(block)?)
     }
 
     /// Reads and checks the next block, up to the trailer.
@@ -1264,23 +1254,36 @@ mod tests {
     }
 
     #[test]
+    fn reader_checks_saved_counts_against_decoded_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let reference = fixture_reference(temp.path());
+        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let metadata =
+            ArtifactMetadata::new(&fixture_catalog(&reference), &reference, &memory).unwrap();
+        let path = temp.path().join("counts.citlali-fragments");
+        let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
+        writer.push(&fixture_record(0)).unwrap();
+        // Keep the record, block, and trailer well-formed; only the saved count is wrong.
+        writer.tally.counts.reads_by_role.r1 += 1;
+        writer.complete().unwrap();
+
+        let mut reader = ArtifactReader::open(&path, &reference, &memory).unwrap();
+        assert!(reader.next_record().unwrap().is_some());
+        assert_eq!(
+            reader.next_record().unwrap_err().to_string(),
+            "artifact summary mismatch"
+        );
+    }
+
+    #[test]
     fn artifact_owned_decode_preserves_wire_under_feasible_budgets() {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
         let catalog = fixture_catalog(&reference);
         let mut expected = fixture_record(0);
         expected.state = MappingState::Unmapped;
-        let mut tally = MappingTally::new();
+        let mut tally = MappingSummary::default();
         tally.push(&expected, &catalog).unwrap();
-        let (logical_input_identity, mapping) = tally.finish();
-        assert_eq!(
-            logical_input_identity,
-            [
-                0xd2, 0xf7, 0x4a, 0x98, 0x43, 0x60, 0x12, 0x09, 0x92, 0x0f, 0x10, 0x70, 0xfe, 0xe4,
-                0x32, 0x93, 0x87, 0x44, 0xdd, 0x99, 0x58, 0xf8, 0x87, 0x69, 0xc5, 0x0e, 0xfd, 0x17,
-                0xa8, 0xfe, 0x94, 0xd8,
-            ],
-        );
         let mut artifacts = Vec::new();
         for (index, limit) in [compression_workspace(512) + 128 * 1024, 1024 * 1024]
             .into_iter()
@@ -1293,8 +1296,7 @@ mod tests {
             drop(metadata);
             writer.push(&expected).unwrap();
             let summary = writer.complete().unwrap();
-            assert_eq!(summary.logical_input_identity, logical_input_identity);
-            assert_eq!(summary.mapping, mapping);
+            assert_eq!(summary.mapping, tally);
             let mut reader = ArtifactReader::open(&path, &reference, &memory).unwrap();
             assert_eq!(*reader.next_record().unwrap().unwrap(), expected);
             assert!(reader.next_record().unwrap().is_none());
@@ -1353,8 +1355,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        // Version 5 used separate input and run ordinals.
-        let header = postcard::to_allocvec(&5_u32).unwrap();
+        let previous = FORMAT_VERSION - 1;
+        let header = postcard::to_allocvec(&previous).unwrap();
         let mut bytes = MAGIC.to_vec();
         bytes.extend((header.len() as u32).to_le_bytes());
         bytes.extend(header);
@@ -1365,7 +1367,7 @@ mod tests {
             .unwrap();
         let error = error.to_string();
         assert!(error.contains(&format!(
-            "uses format 5, but this CITLALI reads format {FORMAT_VERSION}"
+            "uses format {previous}, but this CITLALI reads format {FORMAT_VERSION}"
         )));
         assert!(error.contains("map the FASTQs again"));
     }

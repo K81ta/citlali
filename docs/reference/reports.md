@@ -11,7 +11,6 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `citlali_version` | CITLALI software version that mapped the fragments |
 | `methylation_directionality` | Original WGBS library setting (`directional`, `non-directional`, or `pbat`), or null for DNA |
 | `reference_identity` | Canonical reference identity |
-| `logical_input_identity` | Semantic FASTQ input-content identity |
 | `artifact_integrity` | Completed artifact digest, or null for a run with `--no-fragments` |
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |

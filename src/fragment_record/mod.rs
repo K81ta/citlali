@@ -540,7 +540,6 @@ pub use molecule::{
     KeyUnavailableReason, MoleculeEndpoint, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability,
 };
-pub(crate) use summary::MappingTally;
 pub use summary::{
     ComponentCounts, MappingCounts, MappingSummary, MoleculeKeyCounts, PhysicalCounts, ReadCounts,
     SearchCounts,

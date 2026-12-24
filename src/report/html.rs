@@ -765,7 +765,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     ];
     let name = |path: &Path| escape_html(&path.file_name().unwrap_or_default().to_string_lossy());
     let mut rows = Vec::new();
-    let mut digests = Vec::new();
+    let mut digests = vec![(
+        "Reference".to_owned(),
+        format!("<code>{}</code>", escape_html(&mapping.reference_identity)),
+    )];
     for (label, path, digest) in files {
         let Some(path) = path else { continue };
         let file = name(&path);
@@ -877,13 +880,6 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     table(&mut html, &rows);
 
     html.push_str("</details><details><summary>Checksums</summary>");
-    for (label, digest) in [
-        ("Reads", &mapping.logical_input_identity),
-        ("Reference", &mapping.reference_identity),
-    ] {
-        let digest = format!("<code>{}</code>", escape_html(digest));
-        digests.insert(0, (label.to_owned(), digest));
-    }
     table(&mut html, &digests);
     html.push_str("</details></main></body></html>");
     html
