@@ -125,6 +125,11 @@ struct Unsolved {
 }
 
 impl Unsolved {
+    /// Room for so many raw observations and endings.
+    fn room(raw_length: usize, endings: usize) -> usize {
+        (raw_length + endings) * size_of::<i64>()
+    }
+
     fn bytes(&self) -> usize {
         (self.endings.capacity() + self.explaining.capacity()) * size_of::<i64>()
     }
@@ -185,6 +190,8 @@ pub(crate) struct Mapper<'a> {
     incumbent: Option<Incumbent>,
     /// Whether the search is limited, or may be compared with one that is.
     limited: bool,
+    /// Whether domains too weak to matter are left out.
+    prune: bool,
 }
 impl Incumbent {
     pub(crate) fn limited(&self) -> bool {
@@ -215,6 +222,7 @@ impl<'a> Mapper<'a> {
             memory,
             windows,
             incumbent: None,
+            prune: true,
         })
     }
 
@@ -283,17 +291,23 @@ impl<'a> Mapper<'a> {
 
     /// Keep what a questioned overlap needs to compete, and release the
     /// working storage before the separated mates are searched.
-    pub(crate) fn question(self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
+    pub(crate) fn question(mut self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
+        // The competitors that were left out take the place of the anchors that
+        // are no longer needed. If they do not fit, solve all domains instead.
+        found.unsolved.endings.shrink_to_fit();
+        if found.unsolved.bytes() > self.windows.spare_bytes() {
+            drop(found);
+            self.prune = false;
+            found = self.search()?;
+        }
+        self.windows.keep_subsampled();
         for witness in &mut found.ranked {
             witness.components.shrink_to_fit();
         }
         found.ranked.shrink_to_fit();
-        found.unsolved.endings.shrink_to_fit();
         let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
         found._memory.ensure(
-            found.ranked.len() * size_of::<Ranked>()
-                + components * size_of::<Component>()
-                + found.unsolved.bytes(),
+            found.ranked.len() * size_of::<Ranked>() + components * size_of::<Component>(),
         )?;
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
@@ -310,9 +324,7 @@ impl<'a> Mapper<'a> {
         mut incumbent: Incumbent,
     ) -> Result<(), MapperError> {
         let unsolved = std::mem::take(&mut incumbent.found.unsolved);
-        found
-            ._memory
-            .ensure(self.witness_bytes() + Self::joined_bytes(&found.unsolved, &unsolved))?;
+        found._memory.ensure(self.witness_bytes())?;
         found.ranked.append(&mut incumbent.found.ranked);
         found.unsolved.absorb(unsolved, 0);
         found.rank();
@@ -331,15 +343,19 @@ impl<'a> Mapper<'a> {
             .filter(|overlap| overlap.relation == selected)
     }
 
-    /// Room for the retained witnesses and as many new ones.
+    /// Room for the retained witnesses and as many new ones, and for the
+    /// competitors that were left out.
     fn witness_bytes(&self) -> usize {
         2 * SearchPolicy::witnesses()
             * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
     }
 
-    /// Room to join two sets of competitors that were left out.
-    fn joined_bytes(a: &Unsolved, b: &Unsolved) -> usize {
-        2 * (a.bytes() + b.bytes())
+    /// Whether the witnesses leave room to join two sets of competitors that
+    /// were left out. A change of source costs more than two observations can
+    /// earn, so the witnesses fill at most half of their room.
+    fn has_room_for_unsolved(&self, domains: usize) -> bool {
+        let endings = domains.max(SearchPolicy::witnesses());
+        4 * Unsolved::room(self.profiles.raw_length(), endings) <= self.witness_bytes() / 2
     }
 
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
@@ -407,19 +423,17 @@ impl<'a> Mapper<'a> {
                     p.score += support;
                     p
                 }));
-                found._memory.ensure(
-                    self.witness_bytes()
-                        + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>()
-                        + Self::joined_bytes(&found.unsolved, &unsolved),
-                )?;
                 found.unsolved.absorb(unsolved, support);
             }
             found.rank();
         }
         drop(windows);
         drop(reference_windows);
+        // A search that solves all domains repeats one that is counted.
         #[cfg(feature = "diagnostics")]
-        crate::diagnostics::searched([domains.len(), overlaps, relations]);
+        if self.prune {
+            crate::diagnostics::searched([domains.len(), overlaps, relations]);
+        }
         Ok(found)
     }
 
@@ -451,9 +465,7 @@ impl<'a> Mapper<'a> {
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);
         witness_memory.ensure(
-            self.witness_bytes()
-                + unsolved.bytes()
-                + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
+            self.witness_bytes() + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
         result.equal_best_distinct_identity = tied;
         let key = selected.relation;
