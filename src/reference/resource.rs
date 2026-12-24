@@ -1,13 +1,11 @@
 use super::contigs::{base_count, ContigRecord};
 use super::error::{resource, Result};
-use crate::runtime::budget::{resolve_memory_budget, MemoryBudgetSource};
+use crate::runtime::budget::resolve_memory_budget;
 use crate::search::{build_memory_bound, SearchSpace};
-use serde::Serialize;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
-const RUNTIME_HEADROOM_MIN_BYTES: u64 = 128 * MIB;
-pub(super) const INDEX_WORKER_STACK_BYTES: usize = 2 * MIB as usize;
+const MIN_RESERVE_BYTES: u64 = 128 * MIB;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrepareResourceRequest {
@@ -15,38 +13,11 @@ pub struct PrepareResourceRequest {
     pub threads: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ResourcePlanSummary {
-    pub memory_budget_bytes: u64,
-    pub memory_source: MemoryBudgetSource,
-    pub detected_ceiling_bytes: Option<u64>,
-    pub thread_limit: usize,
-    pub worker_count: usize,
-    pub memory_floor_bytes: u64,
-    pub estimated_peak_bytes: u64,
-}
-
 #[derive(Debug)]
 pub(super) struct ReferenceBuildPlan<'a> {
-    pub(super) summary: ResourcePlanSummary,
-    pub(super) batches: Vec<&'a [SearchSpace]>,
-}
-
-pub(crate) fn validate_resource_request(request: &PrepareResourceRequest) -> Result<()> {
-    if request.threads == Some(0) {
-        return Err(resource("--threads must be greater than zero"));
-    }
-    if let Some(bytes) = request.memory_bytes {
-        if bytes == 0 {
-            return Err(resource("--memory must be greater than zero"));
-        }
-        if bytes <= RUNTIME_HEADROOM_MIN_BYTES {
-            return Err(resource(format!(
-                "memory budget {bytes} bytes must exceed the reference-build headroom of {RUNTIME_HEADROOM_MIN_BYTES} bytes"
-            )));
-        }
-    }
-    Ok(())
+    pub(super) threads: usize,
+    /// Indexes that are built at the same time. The groups run one after another.
+    pub(super) groups: Vec<&'a [SearchSpace]>,
 }
 
 pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
@@ -67,85 +38,45 @@ pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
     )
 }
 
+/// Groups the indexes so that the packed genome, the indexes of one group and
+/// a reserve fit into the memory budget.
 pub(super) fn plan_reference_resources<'a>(
     contigs: &[ContigRecord],
     selected: &'a [SearchSpace],
     request: &PrepareResourceRequest,
 ) -> Result<ReferenceBuildPlan<'a>> {
-    let memory = resolve_memory_budget(request.memory_bytes).map_err(resource)?;
-    let memory_budget_bytes = memory.budget_bytes;
-    let available_threads = std::thread::available_parallelism().map_or(1, |value| value.get());
-    let thread_limit = request
-        .threads
-        .unwrap_or(available_threads)
-        .min(available_threads);
-    let base_count = base_count(contigs);
-    let bounds = selected
-        .iter()
-        .map(|&space| {
-            build_memory_bound(space, base_count)
-                .ok_or_else(|| resource("search index exceeds platform address space"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let index_bytes = bounds.iter().copied().max().unwrap();
-    let canonical_bytes = canonical_memory_bytes(contigs)?;
-    let fixed_bytes = checked_sum(
-        &[canonical_bytes, index_bytes],
-        "reference-build memory estimate",
-    )?;
-    let worker_stack = INDEX_WORKER_STACK_BYTES as u64;
-    let memory_floor_bytes = with_build_headroom(fixed_bytes)
-        .ok_or_else(|| resource("reference-build memory floor overflow"))?;
-    let remaining = memory_budget_bytes.checked_sub(memory_floor_bytes).ok_or_else(|| {
-        resource(format!(
-            "memory budget {memory_budget_bytes} bytes is below the current reference-build floor of {memory_floor_bytes} bytes"
-        ))
-    })?;
-
-    let worker_count = (thread_limit as u64)
-        .min(index_bytes.div_ceil(worker_stack).max(1))
-        .min((remaining / worker_stack).max(1)) as usize;
-    let stack_bytes = if worker_count == 1 {
-        0
-    } else {
-        worker_count as u64 * worker_stack
-    };
-    let batch_budget = memory_budget_bytes - stack_bytes;
-    let mut batches = Vec::new();
+    let budget = resolve_memory_budget(request.memory_bytes)
+        .map_err(resource)?
+        .budget_bytes;
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = request.threads.unwrap_or(available).min(available);
+    let genome = canonical_memory_bytes(contigs)?;
+    let mut groups = Vec::new();
     let mut start = 0;
-    let mut working_bytes = canonical_bytes;
-    let mut peak = memory_floor_bytes;
-    for (index, bound) in bounds.into_iter().enumerate() {
-        let fits = working_bytes
-            .checked_add(bound)
-            .and_then(with_build_headroom)
-            .is_some_and(|required| required <= batch_budget);
-        if index - start == worker_count || !fits {
-            batches.push(&selected[start..index]);
+    let mut used = genome;
+    for (index, &space) in selected.iter().enumerate() {
+        let bytes = build_memory_bound(space, base_count(contigs))
+            .ok_or_else(|| resource("search index exceeds platform address space"))?;
+        if index > start && (threads == 1 || with_reserve(used + bytes) > budget) {
+            groups.push(&selected[start..index]);
             start = index;
-            working_bytes = canonical_bytes;
+            used = genome;
         }
-        // The floor reserves enough memory to build each component alone.
-        working_bytes += bound;
-        peak = peak.max(with_build_headroom(working_bytes).unwrap());
+        used += bytes;
+        let needed = with_reserve(used);
+        if needed > budget {
+            return Err(resource(format!(
+                "the {} index needs {needed} bytes of memory, but the memory budget is {budget} bytes",
+                space.directory_name()
+            )));
+        }
     }
-    batches.push(&selected[start..]);
-    Ok(ReferenceBuildPlan {
-        batches,
-        summary: ResourcePlanSummary {
-            memory_budget_bytes,
-            memory_source: memory.source,
-            detected_ceiling_bytes: memory.detected_ceiling_bytes,
-            thread_limit,
-            worker_count,
-            memory_floor_bytes,
-            estimated_peak_bytes: peak + stack_bytes,
-        },
-    })
+    groups.push(&selected[start..]);
+    Ok(ReferenceBuildPlan { threads, groups })
 }
 
-fn with_build_headroom(bytes: u64) -> Option<u64> {
-    bytes.checked_add((bytes / 10).max(RUNTIME_HEADROOM_MIN_BYTES))
+fn with_reserve(bytes: u64) -> u64 {
+    bytes + (bytes / 10).max(MIN_RESERVE_BYTES)
 }
 
 fn checked_mul(left: u64, right: u64, label: &str) -> Result<u64> {
@@ -163,63 +94,71 @@ fn checked_sum(values: &[u64], label: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use SearchSpace::{C2t, Dna, G2a};
 
-    #[test]
-    fn large_reference_build_fits_without_a_dense_sequence_copy() {
-        let base_count = 3_000_000_000;
-        let contigs = fixture_contigs(base_count);
-        let plan = plan_reference_resources(
-            &contigs,
+    fn plan(
+        base_length: u64,
+        memory_bytes: u64,
+        threads: usize,
+    ) -> Result<ReferenceBuildPlan<'static>> {
+        plan_reference_resources(
+            &contigs(base_length),
             &SearchSpace::ALL,
             &PrepareResourceRequest {
-                memory_bytes: Some(16_000_000_000),
-                threads: Some(4),
+                memory_bytes: Some(memory_bytes),
+                threads: Some(threads),
             },
         )
-        .unwrap();
-        let largest_component = (4_u64.pow(12) + 1) * 4 + (base_count / 5) * 8;
-        assert_eq!(
-            build_memory_bound(SearchSpace::Dna, base_count).unwrap(),
-            largest_component
-        );
-        assert!(plan.summary.memory_floor_bytes > largest_component + base_count.div_ceil(2));
-        assert!(plan.summary.estimated_peak_bytes < plan.summary.memory_budget_bytes);
-        assert_eq!(
-            plan.batches.iter().map(|batch| batch.len()).max(),
-            Some(plan.summary.worker_count.min(SearchSpace::ALL.len()))
-        );
     }
 
-    #[test]
-    fn planner_reports_the_current_floor_before_building() {
-        let contigs = fixture_contigs(10_000_000);
-        let mut request = PrepareResourceRequest {
-            memory_bytes: Some(4096 * MIB),
-            threads: Some(4),
-        };
-        let plan = plan_reference_resources(&contigs, &SearchSpace::ALL, &request).unwrap();
-        request.memory_bytes = Some(plan.summary.memory_floor_bytes);
-        let limited = plan_reference_resources(&contigs, &SearchSpace::ALL, &request).unwrap();
-        assert_eq!(limited.summary.worker_count, 1);
-        assert!(limited.batches.iter().all(|batch| batch.len() == 1));
-        assert_eq!(
-            limited.summary.estimated_peak_bytes,
-            plan.summary.memory_floor_bytes
-        );
-        request.memory_bytes = Some(plan.summary.memory_floor_bytes - 1);
-        let error = plan_reference_resources(&contigs, &SearchSpace::ALL, &request).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("below the current reference-build floor"));
-    }
-
-    fn fixture_contigs(base_count: u64) -> Vec<ContigRecord> {
+    fn contigs(base_length: u64) -> Vec<ContigRecord> {
         vec![ContigRecord {
             internal_id: 0,
             name: "chr1".into(),
             base_offset: 0,
-            base_length: base_count,
+            base_length,
             m5: [0; 16],
         }]
+    }
+
+    fn smallest_budget(base_length: u64) -> u64 {
+        let largest = SearchSpace::ALL
+            .iter()
+            .map(|&space| build_memory_bound(space, base_length).unwrap())
+            .max()
+            .unwrap();
+        with_reserve(canonical_memory_bytes(&contigs(base_length)).unwrap() + largest)
+    }
+
+    #[test]
+    fn indexes_share_a_group_while_the_budget_holds_them() {
+        if std::thread::available_parallelism().map_or(1, usize::from) == 1 {
+            return;
+        }
+        let bases = 3_000_000_000;
+        let groups = |memory| plan(bases, memory, 4).unwrap().groups;
+        assert_eq!(groups(64 * 1024 * MIB), [&[Dna, C2t, G2a][..]]);
+        assert_eq!(groups(12 * 1024 * MIB), [&[Dna, C2t][..], &[G2a]]);
+        assert_eq!(groups(smallest_budget(bases)), [&[Dna][..], &[C2t], &[G2a]]);
+    }
+
+    #[test]
+    fn a_budget_below_the_largest_index_is_rejected() {
+        let bases = 3_000_000_000;
+        let needed = smallest_budget(bases);
+        plan(bases, needed, 4).unwrap();
+        let error = plan(bases, needed - 1, 4).unwrap_err().to_string();
+        assert!(error.contains(&format!("needs {needed} bytes")), "{error}");
+        assert!(
+            error.contains(&format!("budget is {} bytes", needed - 1)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn one_thread_builds_one_index_at_a_time() {
+        let plan = plan(10_000_000, 64 * 1024 * MIB, 1).unwrap();
+        assert_eq!(plan.threads, 1);
+        assert_eq!(plan.groups, [&[Dna][..], &[C2t], &[G2a]]);
     }
 }

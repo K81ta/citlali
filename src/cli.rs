@@ -730,10 +730,13 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
         outcome.base_count,
         outcome.reference_id
     ))?;
-    let plan = &outcome.resource_plan;
     status(format_args!(
-        "preparation workers: {}, memory budget: {} bytes",
-        plan.worker_count, plan.memory_budget_bytes
+        "built indexes: {}",
+        match selected {
+            PrepareComponents::All => "dna, meth",
+            PrepareComponents::Dna => "dna",
+            PrepareComponents::Meth => "meth",
+        }
     ))?;
     Ok(())
 }

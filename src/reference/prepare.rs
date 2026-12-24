@@ -1,9 +1,9 @@
 use super::contigs::{base_count, valid_sam_reference_name, ContigAccumulator, ContigRecord};
 use super::contract::{write_manifest, Manifest, ARTIFACT_FORMAT_VERSION, BASES_PATH};
 use super::cpg_rank::RankWriter;
-use super::error::{invalid, Result};
+use super::error::{invalid, resource, Result};
 use super::packing::{base_code, GlobalBaseWriter};
-use super::resource::{validate_resource_request, PrepareResourceRequest, ResourcePlanSummary};
+use super::resource::PrepareResourceRequest;
 use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
@@ -18,7 +18,6 @@ pub struct PrepareOutcome {
     pub reference_id: String,
     pub contig_count: u64,
     pub base_count: u64,
-    pub resource_plan: ResourcePlanSummary,
 }
 
 const PREPARE_TEMP_PREFIX: &str = ".citlali-ref-prepare-tmp-";
@@ -60,7 +59,9 @@ pub fn prepare_reference_with_components(
     resources: &PrepareResourceRequest,
     components: PrepareComponents,
 ) -> Result<PrepareOutcome> {
-    validate_resource_request(resources)?;
+    if resources.threads == Some(0) {
+        return Err(resource("--threads must be greater than zero"));
+    }
     if output.as_os_str().is_empty() {
         return Err(invalid(
             "reference artifact target must end in a directory name",
@@ -74,7 +75,7 @@ pub fn prepare_reference_with_components(
     )?;
     write_manifest(workspace.path(), &manifest)?;
     let reference = super::CanonicalReference::from_manifest(workspace.path(), manifest)?;
-    let resource_plan = super::build::build_with_resources(
+    super::build::build_with_resources(
         workspace.path(),
         resources,
         &reference,
@@ -92,7 +93,6 @@ pub fn prepare_reference_with_components(
         reference_id,
         contig_count,
         base_count,
-        resource_plan,
     })
 }
 

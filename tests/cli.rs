@@ -255,25 +255,20 @@ fn usage_errors_use_stderr_and_exit_two() {
 #[test]
 fn invalid_prepare_resources_use_stderr_and_exit_one() {
     let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing");
     let fasta = dir.path().join("reference.fa");
     fs::write(&fasta, b">chr1\nGATCACGTTGCAAGTCGATCTAGC\n").unwrap();
     let reference = dir.path().join("ref");
-    let unopened_parent = dir.path().join("unopened");
-    let unopened_target = unopened_parent.join("ref");
-    failure(
-        run(&[
-            "prepare",
-            missing.to_str().unwrap(),
-            "-o",
-            unopened_target.to_str().unwrap(),
-            "--mem",
-            "128MiB",
-        ]),
-        1,
-        "must exceed the reference-build headroom",
-    );
-    assert!(!unopened_parent.exists());
+    let no_memory = run(&[
+        "prepare",
+        fasta.to_str().unwrap(),
+        "-o",
+        reference.to_str().unwrap(),
+        "-m",
+        "0",
+    ]);
+    assert!(!String::from_utf8_lossy(&no_memory.stderr).contains("--memory"));
+    failure(no_memory, 1, "the memory budget is 0 bytes");
+    assert!(!reference.exists());
     failure(
         run(&[
             "prepare",
