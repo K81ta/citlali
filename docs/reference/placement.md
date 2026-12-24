@@ -48,12 +48,7 @@ When the mates are searched separately, one mate can have hits at a place where 
 
 A source supported by such a hit has an [unresolved competitor](bam.md#estimated-mapq), so its MAPQ is at most 19.
 
-A well-supported interval can start an extra search for a shorter piece of the fragment. This search uses exact words and words with one substitution. It is skipped if the leading pair of hits, or the leading hit of a resolved fragment, already matches at least 60 bits of each mate. Otherwise it needs
-
-- enough unexplained sequence: six sampling periods of the index and 45 bits in a partly explained block, or one period in a wholly unexplained block; and
-- words that have at most one sequencing error with a probability of at least 0.8, by their base qualities.
-
-Shorter pieces can still be placed from the first hits or by extending a nearby alignment, also across a gap.
+Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
 
 The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
@@ -69,11 +64,11 @@ At a junction, inserted bases can come from a short periodic pattern or from ano
 
 The search is heuristic, so a better place can be missed. It limits
 
-- the index entries examined for repetitive words: 256 for each word, and 8 for each word with a substitution;
+- the index entries examined for repetitive words: 256 for each word;
 - the chains compared: 512 per search;
-- the hits kept: 48 per search, plus 4 for unexplained ends and 16 for mates found near the other mate;
+- the hits kept: 48 per search, plus 16 for mates found near the other mate;
 - the competing placements kept.
 
-The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48 or 4. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
+The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
 
 After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. This allowance is a fixed 10 Phred. An equally good copy beyond the 512 compared chains can therefore stay unseen while the next copy that was seen lies far behind, and the fragment then gets a high MAPQ although its origin is ambiguous. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.

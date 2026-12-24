@@ -1,7 +1,6 @@
 //! Each search mechanism on a small reference with known copies.
 use super::*;
 use crate::fragment::ObservedBlock;
-use crate::mapper::align::MethConversion;
 use crate::mapper::discovery::RouteEvidence;
 use crate::mapper::model::GenomicOrientation;
 use crate::reference::prepare_reference;
@@ -64,7 +63,6 @@ fn genome(contigs: &[Vec<u8>]) -> Genome {
 fn route(role: ReadRole, bases: &[u8]) -> SearchRoute {
     SearchRoute {
         bases: bases.to_vec(),
-        quality: vec![40; bases.len()],
         evidence: RouteEvidence::Raw(ObservedBlock {
             role,
             start: 0,
@@ -375,70 +373,6 @@ fn a_locus_of_one_mate_passes_the_gate_for_what_the_other_may_add() {
 }
 
 #[test]
-fn a_neighbourhood_search_needs_information_and_reliable_words() {
-    let genome = genome(&[random(130, 400)]);
-    let k = genome.index.key_len();
-    let starts = |query: &SearchRoute, explained: std::ops::Range<usize>| {
-        let packed = PackedQuery::new(query.space(), &query.bases);
-        let explained = [(query.owner(), explained)];
-        rescue::targets(query, &packed, &genome.index, &explained)
-    };
-    let any = |starts: Vec<bool>| starts.contains(&true);
-    // 23 bases of four letters hold 45 bits beside an anchor, 22 do not.
-    let mut query = route(ReadRole::R1, &random(131, 100));
-    assert!(any(starts(&query, 0..77)));
-    assert!(!any(starts(&query, 0..78)));
-    // A converted base holds only one bit.
-    let mut converted = route(ReadRole::R1, &[b'T'; 100]);
-    converted.comparison = ComparisonPolicy::Meth(MethConversion::C2T);
-    assert!(any(starts(&converted, 0..55)));
-    assert!(!any(starts(&converted, 0..56)));
-    // A whole mate without an anchor needs one sampling period only.
-    assert!(any(starts(&route(ReadRole::R1, &random(132, k + 1)), 0..0)));
-
-    // A word of eight bases has at most one error with a probability of 0.81
-    // at Phred 10 and 0.73 at Phred 9.
-    assert_eq!(k, 8);
-    query.quality.fill(10);
-    assert!(any(starts(&query, 0..50)));
-    query.quality.fill(9);
-    assert!(!any(starts(&query, 0..50)));
-    // One bad base leaves a word reachable. A second one does not.
-    query.quality.fill(40);
-    query.quality[60] = 2;
-    assert!(starts(&query, 0..50)[51]);
-    assert!(starts(&query, 0..55)[56]);
-    query.quality[61] = 2;
-    assert!(starts(&query, 0..50)[51]);
-    assert!(!starts(&query, 0..55)[56]);
-}
-
-#[test]
-fn a_well_explained_pair_needs_no_neighbourhood_search() {
-    let bases = random(140, 600);
-    let genome = genome(std::slice::from_ref(&bases));
-    let identified = |queries: &[SearchRoute], seeds: &[CandidateWindow]| {
-        let lengths = observed_lengths(queries);
-        let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
-        let limits = Selection::default();
-        let mut ranking =
-            Ranking::new(&genome.reference, queries, seeds, lengths, gap, limits).unwrap();
-        pair_identified(&mut ranking).unwrap()
-    };
-    // Thirty matched bases are 60 bits. Both mates need them.
-    for (length, expected) in [(30, true), (29, false)] {
-        let queries = pair(&bases[100..160], &bases[300..300 + length]);
-        let seeds = [exact(0, 0, 100, 60), exact(1, 0, 300, length)];
-        assert_eq!(identified(&queries, &seeds), expected);
-        assert!(!identified(&queries, &seeds[..1]));
-    }
-    // A single read can still continue at another source.
-    let single = [route(ReadRole::R1, &bases[100..200])];
-    assert!(!identified(&single, &[exact(0, 0, 100, 100)]));
-    assert!(!identified(&single, &[]));
-}
-
-#[test]
 fn equally_extended_copies_are_all_retained() {
     let shared = random(74, 80);
     let contigs = [
@@ -491,29 +425,6 @@ fn only_inward_facing_mates_support_each_other() {
 }
 
 #[test]
-fn a_short_anchor_that_accounts_for_its_whole_mate_starts_a_rescue() {
-    let bases = random(81, 400);
-    let genome = genome(std::slice::from_ref(&bases));
-    let k = genome.index.key_len();
-    let explained = |bases: &[u8], length| {
-        let query = route(ReadRole::R1, bases);
-        let packed = PackedQuery::new(DNA, bases);
-        let seed = exact(0, 0, 100, length);
-        rescue::explained(&genome.reference, &query, &packed, seed, k).unwrap()
-    };
-    // A 25-base mate cannot hold two words with an error between them.
-    let mut short = bases[100..125].to_vec();
-    short[k] = complement(short[k]);
-    assert_eq!(explained(&short, k), Some((0, 0..25)));
-    // Neither an anchor of the same length in a mate it does not explain,
-    let mut long = bases[100..160].to_vec();
-    long[30..].copy_from_slice(&random(82, 30));
-    assert_eq!(explained(&long, k), None);
-    // nor the length that is enough by itself, depends on the rest.
-    assert!(explained(&long, 2 * k).is_some());
-}
-
-#[test]
 fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     let at = |gap| workspace_bytes(300, gap);
     // Each base has a letter and a diagonal with a mark and a score.
@@ -550,7 +461,6 @@ fn thinned_hits_are_counted_without_resolving_them() {
                 bases: &repeat,
                 limit: max_postings(),
                 min_flank: (genome.index.stride() - 1).min(3),
-                substitution_starts: None,
             },
             &mut state.scratch,
             |word| {

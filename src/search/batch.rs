@@ -1,7 +1,6 @@
-//! Stream the best matching contexts for each oriented query word. The key
-//! is exact or a one-substitution neighbour at a requested start. Packed
-//! flanks are a filtering hint;
-//! in particular DNA padding and T use the same two bits.
+//! Stream the best matching contexts for each oriented query word. Packed
+//! flanks are a filtering hint; in particular DNA padding and T use the same
+//! two bits.
 use super::format::{invalid, AMBIGUOUS};
 use super::runtime::PostingList;
 use super::{Result, SearchIndex, SearchSpace};
@@ -26,7 +25,6 @@ pub(crate) struct WordQuery<'a> {
     pub(crate) bases: &'a [u8],
     pub(crate) limit: usize,
     pub(crate) min_flank: usize,
-    pub(crate) substitution_starts: Option<&'a [bool]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,11 +357,10 @@ impl Lookup<'_> {
 
 impl SearchIndex {
     /// A rolling code visits all query offsets, so a run of k + stride - 1
-    /// definite matching bases necessarily contains an indexed word. The
-    /// optional mask selects starts where only the single-digit neighbours
-    /// of the original word are requested. Ambiguities always break a word.
-    /// A nonempty bucket still contributes its search counts when no hit
-    /// reaches the requested number of matching flanking bases.
+    /// definite matching bases necessarily contains an indexed word.
+    /// Ambiguities always break a word. A nonempty bucket still contributes
+    /// its search counts when no hit reaches the requested number of matching
+    /// flanking bases.
     pub(crate) fn matching_words(
         &self,
         reference: &CanonicalReference,
@@ -375,7 +372,6 @@ impl SearchIndex {
             bases: query,
             limit,
             min_flank,
-            substitution_starts,
         } = query;
         let k = self.key_len();
         if query.len() < k {
@@ -411,14 +407,6 @@ impl SearchIndex {
             }
         }));
         let keys = scratch.keys.as_slice();
-        let announce = |keys: &[u32], i: usize| {
-            if let Some(&key) = keys.get(i + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
-                self.prefetch(key);
-            }
-            if let Some(&key) = keys.get(i + POSTINGS_LEAD).filter(|&&key| key != NO_KEY) {
-                self.bucket(key).prefetch(limit);
-            }
-        };
         // With a word of at most 15 bases and two eight-base flanks the
         // window fits in 62 bits. Mark padding and ambiguous bases separately.
         let mut context = 0_u64;
@@ -434,114 +422,71 @@ impl SearchIndex {
         let left_shift = k + 8;
         for (x, &key) in keys.iter().enumerate() {
             let (context, gaps) = push_context(letters.get(x + 8).copied().unwrap_or(AMBIGUOUS));
-            if substitution_starts.is_none() {
-                announce(keys, x);
+            if let Some(&key) = keys.get(x + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
+                self.prefetch(key);
+            }
+            if let Some(&key) = keys.get(x + POSTINGS_LEAD).filter(|&&key| key != NO_KEY) {
+                self.bucket(key).prefetch(limit);
             }
             if key == NO_KEY {
                 continue;
             }
             let start = x + 1 - k;
-            if substitution_starts.is_some_and(|starts| !starts[start]) {
+            let bucket = self.bucket(key);
+            if bucket.len() == 0 {
                 continue;
             }
-            let exact_bucket = if substitution_starts.is_none() {
-                let bucket = self.bucket(key);
-                if bucket.len() == 0 {
-                    continue;
-                }
-                Some(bucket)
-            } else {
-                None
-            };
             let flanks = Flanks {
                 code: (context as u32) << 16 | ((context >> (2 * left_shift)) as u32 & 0xffff),
                 left: (gaps >> left_shift).trailing_zeros().min(8) as usize,
                 right: (gaps as u8).leading_zeros() as usize,
             };
-
-            let mut visit = |bucket: PostingList<'_>| -> Result<()> {
-                let range = narrow(
-                    bucket.len(),
-                    |i| bucket.context(i),
-                    |i| bucket.prefetch_at(i),
-                    flanks,
-                    limit,
-                );
-                let available = range.len();
-                let examined = available.min(limit);
-                let lookup = Lookup {
-                    reference,
-                    space,
-                    letters,
-                    start,
-                    k,
-                    flanks,
-                    min_flank,
-                    bucket,
-                    range,
-                    examined,
-                };
-                lookup.best_hits(&mut cursor, hits)?;
-                #[cfg(any(test, feature = "diagnostics"))]
-                {
-                    // The shortcuts change no hit. What became of the other
-                    // occurrences depends on the order of their confirmation.
-                    let mut confirmed = Vec::new();
-                    #[cfg(feature = "diagnostics")]
-                    let mut tally = Default::default();
-                    lookup.confirmed_hits(
-                        &mut cursor,
-                        &mut confirmed,
-                        #[cfg(feature = "diagnostics")]
-                        &mut tally,
-                    )?;
-                    assert_eq!(*hits, confirmed);
-                    #[cfg(feature = "diagnostics")]
-                    tally.finish(
-                        substitution_starts.is_some(),
-                        bucket.len(),
-                        available,
-                        examined,
-                    );
-                }
-                consume(WordMatches {
-                    start,
-                    occurrences: bucket.len(),
-                    available,
-                    examined,
-                    hits,
-                })
+            let range = narrow(
+                bucket.len(),
+                |i| bucket.context(i),
+                |i| bucket.prefetch_at(i),
+                flanks,
+                limit,
+            );
+            let available = range.len();
+            let examined = available.min(limit);
+            let lookup = Lookup {
+                reference,
+                space,
+                letters,
+                start,
+                k,
+                flanks,
+                min_flank,
+                bucket,
+                range,
+                examined,
             };
-
-            if let Some(bucket) = exact_bucket {
-                visit(bucket)?;
-            } else {
-                // Change just one place in the base-radix word. Compute the
-                // two flank codes once, and never probe the original key again.
-                let mut neighbours = [NO_KEY; 48];
-                let mut count = 0;
-                let mut weight = 1;
-                for &digit in letters[start..=x].iter().rev() {
-                    let digit = u32::from(digit);
-                    let cleared = key - digit * weight;
-                    for replacement in (0..radix).filter(|&r| r != digit) {
-                        neighbours[count] = cleared + replacement * weight;
-                        count += 1;
-                    }
-                    weight *= radix;
-                }
-                let neighbours = &neighbours[..count];
-                for &key in &neighbours[..count.min(DIRECTORY_LEAD)] {
-                    self.prefetch(key);
-                }
-                for (i, &key) in neighbours.iter().enumerate() {
-                    announce(neighbours, i);
-                    let bucket = self.bucket(key);
-                    if bucket.len() != 0 {
-                        visit(bucket)?;
-                    }
-                }
+            lookup.best_hits(&mut cursor, hits)?;
+            #[cfg(any(test, feature = "diagnostics"))]
+            {
+                // The shortcuts change no hit. What became of the other
+                // occurrences depends on the order of their confirmation.
+                let mut confirmed = Vec::new();
+                #[cfg(feature = "diagnostics")]
+                let mut tally = Default::default();
+                lookup.confirmed_hits(
+                    &mut cursor,
+                    &mut confirmed,
+                    #[cfg(feature = "diagnostics")]
+                    &mut tally,
+                )?;
+                assert_eq!(*hits, confirmed);
+                #[cfg(feature = "diagnostics")]
+                tally.finish(bucket.len(), available, examined);
             }
+            consume(WordMatches {
+                start,
+                occurrences: bucket.len(),
+                available,
+                examined,
+                hits,
+            })?;
         }
         Ok(())
     }
@@ -584,82 +529,74 @@ mod tests {
             };
             let same = |a, b| b"ACGT".contains(&a) && transform(a) == transform(b);
             let k = index.key_len();
-            let mask: Vec<_> = (0..query.len()).map(|q| q % 3 != 1).collect();
             let digits = |seq: &[u8]| seq.iter().copied().map(transform).collect::<Vec<_>>();
-            for changes in [0, 1] {
-                let starts = (changes == 1).then_some(mask.as_slice());
-                let mut expected = BTreeMap::new();
-                for q in 0..=query.len() - k {
-                    if starts.is_some_and(|s| !s[q])
-                        || !query[q..q + k].iter().all(|b| b"ACGT".contains(b))
-                    {
-                        continue;
-                    }
-                    let mut groups = BTreeMap::<_, Vec<_>>::new();
-                    for (c, &seq) in sequences.iter().enumerate() {
-                        for r in (0..=seq.len() - k).step_by(index.stride()) {
-                            if !seq[r..r + k].iter().all(|b| b"ACGT".contains(b))
-                                || (0..k).filter(|&i| !same(query[q + i], seq[r + i])).count()
-                                    != changes
-                            {
-                                continue;
-                            }
-                            let left = (1..=8.min(q).min(r))
-                                .take_while(|&i| same(query[q - i], seq[r - i]))
-                                .count();
-                            let right = (0..8.min(query.len() - q - k).min(seq.len() - r - k))
-                                .take_while(|&i| same(query[q + k + i], seq[r + k + i]))
-                                .count();
-                            groups
-                                .entry(digits(&seq[r..r + k]))
-                                .or_default()
-                                .push((c as u64, r as u64, left, right));
+            let mut expected = BTreeMap::new();
+            for q in 0..=query.len() - k {
+                if !query[q..q + k].iter().all(|b| b"ACGT".contains(b)) {
+                    continue;
+                }
+                let mut groups = BTreeMap::<_, Vec<_>>::new();
+                for (c, &seq) in sequences.iter().enumerate() {
+                    for r in (0..=seq.len() - k).step_by(index.stride()) {
+                        if !seq[r..r + k].iter().all(|b| b"ACGT".contains(b))
+                            || !(0..k).all(|i| same(query[q + i], seq[r + i]))
+                        {
+                            continue;
                         }
-                    }
-                    for (word, mut positions) in groups {
-                        let best = positions.iter().map(|h| h.2 + h.3).max().unwrap();
-                        let n = positions.len();
-                        positions.retain(|h| h.2 + h.3 == best);
-                        expected.insert((q, word), (n, positions));
+                        let left = (1..=8.min(q).min(r))
+                            .take_while(|&i| same(query[q - i], seq[r - i]))
+                            .count();
+                        let right = (0..8.min(query.len() - q - k).min(seq.len() - r - k))
+                            .take_while(|&i| same(query[q + k + i], seq[r + k + i]))
+                            .count();
+                        groups
+                            .entry(digits(&seq[r..r + k]))
+                            .or_default()
+                            .push((c as u64, r as u64, left, right));
                     }
                 }
-                let mut actual = BTreeMap::new();
-                let mut scratch = SearchScratch::default();
-                index
-                    .matching_words(
-                        &reference,
-                        WordQuery {
-                            bases: query,
-                            limit: 256,
-                            min_flank: 0,
-                            substitution_starts: starts,
-                        },
-                        &mut scratch,
-                        |word| {
-                            let mut cursor = ContigCursor::new(&reference);
-                            assert_eq!(word.examined, word.occurrences);
-                            assert_eq!(word.unexamined(), 0);
-                            let mut positions: Vec<_> = word
-                                .hits
-                                .iter()
-                                .map(|h| {
-                                    let (contig, position) = cursor.locate(h.global, k).unwrap();
-                                    let flanks = (usize::from(h.left), usize::from(h.right));
-                                    (contig, position, flanks.0, flanks.1)
-                                })
-                                .collect();
-                            positions.sort_unstable();
-                            let (c, r, _, _) = positions[0];
-                            let key = digits(&sequences[c as usize][r as usize..r as usize + k]);
-                            assert!(actual
-                                .insert((word.start, key), (word.occurrences, positions))
-                                .is_none());
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(actual, expected, "{space:?}, {changes} changes");
+                for (word, mut positions) in groups {
+                    let best = positions.iter().map(|h| h.2 + h.3).max().unwrap();
+                    let n = positions.len();
+                    positions.retain(|h| h.2 + h.3 == best);
+                    expected.insert((q, word), (n, positions));
+                }
             }
+            let mut actual = BTreeMap::new();
+            let mut scratch = SearchScratch::default();
+            index
+                .matching_words(
+                    &reference,
+                    WordQuery {
+                        bases: query,
+                        limit: 256,
+                        min_flank: 0,
+                    },
+                    &mut scratch,
+                    |word| {
+                        let mut cursor = ContigCursor::new(&reference);
+                        assert_eq!(word.examined, word.occurrences);
+                        assert_eq!(word.unexamined(), 0);
+                        let mut positions: Vec<_> = word
+                            .hits
+                            .iter()
+                            .map(|h| {
+                                let (contig, position) = cursor.locate(h.global, k).unwrap();
+                                let flanks = (usize::from(h.left), usize::from(h.right));
+                                (contig, position, flanks.0, flanks.1)
+                            })
+                            .collect();
+                        positions.sort_unstable();
+                        let (c, r, _, _) = positions[0];
+                        let key = digits(&sequences[c as usize][r as usize..r as usize + k]);
+                        assert!(actual
+                            .insert((word.start, key), (word.occurrences, positions))
+                            .is_none());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual, expected, "{space:?}");
         }
     }
 
@@ -691,7 +628,6 @@ mod tests {
                         bases: b"ACGTTGCACCGATTAC",
                         limit,
                         min_flank: 0,
-                        substitution_starts: None,
                     },
                     &mut SearchScratch::default(),
                     |word| {
@@ -832,7 +768,6 @@ mod tests {
             bases: query,
             limit: 1024,
             min_flank: 3,
-            substitution_starts: None,
         };
         fixture
             .index
@@ -920,29 +855,25 @@ mod tests {
             .collect();
         let fixture = dna(&contigs);
         let query = [b"TTTTTTTT", word.as_slice(), b"TTTTTTTT", word, b"TNTTAT"].concat();
-        let starts = vec![true; query.len()];
         for limit in [4, 32, 1024] {
-            for substitution_starts in [None, Some(starts.as_slice())] {
-                let mut words = 0;
-                fixture
-                    .index
-                    .matching_words(
-                        &fixture.reference,
-                        WordQuery {
-                            bases: &query,
-                            limit,
-                            min_flank: 3,
-                            substitution_starts,
-                        },
-                        &mut SearchScratch::default(),
-                        |_| {
-                            words += 1;
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
-                assert!(words > 10);
-            }
+            let mut words = 0;
+            fixture
+                .index
+                .matching_words(
+                    &fixture.reference,
+                    WordQuery {
+                        bases: &query,
+                        limit,
+                        min_flank: 3,
+                    },
+                    &mut SearchScratch::default(),
+                    |_| {
+                        words += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(words > 10);
         }
     }
 }

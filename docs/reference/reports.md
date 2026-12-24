@@ -55,7 +55,7 @@ Physical counts describe the original observations and inferred geometry of each
 
 | Field in `counts.search` | Meaning |
 | --- | --- |
-| `seed_occurrences` | Pooled occurrence counts from the probed words, including rescue probes |
+| `seed_occurrences` | Pooled occurrence counts from the probed words |
 | `retained_anchors` | Anchors kept for placement |
 | `genomic_candidates` | Merged reference windows across the considered physical relations |
 | `unlocated_occurrences` | Occurrences left unexamined at the limit per word. Those already ruled out because the bases that follow match worse are not counted. |

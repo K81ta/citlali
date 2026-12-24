@@ -1,7 +1,7 @@
 //! Seed discovery for one physical fragment, across all legal orientations.
+mod assess;
 mod mate;
 mod packed;
-mod rescue;
 #[cfg(test)]
 mod tests;
 
@@ -114,10 +114,6 @@ impl Default for Selection {
     }
 }
 
-/// Matched bits of each mate that identify a locus without a search for
-/// further sources, far more than a position in a genome takes.
-const IDENTIFIED_BITS: i32 = 60;
-
 fn max_postings() -> usize {
     scaled(MAX_POSTINGS, 16)
 }
@@ -147,26 +143,18 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let contexts = max_postings()
         * (std::mem::size_of::<crate::search::batch::WordHit>()
             + std::mem::size_of::<(usize, usize)>());
-    // Query digits, keys, packed bases, covered positions, the best bits at
-    // each position and neighbourhood starts. Only a bounded set of distinct
-    // extra diagonals survives streaming selection.
+    // Query digits, keys, packed bases, covered positions and the best bits
+    // at each position.
     contexts
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
-        .saturating_add(
-            SearchPolicy::anchors() * std::mem::size_of::<(usize, std::ops::Range<usize>)>(),
-        )
         .saturating_add(seed_capacity(symbols).saturating_mul(per_seed))
-        .saturating_add(symbols.saturating_mul(12))
-        .saturating_add(
-            SearchPolicy::rescue_anchors() * std::mem::size_of::<(i32, CandidateWindow)>(),
-        )
+        .saturating_add(symbols.saturating_mul(11))
 }
 
-enum Probe<'a> {
+enum Probe {
     Independent,
     Paired,
-    Neighbourhood(&'a [bool]),
 }
 
 #[derive(Default)]
@@ -180,18 +168,13 @@ fn collect(
     index: &SearchIndex,
     id: usize,
     query: &SearchRoute,
-    probe: Probe<'_>,
+    probe: Probe,
     state: &mut DiscoverState,
     mut consume: impl FnMut(CandidateWindow) -> crate::search::Result<()>,
 ) -> Result<(), MapperError> {
     let k = index.key_len();
     let min_flank = (index.stride() - 1).min(3);
-    // A neighbourhood probes k * (radix - 1) keys per start. Share
-    // the posting work across those keys.
-    let (substitution_starts, limit) = match probe {
-        Probe::Neighbourhood(starts) => (Some(starts), max_postings() / 32),
-        _ => (None, max_postings()),
-    };
+    let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
     let discriminating = match query.space() {
@@ -209,7 +192,6 @@ fn collect(
                 bases: &query.bases,
                 limit,
                 min_flank,
-                substitution_starts,
             },
             &mut state.scratch,
             |word| {
@@ -535,7 +517,7 @@ impl<'a> Ranking<'a> {
         }
         let query = &self.packed[self.seeds[i].query];
         let parent = |j: usize| self.chains[j].parent;
-        let bits = rescue::assess(self.reference, query, self.seeds, parent, i)
+        let bits = assess::assess(self.reference, query, self.seeds, parent, i)
             .map_err(MapperError::Search)?;
         self.bits[i] = Some(bits);
         Ok(bits)
@@ -692,20 +674,6 @@ fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
     lengths
 }
 
-/// Whether the leading chain already explains both mates, or the fragment
-/// that they resolve, well enough to identify a locus.
-fn pair_identified(ranking: &mut Ranking<'_>) -> Result<bool, MapperError> {
-    let Some(&first) = ranking.order.first() else {
-        return Ok(false);
-    };
-    let other = match ranking.chains[first].partner {
-        Some(other) => other,
-        None if ranking.queries[ranking.seeds[first].query].owner() == 2 => first,
-        None => return Ok(false),
-    };
-    Ok(ranking.bits(first)?.min(ranking.bits(other)?) >= IDENTIFIED_BITS)
-}
-
 pub(super) fn discover(
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
@@ -784,82 +752,14 @@ pub(super) fn discover(
     )?;
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
-    // The neighbourhood search keeps its slots. Both draw on the same budget.
-    let additional = budget.saturating_sub(SearchPolicy::primary_anchors());
-    let extra = additional.min(SearchPolicy::rescue_anchors());
-    let local = (additional - extra).min(SearchPolicy::local_anchors());
+    let local = budget
+        .saturating_sub(SearchPolicy::primary_anchors())
+        .min(SearchPolicy::local_anchors());
     if local > 0 {
         selected.extend(mate::rescue(&mut ranking, max_mate_gap, local)?);
     }
-    let mut explained = Vec::with_capacity(selected.len());
-    if extra > 0 && !pair_identified(&mut ranking)? {
-        for &seed in &selected {
-            let query = &queries[seed.query];
-            let k = index_for(query).key_len();
-            explained.extend(
-                rescue::explained(reference, query, &ranking.packed[seed.query], seed, k)
-                    .map_err(MapperError::Search)?,
-            );
-        }
-    }
     #[cfg(feature = "diagnostics")]
-    let mut rescue_trace = crate::diagnostics::RescueTrace {
-        eligible_primary_anchors: explained.len() as u64,
-        ..Default::default()
-    };
-    if !explained.is_empty() {
-        let mut rescue = rescue::Rescue::new(reference, &selected, extra);
-        for (id, query) in queries.iter().enumerate() {
-            let index = index_for(query);
-            let starts = rescue::targets(query, &ranking.packed[id], index, &explained);
-            if !starts.iter().any(|&x| x) {
-                continue;
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                rescue_trace.ran = true;
-            }
-            let k = index.key_len();
-            // A low-ranked exact word can support the same short arm as a
-            // neighbouring key. They compete for the same additional slots.
-            for seed in seeds
-                .iter()
-                .filter(|s| s.query == id && s.query_end - s.query_start < 2 * k)
-            {
-                if starts[seed.query_start.saturating_sub(k - 1)..seed.query_end]
-                    .iter()
-                    .any(|&x| x)
-                {
-                    rescue
-                        .offer(*seed, &ranking.packed[id], k)
-                        .map_err(MapperError::Search)?;
-                }
-            }
-            collect(
-                reference,
-                index,
-                id,
-                query,
-                Probe::Neighbourhood(&starts),
-                &mut state,
-                |s| rescue.offer(s, &ranking.packed[id], k),
-            )?;
-            rescue
-                .finish(&ranking.packed[id], k)
-                .map_err(MapperError::Search)?;
-        }
-        state.diagnostics.anchor_budget_reached |= rescue.truncated;
-        #[cfg(feature = "diagnostics")]
-        {
-            rescue_trace.truncated = rescue.truncated;
-        }
-        selected.extend(rescue.ranked.into_iter().map(|(_, s)| s));
-    }
-    #[cfg(feature = "diagnostics")]
-    {
-        rescue_trace.anchors_added = (selected.len() - primary) as u64;
-        crate::diagnostics::rescue(rescue_trace);
-    }
+    crate::diagnostics::rescued(selected.len() - primary);
     state.diagnostics.retained_anchors = selected.len() as u64;
     Ok((selected, state.diagnostics))
 }
