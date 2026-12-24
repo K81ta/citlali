@@ -116,6 +116,7 @@ fn exact(query: usize, contig_id: u64, start: usize, length: usize) -> Candidate
 
 #[test]
 fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
+    let genome = genome(&[random(1, 100)]);
     let mut short = exact(0, 0, 44, 12);
     short.sampling = Sampling::WORD_TIES_DROPPED;
     let mut long = exact(0, 0, 44, 18);
@@ -128,7 +129,7 @@ fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
     ] {
         long.sampling = mark;
         let mut seeds = vec![short, long];
-        merge(&mut seeds);
+        merge(&genome.reference, &mut seeds);
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0].sampling, expected);
     }

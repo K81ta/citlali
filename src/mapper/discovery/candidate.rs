@@ -133,10 +133,12 @@ fn seed_capacity(symbols: usize) -> usize {
 /// Working storage is reused across fragments in a discovery group. Only
 /// the selected anchors and their raw observation IDs survive discovery.
 pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
+    // While seeds are sorted, a copy of them and the keys take the place of
+    // the chains and all that follows.
     let per_seed = std::mem::size_of::<CandidateWindow>()
         + std::mem::size_of::<Chain>()
         + std::mem::size_of::<PairEnd>()
-        + std::mem::size_of::<(u64, u64, usize)>()
+        + std::mem::size_of::<u128>()
         + std::mem::size_of::<usize>()
         + std::mem::size_of::<bool>()
         + std::mem::size_of::<Option<i32>>();
@@ -283,13 +285,37 @@ fn collect(
         .map_err(MapperError::Search)
 }
 
-fn merge(seeds: &mut Vec<CandidateWindow>) {
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal() as i64, s.query_start));
-    let mut count = 0;
-    for i in 0..seeds.len() {
-        let seed = seeds[i];
-        if count > 0 {
-            let last = &mut seeds[count - 1];
+/// Seeds by query, position in the whole reference and offset in the query.
+/// Small integers with the index of their seed sort faster than the seeds.
+fn ordered(
+    reference: &CanonicalReference,
+    seeds: &[CandidateWindow],
+    place: impl Fn(&CandidateWindow) -> (i128, usize),
+) -> impl Iterator<Item = CandidateWindow> {
+    const POSITION_BITS: u32 = 44;
+    let mut keys: Vec<_> = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let (position, offset) = place(seed);
+            let contig = &reference.contigs()[seed.contig_id as usize];
+            // A read can begin before the first contig.
+            let position = position + i128::from(contig.base_offset) + (1 << (POSITION_BITS - 1));
+            debug_assert!(position >> POSITION_BITS == 0 && offset.max(i) >> 32 == 0);
+            ((seed.query as u128) << POSITION_BITS | position as u128) << 64
+                | (offset as u128) << 32
+                | i as u128
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.into_iter().map(|key| seeds[key as u32 as usize])
+}
+
+fn merge(reference: &CanonicalReference, seeds: &mut Vec<CandidateWindow>) {
+    let capacity = Vec::with_capacity(seeds.capacity());
+    let unmerged = std::mem::replace(seeds, capacity);
+    for seed in ordered(reference, &unmerged, |s| (s.diagonal(), s.query_start)) {
+        if let Some(last) = seeds.last_mut() {
             if (last.query, last.contig_id) == (seed.query, seed.contig_id)
                 && last.diagonal() == seed.diagonal()
                 && last.query_end >= seed.query_start
@@ -302,10 +328,8 @@ fn merge(seeds: &mut Vec<CandidateWindow>) {
                 continue;
             }
         }
-        seeds[count] = seed;
-        count += 1;
+        seeds.push(seed);
     }
-    seeds.truncate(count);
 }
 
 /// Chain compatible words using newly covered bases, never scoring their
@@ -477,23 +501,21 @@ impl<'a> Ranking<'a> {
         }
         // Best first, by the paired score, the own score, fewer conflicts, the
         // longer span and the seed. A chain has a positive score of at most
-        // the length of its query, so two halves of a word order the scores.
-        let descending = |high: i64, low: i64| !((high as u64) << 32 | low as u64);
+        // the length of its query, far below the bits of its field.
+        const LENGTH_BITS: u32 = 29;
         let mut ranks: Vec<_> = (0..seeds.len())
             .map(|i| {
                 let c = chains[i];
-                (
-                    descending(c.paired_score(&chains), c.score),
-                    descending(
-                        i64::from(u8::MAX - seeds[i].max_word_conflicts),
-                        (seeds[i].query_end - c.first) as i64,
-                    ),
-                    i,
-                )
+                let (score, span) = (c.paired_score(&chains), seeds[i].query_end - c.first);
+                debug_assert!(score >> LENGTH_BITS == 0 && span >> LENGTH_BITS == 0);
+                let scores = (score as u128) << LENGTH_BITS | c.score as u128;
+                let conflicts = u128::from(u8::MAX - seeds[i].max_word_conflicts);
+                let rank = (scores << 8 | conflicts) << LENGTH_BITS | span as u128;
+                !rank << 32 | i as u128
             })
             .collect();
         ranks.sort_unstable();
-        let order: Vec<_> = ranks.into_iter().map(|(_, _, i)| i).collect();
+        let order: Vec<_> = ranks.into_iter().map(|rank| rank as u32 as usize).collect();
         let mut ranking = Self {
             reference,
             queries,
@@ -711,7 +733,7 @@ pub(super) fn discover(
             &mut state,
             |seed| {
                 if seeds.len() == capacity {
-                    merge(&mut seeds);
+                    merge(reference, &mut seeds);
                     if seeds.len() > limit {
                         truncated = true;
                         seeds.select_nth_unstable_by_key(limit, |s| {
@@ -731,7 +753,7 @@ pub(super) fn discover(
             },
         )?;
     }
-    merge(&mut seeds);
+    merge(reference, &mut seeds);
     if truncated {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::seed_limit_reached();
@@ -739,7 +761,11 @@ pub(super) fn discover(
             seed.sampling = seed.sampling.union(Sampling::HIT_LIMIT);
         }
     }
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.support_reference_end, s.query_end));
+    // Assigned rather than shadowed, to free the unsorted seeds.
+    seeds = ordered(reference, &seeds, |s| {
+        (s.support_reference_end.into(), s.query_end)
+    })
+    .collect();
     let lengths = observed_lengths(queries);
     let limits = Selection::default();
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
