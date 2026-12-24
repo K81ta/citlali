@@ -38,7 +38,7 @@ Physical counts describe the original observations and inferred geometry of each
 | `unresolved_pairs` | Paired fragments with unresolved physical length |
 | `short_insert` | Physical fragment shorter than both original read lengths |
 | `adapter_read_through` | Fragments whose physical interpretation used adapter evidence to establish a read-through boundary |
-| `overlap_adapter_conflict` | Adapter evidence incompatible or non-unique under the overlap rules |
+| `overlap_adapter_conflict` | The mates report different adapter positions, or the paired comparison score is negative at the proposed length |
 | `technical_observations` | Read bases past the end of the fragment, such as adapter |
 | `same_physical_observations` | R1/R2 pairs sampling the same physical nucleotide under a resolved fragment length |
 

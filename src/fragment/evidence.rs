@@ -69,7 +69,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     }
 
     pub(crate) fn physical_overlap(self) -> Option<usize> {
-        // A unique adapter can establish the length of a single-end fragment,
+        // An adapter match can establish the length of a single-end fragment,
         // but there is no mate overlap to search or project.
         self.extent()
             .length()
