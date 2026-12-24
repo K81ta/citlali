@@ -91,7 +91,8 @@ SECTIONS = {
     'limits': (
         'Stage 2: search limits',
         'Of all fragments. `limited_*` splits `search_limited` by cause. `maximal_flank_drop` is not flagged as '
-        'limited by the mapper. `rescue_eligible`: a primary anchor could seed a rescue. Causes can overlap.'),
+        'limited by the mapper. `rescue_added_anchors`: a mate was searched beside the other one, and anchors '
+        'were added. Causes can overlap.'),
     'words': (
         'Stage 2: occurrences of the searched words',
         'Of all occurrences of the searched words. `true_truncation`: never examined. `flank_rejected`: '
@@ -546,10 +547,7 @@ def score_stages(truths, trace, injected=False):
         limits['limited_flank_rejection_only'] += rejected and not truncated
         limits['limited_anchor_budget'] += report['anchor_budget_reached'] or mapping['seed_limit_reached']
         limits['maximal_flank_drop'] += words['maximal_flank_dropped_hits'] > 0
-        limits['rescue_eligible'] += mapping['rescue']['eligible_primary_anchors'] > 0
-        limits['rescue_ran'] += mapping['rescue']['ran']
-        limits['rescue_truncated'] += mapping['rescue']['truncated']
-        limits['rescue_added_anchors'] += mapping['rescue']['anchors_added'] > 0
+        limits['rescue_added_anchors'] += any(a['origin'] == 'rescue' for a in anchors)
         # 3. Ranking.
         if extents:
             ranked += 1
@@ -587,8 +585,7 @@ def score_stages(truths, trace, injected=False):
         | ({} if injected else {'post_injection_missing': None})
         | table(found, ('rival_anchor', 'truth_without_rival'), found_of['rivals']),
         'limits': table(limits, ('search_limited', 'limited_true_truncation', 'limited_flank_rejection_only',
-                                 'limited_anchor_budget', 'maximal_flank_drop', 'rescue_eligible', 'rescue_ran',
-                                 'rescue_truncated', 'rescue_added_anchors'), total),
+                                 'limited_anchor_budget', 'maximal_flank_drop', 'rescue_added_anchors'), total),
         'words': {name: [searched[key], searched['occurrences']] for name, key in (
             ('true_truncation', 'true_truncation_occurrences'), ('flank_rejected', 'flank_rejected_occurrences'),
             ('maximal_flank_dropped', 'maximal_flank_dropped_hits'),

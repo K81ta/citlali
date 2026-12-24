@@ -28,8 +28,6 @@ struct SearchRoute {
     // The original observations are retained by the input batch. These
     // oriented bases are a temporary selection for discovery only.
     bases: Vec<u8>,
-    /// Phred quality of each base, only to choose where to search.
-    quality: Vec<u8>,
     evidence: RouteEvidence,
     orientation: GenomicOrientation,
     comparison: ComparisonPolicy,
@@ -264,10 +262,6 @@ fn oriented_search_symbol(raw: u8, reverse: bool, space: SearchSpace) -> Option<
     space.digit(oriented_base(raw, reverse))
 }
 
-fn phred(symbol: u8) -> u8 {
-    symbol.saturating_sub(b'!')
-}
-
 impl PhysicalBlock {
     fn into_route(self, evidence: FragmentEvidenceView<'_, '_>) -> SearchRoute {
         let reverse = self.orientation == GenomicOrientation::Reverse;
@@ -284,23 +278,11 @@ impl PhysicalBlock {
                 }
             })
             .collect();
-        let q1 = evidence.raw().r1().quality();
-        let q2 = evidence.read(ReadRole::R2).unwrap().quality();
-        let mut quality: Vec<_> = self
-            .observations
-            .iter()
-            .map(|o| {
-                let q1 = o.r1.map_or(0, |i| phred(q1[i]));
-                q1.max(o.r2.map_or(0, |i| phred(q2[i])))
-            })
-            .collect();
         if reverse {
             bases.reverse();
-            quality.reverse();
         }
         SearchRoute {
             bases,
-            quality,
             evidence: RouteEvidence::Physical {
                 first: self.first,
                 observations: self.observations,
@@ -354,17 +336,11 @@ pub(super) fn discover_one(
                             .iter()
                             .map(|&b| oriented_base(b, reverse))
                             .collect();
-                        let mut quality: Vec<_> = read.quality()[block.start..block.end]
-                            .iter()
-                            .map(|&q| phred(q))
-                            .collect();
                         if reverse {
                             bases.reverse();
-                            quality.reverse();
                         }
                         routes.push(SearchRoute {
                             bases,
-                            quality,
                             evidence: RouteEvidence::Raw(block),
                             orientation,
                             comparison,

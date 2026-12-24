@@ -123,7 +123,7 @@ struct MappingTrace {
     /// Hits of repeated words left out by per-word thinning, without a limit flag.
     thinned_hits: u64,
     seed_limit_reached: bool,
-    rescue: RescueTrace,
+    rescued_anchors: usize,
     /// A raw overlap was questioned and the separated mates were searched too.
     separated_fallback: bool,
     anchors: Vec<AnchorTrace>,
@@ -195,22 +195,9 @@ pub(crate) fn seed_limit_reached() {
     mapping(|trace| trace.seed_limit_reached = true);
 }
 
-#[derive(Default, Clone, Copy, Serialize)]
-pub(crate) struct RescueTrace {
-    pub(crate) eligible_primary_anchors: u64,
-    pub(crate) ran: bool,
-    pub(crate) truncated: bool,
-    pub(crate) anchors_added: u64,
-}
-
-pub(crate) fn rescue(value: RescueTrace) {
-    mapping(|trace| {
-        let rescue = &mut trace.rescue;
-        rescue.eligible_primary_anchors += value.eligible_primary_anchors;
-        rescue.ran |= value.ran;
-        rescue.truncated |= value.truncated;
-        rescue.anchors_added += value.anchors_added;
-    });
+/// Anchors of mates found beside the other mate.
+pub(crate) fn rescued(anchors: usize) {
+    mapping(|trace| trace.rescued_anchors += anchors);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -244,7 +231,7 @@ pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize) {
             .anchors
             .iter()
             .filter(|a| a.origin == AnchorOrigin::Rescue);
-        let primary = found - (trace.rescue.anchors_added as usize - known.count());
+        let primary = found - (trace.rescued_anchors - known.count());
         for (i, anchor) in anchors.iter_mut().enumerate() {
             anchor.origin = if i < primary {
                 AnchorOrigin::Primary
@@ -1059,10 +1046,7 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
             ),
             ("unflagged_maximal_flank_drop", !limited && dropped),
             ("seed_limit_reached", m.seed_limit_reached),
-            ("rescue_eligible", m.rescue.eligible_primary_anchors > 0),
-            ("rescue_ran", m.rescue.ran),
-            ("rescue_truncated", m.rescue.truncated),
-            ("rescue_added_anchors", m.rescue.anchors_added > 0),
+            ("rescue_added_anchors", m.rescued_anchors > 0),
             (
                 "injected_anchors",
                 m.anchors.iter().any(|a| a.origin == AnchorOrigin::Injected),

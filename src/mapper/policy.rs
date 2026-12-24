@@ -29,7 +29,6 @@ impl Default for SearchPolicy {
 }
 impl SearchPolicy {
     pub(crate) const PRIMARY_ANCHORS: usize = 48;
-    pub(crate) const RESCUE_ANCHORS: usize = 4;
     /// Anchored loci of each mate beside which the other is searched.
     pub(crate) const LOCAL_LOCI: usize = 4;
     /// Placements of the other mate retained beside one locus.
@@ -45,9 +44,6 @@ impl SearchPolicy {
     pub(crate) fn primary_anchors() -> usize {
         scaled(Self::PRIMARY_ANCHORS, 4)
     }
-    pub(crate) fn rescue_anchors() -> usize {
-        scaled(Self::RESCUE_ANCHORS, 16)
-    }
     pub(crate) fn local_anchors() -> usize {
         2 * Self::local_loci() * Self::LOCAL_COPIES
     }
@@ -55,7 +51,7 @@ impl SearchPolicy {
         scaled(Self::LOCAL_LOCI, 4)
     }
     pub(crate) fn anchors() -> usize {
-        Self::primary_anchors() + Self::rescue_anchors() + Self::local_anchors()
+        Self::primary_anchors() + Self::local_anchors()
     }
     pub(crate) fn witnesses() -> usize {
         scaled(Self::WITNESSES, 4)

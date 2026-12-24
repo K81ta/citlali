@@ -512,7 +512,7 @@ class EndToEndTest(unittest.TestCase):
                 for fragment in trace:
                     self.assertTrue(fragment['mapping']['anchors'])
                     self.assertTrue(fragment['mapping']['placement']['witnesses'])
-                    for key in ('primary_words', 'rescue', 'masked_atoms'):
+                    for key in ('primary_words', 'masked_atoms'):
                         self.assertTrue(fragment['mapping'][key])
                     self.assertIsNotNone(fragment['report']['mapq'])
                     self.assertIsNotNone(fragment['report']['physical_resolution'])
