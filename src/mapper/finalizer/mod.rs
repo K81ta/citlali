@@ -5,7 +5,7 @@
 
 use std::io;
 
-use crate::fragment::{FragmentEvidenceView, PhysicalOrigin, RawProvenanceInterval};
+use crate::fragment::{FragmentEvidenceView, FragmentExtent};
 use crate::fragment_record::{
     BaseEvent, CapturedFragmentRecord, ChemistryComparison, FragmentRecord, FragmentRelation,
     GenomicOrientation, MappingState, ObservationAnnotation, PhysicalFragmentFacts,
@@ -310,7 +310,6 @@ pub(super) fn chemistry_comparison(value: ComparisonPolicy) -> ChemistryComparis
 
 fn build_record_shell(
     evidence: FragmentEvidenceView<'_, '_>,
-    reference_supported_overlap: bool,
 ) -> (
     Vec<u8>,
     RawTemplateRead,
@@ -320,24 +319,16 @@ fn build_record_shell(
 ) {
     let raw = evidence.raw();
     let r1 = raw.r1();
-    let physical_origin = evidence.physical_origin();
-    // A single read proves the fragment length only if it reaches a unique adapter boundary.
-    let physical_length =
-        if raw.read(ReadRole::R2).is_none() && physical_origin == PhysicalOrigin::Adapter {
-            Some(evidence.template_offsets(ReadRole::R1).end)
-        } else {
-            evidence.physical_overlap()
-        };
+    let extent = evidence.extent();
+    let physical_length = extent.length();
     let resolution = if raw.read(ReadRole::R2).is_none() {
         PhysicalResolution::SingleEnd
     } else {
-        match physical_origin {
-            PhysicalOrigin::Direct => PhysicalResolution::DirectOverlap,
-            PhysicalOrigin::Adapter => PhysicalResolution::AdapterSupported,
-            PhysicalOrigin::Unresolved if reference_supported_overlap => {
-                PhysicalResolution::ReferenceSupported
-            }
-            PhysicalOrigin::Unresolved => PhysicalResolution::Unresolved,
+        match extent {
+            FragmentExtent::Direct(_) => PhysicalResolution::DirectOverlap,
+            FragmentExtent::Reference(_) => PhysicalResolution::ReferenceSupported,
+            _ if extent.adapter_supported() => PhysicalResolution::AdapterSupported,
+            _ => PhysicalResolution::Unresolved,
         }
     };
     let same_physical_observations = physical_length.map_or(0, |length| {
@@ -350,12 +341,22 @@ fn build_record_shell(
     let physical = PhysicalFragmentFacts {
         resolution,
         fragment_length: physical_length.map(|x| x as u64),
-        adapter_read_through: physical_origin == PhysicalOrigin::Adapter,
+        adapter_read_through: extent.adapter_supported(),
         overlap_adapter_conflict: evidence.overlap_adapter_conflict(),
         same_physical_observations,
     };
-    let copy_read = |read: ReadView<'_>, role: ReadRole| {
+    let mut annotations = Vec::new();
+    let mut copy_read = |read: ReadView<'_>, role: ReadRole| {
         let end = evidence.template_offsets(role).end;
+        if end < read.sequence().len() {
+            // At most one suffix per mate, charged in record_memory_upper_bound.
+            annotations.reserve_exact(1);
+            annotations.push(ObservationAnnotation {
+                role,
+                raw_start: end as u64,
+                raw_end: read.sequence().len() as u64,
+            });
+        }
         RawTemplateRead {
             sequence: read.sequence().to_vec(),
             quality: read.quality().to_vec(),
@@ -374,32 +375,7 @@ fn build_record_shell(
     let r2_copy = evidence
         .read(ReadRole::R2)
         .map(|r| copy_read(r, ReadRole::R2));
-    let annotations = normalize_annotations(
-        evidence.annotations(),
-        evidence.resolved_terminal_annotations(),
-    );
     (qname, r1_copy, r2_copy, annotations, physical)
-}
-
-fn normalize_annotations(
-    raw: &[RawProvenanceInterval],
-    resolved_terminal: impl Iterator<Item = RawProvenanceInterval>,
-) -> Vec<ObservationAnnotation> {
-    // The owner can add at most one terminal interval per mate. Exact
-    // preallocation keeps retained capacity inside record admission.
-    let mut annotations = Vec::with_capacity(raw.len().saturating_add(2));
-    annotations.extend(
-        raw.iter()
-            .cloned()
-            .chain(resolved_terminal)
-            .filter(|value| !value.raw_range.is_empty())
-            .map(|value| ObservationAnnotation {
-                role: value.role,
-                raw_start: value.raw_range.start as u64,
-                raw_end: value.raw_range.end as u64,
-            }),
-    );
-    annotations
 }
 
 pub(crate) fn finalize_fragment(
@@ -419,7 +395,7 @@ pub(crate) fn finalize_fragment(
         ..
     } = proof;
     let Some(first) = best else {
-        let (qname, r1, r2, annotations, physical) = build_record_shell(evidence, false);
+        let (qname, r1, r2, annotations, physical) = build_record_shell(evidence);
         let record = FragmentRecord {
             fragment_id: evidence.fragment_id(),
             global_ordinal: evidence.global_ordinal(),
@@ -439,11 +415,13 @@ pub(crate) fn finalize_fragment(
         return Ok((CapturedFragmentRecord::from_mapper(record), None));
     };
 
-    let evidence = first
+    let resolved = first
         .physical_overlap_length
-        .map_or(evidence, |length| evidence.for_physical_overlap(length));
-    let (qname, r1, r2, annotations, physical) =
-        build_record_shell(evidence, first.physical_overlap_length.is_some());
+        .map(|length| evidence.resolved_interpretation(length));
+    let evidence = resolved.as_ref().map_or(evidence, |interpretation| {
+        FragmentEvidenceView::new(evidence.raw(), interpretation)
+    });
+    let (qname, r1, r2, annotations, physical) = build_record_shell(evidence);
     let targets = [
         r1.first_molecule_observation(ReadRole::R1, &annotations),
         r2.as_ref()

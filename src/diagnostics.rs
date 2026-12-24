@@ -285,12 +285,23 @@ pub(crate) struct SpanTrace {
     end: u64,
     orientation: char,
     comparison: &'static str,
+    /// Raw query intervals in R1, R2 order for this witness's physical relation.
+    reads: [Option<WitnessReadTrace>; 2],
+}
+
+#[derive(Serialize)]
+pub(crate) struct WitnessReadTrace {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Reference position of the first raw base, only for a proven fixed diagonal.
+    pub(crate) reference_at_start: Option<u64>,
 }
 
 impl SpanTrace {
     pub(crate) fn new(
         span: crate::mapper::placement::CanonicalSpan,
         comparison: ComparisonPolicy,
+        reads: [Option<WitnessReadTrace>; 2],
     ) -> Self {
         Self {
             contig: contig_name(span.contig),
@@ -298,6 +309,7 @@ impl SpanTrace {
             end: span.end,
             orientation: strand(span.orientation),
             comparison: comparison_name(comparison),
+            reads,
         }
     }
 }
@@ -324,8 +336,9 @@ pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 
 }
 
 /// The witnesses that all searches of the fragment left.
-pub(crate) fn placement(value: PlacementTrace) {
+pub(crate) fn placement(build: impl FnOnce() -> PlacementTrace) {
     mapping(|trace| {
+        let value = build();
         let placement = trace.placement.get_or_insert_default();
         placement.selected_relation = value.selected_relation;
         placement.witnesses = value.witnesses;

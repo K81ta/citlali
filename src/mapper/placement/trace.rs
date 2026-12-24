@@ -1,6 +1,8 @@
 //! Snapshot of the ranked witnesses for the placement benchmark.
 use super::*;
-use crate::diagnostics::{ComponentTrace, PlacementTrace, SpanTrace, WitnessTrace};
+use crate::diagnostics::{
+    ComponentTrace, PlacementTrace, SpanTrace, WitnessReadTrace, WitnessTrace,
+};
 
 fn relation_name(key: RelationKey) -> String {
     match key {
@@ -12,26 +14,72 @@ fn relation_name(key: RelationKey) -> String {
     }
 }
 
-pub(super) fn candidates(ranked: &[Ranked]) {
-    crate::diagnostics::placement(PlacementTrace {
-        selected_relation: ranked.first().map(|r| relation_name(r.relation)),
-        witnesses: ranked
-            .iter()
-            .map(|r| WitnessTrace {
-                score: r.score,
-                relation: relation_name(r.relation),
-                components: r
-                    .components
-                    .iter()
-                    .map(|c| SpanTrace::new(c.span, c.comparison))
-                    .collect(),
-            })
-            .collect(),
-        ..Default::default()
-    });
-}
-
 impl Mapper<'_> {
+    pub(super) fn trace_candidates(&self, ranked: &[Ranked]) {
+        crate::diagnostics::placement(|| PlacementTrace {
+            selected_relation: ranked.first().map(|r| relation_name(r.relation)),
+            witnesses: ranked
+                .iter()
+                .map(|r| {
+                    let relation = self.profiles.relation(r.relation);
+                    WitnessTrace {
+                        score: r.score,
+                        relation: relation_name(r.relation),
+                        components: r
+                            .components
+                            .iter()
+                            .map(|c| self.trace_witness_span(c, &relation))
+                            .collect(),
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+
+    fn trace_witness_span(&self, c: &Component, relation: &Relation) -> SpanTrace {
+        let diagonal = c.end - c.first == (c.span.end - c.span.start) as usize && {
+            let upper = (c.first..c.end)
+                .map(|q| {
+                    let scores = self.profiles.genomic_likelihoods(
+                        relation,
+                        q,
+                        c.span.orientation,
+                        c.comparison,
+                    );
+                    Cost::from(scores.into_iter().max().unwrap().max(0))
+                })
+                .sum();
+            c.fixed_diagonal(upper, self.policy)
+        };
+        let reads = ReadRole::ALL.map(|role| {
+            let range = self.profiles.evidence.observation_interval(
+                role,
+                c.first..c.end,
+                relation.length,
+            )?;
+            // A competing overlap can trim different offsets from the selected relation.
+            let start = range.clone().find(|&q| relation.retains(role, q))?;
+            let end = range.rev().find(|&q| relation.retains(role, q))? + 1;
+            let reference_at_start = diagonal
+                .then(|| crate::fragment::physical_position(role, start, relation.length))
+                .flatten()
+                .map(|q| {
+                    let offset = (q - c.first) as u64;
+                    match c.span.orientation {
+                        GenomicOrientation::Forward => c.span.start + offset,
+                        GenomicOrientation::Reverse => c.span.end - 1 - offset,
+                    }
+                });
+            Some(WitnessReadTrace {
+                start,
+                end,
+                reference_at_start,
+            })
+        });
+        SpanTrace::new(c.span, c.comparison, reads)
+    }
+
     pub(super) fn trace_components(
         &self,
         confidence: &[crate::fragment_record::ComponentConfidence],

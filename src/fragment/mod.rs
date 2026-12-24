@@ -11,7 +11,6 @@ use crate::input::{FragmentView, ReadRole};
 mod evidence;
 pub(crate) use evidence::{FragmentEvidenceView, ObservedBlock};
 mod physical;
-pub(crate) use physical::PhysicalOrigin;
 
 pub mod adapters;
 pub use adapters::AdapterCandidateSource;
@@ -103,26 +102,6 @@ impl FragmentEndMask {
     }
 }
 
-/// Bases past the physical end of the fragment: adapter read-through.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawProvenanceInterval {
-    pub role: ReadRole,
-    pub raw_range: Range<usize>,
-}
-
-impl RawProvenanceInterval {
-    pub(crate) fn terminal_technical(
-        role: ReadRole,
-        start: usize,
-        read_len: usize,
-    ) -> Option<Self> {
-        (start < read_len).then_some(Self {
-            role,
-            raw_range: start..read_len,
-        })
-    }
-}
-
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AdapterProfile<'a> {
@@ -137,37 +116,61 @@ impl AdapterProfile<'_> {
     }
 }
 
+/// An established length has exactly one source. Without a shared extent,
+/// a mate consisting entirely of adapter can still have its own terminal bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FragmentExtent {
+    Direct(usize),
+    Adapter(usize),
+    Reference(usize),
+    Open { mate_ends: [Option<usize>; 2] },
+}
+
+impl FragmentExtent {
+    const OPEN: Self = Self::Open {
+        mate_ends: [None; 2],
+    };
+
+    pub(crate) fn length(self) -> Option<usize> {
+        match self {
+            Self::Direct(n) | Self::Adapter(n) | Self::Reference(n) => Some(n),
+            Self::Open { .. } => None,
+        }
+    }
+
+    fn end(self, role: ReadRole) -> Option<usize> {
+        match self {
+            Self::Open { mate_ends } => mate_ends[role.index()],
+            known => known.length(),
+        }
+    }
+
+    pub(crate) fn adapter_supported(self) -> bool {
+        match self {
+            Self::Open { mate_ends } => mate_ends.iter().any(Option::is_some),
+            Self::Adapter(_) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct FragmentInterpretation {
-    terminal_starts: [Option<usize>; 2],
-    physical_overlap: Option<usize>,
-    physical_origin: PhysicalOrigin,
+    extent: FragmentExtent,
     overlap_adapter_conflict: bool,
-    annotations: Vec<RawProvenanceInterval>,
     primer_lengths: [usize; 2],
     trim_lengths_3p: [usize; 2],
     end_3p: End3p,
 }
 
 impl FragmentInterpretation {
-    /// The same reads with the length of the fragment left open. Only an
-    /// overlap inferred from the reads alone can be withdrawn: a repeat
-    /// shared by both inner ends looks the same. An adapter is independent
-    /// evidence of the end.
+    /// Only a direct overlap can be withdrawn: a repeat shared by both inner
+    /// ends looks the same. An adapter is independent evidence of the end.
     pub(crate) fn without_direct_overlap(&self) -> Option<Self> {
-        (self.physical_origin == PhysicalOrigin::Direct).then(|| Self {
-            terminal_starts: [None; 2],
-            physical_overlap: None,
-            physical_origin: PhysicalOrigin::Unresolved,
-            overlap_adapter_conflict: false,
-            annotations: Vec::new(),
-            primer_lengths: self.primer_lengths,
-            trim_lengths_3p: self.trim_lengths_3p,
-            end_3p: self.end_3p,
+        matches!(self.extent, FragmentExtent::Direct(_)).then_some(Self {
+            extent: FragmentExtent::OPEN,
+            ..*self
         })
-    }
-
-    fn terminal_start(&self, role: ReadRole) -> Option<usize> {
-        self.terminal_starts[role.index()]
     }
 }
 
@@ -223,26 +226,11 @@ impl<'a> FragmentInterpreter<'a> {
         &self,
         fragment: FragmentView<'_>,
     ) -> Result<FragmentInterpretation, String> {
-        let mut annotations = Vec::new();
-        let (physical_overlap, terminal_starts, physical_origin, overlap_adapter_conflict) =
+        let (extent, overlap_adapter_conflict) =
             physical::infer(fragment, self.adapters, self.primer_lengths);
-        for role in ReadRole::ALL {
-            if let (Some(start), Some(read)) = (terminal_starts[role.index()], fragment.read(role))
-            {
-                if let Some(interval) =
-                    RawProvenanceInterval::terminal_technical(role, start, read.sequence().len())
-                {
-                    annotations.reserve_exact(1);
-                    annotations.push(interval);
-                }
-            }
-        }
         Ok(FragmentInterpretation {
-            terminal_starts,
-            physical_overlap,
-            physical_origin,
+            extent,
             overlap_adapter_conflict,
-            annotations,
             primer_lengths: self.primer_lengths,
             trim_lengths_3p: self.trim_lengths_3p,
             end_3p: self.end_3p,
@@ -481,24 +469,24 @@ mod tests {
 
     #[test]
     fn only_an_overlap_without_an_adapter_can_be_withdrawn() {
-        let interpretation = |origin| FragmentInterpretation {
-            terminal_starts: [Some(30), None],
-            physical_overlap: Some(40),
-            physical_origin: origin,
+        let interpretation = |extent| FragmentInterpretation {
+            extent,
             overlap_adapter_conflict: false,
-            annotations: Vec::new(),
             primer_lengths: [6, 0],
             trim_lengths_3p: [0, 4],
             end_3p: End3p::Fragment,
         };
-        for origin in [PhysicalOrigin::Adapter, PhysicalOrigin::Unresolved] {
-            assert!(interpretation(origin).without_direct_overlap().is_none());
+        for extent in [
+            FragmentExtent::Adapter(40),
+            FragmentExtent::OPEN,
+            FragmentExtent::Reference(40),
+        ] {
+            assert!(interpretation(extent).without_direct_overlap().is_none());
         }
-        let open = interpretation(PhysicalOrigin::Direct)
+        let open = interpretation(FragmentExtent::Direct(40))
             .without_direct_overlap()
             .unwrap();
-        assert_eq!(open.physical_overlap, None);
-        assert_eq!(open.terminal_starts, [None; 2]);
+        assert_eq!(open.extent, FragmentExtent::OPEN);
         assert_eq!(
             (open.primer_lengths, open.trim_lengths_3p, open.end_3p),
             ([6, 0], [0, 4], End3p::Fragment)

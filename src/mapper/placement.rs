@@ -442,7 +442,7 @@ impl<'a> Mapper<'a> {
         } = found;
         let mut result = MappingResult::unmapped(diagnostics);
         #[cfg(feature = "diagnostics")]
-        trace::candidates(&candidates);
+        self.trace_candidates(&candidates);
         let Some(selected) = candidates.first() else {
             return Ok(result);
         };

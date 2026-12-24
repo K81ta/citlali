@@ -8,6 +8,8 @@
 Writes `manifest.json` (revision, versions, reference, seeds, split, denominators),
 `breakdown.json` and `breakdown.md` to OUT, next to the reads and runs. The arms with an enlarged
 search budget or injected true loci are diagnostic: they locate a loss, and no release does them.
+Each natural run also gets wrong-mapq20.tsv: one row per wrong mate/source unit. Displacement is
+reported minus true coordinate (forward reference direction), with missing values for incomparable loci.
 """
 
 import argparse
@@ -22,7 +24,7 @@ from pathlib import Path
 import generate
 from common import Fasta
 from oracle import SmallReference
-from score import SECTIONS, evaluate, markdown
+from score import SECTIONS, evaluate, markdown, write_wrong_mapq20
 
 ROOT = Path(__file__).parents[2]
 SAME_AS_PRODUCTION = ('mapping.citlali-fragments', 'methylation.cov.gz')
@@ -47,7 +49,10 @@ def md5(path):
 def evaluate_run(job):
     fasta, reads, run, exhaustive = job
     fasta = Fasta(fasta)
-    result = evaluate(fasta, reads, 'citlali', run, SmallReference(fasta) if exhaustive else None)
+    case_rows = []
+    result = evaluate(fasta, reads, 'citlali', run, SmallReference(fasta) if exhaustive else None, case_rows=case_rows)
+    if 'wrong_loci_at_mapq20' in result:
+        write_wrong_mapq20(run, case_rows)
     (run / 'score.json').write_text(json.dumps(result, indent=1) + '\n')
     return result
 
