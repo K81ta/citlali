@@ -1,11 +1,10 @@
 use super::contigs::{parse_sha256_label, read_contigs, ContigHeader, ContigRecord};
-use super::contract::{Manifest, ReferenceSummary, BASES_PATH, CONTIGS_PATH, MASK_PATH};
+use super::contract::{Manifest, ReferenceSummary, BASES_PATH, CONTIGS_PATH};
 use super::cpg_rank::RankFile;
 use super::error::{invalid, resource, Result};
 use super::metadata::load_artifact_metadata;
 use super::packing::{
-    decode_base, map_file, packed_base_at, validate_base_padding, validate_mask_padding,
-    IrregularBlocks,
+    decode_base, map_file, packed_base_at, validate_base_padding, IrregularBlocks,
 };
 use crate::runtime::prefetch::prefetch;
 use crate::search::SearchSpace;
@@ -110,7 +109,6 @@ impl CanonicalReference {
         let contigs = read_contigs(&root.join(CONTIGS_PATH), header)?;
         let bases = map_file(&root.join(BASES_PATH))?;
         validate_base_padding(header.total_base_count, &bases)?;
-        validate_mask_padding(header.total_base_count, &root.join(MASK_PATH))?;
         Ok(Self {
             reference_id: reference.id.clone(),
             reference_digest,

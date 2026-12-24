@@ -34,11 +34,6 @@ fn validate_component_sizes(root: &Path, manifest: &Manifest, header: &ContigHea
         .checked_add(1)
         .ok_or_else(|| invalid("bases.bin expected size overflow"))?
         / 2;
-    let expected_mask = header
-        .total_base_count
-        .checked_add(7)
-        .ok_or_else(|| invalid("mask.bin expected size overflow"))?
-        / 8;
     for (name, component, expected_size) in [
         (
             "contigs.bin",
@@ -46,7 +41,6 @@ fn validate_component_sizes(root: &Path, manifest: &Manifest, header: &ContigHea
             expected_contigs,
         ),
         ("bases.bin", &manifest.components.bases, expected_bases),
-        ("mask.bin", &manifest.components.mask, expected_mask),
     ] {
         let actual = fs::metadata(root.join(&component.path))?.len();
         if actual != expected_size {

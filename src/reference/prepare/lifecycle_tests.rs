@@ -163,7 +163,6 @@ fn concatenated_gzip_and_plain_fasta_produce_identical_artifacts() {
     for path in [
         "reference/contigs.bin",
         "reference/bases.bin",
-        "reference/mask.bin",
         "search/dna/index.bin",
         "search/c2t/index.bin",
         "search/g2a/index.bin",

@@ -1,14 +1,13 @@
 use super::error::{invalid, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 
 pub const ARTIFACT_TYPE: &str = "reference";
-pub const ARTIFACT_FORMAT_VERSION: u32 = 1;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 2;
 pub(super) const CONTIGS_PATH: &str = "reference/contigs.bin";
 pub(super) const BASES_PATH: &str = "reference/bases.bin";
-pub(super) const MASK_PATH: &str = "reference/mask.bin";
 pub(super) const CPG_RANK_PATH: &str = "reference/cpg-rank.bin";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +75,6 @@ impl SearchComponent {
 pub struct Components {
     pub contigs: FileComponent,
     pub bases: FileComponent,
-    pub mask: FileComponent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpg_rank: Option<FileComponent>,
     pub dna: SearchComponent,
@@ -112,14 +110,31 @@ pub(super) fn write_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
 }
 
 pub fn load_manifest(root: &Path) -> Result<Manifest> {
-    let file = File::open(root.join("manifest.json"))?;
-    let manifest: Manifest = serde_json::from_reader(BufReader::new(file))?;
+    #[derive(Deserialize)]
+    struct Header {
+        format: Version,
+    }
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+
+    let mut reader = BufReader::new(File::open(root.join("manifest.json"))?);
+    let header: Header = serde_json::from_reader(&mut reader)?;
+    if header.format.version != ARTIFACT_FORMAT_VERSION {
+        return Err(invalid(format!(
+            "prepared reference {} has an unsupported format. Run `citlali prepare` on the original FASTA in a new output directory.",
+            root.display()
+        )));
+    }
+    reader.rewind()?;
+    let manifest: Manifest = serde_json::from_reader(reader)?;
     validate_manifest_contract(&manifest)?;
     Ok(manifest)
 }
 
 pub(super) fn validate_manifest_contract(manifest: &Manifest) -> Result<()> {
-    if manifest.format.kind != ARTIFACT_TYPE || manifest.format.version != ARTIFACT_FORMAT_VERSION {
+    if manifest.format.kind != ARTIFACT_TYPE {
         return Err(invalid(format!(
             "unsupported artifact format {} version {}",
             manifest.format.kind, manifest.format.version
@@ -128,7 +143,6 @@ pub(super) fn validate_manifest_contract(manifest: &Manifest) -> Result<()> {
     validate_sha256_label(&manifest.reference.id, "reference identity")?;
     if manifest.components.contigs.path != CONTIGS_PATH
         || manifest.components.bases.path != BASES_PATH
-        || manifest.components.mask.path != MASK_PATH
     {
         return Err(invalid(
             "manifest canonical component path does not match reference artifact contract",
@@ -137,7 +151,6 @@ pub(super) fn validate_manifest_contract(manifest: &Manifest) -> Result<()> {
     for (name, component) in [
         ("contigs", &manifest.components.contigs),
         ("bases", &manifest.components.bases),
-        ("mask", &manifest.components.mask),
     ] {
         validate_sha256_label(&component.sha256, &format!("{name} component checksum"))?;
     }

@@ -10,11 +10,7 @@ pub fn check_artifact(
 ) -> Result<(ReferenceSummary, [bool; 3]), Box<dyn std::error::Error>> {
     let manifest = load_manifest(root)?;
     let reference = CanonicalReference::open(root)?;
-    for component in [
-        &manifest.components.contigs,
-        &manifest.components.bases,
-        &manifest.components.mask,
-    ] {
+    for component in [&manifest.components.contigs, &manifest.components.bases] {
         check_component(
             &root.join(&component.path),
             component.bytes,

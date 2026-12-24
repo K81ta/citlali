@@ -1,6 +1,6 @@
 # Reference Artifact
 
-The current reference artifact is format `reference` version 1.
+The current reference artifact is format `reference` version 2.
 
 ```text
 REF_DIR/
@@ -8,7 +8,6 @@ REF_DIR/
 ├── reference/
 │   ├── contigs.bin
 │   ├── bases.bin
-│   ├── mask.bin
 │   ├── cpg-rank.bin        # when Meth is selected
 │   └── cpg-dictionary.tsv  # when Meth is selected
 └── search/
@@ -21,6 +20,18 @@ The directory holds the reference sequence and the requested search indexes: DNA
 
 `run dna` requires the DNA index. `run meth` requires the C2T and G2A indexes. `export` needs only the sequence. The manifest records an index that was not requested as `absent`.
 
+## Reference identity
+
+The reference ID identifies the ordered contigs, regardless of FASTA line wrapping or sequence letter case. In FASTA order, append the following fields for each contig to a single SHA-256 digest:
+
+1. The byte length of the contig name as a little-endian unsigned 64-bit integer, then the name bytes (the FASTA identifier, without its description).
+2. The number of bases as a little-endian unsigned 64-bit integer.
+3. The 16 raw bytes of the MD5 digest of the uppercase sequence, the same digest used for the BAM `@SQ M5` field.
+
+The ID is `sha256:` followed by the lowercase hexadecimal digest. Changing a base (including an IUPAC ambiguity code), a contig name or the contig order changes the ID.
+
+Rebuild older prepared references from the original FASTA in a new directory. To export a fragment file saved using a version 1 reference, use the matching version of CITLALI and the original prepared reference.
+
 ## Sampling and coordinates
 
 Sampling begins at position zero of each contig. The word length is the floor of the logarithm of the total reference base count in the search alphabet's radix, minus one, clamped to a minimum of eight and a maximum of twelve bases in DNA or fifteen in C2T and G2A. The sampling stride is the word length minus seven, capped at six. A sampled word must fit inside its contig and contain only definite bases. C2T and G2A transformations preserve canonical coordinates.
@@ -32,7 +43,6 @@ Sampling begins at position zero of each contig. The word length is the floor of
 | `manifest.json` | Artifact version, canonical identity, contig/base counts, canonical-file metadata, completed search identities, producer information |
 | `reference/contigs.bin` | Canonical contig dictionary |
 | `reference/bases.bin` | Canonical sequence |
-| `reference/mask.bin` | Canonical masking information |
 | `reference/cpg-rank.bin` | Optional forward CpG ordinal checkpoints for PAT |
 | `reference/cpg-dictionary.tsv` | Human-readable [PAT dictionary for comparison with wgbstools](methylation.md#using-pat-with-wgbstools); not required to open the reference |
 | `search/dna/index.bin` | Coordinate index using the A, C, G, T alphabet in that order |

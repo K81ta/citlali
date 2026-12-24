@@ -5,11 +5,11 @@ use super::contigs::{
 use super::contract::{
     write_manifest, ArtifactFormat, Components, FileComponent, Manifest, Producer,
     ReferenceSummary, SearchComponent, ARTIFACT_FORMAT_VERSION, ARTIFACT_TYPE, BASES_PATH,
-    CONTIGS_PATH, MASK_PATH,
+    CONTIGS_PATH,
 };
 use super::cpg_rank::RankWriter;
 use super::error::{invalid, Result};
-use super::packing::{base_code, GlobalBaseWriter, GlobalMaskWriter};
+use super::packing::{base_code, GlobalBaseWriter};
 use super::resource::{validate_resource_request, PrepareResourceRequest, ResourcePlanSummary};
 use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
@@ -113,13 +113,11 @@ fn write_canonical_artifact(
     fs::create_dir(&search_dir)?;
 
     let mut bases = GlobalBaseWriter::new(&reference_dir.join("bases.bin"))?;
-    let mut mask = GlobalMaskWriter::new(&reference_dir.join("mask.bin"))?;
     let mut rank = include_cpg_rank
         .then(|| RankWriter::create(root))
         .transpose()?;
-    let contigs = parse_fasta_streaming(input, &mut bases, &mut mask, rank.as_mut())?;
+    let contigs = parse_fasta_streaming(input, &mut bases, rank.as_mut())?;
     let (bases_bytes, bases_sha) = bases.finish()?;
-    let (mask_bytes, mask_sha) = mask.finish()?;
     let total_base_count = match contigs.last() {
         Some(record) => record.base_offset + record.base_length,
         None => 0,
@@ -156,11 +154,6 @@ fn write_canonical_artifact(
                 bytes: bases_bytes,
                 sha256: sha256_label(&bases_sha),
             },
-            mask: FileComponent {
-                path: MASK_PATH.to_owned(),
-                bytes: mask_bytes,
-                sha256: sha256_label(&mask_sha),
-            },
             cpg_rank,
             dna: SearchComponent::absent(),
             c2t: SearchComponent::absent(),
@@ -194,7 +187,6 @@ fn sync_artifact_directories(root: &Path) -> Result<()> {
 fn parse_fasta_streaming(
     input: &Path,
     bases: &mut GlobalBaseWriter,
-    mask: &mut GlobalMaskWriter,
     mut rank: Option<&mut RankWriter>,
 ) -> Result<Vec<ContigBuildRecord>> {
     let source = open_fasta(input)?;
@@ -259,10 +251,8 @@ fn parse_fasta_streaming(
                     let uppercase = base.to_ascii_uppercase();
                     let code = base_code(uppercase)
                         .ok_or_else(|| invalid(format!("invalid FASTA base byte: 0x{base:02x}")))?;
-                    let masked = base.is_ascii_lowercase();
                     bases.push(code)?;
-                    mask.push(masked)?;
-                    contig.push(uppercase, code, masked);
+                    contig.push(uppercase);
                     total_base_count += 1;
                 }
                 if let Some(writer) = rank.as_mut() {

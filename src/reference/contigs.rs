@@ -1,6 +1,5 @@
-use super::contract::ARTIFACT_FORMAT_VERSION;
 use super::error::{invalid, Result};
-use super::packing::{ByteBatch, DigestFile, PackedBaseDigest, PackedMaskDigest};
+use super::packing::{ByteBatch, DigestFile};
 use md5::Context as Md5Context;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -8,18 +7,15 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const CONTIG_MAGIC: &[u8; 8] = b"CITLREF\0";
+const CONTIG_FORMAT_VERSION: u32 = 1;
 pub const CONTIG_HEADER_SIZE: u32 = 48;
 pub const CONTIG_RECORD_SIZE: u32 = 48;
-const CONTIG_DOMAIN: &[u8] = b"CITLALI-CONTIG-ID-V1\0";
-const REFERENCE_DOMAIN: &[u8] = b"CITLALI-REF-ID-V1\0";
-
 #[derive(Debug, Clone)]
 pub(super) struct ContigBuildRecord {
     pub(super) name: String,
     pub(super) base_offset: u64,
     pub(super) base_length: u64,
     m5: [u8; 16],
-    contig_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +42,6 @@ pub(super) struct ContigAccumulator {
     name: String,
     base_offset: u64,
     base_length: u64,
-    base_digest: PackedBaseDigest,
-    mask_digest: PackedMaskDigest,
     m5: Md5Context,
     batch: ByteBatch,
 }
@@ -58,16 +52,12 @@ impl ContigAccumulator {
             name,
             base_offset,
             base_length: 0,
-            base_digest: PackedBaseDigest::new(),
-            mask_digest: PackedMaskDigest::new(),
             m5: Md5Context::new(),
             batch: ByteBatch::new(),
         }
     }
 
-    pub(super) fn push(&mut self, uppercase: u8, code: u8, masked: bool) {
-        self.base_digest.push(code);
-        self.mask_digest.push(masked);
+    pub(super) fn push(&mut self, uppercase: u8) {
         if let Some(bytes) = self.batch.push(uppercase) {
             self.m5.consume(bytes);
         }
@@ -81,16 +71,6 @@ impl ContigAccumulator {
                 self.name
             )));
         }
-        let base_digest = self.base_digest.finish();
-        let mask_digest = self.mask_digest.finish();
-        let mut digest = Sha256::new();
-        digest.update(CONTIG_DOMAIN);
-        digest.update((self.name.len() as u64).to_le_bytes());
-        digest.update(self.name.as_bytes());
-        digest.update(self.base_length.to_le_bytes());
-        digest.update(base_digest);
-        digest.update(mask_digest);
-        let contig_digest: [u8; 32] = digest.finalize().into();
         self.m5.consume(self.batch.tail());
         let m5: [u8; 16] = self.m5.finalize().into();
         Ok(ContigBuildRecord {
@@ -98,17 +78,17 @@ impl ContigAccumulator {
             base_offset: self.base_offset,
             base_length: self.base_length,
             m5,
-            contig_digest,
         })
     }
 }
 
 pub(super) fn reference_digest(contigs: &[ContigBuildRecord]) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(REFERENCE_DOMAIN);
-    digest.update((contigs.len() as u64).to_le_bytes());
     for contig in contigs {
-        digest.update(contig.contig_digest);
+        digest.update((contig.name.len() as u64).to_le_bytes());
+        digest.update(contig.name.as_bytes());
+        digest.update(contig.base_length.to_le_bytes());
+        digest.update(contig.m5);
     }
     digest.finalize().into()
 }
@@ -162,7 +142,7 @@ pub(super) fn write_contigs(
 ) -> Result<(u64, [u8; 32], ContigHeader)> {
     let string_pool_size: u64 = contigs.iter().map(|contig| contig.name.len() as u64).sum();
     let header = ContigHeader {
-        format_version: ARTIFACT_FORMAT_VERSION,
+        format_version: CONTIG_FORMAT_VERSION,
         header_size: CONTIG_HEADER_SIZE,
         record_size: CONTIG_RECORD_SIZE,
         contig_count: contigs.len() as u64,
@@ -216,7 +196,7 @@ pub(super) fn read_contig_header(path: &Path) -> Result<ContigHeader> {
 }
 
 pub(super) fn validate_header(header: &ContigHeader) -> Result<()> {
-    if header.format_version != ARTIFACT_FORMAT_VERSION {
+    if header.format_version != CONTIG_FORMAT_VERSION {
         return Err(invalid(format!(
             "unsupported contigs.bin format version {}",
             header.format_version
@@ -337,25 +317,6 @@ pub(super) fn valid_sam_reference_name(name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reference::packing::base_code;
-
-    #[test]
-    fn per_contig_digest_known_answer() {
-        let mut contig = ContigAccumulator::new("chr1".to_owned(), 0);
-        for &base in b"ACmR" {
-            let uppercase = base.to_ascii_uppercase();
-            contig.push(
-                uppercase,
-                base_code(uppercase).unwrap(),
-                base.is_ascii_lowercase(),
-            );
-        }
-        let record = contig.finish().unwrap();
-        assert_eq!(
-            sha256_label(&record.contig_digest),
-            "sha256:3c21ba7bfc96789cf2cd87e35edd902e5957bf757293eeb1b55b4241c1c8ffd0"
-        );
-    }
 
     #[test]
     fn parse_sha256_label_requires_lowercase_hex() {

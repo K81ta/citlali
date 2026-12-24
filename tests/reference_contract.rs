@@ -36,7 +36,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn masked_odd_contig_boundaries_keep_their_packed_and_reference_identities() {
+fn per_contig_m5_and_reference_id_span_buffer_and_contig_boundaries() {
     let temp = tempfile::tempdir().unwrap();
     let first = "AcgTn".repeat(1641);
     let second = "tAGn".repeat(1025);
@@ -48,7 +48,7 @@ fn masked_odd_contig_boundaries_keep_their_packed_and_reference_identities() {
     let (reference, _) = check_artifact(&artifact).unwrap();
     assert_eq!(
         reference.id,
-        "sha256:fd48b76650dad510dc25c3e2ae30fd3d62462a93aafed4aa0f35790bead62322"
+        "sha256:0473ce0b3e4f0dc0ac3bf784f16e1b529e80480c5892948e1873d4e76d7ebea0"
     );
     let reference = CanonicalReference::open(&artifact).unwrap();
     for (contig, bases) in reference.contigs().iter().zip([first, second]) {
@@ -106,11 +106,45 @@ fn iupac_change_changes_identity() {
 }
 
 #[test]
-fn lowercase_change_changes_identity() {
+fn contig_name_changes_identity() {
     let root = tempfile::tempdir().unwrap();
     let a = identity(&root, "a", ">chr1\nACGT\n");
-    let b = identity(&root, "b", ">chr1\nAcGT\n");
+    let b = identity(&root, "b", ">Chr1\nACGT\n");
     assert_ne!(a, b);
+}
+
+#[test]
+fn base_case_does_not_change_the_prepared_reference_or_indexes() {
+    let root = tempfile::tempdir().unwrap();
+    // Include every IUPAC code, and a definite stretch long enough to populate all three indexes.
+    let mixed = "aCmGrSvTwYhKdBnaCgTtGgCaAcTaCg";
+    let prepare = |name, sequence| build(&root, name, &format!(">chr1\n{sequence}\n"));
+    let upper = prepare("upper", mixed.to_ascii_uppercase());
+    for (label, sequence) in [
+        ("lower", mixed.to_ascii_lowercase()),
+        ("mixed", mixed.to_owned()),
+    ] {
+        let artifact = prepare(label, sequence);
+        assert_eq!(
+            load_manifest(&artifact).unwrap(),
+            load_manifest(&upper).unwrap()
+        );
+        for path in [
+            "reference/contigs.bin",
+            "reference/bases.bin",
+            "reference/cpg-rank.bin",
+            "reference/cpg-dictionary.tsv",
+            "search/dna/index.bin",
+            "search/c2t/index.bin",
+            "search/g2a/index.bin",
+        ] {
+            assert_eq!(
+                fs::read(artifact.join(path)).unwrap(),
+                fs::read(upper.join(path)).unwrap(),
+                "{label}: {path}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -172,22 +206,6 @@ fn all_fifteen_iupac_codes_roundtrip() {
 }
 
 #[test]
-fn soft_mask_roundtrip() {
-    let root = tempfile::tempdir().unwrap();
-    let sequence = "aCmGrSvTwYhKdBn";
-    let artifact = build(&root, "mask", &format!(">chr1\n{sequence}\n"));
-    let expected: Vec<bool> = sequence
-        .bytes()
-        .map(|byte| byte.is_ascii_lowercase())
-        .collect();
-    let mask = fs::read(artifact.join("reference/mask.bin")).unwrap();
-    let actual: Vec<_> = (0..sequence.len())
-        .map(|i| mask[i / 8] & (128 >> (i % 8)) != 0)
-        .collect();
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn odd_number_of_bases_uses_zero_low_nibble() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "odd", ">chr1\nACG\n");
@@ -199,27 +217,12 @@ fn odd_number_of_bases_uses_zero_low_nibble() {
 }
 
 #[test]
-fn non_multiple_of_eight_mask_uses_zero_unused_bits() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "mask", ">chr1\naCGTa\n");
-    assert_eq!(
-        fs::read(artifact.join("reference/mask.bin")).unwrap(),
-        [0x88]
-    );
-    check_artifact(&artifact).unwrap();
-}
-
-#[test]
-fn contig_boundary_has_no_base_or_mask_padding() {
+fn contig_boundary_has_no_base_padding() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "boundary", ">a\nA\n>b\nCg\n");
     assert_eq!(
         fs::read(artifact.join("reference/bases.bin")).unwrap(),
         [0x12, 0x40]
-    );
-    assert_eq!(
-        fs::read(artifact.join("reference/mask.bin")).unwrap(),
-        [0x20]
     );
     let reference = CanonicalReference::open(&artifact).unwrap();
     assert_eq!(reference.sequence_by_internal_id(0, 0, 1).unwrap(), b"A");
@@ -286,7 +289,23 @@ fn contig_header_known_answer() {
 }
 
 #[test]
-fn unsupported_artifact_version_is_rejected() {
+fn format_one_manifest_reports_how_to_rebuild_before_reading_components() {
+    let dir = tempfile::tempdir().unwrap();
+    // Version 1 has a different component schema. The directory need not contain its files.
+    fs::write(
+        dir.path().join("manifest.json"),
+        r#"{"components":{"mask":{}},"format":{"type":"reference","version":1}}"#,
+    )
+    .unwrap();
+    let error = load_manifest(dir.path()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("prepared reference {} has an unsupported format. Run `citlali prepare` on the original FASTA in a new output directory.", dir.path().display())
+    );
+}
+
+#[test]
+fn unsupported_contig_header_version_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "major", ">chr1\nACGT\n");
     let path = artifact.join("reference/contigs.bin");
@@ -336,31 +355,6 @@ fn truncated_bases_is_rejected() {
 }
 
 #[test]
-fn truncated_mask_is_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "truncated", ">chr1\nACGTACGTN\n");
-    let path = artifact.join("reference/mask.bin");
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_len(1)
-        .unwrap();
-    assert!(CanonicalReference::open(&artifact).is_err());
-}
-
-#[test]
-fn nonzero_mask_padding_is_rejected_on_open() {
-    let root = tempfile::tempdir().unwrap();
-    let artifact = build(&root, "padding", ">chr1\nACG\n");
-    fs::write(artifact.join("reference/mask.bin"), [1]).unwrap();
-    let Err(error) = CanonicalReference::open(&artifact) else {
-        panic!("nonzero mask padding was accepted");
-    };
-    assert!(error.to_string().contains("unused mask.bin bits"));
-}
-
-#[test]
 fn component_checksum_corruption_is_detected() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "checksum", ">chr1\nACGT\n");
@@ -384,7 +378,7 @@ fn reference_identity_known_answer() {
     let artifact = build(&root, "answer", ">chr1 description\nACmR\n>chr2\ntN\n");
     assert_eq!(
         load_manifest(&artifact).unwrap().reference.id,
-        "sha256:54084f98485530fd02acc574bb600da17545bd9fc8d8967fe5f0308efa0c7bc1"
+        "sha256:98a8037ff98fd78da75d0a100a24f422d0e7d7ae628e89f55b3221a5e77d2d1d"
     );
     check_artifact(&artifact).unwrap();
 }
@@ -393,7 +387,7 @@ fn reference_identity_known_answer() {
 fn incomplete_artifact_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let artifact = build(&root, "incomplete", ">chr1\nACGT\n");
-    fs::remove_file(artifact.join("reference/mask.bin")).unwrap();
+    fs::remove_file(artifact.join("reference/bases.bin")).unwrap();
     assert!(CanonicalReference::open(&artifact).is_err());
 }
 
@@ -496,9 +490,20 @@ fn cli_prepare_smoke() {
     assert!(prepare.stdout.is_empty());
     let artifact = root.path().join("prepared-reference");
     assert!(artifact.join("manifest.json").is_file());
-    assert!(artifact.join("reference/contigs.bin").is_file());
-    assert!(artifact.join("reference/bases.bin").is_file());
-    assert!(artifact.join("reference/mask.bin").is_file());
+    let mut files: Vec<_> = fs::read_dir(artifact.join("reference"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "bases.bin",
+            "contigs.bin",
+            "cpg-dictionary.tsv",
+            "cpg-rank.bin"
+        ]
+    );
     assert!(artifact.join("search/dna/index.bin").is_file());
 }
 
