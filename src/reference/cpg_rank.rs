@@ -101,16 +101,17 @@ pub(super) fn read_rank(
     count: usize,
     prefixes: &mut Vec<u64>,
 ) -> Result<Option<u64>> {
+    let file_error = |e| crate::runtime::input_file_error("CpG rank file", path, e);
     let mut input = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(file_error(e).into()),
     };
     let expected = (count as u64)
         .checked_add(1)
         .and_then(|n| n.checked_mul(8))
         .ok_or_else(|| invalid("CpG rank byte count overflow"))?;
-    if input.metadata()?.len() != expected {
+    if input.metadata().map_err(file_error)?.len() != expected {
         return Err(invalid("CpG rank byte count mismatch"));
     }
     let mut block = [0; 4096];
@@ -118,7 +119,7 @@ pub(super) fn read_rank(
     while remaining != 0 {
         let take = remaining.min(block.len() / 8);
         let bytes = &mut block[..take * 8];
-        input.read_exact(bytes)?;
+        input.read_exact(bytes).map_err(file_error)?;
         prefixes.extend(
             bytes
                 .as_chunks::<8>()
@@ -130,7 +131,7 @@ pub(super) fn read_rank(
         remaining -= take;
     }
     let mut total = [0; 8];
-    input.read_exact(&mut total)?;
+    input.read_exact(&mut total).map_err(file_error)?;
     let total = u64::from_le_bytes(total);
     if prefixes.first() != Some(&0)
         || !prefixes.is_sorted()

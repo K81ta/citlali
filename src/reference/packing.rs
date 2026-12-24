@@ -245,9 +245,10 @@ pub(super) fn validate_base_padding(total_base_count: u64, bases: &[u8]) -> Resu
 }
 
 pub(super) fn map_file(path: &Path) -> Result<Mmap> {
-    let file = File::open(path)?;
+    let file_error = |e| crate::runtime::input_file_error("reference bases", path, e);
+    let file = File::open(path).map_err(file_error)?;
     // Completed reference artifacts are immutable for the lifetime of the mapping.
-    Ok(unsafe { MmapOptions::new().map(&file)? })
+    Ok(unsafe { MmapOptions::new().map(&file) }.map_err(file_error)?)
 }
 
 #[cfg(test)]

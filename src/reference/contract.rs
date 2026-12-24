@@ -29,6 +29,13 @@ pub(super) fn write_manifest(root: &Path, manifest: &Manifest) -> Result<()> {
 }
 
 pub fn load_manifest(root: &Path) -> Result<Manifest> {
+    let path = root.join("manifest.json");
+    let file = File::open(&path)
+        .map_err(|e| crate::runtime::input_file_error("prepared reference", &path, e))?;
+    read_manifest(file).map_err(|e| invalid(format!("{}: {e}", path.display())))
+}
+
+fn read_manifest(file: File) -> Result<Manifest> {
     // Interpret the version before trying to decode its contig schema, even
     // when a manifest from another format lists its keys in a different order.
     #[derive(Deserialize)]
@@ -36,12 +43,10 @@ pub fn load_manifest(root: &Path) -> Result<Manifest> {
         #[serde(default)]
         format: serde_json::Value,
     }
-    let mut input = BufReader::new(File::open(root.join("manifest.json"))?);
+    let mut input = BufReader::new(file);
     let version: Version = serde_json::from_reader(&mut input)?;
     if version.format.as_u64() != Some(u64::from(ARTIFACT_FORMAT_VERSION)) {
-        return Err(invalid(format!(
-            "prepared reference {} has an unsupported format. Run `citlali prepare` on the original FASTA in a new output directory.", root.display()
-        )));
+        return Err(invalid("unsupported prepared reference format. Run `citlali prepare` on the original FASTA in a new output directory."));
     }
     input.rewind()?;
     let mut manifest: Manifest = serde_json::from_reader(input)?;

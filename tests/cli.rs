@@ -33,16 +33,19 @@ fn assert_same_file(name: &str, actual: &Path, expected: &Path) {
         ),
     }
 }
-fn prepare(fasta: &Path, output: &Path) {
-    let mut command = Command::new(binary());
-    command
+fn prepare_command(fasta: &Path, out: &Path, options: &[&str]) -> Output {
+    Command::new(binary())
         .arg("prepare")
         .arg(fasta)
         .arg("-o")
-        .arg(output)
-        .args(["--threads", "1", "--mem", "512MiB"]);
-    let result = command.output().unwrap();
-    cli::assert_success(&result);
+        .arg(out)
+        .args(["-t", "1", "-m", "512MiB"])
+        .args(options)
+        .output()
+        .unwrap()
+}
+fn prepare(fasta: &Path, out: &Path) {
+    cli::assert_success(&prepare_command(fasta, out, &[]));
 }
 fn run_read(
     mode: &str,
@@ -250,7 +253,7 @@ fn usage_errors_use_stderr_and_exit_two() {
 }
 
 #[test]
-fn input_resource_and_output_errors_use_stderr_and_exit_one() {
+fn invalid_prepare_resources_use_stderr_and_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
     let fasta = dir.path().join("reference.fa");
@@ -274,16 +277,6 @@ fn input_resource_and_output_errors_use_stderr_and_exit_one() {
     failure(
         run(&[
             "prepare",
-            missing.to_str().unwrap(),
-            "-o",
-            reference.to_str().unwrap(),
-        ]),
-        1,
-        "citlali: error:",
-    );
-    failure(
-        run(&[
-            "prepare",
             fasta.to_str().unwrap(),
             "-o",
             reference.to_str().unwrap(),
@@ -293,12 +286,7 @@ fn input_resource_and_output_errors_use_stderr_and_exit_one() {
         1,
         "threads",
     );
-    prepare(&fasta, &reference);
-    failure(
-        export(&reference, &missing, &dir.path().join("export"), &[]),
-        1,
-        "citlali: error:",
-    );
+    assert!(!reference.exists());
 }
 
 #[test]
@@ -376,21 +364,176 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
     }
 }
 
+/// Check the error itself, not a path echoed by an earlier status line.
+fn assert_input_error(result: Output, out: &Path, path: &Path, details: &[&str]) {
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let message = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("citlali: error: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(message.contains(path.to_str().unwrap()), "{stderr}");
+    for &detail in details {
+        assert!(message.contains(detail), "{stderr}");
+    }
+    failure(result, 1, "citlali: error:");
+    assert!(!out.exists(), "published output: {}", out.display());
+}
+
+fn missing_reason(path: &Path) -> String {
+    fs::File::open(path).unwrap_err().to_string()
+}
+
+fn sample_read(root: &Path) -> std::path::PathBuf {
+    let path = root.join("reads.fq");
+    fs::write(&path, b"@r\nACGT\n+\nIIII\n").unwrap();
+    path
+}
+
+fn map_input(command: &[&str], reference: &Path, read: &Path, out: &Path) -> Output {
+    Command::new(binary())
+        .args(command)
+        .arg("-r")
+        .arg(reference)
+        .arg("-1")
+        .arg(read)
+        .args(["-t", "1", "-m", "512MiB", "-o"])
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
 #[test]
-fn missing_mapping_inputs_do_not_publish_an_output_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing");
-    let output = dir.path().join("output");
-    for (mode, args) in [
-        ("dna", &[][..]),
-        ("meth", &["--direction", "directional"][..]),
-    ] {
-        failure(
-            run_read(mode, &missing, [&missing, &missing], &output, args),
-            1,
-            "citlali: error:",
+fn missing_fasta_names_the_input_in_the_error() {
+    let work = tempfile::tempdir().unwrap();
+    let fasta = work.path().join("genome.fa");
+    let out = work.path().join("ref");
+    let result = prepare_command(&fasta, &out, &[]);
+    assert_input_error(result, &out, &fasta, &["FASTA", &missing_reason(&fasta)]);
+}
+
+#[test]
+fn missing_or_unprepared_reference_names_the_manifest() {
+    let work = tempfile::tempdir().unwrap();
+    let missing = work.path().join("ref");
+    let empty = work.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let read = sample_read(work.path());
+    let archive = work.path().join("records.citlali-fragments");
+    let out = work.path().join("out");
+    for reference in [&missing, &empty, &read] {
+        let manifest = reference.join("manifest.json");
+        for result in [
+            map_input(&["run", "dna"], reference, &read, &out),
+            map_input(
+                &["calibrate", "meth", "-d", "directional"],
+                reference,
+                &read,
+                &out,
+            ),
+            export(reference, &archive, &out, &[]),
+        ] {
+            assert_input_error(result, &out, &manifest, &[&missing_reason(&manifest)]);
+        }
+    }
+}
+
+#[test]
+fn malformed_manifest_names_the_prepared_reference() {
+    let work = tempfile::tempdir().unwrap();
+    let manifest = work.path().join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    let out = work.path().join("out");
+    assert_input_error(
+        export(
+            work.path(),
+            &work.path().join("records.citlali-fragments"),
+            &out,
+            &[],
+        ),
+        &out,
+        &manifest,
+        &["citlali prepare"],
+    );
+}
+
+#[test]
+fn missing_reference_component_names_the_exact_file() {
+    let work = tempfile::tempdir().unwrap();
+    let reference = sample_reference(work.path());
+    let bases = reference.join("reference/bases.bin");
+    fs::remove_file(&bases).unwrap();
+    let out = work.path().join("out");
+    let archive = work.path().join("records.citlali-fragments");
+    assert_input_error(
+        export(&reference, &archive, &out, &[]),
+        &out,
+        &bases,
+        &[&missing_reason(&bases)],
+    );
+}
+
+#[test]
+fn missing_fragment_file_names_the_input_in_the_error() {
+    let work = tempfile::tempdir().unwrap();
+    let reference = sample_reference(work.path());
+    let archive = work.path().join("records.citlali-fragments");
+    let out = work.path().join("out");
+    assert_input_error(
+        export(&reference, &archive, &out, &[]),
+        &out,
+        &archive,
+        &["fragment file", &missing_reason(&archive)],
+    );
+}
+
+#[test]
+fn missing_fastq_still_names_the_read_and_source() {
+    let work = tempfile::tempdir().unwrap();
+    let reference = sample_reference(work.path());
+    let read = work.path().join("reads.fq");
+    let out = work.path().join("out");
+    assert_input_error(
+        map_input(&["run", "dna"], &reference, &read, &out),
+        &out,
+        &read,
+        &["input source 1 R1", &missing_reason(&read)],
+    );
+}
+
+#[test]
+fn missing_dna_index_names_the_index_and_prepare_option() {
+    let work = tempfile::tempdir().unwrap();
+    let reference = sample_reference_with(work.path(), &["--indexes", "meth"]);
+    let read = sample_read(work.path());
+    let out = work.path().join("out");
+    let index = reference.join("search").join("dna").join("index.bin");
+    assert_input_error(
+        map_input(&["run", "dna"], &reference, &read, &out),
+        &out,
+        &index,
+        &["citlali prepare --indexes dna", &missing_reason(&index)],
+    );
+}
+
+#[test]
+fn missing_methylation_index_names_the_index_and_prepare_option() {
+    let work = tempfile::tempdir().unwrap();
+    let reference = sample_reference_with(work.path(), &["--indexes", "dna"]);
+    let read = sample_read(work.path());
+    let out = work.path().join("out");
+    let index = reference.join("search").join("c2t").join("index.bin");
+    for verb in ["run", "calibrate"] {
+        assert_input_error(
+            map_input(
+                &[verb, "meth", "-d", "directional"],
+                &reference,
+                &read,
+                &out,
+            ),
+            &out,
+            &index,
+            &["citlali prepare --indexes meth", &missing_reason(&index)],
         );
-        assert!(!output.exists());
     }
 }
 
@@ -398,6 +541,10 @@ const PAIRED_REFERENCE: &[u8] =
     b"GGAATTTTGTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCACATGCTGGAAGCGA";
 
 fn sample_reference(root: &Path) -> std::path::PathBuf {
+    sample_reference_with(root, &[])
+}
+
+fn sample_reference_with(root: &Path, options: &[&str]) -> std::path::PathBuf {
     let fasta = root.join("reference.fa");
     fs::write(
         &fasta,
@@ -405,7 +552,7 @@ fn sample_reference(root: &Path) -> std::path::PathBuf {
     )
     .unwrap();
     let reference = root.join("reference");
-    prepare(&fasta, &reference);
+    cli::assert_success(&prepare_command(&fasta, &reference, options));
     reference
 }
 

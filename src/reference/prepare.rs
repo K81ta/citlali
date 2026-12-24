@@ -237,7 +237,9 @@ fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
         }
     }
 
-    Ok(buffer_sequence(Input(File::open(path)?), None)?)
+    File::open(path)
+        .and_then(|file| buffer_sequence(Input(file), None))
+        .map_err(|e| crate::runtime::input_file_error("FASTA", path, e).into())
 }
 
 fn validate_contig_name(name: &[u8]) -> Result<String> {

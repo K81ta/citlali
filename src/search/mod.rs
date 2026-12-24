@@ -73,6 +73,23 @@ impl SearchSpace {
     }
 }
 
+/// The index may have been omitted during preparation or removed afterwards.
+pub(crate) fn index_file_error(
+    space: SearchSpace,
+    path: &std::path::Path,
+    source: io::Error,
+) -> io::Error {
+    let error = crate::runtime::input_file_error("search index", path, source);
+    if error.kind() != io::ErrorKind::NotFound {
+        return error;
+    }
+    let indexes = match space {
+        SearchSpace::Dna => "dna",
+        SearchSpace::C2t | SearchSpace::G2a => "meth",
+    };
+    io::Error::new(error.kind(), format!("{error}. Run `citlali prepare --indexes {indexes}` on the original FASTA in a new output directory."))
+}
+
 pub(crate) use builder::build_component;
 pub(crate) use format::{build_memory_bound, index_path};
 pub use runtime::SearchIndex;

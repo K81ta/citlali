@@ -25,6 +25,9 @@ If a write fails for lack of disk space, check **both the output filesystem and 
 | Output path exists | Reuse a completed reference with `-r`; for a new preparation, run, or export choose a new output path. |
 | Preparation stopped before completing | Rerun from the FASTA. On Linux, Ctrl-C and SIGTERM clean up the unfinished reference. A forced stop such as SIGKILL can leave a temporary directory; it is not a completed reference. |
 | Invalid FASTA name or sequence | Check for empty, duplicate or invalid SAM contig names and unsupported sequence characters, then prepare again. |
-| Required index missing or incompatible | Prepare the original FASTA with the indexes needed for the assay, at a new path. |
+| Cannot read a prepared reference | Pass the directory created by `citlali prepare` to `--ref`, not the FASTA or an individual index file. If the error names a file inside the correct directory, check that the file exists and is readable. |
+| Required index missing | Prepare the original FASTA in a new directory with `--indexes dna` for `run dna`, or `--indexes meth` for `run meth` and `calibrate meth`. Use the new directory with `--ref`. Export does not require search indexes. |
+| Incompatible index | Rebuild the prepared reference from the original FASTA in a new directory. |
+| Cannot read a FASTA or fragment file | Check the path and permissions of the file named in the error. For `export`, use the saved `.citlali-fragments` file, not the run directory. |
 | Export rejects the reference or fragments | Use the matching prepared reference and an intact completed fragment file, not a similarly named assembly or a partial file. See [compatibility](reference/compatibility.md). |
 | No saved fragments after a successful run | If you used `--no-fragments`, the placement was not saved. Rerun the FASTQs without it to enable later export. |
