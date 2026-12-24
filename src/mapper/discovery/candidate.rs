@@ -332,6 +332,27 @@ fn merge(reference: &CanonicalReference, seeds: &mut Vec<CandidateWindow>) {
     }
 }
 
+/// Keep the best merged seeds, and return whether any were dropped.
+fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
+    if seeds.len() <= limit {
+        return false;
+    }
+    // The order decides between equal seeds. In the whole reference, a read
+    // that begins before its contig comes before the end of the previous one.
+    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal() as i64, s.query_start));
+    seeds.select_nth_unstable_by_key(limit, |s| {
+        (
+            Reverse(s.query_end - s.query_start),
+            s.max_word_conflicts,
+            s.query,
+            s.contig_id,
+            s.support_reference_start,
+        )
+    });
+    seeds.truncate(limit);
+    true
+}
+
 /// Chain compatible words using newly covered bases, never scoring their
 /// overlap twice. This rank allocates candidate work, not mapping scores.
 fn chain(seeds: &[CandidateWindow]) -> Vec<Chain> {
@@ -734,19 +755,7 @@ pub(super) fn discover(
             |seed| {
                 if seeds.len() == capacity {
                     merge(reference, &mut seeds);
-                    if seeds.len() > limit {
-                        truncated = true;
-                        seeds.select_nth_unstable_by_key(limit, |s| {
-                            (
-                                Reverse(s.query_end - s.query_start),
-                                s.max_word_conflicts,
-                                s.query,
-                                s.contig_id,
-                                s.support_reference_start,
-                            )
-                        });
-                        seeds.truncate(limit);
-                    }
+                    truncated |= truncate(&mut seeds, limit);
                 }
                 seeds.push(seed);
                 Ok(())

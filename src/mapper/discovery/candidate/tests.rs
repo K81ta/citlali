@@ -135,6 +135,38 @@ fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
     }
 }
 
+#[test]
+fn seeds_beside_contig_ends_do_not_change_what_is_dropped() {
+    let contigs: Vec<_> = (0..40).map(|i| random(300 + i, 60)).collect();
+    let genome = genome(&contigs);
+    // At each place, seeds of the same length differ only in their diagonal.
+    let mut seeds = Vec::new();
+    for contig in 0..40 {
+        for place in [0, 15, 30, 45] {
+            for query_start in (0..45).step_by(3) {
+                let mut seed = exact(0, contig, place, 12);
+                (seed.query_start, seed.query_end) = (query_start, query_start + 12);
+                seeds.push(seed);
+            }
+        }
+    }
+    let key = |s: &CandidateWindow| (s.contig_id, s.diagonal(), s.query_start);
+    let mut expected = seeds.clone();
+    expected.sort_by_key(key);
+    let mut kept = seeds;
+    merge(&genome.reference, &mut kept);
+    assert_eq!(kept.len(), expected.len());
+    assert_ne!(
+        kept.iter().map(key).collect::<Vec<_>>(),
+        expected.iter().map(key).collect::<Vec<_>>()
+    );
+    assert!(truncate(&mut expected, 1000) && truncate(&mut kept, 1000));
+    assert_eq!(
+        kept.iter().map(key).collect::<Vec<_>>(),
+        expected.iter().map(key).collect::<Vec<_>>()
+    );
+}
+
 /// What the search beside these anchors adds to them.
 fn beside(
     genome: &Genome,
