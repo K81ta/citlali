@@ -31,6 +31,8 @@ MAPQ_BINS = ((0, 0), (1, 9), (10, 19), (20, 29), (30, 59), (60, 255))
 MIN_SEGMENT = 20
 # Mates further apart than this were placed as two segments.
 MAX_GAP = 2000
+# Diagnostic split of already-wrong units; not a mapping or acceptance rule.
+SHORT_SHIFT_BP = 10
 
 SECTIONS = {
     'bases': (
@@ -65,9 +67,13 @@ SECTIONS = {
         'Of all admitted mate/source units, as in `wrong_at_mapq20`. Of the BAM records assigning a wrong base '
         'at MAPQ ≥ 20, `different_locus` means all are disjoint from the true interval of the observed unit, '
         'on the same or another contig. A record that also correctly places another source of a split may '
-        'instead have an incorrect junction; that case is ambiguous. `local_alignment` requires matching '
-        'strand and chemistry and either containment in the true range of the reported offsets, or a correctly '
-        'placed base with all reported blocks touching the observed interval. Uncertain overlaps, wrong '
+        'instead have an incorrect junction; that case is ambiguous. A local alignment must match strand and '
+        'chemistry and either stay within the true range of the reported offsets, or have a correctly placed '
+        'base with all reported blocks touching the observed interval. A single record for one source may '
+        'also qualify if it overlaps the interval and all comparable bases shift by the same 1–9 bases. '
+        'Then split local errors by the largest absolute coordinate difference for a wrong base at MAPQ ≥ 20: '
+        '`local_shift_under_10bp` or `local_shift_ge_10bp`. '
+        'This is displacement, not the number of wrong bases. Uncertain overlaps, wrong '
         'orientations and mixed outcomes are `ambiguous_locus`. The interval is for this mate/source, not an '
         'unread mate gap. Equal/lower-cost alternatives keep their labels. These counts sum to the existing '
         'MAPQ ≥ 20 wrong-unit count.'),
@@ -529,7 +535,7 @@ def truth_rank(truth, extents, placement):
     return None
 
 
-def wrong_record_locus(segment, seen, observations, also_places_other_source):
+def wrong_record_locus(segment, seen, observations, also_places_other_source, *, standalone):
     """Classify the record's locus using only offsets belonging to the offending mate/source."""
     start, end = seen[0][0], seen[-1][1]
     spans = merge((pos, pos + 1) for _, _, (contig, pos, *_) in observations if contig == segment.contig)
@@ -547,29 +553,48 @@ def wrong_record_locus(segment, seen, observations, also_places_other_source):
                 and all(a < end and start < b for a, b in spans))
     if contained or anchored:
         return 'local_alignment'
+    # All coordinates can move together, leaving no exactly placed base in this record.
+    if standalone:
+        expected, _, assignment = observations[0]
+        offset = assignment[1] - expected
+        if 0 < abs(offset) < SHORT_SHIFT_BP and all(a[1] - p == offset for p, _, a in observations):
+            return 'local_alignment'
     return 'ambiguous_locus'
 
 
 def wrong_unit_loci(truth, labels, placed, wrong_units):
     """Yield the locus class and true observed spans for each canonically wrong admitted unit."""
     seen, records = defaultdict(list), defaultdict(lambda: defaultdict(list))
-    right_sources = defaultdict(set)
+    assigned_sources, right_sources = defaultdict(set), defaultdict(set)
     for (mate, offset), (label, _) in labels.items():
         index, _, pos = truth.places[truth.fragment_offset(mate, offset)]
         unit = mate, index
         assignment = placed.get((mate, offset))
-        if assignment and label in RIGHT:
-            right_sources[assignment[-1]].add(index)
+        if assignment:
+            assigned_sources[assignment[-1]].add(index)
+            if label in RIGHT:
+                right_sources[assignment[-1]].add(index)
         if unit in wrong_units:
             seen[unit].append((pos, pos + 1))
             if assignment:
                 records[unit][assignment[-1]].append((pos, label, assignment))
     for unit in wrong_units:
         index, extents = unit[1], merge(seen[unit])
-        kinds = {wrong_record_locus(truth.segments[index], extents, record, bool(right_sources[rec] - {index}))
-                 for rec, record in records[unit].items()
-                 if any(label in WRONG and assignment[4] >= 20 for _, label, assignment in record)}
-        yield unit, next(iter(kinds)) if len(kinds) == 1 else 'ambiguous_locus', extents
+        kinds, max_shift = set(), 0
+        for rec, record in records[unit].items():
+            wrong = [(pos, assignment[1]) for pos, label, assignment in record
+                     if label in WRONG and assignment[4] >= 20]
+            if not wrong:
+                continue
+            kind = wrong_record_locus(truth.segments[index], extents, record, bool(right_sources[rec] - {index}),
+                                      standalone=len(records[unit]) == 1 and assigned_sources[rec] == {index})
+            kinds.add(kind)
+            if kind == 'local_alignment':
+                max_shift = max(max_shift, max(abs(expected - reported) for expected, reported in wrong))
+        kind = next(iter(kinds)) if len(kinds) == 1 else 'ambiguous_locus'
+        if kind == 'local_alignment':
+            kind = 'local_shift_under_10bp' if max_shift < SHORT_SHIFT_BP else 'local_shift_ge_10bp'
+        yield unit, kind, extents
 
 
 def competitor_spans(witness):
@@ -622,7 +647,8 @@ def score_wrong_loci(truths, alignments, details, trace, admitted):
                 evidence.update(wrong_locus_evidence(truth, index, seen, traces.get(name)))
     off_locus = loci['different_locus']
     return {
-        'wrong_loci_at_mapq20': table(loci, ('local_alignment', 'different_locus', 'ambiguous_locus'), admitted),
+        'wrong_loci_at_mapq20': table(loci, ('local_shift_under_10bp', 'local_shift_ge_10bp',
+                                            'different_locus', 'ambiguous_locus'), admitted),
         'wrong_locus_search_evidence': table(evidence, ('no_anchor_or_ranked_span', 'anchor_no_ranked_span',
             'lower_score_span', 'top_score_span', 'trace_unavailable'), off_locus),
         'wrong_locus_competitor_evidence': table(evidence, ('none', 'untraced_at_score', 'subset_of_selected',

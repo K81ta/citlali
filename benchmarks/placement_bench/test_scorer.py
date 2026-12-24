@@ -170,17 +170,46 @@ class PlacementTest(Bench):
                 self.assertEqual(audit['wrong_loci_at_mapq20']['different_locus'], [1, 2])
                 self.assertEqual(audit['wrong_locus_search_evidence']['trace_unavailable'], [1, 1])
 
-    def test_local_deletion_is_not_a_different_locus(self):
+    def test_local_deletion_is_split_by_displacement_not_the_number_of_wrong_bases(self):
         ref = self.sequences['one']
-        start = next(s for s in range(1000, 1200)
-                     if all(a != b for a, b in zip(ref[s + 29:s + 32], ref[s + 30:s + 33])))
-        truth = self.truth('r', f'one:{start}-{start + 33}:+:DNA:29=1D3=', read=32, mates=1)
-        for mapq in (19, 20, 58):
-            with self.subTest(mapq=mapq):
-                counts, audit = self.loci(truth, (1, 'one', start, False, 'DNA', 0, 32, mapq))
-                self.assertEqual(counts['bases']['separable_wrong'], [3, 32])
-                self.assertEqual(audit['wrong_loci_at_mapq20']['local_alignment'], [int(mapq >= 20)] * 2)
-                self.assertEqual(audit['wrong_loci_at_mapq20']['different_locus'], [0, int(mapq >= 20)])
+        for shift in (1, 9, 10):
+            start = next(s for s in range(1000, 1200)
+                         if all(a != b for a, b in zip(ref[s + 29:s + 32], ref[s + 29 + shift:s + 32 + shift])))
+            end = start + 32 + shift
+            truth = self.truth('r', f'one:{start}-{end}:+:DNA:29={shift}D3=', read=32, mates=1)
+            for mapq in (19, 20, 58):
+                with self.subTest(shift=shift, mapq=mapq):
+                    counts, audit = self.loci(truth, (1, 'one', start, False, 'DNA', 0, 32, mapq))
+                    self.assertEqual(counts['bases']['separable_wrong'], [3, 32])
+                    self.assertEqual(counts['units']['wrong_under_10_bases'], [1, 1])
+                    expected = int(mapq >= 20)
+                    loci = audit['wrong_loci_at_mapq20']
+                    self.assertEqual(loci['local_shift_under_10bp'], [expected if shift < 10 else 0, expected])
+                    self.assertEqual(loci['local_shift_ge_10bp'], [expected if shift >= 10 else 0, expected])
+                    self.assertEqual(loci['different_locus'], [0, expected])
+
+    def test_uniform_shift_can_be_local_with_no_exactly_placed_base(self):
+        truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
+        for contig, shift, kind in (('one', 5, 'local_shift_under_10bp'), ('one', 9, 'local_shift_under_10bp'),
+                                     ('one', -9, 'local_shift_under_10bp'), ('one', 10, 'ambiguous_locus'),
+                                     ('two', 5, 'different_locus')):
+            with self.subTest(contig=contig, shift=shift):
+                counts, audit = self.loci(truth, (1, contig, 1000 + shift, False, 'DNA', 0, 100))
+                self.assertEqual(counts['bases']['separable_wrong'], [100, 100])
+                self.assertEqual(audit['wrong_loci_at_mapq20'][kind], [1, 1])
+
+    def test_mixed_short_shifts_without_a_shared_path_are_ambiguous(self):
+        truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
+        _, audit = self.loci(truth, (1, 'one', 1005, False, 'DNA', 0, 50),
+                             (1, 'one', 1045, False, 'DNA', 50, 50))
+        self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 1])
+
+    def test_short_displacements_on_the_wrong_strand_are_not_local_shifts(self):
+        truth = self.truth('r', 'one:1000-1008:+:DNA:8=', read=8, mates=1)
+        counts, audit = self.loci(truth, (1, 'one', 1000, True, 'DNA', 0, 8))
+        self.assertEqual(counts['bases']['wrong_strand'], [8, 8])
+        self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 1])
+        self.assertEqual(audit['wrong_loci_at_mapq20']['local_shift_under_10bp'], [0, 1])
 
     def test_partial_overlap_without_path_support_is_ambiguous(self):
         truth = self.truth('r', 'one:1000-1100:+:DNA:100=', mates=1)
@@ -190,10 +219,18 @@ class PlacementTest(Bench):
                 self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 1])
 
     def test_split_boundary_overrun_is_not_evidence_of_a_missed_locus(self):
-        truth = self.truth('r', 'one:1000-1097:+:DNA:97=;two:2000-2100:+:DNA:100=', mates=1)
-        counts, audit = self.loci(truth, (1, 'one', 1000, False, 'DNA', 0, 100))
-        self.assertEqual(counts['units_by_mapq']['wrong_at_mapq20'], [1, 2])
-        self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 2])
+        ref = self.sequences['one']
+        start = next(s for s in range(1000, 1200)
+                     if all(a != b for a, b in zip(ref[s + 97:s + 100], ref[s + 106:s + 109])))
+        # Both a different-contig overrun and a same-contig overrun displaced by nine bases.
+        for contig, second in (('two', 2000), ('one', start + 106)):
+            with self.subTest(contig=contig, second=second):
+                truth = self.truth('r', f'one:{start}-{start + 97}:+:DNA:97=;{contig}:{second}-{second + 100}:+:DNA:100=',
+                                   mates=1)
+                counts, audit = self.loci(truth, (1, 'one', start, False, 'DNA', 0, 100))
+                self.assertEqual(counts['units_by_mapq']['wrong_at_mapq20'], [1, 2])
+                self.assertEqual(audit['wrong_loci_at_mapq20']['ambiguous_locus'], [1, 2])
+                self.assertEqual(audit['wrong_loci_at_mapq20']['local_shift_under_10bp'], [0, 2])
 
     def test_search_evidence_uses_the_off_locus_unit_and_keeps_score_ties(self):
         truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
