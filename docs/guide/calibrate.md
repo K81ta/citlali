@@ -12,11 +12,21 @@ Use `--interleaved FILE` instead of `-1 R1 -2 R2` for paired reads alternating i
 
 For fixed-end libraries such as RRBS or amplicons where fragments with matching endpoints should not be collapsed as PCR duplicates, pass `--no-dedup`. Fragments with identical genomic coordinates are then counted separately (while overlapping mates within a paired fragment still contribute at most one call per CpG). The grouping policy is recorded in `calibrate-metadata.tsv` (`molecule_grouping`), shown in `calibrate.html` and `calibrate-comparison.svg`, and forwarded as `--no-dedup` in the `run_argv_json` column of `calibrate.tsv`.
 
-The original input is read through at most the first 1,024 fragments (single reads or pairs), in order. Increase `--pairs` for more observations, including at rare read-through ends, or reduce it for a shorter run. The per-position counts show exactly what each input prefix contributed. To focus on R2 3′ while leaving the other ends fixed:
+## See individual end positions before testing trim lengths
+
+The default tests many trim settings on the **first 1,024 fragments** (pairs or single reads). To see a small bias at one base, spend the mapping time on more fragments instead: map once without trimming and sweep only `ignore`. For example:
 
 ```bash
-citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-3p --trim-range 0:12:1 --ignore-range 0:15:1 --pairs 25000 -o results/sample-calibrate-r2-3p
+citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --pairs 40000 --trim-range 0:0:1 -o results/sample-profile
 ```
+
+With no other end settings this gives one placement and 61 quantified settings for paired reads (31 for single-end). It can show a bias in the raw observations and how many molecule-level CpG calls ignoring those bases would cost. Unmapped bases cannot contribute to these methylation profiles: if an end maps poorly, test a trim even when the untrimmed profile looks flat. For example, to ask whether trimming R2 5′ helps placement, compare 0, 5 and 10 bases on a smaller sample, with ignore fixed at zero:
+
+```bash
+citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --ignore-range 0:0:1 --pairs 4000 -o results/sample-trim
+```
+
+Conditions **within** each report use the same fragments. Compare trim lengths within the focused screen, not by subtracting totals from runs of different depths. The input is read in order, not randomly sampled. If it is coordinate-sorted or its first records all come from one lane, a longer prefix can still misrepresent the library. Use a representative subset drawn across the original input, keeping mates paired.
 
 Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
 
@@ -32,6 +42,8 @@ A single value means the same length in R1 and R2; a comma-separated pair means 
 Open `calibrate.html` in the output directory (for the first command, `results/sample-calibrate/calibrate.html`). Its tables and figures distinguish read-level observations from **molecule-level** CpG calls. For the same trim, changing ignore leaves placement unchanged but can change molecular CpG counts. Rates with denominator zero are missing, not zero. All-input base composition and quality include unmapped pairs; a reference mismatch requires a mapped, comparable base. A read-through 3′ profile counts from the last template base inward rather than from the end of the sequenced adapter. A position in the R1 or R2 5′, ordinary 3′ or read-through 3′ plot is a position in **that** coordinate system.
 
 `calibrate-cycles.tsv` reports raw CpG, CHG, and CHH M and U counts after trim and before additional ignore, separately at each mate and end position. For each context, the denominator (`cpg_n`, `chg_n`, or `chh_n`) follows its M and U columns and equals their sum. These profiles describe observations, not final molecule counts; the per-setting molecular comparisons remain CpG-only.
+
+**How much depth is enough?** Read the count at the exact mate, end, position and context you want to interpret. As a scale for sampling noise, at 50% methylation, 25 independent observations give a standard error of about 10 percentage points; 100 give 5 points and 400 give 2.5. These are single-position standard errors, not cutoffs or confidence intervals. PCR copies and repeated observations of the same locus can make the effective count smaller. Compare several neighboring positions to the interior of the same profile. A single jump with few calls, or a flat line with very few methylated CHH calls, is not evidence for a trim length. Increase the sample if the difference of interest is smaller than this noise. High CHH depth does not make a sparse CpG or read-through profile more precise.
 
 The two standalone vector figures, `calibrate-diagnostic.svg` and `calibrate-comparison.svg`, can be used in supplementary material. `calibrate.tsv` lists exact settings, native argument vectors (replace the input/output path placeholders), and measured counts. The companion TSVs identify the FASTQ prefix and reference, profile numerators and denominators, physical-length and boundary-support distributions, sweep membership, and changes from zero and between measured adjacent 1 bp settings. The zero of an end-specific curve fixes the other ends at their supplied values. Unmatched molecule groups and partial evidence are reported separately from call changes within a matched molecule and locus. No per-condition BAM or saved fragment file is published.
 

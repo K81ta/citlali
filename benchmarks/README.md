@@ -69,3 +69,20 @@ python3 placement_bench/score.py ../results/small/small.fa $OUT/reads $OUT/run -
 ```
 
 These reads have sequencing errors but no variants, adapters or PCR copies. Sherman pairs never overlap, because it converts each mate on its own.
+
+## Comparing calibration depths
+
+The example library has end repair bias and 8,000 paired reads. Compare the single-base profiles from two nested prefixes on the same untrimmed placement (no large download):
+
+```bash
+citlali prepare example/genome.fa.gz -i meth -o refs/example
+for n in 1024 8000; do
+  citlali calibrate meth -r refs/example -1 example/sample_R1.fastq.gz -2 example/sample_R2.fastq.gz \
+    -d directional --pairs "$n" --trim-range 0:0:1 --ignore-range 0:0:1 -o "results/cal-$n"
+done
+python3 benchmarks/calibration_depth.py --edge 15 --interior 31 50 results/cal-1024 results/cal-8000 > results/cal-depth.tsv
+```
+
+Each row compares **one** base with the pooled interior M/(M+U) for the same mate, end class and context. The difference is in percentage points; the counts on both sides stay visible. A missing denominator gives `NA`, not zero. Positions 31–50 are a comparison window for this 100-base example, not an assumed plateau for every library. R2 5′ CpG is the known affected profile in this fixture. Compare depths by whether the end differs from the interior at the expected cycles, not by how smooth a line looks.
+
+For a real library, use its reference, direction and a representative, mate-preserving subset. Supply report directories from the same library and binary; the summary selects the all-zero trim placement even when the report contains others. To compare cost, time the current default (no range overrides) and the deeper one-placement screen **with its ignore sweep enabled** as in the [calibration guide](../docs/guide/calibrate.md), on the same machine and thread count. A profile-only timing from the fixture above omits that cost.
