@@ -12,6 +12,8 @@ Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page
 
 `tests/accuracy.rs` checks a small set from the same simulator on every pull request, without the other tools. The same simulator made the reads in [`example/`](../example/README.md).
 
+[Single-end molecule grouping](single_end_groups.md) tests whether a measured adapter boundary can separate molecules with the same mapped 5′ end.
+
 ## Placement benchmark
 
 `placement_bench/` asks where a placement or a molecule's CpG call is lost. It shares no code with `simulate.py` or with the mapper, and needs only Python 3.11 or later.
