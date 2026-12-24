@@ -1,6 +1,6 @@
 //! Small known-origin study through finite discovery and fragment selection.
 use super::*;
-use crate::fragment::{AdapterProfile, FragmentInterpreter};
+use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
 use crate::input::{FastqInput, InputReader};
 use crate::mapper::align::MethConversion;
 use crate::mapper::policy::ProductionMappingPolicy;
@@ -104,7 +104,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
             let raw = batch.fragment(0).unwrap();
             // Cover the seed and likelihood rules on every legal
             // chemistry/orientation channel.
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -254,7 +254,7 @@ fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
             let mut reader = InputReader::new(vec![source], 4096).unwrap();
             let batch = reader.next_batch().unwrap().unwrap();
             let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .interpret(raw)
                 .unwrap();
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -426,7 +426,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -708,7 +708,7 @@ fn complete_overlaps_score_every_informative_observation() {
             InputReader::new(vec![FastqInput::paired(&r1_path, &r2_path)], 8192).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -879,7 +879,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_primer_lengths([6; 2])
             .with_trim_lengths_3p([6; 2], crate::fragment::End3p::Fragment)
             .interpret(raw)
@@ -972,7 +972,7 @@ fn periodic_sequence_needs_independent_flanking_support() {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -1063,7 +1063,7 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -1158,7 +1158,7 @@ fn a_short_unseeded_flank_can_extend_the_seeded_mate_across_a_deletion() {
         let mut reader = InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);

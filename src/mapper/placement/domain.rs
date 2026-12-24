@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn increasing_actual_discovery_budget_nests_spans_and_physical_relations() {
-        use crate::fragment::{AdapterProfile, FragmentInterpreter};
+        use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
         use crate::input::{FastqInput, InputReader};
         use crate::search::SearchSpace;
         let temp = tempfile::tempdir().unwrap();
@@ -346,7 +346,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));

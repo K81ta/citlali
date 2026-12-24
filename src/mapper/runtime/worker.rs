@@ -317,7 +317,7 @@ fn record_memory_upper_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::AdapterProfile;
+    use crate::fragment::adapters::MateAdapter;
     use crate::mapper::placement::discover_candidate_windows;
     use crate::mapper::policy::ProductionMappingPolicy;
     use crate::reference::prepare_reference;
@@ -336,7 +336,7 @@ mod tests {
         let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
             scratch_dir: dir.path(),
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
@@ -442,7 +442,7 @@ mod tests {
         let reference = CanonicalReference::open(&path("ref")).unwrap();
         let index = SearchIndex::open(&path("ref"), SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            interpreter: FragmentInterpreter::new(AdapterProfile::none()),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
