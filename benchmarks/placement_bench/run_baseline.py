@@ -86,7 +86,9 @@ def main():
         inputs = ['-r', args.index, '-1', reads / 'R1.fastq.gz', *(['-2', reads / 'R2.fastq.gz'] if paired else []),
                   '-t', str(args.threads)]
         if panel == 'pbat':
-            inputs += ['--trim', str(generate.REGIMES[args.split]['trim'])]
+            # The opposite mate can copy a primer at the end of a short fragment.
+            trim = str(generate.REGIMES[args.split]['trim'])
+            inputs += ['--trim', trim, '--trim-3p', trim, '--end-3p', 'fragment']
         arms = {'baseline': []}
         if panel in args.arm_panels:
             arms |= {'enlarged budget': ['--enlarge-budget'], 'injected truth': ['--inject-truth',

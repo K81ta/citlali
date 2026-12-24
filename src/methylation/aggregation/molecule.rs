@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::{
-    ChemistryComparison, EndLengths, FragmentEndIntervals, FragmentRecord, GenomicOrientation,
-    RawObservation, RawObservationKey, SamePhysicalInvariant,
+    ChemistryComparison, End3p, EndLengths, FragmentEndIntervals, FragmentRecord,
+    GenomicOrientation, RawObservation, RawObservationKey, SamePhysicalInvariant,
 };
 use crate::input::ReadRole;
 use crate::methylation::{
@@ -201,6 +201,8 @@ pub struct MethylationSettings {
     pub coverage_target: super::CoverageTarget,
     pub ignore: EndLengths,
     pub ignore_3p: EndLengths,
+    /// Where `ignore_3p` starts. The saved trim keeps its own choice.
+    pub end_3p: End3p,
     pub end_excluded_bases: [u64; 2],
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub end_excluded_bases_3p: [u64; 2],
@@ -326,14 +328,11 @@ impl PartialSite {
         raw: RawObservationKey,
         reverse: bool,
         minimum_length: u64,
-        excluded: u64,
     ) -> Option<Self> {
         let distance = minimum_length - 1 - raw.raw_offset;
         // The same physical CpG always has the same nearer end, even when
         // observed from the other mate. R1 owns an exact midpoint.
-        (distance >= excluded
-            && (raw.raw_offset < distance
-                || (raw.raw_offset == distance && raw.role == ReadRole::R1)))
+        (raw.raw_offset < distance || (raw.raw_offset == distance && raw.role == ReadRole::R1))
             .then_some(Self::Opposite {
                 raw,
                 reverse,
@@ -711,6 +710,8 @@ pub struct MolecularMethylationConsumer<'a> {
     reference: &'a CanonicalReference,
     coverage: BismarkCoverageConfig,
     settings: MethylationSettings,
+    /// The 3′ lengths of trim and then of ignore.
+    three_prime: [([u64; 2], End3p); 2],
     sorter: ExternalSorter<'a, SiteRow, EvidenceCodec>,
     memory: &'a MemoryBudget,
     metrics: MolecularMethylationMetrics,
@@ -726,6 +727,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         reference: &'a CanonicalReference,
         coverage: BismarkCoverageConfig,
         ends: FragmentEndIntervals,
+        ignore_end_3p: End3p,
         external_sort: &ExternalSortConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
@@ -767,9 +769,14 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 coverage_target: coverage.target,
                 ignore: ends.ignore,
                 ignore_3p: ends.ignore_3p,
+                end_3p: ignore_end_3p,
                 end_excluded_bases: ends.methylation_exclusion(),
                 end_excluded_bases_3p: ends.methylation_exclusion_3p(),
             },
+            three_prime: [
+                (ends.trim_3p.0.map(u64::from), ends.end_3p),
+                (ends.ignore_3p.0.map(u64::from), ignore_end_3p),
+            ],
             coverage,
             sorter,
             memory,
@@ -810,13 +817,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .expect("mapped record has all-best evidence");
         let opposite = partial_end
             .filter(|_| record.physical.fragment_length.is_none())
-            .and_then(|end| {
-                let length = record.separated_length_lower_bound(common)?;
-                Some((
-                    length,
-                    self.settings.end_excluded_bases[usize::from(end == ReadRole::R2)],
-                ))
-            });
+            .and_then(|_| record.separated_length_lower_bound(common));
         let super::CoverageTarget::Sample(report_sample) = self.coverage.target;
         let mut mbias = self
             .mbias
@@ -828,10 +829,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut confidence_eligible = false;
         #[cfg(feature = "diagnostics")]
         let mut acceptance = crate::diagnostics::AcceptanceTally::default();
-        let end_mask = record.end_mask(
-            self.settings.end_excluded_bases,
-            self.settings.end_excluded_bases_3p,
-        );
+        let end_mask = record.end_mask(self.settings.end_excluded_bases, &self.three_prime);
         // The fragment length, for each read that reaches the far end of the fragment.
         let reached_length = ReadRole::ALL.map(|role| {
             let read = record.raw_read(role)?;
@@ -870,7 +868,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 }
                 SamePhysicalInvariant::Unresolved => continue,
             };
-            let terminal_excluded = excludes(invariant.raw) || partner.is_some_and(excludes);
+            // Each mate has its own exclusions. The other one still counts.
+            let terminal_excluded = excludes(invariant.raw) && partner.is_none_or(excludes);
             if terminal_excluded && pat_candidate.is_none() && mbias.is_none() {
                 continue;
             }
@@ -965,6 +964,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             if terminal_excluded {
                 continue;
             }
+            let observed = observed.map(|found| found.filter(|&(key, _)| !excludes(key)));
 
             let partial = if let Some(end) = partial_end {
                 let raw = invariant.raw;
@@ -972,8 +972,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 let site = match record.physical.fragment_length {
                     Some(length) => PartialSite::from_raw(raw, orientation, length),
                     None if raw.role == end => Some(PartialSite::Separated { raw, reverse }),
-                    None => opposite.and_then(|(minimum, mask)| {
-                        PartialSite::from_separated_opposite(raw, reverse, minimum, mask)
+                    None => opposite.and_then(|minimum| {
+                        PartialSite::from_separated_opposite(raw, reverse, minimum)
                     }),
                 };
                 let Some(site) = site else { continue };
@@ -1790,24 +1790,23 @@ mod tests {
     }
 
     #[test]
-    fn separated_opposite_evidence_requires_proven_nearer_end_and_mask() {
+    fn separated_opposite_evidence_requires_proven_nearer_end() {
         let raw = |role, raw_offset| RawObservationKey { role, raw_offset };
-        let candidate = |role, offset, length, mask| {
-            PartialSite::from_separated_opposite(raw(role, offset), false, length, mask)
+        let candidate = |role, offset, length| {
+            PartialSite::from_separated_opposite(raw(role, offset), false, length)
         };
         // Copies of a 180-base template have different read lengths. Their
         // usable geometry bounds are 168 and 171 bases, respectively.
-        let left = candidate(ReadRole::R1, 80, 168, 87).unwrap();
-        assert!(candidate(ReadRole::R1, 80, 168, 88).is_none());
-        assert!(candidate(ReadRole::R2, 99, 171, 10).is_none());
+        let left = candidate(ReadRole::R1, 80, 168).unwrap();
+        assert!(candidate(ReadRole::R2, 99, 171).is_none());
         let overlap =
             PartialSite::from_raw(raw(ReadRole::R2, 99), GenomicOrientation::Forward, 180).unwrap();
         assert_eq!(overlap.collision_position(), left.collision_position());
 
-        assert!(candidate(ReadRole::R1, 90, 166, 10).is_none());
-        assert!(candidate(ReadRole::R2, 89, 166, 10).is_none());
-        assert!(candidate(ReadRole::R1, 85, 171, 10).is_some());
-        assert!(candidate(ReadRole::R2, 85, 171, 10).is_none());
+        assert!(candidate(ReadRole::R1, 90, 166).is_none());
+        assert!(candidate(ReadRole::R2, 89, 166).is_none());
+        assert!(candidate(ReadRole::R1, 85, 171).is_some());
+        assert!(candidate(ReadRole::R2, 85, 171).is_none());
     }
 
     #[test]
@@ -2019,6 +2018,7 @@ mod tests {
             &reference,
             coverage,
             FragmentEndIntervals::default(),
+            End3p::default(),
             &sort_config,
             &memory,
             &spill_tracker,
@@ -2034,7 +2034,7 @@ mod tests {
             raw_offset,
         };
         let opposite = |offset, length| {
-            PartialSite::from_separated_opposite(first(offset), false, length, 0).unwrap()
+            PartialSite::from_separated_opposite(first(offset), false, length).unwrap()
         };
         let cases = [
             (1, measured(30, 12, false), EvidenceDirection::Methylated),

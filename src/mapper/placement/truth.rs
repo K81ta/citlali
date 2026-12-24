@@ -886,6 +886,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
             .with_primer_lengths([6; 2])
+            .with_trim_lengths_3p([6; 2], crate::fragment::End3p::Fragment)
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);

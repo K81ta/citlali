@@ -2,7 +2,7 @@
 mod html;
 
 use crate::fragment_record::{
-    AdapterCandidateSummary, FragmentEndIntervals, MappingCounts, MoleculeGroupingPolicy,
+    AdapterCandidateSummary, End3p, FragmentEndIntervals, MappingCounts, MoleculeGroupingPolicy,
 };
 use crate::methylation::aggregation::{
     ContextBreakdown, MbiasData, MethylationDetails, MethylationSettings,
@@ -179,6 +179,14 @@ pub(crate) fn write_reports(root: &Path, summary: &WorkflowSummary) -> Result<()
         file.sync_all().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+/// Where 3′ lengths start, in words.
+pub(crate) fn three_prime_start(end: End3p) -> &'static str {
+    match end {
+        End3p::Read => "the end of every read",
+        End3p::Fragment => "the known fragment end",
+    }
 }
 
 pub(crate) fn escape_html(value: &str) -> String {

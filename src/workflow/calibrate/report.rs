@@ -8,7 +8,7 @@ use super::calls::CallDifference;
 use super::diagnostics::{DiagnosticCounts, PlacementDelta};
 use super::plan::Condition;
 use super::Counts;
-use crate::fragment_record::MoleculeGroupingPolicy;
+use crate::fragment_record::{End3p, MoleculeGroupingPolicy};
 use crate::report::escape_html as escape;
 
 mod figures;
@@ -18,6 +18,7 @@ const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 
 pub(super) struct Report {
     pub paired: bool,
+    pub end_3p: End3p,
     pub molecule_grouping: MoleculeGroupingPolicy,
     pub reference: String,
     pub requested_pairs: u64,
@@ -147,6 +148,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             ("unique_placements", r.placements.len().to_string()),
             ("unique_conditions", r.conditions.len().to_string()),
             ("molecule_grouping", text_json(&r.molecule_grouping)),
+            ("end_3p", text_json(&r.end_3p)),
         ] {
             writeln!(w, "{key}\t{value}")?;
         }
@@ -330,7 +332,7 @@ fn write_html(
         MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
     };
     w.write_all(include_bytes!("report/head.html"))?;
-    writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} {} FASTQ records ({} requested) · {} distinct placements · {} quantified settings · duplicate grouping: {}.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,if r.paired {"paired"} else {"single-end"},r.requested_pairs,r.placements.len(),r.conditions.len(),grouping_label)?;
+    writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} {} FASTQ records ({} requested) · {} distinct placements · {} quantified settings · 3′ lengths count from {} · duplicate grouping: {}.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,if r.paired {"paired"} else {"single-end"},r.requested_pairs,r.placements.len(),r.conditions.len(),crate::report::three_prime_start(r.end_3p),grouping_label)?;
     writeln!(
         w,
         "<p>{} FASTQ prefix identifier: <code>{}</code></p>",
@@ -552,6 +554,7 @@ mod tests {
         };
         let mut r = Report {
             paired: true,
+            end_3p: End3p::Read,
             molecule_grouping: MoleculeGroupingPolicy::Coordinate,
             reference: "ref&test".into(),
             requested_pairs: 4,

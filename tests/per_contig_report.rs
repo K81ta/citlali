@@ -103,7 +103,18 @@ fn per_contig_reports_match_molecular_outputs_and_replay() {
         (outputs, &exported, &[][..]),
         ("bam", &bam_only, &[][..]),
         (outputs, &no_dedup, &["--no-dedup"][..]),
-        (outputs, &ignored, &["--ignore", "12,12"][..]),
+        (
+            outputs,
+            &ignored,
+            &[
+                "--ignore",
+                "12",
+                "--ignore-3p",
+                "12",
+                "--end-3p",
+                "fragment",
+            ][..],
+        ),
     ] {
         let mut args = vec![
             "export",

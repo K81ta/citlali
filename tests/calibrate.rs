@@ -81,6 +81,8 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
             "1450",
             "--trim",
             "1,0",
+            "--end-3p",
+            "fragment",
             "--ends",
             "r2-3p",
             "--trim-range",
@@ -103,6 +105,8 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
             fs::read(outputs[1].join(n)).unwrap()
         );
     }
+    let metadata = fs::read_to_string(outputs[0].join("calibrate-metadata.tsv")).unwrap();
+    assert!(metadata.contains("end_3p\t\"fragment\"\n"));
     let text = fs::read_to_string(outputs[0].join("calibrate.tsv")).unwrap();
     let mut lines = text.lines();
     let keys: Vec<_> = lines.next().unwrap().split('\t').collect();
@@ -133,6 +137,10 @@ fn measured_conditions_match_independent_runs_and_do_not_consume_the_next_pair()
         run(&args);
         let measured = json(&dest.join("citlali.json"));
         assert_eq!(measured["mapping_summary"]["max_mate_gap"], 1450);
+        assert_eq!(
+            measured["mapping_summary"]["end_intervals"]["end_3p"],
+            "fragment"
+        );
         assert_eq!(
             fields["mapped_pairs"].parse::<u64>().unwrap(),
             measured["mapping_summary"]["mapped"].as_u64().unwrap()

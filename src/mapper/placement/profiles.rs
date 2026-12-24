@@ -278,8 +278,9 @@ impl<'a> Profiles<'a> {
     }
     pub fn retained(&self, relation: &Relation, q: usize) -> bool {
         relation.trim.is_none_or(|mask| {
-            let raw = self.atom(relation, q).first;
-            mask.retains(raw.mate(), raw.raw_offset() as u64)
+            self.atom(relation, q)
+                .observations()
+                .any(|raw| mask.retains(raw.mate(), raw.raw_offset() as u64))
         })
     }
 
@@ -307,9 +308,9 @@ impl<'a> Profiles<'a> {
             .saturating_add(self.raw_read_length(ReadRole::R2));
         let mut bounds = vec![OverlapSupport::default(); limit];
         if self.evidence.has_end_trim() {
-            // A candidate fragment length can move either projected mask
-            // inward; removing conflicting mate evidence can increase the
-            // joint bound. Evaluate the same mask used in candidate scoring.
+            // A candidate fragment length can move a 3′ mask inward; removing
+            // conflicting mate evidence can increase the joint bound.
+            // Evaluate the same mask used in candidate scoring.
             for length in lengths {
                 let relation = self.relation(RelationKey::Overlap {
                     raw_fragment_length: length,
@@ -387,7 +388,7 @@ mod tests {
     use crate::mapper::evidence::can_exceed_floor;
 
     #[test]
-    fn candidate_and_finalized_trim_remove_both_observations_of_the_same_insert_position() {
+    fn candidate_and_finalized_trim_leave_the_observation_of_the_other_mate() {
         let dir = tempfile::tempdir().unwrap();
         let r1 = dir.path().join("r1.fq");
         let r2 = dir.path().join("r2.fq");
@@ -400,7 +401,7 @@ mod tests {
             .unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
-            .with_trim_lengths_3p([2, 0])
+            .with_trim_lengths_3p([2, 0], crate::fragment::End3p::Read)
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -423,11 +424,13 @@ mod tests {
         assert_eq!(resolved.template_offsets(ReadRole::R1), 0..6);
         assert!(resolved.mapping_eligible(ReadRole::R1, 3));
         assert!(!resolved.mapping_eligible(ReadRole::R1, 4));
-        assert!(!resolved.mapping_eligible(ReadRole::R2, 1));
+        assert!(resolved.mapping_eligible(ReadRole::R2, 1));
+        // Only R2 counts where the 3′ end of R1 is trimmed.
         assert_eq!(
             profiles.likelihood(&overlap, 4, GenomicOrientation::Forward),
-            [0; 4],
+            profiles.raw[1][1].likelihood,
         );
+        assert!((0..6).all(|q| profiles.retained(&overlap, q)));
         assert_ne!(
             profiles.likelihood(&overlap, 3, GenomicOrientation::Forward),
             profiles.raw[1][2].likelihood,
@@ -529,8 +532,8 @@ mod tests {
                                 .find(|id| Some(id.mate()) == role)
                                 .and_then(|raw| {
                                     (0..target.length).find(|&p| {
-                                        // This fixture trims one base at the R1 5′ physical end.
-                                        p != 0
+                                        // This fixture trims the first base of R1 only.
+                                        (p != 0 || raw.mate() == ReadRole::R2)
                                             && profiles
                                                 .atom(&target, p)
                                                 .observations()

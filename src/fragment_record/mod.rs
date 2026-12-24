@@ -444,11 +444,11 @@ impl FragmentRecord {
     pub(crate) fn end_mask(
         &self,
         five: [u64; 2],
-        three: [u64; 2],
+        three: &[([u64; 2], End3p)],
     ) -> crate::fragment::FragmentEndMask {
         crate::fragment::FragmentEndMask::new(
             ReadRole::ALL.map(|role| self.raw_template_end(role)),
-            self.physical.fragment_length,
+            [self.physical.fragment_length; 2],
             five,
             three,
         )
@@ -531,6 +531,7 @@ mod molecule;
 mod summary;
 mod validate;
 
+pub use crate::fragment::End3p;
 pub use catalog::{AdapterCandidateSummary, EvidenceRole, RunSemanticCatalog, SourceCatalogEntry};
 pub(crate) use confidence::{margin_phred, negligible, MIN_CORRESPONDENCE_QUALITY};
 pub use confidence::{MapqEvidence, SearchDiagnostics};

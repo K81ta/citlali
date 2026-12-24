@@ -42,44 +42,64 @@ pub(crate) fn physical_position(role: ReadRole, raw_offset: usize, length: usize
     })
 }
 
-/// End settings name raw mate coordinates; masking is a property of the
-/// underlying fragment position. A mate can project its mask onto the other
-/// only when their physical relationship is known.
-#[derive(Clone, Copy)]
-pub(crate) struct FragmentEndMask {
-    length: Option<u64>,
-    end: [u64; 2],
-    first: [u64; 2],
-    stop: [u64; 2],
+/// Where 3′ lengths start.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum End3p {
+    // The last template base of every read.
+    #[default]
+    Read,
+    // The end of the fragment. A read whose fragment end is unknown is not cut.
+    Fragment,
 }
 
+/// The bases of each read that its own two end settings keep. A base of the
+/// other mate at the same place of the fragment has its own settings.
+#[derive(Clone, Copy)]
+pub(crate) struct FragmentEndMask([(u64, u64); 2]);
+
 impl FragmentEndMask {
+    /// `three` holds successive 3′ lengths. Each starts where the previous
+    /// one stops.
     pub(crate) fn new(
         template_ends: [u64; 2],
-        length: Option<u64>,
+        fragment_ends: [Option<u64>; 2],
         five: [u64; 2],
-        three: [u64; 2],
+        three: &[([u64; 2], End3p)],
     ) -> Self {
-        let end = template_ends.map(|n| n.min(length.unwrap_or(u64::MAX)));
-        Self {
-            length,
-            end,
-            first: five,
-            stop: std::array::from_fn(|i| end[i].saturating_sub(three[i])),
-        }
+        Self(std::array::from_fn(|i| {
+            let mut stop = template_ends[i].min(fragment_ends[i].unwrap_or(u64::MAX));
+            let mut total = 0;
+            for (lengths, end) in three {
+                total += lengths[i];
+                stop = match end {
+                    End3p::Read => stop.saturating_sub(lengths[i]),
+                    End3p::Fragment => fragment_ends[i]
+                        .map_or(stop, |fragment| stop.min(fragment.saturating_sub(total))),
+                };
+            }
+            (five[i], stop)
+        }))
     }
 
     pub(crate) fn retains(self, role: ReadRole, offset: u64) -> bool {
-        let i = role.index();
-        if offset < self.first[i] || offset >= self.stop[i] {
-            return false;
-        }
-        // Passing the local stop also establishes offset < fragment length.
-        self.length.is_none_or(|length| {
-            let opposite = length - 1 - offset;
-            opposite >= self.first[1 - i]
-                && (opposite >= self.end[1 - i] || opposite < self.stop[1 - i])
-        })
+        let (start, stop) = self.0[role.index()];
+        start <= offset && offset < stop
+    }
+
+    pub(crate) fn range(self, role: ReadRole) -> Range<u64> {
+        let (start, stop) = self.0[role.index()];
+        start.min(stop)..stop
     }
 }
 
@@ -125,6 +145,7 @@ pub(crate) struct FragmentInterpretation {
     annotations: Vec<RawProvenanceInterval>,
     primer_lengths: [usize; 2],
     trim_lengths_3p: [usize; 2],
+    end_3p: End3p,
 }
 
 impl FragmentInterpretation {
@@ -141,6 +162,7 @@ impl FragmentInterpretation {
             annotations: Vec::new(),
             primer_lengths: self.primer_lengths,
             trim_lengths_3p: self.trim_lengths_3p,
+            end_3p: self.end_3p,
         })
     }
 
@@ -154,6 +176,7 @@ pub struct FragmentInterpreter<'a> {
     adapters: AdapterCandidateSource<'a>,
     primer_lengths: [usize; 2],
     trim_lengths_3p: [usize; 2],
+    end_3p: End3p,
 }
 
 impl<'a> FragmentInterpreter<'a> {
@@ -181,6 +204,7 @@ impl<'a> FragmentInterpreter<'a> {
             adapters,
             primer_lengths: [0; 2],
             trim_lengths_3p: [0; 2],
+            end_3p: End3p::Read,
         }
     }
 
@@ -189,8 +213,9 @@ impl<'a> FragmentInterpreter<'a> {
         self
     }
 
-    pub(crate) fn with_trim_lengths_3p(mut self, trim_lengths: [u32; 2]) -> Self {
+    pub(crate) fn with_trim_lengths_3p(mut self, trim_lengths: [u32; 2], end: End3p) -> Self {
         self.trim_lengths_3p = trim_lengths.map(|length| length as usize);
+        self.end_3p = end;
         self
     }
 
@@ -220,6 +245,7 @@ impl<'a> FragmentInterpreter<'a> {
             annotations,
             primer_lengths: self.primer_lengths,
             trim_lengths_3p: self.trim_lengths_3p,
+            end_3p: self.end_3p,
         })
     }
 }
@@ -326,17 +352,93 @@ fn definite_base(base: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    fn kept(
+        template_ends: [u64; 2],
+        fragment: Option<u64>,
+        five: [u64; 2],
+        three: &[([u64; 2], End3p)],
+    ) -> [Range<u64>; 2] {
+        let mask = FragmentEndMask::new(template_ends, [fragment; 2], five, three);
+        ReadRole::ALL.map(|role| {
+            let range = mask.range(role);
+            for offset in 0..60 {
+                assert_eq!(mask.retains(role, offset), range.contains(&offset));
+            }
+            range
+        })
+    }
+
     #[test]
-    fn end_masks_project_only_via_resolved_fragment_coordinates() {
-        let mask = |length| FragmentEndMask::new([40, 20], length, [0, 0], [4, 0]);
-        // Only F=46 places R2 offset 8 at R1 offset 37 in the 3′ mask.
-        assert!(!mask(Some(46)).retains(ReadRole::R2, 8));
-        assert!(mask(Some(64)).retains(ReadRole::R2, 8));
-        assert!(mask(None).retains(ReadRole::R2, 8));
-        assert!(!mask(None).retains(ReadRole::R1, 37));
-        // A template shorter than the trim retains no positions, without
-        // treating technical suffixes as templates or shifting the other end.
-        assert!(!mask(Some(2)).retains(ReadRole::R2, 0));
+    fn three_prime_lengths_start_at_the_read_or_at_a_known_fragment_end() {
+        use End3p::{Fragment, Read};
+        for (case, ends, fragment, read, at_fragment) in [
+            (
+                "both read to the end",
+                [40, 40],
+                Some(40),
+                [30, 30],
+                [30, 30],
+            ),
+            (
+                "R1 stops 3 bases short",
+                [37, 40],
+                Some(40),
+                [27, 30],
+                [30, 30],
+            ),
+            ("both stop inside", [40, 40], Some(64), [30, 30], [40, 40]),
+            ("unknown length", [40, 20], None, [30, 10], [40, 20]),
+            ("read past the end", [40, 40], Some(25), [15, 15], [15, 15]),
+            ("shorter than the length", [6, 6], Some(6), [0, 0], [0, 0]),
+            ("single-end", [40, 0], Some(40), [30, 0], [30, 0]),
+        ] {
+            for (end, expected) in [(Read, read), (Fragment, at_fragment)] {
+                let found = kept(ends, fragment, [0; 2], &[([10; 2], end)]);
+                assert_eq!(found, expected.map(|stop| 0..stop), "{case}, {end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_read_end_excludes_only_bases_of_its_own_read() {
+        let all = [0..40, 0..40];
+        let end = End3p::Fragment;
+        for i in 0..2 {
+            let mut one = [0; 2];
+            one[i] = 10;
+            let mut expected = all.clone();
+            expected[i] = 10..40;
+            assert_eq!(kept([40; 2], Some(40), one, &[([0; 2], end)]), expected);
+            expected[i] = 0..30;
+            assert_eq!(kept([40; 2], Some(40), [0; 2], &[(one, end)]), expected);
+        }
+    }
+
+    #[test]
+    fn ignore_starts_where_trim_stops_for_every_choice_of_end() {
+        use End3p::{Fragment, Read};
+        let stops = |template, fragment, trim, ignore| {
+            [0, 4].map(|length| {
+                let three = [([6; 2], trim), ([length; 2], ignore)];
+                kept([template; 2], fragment, [0; 2], &three)[0].end
+            })
+        };
+        // The fragment end is known, and the read stops at it.
+        for (trim, ignore) in [
+            (Read, Read),
+            (Read, Fragment),
+            (Fragment, Read),
+            (Fragment, Fragment),
+        ] {
+            assert_eq!(stops(40, Some(40), trim, ignore), [34, 30]);
+        }
+        // The read stops far inside the fragment, or its end is unknown.
+        for fragment in [Some(80), None] {
+            assert_eq!(stops(40, fragment, Read, Read), [34, 30]);
+            assert_eq!(stops(40, fragment, Read, Fragment), [34, 34]);
+            assert_eq!(stops(40, fragment, Fragment, Read), [40, 36]);
+            assert_eq!(stops(40, fragment, Fragment, Fragment), [40, 40]);
+        }
     }
 
     #[test]
@@ -387,6 +489,7 @@ mod tests {
             annotations: Vec::new(),
             primer_lengths: [6, 0],
             trim_lengths_3p: [0, 4],
+            end_3p: End3p::Fragment,
         };
         for origin in [PhysicalOrigin::Adapter, PhysicalOrigin::Unresolved] {
             assert!(interpretation(origin).without_direct_overlap().is_none());
@@ -397,8 +500,8 @@ mod tests {
         assert_eq!(open.physical_overlap, None);
         assert_eq!(open.terminal_starts, [None; 2]);
         assert_eq!(
-            (open.primer_lengths, open.trim_lengths_3p),
-            ([6, 0], [0, 4])
+            (open.primer_lengths, open.trim_lengths_3p, open.end_3p),
+            ([6, 0], [0, 4], End3p::Fragment)
         );
     }
 }

@@ -6,7 +6,7 @@ Use `citlali calibrate meth` before mapping a large library when choosing how mu
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
 ```
 
-The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The settings work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of a read, and 3′ lengths count back from its last base before any adapter. Once the fragment length is known, the other mate is excluded at the same positions.
+The default screen tests the R1 and R2 5′ and 3′ ends **separately** at 1 bp resolution. On a given end it tries each `trim` from 0 through 15; for each placement it measures each additional `ignore` from 0 through 15. The other three ends retain their supplied settings. At an all-zero starting setting this costs 61 distinct placements and 1,021 distinct quantifications, not 1,021 remappings. The settings work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of a read, and 3′ lengths count back from its last base before any adapter. Each length applies to the named read only. With `--end-3p fragment`, 3′ lengths count from the known fragment end instead. One value applies to the whole screen, including the case file, and it is recorded in `calibrate-metadata.tsv` and in `run_argv_json`.
 
 Use `--interleaved FILE` instead of `-1 R1 -2 R2` for paired reads alternating in one stream. For single-end input, supply `-1` alone. Only R1 5′ and R1 3′ are swept (31 placements and 511 quantifications with the defaults). Use one length per option, including in a case file. An adapter-supported far end is profiled separately from the ordinary read end.
 
@@ -25,7 +25,7 @@ name	trim	ignore	trim-3p	ignore-3p
 joint	5,5	5,5	0,10	0,0
 ```
 
-A single value means the same length in R1 and R2; a comma-separated pair means R1,R2. An empty setting field inherits that option from the command line. A joint case is run directly; separate single-end curves are never added together. Before mapping, the command prints the actual numbers of unique placements and quantifications. Use `-t`, `-m`, and `-T` to specify threads, memory and temporary storage.
+A single value means the same length in R1 and R2; a comma-separated pair means R1,R2. An empty setting field inherits that option from the command line. To test [one fragment end in both mates](run.md#one-fragment-end-in-both-mates), use a joint case together with `--end-3p fragment`. A joint case is run directly; separate single-end curves are never added together. Before mapping, the command prints the actual numbers of unique placements and quantifications. Use `-t`, `-m`, and `-T` to specify threads, memory and temporary storage.
 
 ## Reading the results
 

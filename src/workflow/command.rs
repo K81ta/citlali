@@ -68,6 +68,7 @@ pub struct OutputRequest {
     pub emit: Option<Outputs>,
     pub ignore: Option<crate::fragment_record::EndLengthArg>,
     pub ignore_3p: Option<crate::fragment_record::EndLengthArg>,
+    pub end_3p: Option<crate::fragment_record::End3p>,
     pub mbias_report: bool,
     pub grouping_override: Option<MoleculeGroupingPolicy>,
 }
@@ -84,9 +85,10 @@ impl OutputRequest {
 
     pub(super) fn resolve(self, mode: AnalysisMode) -> Result<Outputs, String> {
         let dna = mode == AnalysisMode::Dna;
-        if dna && (self.ignore.is_some() || self.ignore_3p.is_some()) {
+        if dna && (self.ignore.is_some() || self.ignore_3p.is_some() || self.end_3p.is_some()) {
             return Err(
-                "--ignore and --ignore-3p require a methylation fragment artifact".to_owned(),
+                "--ignore, --ignore-3p and --end-3p require a methylation fragment artifact"
+                    .to_owned(),
             );
         }
         if let Some(outputs) = self.emit {
@@ -289,7 +291,7 @@ pub(super) fn fragment_interpreter(
 ) -> FragmentInterpreter<'_> {
     FragmentInterpreter::new_with_source(adapters)
         .with_primer_lengths(ends.trim.0)
-        .with_trim_lengths_3p(ends.trim_3p.0)
+        .with_trim_lengths_3p(ends.trim_3p.0, ends.end_3p)
 }
 
 pub fn execute_run(
