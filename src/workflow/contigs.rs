@@ -34,12 +34,12 @@ impl<'a> ContigTally<'a> {
         })
     }
 
-    pub(super) fn record(&mut self, record: &FragmentRecord) {
-        if let Some(placement) = &record.representative {
-            match single_contig(placement.segments.iter().map(|segment| segment.contig_id)) {
-                Some(contig) => self.fragments[contig as usize] += 1,
-                None => self.multi_contig_fragments += 1,
-            }
+    /// Takes the result of `contig_of`.
+    pub(super) fn add(&mut self, contig: Option<Option<u64>>) {
+        match contig {
+            Some(Some(contig)) => self.fragments[contig as usize] += 1,
+            Some(None) => self.multi_contig_fragments += 1,
+            None => {}
         }
     }
 
@@ -60,6 +60,14 @@ impl<'a> ContigTally<'a> {
             multi_contig_fragments: self.multi_contig_fragments,
         }
     }
+}
+
+/// `None` without a placement, `Some(None)` with segments on several contigs.
+pub(super) fn contig_of(record: &FragmentRecord) -> Option<Option<u64>> {
+    let segments = &record.representative.as_ref()?.segments;
+    Some(single_contig(
+        segments.iter().map(|segment| segment.contig_id),
+    ))
 }
 
 /// A validated representative has at least one segment.

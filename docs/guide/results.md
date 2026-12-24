@@ -35,7 +35,7 @@ For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA ru
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/sample-export
 ```
 
-The output directory must be new. Export does not need the FASTQs or the search indexes. Use `-t` / `--threads` to limit the CPU threads used for output compression (default: available CPUs). By default, export reuses the saved end settings. To change methylation counting after inspecting M-bias, override either ignore length without remapping:
+The output directory must be new. Export does not need the FASTQs or the search indexes. Use `-t` / `--threads` to limit the CPU threads used to prepare and compress the outputs (default: available CPUs). By default, export reuses the saved end settings. To change methylation counting after inspecting M-bias, override either ignore length without remapping:
 
 ```bash
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/recount --ignore 0,6 --ignore-3p 2

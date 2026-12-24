@@ -72,20 +72,21 @@ pub struct MappingSummary {
     pub counts: MappingCounts,
 }
 
-fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+fn hash_bytes(add: &mut impl FnMut(&[u8]), bytes: &[u8]) {
+    add(&(bytes.len() as u64).to_le_bytes());
+    add(bytes);
 }
 
-fn add_input_identity(hasher: &mut Sha256, record: &FragmentRecord) {
-    hasher.update(record.fragment_id.source_id().to_le_bytes());
-    hasher.update(record.fragment_id.source_ordinal().to_le_bytes());
-    hash_bytes(hasher, &record.qname);
+/// Passes the bytes of the input digest to `add`, in order.
+pub(crate) fn add_input_identity(record: &FragmentRecord, mut add: impl FnMut(&[u8])) {
+    add(&record.fragment_id.source_id().to_le_bytes());
+    add(&record.fragment_id.source_ordinal().to_le_bytes());
+    hash_bytes(&mut add, &record.qname);
     for read in [Some(&record.r1), record.r2.as_ref()] {
-        hasher.update([u8::from(read.is_some())]);
+        add(&[u8::from(read.is_some())]);
         if let Some(read) = read {
-            hash_bytes(hasher, &read.sequence);
-            hash_bytes(hasher, &read.quality);
+            hash_bytes(&mut add, &read.sequence);
+            hash_bytes(&mut add, &read.quality);
         }
     }
 }
@@ -270,6 +271,45 @@ fn count_record(
     Ok(derivability)
 }
 
+impl MappingCounts {
+    fn merge(&mut self, block: Self) -> Result<(), TallyError> {
+        // Names every field, so that a new one cannot be forgotten.
+        macro_rules! merge {
+            ($($group:ident: $ty:ident { $($field:ident),* $(; $rest:ident)? })*) => {$(
+                let $ty { $($field,)* $($rest)? } = block.$group;
+                $(add_unbounded(
+                    &mut self.$group.$field,
+                    $field,
+                    concat!(stringify!($group), ".", stringify!($field)),
+                )?;)*
+            )*};
+        }
+        self.equal_best_distinct_identity += block.equal_best_distinct_identity;
+        merge! {
+            physical: PhysicalCounts {
+                paired_fragments, direct_overlap_resolved, adapter_resolved, reference_resolved,
+                unresolved_pairs, short_insert, adapter_read_through, overlap_adapter_conflict,
+                technical_observations, same_physical_observations
+            }
+            search: SearchCounts {
+                seed_occurrences, retained_anchors, genomic_candidates, unlocated_occurrences,
+                anchor_budget_reached; route_anchors
+            }
+            component_confidence: ComponentCounts { multi_source_fragments, components }
+            reads_by_role: ReadCounts { r1, r2 }
+            molecule_keys: MoleculeKeyCounts {
+                complete, no_placement, equal_best, source_unresolved, assay_not_enabled,
+                endpoint_unresolved
+            }
+        }
+        let totals = &mut self.search.route_anchors;
+        for (total, value) in totals.iter_mut().zip(route_anchors) {
+            add_unbounded(total, value, "search.route_anchors")?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct MappingTally {
     input_hash: Sha256,
     fragments: u64,
@@ -294,14 +334,35 @@ impl MappingTally {
         record: &FragmentRecord,
         catalog: &RunSemanticCatalog,
     ) -> Result<MoleculeKeyDerivability, TallyError> {
+        let derivability = self.count(record, catalog)?;
+        add_input_identity(record, |bytes| self.input_hash.update(bytes));
+        Ok(derivability)
+    }
+
+    /// Leaves out the input digest, which depends on the order of the records.
+    pub(crate) fn count(
+        &mut self,
+        record: &FragmentRecord,
+        catalog: &RunSemanticCatalog,
+    ) -> Result<MoleculeKeyDerivability, TallyError> {
         let source = catalog
             .source(record.fragment_id.source_id())
             .expect("record source is present in run catalog");
         let derivability = count_record(&mut self.counts, record, source)?;
         count_state(&mut self.states, record.state);
-        add_input_identity(&mut self.input_hash, record);
         self.fragments += 1;
         Ok(derivability)
+    }
+
+    /// Adds the counts of the next block and the bytes of its input digest.
+    pub(super) fn append(&mut self, block: Self, input: &[u8]) -> Result<(), TallyError> {
+        self.counts.merge(block.counts)?;
+        for (total, value) in self.states.iter_mut().zip(block.states) {
+            *total += value;
+        }
+        self.input_hash.update(input);
+        self.fragments += block.fragments;
+        Ok(())
     }
 
     pub(crate) fn finish(self) -> ([u8; 32], MappingSummary) {

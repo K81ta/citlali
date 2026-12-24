@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::fragment_record::ChemistryComparison;
 use crate::fragment_record::MappingState;
 use crate::runtime::external_sort::{SortEncoder, SortRecordCodec};
+use crate::runtime::memory::vec_bytes;
 
 use super::BamOutputError;
 
@@ -149,6 +150,17 @@ pub(crate) struct BamProjectedRecord {
     pub(super) conversion: Option<ChemistryComparison>,
     pub(super) multi_source: bool,
     pub(super) equal_best: bool,
+}
+
+impl BamProjectedRecord {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let record = &self.record;
+        let text = [&record.md, &record.sa, &record.mate_cigar];
+        let text = text.into_iter().flatten().map(String::capacity);
+        let bytes = [&record.qname, &record.seq, &record.qual];
+        let bytes = bytes.into_iter().map(Vec::capacity);
+        vec_bytes(&record.cigar) + text.chain(bytes).sum::<usize>()
+    }
 }
 
 pub(super) struct BamProjectedRecordCodec;

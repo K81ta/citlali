@@ -23,7 +23,7 @@ pub use mbias::MbiasData;
 pub use molecule::{
     ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
 };
-pub(crate) use molecule::{MolecularEvidence, RawCycleEvidence};
+pub(crate) use molecule::{EvidenceBuilder, MolecularEvidence, RawCycleEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethylationSiteKey {

@@ -15,7 +15,7 @@ mod quantification;
 mod sort_record;
 mod writer;
 
-pub(crate) use consumer::BamConsumer;
+pub(crate) use consumer::{BamConsumer, BamProjector};
 use index::{choose_index_kind, BamIndexKind};
 pub(crate) use sort_record::{BamDuplicateState, BamProjectedRecord};
 

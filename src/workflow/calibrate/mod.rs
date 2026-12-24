@@ -139,7 +139,10 @@ fn quantify(
         &memory,
         |record, key| {
             crate::runtime::cancel::check()?;
-            groups.push(record, key, None, Some(&mut meth))
+            let prepared = groups
+                .grouping()
+                .prepare(record, key, None, Some(meth.builder()))?;
+            groups.push(prepared, Some(&mut meth))
         },
     )?;
     groups.finish(None, Some(&mut meth))?;

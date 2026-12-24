@@ -9,6 +9,7 @@ use command::{OutputKind, OutputRequest, Outputs};
 use contigs::ContigTally;
 
 mod contigs;
+mod parallel_export;
 
 use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
@@ -18,11 +19,13 @@ use crate::fragment_record::{
     MoleculeGroupingPolicy, MoleculeKeyDerivability, RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
-use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
-use crate::molecule::MoleculeConsumer;
+use crate::methylation::aggregation::{
+    BismarkCoverageConfig, EvidenceBuilder, MolecularMethylationConsumer,
+};
 pub use crate::molecule::MoleculeSummary;
+use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::BamOptions;
-use crate::output::{BamConsumer, BamOutputConfig};
+use crate::output::{BamConsumer, BamDuplicateState, BamOutputConfig, BamProjector};
 use crate::reference::CanonicalReference;
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::digest::hex_lower;
@@ -94,31 +97,80 @@ struct DownstreamConsumers<'a> {
     meth: Option<MolecularMethylationConsumer<'a>>,
 }
 
-impl DownstreamConsumers<'_> {
+/// The parts of the consumers that prepare a record before its ordered push.
+#[derive(Clone, Copy)]
+struct Preparer<'a> {
+    grouping: Grouping,
+    bam: Option<BamProjector<'a>>,
+}
+
+struct PreparedRecord {
+    /// Only of a mapped fragment.
+    fragment_length: Option<u64>,
+    contig: Option<Option<u64>>,
+    rows: Prepared,
+}
+
+impl Preparer<'_> {
+    fn prepare(
+        &self,
+        record: &FragmentRecord,
+        derivability: MoleculeKeyDerivability,
+        meth: Option<&mut EvidenceBuilder<'_>>,
+    ) -> Result<PreparedRecord, String> {
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::record(record);
+        Ok(PreparedRecord {
+            fragment_length: record
+                .physical
+                .fragment_length
+                .filter(|_| record.state == crate::fragment_record::MappingState::Mapped),
+            contig: contigs::contig_of(record),
+            rows: self
+                .grouping
+                .prepare(record, derivability, self.bam, meth)?,
+        })
+    }
+}
+
+impl<'a> DownstreamConsumers<'a> {
+    fn preparer(&self) -> Preparer<'a> {
+        Preparer {
+            grouping: self
+                .molecule
+                .as_ref()
+                .map(MoleculeConsumer::grouping)
+                .unwrap_or_default(),
+            bam: self.bam.as_ref().map(BamConsumer::projector),
+        }
+    }
+
     fn push(
         &mut self,
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
     ) -> Result<(), String> {
+        let preparer = self.preparer();
+        let meth = self.meth.as_mut().map(|meth| meth.builder());
+        let prepared = preparer.prepare(record, derivability, meth)?;
+        self.push_prepared(prepared)
+    }
+
+    fn push_prepared(&mut self, prepared: PreparedRecord) -> Result<(), String> {
         crate::runtime::cancel::check()?;
-        if record.state == crate::fragment_record::MappingState::Mapped
-            && let Some(bp) = record.physical.fragment_length
-        {
+        if let Some(bp) = prepared.fragment_length {
             *self.fragment_lengths.entry(bp).or_default() += 1;
         }
-        self.contigs.record(record);
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::record(record);
-        match self.molecule.as_mut() {
-            Some(molecule) => {
-                molecule.push(record, derivability, self.bam.as_mut(), self.meth.as_mut())
-            }
-            None => self
-                .bam
-                .as_mut()
-                .expect("ungrouped BAM output")
-                .push_unresolved(record)
-                .map_err(|error| error.to_string()),
+        self.contigs.add(prepared.contig);
+        let mut rows = prepared.rows;
+        if let Some(bam) = &mut self.bam {
+            let unresolved = std::mem::take(&mut rows.unresolved);
+            bam.push_projected(unresolved, false, BamDuplicateState::Unresolved)
+                .map_err(|error| error.to_string())?;
+        }
+        match &mut self.molecule {
+            Some(molecule) => molecule.push(rows, self.meth.as_mut()),
+            None => Ok(()),
         }
     }
 }
@@ -551,6 +603,14 @@ fn export_inner(
         .outputs
         .grouping_override
         .filter(|&policy| policy != catalog.sources()[0].molecule_grouping);
+    parallel_export::blocks(
+        &mut reader,
+        &mut downstream,
+        rekey,
+        &memory,
+        config.output_threads,
+    )?;
+    // With one thread all records, otherwise only the trailer.
     while let Some((record, key)) = reader.next_record_with_molecule_key(rekey)? {
         downstream.push(&record, key)?;
     }
