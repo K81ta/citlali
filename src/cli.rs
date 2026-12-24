@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::fragment_record::{
-    AnalysisMode, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
+    AnalysisMode, EndLengthArg, FragmentEndIntervals, Ignore3pFrom, MoleculeGroupingPolicy,
 };
 use crate::input::FastqInput;
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
@@ -335,6 +335,7 @@ impl MappingArgs {
                 .map_err(|e| format!("--trim-3p: {e}"))?,
             ignore,
             ignore_3p,
+            ..Default::default()
         })
     }
 }
@@ -373,9 +374,16 @@ pub struct MethSettings {
         long = "ignore-3p",
         value_name = "BP",
         default_value = "0",
-        help = "The same at the end (3′ end) of each read, after --trim-3p"
+        help = "Further bases at the 3′ end to leave out of methylation counting after --trim-3p"
     )]
     pub mbias_length_3p: EndLengthArg,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "read",
+        help = "Count --ignore-3p from each read's last template base, or only from a known fragment end reached by the read"
+    )]
+    pub ignore_3p_from: Ignore3pFrom,
 }
 impl MethSettings {
     fn ignore_lengths(&self, paired: bool) -> Result<[EndLengths; 2], String> {
@@ -411,6 +419,8 @@ pub struct ExportArgs {
         help = "Override the saved 3′ methylation ignore length: one value or R1,R2"
     )]
     pub ignore_3p: Option<EndLengthArg>,
+    #[arg(long, value_enum, help = "Override the saved origin for --ignore-3p")]
+    pub ignore_3p_from: Option<Ignore3pFrom>,
     #[command(flatten)]
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
@@ -592,7 +602,9 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
         let mode = args.settings.directionality.mode();
         let outputs = args.common.emit.request(!args.no_mbias)?;
         let ignore = args.settings.ignore_lengths(paired)?;
-        analysis_request(args.common, mode, ignore, outputs)
+        let mut request = analysis_request(args.common, mode, ignore, outputs)?;
+        request.end_intervals.ignore_3p_from = args.settings.ignore_3p_from;
+        Ok(request)
     }
 }
 
@@ -658,6 +670,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     let mut outputs = OutputRequest {
         ignore: args.ignore,
         ignore_3p: args.ignore_3p,
+        ignore_3p_from: args.ignore_3p_from,
         ..args.emit.request(!args.no_mbias)?
     };
     if args.dedup {

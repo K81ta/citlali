@@ -26,7 +26,8 @@ R1 and R2 start at the two opposite ends of the fragment and read toward each ot
 
 - Values are bases. Give a single number for single-end input. For paired input, give one number for both mates, or `R1,R2`: `--ignore 0,10` leaves out the first 10 bases of R2. All four are zero by default.
 - `ignore` starts after `trim`: `--trim 6 --ignore 4` leaves 6 bases out of alignment and 10 out of methylation counting.
-- When a read runs into the adapter, the last bases are counted back from the last base before the adapter.
+- The last template base is the last sequenced base before any detected adapter. By default, `--ignore-3p` counts from that base in every read, including reads that stop inside a fragment.
+- Set `--ignore-3p-from fragment` to apply the same lengths only where the reads reach a known physical fragment end. Reads stopping inside the fragment or with no resolved fragment end then receive no additional 3′ ignore. `--trim-3p` always counts from the last template base, regardless of this setting.
 - An excluded position is excluded for both mates. If the start of R2 is left out and R1 also reads those positions, the R1 bases do not count either. This needs a known fragment length; otherwise only the named read is cut.
 - Lengths that overlap are not added. In the read-through diagram, the end of R1 and the start of R2 are the same place, so `--trim-3p 3,0 --ignore 0,5` leaves 3 bases out of alignment and 5, not 8, out of methylation counting.
 

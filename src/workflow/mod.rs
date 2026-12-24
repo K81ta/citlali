@@ -146,6 +146,7 @@ fn make_consumers<'a>(
     let applied = crate::fragment_record::FragmentEndIntervals {
         ignore: apply("--ignore", requested.ignore, saved.ignore)?,
         ignore_3p: apply("--ignore-3p", requested.ignore_3p, saved.ignore_3p)?,
+        ignore_3p_from: requested.ignore_3p_from.unwrap_or(saved.ignore_3p_from),
         ..saved
     };
     let meth = products.has_methylation();

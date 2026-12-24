@@ -2426,3 +2426,216 @@ fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
     assert!(!replay.join("methylation.cov.gz").exists());
     assert!(!replay.join("alignments.bam").exists());
 }
+
+#[test]
+fn physical_three_prime_ignore_is_opt_in_and_replays() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA";
+    let mut seed = 47_211u32;
+    for (name, physical, raw, paired, reached) in [
+        ("internal-se", 200, 150, false, false),
+        ("internal-pe", 200, 150, true, false),
+        ("adapter-se", 120, 150, false, true),
+        ("exact-pe", 150, 150, true, true),
+        ("pretrimmed-se", 120, 120, false, false),
+    ] {
+        let length = physical.min(raw);
+        let template_start = 70;
+        let read_end = template_start + length;
+        let mut contig = (0..physical + 2 * template_start)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b"ACGT"[(seed >> 30) as usize]
+            })
+            .collect::<Vec<_>>();
+        // Keep an adjacent CpG outside the 2-base exclusion as a control.
+        contig[read_end - 4..read_end].copy_from_slice(b"CGCG");
+        let fa = path(&format!("{name}.fa"));
+        let ref_dir = path(&format!("{name}-ref"));
+        let reads = [
+            path(&format!("{name}-r1.fq")),
+            path(&format!("{name}-r2.fq")),
+        ];
+        fs::write(&fa, [b">ref\n".as_slice(), &contig, b"\n"].concat()).unwrap();
+        prepare(&fa, &ref_dir);
+        let template = &contig[template_start..template_start + physical];
+        let first = [template, adapter].concat();
+        let reverse = reverse_complement(template);
+        for (file, seq) in reads
+            .iter()
+            .zip([first.as_slice(), &reverse])
+            .take(if paired { 2 } else { 1 })
+        {
+            fs::write(
+                file,
+                [b"@r\n", &seq[..raw], b"\n+\n", &vec![b'I'; raw], b"\n"].concat(),
+            )
+            .unwrap();
+        }
+        let run = |label, flags: &[&str]| {
+            let out = path(&format!("{name}-{label}"));
+            let mut cmd = Command::new(binary());
+            cmd.args(["run", "meth", "-r"])
+                .arg(&ref_dir)
+                .arg("-1")
+                .arg(&reads[0])
+                .arg("-o")
+                .arg(&out);
+            if paired {
+                cmd.arg("-2").arg(&reads[1]);
+            }
+            cli::assert_success(
+                &cmd.args([
+                    "-t",
+                    "1",
+                    "-m",
+                    "512MiB",
+                    "-d",
+                    "directional",
+                    "-e",
+                    "bam,coverage,pat",
+                ])
+                .args(flags)
+                .output()
+                .unwrap(),
+            );
+            out
+        };
+        let cov = |out: &Path| {
+            let mut text = String::new();
+            flate2::read::MultiGzDecoder::new(
+                fs::File::open(out.join("methylation.cov.gz")).unwrap(),
+            )
+            .read_to_string(&mut text)
+            .unwrap();
+            text.lines()
+                .map(|line| line.split('\t').nth(1).unwrap().parse::<usize>().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let terminal = read_end - 1;
+        let interior = read_end - 3;
+        let amount = if paired { "2,0" } else { "2" };
+        let baseline = run("none", &[]);
+        let read = run("read-end", &["--ignore-3p", amount]);
+        let fragment = run(
+            "fragment",
+            &["--ignore-3p", amount, "--ignore-3p-from", "fragment"],
+        );
+        assert!(cov(&baseline).contains(&terminal), "{name}");
+        assert!(!cov(&read).contains(&terminal), "{name}");
+        assert_eq!(cov(&fragment).contains(&terminal), !reached, "{name}");
+        assert!(cov(&fragment).contains(&interior), "{name}");
+        assert_same_file("alignments.bam", &fragment, &baseline);
+
+        let archive = fragment.join("mapping.citlali-fragments");
+        let replay = path(&format!("{name}-inherited"));
+        cli::assert_success(&export(
+            &ref_dir,
+            &archive,
+            &replay,
+            &["-e", "bam,coverage,pat"],
+        ));
+        for file in ["methylation.cov.gz", "methylation.pat.gz", "alignments.bam"] {
+            assert_same_file(file, &replay, &fragment);
+        }
+        let override_read = path(&format!("{name}-override"));
+        cli::assert_success(&export(
+            &ref_dir,
+            &archive,
+            &override_read,
+            &["--ignore-3p-from", "read", "-e", "bam,coverage,pat"],
+        ));
+        for file in ["methylation.cov.gz", "methylation.pat.gz", "alignments.bam"] {
+            assert_same_file(file, &override_read, &read);
+        }
+        let original = read_report(&read, "run");
+        let selected = read_report(&fragment, "run");
+        let meta = "execution_summary";
+        assert_eq!(
+            selected["mapping_summary"]["end_intervals"]["ignore_3p_from"],
+            "fragment"
+        );
+        assert!(original["mapping_summary"]["end_intervals"]
+            .get("ignore_3p_from")
+            .is_none());
+        for field in ["pre_exclusion", "far_end"] {
+            assert_eq!(
+                selected[meta]["mbias"][field],
+                original[meta]["mbias"][field]
+            );
+        }
+        if name == "internal-pe" {
+            let trim_only = run("trim", &["--trim-3p", amount]);
+            let trim_and_ignore = run(
+                "trim+ignore",
+                &[
+                    "--trim-3p",
+                    amount,
+                    "--ignore-3p",
+                    amount,
+                    "--ignore-3p-from",
+                    "fragment",
+                ],
+            );
+            assert!(!cov(&trim_only).contains(&terminal));
+            assert_eq!(cov(&trim_only), cov(&trim_and_ignore));
+
+            let cal = path("calibrate-fragment");
+            cli::assert_success(
+                &Command::new(binary())
+                    .args(["calibrate", "meth", "-r"])
+                    .arg(&ref_dir)
+                    .arg("-1")
+                    .arg(&reads[0])
+                    .arg("-2")
+                    .arg(&reads[1])
+                    .arg("-o")
+                    .arg(&cal)
+                    .args([
+                        "-d",
+                        "directional",
+                        "-t",
+                        "1",
+                        "-m",
+                        "512MiB",
+                        "--ends",
+                        "r1-3p",
+                        "--trim-range",
+                        "0:0:1",
+                        "--ignore-range",
+                        "2:2:1",
+                        "--pairs",
+                        "1",
+                        "--ignore-3p-from",
+                        "fragment",
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+            let table = fs::read_to_string(cal.join("calibrate.tsv")).unwrap();
+            let meta = fs::read_to_string(cal.join("calibrate-metadata.tsv")).unwrap();
+            let html = fs::read_to_string(cal.join("calibrate.html")).unwrap();
+            assert!(
+                meta.contains(concat!("ignore_3p_from", "\t", r#""fragment""#))
+                    && html.contains("3′ ignore starts from: Reached fragment end.")
+            );
+            let mut lines = table.lines();
+            let head = lines.next().unwrap();
+            let fields: std::collections::BTreeMap<_, _> = head
+                .split('\t')
+                .zip(lines.next().unwrap().split('\t'))
+                .collect();
+            let argv: Vec<String> = serde_json::from_str(fields["run_argv_json"]).unwrap();
+            assert!(argv
+                .windows(2)
+                .any(|args| args == ["--ignore-3p-from", "fragment"]));
+            assert_eq!(
+                fields["cpg_sites"].parse::<usize>().unwrap(),
+                cov(&fragment).len()
+            );
+        }
+    }
+}

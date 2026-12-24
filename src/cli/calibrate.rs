@@ -77,6 +77,7 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     };
     let mut end_intervals = m.end_intervals(Default::default())?;
     [end_intervals.ignore, end_intervals.ignore_3p] = args.meth.ignore_lengths(paired)?;
+    end_intervals.ignore_3p_from = args.meth.ignore_3p_from;
     calibrate::execute(Request {
         reference: m.reference,
         input: m.fastq.into_input(),

@@ -98,6 +98,9 @@ fn native_args(request: &Request) -> Vec<String> {
     if request.molecule_grouping == MoleculeGroupingPolicy::None {
         argv.push("--no-dedup".to_owned());
     }
+    if !request.end_intervals.ignore_3p_from.is_read() {
+        argv.extend(["--ignore-3p-from", "fragment"].map(str::to_owned));
+    }
     argv
 }
 
@@ -262,7 +265,10 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             at[id] = j;
             let must_compare = !neighbors[id].is_empty();
             let source = SourceCatalogEntry {
-                end_intervals: plan.conditions[id].intervals(),
+                end_intervals: FragmentEndIntervals {
+                    ignore_3p_from: request.end_intervals.ignore_3p_from,
+                    ..plan.conditions[id].intervals()
+                },
                 ..catalog.sources()[0].clone()
             };
             counts[id] = quantify(
@@ -333,6 +339,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let report = Report {
         paired,
         molecule_grouping: request.molecule_grouping,
+        ignore_3p_from: request.end_intervals.ignore_3p_from,
         reference: opened.reference.reference_id().to_owned(),
         requested_pairs: request.pairs,
         actual_pairs: actual,

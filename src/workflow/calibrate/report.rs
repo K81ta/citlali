@@ -8,7 +8,7 @@ use super::calls::CallDifference;
 use super::diagnostics::{DiagnosticCounts, PlacementDelta};
 use super::plan::Condition;
 use super::Counts;
-use crate::fragment_record::MoleculeGroupingPolicy;
+use crate::fragment_record::{Ignore3pFrom, MoleculeGroupingPolicy};
 use crate::report::escape_html as escape;
 
 mod figures;
@@ -19,6 +19,7 @@ const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 pub(super) struct Report {
     pub paired: bool,
     pub molecule_grouping: MoleculeGroupingPolicy,
+    pub ignore_3p_from: Ignore3pFrom,
     pub reference: String,
     pub requested_pairs: u64,
     pub actual_pairs: u64,
@@ -147,6 +148,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             ("unique_placements", r.placements.len().to_string()),
             ("unique_conditions", r.conditions.len().to_string()),
             ("molecule_grouping", text_json(&r.molecule_grouping)),
+            ("ignore_3p_from", text_json(&r.ignore_3p_from)),
         ] {
             writeln!(w, "{key}\t{value}")?;
         }
@@ -325,6 +327,11 @@ fn write_html(
     let mut w = file(root, "calibrate.html")?;
     let units = r.units();
     let unit = if r.paired { "pair" } else { "read" };
+    let origin = if r.ignore_3p_from.is_read() {
+        "Read end"
+    } else {
+        "Reached fragment end"
+    };
     let grouping_label = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
         MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
@@ -333,7 +340,7 @@ fn write_html(
     writeln!(w,"<p>CITLALI {} · reference <code>{}</code><br>First {} {} FASTQ records ({} requested) · {} distinct placements · {} quantified settings · duplicate grouping: {}.</p>",escape(env!("CARGO_PKG_VERSION")),escape(&r.reference),r.actual_pairs,if r.paired {"paired"} else {"single-end"},r.requested_pairs,r.placements.len(),r.conditions.len(),grouping_label)?;
     writeln!(
         w,
-        "<p>{} FASTQ prefix identifier: <code>{}</code></p>",
+        "<p>3′ ignore starts from: {origin}.<br>{} FASTQ prefix identifier: <code>{}</code></p>",
         if r.paired { "Paired" } else { "Single-end" },
         crate::runtime::digest::hex_lower(&r.prefix_id)
     )?;
@@ -553,6 +560,7 @@ mod tests {
         let mut r = Report {
             paired: true,
             molecule_grouping: MoleculeGroupingPolicy::Coordinate,
+            ignore_3p_from: Ignore3pFrom::Read,
             reference: "ref&test".into(),
             requested_pairs: 4,
             actual_pairs: 3,

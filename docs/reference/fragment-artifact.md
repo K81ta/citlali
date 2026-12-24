@@ -24,7 +24,7 @@ The catalog records a nondefault `--max-mate-gap`. If no value is recorded, the 
 
 Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
-Export applies the saved trim lengths and the requested ignore lengths (saved values by default) to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
+Export applies the saved trim lengths and the requested ignore lengths (saved values by default) to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads. The catalog saves the nondefault `--ignore-3p-from fragment` choice. Export inherits that choice unless `--ignore-3p-from read` or `fragment` is explicitly requested. With the default `read` choice, the catalog contains no extra field. Older readers reject archives containing the new `ignore_3p_from` field; the fragment record layout and format number are unchanged.
 
 ## Framing
 

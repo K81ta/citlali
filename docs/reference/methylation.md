@@ -143,7 +143,7 @@ The first version uses four fixed physical-length bins: below 100 bp, 100–149 
 The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots. They do not change any call. There are four charts:
 
 - **R1 and R2, 5′ end** count from the first base of the read.
-- **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included. The other mate starts there, so a bias at the 5′ end of R2 also appears at the actual 3′ end of R1.
+- **R1 and R2, fragment 3′ end** count back from the last base of the fragment, before any adapter. Only reads that reach a known fragment end are included. The other mate starts at the same fragment position.
 
 The charts use every confidently placed observation before end exclusions, so both mates of an overlap and all PCR copies count. Excluded bases are shaded. Positions with less than a quarter of the calls of the deepest position are not drawn; the table below the charts has them all.
 
@@ -165,7 +165,7 @@ Where R1 and R2 cover the same base of the fragment, their bases and qualities a
 
 ### End exclusions
 
-`--trim` and `--ignore` count from the first base of each read. `--trim-3p` and `--ignore-3p` count back from the last base of each read, or from the last base before the adapter if the read runs into it. A read that ends inside a longer fragment is therefore also cut at its own 3′ end. At each end, `ignore` starts just inside `trim`.
+`--trim` and `--ignore` count from the first base of each read. `--trim-3p` and `--ignore-3p` count back from the last base of each read, or from the last base before the adapter if the read runs into it. A read that ends inside a longer fragment is therefore also cut at its own 3′ end by default. `--ignore-3p-from fragment` instead applies 3′ ignore only where the physical fragment end is known and the read reaches it. At each end, `ignore` starts just inside `trim`; the origin selector does not affect `--trim-3p`.
 
 Once the fragment length is known, the bases of the other mate at the same fragment positions are excluded too. See the [options and examples](../guide/run.md#read-ends-and-fragment-intervals).
 

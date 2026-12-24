@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::{
     ChemistryComparison, EndLengths, FragmentEndIntervals, FragmentRecord, GenomicOrientation,
-    RawObservation, RawObservationKey, SamePhysicalInvariant,
+    Ignore3pFrom, RawObservation, RawObservationKey, SamePhysicalInvariant,
 };
 use crate::input::ReadRole;
 use crate::methylation::{
@@ -201,6 +201,8 @@ pub struct MethylationSettings {
     pub coverage_target: super::CoverageTarget,
     pub ignore: EndLengths,
     pub ignore_3p: EndLengths,
+    #[serde(skip_serializing_if = "Ignore3pFrom::is_read")]
+    pub ignore_3p_from: Ignore3pFrom,
     pub end_excluded_bases: [u64; 2],
     #[serde(skip_serializing_if = "is_zero_pair")]
     pub end_excluded_bases_3p: [u64; 2],
@@ -767,6 +769,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 coverage_target: coverage.target,
                 ignore: ends.ignore,
                 ignore_3p: ends.ignore_3p,
+                ignore_3p_from: ends.ignore_3p_from,
                 end_excluded_bases: ends.methylation_exclusion(),
                 end_excluded_bases_3p: ends.methylation_exclusion_3p(),
             },
@@ -828,16 +831,28 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let mut confidence_eligible = false;
         #[cfg(feature = "diagnostics")]
         let mut acceptance = crate::diagnostics::AcceptanceTally::default();
-        let end_mask = record.end_mask(
-            self.settings.end_excluded_bases,
-            self.settings.end_excluded_bases_3p,
-        );
         // The fragment length, for each read that reaches the far end of the fragment.
         let reached_length = ReadRole::ALL.map(|role| {
             let read = record.raw_read(role)?;
             let length = record.physical.fragment_length?;
             (length <= read.sequence.len() as u64).then_some(length)
         });
+        let mut three = self.settings.end_excluded_bases_3p;
+        if self.settings.ignore_3p_from == Ignore3pFrom::Fragment {
+            for role in ReadRole::ALL {
+                let i = role.index();
+                let ignore = u64::from(self.settings.ignore_3p.0[i]);
+                if ignore != 0
+                    && !reached_length[i]
+                        .is_some_and(|length| record.raw_template_end(role) >= length)
+                {
+                    // Keep the placement trim even when the read cannot supply
+                    // evidence at the far fragment end.
+                    three[i] -= ignore;
+                }
+            }
+        }
+        let end_mask = record.end_mask(self.settings.end_excluded_bases, three);
         let excludes = |raw: RawObservationKey| !end_mask.retains(raw.role, raw.raw_offset);
 
         // A whole pattern represents one independent source. Partial-end

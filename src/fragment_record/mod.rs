@@ -534,7 +534,7 @@ mod validate;
 pub use catalog::{AdapterCandidateSummary, EvidenceRole, RunSemanticCatalog, SourceCatalogEntry};
 pub(crate) use confidence::{margin_phred, negligible, MIN_CORRESPONDENCE_QUALITY};
 pub use confidence::{MapqEvidence, SearchDiagnostics};
-pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};
+pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals, Ignore3pFrom};
 pub(crate) use molecule::JunctionCut;
 pub use molecule::{
     KeyUnavailableReason, MoleculeEndpoint, MoleculeGroupingPolicy, MoleculeKey,

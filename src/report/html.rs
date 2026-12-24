@@ -414,7 +414,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
             // The other mate starts here, so its 5′ exclusion applies as well.
             ReadEnd {
                 mate,
-                name: "actual 3′",
+                name: "fragment 3′",
                 positions: &data.far_end,
                 excluded: three[mate].max(five[1 - mate]),
                 right: true,
@@ -422,9 +422,9 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
         ]
     });
     let ends = &ends[..if single_end { 1 } else { 2 }];
-    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there.");
+    html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">The 3′ plots show only reads that reach a known fragment end, before any adapter. By default, <code>--ignore-3p</code> also excludes bases from reads that stop inside a fragment. <code>--ignore-3p-from fragment</code> limits it to reads reaching that end. Use the ordinary 3′ profiles in <code>citlali calibrate meth</code> to inspect read tails.");
     if !single_end {
-        html.push_str(" It is the place where the other mate starts, so R1 at its actual 3′ end and R2 at its 5′ end show the same bias. The lines should be flat. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 and the same bases in R1.");
+        html.push_str(" The far fragment end is also where the other mate starts. For example, <code>--ignore 0,10</code> leaves out the first 10 bases of R2 and the same fragment positions in R1 if it covers them and the fragment length is known.");
     }
     if [five, three] != [[0; 2]; 2] {
         html.push_str(" Shaded bases were left out of the calls.");
@@ -453,7 +453,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
         {
             put!(
                 html,
-                "<p class=\"soft\">No {mate} read reaches the end of its fragment.</p></section>"
+                "<p class=\"soft\">No methylation observations at this end.</p></section>"
             );
             continue;
         }
@@ -821,9 +821,9 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         ),
         (
             if export {
-                "Original ignore at the read end (3′)"
+                "Original 3′ ignore length"
             } else {
-                "Ignored at the read end (3′)"
+                "3′ ignore length"
             },
             ends.ignore_3p,
             methylation,
@@ -837,10 +837,31 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     if export && let Some(settings) = run.methylation_settings {
         for (label, lengths) in [
             ("Applied ignore at the read start (5′)", settings.ignore),
-            ("Applied ignore at the read end (3′)", settings.ignore_3p),
+            ("Applied 3′ ignore length", settings.ignore_3p),
         ] {
             let [r1, r2] = lengths.0;
             add(label, format!("R1 {r1}, R2 {r2} bases"));
+        }
+    }
+    if let Some(settings) = run.methylation_settings
+        && (!settings.ignore_3p_from.is_read() || !ends.ignore_3p_from.is_read())
+    {
+        let origin = |value: crate::fragment_record::Ignore3pFrom| {
+            if value.is_read() {
+                "Read end"
+            } else {
+                "Reached fragment end"
+            }
+        };
+        add(
+            "3′ ignore starts from",
+            origin(settings.ignore_3p_from).to_owned(),
+        );
+        if settings.ignore_3p_from != ends.ignore_3p_from {
+            add(
+                "Original 3′ ignore started from",
+                origin(ends.ignore_3p_from).to_owned(),
+            );
         }
     }
     let grouping_name = |policy| match policy {

@@ -81,6 +81,7 @@ impl Condition {
             trim_3p: EndLengths([t3, t4]),
             ignore: EndLengths([i1, i2]),
             ignore_3p: EndLengths([i3, i4]),
+            ..Default::default()
         }
     }
     pub(super) fn native_args(self, paired: bool) -> Vec<String> {

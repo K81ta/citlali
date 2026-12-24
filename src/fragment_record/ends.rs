@@ -64,6 +64,21 @@ impl fmt::Display for EndLengths {
     }
 }
 
+/// Origin of the extra 3′ methylation exclusion, independent of placement trim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Ignore3pFrom {
+    #[default]
+    Read,
+    Fragment,
+}
+
+impl Ignore3pFrom {
+    pub(crate) fn is_read(&self) -> bool {
+        *self == Self::Read
+    }
+}
+
 /// Lengths left out of placement (trim) and additionally of methylation
 /// calls (ignore), counted from the first and the last template base of each
 /// read. The last template base precedes the adapter, if the read reaches it.
@@ -74,6 +89,8 @@ pub struct FragmentEndIntervals {
     pub ignore: EndLengths,
     pub trim_3p: EndLengths,
     pub ignore_3p: EndLengths,
+    #[serde(default, skip_serializing_if = "Ignore3pFrom::is_read")]
+    pub ignore_3p_from: Ignore3pFrom,
 }
 
 impl FragmentEndIntervals {
