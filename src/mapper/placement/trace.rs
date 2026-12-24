@@ -39,13 +39,28 @@ impl Mapper<'_> {
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
     ) {
+        let (anchors, discovery_length) = self.confidence_anchors(relation);
+        let compacted = self.confirmed_overlap(relation.identity).is_some();
         let components = confidence
             .iter()
             .zip(groups)
-            .map(|(c, group)| ComponentTrace {
-                unresolved_competitor: c.evidence.placement.unresolved_competitor,
-                periodic_competitor: self
-                    .periodic_competitor(relation, &selected.components[group.clone()]),
+            .map(|(c, group)| {
+                let source = &selected.components[group.clone()];
+                let mut marked = crate::mapper::discovery::Sampling::NONE;
+                let mut unmarked = false;
+                for a in anchors.iter().filter(|a| {
+                    confidence::supports_source(a, (discovery_length, relation.length), source)
+                }) {
+                    marked = marked.union(a.sampling);
+                    unmarked |= !a.sampling.marked();
+                }
+                ComponentTrace {
+                    unresolved_competitor: c.evidence.placement.unresolved_competitor,
+                    marked_anchor_reasons: marked.reasons(),
+                    unmarked_anchor_support: (!compacted).then_some(unmarked),
+                    // Evaluate independently even if an anchor already set the cap.
+                    periodic_competitor: self.periodic_competitor(relation, source),
+                }
             })
             .collect();
         crate::diagnostics::components(components);
