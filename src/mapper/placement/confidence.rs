@@ -3,7 +3,40 @@ use super::*;
 use crate::mapper::discovery::SeedAnchor;
 use crate::mapper::mapq::{margin_phred, SearchDiagnostics};
 
+/// Discovery projects R1 from the left and R2 from the right. Anchors that
+/// extend into a discarded terminal suffix cannot support the source.
+pub(super) fn supports_source(
+    anchor: &SeedAnchor,
+    lengths: (usize, usize),
+    components: &[Component],
+) -> bool {
+    let shift = if anchor.mate == 1 {
+        lengths.0 - lengths.1
+    } else {
+        0
+    };
+    components.iter().any(|c| {
+        c.comparison == anchor.comparison
+            && c.span.orientation == anchor.orientation
+            && c.span.contig == anchor.contig_id
+            && c.first + shift <= anchor.physical.start
+            && anchor.physical.end <= c.end + shift
+            && c.span.start <= anchor.support_reference_start
+            && anchor.support_reference_end <= c.span.end
+    })
+}
+
 impl Mapper<'_> {
+    /// Anchors and physical length at discovery for the winning search.
+    pub(super) fn confidence_anchors(&self, relation: &Relation) -> (&[SeedAnchor], usize) {
+        if let Some(overlap) = self.confirmed_overlap(relation.identity) {
+            (&overlap.windows.anchors, relation.length)
+        } else {
+            let basic = self.profiles.relation(self.profiles.basic_key());
+            (&self.windows.anchors, basic.length)
+        }
+    }
+
     pub(super) fn component_confidence(
         &self,
         candidates: &[Ranked],
@@ -17,40 +50,7 @@ impl Mapper<'_> {
         };
         use crate::mapper::mapq::MapqEvidence;
         let selected = &candidates[0];
-        let basic = self.profiles.relation(self.profiles.basic_key());
-        let subsampled_support =
-            |anchors: &[SeedAnchor], length: usize, components: &[Component]| {
-                anchors.iter().any(|anchor| {
-                    if !anchor.subsampled {
-                        return false;
-                    }
-                    let query = &anchor.physical;
-                    // Project the component back into discovery coordinates.
-                    // R1 is left-aligned and R2 is right-aligned. A seed extending
-                    // into a discarded terminal suffix cannot support this piece.
-                    let shift = if anchor.mate == 1 {
-                        length - relation.length
-                    } else {
-                        0
-                    };
-                    components.iter().any(|component| {
-                        component.comparison == anchor.comparison
-                            && component.span.orientation == anchor.orientation
-                            && component.span.contig == anchor.contig_id
-                            && component.first + shift <= query.start
-                            && query.end <= component.end + shift
-                            && component.span.start <= anchor.support_reference_start
-                            && anchor.support_reference_end <= component.span.end
-                    })
-                })
-            };
-        let unresolved_competitor =
-            |components: &[Component]| match self.confirmed_overlap(relation.identity) {
-                Some(overlap) => {
-                    subsampled_support(&overlap.windows.anchors, relation.length, components)
-                }
-                None => subsampled_support(&self.windows.anchors, basic.length, components),
-            };
+        let (anchors, discovery_length) = self.confidence_anchors(relation);
         let mut confidence = Vec::with_capacity(groups.len());
         for group in groups {
             let first = &selected.components[group.start];
@@ -93,9 +93,12 @@ impl Mapper<'_> {
             summary.placement.physical_atoms = physical_atoms;
             summary.placement.seed_supported_atoms = seed_supported_atoms;
             summary.placement.genomic_sources = 1;
-            summary.placement.unresolved_competitor =
-                unresolved_competitor(&selected.components[group.clone()])
-                    || self.periodic_competitor(relation, &selected.components[group.clone()]);
+            let source = &selected.components[group.clone()];
+            summary.placement.unresolved_competitor = anchors.iter().any(|a| {
+                a.sampling.marked()
+                    && supports_source(a, (discovery_length, relation.length), source)
+            }) || self
+                .periodic_competitor(relation, source);
             confidence.push(ComponentConfidence {
                 assignment: ComponentAssignment {
                     chemistry: match first.comparison {

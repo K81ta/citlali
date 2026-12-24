@@ -46,7 +46,9 @@ When the mates are searched separately, one mate can have hits at a place where 
 - a competing place was not searched; or
 - the hit at that place was itself chosen from copies that were not all kept or examined.
 
-A source supported by such a hit has an [unresolved competitor](bam.md#estimated-mapq), so its MAPQ is at most 19.
+A hit can also be marked during the initial search: some occurrences were not examined, equally good hits were discarded, or the total hit limit was reached (which marks all remaining hits). When overlapping hits on the same diagonal are merged, one fully examined, unmarked hit clears the mark on that merged hit.
+
+A source supported by any marked hit has an [unresolved competitor](bam.md#estimated-mapq), even if another supporting hit is unmarked. A short periodic sequence that explains the source nearly as well as the reference also sets this flag. In either case the source MAPQ is at most 19.
 
 Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
 
