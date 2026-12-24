@@ -397,8 +397,7 @@ pub(crate) fn finalize_fragment(
     let Some(first) = best else {
         let (qname, r1, r2, annotations, physical) = build_record_shell(evidence);
         let record = FragmentRecord {
-            fragment_id: evidence.fragment_id(),
-            global_ordinal: evidence.global_ordinal(),
+            ordinal: evidence.ordinal(),
             qname,
             r1,
             r2,
@@ -484,8 +483,7 @@ pub(crate) fn finalize_fragment(
         features
     });
     let record = FragmentRecord {
-        fragment_id: evidence.fragment_id(),
-        global_ordinal: evidence.global_ordinal(),
+        ordinal: evidence.ordinal(),
         qname,
         r1,
         r2,

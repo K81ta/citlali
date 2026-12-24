@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use noodles_sam::alignment::record::Flags;
 
-use crate::fragment_record::{FragmentRecord, RunSemanticCatalog, SourceCatalogEntry};
+use crate::fragment_record::{FragmentRecord, LibraryMetadata, RunSemanticCatalog};
 use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
@@ -44,7 +44,7 @@ impl BamProjector<'_> {
 
 pub struct BamConsumer<'a> {
     reference: &'a CanonicalReference,
-    sources: Vec<SourceCatalogEntry>,
+    library: &'a LibraryMetadata,
     config: BamOutputConfig,
     coordinate_sorter: ExternalSorter<'a, BamProjectedRecord, BamProjectedRecordCodec>,
     memory: &'a MemoryBudget,
@@ -55,7 +55,7 @@ pub struct BamConsumer<'a> {
 impl<'a> BamConsumer<'a> {
     pub fn new(
         reference: &'a CanonicalReference,
-        catalog: &RunSemanticCatalog,
+        catalog: &'a RunSemanticCatalog,
         config: BamOutputConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
@@ -64,7 +64,6 @@ impl<'a> BamConsumer<'a> {
         validate_reference_identity(catalog, reference)?;
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
-        let sources = catalog.sources().to_vec();
         let coordinate_sorter = ExternalSorter::new(
             BamProjectedRecordCodec,
             &config.external_sort,
@@ -73,7 +72,7 @@ impl<'a> BamConsumer<'a> {
         )?;
         Ok(Self {
             reference,
-            sources,
+            library: catalog.library(),
             config,
             coordinate_sorter,
             memory,
@@ -155,7 +154,7 @@ impl<'a> BamConsumer<'a> {
         let mut writer = match BamWriter::create(
             bam_write,
             self.reference,
-            &self.sources,
+            self.library,
             self.config.compression_level,
             worker_count,
             self.index_kind,

@@ -1,5 +1,5 @@
 //! Open FASTQ streams and retain raw mate evidence at the parser boundary.
-use super::{FastqInput, FragmentId, InputError, InputSource, ReadRole};
+use super::{FastqInput, InputError, ReadRole};
 use crate::runtime::parser_io::{
     buffer_sequence, parser_unit_limit, BoundedBufRead, MAX_PARSER_UNIT_BYTES,
 };
@@ -11,7 +11,6 @@ const FASTQ_IO_BUFFER_BYTES: usize = 64 * 1024;
 const PARSER_SCRATCH_RELEASE_BYTES: usize = 1024 * 1024;
 
 pub(super) struct SourceReader {
-    source_id: u64,
     r1: FastqReader,
     r1_scratch: FastqScratch,
     // Paired input always has a second record buffer but only split files
@@ -19,21 +18,19 @@ pub(super) struct SourceReader {
     r2_reader: Option<FastqReader>,
     r2_scratch: Option<FastqScratch>,
     next_ordinal: u64,
-    current_ordinal: u64,
 }
 
 impl SourceReader {
-    pub(super) fn open(source: InputSource) -> Result<Self, InputError> {
-        let InputSource { id, files } = source;
+    pub(super) fn open(files: FastqInput) -> Result<Self, InputError> {
         let paired = files.is_paired();
         let (r1, r2) = match files {
             FastqInput::Single(path) | FastqInput::Interleaved(path) => (path, None),
             FastqInput::Paired { r1, r2 } => (r1, Some(r2)),
         };
         let same_file = || {
-            InputError::Configuration(format!(
-                "input source {id} uses the same FASTQ file for R1 and R2. Supply separate mate files."
-            ))
+            InputError::Configuration(
+                "R1 and R2 use the same FASTQ file. Supply separate mate files.".to_owned(),
+            )
         };
         if r2
             .as_ref()
@@ -51,27 +48,25 @@ impl SourceReader {
 
         // Open both handles before reading either compression signature. A FIFO
         // producer may open both outputs before it starts sending their data.
-        let first = open_stream(id, ReadRole::R1, &r1)?;
+        let first = open_stream(ReadRole::R1, &r1)?;
         let second = r2
-            .map(|path| open_stream(id, ReadRole::R2, &path).map(|stream| (path, stream)))
+            .map(|path| open_stream(ReadRole::R2, &path).map(|stream| (path, stream)))
             .transpose()?;
         if let Some((_, stream)) = &second {
             if first.identity.is_some() && first.identity == stream.identity {
                 return Err(same_file());
             }
         }
-        let r1 = FastqReader::new(id, ReadRole::R1, r1, first.input)?;
+        let r1 = FastqReader::new(ReadRole::R1, r1, first.input)?;
         let r2_reader = second
-            .map(|(path, stream)| FastqReader::new(id, ReadRole::R2, path, stream.input))
+            .map(|(path, stream)| FastqReader::new(ReadRole::R2, path, stream.input))
             .transpose()?;
         Ok(Self {
-            source_id: id,
             r1,
             r1_scratch: FastqScratch::default(),
             r2_reader,
             r2_scratch: paired.then(FastqScratch::default),
             next_ordinal: 0,
-            current_ordinal: 0,
         })
     }
 
@@ -93,20 +88,17 @@ impl SourceReader {
             match (r1_bytes != 0, r2_bytes != 0) {
                 (false, false) => return Ok(false),
                 (true, true) => check_paired_headers(
-                    self.source_id,
                     self.next_ordinal + 1,
                     self.r1_scratch.record().header,
                     r2_scratch.record().header,
                 )?,
                 (true, false) => {
                     return Err(InputError::StreamLengthMismatch {
-                        source_id: self.source_id,
                         early_eof: ReadRole::R2,
                     });
                 }
                 (false, true) => {
                     return Err(InputError::StreamLengthMismatch {
-                        source_id: self.source_id,
                         early_eof: ReadRole::R1,
                     });
                 }
@@ -115,16 +107,8 @@ impl SourceReader {
             return Ok(false);
         }
 
-        self.current_ordinal = self.next_ordinal;
         self.next_ordinal += 1;
         Ok(true)
-    }
-
-    pub(super) fn current_id(&self) -> FragmentId {
-        FragmentId {
-            source_id: self.source_id,
-            source_ordinal: self.current_ordinal,
-        }
     }
 
     pub(super) fn current_records(&self) -> FragmentRecords<'_> {
@@ -158,7 +142,7 @@ struct OpenFastqStream {
     identity: Option<FileIdentity>,
 }
 
-fn open_stream(source_id: u64, role: ReadRole, path: &Path) -> Result<OpenFastqStream, InputError> {
+fn open_stream(role: ReadRole, path: &Path) -> Result<OpenFastqStream, InputError> {
     if is_stdin(path) {
         return Ok(OpenFastqStream {
             input: Box::new(io::stdin()),
@@ -166,7 +150,6 @@ fn open_stream(source_id: u64, role: ReadRole, path: &Path) -> Result<OpenFastqS
         });
     }
     let io_error = |source| InputError::Io {
-        source_id,
         role,
         path: path.to_owned(),
         source,
@@ -189,29 +172,21 @@ fn open_stream(source_id: u64, role: ReadRole, path: &Path) -> Result<OpenFastqS
 type MaintainedFastqReader = noodles_fastq::io::Reader<BoundedBufRead<Box<dyn BufRead>>>;
 
 struct FastqReader {
-    source_id: u64,
     path: PathBuf,
     reader: MaintainedFastqReader,
     record_number: u64,
 }
 
 impl FastqReader {
-    fn new(
-        source_id: u64,
-        role: ReadRole,
-        path: PathBuf,
-        input: Box<dyn Read>,
-    ) -> Result<Self, InputError> {
+    fn new(role: ReadRole, path: PathBuf, input: Box<dyn Read>) -> Result<Self, InputError> {
         let reader = buffer_sequence(input, Some(FASTQ_IO_BUFFER_BYTES)).map_err(|source| {
             InputError::Io {
-                source_id,
                 role,
                 path: path.clone(),
                 source,
             }
         })?;
         Ok(Self {
-            source_id,
             path,
             reader: noodles_fastq::io::Reader::new(BoundedBufRead::new(reader)),
             record_number: 0,
@@ -261,7 +236,6 @@ impl FastqReader {
         if let Some(limit) = parser_unit_limit(&source) {
             if read_budget == Some(limit) {
                 return InputError::FastqReadBudget {
-                    source_id: self.source_id,
                     role,
                     record: record_number,
                     remaining_bytes: limit,
@@ -282,7 +256,6 @@ impl FastqReader {
                 self.invalid(role, record_number, "truncated four-line FASTQ record")
             }
             _ => InputError::Io {
-                source_id: self.source_id,
                 role,
                 path: self.path.clone(),
                 source,
@@ -358,7 +331,6 @@ impl FastqReader {
 
     fn invalid(&self, role: ReadRole, record: u64, message: impl Into<String>) -> InputError {
         InputError::InvalidFastq {
-            source_id: self.source_id,
             role,
             record,
             message: message.into(),
@@ -406,7 +378,6 @@ impl<'a> FragmentRecords<'a> {
 }
 
 fn check_paired_headers(
-    source_id: u64,
     pair: u64,
     left_header: &[u8],
     right_header: &[u8],
@@ -415,7 +386,6 @@ fn check_paired_headers(
     let (right, right_suffix, right_comment) = read_identity(right_header);
     if left != right {
         return Err(InputError::PairIdentityMismatch {
-            source_id,
             pair,
             left_role: ReadRole::R1,
             right_role: ReadRole::R2,
@@ -435,7 +405,6 @@ fn check_paired_headers(
             .find(|&declared| declared != role)
         {
             return Err(InputError::PairRoleMismatch {
-                source_id,
                 pair,
                 expected: role,
                 declared,
@@ -506,22 +475,21 @@ pub(crate) fn is_iupac_dna(base: u8) -> bool {
 
 /// Snapshot only the requested fragments, preserving the input layout for replays.
 pub(crate) fn fastq_prefix(
-    source: InputSource,
+    source: FastqInput,
     scratch_dir: &Path,
     pairs: u64,
     record_budget: usize,
-) -> Result<(InputSource, u64, [u8; 32]), String> {
+) -> Result<(FastqInput, u64, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
     use std::io::{BufWriter, Write};
     let mut identity = Sha256::new();
-    identity.update(if source.has_r2() {
+    identity.update(if source.is_paired() {
         b"citlali-paired-prefix\0".as_slice()
     } else {
         b"citlali-single-prefix\0"
     });
-    let id = source.id;
     let r1_path = scratch_dir.join("prefix1.fq");
-    let r2_path = source.has_r2().then(|| scratch_dir.join("prefix2.fq"));
+    let r2_path = source.is_paired().then(|| scratch_dir.join("prefix2.fq"));
     let mut reader = SourceReader::open(source).map_err(|e| e.to_string())?;
     let create = |p| {
         File::create(p)
@@ -563,8 +531,8 @@ pub(crate) fn fastq_prefix(
         w.flush().map_err(|e| e.to_string())?;
     }
     let prefix = match r2_path {
-        Some(path) => InputSource::paired(id, r1_path, path),
-        None => InputSource::single(id, r1_path),
+        Some(path) => FastqInput::paired(r1_path, path),
+        None => FastqInput::single(r1_path),
     };
     Ok((prefix, actual, identity.finalize().into()))
 }

@@ -14,7 +14,6 @@ use crate::fragment_record::{
     ObservationAnnotation, PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment,
     RunSemanticCatalog, SearchDiagnostics,
 };
-use crate::input::FragmentId;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
 
@@ -59,7 +58,7 @@ fn grow_buffer(
 
 pub const EXTENSION: &str = "citlali-fragments";
 /// Increase this whenever the layout below changes. Older files are refused.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -241,8 +240,7 @@ impl ArtifactMetadata {
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 struct WireRecord {
-    fragment_id: FragmentId,
-    global_ordinal: u64,
+    ordinal: u64,
     qname: Vec<u8>,
     r1: RawTemplateRead,
     r2: Option<RawTemplateRead>,
@@ -261,8 +259,7 @@ struct WireRecord {
 
 #[derive(Serialize)]
 struct WireRecordRef<'a> {
-    fragment_id: FragmentId,
-    global_ordinal: u64,
+    ordinal: u64,
     qname: &'a Vec<u8>,
     r1: &'a RawTemplateRead,
     r2: &'a Option<RawTemplateRead>,
@@ -281,8 +278,7 @@ struct WireRecordRef<'a> {
 impl<'a> From<&'a FragmentRecord> for WireRecordRef<'a> {
     fn from(r: &'a FragmentRecord) -> Self {
         Self {
-            fragment_id: r.fragment_id,
-            global_ordinal: r.global_ordinal,
+            ordinal: r.ordinal,
             qname: &r.qname,
             r1: &r.r1,
             r2: &r.r2,
@@ -301,8 +297,7 @@ impl<'a> From<&'a FragmentRecord> for WireRecordRef<'a> {
 impl From<WireRecord> for FragmentRecord {
     fn from(r: WireRecord) -> Self {
         Self {
-            fragment_id: r.fragment_id,
-            global_ordinal: r.global_ordinal,
+            ordinal: r.ordinal,
             qname: r.qname,
             r1: r.r1,
             r2: r.r2,
@@ -501,7 +496,7 @@ impl ArtifactWriter {
     }
 
     fn check_next_record(&self, record: &FragmentRecord) -> Result<()> {
-        if record.global_ordinal != self.tally.fragments() {
+        if record.ordinal != self.tally.fragments() {
             return Err(err("FragmentRecord ordinals must be contiguous"));
         }
         Ok(())
@@ -543,7 +538,7 @@ impl ArtifactWriter {
             self.flush_block()?;
         }
         if self.block_count == 0 {
-            self.block_first = record.global_ordinal;
+            self.block_first = record.ordinal;
         }
         let old_length = self.block.len();
         let new_length = old_length
@@ -977,7 +972,7 @@ impl BlockRecords {
         let record = decode_record(encoded)?;
         record.validate_catalog(&metadata.catalog)?;
         record.validate_reference_bounds(&metadata.contigs)?;
-        if record.global_ordinal != self.ordinal {
+        if record.ordinal != self.ordinal {
             return Err(err("artifact record ordinal mismatch"));
         }
         self.cursor = end;
@@ -1004,10 +999,9 @@ mod tests {
     use super::*;
     use crate::fragment_record::{
         AnalysisMode, ChemistryComparison, ComponentAssignment, ComponentAssignmentPiece,
-        ComponentMapqEvidence, ComponentRawInterval, EvidenceRole, FragmentEndIntervals,
-        FragmentRelation, GenomicOrientation, MoleculeGroupingPolicy, RawAtom, RawInterval,
+        ComponentMapqEvidence, ComponentRawInterval, FragmentEndIntervals, FragmentRelation,
+        GenomicOrientation, LibraryMetadata, MoleculeGroupingPolicy, RawAtom, RawInterval,
         RawObservationKey, RawReferenceInvariant, RepresentativeSegment, SamePhysicalInvariant,
-        SourceCatalogEntry,
     };
     use crate::input::ReadRole;
 
@@ -1048,16 +1042,10 @@ mod tests {
         );
     }
 
-    fn fixture_record(global_ordinal: u64) -> FragmentRecord {
-        let fragment_id = serde_json::from_value(serde_json::json!({
-            "source_id": 7,
-            "source_ordinal": global_ordinal,
-        }))
-        .unwrap();
+    fn fixture_record(ordinal: u64) -> FragmentRecord {
         FragmentRecord {
-            fragment_id,
-            global_ordinal,
-            qname: format!("read-{global_ordinal}").into_bytes(),
+            ordinal,
+            qname: format!("read-{ordinal}").into_bytes(),
             r1: RawTemplateRead {
                 sequence: b"ACGT".to_vec(),
                 quality: vec![63, 64, 65, 66],
@@ -1084,8 +1072,8 @@ mod tests {
         }
     }
 
-    fn mapped_fixture_record(global_ordinal: u64) -> FragmentRecord {
-        let mut valid = fixture_record(global_ordinal);
+    fn mapped_fixture_record(ordinal: u64) -> FragmentRecord {
+        let mut valid = fixture_record(ordinal);
         valid.state = MappingState::Mapped;
         valid.annotations[0].raw_start = 1;
         valid.annotations[0].raw_end = 2;
@@ -1173,18 +1161,16 @@ mod tests {
         RunSemanticCatalog::new(
             reference.reference_id(),
             AnalysisMode::Dna,
-            vec![SourceCatalogEntry {
+            LibraryMetadata {
                 molecule_grouping: MoleculeGroupingPolicy::None,
-                source_id: 7,
-                sample_id: 1,
-                library_id: 1,
+
                 read_group: None,
                 sample_label: Some("sample".to_owned()),
                 library_label: None,
-                roles: vec![EvidenceRole::R1, EvidenceRole::R2],
+                paired: true,
                 end_intervals: FragmentEndIntervals::default(),
                 adapter_candidates: Vec::new(),
-            }],
+            },
         )
         .unwrap()
     }
@@ -1290,9 +1276,9 @@ mod tests {
         assert_eq!(
             logical_input_identity,
             [
-                0xd0, 0xab, 0xca, 0x3b, 0xbb, 0xa5, 0x16, 0x1a, 0x8c, 0xec, 0x0b, 0x38, 0xf9, 0xcf,
-                0xb9, 0x15, 0x98, 0x25, 0x79, 0xe9, 0x62, 0xfa, 0x01, 0xda, 0xf1, 0xa0, 0x1a, 0x36,
-                0x50, 0xc7, 0xa0, 0x80,
+                0xd2, 0xf7, 0x4a, 0x98, 0x43, 0x60, 0x12, 0x09, 0x92, 0x0f, 0x10, 0x70, 0xfe, 0xe4,
+                0x32, 0x93, 0x87, 0x44, 0xdd, 0x99, 0x58, 0xf8, 0x87, 0x69, 0xc5, 0x0e, 0xfd, 0x17,
+                0xa8, 0xfe, 0x94, 0xd8,
             ],
         );
         let mut artifacts = Vec::new();
@@ -1367,8 +1353,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        // Version 4 did not record where 3′ lengths start.
-        let header = postcard::to_allocvec(&4_u32).unwrap();
+        // Version 5 used separate input and run ordinals.
+        let header = postcard::to_allocvec(&5_u32).unwrap();
         let mut bytes = MAGIC.to_vec();
         bytes.extend((header.len() as u32).to_le_bytes());
         bytes.extend(header);
@@ -1378,15 +1364,16 @@ mod tests {
             .err()
             .unwrap();
         let error = error.to_string();
-        assert!(error.contains("uses format 4, but this CITLALI reads format 5"));
+        assert!(error.contains(&format!(
+            "uses format 5, but this CITLALI reads format {FORMAT_VERSION}"
+        )));
         assert!(error.contains("map the FASTQs again"));
     }
 
     #[test]
     fn wire_preflight_rejects_truncated_sequence_hint_before_owned_decode() {
         let record = fixture_record(0);
-        let mut bytes = postcard::to_allocvec(&record.fragment_id).unwrap();
-        bytes.extend(postcard::to_allocvec(&record.global_ordinal).unwrap());
+        let mut bytes = postcard::to_allocvec(&record.ordinal).unwrap();
         bytes.extend(postcard::to_allocvec(&usize::MAX).unwrap());
         assert!(matches!(
             admission::record(&bytes).unwrap_err(),
@@ -1448,8 +1435,7 @@ mod tests {
 
     fn owned_wire(record: &FragmentRecord) -> WireRecord {
         WireRecord {
-            fragment_id: record.fragment_id,
-            global_ordinal: record.global_ordinal,
+            ordinal: record.ordinal,
             qname: record.qname.clone(),
             r1: record.r1.clone(),
             r2: record.r2.clone(),

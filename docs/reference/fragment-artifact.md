@@ -19,7 +19,7 @@ a file created between the name check and the rename.
 
 | Layer | Contents |
 | --- | --- |
-| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, source/read roles, trim and ignore lengths, where 3′ lengths start, adapter candidates, run metadata |
+| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, single-end or paired-end layout, trim and ignore lengths, where 3′ lengths start, adapter candidates, run metadata |
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
 | Final summary | Logical input identity, fragment/placement counts, whole-artifact integrity |
 
@@ -47,7 +47,7 @@ Export applies the saved trim lengths and the requested ignore lengths (saved va
 A complete decode validates the following properties.
 
 - Format version, bounded lengths, and block CRCs
-- Fragment ordinal continuity and source-catalog read roles
+- Fragment ordinal continuity and consistency with the library’s single-end or paired-end layout
 - Annotation ranges, representative alignments, segment assignments, and confidence evidence
 - Common correspondence and boundary facts used to derive molecule identity
 - Reference identity and contig dictionary

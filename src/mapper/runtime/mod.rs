@@ -1,6 +1,6 @@
 //! Bounded mapping execution over the shared runtime resource layer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::CapturedFragmentRecord;
-use crate::input::{IdentifiedInputSource, InputBatch, InputError, InputReader, InputSource};
+use crate::input::{FastqInput, InputBatch, InputError, InputReader};
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
@@ -164,29 +164,10 @@ struct WorkItem {
 }
 
 pub(crate) fn run_captured_records(
-    sources: Vec<IdentifiedInputSource>,
+    sources: Vec<FastqInput>,
     context: MapperRunContext<'_>,
     config: RuntimeConfig,
     mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
-) -> Result<RuntimeStats, RuntimeError> {
-    let mut source_ids = BTreeSet::new();
-    let mut inputs = Vec::with_capacity(sources.len());
-    for source in sources {
-        if !source_ids.insert(source.source_id()) {
-            return Err(RuntimeError::Configuration(
-                "duplicate source identity".to_owned(),
-            ));
-        }
-        inputs.push(source.into_input_source());
-    }
-    run_mapper_inner(inputs, context, config, &mut sink)
-}
-
-fn run_mapper_inner(
-    sources: Vec<InputSource>,
-    context: MapperRunContext<'_>,
-    config: RuntimeConfig,
-    sink: &mut impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<RuntimeStats, RuntimeError> {
     validate_run_context(context)?;
     let validated = validate_config(config)?;
@@ -318,7 +299,7 @@ fn run_mapper_inner(
             let outcome = match message {
                 RuntimeMessage::Error(error) => Err(error),
                 RuntimeMessage::Mapped(envelope) if first_error.is_none() => {
-                    delivery.accept(envelope, sink)
+                    delivery.accept(envelope, &mut sink)
                 }
                 RuntimeMessage::Mapped(_) => Ok(()),
             };
@@ -416,7 +397,7 @@ fn run_mapper_inner(
 
 // The serial configuration uses the same admitted batches and mapper.
 fn map_input(
-    sources: Vec<InputSource>,
+    sources: Vec<FastqInput>,
     workers: &MappingWorkers<'_>,
     maximum_admissible_input: usize,
     cancelled: &Arc<AtomicBool>,
@@ -452,7 +433,7 @@ fn map_input(
 
 #[allow(clippy::too_many_arguments)]
 fn producer_loop(
-    sources: Vec<InputSource>,
+    sources: Vec<FastqInput>,
     config: RuntimeConfig,
     maximum_admissible_input: usize,
     progress_reserve_bytes: usize,
@@ -565,7 +546,7 @@ impl OrderedDelivery {
         // in-flight credit until delivery, including during reordering.
         drop(envelope.queued_item.take());
         drop(envelope.queued_bytes.take());
-        let ordinal = envelope.record.as_record().global_ordinal;
+        let ordinal = envelope.record.as_record().ordinal;
         if ordinal != self.next_ordinal {
             self.reorder.insert(ordinal, envelope);
             return Ok(());
@@ -861,7 +842,7 @@ mod tests {
     use super::{run_captured_records, MapperRunContext, RuntimeConfig, RuntimeError};
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
     use crate::fragment_record::{AnalysisMode, FragmentRecord};
-    use crate::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
+    use crate::input::FastqInput;
     use crate::mapper::score::WholeFragmentScorePolicy;
     use crate::reference::{prepare_reference, CanonicalReference};
     use crate::search::SearchIndex;
@@ -941,9 +922,7 @@ mod tests {
                 fs::write(&path, [b"@f\n", bases, b"\n+\n", &quality, b"\n"].concat()).unwrap();
                 path
             });
-            let source = InputSource::paired(1, r1, r2).with_sample_library(
-                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-            );
+            let source = FastqInput::paired(r1, r2);
             let context = MapperRunContext {
                 scratch_dir: self.dir.path(),
                 interpreter: FragmentInterpreter::new(AdapterProfile::none()),
@@ -1010,9 +989,7 @@ mod tests {
             runtime.search_policy.validity_floor = policy.validity_floor;
             let mut records = Vec::new();
             run_captured_records(
-                vec![InputSource::single(1, reads.clone()).with_sample_library(
-                    SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-                )],
+                vec![FastqInput::single(reads.clone())],
                 context,
                 runtime,
                 |record| {
@@ -1052,12 +1029,7 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        let source = || {
-            InputSource::single(1, reads.clone()).with_sample_library(SampleLibraryAssignment::new(
-                SampleId::new(1),
-                LibraryId::new(1),
-            ))
-        };
+        let source = || FastqInput::single(reads.clone());
 
         let mut small = Vec::new();
         let small_stats =
@@ -1231,9 +1203,7 @@ mod tests {
                 reference: &reference,
                 index: std::slice::from_ref(&index),
             };
-            let source = InputSource::single(10, reads).with_sample_library(
-                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-            );
+            let source = FastqInput::single(reads);
             let stats =
                 run_captured_records(vec![source], context, config(16 * 1024 * 1024), |_| {
                     Ok::<(), String>(())
@@ -1267,9 +1237,7 @@ mod tests {
             reference: &reference,
             index: std::slice::from_ref(&index),
         };
-        let source = InputSource::single(2, reads).with_sample_library(
-            SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-        );
+        let source = FastqInput::single(reads);
         let error = run_captured_records(vec![source], context, config(320 * 1024), |_| {
             Ok::<(), String>(())
         })
@@ -1309,9 +1277,7 @@ mod tests {
             let mut runtime = config(16 << 20);
             runtime.stages = stages;
             runtime.worker_count = worker_count;
-            let source = InputSource::single(1, reads.clone()).with_sample_library(
-                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-            );
+            let source = FastqInput::single(reads.clone());
             let mut emitted = 0;
             let error = run_captured_records(vec![source], context, runtime, |_| {
                 emitted += 1;
@@ -1356,9 +1322,7 @@ mod tests {
             runtime.stages = stages;
             runtime.input_batch_byte_target = 1;
             runtime.worker_count = worker_count;
-            let source = InputSource::single(1, reads.clone()).with_sample_library(
-                SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-            );
+            let source = FastqInput::single(reads.clone());
             let error =
                 run_captured_records(vec![source], context, runtime, |_| Ok(())).unwrap_err();
             assert!(
@@ -1469,14 +1433,10 @@ mod tests {
                 runtime.result_queue_byte_limit = 256 * 1024;
                 runtime.input_batch_byte_target = batch;
                 let source = if paired {
-                    InputSource::paired(1, r1.clone(), r2.clone())
+                    FastqInput::paired(r1.clone(), r2.clone())
                 } else {
-                    InputSource::single(1, r1.clone())
+                    FastqInput::single(r1.clone())
                 };
-                let source = source.with_sample_library(SampleLibraryAssignment::new(
-                    SampleId::new(1),
-                    LibraryId::new(1),
-                ));
                 let mut records = Vec::new();
                 let stats = run_captured_records(vec![source], context, runtime, |record| {
                     records.push(record.into_record());
@@ -1514,7 +1474,7 @@ mod tests {
                 assert!(records
                     .iter()
                     .enumerate()
-                    .all(|(ordinal, record)| record.global_ordinal == ordinal as u64));
+                    .all(|(ordinal, record)| record.ordinal == ordinal as u64));
                 if let Some(expected) = &expected {
                     assert_eq!(
                         &records, expected,
@@ -1541,7 +1501,7 @@ mod tests {
         for start in (0..24).step_by(3) {
             for ordinal in [start + 2, start + 1, start] {
                 let mut record = template.clone();
-                record.global_ordinal = ordinal;
+                record.ordinal = ordinal;
                 let mut account = super::MemoryAccount::new(&memory, 0);
                 account.ensure(1).unwrap();
                 let envelope = super::ResultEnvelope {
@@ -1553,7 +1513,7 @@ mod tests {
                 };
                 delivery
                     .accept(Box::new(envelope), &mut |record| {
-                        assert_eq!(record.as_record().global_ordinal, emitted);
+                        assert_eq!(record.as_record().ordinal, emitted);
                         assert_eq!(
                             memory.snapshot().current_bytes,
                             (start + 3 - emitted) as usize
@@ -1604,13 +1564,11 @@ mod tests {
             runtime.result_queue_byte_limit = 64;
             let mut emitted = 0;
             let outcome = run_captured_records(
-                vec![InputSource::single(1, reads.clone()).with_sample_library(
-                    SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-                )],
+                vec![FastqInput::single(reads.clone())],
                 context,
                 runtime,
                 |record| {
-                    assert_eq!(record.as_record().global_ordinal, emitted);
+                    assert_eq!(record.as_record().ordinal, emitted);
                     emitted += 1;
                     Ok::<(), String>(())
                 },

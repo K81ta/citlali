@@ -122,7 +122,7 @@ fn project_fragment(
     finalize_mate_records(
         &mut output,
         state,
-        record.global_ordinal,
+        record.ordinal,
         r1_records,
         ReadRole::R1,
         paired,
@@ -135,7 +135,7 @@ fn project_fragment(
     finalize_mate_records(
         &mut output,
         state,
-        record.global_ordinal,
+        record.ordinal,
         r2_records,
         ReadRole::R2,
         paired,
@@ -371,7 +371,7 @@ fn sa_strings(
 fn finalize_mate_records(
     output: &mut Vec<ProjectedRecord>,
     state: MappingState,
-    global_ordinal: u64,
+    ordinal: u64,
     records: Vec<DraftRecord>,
     role: ReadRole,
     paired: bool,
@@ -433,7 +433,7 @@ fn finalize_mate_records(
             mate_cigar: mate_primary.map(|mate| mate.cigar.clone()),
             component_primary: component_primary && record.primary && mapped_record,
             state,
-            global_ordinal,
+            ordinal,
             mate_rank: role as u8,
             segment_rank: match record.segment_index {
                 Some(value) => {
@@ -940,7 +940,6 @@ pub(super) fn project_record_fragment(
             BamProjectedRecord {
                 conversion,
                 record: alignment,
-                source_id: record.fragment_id.source_id(),
                 chemistry,
                 duplicate_state: BamDuplicateState::Singleton,
                 multi_source,

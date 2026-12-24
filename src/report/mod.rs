@@ -79,9 +79,7 @@ impl From<BTreeMap<u64, u64>> for FragmentLengthReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SampleLibraryReport {
-    pub sample_id: u64,
     pub sample_label: Option<String>,
-    pub library_id: u64,
     pub library_label: Option<String>,
 }
 
@@ -240,9 +238,7 @@ mod tests {
                 max_mate_gap: Some(1000),
                 adapter_candidates: vec![],
                 sample_library: SampleLibraryReport {
-                    sample_id: 0,
                     sample_label: Some("A & B".into()),
-                    library_id: 0,
                     library_label: None,
                 },
             },

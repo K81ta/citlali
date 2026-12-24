@@ -56,18 +56,11 @@ fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputCo
         output_threads: config.output_threads.max(1),
     }
 }
-fn coverage_config(
-    config: &WorkflowOutputConfig,
-    products: Outputs,
-    catalog: &RunSemanticCatalog,
-) -> BismarkCoverageConfig {
+fn coverage_config(config: &WorkflowOutputConfig, products: Outputs) -> BismarkCoverageConfig {
     let mut coverage = BismarkCoverageConfig::cpg(
         products
             .contains(OutputKind::Coverage)
             .then(|| config.root.join("methylation.cov.gz")),
-        crate::methylation::aggregation::CoverageTarget::Sample(crate::input::SampleId::new(
-            catalog.sources()[0].sample_id,
-        )),
     );
     coverage.pat_root = products
         .contains(OutputKind::Pat)
@@ -177,21 +170,18 @@ impl<'a> DownstreamConsumers<'a> {
 
 fn make_consumers<'a>(
     reference: &'a CanonicalReference,
-    catalog: &RunSemanticCatalog,
+    catalog: &'a RunSemanticCatalog,
     config: &WorkflowOutputConfig,
     (options, products): (BamOptions, Outputs),
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
 ) -> Result<DownstreamConsumers<'a>, String> {
-    if catalog.sources().len() != 1 {
-        return Err("one run requires exactly one input source and library".to_owned());
-    }
     let requested = &config.outputs;
-    let source = &catalog.sources()[0];
+    let source = catalog.library();
     let saved = source.end_intervals;
     let apply = |flag: &str, requested: Option<crate::fragment_record::EndLengthArg>, saved| {
         requested.map_or(Ok(saved), |v| {
-            v.for_input(source.is_paired())
+            v.for_input(source.paired)
                 .map_err(|e| format!("{flag}: {e}"))
         })
     };
@@ -217,7 +207,7 @@ fn make_consumers<'a>(
         )
     };
     let meth = if meth {
-        let coverage = coverage_config(config, products, catalog);
+        let coverage = coverage_config(config, products);
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
@@ -235,7 +225,6 @@ fn make_consumers<'a>(
         let mut grouping_sort = config.bam_sort.clone();
         grouping_sort.temp_root = config.temp_root.join("molecule-sort");
         Some(MoleculeConsumer::new(
-            source,
             policy,
             grouping_sort,
             memory,
@@ -467,8 +456,8 @@ impl MappingReport {
         summary: MappingSummary,
         integrity: Option<[u8; 32]>,
     ) -> Self {
-        let source = &catalog.sources()[0];
-        let single_end = !source.is_paired();
+        let source = catalog.library();
+        let single_end = !source.paired;
         Self {
             single_end,
             citlali_version: catalog.producer_version().to_owned(),
@@ -492,9 +481,7 @@ impl MappingReport {
             max_mate_gap: (!single_end).then(|| catalog.max_mate_gap()),
             adapter_candidates: source.adapter_candidates.clone(),
             sample_library: SampleLibraryReport {
-                sample_id: source.sample_id,
                 sample_label: source.sample_label.clone(),
-                library_id: source.library_id,
                 library_label: source.library_label.clone(),
             },
         }
@@ -602,7 +589,7 @@ fn export_inner(
     let rekey = config
         .outputs
         .grouping_override
-        .filter(|&policy| policy != catalog.sources()[0].molecule_grouping);
+        .filter(|&policy| policy != catalog.library().molecule_grouping);
     parallel_export::blocks(
         &mut reader,
         &mut downstream,

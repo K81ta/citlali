@@ -325,7 +325,7 @@ impl PlacementDiagnostics {
         });
 
         let mut snapshot = PairSnapshot {
-            ordinal: record.global_ordinal,
+            ordinal: record.ordinal,
             mapped,
             split: false,
             template_end,
@@ -544,11 +544,7 @@ mod tests {
             },
         };
         let record = FragmentRecord {
-            fragment_id: serde_json::from_value(
-                serde_json::json!({"source_id": 1, "source_ordinal": 0}),
-            )
-            .unwrap(),
-            global_ordinal: 0,
+            ordinal: 0,
             qname: b"r".to_vec(),
             r1: read(),
             r2: Some(read()),

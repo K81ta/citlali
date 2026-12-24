@@ -177,7 +177,7 @@ pub struct RunArgs {
     #[arg(
         long = "rg",
         value_name = "ID",
-        help = "BAM read-group ID (default: citlali-source-1)"
+        help = "BAM read-group ID (default: citlali)"
     )]
     pub read_group: Option<String>,
     #[arg(long, value_name = "NAME", help = PLATFORM_HELP)]

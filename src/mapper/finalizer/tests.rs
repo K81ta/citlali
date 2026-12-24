@@ -5,7 +5,7 @@ use crate::fragment_record::{
     ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy,
     MoleculeKeyDerivability, SamePhysicalInvariant,
 };
-use crate::input::{InputReader, InputSource, ReadRole};
+use crate::input::{FastqInput, InputReader, ReadRole};
 use crate::mapper::placement::{Mapper, SegmentPlacement};
 use crate::reference::prepare_reference;
 use crate::search::SearchIndex;
@@ -53,9 +53,9 @@ fn fixture(
     let source = if let Some(r2_sequence) = r2_sequence {
         let r2 = temp.path().join("r2.fq");
         std::fs::write(&r2, fastq(b"frag/2", r2_sequence)).unwrap();
-        InputSource::paired(1, r1, r2)
+        FastqInput::paired(r1, r2)
     } else {
-        InputSource::single(1, r1)
+        FastqInput::single(r1)
     };
     prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();

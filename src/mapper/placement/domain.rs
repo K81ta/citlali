@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn increasing_actual_discovery_budget_nests_spans_and_physical_relations() {
         use crate::fragment::{AdapterProfile, FragmentInterpreter};
-        use crate::input::{InputReader, InputSource};
+        use crate::input::{FastqInput, InputReader};
         use crate::search::SearchSpace;
         let temp = tempfile::tempdir().unwrap();
         let fasta = temp.path().join("reference.fa");
@@ -343,7 +343,7 @@ mod tests {
         let r2 = temp.path().join("r2.fq");
         std::fs::write(&r1, b"@pair/1\nACGTCCCC\n+\nIIIIIIII\n").unwrap();
         std::fs::write(&r2, b"@pair/2\nGGGGGGGG\n+\nIIIIIIII\n").unwrap();
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())

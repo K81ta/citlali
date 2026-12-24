@@ -7,10 +7,10 @@ use crate::fragment::adapters::MateAdapter;
 use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
 use crate::fragment_record::AnalysisMode;
 use crate::fragment_record::{
-    AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, MoleculeGroupingPolicy,
-    RunSemanticCatalog, SourceCatalogEntry,
+    AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, LibraryMetadata,
+    MoleculeGroupingPolicy, RunSemanticCatalog,
 };
-use crate::input::{FastqInput, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
+use crate::input::{FastqInput, ReadRole};
 use crate::mapper::policy::ProductionMappingPolicy;
 use crate::mapper::production::runtime_config;
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
@@ -261,17 +261,13 @@ pub(super) fn open_mapping(
 pub(super) fn make_catalog(
     mode: AnalysisMode,
     reference: &CanonicalReference,
-    source: &crate::input::IdentifiedInputSource,
-    read_group: Option<String>,
-    end_intervals: FragmentEndIntervals,
+    mut entry: LibraryMetadata,
     molecule_grouping: MoleculeGroupingPolicy,
     adapters: AdapterCandidateSource<'_>,
 ) -> Result<RunSemanticCatalog, String> {
-    let mut entry = SourceCatalogEntry::from_identified_source(source, end_intervals);
-    entry.read_group = read_group;
     entry.molecule_grouping = molecule_grouping;
     for role in ReadRole::ALL {
-        if role == ReadRole::R2 && !source.input_source().has_r2() {
+        if role == ReadRole::R2 && !entry.paired {
             continue;
         }
         adapters.for_each_candidate(role, |name, sequence| {
@@ -282,7 +278,7 @@ pub(super) fn make_catalog(
             });
         });
     }
-    RunSemanticCatalog::new(reference.reference_id(), mode, vec![entry]).map_err(|e| e.to_string())
+    RunSemanticCatalog::new(reference.reference_id(), mode, entry).map_err(|e| e.to_string())
 }
 
 pub(super) fn fragment_interpreter(
@@ -330,20 +326,16 @@ fn execute_run_inner(
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::set_contigs(&reference);
     let end_intervals = request.end_intervals;
-    let mut assignment = SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1));
-    if let Some(sample) = request.sample {
-        assignment = assignment.with_sample_label(sample);
-    }
-    if let Some(library) = request.library {
-        assignment = assignment.with_library_label(library);
-    }
-    let source = request.input.source(1).with_sample_library(assignment);
+    let source = request.input;
     let catalog = make_catalog(
         request.mode,
         &reference,
-        &source,
-        request.read_group,
-        end_intervals,
+        LibraryMetadata {
+            read_group: request.read_group,
+            sample_label: request.sample,
+            library_label: request.library,
+            ..LibraryMetadata::new(source.is_paired(), end_intervals)
+        },
         request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
         adapters,
     )?

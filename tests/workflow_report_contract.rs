@@ -7,9 +7,8 @@ mod fragment_record;
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::AnalysisMode;
 use citlali::fragment_record::{
-    ChemistryComparison, FragmentEndIntervals, RunSemanticCatalog, SourceCatalogEntry,
+    ChemistryComparison, FragmentEndIntervals, LibraryMetadata, RunSemanticCatalog,
 };
-use citlali::input::{InputSource, LibraryId, SampleId, SampleLibraryAssignment};
 use citlali::reference::CanonicalReference;
 use citlali::runtime::memory::MemoryBudget;
 use sha2::{Digest, Sha256};
@@ -24,16 +23,12 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     citlali::reference::prepare_reference(&fasta, &reference_path).unwrap();
     let reference = CanonicalReference::open(&reference_path).unwrap();
     let artifact = dir.path().join("mapping.citlali-fragments");
-    let source = InputSource::single(1, "unavailable.fq").with_sample_library(
-        SampleLibraryAssignment::new(SampleId::new(4), LibraryId::new(6))
-            .with_sample_label("<b>sample&</b>")
-            .with_library_label("library<6>"),
-    );
-    let mut entry =
-        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
+    let mut entry = LibraryMetadata::new(false, FragmentEndIntervals::default());
+    entry.sample_label = Some("<b>sample&</b>".to_owned());
+    entry.library_label = Some("library<6>".to_owned());
     entry.read_group = Some("archive-read-group".to_owned());
     let catalog =
-        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Dna, vec![entry]).unwrap();
+        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Dna, entry).unwrap();
     let mut catalog_json: serde_json::Value =
         serde_json::from_slice(&catalog.encode_json().unwrap()).unwrap();
     catalog_json["producer_version"] = serde_json::json!("0.1.0-test-producer");
@@ -91,9 +86,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     assert_eq!(
         mapping["sample_library"],
         serde_json::json!({
-            "sample_id": 4,
             "sample_label": "<b>sample&</b>",
-            "library_id": 6,
             "library_label": "library<6>"
         })
     );

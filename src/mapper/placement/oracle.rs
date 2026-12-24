@@ -598,7 +598,7 @@ fn write_fastq(path: &std::path::Path, sequence: &[u8], quality: &[u8]) {
 #[test]
 fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
     use crate::mapper::align::MethConversion;
 
     let temp = tempfile::tempdir().unwrap();
@@ -676,9 +676,9 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
             write_fastq(&paths[1], r2, &vec![b'I'; r2.len()]);
         }
         let source = if r2.is_some() {
-            InputSource::paired(1, paths[0].clone(), paths[1].clone())
+            FastqInput::paired(paths[0].clone(), paths[1].clone())
         } else {
-            InputSource::single(1, paths[0].clone())
+            FastqInput::single(paths[0].clone())
         };
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
@@ -811,7 +811,7 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
 #[test]
 fn separated_overlapping_spans_require_a_source_change() {
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
 
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("reference.fa");
@@ -823,7 +823,7 @@ fn separated_overlapping_spans_require_a_source_change() {
     let r2 = temp.path().join("r2.fq");
     write_fastq(&r1, b"AACC", b"IIII");
     write_fastq(&r2, b"TT", b"II");
-    let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+    let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
     let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -884,7 +884,7 @@ fn separated_overlapping_spans_require_a_source_change() {
 #[test]
 fn compatible_mates_extend_the_same_source() {
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
 
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("reference.fa");
@@ -896,7 +896,7 @@ fn compatible_mates_extend_the_same_source() {
     let r2 = temp.path().join("r2.fq");
     write_fastq(&r1, b"AA", b"II");
     write_fastq(&r2, b"TT", b"II");
-    let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+    let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
     let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -955,7 +955,7 @@ fn compatible_mates_extend_the_same_source() {
 #[test]
 fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
     use crate::mapper::policy::ProductionMappingPolicy;
 
     let left = "CAACTCGTTACCTGCTTAATTGCCAATCTGCTAACGGTGG";
@@ -982,7 +982,7 @@ fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
         b"AATTTTCTCCAGCTATGTGAAATAAGCTCATAACACGTAG",
         &[b'I'; 40],
     );
-    let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+    let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
     let interpretation = FragmentInterpreter::new(AdapterProfile::none())

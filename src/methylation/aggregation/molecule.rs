@@ -210,7 +210,6 @@ pub struct MethylationDetails {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct MethylationSettings {
-    pub coverage_target: super::CoverageTarget,
     pub ignore: EndLengths,
     pub ignore_3p: EndLengths,
     /// Where `ignore_3p` starts. The saved trim keeps its own choice.
@@ -450,8 +449,6 @@ enum SiteDetails {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Tile {
-    sample: u64,
-    library: u64,
     contig: u64,
     start: u64,
 }
@@ -468,7 +465,6 @@ struct Site {
 impl Tile {
     fn key(self, site: Site) -> MethylationSiteKey {
         MethylationSiteKey {
-            sample_id: crate::input::SampleId::new(self.sample),
             contig_id: self.contig,
             reference_coordinate: self.start + u64::from(site.offset),
             genomic_orientation: site.orientation,
@@ -685,7 +681,6 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
             SiteRow::Calls(batch) => (batch.tile, None),
             SiteRow::Partial(row, ordinal) => (row.tile, Some((row.site, row.partial, *ordinal))),
         };
-        out.extend(&tile.sample.to_be_bytes())?;
         out.extend(&tile.contig.to_be_bytes())?;
         out.extend(&tile.start.to_be_bytes())?;
         let Some((site, partial, group_ordinal)) = evidence else {
@@ -694,8 +689,6 @@ impl SortRecordCodec<SiteRow> for EvidenceCodec {
         out.push(1)?;
         out.extend(&site.offset.to_be_bytes())?;
         out.extend(&[site.orientation as u8, site.context as u8])?;
-        // Partial copies can collide within a library, never across libraries.
-        out.extend(&tile.library.to_be_bytes())?;
         let (side, distance, reverse) = partial.collision_position();
         out.extend(&[side as u8, u8::from(reverse)])?;
         out.extend(&distance.to_be_bytes())?;
@@ -799,7 +792,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
             builder: EvidenceBuilder {
                 reference,
                 settings: MethylationSettings {
-                    coverage_target: coverage.target,
                     ignore: ends.ignore,
                     ignore_3p: ends.ignore_3p,
                     end_3p: ignore_end_3p,
@@ -870,8 +862,6 @@ impl EvidenceBuilder<'_> {
     pub(crate) fn prepare(
         &mut self,
         record: &FragmentRecord,
-        sample: u64,
-        library: u64,
         partial_end: Option<ReadRole>,
     ) -> Result<MolecularEvidence, String> {
         self.metrics.fragments += 1;
@@ -887,11 +877,7 @@ impl EvidenceBuilder<'_> {
         let opposite = partial_end
             .filter(|_| record.physical.fragment_length.is_none())
             .and_then(|_| record.separated_length_lower_bound(common));
-        let super::CoverageTarget::Sample(report_sample) = self.settings.coverage_target;
-        let mut mbias = self
-            .mbias
-            .as_mut()
-            .filter(|_| report_sample == crate::input::SampleId::new(sample));
+        let mut mbias = self.mbias.as_mut();
         let mut partial_rows = Vec::new();
         let mut weights = Vec::new();
         let mut supporters = BTreeMap::<_, SupportCandidates>::new();
@@ -1051,8 +1037,6 @@ impl EvidenceBuilder<'_> {
             };
 
             let tile = Tile {
-                sample,
-                library,
                 contig: contig_id,
                 start: reference_coordinate / TILE_SIZE * TILE_SIZE,
             };
@@ -1101,7 +1085,7 @@ impl EvidenceBuilder<'_> {
             }
         }
         #[cfg(feature = "diagnostics")]
-        acceptance.finish(record.global_ordinal, partial_end.is_some());
+        acceptance.finish(record.ordinal, partial_end.is_some());
         if !confidence_eligible && partial_end.is_none() {
             self.metrics.confidence_rejected_fragments += 1;
             if record.component_confidence.len() > 1 {
@@ -1189,12 +1173,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
             let bin = evidence
                 .length_bin
                 .ok_or("missing complete fragment-length category")?;
-            let super::CoverageTarget::Sample(sample) = self.coverage.target;
             let mut counts = [0, 0];
             for batch in &evidence.tiles {
-                if crate::input::SampleId::new(batch.tile.sample) != sample {
-                    continue;
-                }
                 for (site, call) in &batch.calls {
                     if site.context == CytosineContext::Cg {
                         match call {
@@ -1220,7 +1200,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             }
             SiteDetails::Contributors(rows) => {
                 if let Some(report) = &mut self.builder.mbias {
-                    observe_complete_support(report, self.coverage.target, &evidence.tiles, rows)?;
+                    observe_complete_support(report, &evidence.tiles, rows)?;
                 }
             }
         }
@@ -1274,12 +1254,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
         )
         .map_err(|error| error.to_string())?;
         let mut reducer = Reducer::new(writer, contig_calls);
-        let super::CoverageTarget::Sample(sample) = coverage.target;
-        reducer.length_cpg = self.length_cpg.take().map(|report| (sample, report));
-        reducer.mbias = self.builder.mbias.take().map(|report| {
-            let super::CoverageTarget::Sample(sample) = coverage.target;
-            (sample, report)
-        });
+        reducer.length_cpg = self.length_cpg.take();
+        reducer.mbias = self.builder.mbias.take();
         // Partial copies losing opposite ends can still describe the same
         // molecular base. Keep one concordant call, never pool their qualities.
         let mut pending = None::<(EvidenceRow, u64)>;
@@ -1373,7 +1349,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let length_cpg = reducer.length_cpg.take();
         let (writer, calls, no_calls, context_calls, site_depth_histogram) = reducer.into_parts();
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
-        if let Some((_, report)) = length_cpg {
+        if let Some(report) = length_cpg {
             let path = coverage
                 .fragment_length_methylation_path
                 .as_deref()
@@ -1405,14 +1381,13 @@ impl<'a> MolecularMethylationConsumer<'a> {
         metrics.details.context_calls = context_calls;
         metrics.details.site_depth_histogram = site_depth_histogram;
         metrics.pat = self.pat.map(|pat| pat.finish(output_threads)).transpose()?;
-        metrics.mbias = mbias.map(|(_, report)| report.into_data());
+        metrics.mbias = mbias.map(MbiasAccumulator::into_data);
         Ok(metrics)
     }
 }
 
 fn observe_complete_support(
     report: &mut MbiasAccumulator,
-    target: super::CoverageTarget,
     tiles: &[TileCalls],
     rows: Vec<RawObservationKey>,
 ) -> Result<(), String> {
@@ -1421,7 +1396,7 @@ fn observe_complete_support(
         for &(site, call) in &batch.calls {
             if let Some(direction) = call.support_direction(site) {
                 let raw = rows.next().expect("called site has a saved supporter");
-                observe_final_support(report, target, batch.tile, site, raw, direction)?;
+                observe_final_support(report, site, raw, direction)?;
             }
         }
     }
@@ -1431,16 +1406,10 @@ fn observe_complete_support(
 
 fn observe_final_support(
     report: &mut MbiasAccumulator,
-    target: super::CoverageTarget,
-    tile: Tile,
     site: Site,
     raw: RawObservationKey,
     direction: EvidenceDirection,
 ) -> Result<(), String> {
-    let super::CoverageTarget::Sample(sample) = target;
-    if sample != crate::input::SampleId::new(tile.sample) {
-        return Ok(());
-    }
     let chemistry = match site.orientation {
         GenomicOrientation::Forward => Conversion::C2T,
         GenomicOrientation::Reverse => Conversion::G2A,
@@ -1515,8 +1484,8 @@ struct Reducer<'a, 'stats> {
     attribution: crate::diagnostics::Attribution,
     signed_weight: i128,
     support: SupportCandidates,
-    mbias: Option<(crate::input::SampleId, MbiasAccumulator)>,
-    length_cpg: Option<(crate::input::SampleId, Box<LengthCpg>)>,
+    mbias: Option<MbiasAccumulator>,
+    length_cpg: Option<Box<LengthCpg>>,
     calls: u64,
     no_calls: u64,
     context_calls: ContextBreakdown,
@@ -1548,8 +1517,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
         }
     }
 
-    fn select_tile(&mut self, mut tile: Tile) -> Result<(), String> {
-        tile.library = 0;
+    fn select_tile(&mut self, tile: Tile) -> Result<(), String> {
         if self.tile != Some(tile) {
             self.finish()?;
             self.tile = Some(tile);
@@ -1611,10 +1579,8 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             std::mem::take(&mut self.attribution),
         );
         self.counts.add(site, call);
-        if let Some((sample, report)) = &mut self.length_cpg
+        if let Some(report) = &mut self.length_cpg
             && site.context == CytosineContext::Cg
-            && crate::input::SampleId::new(self.tile.expect("the molecule has a tile").sample)
-                == *sample
         {
             match call {
                 MolecularState::Methylated => report.record_partial(true),
@@ -1623,18 +1589,11 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             }
         }
         let candidates = std::mem::take(&mut self.support);
-        if let Some((sample, report)) = &mut self.mbias
+        if let Some(report) = &mut self.mbias
             && let Some(direction) = call.support_direction(site)
             && let Some(raw) = candidates.select(direction)
         {
-            observe_final_support(
-                report,
-                super::CoverageTarget::Sample(*sample),
-                self.tile.expect("the molecule has a tile"),
-                site,
-                raw,
-                direction,
-            )?;
+            observe_final_support(report, site, raw, direction)?;
         }
         Ok(())
     }
@@ -1750,8 +1709,6 @@ mod tests {
     #[test]
     fn complete_call_uses_the_best_agreeing_cycle_not_the_strongest_opponent() {
         let tile = Tile {
-            sample: 0,
-            library: 0,
             contig: 0,
             start: 0,
         };
@@ -1798,7 +1755,6 @@ mod tests {
 
     #[test]
     fn encoded_support_follows_called_sites_across_tiles() {
-        use crate::input::SampleId;
         use CytosineContext::{Cg, Chg, Chh, Unresolved};
         use EvidenceDirection::{Methylated as M, Unmethylated as U};
         use GenomicOrientation::{Forward, Reverse};
@@ -1814,12 +1770,7 @@ mod tests {
             (0, 1, Forward, Cg, M, R1, 3, 40),
             (0, 2, Reverse, Chg, U, R2, 1, 2),
         ] {
-            let tile = Tile {
-                sample: 4,
-                library: 7,
-                contig: 1,
-                start,
-            };
+            let tile = Tile { contig: 1, start };
             let site = Site {
                 offset,
                 orientation,
@@ -1849,19 +1800,10 @@ mod tests {
             panic!("missing supporters")
         };
         assert_eq!(rows.len(), 2);
-        let target = |id| super::super::CoverageTarget::Sample(SampleId::new(id));
-        observe_complete_support(&mut report, target(5), &evidence.tiles, rows.clone()).unwrap();
-        assert!(report.data.final_support.is_empty());
-        observe_complete_support(&mut report, target(4), &evidence.tiles, rows.clone()).unwrap();
-        // A representative from another library contributes independently.
-        let mut second_library = evidence.tiles;
-        for batch in &mut second_library {
-            batch.tile.library += 1;
-        }
-        observe_complete_support(&mut report, target(4), &second_library, rows).unwrap();
+        observe_complete_support(&mut report, &evidence.tiles, rows).unwrap();
         assert_eq!(report.data.final_support.len(), 2);
-        assert_eq!(report.data.final_support[&4].r1[0].c2t_m, 2);
-        assert_eq!(report.data.final_support[&70_001].r2[2].g2a_u, 2);
+        assert_eq!(report.data.final_support[&4].r1[0].c2t_m, 1);
+        assert_eq!(report.data.final_support[&70_001].r2[2].g2a_u, 1);
     }
 
     #[test]
@@ -1905,8 +1847,6 @@ mod tests {
     fn evidence_codec_decodes_two_raw_observations() {
         let row = EvidenceRow {
             tile: Tile {
-                sample: 1,
-                library: 2,
                 contig: 3,
                 start: 0,
             },
@@ -1944,7 +1884,6 @@ mod tests {
 
     #[test]
     fn molecule_site_counts_once_and_requires_likelihood_odds() {
-        use crate::input::SampleId;
         use std::io::Read;
         let temp = tempfile::tempdir().unwrap();
         let fasta = temp.path().join("ref.fa");
@@ -1956,10 +1895,7 @@ mod tests {
         crate::reference::prepare_reference(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
         let path = temp.path().join("calls.gz");
-        let config = BismarkCoverageConfig::cpg(
-            Some(path.clone()),
-            super::super::CoverageTarget::Sample(SampleId::new(1)),
-        );
+        let config = BismarkCoverageConfig::cpg(Some(path.clone()));
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let writer = CoverageWriter::create(&reference, &config, 1, &memory, 0).unwrap();
         let mut per_contig = [ContextBreakdown::default()];
@@ -1967,8 +1903,6 @@ mod tests {
         // Two molecules independently contribute a completed call at the
         // same coordinate as the raw evidence below.
         let tile = Tile {
-            sample: 1,
-            library: 1,
             contig: 0,
             start: 0,
         };
@@ -1998,7 +1932,7 @@ mod tests {
             .push_calls(TileCalls {
                 #[cfg(feature = "diagnostics")]
                 group: 0,
-                tile: Tile { library: 2, ..tile },
+                tile,
                 calls: vec![(site, MolecularState::Unmethylated)],
             })
             .unwrap();
@@ -2065,8 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_site_collisions_distinguish_library_and_physical_geometry() {
-        use crate::input::SampleId;
+    fn partial_site_collisions_distinguish_physical_geometry() {
         use std::io::Read;
 
         let temp = tempfile::tempdir().unwrap();
@@ -2082,10 +2015,7 @@ mod tests {
             merge_fan_in: 2,
         };
         let path = temp.path().join("calls.gz");
-        let mut coverage = BismarkCoverageConfig::cpg(
-            Some(path.clone()),
-            super::super::CoverageTarget::Sample(SampleId::new(1)),
-        );
+        let mut coverage = BismarkCoverageConfig::cpg(Some(path.clone()));
         let length_report = temp.path().join("length.tsv");
         coverage.fragment_length_methylation_path = Some(length_report.clone());
         let spill_tracker = SpillDiskTracker::new();
@@ -2112,35 +2042,31 @@ mod tests {
             PartialSite::from_separated_opposite(first(offset), false, length).unwrap()
         };
         let cases = [
-            (1, measured(30, 12, false), EvidenceDirection::Methylated),
-            (1, measured(30, 12, false), EvidenceDirection::Unmethylated),
-            (2, measured(30, 12, false), EvidenceDirection::Methylated),
-            (1, measured(31, 12, false), EvidenceDirection::Methylated),
-            (1, measured(30, 13, false), EvidenceDirection::Methylated),
-            (1, measured(30, 12, true), EvidenceDirection::Methylated),
+            (measured(30, 12, false), EvidenceDirection::Methylated),
+            (measured(30, 12, false), EvidenceDirection::Unmethylated),
+            (measured(31, 12, false), EvidenceDirection::Methylated),
+            (measured(30, 13, false), EvidenceDirection::Methylated),
+            (measured(30, 12, true), EvidenceDirection::Methylated),
             // Existing support blocks only compatible copies.
             (
-                1,
                 PartialSite::Separated {
                     raw: first(10),
                     reverse: false,
                 },
                 EvidenceDirection::Unmethylated,
             ),
-            (1, opposite(10, 50), EvidenceDirection::Methylated),
-            (1, opposite(12, 31), EvidenceDirection::Unmethylated),
+            (opposite(10, 50), EvidenceDirection::Methylated),
+            (opposite(12, 31), EvidenceDirection::Unmethylated),
             // These two endpoint groups cannot be any of the shorter fragments.
-            (1, opposite(12, 32), EvidenceDirection::Methylated),
-            (1, opposite(12, 33), EvidenceDirection::Unmethylated),
+            (opposite(12, 32), EvidenceDirection::Methylated),
+            (opposite(12, 33), EvidenceDirection::Unmethylated),
         ];
-        for (ordinal, (library, site, direction)) in cases.into_iter().enumerate() {
+        for (ordinal, (site, direction)) in cases.into_iter().enumerate() {
             consumer
                 .push_group(
                     MolecularEvidence {
                         details: SiteDetails::Partial(vec![EvidenceRow {
                             tile: Tile {
-                                sample: 1,
-                                library,
                                 contig: 0,
                                 start: 0,
                             },
@@ -2167,15 +2093,15 @@ mod tests {
         }
         assert!(!consumer.finishes_in_memory());
         let metrics = consumer.finish().unwrap();
-        assert_eq!(metrics.molecule_site_calls, 7);
+        assert_eq!(metrics.molecule_site_calls, 6);
         let text = std::fs::read_to_string(length_report).unwrap();
         assert!(text.contains("<100\t0\t0\t0\t.\n"));
         assert!(text.contains("unknown_length\t0\t0\t0\t.\n"));
-        assert!(text.contains("partial_call\t.\t5\t2\t0.714286\n"));
+        assert!(text.contains("partial_call\t.\t4\t2\t0.666667\n"));
         let mut decoded = String::new();
         flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
             .read_to_string(&mut decoded)
             .unwrap();
-        assert_eq!(decoded, "chr1\t1\t1\t71.428571\t5\t2\n");
+        assert_eq!(decoded, "chr1\t1\t1\t66.666667\t4\t2\n");
     }
 }

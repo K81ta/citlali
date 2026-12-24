@@ -14,7 +14,6 @@ use serde::{Deserialize, Deserializer};
 
 use super::*;
 use crate::fragment_record::*;
-use crate::runtime::memory::btree_bytes;
 
 trait Heap {
     fn heap(&self) -> usize;
@@ -170,7 +169,7 @@ layout!(ComponentPieceLayout { reference_range: std::ops::Range<u64>,
 layout!(ComponentAssignmentLayout { chemistry: ChemistryComparison,
     pieces: Seq<ComponentPieceLayout, ComponentAssignmentPiece> } => pieces);
 layout!(ComponentConfidenceLayout { assignment: ComponentAssignmentLayout, evidence: ComponentMapqEvidence } => assignment);
-layout!(RecordLayout { fragment_id: FragmentId, global_ordinal: u64, qname: Seq<u8>, r1: ReadLayout,
+layout!(RecordLayout { ordinal: u64, qname: Seq<u8>, r1: ReadLayout,
     r2: Option<ReadLayout>, annotations: Seq<ObservationAnnotation>, physical: PhysicalFragmentFacts, state: MappingState,
     equal_best_distinct_identity: bool, search: SearchDiagnostics, representative: Option<RepresentativeLayout>, all_best: Option<CommonLayout>,
     mapq_evidence: Option<MapqEvidence>, component_confidence: Seq<ComponentConfidenceLayout, ComponentConfidence> }
@@ -242,16 +241,13 @@ layout!(AdapterLayout { role: EvidenceRole, name: Text, sequence: Text } => name
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct CatalogEntryLayout {
-    source_id: u64,
-    sample_id: u64,
-    library_id: u64,
     #[serde(default)]
     read_group: Option<Text>,
     #[serde(default)]
     sample_label: Option<Text>,
     #[serde(default)]
     library_label: Option<Text>,
-    roles: Seq<EvidenceRole>,
+    paired: bool,
     molecule_grouping: super::super::MoleculeGroupingPolicy,
     end_intervals: FragmentEndIntervals,
     adapter_candidates: Seq<AdapterLayout, AdapterCandidateSummary>,
@@ -262,7 +258,6 @@ impl Heap for CatalogEntryLayout {
             self.read_group.heap(),
             self.sample_label.heap(),
             self.library_label.heap(),
-            self.roles.heap(),
             self.adapter_candidates.heap(),
         ]
         .into_iter()
@@ -270,8 +265,8 @@ impl Heap for CatalogEntryLayout {
     }
 }
 layout!(CatalogLayout { reference_identity: Text, producer_version: Text,
-    analysis_mode: AnalysisMode, sources: Seq<CatalogEntryLayout, SourceCatalogEntry> }
-    => reference_identity, producer_version, sources);
+    analysis_mode: AnalysisMode, library: CatalogEntryLayout }
+    => reference_identity, producer_version, library);
 
 layout!(ContigLayout { internal_id: u64, name: Text, length: u64, m5: [u8; 16] } => name);
 #[derive(Deserialize)]
@@ -292,16 +287,13 @@ pub(super) fn header(bytes: &[u8]) -> Result<usize> {
         ))
     })?;
     // Wire JSON Vec, JSON parser scratch and canonical catalog serialization
-    // can coexist with both the decoded catalog and its validation tree.
+    // can coexist with the decoded catalog.
     let buffers = header
         .catalog_json
         .len()
         .checked_mul(6)
         .ok_or("catalog allocation overflow")?;
-    let catalog = add(
-        catalog.heap(),
-        btree_bytes::<u64, u64>(catalog.sources.count),
-    );
+    let catalog = catalog.heap();
     [
         buffers,
         catalog,
@@ -317,8 +309,5 @@ pub(super) fn header(bytes: &[u8]) -> Result<usize> {
 
 pub(super) fn catalog(bytes: &[u8]) -> Result<usize> {
     let catalog: CatalogLayout = serde_json::from_slice(bytes).map_err(err)?;
-    Ok(add(
-        catalog.heap(),
-        btree_bytes::<u64, u64>(catalog.sources.count),
-    ))
+    Ok(catalog.heap())
 }

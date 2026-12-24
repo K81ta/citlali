@@ -1,7 +1,7 @@
 //! Borrowed raw observations and the currently selected fragment interpretation.
 
 use super::{FragmentExtent, FragmentInterpretation};
-use crate::input::{FragmentId, FragmentView, ReadRole, ReadView};
+use crate::input::{FragmentView, ReadRole, ReadView};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ObservedBlock {
@@ -37,12 +37,8 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         self.raw
     }
 
-    pub(crate) fn fragment_id(self) -> FragmentId {
-        self.raw.id()
-    }
-
-    pub(crate) fn global_ordinal(self) -> u64 {
-        self.raw.global_ordinal()
+    pub(crate) fn ordinal(self) -> u64 {
+        self.raw.ordinal()
     }
 
     pub(crate) fn read(self, role: ReadRole) -> Option<ReadView<'a>> {
@@ -187,7 +183,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
 mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
     use std::fs;
 
     #[test]
@@ -197,7 +193,7 @@ mod tests {
         let r2 = dir.path().join("r2.fq");
         fs::write(&r1, b"@frag/1\nAACCGGTT\n+\nIIIIIIII\n").unwrap();
         fs::write(&r2, b"@frag/2\nTTGGCCAA\n+\nIIIIIIII\n").unwrap();
-        let batch = InputReader::new(vec![InputSource::paired(7, &r1, &r2)], 4096)
+        let batch = InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096)
             .unwrap()
             .next_batch()
             .unwrap()
@@ -207,8 +203,7 @@ mod tests {
             .interpret(raw)
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.fragment_id(), raw.id());
-        assert_eq!(evidence.global_ordinal(), raw.global_ordinal());
+        assert_eq!(evidence.ordinal(), raw.ordinal());
         assert_eq!(evidence.extent(), FragmentExtent::OPEN);
         for role in ReadRole::ALL {
             let observed = evidence.read(role).unwrap();

@@ -2,7 +2,7 @@
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::*;
 use citlali::fragment_record::{AnalysisMode, GenomicOrientation, SegmentTransitionKind};
-use citlali::input::{InputSource, LibraryId, ReadRole, SampleId, SampleLibraryAssignment};
+use citlali::input::ReadRole;
 use citlali::reference::CanonicalReference;
 use citlali::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
 use citlali::runtime::memory::MemoryBudget;
@@ -27,14 +27,10 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
     let reference_path = temp.path().join("reference");
     citlali::reference::prepare_reference(&fasta, &reference_path).unwrap();
     let reference = CanonicalReference::open(&reference_path).unwrap();
-    let source = InputSource::single(1, temp.path().join("unused.fq")).with_sample_library(
-        SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-    );
-    let mut entry =
-        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
+    let mut entry = LibraryMetadata::new(false, FragmentEndIntervals::default());
     entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
     let catalog =
-        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry]).unwrap();
+        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
     let memory = MemoryBudget::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
@@ -193,30 +189,17 @@ fn export_fixture_with_override(
     citlali::reference::prepare_reference(&fasta, &root).unwrap();
     let reference = CanonicalReference::open(&root).unwrap();
     let first = &records[0];
-    let source = if first.r2.is_some() {
-        InputSource::paired(1, temp.path().join("r1.fq"), temp.path().join("r2.fq"))
-    } else {
-        InputSource::single(1, temp.path().join("r1.fq"))
-    }
-    .with_sample_library(SampleLibraryAssignment::new(
-        SampleId::new(1),
-        LibraryId::new(1),
-    ));
-    let mut entry =
-        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
+    let mut entry = LibraryMetadata::new(first.r2.is_some(), FragmentEndIntervals::default());
     entry.molecule_grouping = grouping;
     let catalog =
-        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry]).unwrap();
+        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
     let memory = MemoryBudget::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, record) in records.iter().enumerate() {
         let mut record = record.clone();
-        record.global_ordinal = ordinal as u64;
-        record.fragment_id =
-            serde_json::from_value(serde_json::json!({"source_id": 1, "source_ordinal": ordinal}))
-                .unwrap();
+        record.ordinal = ordinal as u64;
         writer.push(&record).unwrap();
     }
     writer.complete().unwrap();
@@ -425,11 +408,6 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
     let root = temp.path().join("ref");
     citlali::reference::prepare_reference(&fasta, &root).unwrap();
     let reference = CanonicalReference::open(&root).unwrap();
-    let source = InputSource::paired(1, temp.path().join("r1.fq"), temp.path().join("r2.fq"))
-        .with_sample_library(SampleLibraryAssignment::new(
-            SampleId::new(1),
-            LibraryId::new(1),
-        ));
     let records: Vec<_> = [ChemistryComparison::C2T, ChemistryComparison::G2A]
         .into_iter()
         .enumerate()
@@ -472,12 +450,10 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         ),
         ("none", MoleculeGroupingPolicy::None, 2 << 20, 16_384),
     ] {
-        let mut entry =
-            SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
+        let mut entry = LibraryMetadata::new(true, FragmentEndIntervals::default());
         entry.molecule_grouping = grouping;
         let catalog =
-            RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry])
-                .unwrap();
+            RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
         let artifact = temp.path().join(format!("{label}.citlali-fragments"));
         let memory = MemoryBudget::new(memory_bytes).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
@@ -631,17 +607,11 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
     let root = temp.path().join("ref");
     citlali::reference::prepare_reference(&fasta, &root).unwrap();
     let reference = CanonicalReference::open(&root).unwrap();
-    let source = InputSource::paired(1, temp.path().join("r1.fq"), temp.path().join("r2.fq"))
-        .with_sample_library(SampleLibraryAssignment::new(
-            SampleId::new(1),
-            LibraryId::new(1),
-        ));
     for (name, mode, chemistry) in [
         ("dna", AnalysisMode::Dna, ChemistryComparison::Dna),
         ("meth", AnalysisMode::Meth, ChemistryComparison::C2T),
     ] {
-        let mut entry =
-            SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
+        let mut entry = LibraryMetadata::new(true, FragmentEndIntervals::default());
         entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
         entry.end_intervals = FragmentEndIntervals {
             trim: EndLengths([1; 2]),
@@ -650,7 +620,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
             ignore_3p: EndLengths([1; 2]),
             end_3p: citlali::fragment_record::End3p::Fragment,
         };
-        let catalog = RunSemanticCatalog::new(reference.reference_id(), mode, vec![entry]).unwrap();
+        let catalog = RunSemanticCatalog::new(reference.reference_id(), mode, entry).unwrap();
         let artifact = temp.path().join(format!("{name}.citlali-fragments"));
         let memory = MemoryBudget::new(16 << 20).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
@@ -1023,24 +993,17 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
     citlali::reference::prepare_reference(&fasta, &root).unwrap();
     let reference = CanonicalReference::open(&root).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
-    let source = InputSource::paired(1, "unused-r1.fq", "unused-r2.fq").with_sample_library(
-        SampleLibraryAssignment::new(SampleId::new(1), LibraryId::new(1)),
-    );
-    let mut entry =
-        SourceCatalogEntry::from_identified_source(&source, FragmentEndIntervals::default());
+    let mut entry = LibraryMetadata::new(true, FragmentEndIntervals::default());
     entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
     let catalog =
-        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, vec![entry]).unwrap();
+        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let memory = MemoryBudget::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, contig) in [(0, 0), (1, 0), (2, 1), (3, 2)] {
         // Use the ordinary 12-base overlap fixture, with contiguous archived ordinals.
         let mut record = overlapping_record(ordinal + 2);
-        record.global_ordinal = ordinal;
-        record.fragment_id =
-            serde_json::from_value(serde_json::json!({"source_id": 1, "source_ordinal": ordinal}))
-                .unwrap();
+        record.ordinal = ordinal;
         record.representative.as_mut().unwrap().segments[0].contig_id = contig;
         for raw in &mut record.all_best.as_mut().unwrap().raw_reference {
             raw.contig_id = Some(contig);

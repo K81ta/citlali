@@ -345,7 +345,7 @@ pub(crate) fn is_cpg(
 mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
     use GenomicOrientation::{Forward, Reverse};
     use MethConversion::{C2T, G2A};
 
@@ -395,8 +395,8 @@ mod tests {
             })
             .collect();
         let source = match paths.as_slice() {
-            [r1] => InputSource::single(1, r1),
-            [r1, r2] => InputSource::paired(1, r1, r2),
+            [r1] => FastqInput::single(r1),
+            [r1, r2] => FastqInput::paired(r1, r2),
             _ => unreachable!(),
         };
         let batch = InputReader::new(vec![source], 4096)

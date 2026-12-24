@@ -35,7 +35,7 @@ def calls_by_source(run):
         trace = (json.loads(line) for line in lines)
         fragment, previous_trace, previous_call = None, -1, -1
         for row in rows(run / 'molecule_cpg_calls.tsv.gz'):
-            ordinal = int(row['global_ordinal'])
+            ordinal = int(row['ordinal'])
             if ordinal < 0 or ordinal < previous_call:
                 raise ValueError('CpG calls are not in global ordinal order')
             previous_call = ordinal

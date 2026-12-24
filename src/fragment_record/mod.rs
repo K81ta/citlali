@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use crate::input::{FragmentId, ReadRole};
+use crate::input::ReadRole;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,8 +244,7 @@ pub struct PhysicalFragmentFacts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentRecord {
-    pub fragment_id: FragmentId,
-    pub global_ordinal: u64,
+    pub ordinal: u64,
     pub qname: Vec<u8>,
     pub r1: RawTemplateRead,
     pub r2: Option<RawTemplateRead>,
@@ -532,7 +531,7 @@ mod summary;
 mod validate;
 
 pub use crate::fragment::End3p;
-pub use catalog::{AdapterCandidateSummary, EvidenceRole, RunSemanticCatalog, SourceCatalogEntry};
+pub use catalog::{AdapterCandidateSummary, EvidenceRole, LibraryMetadata, RunSemanticCatalog};
 pub(crate) use confidence::{margin_phred, negligible, MIN_CORRESPONDENCE_QUALITY};
 pub use confidence::{MapqEvidence, SearchDiagnostics};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};

@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use super::cytosine_report::{CpgReportWriter, CxReportWriter};
-use super::{BismarkCoverageConfig, CoverageTarget, MethylationSiteKey, SiteAggregationError};
+use super::{BismarkCoverageConfig, MethylationSiteKey, SiteAggregationError};
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::output::bgzf::{
@@ -242,7 +242,6 @@ pub(super) struct CoverageWriter<'a> {
     cpg_report: Option<CpgReportWriter<'a>>,
     merged_coverage: Option<MergedCoverageWriter<'a>>,
     reference: &'a CanonicalReference,
-    target: CoverageTarget,
     records_written: u64,
 }
 
@@ -320,7 +319,6 @@ impl<'a> CoverageWriter<'a> {
             cpg_report,
             merged_coverage,
             reference,
-            target: config.target,
             records_written: 0,
         })
     }
@@ -345,20 +343,12 @@ impl<'a> CoverageWriter<'a> {
         })
     }
 
-    fn matches_target(&self, key: MethylationSiteKey) -> bool {
-        let CoverageTarget::Sample(sample_id) = self.target;
-        key.sample_id == sample_id
-    }
-
     pub(super) fn write_site(
         &mut self,
         key: MethylationSiteKey,
         methylated: u64,
         unmethylated: u64,
     ) -> Result<(), String> {
-        if !self.matches_target(key) {
-            return Ok(());
-        }
         if let Some(report) = &mut self.cx_report {
             report.write_site(key, methylated, unmethylated)?;
         }

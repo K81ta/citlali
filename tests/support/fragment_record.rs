@@ -52,11 +52,7 @@ pub fn record(
     };
     let evidence = mapq_evidence(if tie { 0 } else { 60 });
     let mut record = FragmentRecord {
-        fragment_id: serde_json::from_value(
-            serde_json::json!({"source_id": 1, "source_ordinal": ordinal}),
-        )
-        .unwrap(),
-        global_ordinal: ordinal,
+        ordinal,
         qname: format!("fragment-{ordinal}").into_bytes(),
         r1: RawTemplateRead {
             sequence: [raw_prefix, b"CGCGCGCGCGCG"].concat(),

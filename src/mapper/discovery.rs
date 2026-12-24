@@ -610,7 +610,7 @@ impl CandidateWindows {
 mod tests {
     use super::*;
     use crate::fragment::{AdapterProfile, FragmentInterpreter};
-    use crate::input::{InputReader, InputSource};
+    use crate::input::{FastqInput, InputReader};
 
     #[test]
     fn raw_disagreement_uses_one_quality_selected_physical_query() {
@@ -646,7 +646,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile {
@@ -704,7 +704,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())
@@ -778,7 +778,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut reader = InputReader::new(vec![InputSource::paired(1, r1, r2)], 4096).unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new(AdapterProfile::none())

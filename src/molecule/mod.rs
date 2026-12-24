@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::fragment_record::{
     FragmentRecord, JunctionCut, KeyUnavailableReason, MoleculeGroupingPolicy,
-    MoleculeKeyDerivability, SourceCatalogEntry,
+    MoleculeKeyDerivability,
 };
 use crate::methylation::aggregation::{
     EvidenceBuilder, MolecularEvidence, MolecularMethylationConsumer,
@@ -118,8 +118,6 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
 }
 
 pub(crate) struct MoleculeConsumer<'a> {
-    sample: u64,
-    library: u64,
     sorter: Option<ExternalSorter<'a, Candidate, CandidateCodec>>,
     config: ExternalSortConfig,
     memory: &'a MemoryBudget,
@@ -129,15 +127,12 @@ pub(crate) struct MoleculeConsumer<'a> {
 
 impl<'a> MoleculeConsumer<'a> {
     pub(crate) fn new(
-        source: &SourceCatalogEntry,
         policy: MoleculeGroupingPolicy,
         config: ExternalSortConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
         Ok(Self {
-            sample: source.sample_id,
-            library: source.library_id,
             sorter: (policy == MoleculeGroupingPolicy::Coordinate)
                 .then(|| ExternalSorter::new(CandidateCodec, &config, memory, spill_tracker))
                 .transpose()
@@ -151,8 +146,6 @@ impl<'a> MoleculeConsumer<'a> {
 
     pub(crate) fn grouping(&self) -> Grouping {
         Grouping {
-            sample: self.sample,
-            library: self.library,
             coordinate: self.sorter.is_some(),
         }
     }
@@ -161,8 +154,6 @@ impl<'a> MoleculeConsumer<'a> {
 /// What `prepare` needs to know about the consumer. Without one, nothing is grouped.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Grouping {
-    sample: u64,
-    library: u64,
     coordinate: bool,
 }
 
@@ -224,11 +215,11 @@ impl Grouping {
                 if record.state == crate::fragment_record::MappingState::Mapped
                     && !record.equal_best_distinct_identity
                 {
-                    let evidence = meth.prepare(record, self.sample, self.library, None)?;
-                    prepared.ungrouped = Some((evidence, record.global_ordinal));
+                    let evidence = meth.prepare(record, None)?;
+                    prepared.ungrouped = Some((evidence, record.ordinal));
                 } else {
                     #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::quantification_unavailable(record.global_ordinal);
+                    crate::diagnostics::quantification_unavailable(record.ordinal);
                     meth.unavailable();
                 }
             }
@@ -244,19 +235,18 @@ impl Grouping {
                         KeyUnavailableReason::EndpointUnresolved | KeyUnavailableReason::EqualBest
                     ) && let Some(endpoint) = record.partial_molecule_endpoint()
                     {
-                        let evidence =
-                            meth.prepare(record, self.sample, self.library, Some(endpoint.role))?;
+                        let evidence = meth.prepare(record, Some(endpoint.role))?;
                         prepared.candidate = Some(Candidate {
                             key: endpoint.collision_key(),
                             payload: CandidatePayload::Partial {
                                 phred_total: template_phred_total(record),
-                                ordinal: record.global_ordinal,
+                                ordinal: record.ordinal,
                                 evidence,
                             },
                         });
                     } else {
                         #[cfg(feature = "diagnostics")]
-                        crate::diagnostics::quantification_unavailable(record.global_ordinal);
+                        crate::diagnostics::quantification_unavailable(record.ordinal);
                         meth.unavailable();
                     }
                 }
@@ -270,7 +260,7 @@ impl Grouping {
                     *blocked = Some(endpoint.collision_key());
                 }
             }
-            meth.prepare(record, self.sample, self.library, None)?
+            meth.prepare(record, None)?
         } else {
             MolecularEvidence::default()
         };
@@ -279,7 +269,7 @@ impl Grouping {
             payload: CandidatePayload::Complete {
                 junction_cuts,
                 phred_total: template_phred_total(record),
-                ordinal: record.global_ordinal,
+                ordinal: record.ordinal,
                 bam: projected,
                 evidence,
             },
@@ -677,8 +667,6 @@ mod tests {
         sorter.push(candidate((5, 6), (6, 6), 2)).unwrap();
         assert!(!sorter.is_in_memory());
         let summary = MoleculeConsumer {
-            sample: 1,
-            library: 1,
             sorter: Some(sorter),
             config,
             memory: &memory,

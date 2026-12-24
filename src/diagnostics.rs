@@ -541,8 +541,8 @@ pub(crate) fn record(record: &FragmentRecord) {
                 .collect()
         }),
     };
-    fragment(record.global_ordinal, |f| {
-        f.ordinal = record.global_ordinal;
+    fragment(record.ordinal, |f| {
+        f.ordinal = record.ordinal;
         f.name = String::from_utf8_lossy(&record.qname).into_owned();
         f.report = Some(report);
     });
@@ -980,7 +980,7 @@ fn write(output: &Path, options: &Options) -> Result<(), String> {
     let mut table = gzip(&output.join("molecule_cpg_calls.tsv.gz"))?;
     writeln!(
         table,
-        "read_name\tglobal_ordinal\tgroup_ordinal\tcontig\tpos_0based\tstrand\tstate\tattribution_kind"
+        "read_name\tordinal\tgroup_ordinal\tcontig\tpos_0based\tstrand\tstate\tattribution_kind"
     )
     .map_err(io)?;
     let mut totals = SiteTotals::new();
