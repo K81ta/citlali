@@ -199,7 +199,7 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
         (
             None,
             Some(Path::new("-")),
-            "cannot both read from standard input",
+            "standard input (-) can be listed only once",
         ),
     ];
     for (index, (data, r2, message)) in cases.into_iter().enumerate() {
@@ -453,4 +453,227 @@ fn fastq_streams_support_two_fifos() {
     cli::assert_success(&output);
     assert!(producer_ok);
     assert_same_outputs(&file, &streamed);
+}
+
+fn lane_command(dir: &Path, args: &[&str], inputs: &[&str], out: &str) -> Command {
+    let mut cmd = Command::new(binary());
+    cmd.current_dir(dir)
+        .args(args)
+        .args(["-r", "ref", "-m", "512MiB", "-t", "2", "-o", out])
+        .args(inputs);
+    cmd
+}
+
+#[test]
+fn lanes_match_joined_fastqs_and_mark_duplicates_across_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (_, r1, r2) = fixture(dir);
+    let copy1 = fastq("copy/1", &REFERENCE[..60]);
+    let copy2 = fastq("copy/2", &reverse_complement(&REFERENCE[90..150]));
+    let interleaved = [&r1[0][..], &r2[0], &r1[1], &r2[1]].concat();
+    let copy_pair = [&copy1[..], &copy2].concat();
+    for (stem, first, second) in [
+        ("r1", r1.concat(), copy1),
+        ("r2", r2.concat(), copy2),
+        ("pe", interleaved, copy_pair),
+    ] {
+        fs::write(dir.join(format!("{stem}.a")), &first).unwrap();
+        fs::write(dir.join(format!("{stem}.b.gz")), gzip(&second)).unwrap();
+        fs::write(dir.join(stem), [first, second].concat()).unwrap();
+    }
+    for (layout, split, joined) in [
+        ("se", vec!["-1", "r1.a", "r1.b.gz"], vec!["-1", "r1"]),
+        (
+            "pe",
+            vec!["-1", "r1.a", "r1.b.gz", "-2", "r2.a", "r2.b.gz"],
+            vec!["-1", "r1", "-2", "r2"],
+        ),
+        (
+            "interleaved",
+            vec!["--interleaved", "pe.a", "pe.b.gz"],
+            vec!["--interleaved", "pe"],
+        ),
+    ] {
+        for mode in ["dna", "meth"] {
+            let mut args = vec!["run", mode];
+            if mode == "meth" {
+                args.extend(["-d", "directional", "-e", "bam,coverage,pat"]);
+            }
+            let base = format!("{layout}-{mode}-joined");
+            let lanes = format!("{layout}-{mode}-lanes");
+            for (inputs, output) in [(&split, &lanes), (&joined, &base)] {
+                cli::assert_success(&lane_command(dir, &args, inputs, output).output().unwrap());
+            }
+            assert!(dir.join(&base).join("mapping.citlali-fragments").is_file());
+            assert_same_outputs(&dir.join(&base), &dir.join(&lanes));
+            if mode == "meth" {
+                for file in ["methylation.pat.gz", "methylation.pat.gz.csi"] {
+                    assert_eq!(
+                        fs::read(dir.join(&lanes).join(file)).unwrap(),
+                        fs::read(dir.join(&base).join(file)).unwrap()
+                    );
+                }
+            }
+            let mut bam = noodles_bam::io::Reader::new(
+                fs::File::open(dir.join(lanes).join("alignments.bam")).unwrap(),
+            );
+            bam.read_header().unwrap();
+            let duplicates = bam
+                .records()
+                .map(Result::unwrap)
+                .filter(|r| r.flags().is_duplicate())
+                .count();
+            assert_eq!(
+                duplicates,
+                if layout == "se" { 1 } else { 2 },
+                "{mode} {layout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_lane_lists_are_rejected_before_reading_any_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let _ = fixture(dir);
+    fs::create_dir(dir.join("lane-dir")).unwrap();
+    for file in ["a", "b", "c"] {
+        fs::write(dir.join(file), b"not a FASTQ record\n").unwrap();
+    }
+    for (inputs, expected) in [
+        (vec!["-1", "a", "b", "-2", "c"], "-1 has 2, -2 has 1"),
+        (
+            vec!["-1", "a", "a"],
+            "same FASTQ file was listed more than once: a",
+        ),
+        (
+            vec!["-1", "a", "b", "-2", "c", "a"],
+            "same FASTQ file was listed more than once: a",
+        ),
+        (
+            vec!["--interleaved", "-", "-"],
+            "standard input (-) can be listed only once",
+        ),
+        (
+            vec!["-1", "a", "missing-last-lane.fq"],
+            "missing-last-lane.fq",
+        ),
+        (
+            vec!["-1", "a", "lane-dir"],
+            "lane-dir is a directory, not a FASTQ file",
+        ),
+    ] {
+        let out = dir.join("out");
+        let output = pipe(
+            &mut lane_command(dir, &["run", "dna"], &inputs, "out"),
+            None,
+            false,
+        );
+        failure(output, 1, expected);
+        assert!(!out.exists());
+    }
+    let repeated = lane_command(dir, &["run", "dna"], &["-1", "a", "-1", "b"], "out")
+        .output()
+        .unwrap();
+    assert_eq!(repeated.status.code(), Some(2));
+    assert!(!dir.join("out").exists());
+}
+
+#[test]
+fn unequal_pairs_are_not_joined_across_lane_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (_, r1, r2) = fixture(dir);
+    // Totals match, but lane B lacks its final R2 and lane C lacks its final R1.
+    for (name, bytes) in [
+        ("a1", r1.concat()),
+        ("a2", r2.concat()),
+        ("b1", r1.concat()),
+        ("b2", r2[0].clone()),
+        ("c1", r1[0].clone()),
+        ("c2", r2.concat()),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    let inputs = ["-1", "a1", "b1", "c1", "-2", "a2", "b2", "c2"];
+    let got = lane_command(dir, &["run", "dna"], &inputs, "out")
+        .output()
+        .unwrap();
+    failure(got, 1, "b2 ends before b1, after 1");
+    assert!(!dir.join("out").exists());
+}
+
+#[test]
+fn calibration_prefix_continues_into_the_next_lane_only_when_needed() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (_, r1, r2) = fixture(dir);
+    for (mate, reads) in [("1", r1), ("2", r2)] {
+        fs::write(dir.join(format!("a{mate}")), &reads[0]).unwrap();
+        fs::write(dir.join(format!("b{mate}.gz")), gzip(&reads[1])).unwrap();
+        fs::write(dir.join(format!("all{mate}")), reads.concat()).unwrap();
+    }
+    for n in ["1", "2"] {
+        let args = [
+            "calibrate",
+            "meth",
+            "-d",
+            "directional",
+            "--pairs",
+            n,
+            "--ignore-range",
+            "0:0:1",
+        ];
+        let split = format!("split{n}");
+        let joined = format!("joined{n}");
+        for (inputs, output) in [
+            (vec!["-1", "a1", "b1.gz", "-2", "a2", "b2.gz"], &split),
+            (vec!["-1", "all1", "-2", "all2"], &joined),
+        ] {
+            cli::assert_success(&lane_command(dir, &args, &inputs, output).output().unwrap());
+        }
+        let split_results = fs::read_to_string(dir.join(&split).join("calibrate.tsv")).unwrap();
+        let lane_args = r#""R1_L1","R1_L2","-2","R2_L1","R2_L2""#;
+        assert!(split_results.contains(lane_args));
+        assert_eq!(
+            split_results.replace(lane_args, r#""R1","-2","R2""#),
+            fs::read_to_string(dir.join(&joined).join("calibrate.tsv")).unwrap()
+        );
+        for file in ["calibrate-metadata.tsv", "calibrate-cycles.tsv"] {
+            assert_eq!(
+                fs::read(dir.join(&split).join(file)).unwrap(),
+                fs::read(dir.join(&joined).join(file)).unwrap(),
+                "{file}, {n} pairs"
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        // Opening a FIFO without a writer would block. One pair from lane A is enough.
+        assert!(Command::new("mkfifo")
+            .current_dir(dir)
+            .args(["future1", "future2"])
+            .status()
+            .unwrap()
+            .success());
+        let args = [
+            "calibrate",
+            "meth",
+            "-d",
+            "directional",
+            "--pairs",
+            "1",
+            "--ignore-range",
+            "0:0:1",
+        ];
+        let mut cmd = lane_command(
+            dir,
+            &args,
+            &["-1", "a1", "future1", "-2", "a2", "future2"],
+            "fifo-cutoff",
+        );
+        cli::assert_success(&pipe(&mut cmd, None, false));
+    }
 }

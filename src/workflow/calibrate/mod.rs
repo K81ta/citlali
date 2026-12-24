@@ -37,7 +37,7 @@ pub(crate) use plan::{Axis, SweepRange};
 
 pub(crate) struct Request {
     pub reference: PathBuf,
-    pub input: FastqInput,
+    pub input: FastqInput<Vec<PathBuf>>,
     pub output: PathBuf,
     pub temp_dir: Option<PathBuf>,
     pub mode: AnalysisMode,
@@ -72,12 +72,22 @@ fn native_args(request: &Request) -> Vec<String> {
     let mut argv: Vec<_> = ["citlali", "run", "meth", "-r", "REF"]
         .map(str::to_owned)
         .into();
-    let reads: &[&str] = match request.input {
-        FastqInput::Single(_) => &["-1", "R1"],
-        FastqInput::Paired { .. } => &["-1", "R1", "-2", "R2"],
-        FastqInput::Interleaved(_) => &["--interleaved", "READS"],
+    let mut files = |flag: &str, label: &str, count| {
+        argv.push(flag.to_owned());
+        if count == 1 {
+            argv.push(label.to_owned());
+        } else {
+            argv.extend((1..=count).map(|lane| format!("{label}_L{lane}")));
+        }
     };
-    argv.extend(reads.iter().map(|s| (*s).to_owned()));
+    match &request.input {
+        FastqInput::Single(paths) => files("-1", "R1", paths.len()),
+        FastqInput::Paired { r1, r2 } => {
+            files("-1", "R1", r1.len());
+            files("-2", "R2", r2.len());
+        }
+        FastqInput::Interleaved(paths) => files("--interleaved", "READS", paths.len()),
+    }
     argv.extend(["-o", "OUT", "-d", direction].map(str::to_owned));
     for (flag, value) in ["--adapter1", "--adapter2"]
         .into_iter()
@@ -155,6 +165,8 @@ fn quantify(
 pub(crate) fn execute(request: Request) -> Result<(), String> {
     let memory = resolve_memory_budget(request.memory)?;
     let paired = request.input.is_paired();
+    let common_args = native_args(&request);
+    let inputs = request.input.into_lanes()?;
     let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
         Condition::from(request.end_intervals),
@@ -174,7 +186,6 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let r1 = normalize_adapter("--adapter1", request.adapters[0].as_deref())?;
     let r2 = normalize_adapter("--adapter2", request.adapters[1].as_deref())?;
     let adapters = AdapterCandidateSource::PerMate([r1.candidates(), r2.candidates()]);
-    let common_args = native_args(&request);
     let opened = open_mapping(
         &request.reference,
         request.mode,
@@ -189,12 +200,8 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
         .map_err(|e| e.to_string())?;
     let scratch = temp.path();
-    let (prefix, actual, prefix_id) = crate::input::fastq_prefix(
-        request.input,
-        scratch,
-        request.pairs,
-        opened.with_indexes / 4,
-    )?;
+    let (prefix, actual, prefix_id) =
+        crate::input::fastq_prefix(inputs, scratch, request.pairs, opened.with_indexes / 4)?;
     let n = plan.conditions.len();
     let mut at = vec![0; n];
     let mut profiles: Vec<PlacementProfile> = Vec::new();

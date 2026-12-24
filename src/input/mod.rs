@@ -46,19 +46,89 @@ impl fmt::Display for ReadRole {
     }
 }
 
-/// Physical FASTQ inputs; a paired library can use one or two streams.
+/// The layout of one library: an ordered file list for each stream, or one path per stream for a lane.
 #[derive(Clone, Debug)]
-pub enum FastqInput {
-    Single(PathBuf),
-    Paired { r1: PathBuf, r2: PathBuf },
-    Interleaved(PathBuf),
+pub enum FastqInput<P = PathBuf> {
+    Single(P),
+    Paired { r1: P, r2: P },
+    Interleaved(P),
 }
 
-impl FastqInput {
+impl<P> FastqInput<P> {
     pub fn is_paired(&self) -> bool {
         !matches!(self, Self::Single(_))
     }
+}
 
+impl FastqInput<Vec<PathBuf>> {
+    /// Validate all paths before mapping, without opening a FIFO ahead of its turn.
+    pub(crate) fn into_lanes(self) -> Result<Vec<FastqInput>, String> {
+        let lanes: Vec<_> = match self {
+            Self::Single(paths) => paths.into_iter().map(FastqInput::Single).collect(),
+            Self::Interleaved(paths) => paths.into_iter().map(FastqInput::Interleaved).collect(),
+            Self::Paired { r1, r2 } => {
+                if r1.len() != r2.len() {
+                    return Err(format!(
+                        "FASTQ file counts differ: -1 has {}, -2 has {}; supply one R2 file for each R1 file",
+                        r1.len(),
+                        r2.len()
+                    ));
+                }
+                r1.into_iter()
+                    .zip(r2)
+                    .map(|(r1, r2)| FastqInput::Paired { r1, r2 })
+                    .collect()
+            }
+        };
+        validate_lane_paths(&lanes).map_err(|e| e.to_string())?;
+        Ok(lanes)
+    }
+}
+
+// Check by path as supplied, not by inode. metadata() does not open a named pipe.
+fn validate_lane_paths(lanes: &[FastqInput]) -> Result<(), InputError> {
+    if lanes.is_empty() {
+        return Err(InputError::Message(
+            "at least one FASTQ input is required".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for lane in lanes {
+        let (r1, r2) = match lane {
+            FastqInput::Single(path) | FastqInput::Interleaved(path) => (path, None),
+            FastqInput::Paired { r1, r2 } => (r1, Some(r2)),
+        };
+        for (role, path) in std::iter::once((ReadRole::R1, r1)).chain(r2.map(|p| (ReadRole::R2, p)))
+        {
+            if !seen.insert(path.as_os_str()) {
+                return Err(InputError::Message(if path.as_os_str() == "-" {
+                    "standard input (-) can be listed only once".into()
+                } else {
+                    format!(
+                        "the same FASTQ file was listed more than once: {}",
+                        path.display()
+                    )
+                }));
+            }
+            if path.as_os_str() != "-" {
+                let metadata = std::fs::metadata(path).map_err(|source| InputError::Io {
+                    role,
+                    path: path.to_owned(),
+                    source,
+                })?;
+                if metadata.is_dir() {
+                    return Err(InputError::Message(format!(
+                        "{} is a directory, not a FASTQ file",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl FastqInput {
     pub fn single(path: impl Into<PathBuf>) -> Self {
         Self::Single(path.into())
     }
@@ -304,11 +374,11 @@ struct InputMemory {
 
 impl InputReader {
     pub fn new(sources: Vec<FastqInput>, byte_target: usize) -> Result<Self, InputError> {
-        if sources.is_empty() {
-            return Err(InputError::Message(
-                "at least one FASTQ input is required".to_owned(),
-            ));
-        }
+        validate_lane_paths(&sources)?;
+        Self::from_lanes(sources, byte_target)
+    }
+
+    fn from_lanes(sources: Vec<FastqInput>, byte_target: usize) -> Result<Self, InputError> {
         if byte_target == 0 || byte_target > MAX_BATCH_OWNED_BYTES {
             return Err(InputError::Message(format!(
                 "batch byte target must be in 1..={MAX_BATCH_OWNED_BYTES}"
@@ -333,7 +403,8 @@ impl InputReader {
         maximum_batch_capacity: usize,
         cancelled: std::sync::Arc<AtomicBool>,
     ) -> Result<Self, InputError> {
-        let mut reader = Self::new(sources, byte_target)?;
+        // The workflow has already checked every input path before opening the reference.
+        let mut reader = Self::from_lanes(sources, byte_target)?;
         // Leave room for vector growth, copying the fragment to a batch, and
         // both descriptors. The physical record limit is shared by both mates.
         reader.fragment_limit = maximum_batch_capacity / 4;
