@@ -34,6 +34,7 @@ The middle of a separated pair stays unsequenced. On one genomic source, the ref
 
 CITLALI looks up short words from the reads in the index and joins compatible hits.
 
+- Words with more than 256 index entries are left out if rarer words cover enough of the search sequence: four separate stretches, each of 16 bases for DNA and 20 for converted sequence on a human-sized reference. A place that matches any of these stretches is still examined. The search then counts as limited, because a more distant copy can be missed.
 - Space is reserved for parts of the fragment that have no hit yet.
 - Repeated hits on the same stretch are merged to make room for other copies.
 - When the two ends are searched separately, they share one pool of candidates. A pair of hits can identify a copy even when each end alone is repetitive, so CITLALI keeps both ends of such a pair first.

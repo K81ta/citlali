@@ -12,6 +12,10 @@ const NO_KEY: u32 = u32::MAX;
 /// many steps before its use, and its postings once the entry is there.
 const DIRECTORY_LEAD: usize = 16;
 const POSTINGS_LEAD: usize = 6;
+/// Complete windows that make common words dispensable. A place that none of
+/// them reaches has a difference in each. Three mismatches cost more than the
+/// whole MAPQ scale, and the read may have one of its own.
+const COMPLETE_WINDOWS: usize = 4;
 
 #[derive(Default)]
 pub(crate) struct SearchScratch {
@@ -356,11 +360,33 @@ impl Lookup<'_> {
 }
 
 impl SearchIndex {
+    /// Whether enough disjoint windows of a query, given by its keys, are
+    /// complete: all occurrences are examined at every place that matches the
+    /// whole window, because one of its `stride` consecutive words is indexed
+    /// there and none exceeds the limit.
+    fn has_complete_windows(&self, keys: &[u32], limit: usize) -> bool {
+        let width = self.key_len() + self.stride() - 1;
+        let (mut run, mut windows, mut free) = (0, 0, 0);
+        for (x, &key) in keys.iter().enumerate() {
+            if let Some(&key) = keys.get(x + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
+                self.prefetch(key);
+            }
+            let complete = key != NO_KEY && self.bucket(key).len() <= limit;
+            run = if complete { run + 1 } else { 0 };
+            if run >= self.stride() && x + 1 >= free + width {
+                windows += 1;
+                free = x + 1;
+            }
+        }
+        windows >= COMPLETE_WINDOWS
+    }
+
     /// A rolling code visits all query offsets, so a run of k + stride - 1
     /// definite matching bases necessarily contains an indexed word.
     /// Ambiguities always break a word. A nonempty bucket still contributes
     /// its search counts when no hit reaches the requested number of matching
-    /// flanking bases.
+    /// flanking bases. Words with more occurrences than the limit are left
+    /// unexamined if the others identify every close place.
     pub(crate) fn matching_words(
         &self,
         reference: &CanonicalReference,
@@ -407,6 +433,7 @@ impl SearchIndex {
             }
         }));
         let keys = scratch.keys.as_slice();
+        let skip_common = self.has_complete_windows(keys, limit);
         // With a word of at most 15 bases and two eight-base flanks the
         // window fits in 62 bits. Mark padding and ambiguous bases separately.
         let mut context = 0_u64;
@@ -422,11 +449,11 @@ impl SearchIndex {
         let left_shift = k + 8;
         for (x, &key) in keys.iter().enumerate() {
             let (context, gaps) = push_context(letters.get(x + 8).copied().unwrap_or(AMBIGUOUS));
-            if let Some(&key) = keys.get(x + DIRECTORY_LEAD).filter(|&&key| key != NO_KEY) {
-                self.prefetch(key);
-            }
             if let Some(&key) = keys.get(x + POSTINGS_LEAD).filter(|&&key| key != NO_KEY) {
-                self.bucket(key).prefetch(limit);
+                let bucket = self.bucket(key);
+                if !skip_common || bucket.len() <= limit {
+                    bucket.prefetch(limit);
+                }
             }
             if key == NO_KEY {
                 continue;
@@ -434,6 +461,18 @@ impl SearchIndex {
             let start = x + 1 - k;
             let bucket = self.bucket(key);
             if bucket.len() == 0 {
+                continue;
+            }
+            if skip_common && bucket.len() > limit {
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::WordTally::default().finish(bucket.len(), bucket.len(), 0);
+                consume(WordMatches {
+                    start,
+                    occurrences: bucket.len(),
+                    available: bucket.len(),
+                    examined: 0,
+                    hits: &[],
+                })?;
                 continue;
             }
             let flanks = Flanks {
@@ -641,6 +680,72 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(seen, [(64, examined, unexamined)]);
+        }
+    }
+
+    #[test]
+    fn common_words_are_left_out_only_beside_enough_complete_windows() {
+        let mut state = 3_u64;
+        let mut random = |n: usize| -> Vec<u8> {
+            let mut base = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 62) as usize]
+            };
+            (0..n).map(|_| base()).collect()
+        };
+        // An origin with a repeat at its start, and copies of the repeat.
+        const LIMIT: usize = 40;
+        let (repeat, unique) = (random(24), random(80));
+        let origin = [repeat.as_slice(), &unique].concat();
+        let mut fasta = [b">origin\n", origin.as_slice(), b"\n"].concat();
+        for i in 0..8 * LIMIT {
+            fasta.extend(format!(">r{i}\n").bytes());
+            fasta.extend([&random(9), repeat.as_slice(), &random(9), b"\n"].concat());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (path, artifact) = (temp.path().join("r.fa"), temp.path().join("ref"));
+        std::fs::write(&path, fasta).unwrap();
+        crate::reference::prepare_reference(&path, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let index =
+            SearchIndex::open(&artifact, SearchSpace::Dna, reference.reference_id()).unwrap();
+        let width = index.key_len() + index.stride() - 1;
+        let search = |query: &[u8]| {
+            let (mut common, mut skipped, mut found) = (0, 0, false);
+            let query = WordQuery {
+                bases: query,
+                limit: LIMIT,
+                min_flank: 0,
+            };
+            let count = |word: WordMatches<'_>| {
+                common += usize::from(word.occurrences > LIMIT);
+                skipped += usize::from(word.examined == 0);
+                if word.examined == 0 {
+                    assert!(word.occurrences > LIMIT && word.hits.is_empty());
+                    assert_eq!(word.unexamined(), word.occurrences);
+                }
+                found |= word.hits.iter().any(|h| h.global == word.start as u64);
+                Ok(())
+            };
+            index
+                .matching_words(&reference, query, &mut SearchScratch::default(), count)
+                .unwrap();
+            assert!(common > 0);
+            (skipped == common, skipped == 0, found)
+        };
+        let enough = repeat.len() + COMPLETE_WINDOWS * width;
+        assert_eq!(search(&origin[..enough]), (true, false, true));
+        // The first window can begin inside the repeat, but not a whole one.
+        assert_eq!(search(&origin[..enough - width]), (false, true, true));
+        // One mismatch fewer than windows cannot hide a place.
+        for first in 0..width {
+            let mut read = origin[..enough].to_vec();
+            for i in 0..COMPLETE_WINDOWS - 1 {
+                let base = &mut read[repeat.len() + first + i * width];
+                *base = if *base == b'A' { b'C' } else { b'A' };
+            }
+            let (_, _, found) = search(&read);
+            assert!(found, "{first}");
         }
     }
 
