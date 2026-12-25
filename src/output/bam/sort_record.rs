@@ -1,150 +1,91 @@
-//! Compact projection carried through coordinate sort runs.
+//! Encoded records carried through coordinate sort runs.
 
-use noodles_sam::alignment::record::Flags;
-use serde::{Deserialize, Serialize};
-
-use crate::fragment_record::ChemistryComparison;
 use crate::runtime::external_sort::{SortEncoder, SortRecordCodec};
-use crate::runtime::memory::vec_bytes;
 
-use super::BamOutputError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum CigarCode {
-    M,
-    I,
-    D,
-    S,
-}
-
-impl CigarCode {
-    pub(super) const fn as_char(self) -> char {
-        match self {
-            Self::M => 'M',
-            Self::I => 'I',
-            Self::D => 'D',
-            Self::S => 'S',
-        }
-    }
-
-    const fn consumes_reference(self) -> bool {
-        matches!(self, Self::M | Self::D)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CigarOp {
-    pub(super) len: u32,
-    pub(super) code: CigarCode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ProjectedRecord {
-    pub(super) qname: Vec<u8>,
-    pub(super) flag: u16,
-    pub(super) ref_id: i32,
-    pub(super) pos: i32,
-    pub(super) mapq: u8,
-    pub(super) cigar: Vec<CigarOp>,
-    pub(super) next_ref_id: i32,
-    pub(super) next_pos: i32,
-    pub(super) tlen: i32,
-    pub(super) seq: Vec<u8>,
-    pub(super) qual: Vec<u8>,
-    pub(super) nm: Option<u32>,
-    pub(super) md: Option<String>,
-    pub(super) sa: Option<String>,
-    pub(super) mate_cigar: Option<String>,
+/// A binary BAM record without its length, duplicate flag and `ZD` tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BamRecord {
+    /// The fragment, by which the duplicate state is found.
     pub(super) ordinal: u64,
-    pub(super) mate_rank: u8,
-    pub(super) segment_rank: u32,
-    pub(super) piece_rank: u32,
+    /// Exclusive end on the reference, for the index.
+    pub(super) end: u32,
+    pub(super) bytes: Vec<u8>,
 }
 
-impl ProjectedRecord {
-    pub(super) fn mapped(&self) -> bool {
-        self.flag & Flags::UNMAPPED.bits() == 0
-    }
-
-    /// Whether the record has a position. An unmapped mate has that of its mapped mate.
-    pub(super) fn placed(&self) -> bool {
-        self.ref_id >= 0
-    }
-
-    /// Exclusive end for indexing a placed record. A zero-span CIGAR
-    /// occupies one reference base for bin selection.
-    pub(super) fn index_end(&self) -> Result<i64, BamOutputError> {
-        let mut end = i64::from(self.pos);
-        for op in &self.cigar {
-            if op.code.consumes_reference() {
-                end = end.checked_add(i64::from(op.len)).ok_or_else(|| {
-                    BamOutputError::Projection("CIGAR reference span overflow".to_owned())
-                })?;
-            }
-        }
-        Ok(end.max(i64::from(self.pos) + 1))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BamProjectedRecord {
-    pub(super) record: ProjectedRecord,
-    pub(super) conversion: Option<ChemistryComparison>,
-    pub(super) multi_source: bool,
-    pub(super) equal_best: bool,
-}
-
-impl BamProjectedRecord {
+impl BamRecord {
     pub(crate) fn heap_bytes(&self) -> usize {
-        let record = &self.record;
-        let text = [&record.md, &record.sa, &record.mate_cigar];
-        let text = text.into_iter().flatten().map(String::capacity);
-        let bytes = [&record.qname, &record.seq, &record.qual];
-        let bytes = bytes.into_iter().map(Vec::capacity);
-        vec_bytes(&record.cigar) + text.chain(bytes).sum::<usize>()
+        self.bytes.capacity()
+    }
+
+    pub(super) fn ref_id(&self) -> i32 {
+        i32::from_le_bytes(self.field(0))
+    }
+
+    pub(super) fn pos(&self) -> i32 {
+        i32::from_le_bytes(self.field(4))
+    }
+
+    pub(super) fn flag(&self) -> u16 {
+        u16::from_le_bytes(self.field(FLAG_OFFSET))
+    }
+
+    pub(super) fn set_flag(&mut self, flag: u16) {
+        self.bytes[FLAG_OFFSET..][..2].copy_from_slice(&flag.to_le_bytes());
+    }
+
+    fn field<const N: usize>(&self, offset: usize) -> [u8; N] {
+        *self.bytes[offset..]
+            .first_chunk()
+            .expect("a BAM record has all fixed fields")
     }
 }
 
-pub(super) struct BamProjectedRecordCodec;
+const FLAG_OFFSET: usize = 14;
+/// Room for the longest `ZD` tag, so that adding it does not move the record.
+const STATE_TAG_BYTES: usize = 18;
 
-impl SortRecordCodec<BamProjectedRecord> for BamProjectedRecordCodec {
+/// Records arrive in the order of the input, with those of one fragment in the
+/// order of its mates, segments and pieces. The sorter keeps that order among
+/// records at the same position.
+pub(super) struct BamRecordCodec;
+
+impl SortRecordCodec<BamRecord> for BamRecordCodec {
     fn encode_sort_key(
         &self,
-        record: &BamProjectedRecord,
+        record: &BamRecord,
         output: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        if record.record.placed() {
+        let ref_id = record.ref_id();
+        if ref_id >= 0 {
             output.push(0)?;
-            output.extend(&(record.record.ref_id as u32).to_be_bytes())?;
-            output.extend(&(record.record.pos as u32).to_be_bytes())?;
+            output.extend(&ref_id.to_be_bytes())?;
+            output.extend(&record.pos().to_be_bytes())?;
         } else {
             output.push(1)?;
         }
         Ok(())
     }
 
-    fn encode_tie_key(
-        &self,
-        record: &BamProjectedRecord,
-        output: &mut SortEncoder<'_>,
-    ) -> Result<(), postcard::Error> {
-        output.extend(&record.record.ordinal.to_be_bytes())?;
-        output.push(record.record.mate_rank)?;
-        output.extend(&record.record.segment_rank.to_be_bytes())?;
-        output.extend(&record.record.piece_rank.to_be_bytes())?;
-        Ok(())
-    }
-
     fn encode_record(
         &self,
-        record: &BamProjectedRecord,
+        record: &BamRecord,
         output: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        output.postcard(record)
+        output.extend(&record.ordinal.to_le_bytes())?;
+        output.extend(&record.end.to_le_bytes())?;
+        output.extend(&record.bytes)
     }
 
-    fn decode_record(&self, encoded: &[u8]) -> Result<BamProjectedRecord, String> {
-        postcard::from_bytes(encoded).map_err(|error| error.to_string())
+    fn decode_record(&self, encoded: &[u8]) -> Result<BamRecord, String> {
+        let (ordinal, rest) = encoded.split_first_chunk().ok_or("short BAM record")?;
+        let (end, rest) = rest.split_first_chunk().ok_or("short BAM record")?;
+        let mut bytes = Vec::with_capacity(rest.len() + STATE_TAG_BYTES);
+        bytes.extend(rest);
+        Ok(BamRecord {
+            ordinal: u64::from_le_bytes(*ordinal),
+            end: u32::from_le_bytes(*end),
+            bytes,
+        })
     }
 }
 
@@ -153,40 +94,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transient_bam_codec_decodes_postcard_payload() {
-        let projected = BamProjectedRecord {
-            conversion: None,
-            equal_best: false,
-            record: ProjectedRecord {
-                qname: b"read".to_vec(),
-                flag: Flags::UNMAPPED.bits(),
-                ref_id: -1,
-                pos: -1,
-                mapq: 0,
-                cigar: Vec::new(),
-                next_ref_id: -1,
-                next_pos: -1,
-                tlen: 0,
-                seq: b"ACGT".to_vec(),
-                qual: vec![40; 4],
-                nm: None,
-                md: None,
-                sa: None,
-                mate_cigar: None,
-                ordinal: 7,
-                mate_rank: 0,
-                segment_rank: 0,
-                piece_rank: 0,
-            },
-            multi_source: false,
+    fn sort_payload_preserves_the_record() {
+        let mut record = BamRecord {
+            ordinal: 1 << 40,
+            end: 1 << 31,
+            bytes: (0..40).collect(),
         };
+        let mut encoded = record.ordinal.to_le_bytes().to_vec();
+        encoded.extend(record.end.to_le_bytes());
+        encoded.extend(&record.bytes);
+        assert_eq!(BamRecordCodec.decode_record(&encoded).unwrap(), record);
+        assert!(BamRecordCodec.decode_record(&encoded[..11]).is_err());
 
-        let projected_bytes = postcard::to_allocvec(&projected).unwrap();
-        assert_eq!(
-            BamProjectedRecordCodec
-                .decode_record(&projected_bytes)
-                .unwrap(),
-            projected
-        );
+        record.set_flag(0x0410);
+        assert_eq!(record.flag(), 0x0410);
+        assert_eq!(record.bytes[13], 13);
+        assert_eq!(record.bytes[16], 16);
     }
 }

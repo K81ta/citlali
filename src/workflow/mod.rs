@@ -182,7 +182,7 @@ impl<'a> DownstreamConsumers<'a> {
         }
         let mut rows = prepared.rows;
         if let Some(bam) = &mut self.bam {
-            bam.push_projected(std::mem::take(&mut rows.bam))
+            bam.push(std::mem::take(&mut rows.bam))
                 .map_err(|error| error.to_string())?;
         }
         match &mut self.molecule {

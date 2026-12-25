@@ -11,9 +11,7 @@ use crate::fragment_record::{
 use crate::methylation::aggregation::{
     EvidenceBuilder, MolecularEvidence, MolecularMethylationConsumer,
 };
-use crate::output::{
-    BamConsumer, BamProjectedRecord, BamProjector, DuplicateState, DuplicateStates,
-};
+use crate::output::{BamConsumer, BamProjector, BamRecord, DuplicateState, DuplicateStates};
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
@@ -128,7 +126,7 @@ pub(crate) struct Grouping {
 #[derive(Default)]
 pub(crate) struct Prepared {
     /// These bypass grouping, which later supplies the duplicate state of the record.
-    pub(crate) bam: Vec<BamProjectedRecord>,
+    pub(crate) bam: Vec<BamRecord>,
     /// The second end of a pair, sorted apart from its key.
     blocked: Option<Vec<u8>>,
     candidate: Option<Candidate>,
@@ -150,7 +148,7 @@ impl Prepared {
                 evidence = Some(calls);
             }
         }
-        let rows: usize = self.bam.iter().map(BamProjectedRecord::heap_bytes).sum();
+        let rows: usize = self.bam.iter().map(BamRecord::heap_bytes).sum();
         bytes + vec_bytes(&self.bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
     }
 }
@@ -208,7 +206,7 @@ impl Grouping {
 }
 
 impl<'a> MoleculeConsumer<'a> {
-    /// Takes all but the BAM projections.
+    /// Takes all but the BAM records.
     pub(crate) fn push(
         &mut self,
         prepared: Prepared,

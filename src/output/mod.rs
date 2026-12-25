@@ -3,4 +3,4 @@
 pub mod bam;
 pub(crate) mod bgzf;
 pub(crate) use bam::{BamConsumer, BamOutputConfig};
-pub(crate) use bam::{BamProjectedRecord, BamProjector, DuplicateState, DuplicateStates};
+pub(crate) use bam::{BamProjector, BamRecord, DuplicateState, DuplicateStates};

@@ -1,7 +1,7 @@
-//! SAM projection encoding, BGZF BAM, and synchronized BAI/CSI output.
+//! BAM header, BGZF BAM, and synchronized BAI/CSI output.
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 use noodles_bam::{self as bam, bai};
@@ -21,35 +21,17 @@ use noodles_csi::{
         BinningIndex as _, Indexer, ReferenceSequence as _,
     },
 };
-use noodles_sam::{
-    self as sam,
-    alignment::{
-        io::Write as _,
-        record::{
-            cigar::{op::Kind as SamCigarKind, Op as SamCigarOp},
-            data::field::Tag,
-            Flags, MappingQuality,
-        },
-        record_buf::{
-            data::field::Value as SamValue, Cigar as SamCigar, Data as SamData,
-            QualityScores as SamQualityScores, RecordBuf, Sequence as SamSequence,
-        },
-    },
-};
+use noodles_sam::{self as sam, alignment::record::Flags};
 
-use crate::fragment_record::{ChemistryComparison, LibraryMetadata};
+use crate::fragment_record::LibraryMetadata;
 use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::{hex_lower, Sha256Writer};
 
 use super::duplicate_states::DuplicateState;
-use super::sort_record::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
+use super::encode::push_text;
+use super::sort_record::BamRecord;
 use super::{io_error, BamIndexKind, BamOutputError, SamPlatform};
-
-const EQUAL_BEST_TAG: Tag = Tag::new(b'Z', b'T');
-const DUPLICATE_STATE_TAG: Tag = Tag::new(b'Z', b'D');
-const COMPONENT_TAG: Tag = Tag::new(b'Z', b'K');
-const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
 
 const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const HTS_CODEC_BUFFER_RESERVATION_BYTES: usize = 128 * 1024 + HTS_WRITE_BUFFER_BYTES;
@@ -60,7 +42,7 @@ const HTS_BLOCK_RECORDS_RESERVATION_BYTES: usize =
 // One bin with its chunks, and its copy in the finished index.
 const HTS_BIN_ENTRY_RESERVATION_BYTES: usize = 256;
 
-fn read_group_id(library: &LibraryMetadata) -> &str {
+pub(super) fn read_group_id(library: &LibraryMetadata) -> &str {
     library.read_group.as_deref().unwrap_or("citlali")
 }
 
@@ -119,14 +101,12 @@ fn hts_base_bytes_for_lengths(
 
 pub(super) struct BamWriter {
     path: PathBuf,
-    writer: bam::io::Writer<BgzfWriter<BufWriter<Sha256Writer<File>>>>,
-    header: sam::Header,
+    writer: BgzfWriter<BufWriter<Sha256Writer<File>>>,
     index: NoodlesIndexBuilder,
     pending_index: PendingIndexQueue<Option<AlignmentContext>>,
     reference_sequence_count: usize,
     records: u64,
     mapped_records: u64,
-    read_group: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -317,7 +297,6 @@ impl BamWriter {
         Self::create_with_header(
             path,
             build_sam_header(reference, library, platform)?,
-            read_group_id(library),
             compression_level,
             worker_count,
             index_kind,
@@ -327,7 +306,6 @@ impl BamWriter {
     fn create_with_header(
         path: &Path,
         header: sam::Header,
-        read_group: &str,
         compression_level: u32,
         worker_count: usize,
         index_kind: BamIndexKind,
@@ -351,33 +329,37 @@ impl BamWriter {
             .map_err(|source| io_error("write BAM header", path, source))?;
         Ok(Self {
             path: path.to_owned(),
-            writer,
+            writer: writer.into_inner(),
             reference_sequence_count: header.reference_sequences().len(),
-            header,
             index: NoodlesIndexBuilder::new(index_kind),
             pending_index: PendingIndexQueue::new(),
             records: 0,
             mapped_records: 0,
-            read_group: read_group.to_owned(),
         })
     }
 
+    /// Completes a record with its duplicate state and writes it.
     pub(super) fn write_record(
         &mut self,
-        projected: BamProjectedRecord,
+        mut record: BamRecord,
         state: DuplicateState,
     ) -> Result<(), BamOutputError> {
-        let start = self.writer.get_ref().position();
-        let alignment_context = index_alignment_context(&projected.record)?;
-        let read_group = &self.read_group;
-        let sam_record = projected_to_sam_record(projected, state, read_group)?;
+        let start = self.writer.position();
+        let alignment_context = index_alignment_context(&record)?;
+        if state == DuplicateState::Duplicate {
+            record.set_flag(record.flag() | Flags::DUPLICATE.bits());
+        }
+        push_text(&mut record.bytes, b"ZD", state.tag());
+        let length = u32::try_from(record.bytes.len())
+            .map_err(|_| BamOutputError::Projection("BAM record exceeds u32 bytes".to_owned()))?;
         self.writer
-            .write_alignment_record(&self.header, &sam_record)
+            .write_all(&length.to_le_bytes())
+            .and_then(|()| self.writer.write_all(&record.bytes))
             .map_err(|source| io_error("write BAM record", &self.path, source))?;
-        let end = self.writer.get_ref().position();
+        let end = self.writer.position();
         let index = &mut self.index;
         self.pending_index.push(
-            self.writer.get_mut(),
+            &mut self.writer,
             alignment_context,
             start,
             end,
@@ -387,7 +369,7 @@ impl BamWriter {
             .records
             .checked_add(1)
             .ok_or_else(|| BamOutputError::Projection("BAM record counter overflow".to_owned()))?;
-        if !sam_record.flags().is_unmapped() {
+        if record.flag() & Flags::UNMAPPED.bits() == 0 {
             self.mapped_records = self.mapped_records.checked_add(1).ok_or_else(|| {
                 BamOutputError::Projection("BAM mapped-record counter overflow".to_owned())
             })?;
@@ -396,7 +378,7 @@ impl BamWriter {
     }
 
     pub(super) fn finish(mut self, index_path: &Path) -> Result<BamWriterStats, BamOutputError> {
-        let mut bgzf = self.writer.into_inner();
+        let mut bgzf = self.writer;
         bgzf.try_finish()
             .map_err(|source| io_error("finish BAM BGZF", &self.path, source))?;
         let mut index = self.index;
@@ -472,152 +454,28 @@ fn command_line() -> String {
         .join(" ")
 }
 
-fn projected_to_sam_record(
-    projected: BamProjectedRecord,
-    state: DuplicateState,
-    read_group: &str,
-) -> Result<RecordBuf, BamOutputError> {
-    let data = projected_data(&projected, state, read_group)?;
-    let record = projected.record;
-    let mut flags = Flags::from(record.flag);
-    flags.set(Flags::DUPLICATE, state == DuplicateState::Duplicate);
-    let mut builder = RecordBuf::builder()
-        .set_name(record.qname)
-        .set_flags(flags)
-        .set_cigar(projected_cigar(&record.cigar))
-        .set_template_length(record.tlen)
-        .set_sequence(SamSequence::from(record.seq))
-        .set_quality_scores(record.qual.into_iter().collect::<SamQualityScores>())
-        .set_data(data);
-    if record.ref_id >= 0 {
-        builder =
-            builder.set_reference_sequence_id(usize::try_from(record.ref_id).map_err(|_| {
-                BamOutputError::Projection("BAM reference id conversion failed".to_owned())
-            })?);
-    }
-    if record.pos >= 0 {
-        builder = builder.set_alignment_start(position_from_zero_based(record.pos, "POS")?);
-    }
-    let mapq = MappingQuality::new(record.mapq).ok_or_else(|| {
-        BamOutputError::Projection(format!("invalid BAM mapping quality {}", record.mapq))
-    })?;
-    builder = builder.set_mapping_quality(mapq);
-    if record.next_ref_id >= 0 {
-        builder = builder.set_mate_reference_sequence_id(
-            usize::try_from(record.next_ref_id).map_err(|_| {
-                BamOutputError::Projection("BAM mate reference id conversion failed".to_owned())
-            })?,
-        );
-    }
-    if record.next_pos >= 0 {
-        builder =
-            builder.set_mate_alignment_start(position_from_zero_based(record.next_pos, "PNEXT")?);
-    }
-    Ok(builder.build())
-}
-
-fn projected_cigar(cigar: &[CigarOp]) -> SamCigar {
-    cigar
-        .iter()
-        .map(|op| {
-            let kind = match op.code {
-                CigarCode::M => SamCigarKind::Match,
-                CigarCode::I => SamCigarKind::Insertion,
-                CigarCode::D => SamCigarKind::Deletion,
-                CigarCode::S => SamCigarKind::SoftClip,
-            };
-            SamCigarOp::new(kind, op.len as usize)
-        })
-        .collect()
-}
-
-fn projected_data(
-    projected: &BamProjectedRecord,
-    state: DuplicateState,
-    read_group: &str,
-) -> Result<SamData, BamOutputError> {
-    let record = &projected.record;
-    let mut fields = Vec::with_capacity(11);
-    if let Some(nm) = record.nm {
-        fields.push((
-            Tag::EDIT_DISTANCE,
-            SamValue::Int32(
-                i32::try_from(nm)
-                    .map_err(|_| BamOutputError::Projection("NM exceeds BAM i32".to_owned()))?,
-            ),
-        ));
-    }
-    if let Some(md) = &record.md {
-        fields.push((Tag::MISMATCHED_POSITIONS, SamValue::from(md.clone())));
-    }
-    if let Some(sa) = &record.sa {
-        fields.push((Tag::OTHER_ALIGNMENTS, SamValue::from(sa.clone())));
-    }
-    if let Some(mate_cigar) = &record.mate_cigar {
-        fields.push((Tag::MATE_CIGAR, SamValue::from(mate_cigar.clone())));
-    }
-    if let Some(chemistry) = projected.conversion {
-        let ct = chemistry == ChemistryComparison::C2T;
-        let reverse = record.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0;
-        fields.push((
-            Tag::new(b'X', b'G'),
-            SamValue::from(if ct { "CT" } else { "GA" }),
-        ));
-        fields.push((
-            Tag::new(b'Y', b'D'),
-            SamValue::from(if ct { "f" } else { "r" }),
-        ));
-        fields.push((
-            Tag::new(b'X', b'R'),
-            SamValue::from(if ct != reverse { "CT" } else { "GA" }),
-        ));
-    }
-    fields.push((READ_GROUP_TAG, SamValue::from(read_group)));
-    fields.push((DUPLICATE_STATE_TAG, SamValue::from(state.tag())));
-    fields.push((
-        EQUAL_BEST_TAG,
-        SamValue::from(i32::from(projected.equal_best)),
-    ));
-    if projected.multi_source {
-        fields.push((
-            COMPONENT_TAG,
-            SamValue::from(format!("component={}", record.segment_rank)),
-        ));
-    }
-    Ok(fields.into_iter().collect())
-}
-
-fn position_from_zero_based(value: i32, field: &str) -> Result<Position, BamOutputError> {
-    let zero_based = usize::try_from(value)
-        .map_err(|_| BamOutputError::Projection(format!("mapped BAM {field} is negative")))?;
-    let one_based = zero_based
-        .checked_add(1)
-        .ok_or_else(|| BamOutputError::Projection(format!("BAM {field} overflow")))?;
-    Position::try_from(one_based)
-        .map_err(|error| BamOutputError::Projection(format!("invalid BAM {field}: {error}")))
-}
-
-fn index_alignment_context(
-    record: &ProjectedRecord,
-) -> Result<Option<AlignmentContext>, BamOutputError> {
-    if !record.placed() {
+/// None for a record without a position. An unmapped mate has that of its mapped mate.
+fn index_alignment_context(record: &BamRecord) -> Result<Option<AlignmentContext>, BamOutputError> {
+    let Ok(contig) = usize::try_from(record.ref_id()) else {
         return Ok(None);
-    }
-    let reference_sequence_id = usize::try_from(record.ref_id).map_err(|_| {
-        BamOutputError::Projection("placed BAM record has negative reference id".to_owned())
-    })?;
-    let start = position_from_zero_based(record.pos, "POS")?;
-    let end = usize::try_from(record.index_end()?)
+    };
+    let first = usize::try_from(record.pos())
         .ok()
-        .and_then(|value| Position::try_from(value).ok())
-        .ok_or_else(|| BamOutputError::Projection("invalid BAM alignment end".to_owned()))?;
-    Ok(Some((reference_sequence_id, start, end, record.mapped())))
+        .and_then(|pos| Position::new(pos + 1))
+        .ok_or_else(|| BamOutputError::Projection("placed BAM record has no position".into()))?;
+    let last = Position::new(record.end as usize)
+        .ok_or_else(|| BamOutputError::Projection("invalid BAM alignment end".into()))?;
+    let mapped = record.flag() & Flags::UNMAPPED.bits() == 0;
+    Ok(Some((contig, first, last, mapped)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::index::{CSI_DEPTH, CSI_MIN_SHIFT};
     use super::*;
+    use crate::output::bam::encode::{
+        encode, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord,
+    };
 
     const CSI: BamIndexKind = BamIndexKind::Csi {
         min_shift: CSI_MIN_SHIFT,
@@ -659,8 +517,6 @@ mod tests {
                 mate_cigar: None,
                 segment_rank: 0,
                 ordinal: 0,
-                mate_rank: 0,
-                piece_rank: 0,
             },
         }
     }
@@ -933,6 +789,52 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_state_completes_an_encoded_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("out.bam");
+        let header =
+            sam::Header::builder()
+                .add_reference_sequence(
+                    "chr1",
+                    sam::header::record::value::Map::<
+                        sam::header::record::value::map::ReferenceSequence,
+                    >::new(1000.try_into().unwrap()),
+                )
+                .build();
+        let mut writer =
+            BamWriter::create_with_header(&path, header, 1, 1, BamIndexKind::Bai).unwrap();
+        let states = [
+            DuplicateState::Unresolved,
+            DuplicateState::Singleton,
+            DuplicateState::Representative,
+            DuplicateState::Duplicate,
+        ];
+        for state in states {
+            let record = row("read".into(), 0, 5, &[(CigarCode::M, 60)]);
+            let record = encode(&record, "rg1").unwrap();
+            writer.write_record(record, state).unwrap();
+        }
+        writer
+            .finish(&directory.path().join("out.bam.bai"))
+            .unwrap();
+
+        let mut reader = bam::io::reader::Builder.build_from_path(&path).unwrap();
+        let header = reader.read_header().unwrap();
+        let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+        assert_eq!(records.len(), states.len());
+        for (record, state) in records.iter().zip(states) {
+            let duplicate = state == DuplicateState::Duplicate;
+            assert_eq!(record.flags().is_duplicate(), duplicate);
+            let (tag, value) = record.data().iter().last().unwrap();
+            assert_eq!(tag.as_ref(), b"ZD");
+            assert_eq!(
+                value,
+                &sam::alignment::record_buf::data::field::Value::from(state.tag())
+            );
+        }
+    }
+
+    #[test]
     fn indexed_queries_match_a_sequential_scan() {
         let tmp = tempfile::tempdir().unwrap();
         let mut text = "@HD\tVN:1.6\tSO:coordinate\n".to_owned();
@@ -987,11 +889,10 @@ mod tests {
             let index_path = bam_path.with_added_extension(kind.extension());
             // Without compression the bins are too large to be merged into their parents.
             let mut writer =
-                BamWriter::create_with_header(&bam_path, header.clone(), "rg1", 0, workers, kind)
-                    .unwrap();
+                BamWriter::create_with_header(&bam_path, header.clone(), 0, workers, kind).unwrap();
             for record in indexed_fixture() {
                 writer
-                    .write_record(record, DuplicateState::Singleton)
+                    .write_record(encode(&record, "rg1").unwrap(), DuplicateState::Singleton)
                     .unwrap();
             }
             writer.finish(&index_path).unwrap();
@@ -1056,10 +957,11 @@ mod tests {
             let bam_path = tmp.path().join(format!("w{workers}.bam"));
             let csi_path = tmp.path().join(format!("w{workers}.bam.csi"));
             let mut writer =
-                BamWriter::create_with_header(&bam_path, header.clone(), "rg1", 6, workers, CSI)
-                    .unwrap();
+                BamWriter::create_with_header(&bam_path, header.clone(), 6, workers, CSI).unwrap();
             for rec in make_records() {
-                writer.write_record(rec, DuplicateState::Singleton).unwrap();
+                writer
+                    .write_record(encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
+                    .unwrap();
             }
             let stats = writer.finish(&csi_path).unwrap();
             assert_eq!(stats.records, 2500);

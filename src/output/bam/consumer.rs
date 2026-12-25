@@ -9,9 +9,10 @@ use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
 use super::duplicate_states::DuplicateStates;
+use super::encode::encode;
 use super::projection::project_record_fragment;
-use super::sort_record::{BamProjectedRecord, BamProjectedRecordCodec};
-use super::writer::{hts_base_bytes, BamWriter};
+use super::sort_record::{BamRecord, BamRecordCodec};
+use super::writer::{hts_base_bytes, read_group_id, BamWriter};
 use super::{choose_index_kind, BamIndexKind, BamOutputConfig, BamOutputError};
 #[derive(Debug, Clone)]
 pub struct BamOutputStats {
@@ -50,10 +51,11 @@ impl ValidationContext {
     }
 }
 
-/// Projects records without the state of the ordered consumer.
+/// Projects and encodes records without the state of the ordered consumer.
 #[derive(Clone, Copy)]
 pub(crate) struct BamProjector<'a> {
     reference: &'a CanonicalReference,
+    read_group: &'a str,
     validation: ValidationContext,
 }
 
@@ -61,7 +63,7 @@ impl BamProjector<'_> {
     pub(crate) fn project(
         &self,
         record: &FragmentRecord,
-    ) -> Result<Vec<BamProjectedRecord>, BamOutputError> {
+    ) -> Result<Vec<BamRecord>, BamOutputError> {
         let name = record.qname.as_slice();
         // SAM reserves '*' for an unavailable name, not a template identity.
         if !(1..=254).contains(&name.len())
@@ -76,7 +78,11 @@ impl BamProjector<'_> {
                     .advice("Correct the FASTQ read names and map again to get BAM.")
             )));
         }
-        project_record_fragment(record, self.reference).map_err(BamOutputError::Projection)
+        project_record_fragment(record, self.reference)
+            .map_err(BamOutputError::Projection)?
+            .iter()
+            .map(|projected| encode(projected, self.read_group))
+            .collect()
     }
 }
 
@@ -84,7 +90,7 @@ pub struct BamConsumer<'a> {
     reference: &'a CanonicalReference,
     library: &'a LibraryMetadata,
     config: BamOutputConfig,
-    coordinate_sorter: ExternalSorter<'a, BamProjectedRecord, BamProjectedRecordCodec>,
+    coordinate_sorter: ExternalSorter<'a, BamRecord, BamRecordCodec>,
     memory: &'a MemoryBudget,
     /// The number of fragments that have arrived.
     fragments: u64,
@@ -130,12 +136,8 @@ impl<'a> BamConsumer<'a> {
         }
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
-        let coordinate_sorter = ExternalSorter::new(
-            BamProjectedRecordCodec,
-            &config.external_sort,
-            memory,
-            spill_tracker,
-        )?;
+        let coordinate_sorter =
+            ExternalSorter::new(BamRecordCodec, &config.external_sort, memory, spill_tracker)?;
         Ok(Self {
             reference,
             library,
@@ -152,17 +154,16 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn projector(&self) -> BamProjector<'a> {
         BamProjector {
             reference: self.reference,
+            read_group: read_group_id(self.library),
             validation: self.validation,
         }
     }
 
-    pub(crate) fn push_projected(
-        &mut self,
-        projected: Vec<BamProjectedRecord>,
-    ) -> Result<(), BamOutputError> {
-        for projected in projected {
-            self.fragments = self.fragments.max(projected.record.ordinal + 1);
-            self.coordinate_sorter.push(projected)?;
+    /// Takes the records of each fragment, in the order of the input.
+    pub(crate) fn push(&mut self, records: Vec<BamRecord>) -> Result<(), BamOutputError> {
+        for record in records {
+            self.fragments = record.ordinal + 1;
+            self.coordinate_sorter.push(record)?;
         }
         Ok(())
     }
@@ -212,7 +213,7 @@ impl<'a> BamConsumer<'a> {
             }
         };
         if let Err(error) = self.coordinate_sorter.finish(|record| {
-            let state = states.get(record.record.ordinal);
+            let state = states.get(record.ordinal);
             writer
                 .write_record(record, state)
                 .map_err(|error| error.to_string())
