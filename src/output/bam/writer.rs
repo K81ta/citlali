@@ -33,7 +33,6 @@ use noodles_sam::{
     },
 };
 
-use crate::fragment_record::MappingState;
 use crate::fragment_record::{ChemistryComparison, LibraryMetadata};
 use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
@@ -44,8 +43,6 @@ use super::sort_record::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord
 use super::{io_error, BamIndexKind, BamOutputError, SamPlatform};
 
 const EQUAL_BEST_TAG: Tag = Tag::new(b'Z', b'T');
-const STATE_TAG: Tag = Tag::new(b'Z', b'C');
-const CHEMISTRY_TAG: Tag = Tag::new(b'Z', b'Y');
 const DUPLICATE_STATE_TAG: Tag = Tag::new(b'Z', b'D');
 const COMPONENT_TAG: Tag = Tag::new(b'Z', b'K');
 const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
@@ -432,7 +429,7 @@ fn projected_data(
     read_group: &str,
 ) -> Result<SamData, BamOutputError> {
     let record = &projected.record;
-    let mut fields = Vec::with_capacity(13);
+    let mut fields = Vec::with_capacity(11);
     if let Some(nm) = record.nm {
         fields.push((
             Tag::EDIT_DISTANCE,
@@ -451,9 +448,6 @@ fn projected_data(
     if let Some(mate_cigar) = &record.mate_cigar {
         fields.push((Tag::MATE_CIGAR, SamValue::from(mate_cigar.clone())));
     }
-    if record.component_primary {
-        fields.push((Tag::new(b'Z', b'E'), SamValue::from("component")));
-    }
     if let Some(chemistry) = projected.conversion {
         let ct = chemistry == ChemistryComparison::C2T;
         let reverse = record.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0;
@@ -471,12 +465,6 @@ fn projected_data(
         ));
     }
     fields.push((READ_GROUP_TAG, SamValue::from(read_group)));
-    let mapping_state = match record.state {
-        MappingState::Mapped => "mapped",
-        MappingState::Unmapped => "unmapped",
-    };
-    fields.push((STATE_TAG, SamValue::from(mapping_state)));
-    fields.push((CHEMISTRY_TAG, SamValue::from(projected.chemistry.tag())));
     fields.push((
         DUPLICATE_STATE_TAG,
         SamValue::from(projected.duplicate_state.tag()),
@@ -595,7 +583,7 @@ mod tests {
 
     #[test]
     fn multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries() {
-        use crate::output::bam::sort_record::{BamDuplicateState, ChemistryTag};
+        use crate::output::bam::sort_record::BamDuplicateState;
         use crate::reference::CanonicalReference;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -623,7 +611,6 @@ mod tests {
             // Write 2,500 records so the BGZF stream spans multiple 64 KiB blocks.
             (0..2500_i32)
                 .map(|i| BamProjectedRecord {
-                    chemistry: ChemistryTag::default(),
                     conversion: None,
                     duplicate_state: BamDuplicateState::Singleton,
                     equal_best: false,
@@ -647,12 +634,10 @@ mod tests {
                         md: Some("60".to_owned()),
                         sa: None,
                         mate_cigar: None,
-                        component_primary: false,
                         segment_rank: 0,
                         ordinal: i as u64,
                         mate_rank: 0,
                         piece_rank: 0,
-                        state: MappingState::Mapped,
                     },
                 })
                 .collect()

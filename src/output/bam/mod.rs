@@ -11,29 +11,12 @@ use crate::runtime::memory::MemoryError;
 mod consumer;
 mod index;
 mod projection;
-mod quantification;
 mod sort_record;
 mod writer;
 
 pub(crate) use consumer::{BamConsumer, BamInput, BamProjector};
 use index::{choose_index_kind, BamIndexKind};
 pub(crate) use sort_record::{BamDuplicateState, BamProjectedRecord};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BamProjection {
-    #[default]
-    Raw,
-    Quantification,
-}
-
-impl BamProjection {
-    pub(crate) fn filename(self) -> &'static str {
-        match self {
-            Self::Raw => "alignments.bam",
-            Self::Quantification => "quantification.bam",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SamPlatform(&'static str);
@@ -71,7 +54,6 @@ impl std::str::FromStr for SamPlatform {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BamOptions {
-    pub projection: BamProjection,
     pub platform: Option<SamPlatform>,
 }
 

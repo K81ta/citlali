@@ -132,7 +132,7 @@ The settings are null when coverage processing is skipped. When coverage runs an
 
 `contigs` contains one row per reference contig in reference order, including contigs without any observations. Each row has a `name`, `mapped_fragments`, and `context_calls`.
 
-A sequenced fragment counts once on the contig of its representative placement, before duplicate grouping and independent of the requested BAM projection. If the representative spans contigs, it counts only in `multi_contig_fragments`. Multiple segments on the same contig still count as one fragment. As with the mapping summary, an equal-best alignment uses its deterministic representative for this count. The contig fragment counts plus `multi_contig_fragments` equal `mapping_summary.mapped`.
+A sequenced fragment counts once on the contig of its representative placement, before duplicate grouping. If the representative spans contigs, it counts only in `multi_contig_fragments`. Multiple segments on the same contig still count as one fragment. As with the mapping summary, an equal-best alignment uses its deterministic representative for this count. The contig fragment counts plus `multi_contig_fragments` equal `mapping_summary.mapped`.
 
 `context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
 
@@ -158,15 +158,14 @@ When export selects `fragment-length-methylation`, `execution_summary.fragment_l
 
 ### `mbias`
 
-The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps from a 1-based position to counts of raw observations. Each entry has `r1` and `r2` arrays of CG, CHG, and CHH counts, in this order, with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` fields.
+The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains two maps from a 1-based position to counts of raw observations. Each entry has `r1` and `r2` arrays of CG, CHG, and CHH counts, in this order, with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` fields.
 
 - `pre_exclusion` counts compatible physical observations with a confident saved correspondence from fragments passed to methylation processing. It counts before methylation end exclusions and molecule-site reduction, so both overlapping mates and duplicate reads can contribute. Grouping may exclude some mapped fragments before confidence checks. The [tied-placement rules](methylation.md#tied-placements) also apply to these observations. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
-- `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
-- `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
+- `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. `pre_exclusion` uses the sequencing cycle as its key.
 
 The combined exclusion lengths are in [`methylation_settings`](#methylation_settings). Each applies to the bases of its own read. Both values of `--end-3p` leave out the same bases in `far_end`, which has only reads that reach the fragment end.
 
-The maps use different denominators. `final_support` assigns each existing call to one observation; it does not say how many calls would be lost if that cycle were excluded. An overlapping mate can still support the same call. To measure the effect of an exclusion without remapping, compare outputs from `citlali export --ignore` or `--ignore-3p`. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
+These maps count observations, not molecule-site calls. An overlapping mate can still support the same call if a cycle is excluded. To measure the effect of an exclusion without remapping, compare outputs from `citlali export --ignore` or `--ignore-3p`. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 
 ## HTML
 

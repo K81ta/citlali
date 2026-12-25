@@ -121,6 +121,7 @@ fn replay_sealed_archive_after_late_errors_only() {
     let expected_number = if cfg!(unix) { 2 } else { 1 };
     for (file, out) in [
         (Some("alignments.bam"), "bam"),
+        (Some("alignments.bam.bai"), "bam-index"),
         (Some("citlali.json"), "report"),
         (None, "late"),
     ] {

@@ -4,47 +4,10 @@ use noodles_sam::alignment::record::Flags;
 use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::ChemistryComparison;
-use crate::fragment_record::MappingState;
 use crate::runtime::external_sort::{SortEncoder, SortRecordCodec};
 use crate::runtime::memory::vec_bytes;
 
 use super::BamOutputError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub(super) struct ChemistryTag(u8);
-
-impl ChemistryTag {
-    const C2T: u8 = 1 << 0;
-    const DNA: u8 = 1 << 1;
-    const G2A: u8 = 1 << 2;
-    const UNRESOLVED: u8 = 1 << 3;
-
-    pub(super) fn add(&mut self, comparison: Option<ChemistryComparison>) {
-        self.0 |= match comparison {
-            Some(ChemistryComparison::C2T) => Self::C2T,
-            Some(ChemistryComparison::Dna) => Self::DNA,
-            Some(ChemistryComparison::G2A) => Self::G2A,
-            None => Self::UNRESOLVED,
-        };
-    }
-
-    pub(super) fn tag(self) -> String {
-        let pairs = match self.0 & (Self::C2T | Self::DNA | Self::G2A) {
-            0 => "none",
-            1 => "c2t",
-            2 => "dna",
-            3 => "c2t+dna",
-            4 => "g2a",
-            5 => "c2t+g2a",
-            6 => "dna+g2a",
-            _ => "c2t+dna+g2a",
-        };
-        format!(
-            "unresolved={};tuples={pairs}",
-            u8::from(self.0 & Self::UNRESOLVED != 0)
-        )
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum BamDuplicateState {
@@ -108,8 +71,6 @@ pub(super) struct ProjectedRecord {
     pub(super) md: Option<String>,
     pub(super) sa: Option<String>,
     pub(super) mate_cigar: Option<String>,
-    pub(super) component_primary: bool,
-    pub(super) state: MappingState,
     pub(super) ordinal: u64,
     pub(super) mate_rank: u8,
     pub(super) segment_rank: u32,
@@ -144,7 +105,6 @@ impl ProjectedRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BamProjectedRecord {
     pub(super) record: ProjectedRecord,
-    pub(super) chemistry: ChemistryTag,
     pub(super) duplicate_state: BamDuplicateState,
     pub(super) conversion: Option<ChemistryComparison>,
     pub(super) multi_source: bool,
@@ -211,10 +171,6 @@ mod tests {
 
     #[test]
     fn transient_bam_codec_decodes_postcard_payload() {
-        let mut chemistry = ChemistryTag::default();
-        chemistry.add(Some(ChemistryComparison::G2A));
-        chemistry.add(Some(ChemistryComparison::C2T));
-        chemistry.add(None);
         let projected = BamProjectedRecord {
             conversion: None,
             equal_best: false,
@@ -234,19 +190,15 @@ mod tests {
                 md: None,
                 sa: None,
                 mate_cigar: None,
-                component_primary: false,
-                state: MappingState::Unmapped,
                 ordinal: 7,
                 mate_rank: 0,
                 segment_rank: 0,
                 piece_rank: 0,
             },
-            chemistry,
             duplicate_state: BamDuplicateState::Unresolved,
             multi_source: false,
         };
 
-        assert_eq!(chemistry.tag(), "unresolved=1;tuples=c2t+g2a");
         let projected_bytes = postcard::to_allocvec(&projected).unwrap();
         assert_eq!(
             BamProjectedRecordCodec

@@ -1115,18 +1115,15 @@ fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
         &run,
         &options,
     ));
-    let quantification = dir.path().join("quantification");
+    let replay = dir.path().join("export");
     cli::assert_success(&export(
         &reference,
         &run.join("mapping.citlali-fragments"),
-        &quantification,
-        &["--emit", "bam", "--projection", "quantification"],
+        &replay,
+        &["--emit", "bam"],
     ));
 
-    for bam in [
-        run.join("alignments.bam"),
-        quantification.join("quantification.bam"),
-    ] {
+    for bam in [run.join("alignments.bam"), replay.join("alignments.bam")] {
         let mut reader = noodles_bam::io::reader::Builder
             .build_from_path(&bam)
             .unwrap();
@@ -1173,7 +1170,27 @@ fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
 }
 
 #[test]
-fn bisulfite_strand_tags_agree_across_directions_and_bam_projections() {
+fn export_rejects_the_removed_projection_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("export");
+    for previous in ["raw", "quantification"] {
+        let output = export(
+            &dir.path().join("reference"),
+            &dir.path().join("mapping.citlali-fragments"),
+            &out,
+            &["--projection", previous],
+        );
+        assert_eq!(output.status.code(), Some(2), "{previous}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--projection'"),
+            "{previous}",
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn bisulfite_strand_tags_agree_across_library_directions_and_replay() {
     use noodles_sam::alignment::record_buf::data::field::Value;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1194,7 +1211,6 @@ fn bisulfite_strand_tags_agree_across_directions_and_bam_projections() {
         let case = tempfile::tempdir_in(dir.path()).unwrap();
         let run = case.path().join("run");
         let exported = case.path().join("export");
-        let quant = case.path().join("quant");
         let mode = if expected.is_some() { "meth" } else { "dna" };
         let flags = ["--direction", direction];
         let options = if mode == "meth" { &flags[..] } else { &[] };
@@ -1213,31 +1229,23 @@ fn bisulfite_strand_tags_agree_across_directions_and_bam_projections() {
             &["--emit", "bam"],
         ));
         assert_same_file("alignments.bam", &run, &exported);
-        cli::assert_success(&export(
-            &reference,
-            &artifact,
-            &quant,
-            &["--emit", "bam", "--projection", "quantification"],
-        ));
-        for path in [run.join("alignments.bam"), quant.join("quantification.bam")] {
-            let mut reader = noodles_bam::io::reader::Builder
-                .build_from_path(path)
-                .unwrap();
-            let header = reader.read_header().unwrap();
-            let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
-            assert_eq!(records.len(), 2);
-            for record in records {
-                assert!(!record.flags().is_unmapped(), "{mode} {direction}");
-                let data = record.data();
-                assert_eq!(
-                    data.get(b"XG"),
-                    expected.map(|(xg, _)| Value::from(xg)).as_ref()
-                );
-                assert_eq!(
-                    data.get(b"YD"),
-                    expected.map(|(_, yd)| Value::from(yd)).as_ref()
-                );
-            }
+        let mut reader = noodles_bam::io::reader::Builder
+            .build_from_path(run.join("alignments.bam"))
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert!(!record.flags().is_unmapped(), "{mode} {direction}");
+            let data = record.data();
+            assert_eq!(
+                data.get(b"XG"),
+                expected.map(|(xg, _)| Value::from(xg)).as_ref()
+            );
+            assert_eq!(
+                data.get(b"YD"),
+                expected.map(|(_, yd)| Value::from(yd)).as_ref()
+            );
         }
     }
 }
@@ -1883,11 +1891,9 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
             }
         }
     }
-    for stage in ["pre_exclusion", "final_support"] {
-        let counts = &execution["mbias"][stage]["36"]["r1"][0];
-        assert_eq!(counts["c2t_m"], 2, "{stage}");
-        assert_eq!(counts["c2t_u"], 2, "{stage}");
-    }
+    let counts = &execution["mbias"]["pre_exclusion"]["36"]["r1"][0];
+    assert_eq!(counts["c2t_m"], 2);
+    assert_eq!(counts["c2t_u"], 2);
     let replay = dir.path().join("export");
     cli::assert_success(&export(
         &reference,
@@ -2181,34 +2187,20 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
         execution["methylation_settings"]["end_excluded_bases"],
         serde_json::json!([10, 10])
     );
-    let by_stage = |name: &str| data[name].as_object().unwrap();
-    let counts = |stage: &str, context, state: char| -> u64 {
-        by_stage(stage)
-            .values()
-            .flat_map(|e| ["r1", "r2"].map(|mate| &e[mate][context]))
-            .flat_map(|e| {
-                [format!("c2t_{state}"), format!("g2a_{state}")]
-                    .map(|key| e[&key].as_u64().unwrap())
-            })
-            .sum()
-    };
-    for (i, label) in ["cg", "chg", "chh"].into_iter().enumerate() {
-        for (state, detail) in [('m', "methylated"), ('u', "unmethylated")] {
-            assert_eq!(
-                counts("final_support", i, state),
-                execution["methylation_details"]["context_calls"][label][detail]
-                    .as_u64()
-                    .unwrap()
-            );
-        }
-    }
-    assert!(counts("pre_exclusion", 0, 'u') > counts("final_support", 0, 'u'));
-    assert!(by_stage("pre_exclusion")
-        .keys()
-        .any(|c| c.parse::<u64>().unwrap() <= 10));
-    assert!(by_stage("final_support")
-        .keys()
-        .all(|c| c.parse::<u64>().unwrap() > 10));
+    assert!(data.get("final_support").is_none());
+    let cycles = data["pre_exclusion"].as_object().unwrap();
+    assert!(cycles.keys().any(|c| c.parse::<u64>().unwrap() <= 10));
+    let unmethylated: u64 = cycles
+        .values()
+        .flat_map(|e| ["r1", "r2"].map(|mate| &e[mate][0]))
+        .flat_map(|e| ["c2t_u", "g2a_u"].map(|key| e[key].as_u64().unwrap()))
+        .sum();
+    assert!(
+        unmethylated
+            > execution["methylation_details"]["context_calls"]["cg"]["unmethylated"]
+                .as_u64()
+                .unwrap()
+    );
 
     let html = fs::read_to_string(run.join("citlali.html")).unwrap();
     assert!(html.contains("<h2 id=\"mbias\">"));

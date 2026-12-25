@@ -737,7 +737,6 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 let mbias = serde_json::to_value(summary.execution_summary.mbias.as_ref().unwrap())
                     .unwrap();
                 assert!(!mbias["pre_exclusion"].as_object().unwrap().is_empty());
-                assert_eq!(mbias["final_support"]["4"]["r1"][0]["c2t_m"], 1);
                 if let Some(prior) = &prior_mbias {
                     assert_eq!(&mbias, prior);
                 } else {
@@ -1180,25 +1179,12 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
     complete.r2.as_mut().unwrap().sequence[11] = b'A';
     let mut duplicate = complete.clone();
     duplicate.qname = b"fragment-4".to_vec();
-    let (baseline, _, complete_summary) = export_fixture(
+    let (baseline, _, _) = export_fixture(
         &[complete.clone(), duplicate.clone()],
         MoleculeGroupingPolicy::Coordinate,
         true,
     );
     assert!(baseline.starts_with("chr1\t1\t1\t0.000000\t0\t1\n"));
-    let final_support = |summary: &citlali::workflow::WorkflowSummary| {
-        serde_json::to_value(
-            &summary
-                .execution_summary
-                .mbias
-                .as_ref()
-                .unwrap()
-                .final_support,
-        )
-        .unwrap()
-    };
-    let baseline_support = final_support(&complete_summary);
-    assert_ne!(baseline_support, serde_json::json!({}));
     for (in_memory, saved, override_policy) in [
         (false, MoleculeGroupingPolicy::Coordinate, None),
         (true, MoleculeGroupingPolicy::Coordinate, None),
@@ -1219,7 +1205,6 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
             "matching partial endpoint cannot add its M"
         );
         assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(1));
-        assert_eq!(final_support(&summary), baseline_support);
         let groups = summary.execution_summary.molecule_summary.unwrap();
         assert_eq!(groups.groups, 1);
         assert_eq!(groups.duplicates, 1);
