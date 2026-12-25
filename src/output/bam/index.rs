@@ -16,6 +16,14 @@ pub enum BamIndexKind {
 }
 
 impl BamIndexKind {
+    /// The width of the smallest bins, as a power of two, and the number of levels above them.
+    pub(super) const fn geometry(self) -> (u32, u32) {
+        match self {
+            Self::Bai => (CSI_MIN_SHIFT, 5),
+            Self::Csi { min_shift, depth } => (min_shift, depth),
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Bai => "bai",

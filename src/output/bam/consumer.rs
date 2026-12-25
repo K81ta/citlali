@@ -10,10 +10,9 @@ use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
-use super::index::CSI_MIN_SHIFT;
 use super::projection::project_record_fragment;
 use super::sort_record::{BamDuplicateState, BamProjectedRecord, BamProjectedRecordCodec};
-use super::writer::{hts_base_bytes, BamWriter, HTS_INDEX_CROSSING_RESERVATION_BYTES};
+use super::writer::{hts_base_bytes, BamWriter};
 use super::{choose_index_kind, BamIndexKind, BamOutputConfig, BamOutputError};
 #[derive(Debug, Clone)]
 pub struct BamOutputStats {
@@ -166,21 +165,6 @@ impl<'a> BamConsumer<'a> {
                 projected.record.flag |= Flags::DUPLICATE.bits();
             }
             projected.duplicate_state = state;
-            let record = &projected.record;
-            if record.mapped() {
-                let start = i64::from(record.pos);
-                let end = record.index_end()?;
-                if start >> CSI_MIN_SHIFT != (end - 1) >> CSI_MIN_SHIFT {
-                    self.hts_bytes = self
-                        .hts_bytes
-                        .checked_add(HTS_INDEX_CROSSING_RESERVATION_BYTES)
-                        .ok_or_else(|| {
-                            BamOutputError::Configuration(
-                                "HTS memory reservation overflow".to_owned(),
-                            )
-                        })?;
-                }
-            }
             self.coordinate_sorter.push(projected)?;
         }
         Ok(())

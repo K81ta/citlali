@@ -56,7 +56,7 @@ jobs:
       - name: Validate BAM interoperability
         run: |
           python3 tests/bam_interop.py target/debug/citlali "$RUNNER_TEMP/picard.jar"
-          CITLALI_TEST_PICARD_JAR="$RUNNER_TEMP/picard.jar" cargo test --locked --features diagnostics --lib multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries
+          CITLALI_TEST_PICARD_JAR="$RUNNER_TEMP/picard.jar" cargo test --locked --features diagnostics --lib -- multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries indexed_queries_match_a_sequential_scan
       - name: Test the placement benchmark
         run: CITLALI_BIN="$PWD/target/debug" python3 -m unittest discover -s benchmarks/placement_bench -v
       - name: Test the real-data validation scripts
