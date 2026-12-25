@@ -23,6 +23,11 @@ class ShortFalseOverlap(unittest.TestCase):
         repeat = generate.random_bases(rng, size)
         for start in (first, first + distance):
             genome[start:start + size] = repeat
+        # Both copies of this repeat are clean, but they straddle an assembly gap.
+        invalid = first + 1500
+        for start in (invalid, invalid + distance):
+            genome[start:start + size] = repeat
+        genome[invalid + 100] = 'N'
         # An adapter-like sequence in the reference is still genomic truth.
         adapter = generate.ADAPTERS['truseq'][0]
         genome[first + size:first + size + len(adapter)] = adapter
@@ -31,7 +36,10 @@ class ShortFalseOverlap(unittest.TestCase):
             path = Path(temp) / 'ref.fa'
             path.write_text('>dev_repeat\n' + ''.join(genome) + '\n')
             fasta = Fasta(path)
-            regions = {'dev': {'direct': [['dev_repeat', first, distance, size]]}}
+            regions = {'dev': {'direct': [['dev_repeat', invalid, distance, size]]}}
+            with self.assertRaisesRegex(ValueError, 'needs unambiguous direct repeats'):
+                generate.generate(fasta, regions, 'false_overlap_short', 'dev', 1, 1)
+            regions['dev']['direct'].append(['dev_repeat', first, distance, size])
             with patch.object(generate, 'sequence', lambda rng, bases, n, regime: (bases[:n], 'I' * n)):
                 reads, truth = generate.generate(fasta, regions, 'false_overlap_short', 'dev', 1, 32)
             mates = [{h[1:]: s for h, s in zip(f.splitlines()[::4], f.splitlines()[1::4])}

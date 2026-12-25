@@ -609,10 +609,15 @@ class Panel:
             size = min(size, self.fasta.contigs[contig] - 50 - first - distance)
             low = max(12, 2 * n - distance)
             high = min(size - first_offset, n - 6)
-            if low <= high:
+            if low > high:
+                continue
+            # Source also needs two definite flanking bases for CpG context.
+            # Repeated words can be clean even when the fragment between them crosses Ns.
+            region = self.fasta.fetch(contig, first + first_offset - 2, first + distance + size + 2)
+            if set(region) <= set('ACGT'):
                 repeats.append((contig, first, distance, size, first_offset, low, high))
         if not repeats:
-            raise ValueError('false_overlap_short needs direct repeats spanning at least two read lengths')
+            raise ValueError('false_overlap_short needs unambiguous direct repeats spanning at least two read lengths')
         while True:
             contig, first, distance, size, first_offset, low, high = self.rng.choice(repeats)
             overlap = self.rng.randint(low, high)
