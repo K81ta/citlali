@@ -37,35 +37,41 @@ fn chemistry_likelihoods(mut scores: [i64; 4], comparison: ComparisonPolicy) -> 
     scores
 }
 
-/// A bound on the emission sum, with the aggregate deficit below a
-/// two-bit reward. These quantities are additive across query intervals.
+/// A bound on the emission sum, with the aggregate deficits below a two-bit
+/// and a one-bit reward. These quantities are additive across query intervals.
 #[derive(Clone, Copy, Default)]
 pub(super) struct EmissionUpper {
     pub(super) score: i128,
     insertion_deficit: i128,
+    insertion_deficit_1bit: i128,
 }
 
-const INSERTION_REWARD: i128 = 2 * LN_TWO as i128;
+const LN_TWO_128: i128 = LN_TWO as i128;
+const INSERTION_REWARD: i128 = 2 * LN_TWO_128;
 
 impl EmissionUpper {
     pub(super) fn include(&mut self, emission: i64) {
         let score = i128::from(emission.max(0));
         self.score += score;
         self.insertion_deficit += (INSERTION_REWARD - score).max(0);
+        self.insertion_deficit_1bit += (LN_TWO_128 - score).max(0);
     }
 
     pub(super) fn after(self, first: Self) -> Self {
         Self {
             score: self.score - first.score,
             insertion_deficit: self.insertion_deficit - first.insertion_deficit,
+            insertion_deficit_1bit: self.insertion_deficit_1bit - first.insertion_deficit_1bit,
         }
     }
 }
 
 /// A path with both an insertion and a deletion pays at least two opens.
-/// Inserting i bases also forgoes at least i * INSERTION_REWARD minus
-/// the total deficit of all observations below that reward. Use the
-/// tighter of this bound and the gap-only bound, including equality.
+/// For any reward R >= 0, inserting i bases also forgoes at least i * R minus
+/// the total deficit of all observations below R. Two bits suit bases that
+/// distinguish four letters, and one bit suits converted bases, which would
+/// otherwise add one bit of deficit each. Use the tightest of these two
+/// bounds and the gap-only bound, including equality.
 pub(super) fn gap_band(
     n: usize,
     m: usize,
@@ -80,10 +86,12 @@ pub(super) fn gap_band(
         - i128::from(score)
         - n.abs_diff(m) as i128 * extend
         - 2 * (i128::from(open) - extend);
-    let budget_with_emissions =
-        paired_budget + upper.insertion_deficit - net_insertions as i128 * INSERTION_REWARD;
+    let emission_bound = |reward: i128, deficit: i128| {
+        (paired_budget + deficit - net_insertions as i128 * reward) / (2 * extend + reward)
+    };
     let pairs = (paired_budget / (2 * extend))
-        .min(budget_with_emissions / (2 * extend + INSERTION_REWARD))
+        .min(emission_bound(INSERTION_REWARD, upper.insertion_deficit))
+        .min(emission_bound(LN_TWO_128, upper.insertion_deficit_1bit))
         .clamp(0, n.min(m) as i128) as usize;
     (pairs + net_insertions, pairs + m.saturating_sub(n))
 }
@@ -505,5 +513,266 @@ mod tests {
             assert_eq!(first.event, BaseEvent::Exact);
             assert_eq!(second.event, BaseEvent::ChemistryConsistent);
         }
+    }
+
+    const COMPARISONS: [ComparisonPolicy; 3] = [
+        ComparisonPolicy::Dna,
+        ComparisonPolicy::Meth(MethConversion::C2T),
+        ComparisonPolicy::Meth(MethConversion::G2A),
+    ];
+    /// Substitution, gap-open and gap-extension costs: the mapper's costs, and
+    /// cheap ones under which short spans also have competitive mixed gaps.
+    const COSTS: [(u64, u64, u64); 3] = [
+        (5 << 32, 7 << 32, 1 << 30),
+        (5 << 32, 1 << 31, 1 << 30),
+        (4 << 32, 1 << 29, 1 << 29),
+    ];
+
+    fn random(state: &mut u64, n: usize) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state % n as u64) as usize
+    }
+
+    fn genomic(observations: &[(u8, u8)], comparison: ComparisonPolicy) -> [i64; 4] {
+        let observations: Vec<_> = observations
+            .iter()
+            .map(|&(base, phred)| {
+                RawBaseObservation::new(base, phred, ObservationOrientation::AsObserved)
+            })
+            .collect();
+        genomic_likelihoods(prepare_likelihoods(&observations), comparison)
+    }
+
+    /// The bound without the one-bit reward.
+    fn two_bit_only(upper: EmissionUpper) -> EmissionUpper {
+        EmissionUpper {
+            insertion_deficit_1bit: i128::MAX / 2,
+            ..upper
+        }
+    }
+
+    /// The best score of any global affine path for each number of inserted
+    /// bases, which also fixes the number of deleted bases. No band applies.
+    fn best_by_insertions(
+        query: &[[i64; 4]],
+        reference: &[u8],
+        comparison: ComparisonPolicy,
+        (substitution, open, extend): (u64, u64, u64),
+    ) -> Vec<Option<i64>> {
+        let (n, m) = (query.len(), reference.len());
+        let (open, extend) = (open as i64, extend as i64);
+        // Cells hold the best match, insertion and deletion states.
+        let mut table = vec![[None::<i64>; 3]; (n + 1) * (m + 1) * (n + 1)];
+        let at = |i: usize, j: usize, inserted: usize| (i * (m + 1) + j) * (n + 1) + inserted;
+        table[0][0] = Some(0);
+        let best = |cell: [Option<i64>; 3]| cell.into_iter().flatten().max();
+        let gap = |cell: [Option<i64>; 3], state: usize| {
+            best(cell)
+                .map(|score| score - open)
+                .max(cell[state].map(|score| score - extend))
+        };
+        for i in 0..=n {
+            for j in 0..=m {
+                for inserted in 0..=i {
+                    if (i, j) == (0, 0) {
+                        continue;
+                    }
+                    let matched = (i > 0 && j > 0)
+                        .then(|| best(table[at(i - 1, j - 1, inserted)]))
+                        .flatten()
+                        .map(|score| {
+                            let base = prepare_reference_base(reference[j - 1]);
+                            score + base.score(query[i - 1], comparison, substitution)
+                        });
+                    let insertion = (i > 0 && inserted > 0)
+                        .then(|| gap(table[at(i - 1, j, inserted - 1)], 1))
+                        .flatten();
+                    let deletion = (j > 0)
+                        .then(|| gap(table[at(i, j - 1, inserted)], 2))
+                        .flatten();
+                    table[at(i, j, inserted)] = [matched, insertion, deletion];
+                }
+            }
+        }
+        (0..=n)
+            .map(|inserted| best(table[at(n, m, inserted)]))
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct BandCases {
+        narrowed: usize,
+        attained: usize,
+        optimal_with_insertion: usize,
+        optimal_with_deletion: usize,
+        optimal_with_both: usize,
+    }
+
+    /// If a path is optimal or tied for the optimum, its score is the one that
+    /// sets the band. Requiring every path to fit the band of its own score
+    /// covers all of these paths, and also those above a lower known score.
+    fn assert_band_keeps_paths(
+        query: &[[i64; 4]],
+        reference: &[u8],
+        comparison: ComparisonPolicy,
+        costs: (u64, u64, u64),
+        cases: &mut BandCases,
+    ) {
+        let (n, m) = (query.len(), reference.len());
+        let upper = emission_upper(query.iter().copied());
+        let scores = best_by_insertions(query, reference, comparison, costs);
+        let optimum = scores.iter().flatten().copied().max().unwrap();
+        for (insertions, score) in scores.iter().enumerate() {
+            let &Some(score) = score else { continue };
+            let deletions = insertions + m - n;
+            let band = gap_band(n, m, upper, score, costs.1, costs.2);
+            assert!(
+                insertions <= band.0 && deletions <= band.1,
+                "{comparison:?} {costs:?} {query:?} {reference:?} \
+                 {insertions} insertions, {deletions} deletions, band {band:?}"
+            );
+            let wider = gap_band(n, m, two_bit_only(upper), score, costs.1, costs.2);
+            assert!(band.0 <= wider.0 && band.1 <= wider.1);
+            if band != wider {
+                cases.narrowed += 1;
+                cases.attained += usize::from(band == (insertions, deletions));
+            }
+            if score == optimum {
+                cases.optimal_with_insertion += usize::from(insertions > 0);
+                cases.optimal_with_deletion += usize::from(deletions > 0);
+                cases.optimal_with_both += usize::from(insertions > 0 && deletions > 0);
+            }
+        }
+    }
+
+    impl BandCases {
+        fn assert_covered(&self, comparison: ComparisonPolicy) {
+            assert!(self.optimal_with_insertion > 0, "{comparison:?}");
+            assert!(self.optimal_with_deletion > 0, "{comparison:?}");
+            assert!(self.optimal_with_both > 0, "{comparison:?}");
+            if comparison != ComparisonPolicy::Dna {
+                assert!(self.narrowed > 0, "{comparison:?}");
+                assert!(self.attained > 0, "{comparison:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gap_band_keeps_every_optimal_path_of_all_short_spans() {
+        const MAX: usize = 3;
+        let words = |alphabet: usize| {
+            (1..=MAX as u32).flat_map(move |length| {
+                (0..alphabet.pow(length)).map(move |word| {
+                    (0..length)
+                        .map(|k| word / alphabet.pow(k) % alphabet)
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        for comparison in COMPARISONS {
+            // The four letters at a high and at a low quality.
+            let atoms: [_; 8] = std::array::from_fn(|atom| {
+                genomic(&[(b"ACGT"[atom % 4], [40, 3][atom / 4])], comparison)
+            });
+            let mut cases = BandCases::default();
+            for query in words(atoms.len()) {
+                let query: Vec<_> = query.into_iter().map(|atom| atoms[atom]).collect();
+                for reference in words(4) {
+                    let reference: Vec<_> = reference.into_iter().map(|b| b"ACGT"[b]).collect();
+                    for costs in COSTS {
+                        assert_band_keeps_paths(&query, &reference, comparison, costs, &mut cases);
+                    }
+                }
+            }
+            cases.assert_covered(comparison);
+        }
+    }
+
+    #[test]
+    fn gap_band_keeps_every_optimal_path_of_random_spans() {
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for comparison in COMPARISONS {
+            let mut cases = BandCases::default();
+            for round in 0..600 {
+                let length = 8 + random(&mut state, 25);
+                // Few letters make repeats, whose gaps have many placements.
+                let letters = 2 + random(&mut state, 3);
+                let reference: Vec<u8> = (0..length)
+                    .map(|_| b"CTGA"[random(&mut state, letters)])
+                    .collect();
+                let mut bases = reference.clone();
+                for _ in 0..random(&mut state, 4) {
+                    let at = random(&mut state, bases.len());
+                    let size = 1 + random(&mut state, 3);
+                    match random(&mut state, 3) {
+                        0 => bases[at] = b"ACGT"[random(&mut state, 4)],
+                        1 => {
+                            let inserted: Vec<_> =
+                                (0..size).map(|_| b"ACGT"[random(&mut state, 4)]).collect();
+                            bases.splice(at..at, inserted);
+                        }
+                        _ => {
+                            let end = (at + size).min(bases.len());
+                            if end - at < bases.len() {
+                                bases.drain(at..end);
+                            }
+                        }
+                    }
+                }
+                let query: Vec<_> = bases
+                    .into_iter()
+                    .map(|base| {
+                        let converted = random(&mut state, 4) != 0;
+                        let base = match (comparison, base) {
+                            (ComparisonPolicy::Meth(MethConversion::C2T), b'C') if converted => {
+                                b'T'
+                            }
+                            (ComparisonPolicy::Meth(MethConversion::G2A), b'G') if converted => {
+                                b'A'
+                            }
+                            _ => base,
+                        };
+                        // One or two mates, sometimes with a poor quality.
+                        let mates = 1 + random(&mut state, 2);
+                        let observations: Vec<_> = (0..mates)
+                            .map(|_| (base, [0, 3, 12, 30, 40, 40][random(&mut state, 6)]))
+                            .collect();
+                        genomic(&observations, comparison)
+                    })
+                    .collect();
+                let costs = COSTS[round % COSTS.len()];
+                assert_band_keeps_paths(&query, &reference, comparison, costs, &mut cases);
+            }
+            cases.assert_covered(comparison);
+        }
+    }
+
+    #[test]
+    fn one_bit_reward_narrows_the_band_of_converted_spans() {
+        let (_, open, extend) = COSTS[0];
+        for (comparison, pattern) in [
+            (ComparisonPolicy::Meth(MethConversion::C2T), b"TA"),
+            (ComparisonPolicy::Meth(MethConversion::G2A), b"AT"),
+        ] {
+            // Half of the 150 bases belong to the converted class.
+            let upper =
+                emission_upper((0..150).map(|i| genomic(&[(pattern[i % 2], 40)], comparison)));
+            for (nats, before, after) in [(20, 13, 5), (30, 33, 13), (40, 41, 22)] {
+                let score = upper.score as i64 - (nats << 32);
+                let band = |upper| gap_band(150, 150, upper, score, open, extend);
+                assert_eq!(band(two_bit_only(upper)), (before, before), "{nats} nats");
+                assert_eq!(band(upper), (after, after), "{nats} nats");
+            }
+        }
+        // Unconverted bases carry two bits, so the two-bit reward stays tighter.
+        let upper =
+            emission_upper((0..150).map(|i| genomic(&[(b"AT"[i % 2], 40)], ComparisonPolicy::Dna)));
+        let score = upper.score as i64 - (40 << 32);
+        assert_eq!(
+            gap_band(150, 150, upper, score, open, extend),
+            gap_band(150, 150, two_bit_only(upper), score, open, extend)
+        );
     }
 }
