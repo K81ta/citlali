@@ -13,6 +13,7 @@ reported minus true coordinate (forward reference direction), with missing value
 """
 
 import argparse
+import filecmp
 import hashlib
 import json
 import platform
@@ -28,7 +29,7 @@ from score import SECTIONS, evaluate, markdown, write_wrong_mapq20
 
 ROOT = Path(__file__).parents[2]
 SAME_AS_PRODUCTION = ('mapping.citlali-fragments', 'methylation.cov.gz')
-DIAGNOSTIC_EVIDENCE = ('alignments.bam', 'stage_trace.jsonl.gz', 'molecule_cpg_calls.tsv.gz', 'summary.json')
+SCORED_OUTPUTS = ('alignments.bam', 'stage_trace.jsonl.gz', 'molecule_cpg_calls.tsv.gz', 'summary.json')
 
 
 def output(*command):
@@ -49,14 +50,12 @@ def digest(path, algorithm):
 
 def fingerprint(out, files):
     evidence = {}
-    for path, required in files:
+    for path in files:
         key = path.relative_to(out).as_posix()
         try:
             evidence[key] = digest(path, 'sha256')
         except FileNotFoundError:
-            if required:
-                sys.exit(f'missing benchmark evidence: {path}')
-            evidence[key] = None
+            sys.exit(f'missing benchmark evidence: {path}')
     return evidence
 
 
@@ -68,10 +67,11 @@ def require_same(expected, observed, label):
 
 
 def evaluate_run(job):
-    fasta, reads, run, exhaustive = job
+    fasta, reads, run, paired, exhaustive = job
     fasta = Fasta(fasta)
     case_rows = []
-    result = evaluate(fasta, reads, 'citlali', run, SmallReference(fasta) if exhaustive else None, case_rows=case_rows)
+    result = evaluate(fasta, reads, 'citlali', run, SmallReference(fasta) if exhaustive else None,
+                      case_rows=case_rows, paired=paired)
     if 'wrong_loci_at_mapq20' in result:
         write_wrong_mapq20(run, case_rows)
     (run / 'score.json').write_text(json.dumps(result, indent=1) + '\n')
@@ -100,35 +100,17 @@ def main():
     out = args.out.resolve()
     previous = json.loads((out / 'manifest.json').read_text()) if args.rescore else None
     fresh = previous is None
-    compare_production = bool(args.against) if fresh else 'same_output_as_production' in previous
     if args.rescore and args.against:
         parser.error('--against only applies to a new mapping run; --rescore keeps the recorded comparison')
 
-    def truth_md5():
-        try:
-            return {p: digest(out / 'reads' / p / 'truth.tsv.gz', 'md5') for p in args.panels}
-        except FileNotFoundError as exc:
-            sys.exit(f'missing benchmark truth: {exc.filename}')
+    if not fresh and not previous.get('evidence_sha256'):
+        sys.exit('--rescore cannot verify this older manifest; map again in a new output directory')
 
-    if not fresh:
-        if 'truth_md5' in previous:
-            require_same(previous['truth_md5'], truth_md5(), '--rescore truth differs from the mapping run')
-        if not previous.get('evidence_sha256') or 'truth_md5' not in previous:
-            sys.exit('--rescore cannot verify this older manifest; map again in a new output directory')
-
-    regions, fasta = json.loads(args.regions.read_text()), Fasta(args.fasta)
-    current_revision = output('git', 'rev-parse', 'HEAD')
-    current_dirty = bool(output('git', 'status', '--porcelain'))
-    python_version = platform.python_version()
     arms = {
         panel: ['baseline', 'enlarged budget', 'injected truth'] if panel in args.arm_panels else ['baseline']
         for panel in args.panels
     }
     settings = {
-        'reference': {'name': args.reference_name or args.fasta.name, 'md5': digest(args.fasta, 'md5'),
-                      'contigs': len(fasta.contigs), 'bases': sum(fasta.contigs.values()),
-                      'regions_md5': digest(args.regions, 'md5'),
-                      'regions': {kind: len(found) for kind, found in regions[args.split].items()}},
         'split': args.split, 'seed': args.seed, 'pairs_per_panel': args.pairs,
         'panels': {p: dict(zip(('mode', 'read_length', 'paired'), generate.PANELS[p])) for p in args.panels},
         'arms': arms, 'exhaustive_oracle': args.exhaustive,
@@ -136,35 +118,48 @@ def main():
     if not fresh:
         require_same({key: previous[key] for key in settings}, settings,
                      '--rescore needs the settings of the mapping run')
-    else:
+
+    regions, fasta = json.loads(args.regions.read_text()), Fasta(args.fasta)
+    reference = {
+        'name': args.reference_name or args.fasta.name, 'md5': digest(args.fasta, 'md5'),
+        'contigs': len(fasta.contigs), 'bases': sum(fasta.contigs.values()),
+        'regions_md5': digest(args.regions, 'md5'),
+        'regions': {kind: len(found) for kind, found in regions[args.split].items()},
+    }
+    if not fresh and previous['reference'] != reference:
+        sys.exit('--rescore needs the settings of the mapping run: reference')
+    settings['reference'] = reference
+
+    current_revision = output('git', 'rev-parse', 'HEAD')
+    current_dirty = bool(output('git', 'status', '--porcelain'))
+    python_version = platform.python_version()
+    if fresh:
         versions = {
             'citlali-bench-diag md5': digest(args.bench, 'md5'),
             'citlali-bench-diag sha256': digest(args.bench, 'sha256'),
             'python': python_version,
         }
-        if compare_production:
+        if args.against:
             versions['production citlali'] = output(args.against.resolve(), '--version')
             versions['production citlali md5'] = digest(args.against, 'md5')
             versions['production citlali sha256'] = digest(args.against, 'sha256')
         out.mkdir(parents=True)
 
-    jobs, input_evidence, input_files, run_files = {}, {}, [], []
+    jobs, files, identical = {}, [], {}
     for panel in args.panels:
         reads = out / 'reads' / panel
         mode, _, paired = generate.PANELS[panel]
-        panel_files = [(reads / 'R1.fastq.gz', True), (reads / 'R2.fastq.gz', bool(paired)),
-                       (reads / 'truth.tsv.gz', True)]
-        input_files.extend(panel_files)
+        files.extend((reads / 'R1.fastq.gz', reads / 'truth.tsv.gz'))
+        if paired:
+            files.append(reads / 'R2.fastq.gz')
         if fresh:
             generate.write_panel(fasta, regions, panel, args.split, args.seed, args.pairs, reads)
-            input_evidence.update(fingerprint(out, panel_files))
         inputs = ['-r', args.index, '-1', reads / 'R1.fastq.gz', *(['-2', reads / 'R2.fastq.gz'] if paired else []),
                   '-t', str(args.threads)]
         if panel == 'pbat':
             # The opposite mate can copy a primer at the end of a short fragment.
             trim = str(generate.REGIMES[args.split]['trim'])
             inputs += ['--trim', trim, '--trim-3p', trim, '--end-3p', 'fragment']
-        parity_files = SAME_AS_PRODUCTION[:1 if mode == 'dna' else 2]
         options = {'baseline': [], 'enlarged budget': ['--enlarge-budget'],
                    'injected truth': ['--inject-truth', reads / 'truth.tsv.gz']}
         for arm in arms[panel]:
@@ -172,22 +167,25 @@ def main():
             if fresh:
                 run.parent.mkdir(exist_ok=True)
                 execute([args.bench, '--mode', mode, *inputs, '-o', run, *options[arm]], f'{run}.log')
-            jobs[panel, arm] = args.fasta, reads, run, args.exhaustive
-            run_files.extend((run / name, True) for name in (*DIAGNOSTIC_EVIDENCE, *parity_files))
-        if compare_production:
+            jobs[panel, arm] = args.fasta, reads, run, paired, args.exhaustive
+            files.extend(run / name for name in SCORED_OUTPUTS)
+        if fresh and args.against:
             run = out / 'runs' / f'{panel}.production'
-            if fresh:
-                analysis = ['dna'] if mode == 'dna' else ['meth', '-d', mode]
-                execute([args.against, 'run', *analysis, *inputs, '-o', run], f'{run}.log')
-            run_files.extend((run / name, True) for name in parity_files)
+            baseline = out / 'runs' / f'{panel}.baseline'
+            analysis = ['dna'] if mode == 'dna' else ['meth', '-d', mode]
+            execute([args.against, 'run', *analysis, *inputs, '-o', run], f'{run}.log')
+            names = SAME_AS_PRODUCTION[:1 if mode == 'dna' else 2]
+            identical[panel] = all((run / name).is_file() and (baseline / name).is_file()
+                                   and filecmp.cmp(run / name, baseline / name, shallow=False)
+                                   for name in names)
         print(panel, flush=True)
 
-    observed_inputs = fingerprint(out, input_files)
-    if fresh:
-        require_same(input_evidence, observed_inputs, 'benchmark inputs changed during mapping')
-    evidence = observed_inputs | fingerprint(out, run_files)
+    evidence = fingerprint(out, files)
     if not fresh:
-        require_same(previous['evidence_sha256'], evidence, '--rescore evidence differs from the mapping run')
+        # A prior manifest may also list files used only for the parity check.
+        stored = previous['evidence_sha256']
+        expected = {key: stored[key] for key in evidence if key in stored}
+        require_same(expected, evidence, '--rescore evidence differs from the mapping run')
         manifest = previous
     else:
         manifest = settings | {
@@ -197,17 +195,9 @@ def main():
             'threads': args.threads,
             'contigs_of_split': generate.split_contigs(fasta.contigs, args.split),
             'regime': generate.REGIMES[args.split],
-            'truth_md5': truth_md5(),
             'evidence_sha256': evidence,
         }
-        if compare_production:
-            identical = {
-                panel: all(evidence[f'runs/{panel}.production/{name}'] == evidence[f'runs/{panel}.baseline/{name}']
-                           for name in SAME_AS_PRODUCTION[:1 if generate.PANELS[panel][0] == 'dna' else 2])
-                for panel in args.panels
-            }
-            if not all(identical.values()):
-                sys.exit(f'the diagnostic run differs from production: {identical}')
+        if args.against:
             manifest['same_output_as_production'] = identical
 
     with ProcessPoolExecutor(args.threads) as pool:
@@ -235,6 +225,8 @@ def main():
            if args.exhaustive else '')
         + '`equal_cost_alt` and `lower_cost_alt` compare the reported path with the true one only. They do not prove '
         'that a read is ambiguous genome-wide.\n\n' + markdown(table))
+    if not all(identical.values()):
+        sys.exit(f'the diagnostic run differs from production: {identical}')
 
 
 if __name__ == '__main__':

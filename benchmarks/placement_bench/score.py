@@ -257,8 +257,12 @@ def shared(first, second):
     return sum(max(0, min(b, d) - max(a, c)) for a, b in first for c, d in second)
 
 
-def load_truth(panel, fasta):
-    files = [f for f in (panel / 'R1.fastq.gz', panel / 'R2.fastq.gz') if f.exists()]
+def load_truth(panel, fasta, *, paired=None):
+    files = (panel / 'R1.fastq.gz', panel / 'R2.fastq.gz')
+    if paired is None:
+        files = [f for f in files if f.exists()]
+    elif not paired:
+        files = files[:1]
     reads = defaultdict(list)
     for file in files:
         for name, bases, _ in read_fastq(file):
@@ -1087,9 +1091,9 @@ def read_biscuit(run, truths, fasta):
     return alignments, calls, discarded, totals, difference
 
 
-def evaluate(fasta, panel, tool, run, exhaustive=None, *, case_rows=None):
+def evaluate(fasta, panel, tool, run, exhaustive=None, *, case_rows=None, paired=None):
     """All sections for one run. `exhaustive` is a SmallReference or None."""
-    truths = load_truth(Path(panel), fasta)
+    truths = load_truth(Path(panel), fasta, paired=paired)
     run, trace, notes = Path(run), None, []
     if tool == 'citlali':
         alignments, calls, discarded, trace = read_citlali(run)

@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -47,7 +48,7 @@ class RescoreTest(unittest.TestCase):
         generate.start()
         self.addCleanup(generate.stop)
         self.start_stub('ProcessPoolExecutor', InlinePool)
-        self.evaluate = self.start_stub('evaluate_run', return_value={'totals': {'correct': [1, 1]}})
+        self.evaluate = self.start_stub('evaluate_run', side_effect=self.score_run)
 
     def start_stub(self, name, *args, **kwargs):
         stub = patch.object(run_baseline, name, *args, **kwargs)
@@ -59,6 +60,8 @@ class RescoreTest(unittest.TestCase):
             return self.scorer
         if args == ('git', 'status', '--porcelain'):
             return ' M score.py' if self.dirty else ''
+        if len(args) == 2 and args[1] == '--version':
+            return 'citlali test'
         raise AssertionError(args)
 
     @staticmethod
@@ -73,8 +76,14 @@ class RescoreTest(unittest.TestCase):
     def write_run(command, log):
         out = command[command.index('-o') + 1]
         out.mkdir()
-        for name in (*run_baseline.DIAGNOSTIC_EVIDENCE, *run_baseline.SAME_AS_PRODUCTION):
+        for name in (*run_baseline.SCORED_OUTPUTS, *run_baseline.SAME_AS_PRODUCTION):
             (out / name).write_text('{"name":"r","payload":"original"}\n')
+
+    @staticmethod
+    def score_run(job):
+        result = {'totals': {'correct': [1, 1]}}
+        (job[2] / 'score.json').write_text(json.dumps(result))
+        return result
 
     def invoke(self, *args):
         argv = ['run_baseline.py', str(self.fasta), 'index', str(self.regions), str(self.out),
@@ -83,12 +92,12 @@ class RescoreTest(unittest.TestCase):
         with patch.object(sys, 'argv', argv), redirect_stdout(StringIO()):
             run_baseline.main()
 
-    def refuse(self, error):
+    def refuse(self, error, *args):
         before = {name: (self.out / name).read_bytes()
                   for name in ('manifest.json', 'breakdown.json', 'breakdown.md')}
         self.evaluate.reset_mock()
         with self.assertRaisesRegex(SystemExit, error):
-            self.invoke('--rescore')
+            self.invoke('--rescore', *args)
         self.evaluate.assert_not_called()
         self.assertEqual(before, {name: (self.out / name).read_bytes() for name in before})
 
@@ -98,7 +107,7 @@ class RescoreTest(unittest.TestCase):
         self.assertEqual(self.mapper.call_count, 4)
         self.assertEqual(self.evaluate.call_count, 4)
         self.assertIn('reads/wgbs_pe100/R2.fastq.gz', before['evidence_sha256'])
-        self.assertIsNone(before['evidence_sha256']['reads/single_end/R2.fastq.gz'])
+        self.assertNotIn('reads/single_end/R2.fastq.gz', before['evidence_sha256'])
         self.assertIn('runs/wgbs_pe100.injected/stage_trace.jsonl.gz', before['evidence_sha256'])
         self.binary.unlink()
         self.scorer = 'new-scorer'
@@ -107,21 +116,45 @@ class RescoreTest(unittest.TestCase):
         self.assertEqual(self.mapper.call_count, 4)
         self.assertEqual(self.evaluate.call_count, 8)
         after = json.loads(self.manifest.read_text())
-        for key in ('revision', 'versions', 'uncommitted_changes', 'evidence_sha256', 'truth_md5'):
+        for key in ('revision', 'versions', 'uncommitted_changes', 'evidence_sha256'):
             self.assertEqual(after[key], before[key])
         self.assertEqual(after['scoring_revision'], 'new-scorer')
         self.assertTrue(after['scoring_uncommitted_changes'])
 
-    def test_input_change_during_mapping_is_refused_before_recording_evidence(self):
-        def change_input(command, log):
-            self.write_run(command, log)
-            write_gzip(command[command.index('-1') + 1], '@r\nTCGT\n+\nIIII\n')
+    def test_different_panels_get_a_settings_error_before_opening_evidence(self):
+        self.invoke()
+        self.refuse(r'needs the settings of the mapping run: arms, panels', '--panels', 'dna')
 
-        self.mapper.side_effect = change_input
-        with self.assertRaisesRegex(SystemExit, 'inputs changed during mapping'):
-            self.invoke()
-        self.evaluate.assert_not_called()
-        self.assertFalse(self.manifest.exists())
+    def test_parity_mismatch_saves_scores_and_can_be_rescored_without_parity_files(self):
+        def change_production(command, log):
+            self.write_run(command, log)
+            out = command[command.index('-o') + 1]
+            if out.name == 'wgbs_pe100.production':
+                (out / 'methylation.cov.gz').write_text('not the diagnostic counts')
+
+        self.mapper.side_effect = change_production
+        with self.assertRaisesRegex(SystemExit, 'diagnostic run differs from production'):
+            self.invoke('--against', str(self.binary))
+
+        before = json.loads(self.manifest.read_text())
+        self.assertEqual(before['same_output_as_production'], {'wgbs_pe100': False, 'single_end': True})
+        self.assertNotIn('truth_md5', before)
+        self.assertTrue((self.out / 'breakdown.json').is_file())
+        self.assertTrue((self.out / 'runs/wgbs_pe100.baseline/score.json').is_file())
+        self.assertTrue(all(not key.endswith(run_baseline.SAME_AS_PRODUCTION) and '.production/' not in key
+                            for key in before['evidence_sha256']))
+        for panel in ('wgbs_pe100', 'single_end'):
+            shutil.rmtree(self.out / 'runs' / f'{panel}.production')
+        for run in (self.out / 'runs').iterdir():
+            if run.is_dir():
+                for name in run_baseline.SAME_AS_PRODUCTION:
+                    (run / name).unlink()
+
+        self.invoke('--rescore')
+        self.assertEqual(self.mapper.call_count, 6)
+        self.assertEqual(self.evaluate.call_count, 8)
+        self.assertEqual(json.loads(self.manifest.read_text())['same_output_as_production'],
+                         before['same_output_as_production'])
 
     def test_changed_read_bases_with_the_same_name_are_refused(self):
         self.invoke()
@@ -134,16 +167,29 @@ class RescoreTest(unittest.TestCase):
         trace.write_text('{"name":"r","payload":"stale"}\n')
         self.refuse(r'evidence differs.*runs/wgbs_pe100.baseline/stage_trace.jsonl.gz')
 
-    def test_adding_an_unobserved_mate_is_refused(self):
+    def test_stray_r2_is_ignored_for_single_end_scoring(self):
         self.invoke()
-        write_gzip(self.out / 'reads/single_end/R2.fastq.gz', '@r\nTGCA\n+\nIIII\n')
-        self.refuse(r'evidence differs.*reads/single_end/R2.fastq.gz')
+        r2 = self.out / 'reads/single_end/R2.fastq.gz'
+        for payload in (b'stray file', b'changed stray file'):
+            r2.write_bytes(payload)
+            self.invoke('--rescore')
+            self.assertFalse(self.evaluate.call_args.args[0][3])
+        self.assertEqual(self.mapper.call_count, 4)
+        self.assertEqual(self.evaluate.call_count, 12)
 
-    def test_old_truth_digest_is_checked_and_old_manifests_are_refused(self):
+    def test_missing_r2_is_refused_for_paired_scoring(self):
+        self.invoke()
+        (self.out / 'reads/wgbs_pe100/R2.fastq.gz').unlink()
+        self.refuse(r'missing benchmark evidence:.*reads/wgbs_pe100/R2.fastq.gz')
+
+    def test_changed_truth_is_refused(self):
+        self.invoke()
+        write_gzip(self.out / 'reads/wgbs_pe100/truth.tsv.gz', 'read_name\tcontrol_tag\nr\tchanged\n')
+        self.refuse(r'evidence differs.*reads/wgbs_pe100/truth.tsv.gz')
+
+    def test_old_manifests_without_fingerprints_are_refused(self):
         self.invoke()
         legacy = json.loads(self.manifest.read_text())
         legacy.pop('evidence_sha256')
         self.manifest.write_text(json.dumps(legacy))
         self.refuse('cannot verify this older manifest')
-        write_gzip(self.out / 'reads/wgbs_pe100/truth.tsv.gz', 'read_name\tcontrol_tag\nr\tchanged\n')
-        self.refuse('truth differs from the mapping run: wgbs_pe100')

@@ -436,8 +436,6 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
             "cases.tsv",
             "--trim-range",
             "0:1:1",
-            "--ignore-range",
-            "0:1:1",
             "-t",
             "2",
             "-m",
@@ -447,7 +445,7 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
         ],
     );
     let sweep = fs::read_to_string(root.join("cal/calibrate-sweep.tsv")).unwrap();
-    assert_eq!(sweep.lines().count(), 1 + 2 * 2 * 2);
+    assert_eq!(sweep.lines().count(), 1 + 2 * 2);
     assert!(sweep.contains("r1-3p") && !sweep.contains("r2-"));
     let rows = fs::read_to_string(root.join("cal/calibrate.tsv")).unwrap();
     let zero: Vec<_> = rows.lines().nth(1).unwrap().split('\t').collect();
@@ -517,7 +515,11 @@ fn reject_absent_mate_in_flags_and_candidate_tables() {
         ("run", vec!["--max-mate-gap", "5000"], "--r2"),
         ("run", vec!["--trim", "0,0"], "R1,R2"),
         ("run", vec!["--ignore-3p", "3,0"], "R1,R2"),
-        ("calibrate", vec!["--ends", "r2-3p"], "R2"),
+        (
+            "calibrate",
+            vec!["--trim-range", "0:1:1", "--ends", "r2-3p"],
+            "R2",
+        ),
         ("calibrate", vec!["--cases", "cases.tsv"], "cases.tsv:2"),
     ] {
         let mut args = vec![
@@ -575,7 +577,7 @@ fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
     fs::write(root.join("prefix.fq"), &prefix).unwrap();
     fs::write(
         root.join("cases.tsv"),
-        "name\ttrim\tignore\ttrim-3p\tignore-3p\njoint\t1\t2\t1\t1\n",
+        "name\ttrim\tignore\ttrim-3p\tignore-3p\njoint\t1\t2\t1\t1\nignore-only\t\t2\t\t\n",
     )
     .unwrap();
 
@@ -599,8 +601,6 @@ fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
             "--cases",
             "cases.tsv",
             "--trim-range",
-            "0:1:1",
-            "--ignore-range",
             "0:1:1",
             "-t",
             "1",
@@ -686,11 +686,19 @@ fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
     let changes = fs::read_to_string(root.join("cal-no-dedup/calibrate-changes.tsv")).unwrap();
     let mut lines = changes.lines();
     let head: Vec<_> = lines.next().unwrap().split('\t').collect();
-    let mut saw_ignore_edge = false;
+    let ignore_id = no_dedup_rows
+        .lines()
+        .find(|l| l.contains(r#"["ignore-only"]"#))
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap();
+    let mut saw_ignore_case = false;
     for line in lines {
         let row: BTreeMap<_, _> = head.iter().copied().zip(line.split('\t')).collect();
-        if row["along"] == "ignore" {
-            saw_ignore_edge = true;
+        if row["to_condition"] == ignore_id {
+            saw_ignore_case = true;
+            assert_eq!(row["kind"], "case");
             assert_eq!(row["matched_groups"], "2", "{row:?}");
         }
         for partial_col in [
@@ -704,5 +712,5 @@ fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
             assert_eq!(row[partial_col], "0", "expected 0 for {partial_col}");
         }
     }
-    assert!(saw_ignore_edge);
+    assert!(saw_ignore_case);
 }

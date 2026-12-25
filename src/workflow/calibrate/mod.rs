@@ -48,7 +48,6 @@ pub(crate) struct Request {
     pub pairs: u64,
     pub ends: Vec<Axis>,
     pub trim_range: Option<SweepRange>,
-    pub ignore_range: SweepRange,
     pub cases: Option<PathBuf>,
     pub molecule_grouping: MoleculeGroupingPolicy,
 }
@@ -170,7 +169,6 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         Condition::from(request.end_intervals),
         &request.ends,
         request.trim_range,
-        request.ignore_range,
         request.cases.as_deref(),
         paired,
         memory.budget_bytes,
@@ -306,7 +304,6 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             from: e.from,
             to: e.to,
             axis: e.axis,
-            along: e.along,
             kind: e.kind,
             placement: placement_deltas.get(&key).cloned(),
             molecular: compared[&(e.from, e.to)].clone(),
