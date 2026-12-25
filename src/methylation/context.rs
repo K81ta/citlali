@@ -60,12 +60,8 @@ pub(crate) fn reference_context(
     for (offset, slot) in (1..length).zip(&mut oriented[1..]) {
         *slot = match chemistry {
             Conversion::C2T => decode(coordinate + offset)?,
-            Conversion::G2A => {
-                let Some(base) = complement_base(decode(coordinate - offset)?) else {
-                    return Ok(Some(CytosineContext::Unresolved));
-                };
-                base
-            }
+            // Keep unknown flanks for the classifier: CG needs only the next base.
+            Conversion::G2A => complement_base(decode(coordinate - offset)?).unwrap_or(b'N'),
         };
     }
     Ok(Some(classify_oriented_context(
@@ -117,7 +113,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
-        std::fs::write(&fasta, b">chr1\nCGCAGCTGC\n>chr2\nGNCG\n").unwrap();
+        std::fs::write(&fasta, b">chr1\nCGCAGCTGC\n>chr2\nGNCGN\n").unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let contig = reference.contig_by_internal_id(0).unwrap();
@@ -148,10 +144,52 @@ mod tests {
             reference_context(&reference, next, 0, Conversion::G2A).unwrap(),
             Some(CytosineContext::Unresolved)
         );
-        // Preserve the conservative reverse-strand ambiguity rule.
-        assert_eq!(
-            reference_context(&reference, next, 3, Conversion::G2A).unwrap(),
-            Some(CytosineContext::Unresolved)
-        );
+        for (coordinate, chemistry) in [(2, Conversion::C2T), (3, Conversion::G2A)] {
+            assert_eq!(
+                reference_context(&reference, next, coordinate, chemistry).unwrap(),
+                Some(CytosineContext::Cg)
+            );
+        }
+    }
+
+    #[test]
+    fn context_requires_only_the_bases_needed_for_its_class() {
+        use CytosineContext::{Cg, Chg, Chh, Unresolved};
+        let cases = [
+            ("CG", "CG", Cg),
+            ("C", "G", Unresolved),
+            ("CNG", "CNG", Unresolved),
+            ("CAN", "NTG", Unresolved),
+            ("CAG", "CTG", Chg),
+            ("CAA", "TTG", Chh),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let artifact = dir.path().join("reference.ref");
+        let mut sequences = String::new();
+        for (i, (forward, reverse, _)) in cases.into_iter().enumerate() {
+            sequences.push_str(&format!(">forward{i}\n{forward}\n>reverse{i}\n{reverse}\n"));
+        }
+        std::fs::write(&fasta, sequences).unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        for (i, (_, reverse, expected)) in cases.into_iter().enumerate() {
+            let forward_contig = reference.contig_by_internal_id(2 * i as u64).unwrap();
+            let reverse_contig = reference.contig_by_internal_id(2 * i as u64 + 1).unwrap();
+            assert_eq!(
+                reference_context(&reference, forward_contig, 0, Conversion::C2T).unwrap(),
+                Some(expected)
+            );
+            assert_eq!(
+                reference_context(
+                    &reference,
+                    reverse_contig,
+                    reverse.len() as u64 - 1,
+                    Conversion::G2A,
+                )
+                .unwrap(),
+                Some(expected)
+            );
+        }
     }
 }
