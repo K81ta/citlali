@@ -692,9 +692,8 @@ fn converted_ties_are_marked_before_full_chain_comparison() {
         let mut query = route(ReadRole::R1, &read);
         query.comparison = ComparisonPolicy::Meth(conversion);
 
-        // On a small reference the word budget is 8 × (stride + 1) = 16.
-        // There used to be one preferred copy, so the retained hits were
-        // not marked. Now all score ties at the word stage count.
+        // The small-reference word budget is 8 × (stride + 1) = 16.
+        // All copies have the same converted score, including the true copy.
         let mut copies = vec![decoy.clone(); 20];
         copies.push(read.clone());
         {
