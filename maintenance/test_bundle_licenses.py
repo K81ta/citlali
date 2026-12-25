@@ -38,7 +38,9 @@ def make_metadata(
         crate_dir = root_dir / name
         crate_dir.mkdir()
         for filename, content in spec.get("files", {}).items():
-            (crate_dir / filename).write_bytes(content)
+            path = crate_dir / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
         packages.append(
             {
                 "id": name,
@@ -79,7 +81,9 @@ class BundleLicensesTests(unittest.TestCase):
                     }
                 },
             )
-            libraries = bundle_licenses.collect_libraries(metadata, fallback_notices={})
+            libraries = bundle_licenses.collect_libraries(
+                metadata, fallback_notices={}, extra_notice_comments={}
+            )
             rendered = bundle_licenses.render_yaml("x86_64-unknown-linux-gnu", libraries)
 
         if yaml is not None:
@@ -108,7 +112,9 @@ class BundleLicensesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             metadata = make_metadata(Path(tmp), {"missing-license": {"files": {}}})
             with self.assertRaisesRegex(RuntimeError, "no license or notice files"):
-                bundle_licenses.collect_libraries(metadata, fallback_notices={})
+                bundle_licenses.collect_libraries(
+                    metadata, fallback_notices={}, extra_notice_comments={}
+                )
 
     def test_stale_fallback_fails_when_crate_ships_notice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,7 +131,9 @@ class BundleLicensesTests(unittest.TestCase):
                 }
             }
             with self.assertRaisesRegex(RuntimeError, "stale fallback"):
-                bundle_licenses.collect_libraries(metadata, fallback_notices=fallbacks)
+                bundle_licenses.collect_libraries(
+                    metadata, fallback_notices=fallbacks, extra_notice_comments={}
+                )
 
     def test_unused_fallback_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,7 +150,52 @@ class BundleLicensesTests(unittest.TestCase):
                 }
             }
             with self.assertRaisesRegex(RuntimeError, "unused fallback"):
-                bundle_licenses.collect_libraries(metadata, fallback_notices=fallbacks)
+                bundle_licenses.collect_libraries(
+                    metadata, fallback_notices=fallbacks, extra_notice_comments={}
+                )
+
+    def collect_with_extra(
+        self, files: dict[str, bytes], extras: dict[str, tuple[str, ...]]
+    ) -> list[dict[str, object]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            metadata = make_metadata(
+                Path(tmp), {"native": {"files": {"LICENSE": b"MIT\n", **files}}}
+            )
+            return bundle_licenses.collect_libraries(
+                metadata, fallback_notices={}, extra_notice_comments=extras
+            )
+
+    def test_extra_notice_keeps_only_the_leading_comment(self) -> None:
+        extras = {"native": ("lib/a.h", "lib/b.h")}
+        libraries = self.collect_with_extra(
+            {
+                "lib/a.h": b"/*\r\n * Copyright A\r\n */\r\n\r\n/* other */\r\nint a;\r\n",
+                "lib/b.h": b"/** Copyright B */ int b; /* other */\n",
+            },
+            extras,
+        )
+        self.assertEqual(
+            libraries[0]["licenses"],
+            [
+                {"file": "LICENSE", "text": "MIT"},
+                {"file": "lib/a.h", "text": "/*\n * Copyright A\n */"},
+                {"file": "lib/b.h", "text": "/** Copyright B */"},
+            ],
+        )
+
+    def test_missing_extra_notice_file_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "extra notice file is missing"):
+            self.collect_with_extra({}, {"native": ("lib/a.h",)})
+
+    def test_extra_notice_without_leading_comment_fails(self) -> None:
+        for content in (b"int a; /* late */\n", b"/* unterminated\n", b"/*/ int a;\n", b""):
+            with self.subTest(content=content):
+                with self.assertRaisesRegex(RuntimeError, "does not begin with a C block"):
+                    self.collect_with_extra({"lib/a.h": content}, {"native": ("lib/a.h",)})
+
+    def test_unused_extra_notice_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "unused extra notice comments"):
+            self.collect_with_extra({}, {"obsolete": ("lib/a.h",)})
 
     def test_workspace_generation_covers_all_linked_crates(self) -> None:
         target = bundle_licenses.detect_host_target()
@@ -160,8 +213,18 @@ class BundleLicensesTests(unittest.TestCase):
 
         self.assertEqual(
             [item["file"] for item in by_name["zstd-sys"]["licenses"]],
-            ["LICENSE", "LICENSE.BSD-2-Clause", "LICENSE.BSD-3-Clause"],
+            [
+                "LICENSE",
+                "LICENSE.BSD-2-Clause",
+                "LICENSE.BSD-3-Clause",
+                "zstd/lib/common/xxhash.h",
+                "zstd/lib/common/threading.h",
+            ],
         )
+        xxhash, threading = by_name["zstd-sys"]["licenses"][-2:]
+        self.assertIn("xxHash", xxhash["text"])
+        self.assertIn("Yann Collet", xxhash["text"])
+        self.assertIn("Tino Reichardt", threading["text"])
         self.assertEqual(
             [item["file"] for item in by_name["zlib-rs"]["licenses"]],
             ["LICENSE"],
@@ -180,6 +243,12 @@ class BundleLicensesTests(unittest.TestCase):
             parsed = yaml.safe_load(rendered)
             self.assertEqual(len(parsed["third_party_libraries"]), len(libraries))
             self.assertEqual(parsed["target"], target)
+            parsed_zstd = next(
+                lib
+                for lib in parsed["third_party_libraries"]
+                if lib["package_name"] == "zstd-sys"
+            )
+            self.assertEqual(parsed_zstd["licenses"], by_name["zstd-sys"]["licenses"])
         else:
             # Sanity-check JSON-quoted metadata lines even without PyYAML.
             self.assertIn(f"target: {json.dumps(target)}", rendered)

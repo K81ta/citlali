@@ -56,6 +56,12 @@ UPSTREAM_FALLBACK_NOTICES: dict[str, dict[str, str]] = {
     )
 }
 
+# Linked C sources whose header comment holds a copyright notice that the
+# crate's own license files omit. Recheck them when the crate is updated.
+EXTRA_NOTICE_COMMENTS: dict[str, tuple[str, ...]] = {
+    "zstd-sys": ("zstd/lib/common/xxhash.h", "zstd/lib/common/threading.h"),
+}
+
 
 def detect_host_target() -> str:
     output = subprocess.check_output(["rustc", "-vV"], encoding="utf-8")
@@ -99,10 +105,23 @@ def normalize_text(raw: str) -> str:
     return raw.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
+def read_leading_comment(path: Path) -> str:
+    """Return the C block comment that starts the file, unchanged."""
+    if not path.is_file():
+        raise RuntimeError(f"extra notice file is missing: {path}")
+    text = normalize_text(path.read_text(encoding="utf-8"))
+    end = text.find("*/", 2)
+    if not text.startswith("/*") or end < 0:
+        raise RuntimeError(f"extra notice file does not begin with a C block comment: {path}")
+    return text[: end + 2]
+
+
 def collect_libraries(
     metadata: dict[str, Any],
     fallback_notices: dict[str, dict[str, str]] | None = None,
+    extra_notice_comments: dict[str, tuple[str, ...]] | None = None,
 ) -> list[dict[str, Any]]:
+    extras = EXTRA_NOTICE_COMMENTS if extra_notice_comments is None else extra_notice_comments
     fallbacks = UPSTREAM_FALLBACK_NOTICES if fallback_notices is None else fallback_notices
     packages = {pkg["id"]: pkg for pkg in metadata["packages"]}
     resolve_nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
@@ -165,6 +184,9 @@ def collect_libraries(
         else:
             raise RuntimeError(f"no license or notice files found for {name} {version} in {pkg_dir}")
 
+        for relative in extras.get(name, ()):
+            licenses.append({"file": relative, "text": read_leading_comment(pkg_dir / relative)})
+
         entry: dict[str, Any] = {
             "package_name": name,
             "version": version,
@@ -177,6 +199,9 @@ def collect_libraries(
     unused = sorted(set(fallbacks) - used_fallbacks)
     if unused:
         raise RuntimeError(f"unused fallback notices: {unused}")
+    unused = sorted(set(extras) - {pkg["name"] for pkg in linked})
+    if unused:
+        raise RuntimeError(f"unused extra notice comments: {unused}")
 
     return libraries
 
