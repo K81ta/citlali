@@ -723,6 +723,7 @@ mod tests {
                             relation: RelationKey::SingleEnd,
                             components: vec![component],
                         }],
+                        overflow: Overflow::default(),
                         search_limited: false,
                         unsolved: Unsolved::default(),
                         _memory: mapper.scratch_account(),

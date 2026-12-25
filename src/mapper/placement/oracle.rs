@@ -459,8 +459,13 @@ fn assert_confidence(
         .chain(distinct.into_values())
         .collect();
     let selected_groups = groups(selected, relation);
-    let actual =
-        mapper.component_confidence(&retained, relation, &selected_groups, Default::default());
+    let actual = mapper.component_confidence(
+        &retained,
+        Overflow::default(),
+        relation,
+        &selected_groups,
+        Default::default(),
+    );
     assert_eq!(actual.len(), selected_groups.len());
     for (group_index, group) in selected_groups.iter().enumerate() {
         let mut preserved = 0;
@@ -512,10 +517,6 @@ fn assert_confidence(
         );
         assert_eq!(summary.placement.observed_competitors, scores.len() as u64);
         assert_eq!(summary.placement.equal_best_candidates, tied);
-        assert_eq!(
-            summary.placement.competitor_absent_censored,
-            scores.is_empty()
-        );
     }
 }
 

@@ -175,7 +175,7 @@ Each length applies to one read. If only one mate leaves out a position, the bas
 
 A base counts only when its position in the reference is certain enough. Normally this needs a MAPQ of at least 20: that of the fragment, or that of the relevant source in a split fragment. Shared intervals and [tied placements](#tied-placements) use the rules below.
 
-**Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. A competitor is close when its margin is below 20, or below 30 after a [limited search](placement.md#limits-of-the-search). All close competitors must share the interval. The source must have enough aligned, seed-supported positions and no unresolved competitor.
+**Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. A competitor is close when its margin is below 20, or below 30 after a [limited search](placement.md#limits-of-the-search). All close competitors must share the interval. The source must have enough aligned, seed-supported positions and no unresolved competitor. The rule does not apply if close competitors may have been left out because the [list of competitors](placement.md#limits-of-the-search) was full.
 
 ### Tied placements
 
@@ -191,7 +191,7 @@ A source that is itself tied between genomic copies does not contribute. These r
 
 Another copy of a sequence can have TpG where the selected place has CpG, or CpA when the G is converted. A methylated CpG then separates the two copies, but an unmethylated one fits both. Counting such a place would find methylated molecules and miss unmethylated ones.
 
-CITLALI estimates whether reading the source’s methylated CpGs as unmethylated would make a retained alternative placement competitive. This check is not a genome-wide test of methylation-dependent mapping.
+CITLALI estimates whether reading the source’s methylated CpGs as unmethylated would make a retained alternative placement competitive. This check is not a genome-wide test of methylation-dependent mapping. It covers only the retained placements, so it can miss a copy that comes close only after the change if the [list of competitors](placement.md#limits-of-the-search) was full.
 
 All methylated CpGs of a genomic source are changed together. The source and the alternatives that the search retained are then scored again under the same alignment model, with their insertions and deletions. An alternative can overlap the source on the same contig, as in a tandem repeat. If an alternative gains more than the source and comes within the margin that MAPQ 20 requires (20, or 30 after a [limited search](placement.md#limits-of-the-search)), all CpG calls of that source are withheld.
 
