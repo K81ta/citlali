@@ -13,7 +13,7 @@ mod parallel_export;
 mod prepared_run;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
+    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION, FORMAT_VERSION,
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
@@ -27,7 +27,7 @@ pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::{BamInput, BamOptions};
 use crate::output::{BamConsumer, BamDuplicateState, BamOutputConfig, BamProjector};
-use crate::reference::CanonicalReference;
+use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::digest::hex_lower;
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
@@ -367,6 +367,8 @@ fn finalize(
     let execution_summary = ExecutionReport {
         invocation: if run.is_some() { "run" } else { "export" },
         citlali_version: crate::version(),
+        reference_format_version: ARTIFACT_FORMAT_VERSION,
+        fragment_format_version: artifact.as_ref().map(|_| FORMAT_VERSION),
         memory: None,
         mapping_workers: run.map(|stats| stats.active_worker_count),
         mapper_memory_budget_bytes: run.map(|stats| stats.memory.limit_bytes),
@@ -433,6 +435,13 @@ fn finalize(
                 path: report.path.clone(),
                 sha256: hex_lower(&report.sha256),
                 sites: report.rows,
+            }),
+        fragment_length_methylation: meth
+            .as_mut()
+            .and_then(|m| m.fragment_length_methylation.take())
+            .map(|(path, digest)| crate::report::OutputFileReport {
+                path,
+                sha256: hex_lower(&digest),
             }),
         bam_sha256: bam_stats.as_ref().map(|bam| hex_lower(&bam.bam_sha256)),
         bam_index_sha256: bam_stats.map(|bam| hex_lower(&bam.index_sha256)),

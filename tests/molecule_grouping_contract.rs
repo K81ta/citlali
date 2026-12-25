@@ -12,6 +12,8 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 #[path = "support/cli.rs"]
 mod cli;
 #[path = "support/fragment_record.rs"]
@@ -1086,7 +1088,7 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
         let tsv = fs::read_to_string(both.join(TABLE)).unwrap();
         assert_eq!(tsv, fs::read_to_string(alone.join(TABLE)).unwrap());
         assert_eq!(
-            tsv.lines().collect::<Vec<_>>(),
+            tsv,
             [
                 "fragment_length_bin\tcontributing_complete_groups\tmethylated_cpg_calls\tunmethylated_cpg_calls\tmethylated_fraction",
                 known,
@@ -1095,9 +1097,42 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
                 ">=300\t0\t0\t0\t.",
                 "unknown_length\t1\t6\t0\t1.000000",
                 partial,
-            ],
+                "",
+            ]
+            .join("\n"),
             "{policy}",
         );
+
+        let expected_digest: String = Sha256::digest(tsv.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        for (output, selected) in [(&base, false), (&both, true), (&alone, true)] {
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
+            let file = json["execution_summary"].get("fragment_length_methylation");
+            let html = fs::read_to_string(output.join("citlali.html")).unwrap();
+            let link = format!("<a href=\"{TABLE}\"><code>{TABLE}</code></a>");
+            let checksum = format!("<code>{TABLE}</code></th><td><code>{expected_digest}</code>");
+            if selected {
+                assert_eq!(
+                    file.unwrap(),
+                    &serde_json::json!({"path": output.join(TABLE), "sha256": expected_digest}),
+                );
+                assert!(html.contains(&link), "Files link missing");
+                assert!(
+                    html.split_once("<summary>Checksums</summary>")
+                        .unwrap()
+                        .1
+                        .contains(&checksum),
+                    "Checksums row missing",
+                );
+            } else {
+                assert!(file.is_none());
+                assert!(!html.contains(TABLE));
+            }
+        }
+
         let coverage = fs::read(base.join(COVERAGE)).unwrap();
         assert_eq!(fs::read(both.join(COVERAGE)).unwrap(), coverage);
         let mut decoded = String::new();

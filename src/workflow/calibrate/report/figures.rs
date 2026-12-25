@@ -313,74 +313,65 @@ pub(super) fn comparison(r: &Report) -> Option<String> {
             w: 180.,
             h: 90.,
         };
-        frame.label(
-            &mut out,
-            if r.paired {
-                "Pair placement vs 0 bp trim"
-            } else {
-                "Read placement vs 0 bp trim"
-            },
-        );
+        let (kind, compared_to) = if range.0 == 0 {
+            ("from_zero", "0 bp trim")
+        } else {
+            ("adjacent", "previous trim")
+        };
+        let unit = if r.paired { "Pair" } else { "Read" };
+        frame.label(&mut out, &format!("{unit} placement vs {compared_to}"));
+        let mut changes = BTreeMap::new();
         if range.0 == 0 {
-            let mut changes = BTreeMap::from([(0, [0, 0, 0])]);
-            for c in &r.comparisons {
-                if c.axis == Some(axis)
-                    && c.kind == "from_zero"
-                    && let Some(d) = &c.placement
-                {
-                    changes.insert(
-                        r.conditions[c.to].setting.trim[axis],
-                        [d.gained, d.lost, d.moved],
-                    );
-                }
-            }
-            let ymax = changes
-                .values()
-                .flatten()
-                .copied()
-                .max()
-                .unwrap_or(0)
-                .max(1);
-            frame.axes(&mut out, range.0, range.1, "0", &ymax.to_string());
-            for (idx, color) in [BLUE, ORANGE, GREEN].into_iter().enumerate() {
-                frame.points(
-                    &mut out,
-                    changes.iter().map(|(&k, v)| (k as u64, v[idx] as f64)),
-                    range,
-                    ymax as f64,
-                    color,
+            changes.insert(0, [0, 0, 0]);
+        }
+        for c in &r.comparisons {
+            if c.axis == Some(axis)
+                && c.kind == kind
+                && let Some(d) = &c.placement
+            {
+                changes.insert(
+                    r.conditions[c.to].setting.trim[axis],
+                    [d.gained, d.lost, d.moved],
                 );
             }
-            write!(
-                out,
-                r#"<text x="59" y="{}" font-size="11">trim (bp)</text>"#,
-                y + 118.
-            )
-            .unwrap();
-        } else {
-            write!(
-                out,
-                r#"<text x="59" y="{}" font-size="11">0 bp was not measured.</text>"#,
-                y + 24.
-            )
-            .unwrap();
         }
+        let ymax = changes
+            .values()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        frame.axes(&mut out, range.0, range.1, "0", &ymax.to_string());
+        for (idx, color) in [BLUE, ORANGE, GREEN].into_iter().enumerate() {
+            frame.points(
+                &mut out,
+                changes.iter().map(|(&k, v)| (k as u64, v[idx] as f64)),
+                range,
+                ymax as f64,
+                color,
+            );
+        }
+        write!(
+            out,
+            r#"<text x="59" y="{}" font-size="11">trim (bp)</text>"#,
+            y + 118.
+        )
+        .unwrap();
         let lengths: Vec<_> = points
             .iter()
             .map(|v| {
                 let mut bins = [0u64; 6];
                 let placement = r.conditions[v.condition].placement;
-                for (k, n) in &r.placements[placement].diagnostics.lengths {
-                    if let Ok(length) = k.parse::<u64>() {
-                        bins[match length {
-                            0..=49 => 0,
-                            50..=99 => 1,
-                            100..=149 => 2,
-                            150..=199 => 3,
-                            200..=299 => 4,
-                            _ => 5,
-                        }] += n;
-                    }
+                for (&length, n) in &r.placements[placement].diagnostics.lengths.known {
+                    bins[match length {
+                        0..=49 => 0,
+                        50..=99 => 1,
+                        100..=149 => 2,
+                        150..=199 => 3,
+                        200..=299 => 4,
+                        _ => 5,
+                    }] += n;
                 }
                 (v.trim, bins)
             })
@@ -455,7 +446,7 @@ pub(super) fn comparison(r: &Report) -> Option<String> {
             .unwrap();
         }
     }
-    write!(out,r#"<text x="24" y="{}"><tspan fill="{BLUE}">● gained</tspan>  <tspan fill="{ORANGE}">● lost</tspan>  <tspan fill="{GREEN}">● moved</tspan> • Placement changes compared with 0 bp trim, where measured.</text><text x="24" y="{}">CpG panels show measured lengths only; zero CpG calls means no rate point. Unresolved fragment lengths are in the source tables.</text></g></svg>"#,height-36,height-15).unwrap();
+    write!(out,r#"<text x="24" y="{}"><tspan fill="{BLUE}">● gained</tspan>  <tspan fill="{ORANGE}">● lost</tspan>  <tspan fill="{GREEN}">● moved</tspan> • Placement changes use 0 bp trim when measured, otherwise the previous measured trim.</text><text x="24" y="{}">CpG panels show measured lengths only; zero CpG calls means no rate point. Unresolved fragment lengths are in the source tables.</text></g></svg>"#,height-36,height-15).unwrap();
     Some(out)
 }
 

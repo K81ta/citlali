@@ -72,7 +72,7 @@ jobs:
           tar -czf "citlali-$PLATFORM.tar.gz" -C release-package "$EXE" LICENSE licenses example
           tar -xzf "citlali-$PLATFORM.tar.gz" -C release-smoke
           cli="./release-smoke/$EXE"
-          version=$("$cli" --version)
+          version=$("$cli" -V)
           expected_tag=
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             expected_tag=$GITHUB_REF_NAME
