@@ -1316,6 +1316,97 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
 }
 
 #[test]
+fn only_the_placed_mate_ranks_copies_with_one_placed_mate() {
+    let copy = |role, name, placed, unplaced| {
+        let mut record = only_mate(role, name);
+        let mate = &mut record.r2.as_mut().unwrap().quality;
+        let [placed_mate, unplaced_mate] = match role {
+            ReadRole::R1 => [&mut record.r1.quality, mate],
+            ReadRole::R2 => [mate, &mut record.r1.quality],
+        };
+        placed_mate.fill(placed);
+        unplaced_mate.fill(unplaced);
+        record
+    };
+    for role in ReadRole::ALL {
+        // Q8 supports no call. Its unplaced Q93 mate must not make up for it.
+        let records = [
+            copy(role, "poor", b')', b'~'),
+            copy(role, "good", b'I', b'#'),
+        ];
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert_eq!(duplicates(&membership), ["poor"], "{role:?}");
+            assert_eq!(coverage.lines().count(), 6);
+        }
+    }
+}
+
+/// A read that starts in a tied repeat and continues at `unique`.
+fn repeat_start(name: &str, unique: u64) -> FragmentRecord {
+    let mut record = named(coordinate_record(2), name);
+    record.equal_best_distinct_identity = true;
+    record.mapq_evidence = Some(mapq_evidence(0));
+    let common = &mut record.all_best.as_mut().unwrap().raw_reference;
+    common.truncate(8);
+    let placement = record.representative.as_mut().unwrap();
+    placement.transitions = vec![SegmentTransitionKind::ObservedSplit];
+    let whole = placement.segments.pop().unwrap();
+    let component = record.component_confidence.pop().unwrap();
+    for (raw, start, mapq) in [(0..4, 0, 0), (4..8, unique, 60)] {
+        let mut columns = whole.columns[raw.start..raw.end].to_vec();
+        for (index, (_, coordinate)) in columns.iter_mut().enumerate() {
+            *coordinate = Some(start + index as u64);
+            common[raw.start + index].reference_coordinate = *coordinate;
+        }
+        placement.segments.push(RepresentativeSegment {
+            reference_range: start..start + 4,
+            columns,
+            ..whole.clone()
+        });
+        let mut component = component.clone();
+        component.evidence.placement = mapq_evidence(mapq);
+        let piece = &mut component.assignment.pieces[0];
+        piece.reference_range = start..start + 4;
+        piece.raw_intervals[0].interval = RawInterval {
+            start: raw.start as u64 + 2,
+            end: raw.end as u64 + 2,
+        };
+        record.component_confidence.push(component);
+    }
+    record
+}
+
+#[test]
+fn molecules_that_share_only_a_tied_repeat_keep_their_calls() {
+    let single = |record: FragmentRecord| record;
+    let one_mate = |mut record: FragmentRecord| {
+        record.r2 = Some(record.r1.clone());
+        record
+    };
+    let shapes: [fn(FragmentRecord) -> FragmentRecord; 2] = [single, one_mate];
+    for shape in shapes {
+        let records = [("a", 4), ("a-copy", 4), ("b", 8), ("b-copy", 8)]
+            .map(|(name, unique)| shape(repeat_start(name, unique)));
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert_eq!(duplicates(&membership), ["a-copy", "b-copy"]);
+            // One call per CpG of the unique sequence, none in the repeat.
+            let sites: Vec<_> = coverage
+                .lines()
+                .map(|row| {
+                    let fields: Vec<_> = row.split('\t').collect();
+                    (fields[1], fields[4], fields[5])
+                })
+                .collect();
+            assert_eq!(sites, ["5", "7", "9", "11"].map(|site| (site, "1", "0")));
+        }
+    }
+}
+
+#[test]
 fn bam_and_methylation_choose_the_same_representatives() {
     // Copies that lost different mates share no end, so both represent a
     // molecule until a pair connects them.

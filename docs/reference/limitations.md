@@ -10,7 +10,7 @@ Single-end reads have only one sequenced 5′ end for coordinate deduplication. 
 
 ## Copies in a repeat can stay separate
 
-When one mate lies in a repeat, duplicate marking uses the displayed one of its equally good placements. Identical copies get the same one. A sequencing error or a [search limit](placement.md#limits-of-the-search) can occasionally change the set of placements for one copy, so that it is displayed at another place and counted as a separate molecule. If every genomic source of a fragment is tied, its duplicate status stays [unresolved](bam.md#duplicate-marking).
+When one mate lies entirely in a repeat, duplicate marking uses the displayed one of its equally good placements. Identical copies get the same one. A sequencing error or a [search limit](placement.md#limits-of-the-search) can occasionally change the set of placements for one copy, so that it is displayed at another place and counted as a separate molecule. If every genomic source of a fragment is tied, its duplicate status stays [unresolved](bam.md#duplicate-marking).
 
 ## Mates far apart are not placed as one pair
 

@@ -199,7 +199,7 @@ impl Grouping {
         prepared.candidate = Some(Candidate {
             key: key.encode(),
             payload: CandidatePayload::Fragment {
-                phred_total: template_phred_total(record),
+                phred_total: record.placed_quality_total(),
                 ordinal: record.ordinal,
                 bam: projected,
                 evidence: meth
@@ -394,10 +394,6 @@ fn emit(
         }
     }
     Ok(())
-}
-
-fn template_phred_total(record: &FragmentRecord) -> u64 {
-    record.mapping_quality_summary().1
 }
 
 #[cfg(test)]

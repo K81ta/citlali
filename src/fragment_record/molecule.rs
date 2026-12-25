@@ -103,29 +103,35 @@ impl FragmentRecord {
         })
     }
 
-    /// Whether a competitor of equal score changes every genomic source. One
-    /// source without such a competitor is enough to identify a molecule.
+    /// Whether a competitor of equal score changes this genomic source.
+    fn source_tied(&self, source: usize) -> bool {
+        let evidence = self.component_confidence[source].evidence.placement;
+        self.equal_best_distinct_identity
+            && (evidence.equal_best_candidates > 1
+                || evidence.best_competitor_score == Some(evidence.best_score))
+    }
+
+    /// One source without a tie is enough to identify a molecule.
     fn every_source_tied(&self) -> bool {
         self.equal_best_distinct_identity
-            && self.component_confidence.iter().all(|component| {
-                let evidence = component.evidence.placement;
-                evidence.equal_best_candidates > 1
-                    || evidence.best_competitor_score == Some(evidence.best_score)
-            })
+            && (0..self.component_confidence.len()).all(|source| self.source_tied(source))
     }
 
     /// The unclipped 5′ end of a mate in the representative alignment, or
     /// `None` if no base of the mate is aligned. Clipped bases move only the
     /// first aligned base, so copies clipped differently keep the same end.
+    /// A tied source supplies the end only if the mate has no other: molecules
+    /// that share a repeat would otherwise share the end.
     fn molecule_endpoint(&self, role: ReadRole) -> Option<MoleculeEndpoint> {
         let segments = &self.representative.as_ref()?.segments;
-        let (raw_offset, coordinate, source) = segments
+        let (_, raw_offset, coordinate, source) = segments
             .iter()
             .enumerate()
             .flat_map(|(source, segment)| {
+                let tied = self.source_tied(source);
                 let aligned = move |&(atom, coordinate): &(Option<RawAtom>, Option<u64>)| {
                     let raw = atom?.observations().find(|raw| raw.role == role)?;
-                    Some((raw.raw_offset, coordinate?, source))
+                    Some((tied, raw.raw_offset, coordinate?, source))
                 };
                 segment.columns.iter().filter_map(aligned)
             })
@@ -521,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_summary_matches_per_base_lookup_across_raw_intervals() {
+    fn quality_total_matches_per_base_lookup_across_raw_intervals() {
         for paired in [false, true] {
             let mut record = record(
                 ChemistryComparison::C2T,
@@ -554,10 +560,9 @@ mod tests {
                         (0..9).map(move |raw_offset| RawObservationKey { role, raw_offset })
                     })
                     .filter_map(|key| record.mapping_observation(key))
-                    .fold((0, 0), |(n, q), obs| {
-                        (n + 1, q + u64::from(obs.quality - 33))
-                    });
-                assert_eq!(record.mapping_quality_summary(), expected);
+                    .map(|raw| u64::from(raw.quality - 33))
+                    .sum::<u64>();
+                assert_eq!(record.placed_quality_total(), expected);
             }
         }
     }
@@ -565,11 +570,11 @@ mod tests {
     #[test]
     fn mapping_quality_includes_primer_and_its_copy() {
         let mut record = copied_primer_record();
-        assert_eq!(record.mapping_quality_summary(), (4, 160));
+        assert_eq!(record.placed_quality_total(), 160);
         // Both raw qualities contribute at the primer-derived physical nucleotide.
         record.r1.quality[1] = b'!';
         record.r2.as_mut().unwrap().quality[0] = b'~';
-        assert_eq!(record.mapping_quality_summary(), (4, 173));
+        assert_eq!(record.placed_quality_total(), 173);
     }
 
     #[test]
@@ -785,6 +790,95 @@ mod tests {
                 MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
             );
         }
+    }
+
+    /// R1 starts in a tied repeat and continues in a unique source at `unique`.
+    fn repeat_start(unique: u64, orientation: GenomicOrientation) -> FragmentRecord {
+        let mut record = record(ChemistryComparison::C2T, orientation, false);
+        let placement = record.representative.as_mut().unwrap();
+        let mut right = placement.segments[0].clone();
+        placement.segments[0].columns.truncate(1);
+        right.contig_id = 8;
+        right.columns.remove(0);
+        right.columns[0].1 = Some(unique);
+        placement.segments.push(right);
+        record.equal_best_distinct_identity = true;
+        let mut component = record.component_confidence[0].clone();
+        component.evidence.placement.equal_best_candidates = 1;
+        record.component_confidence.push(component);
+        record.component_confidence[0]
+            .evidence
+            .placement
+            .equal_best_candidates = 2;
+        record
+    }
+
+    /// Adds an R2 that lies wholly in a tied repeat.
+    fn with_tied_mate(mut record: FragmentRecord) -> FragmentRecord {
+        record.r2 = Some(record.r1.clone());
+        let placement = record.representative.as_mut().unwrap();
+        placement.relation = FragmentRelation::Separated;
+        let mut mate = placement.segments[0].clone();
+        mate.contig_id = 9;
+        mate.columns[0].0.as_mut().unwrap().first.role = ReadRole::R2;
+        placement.segments.push(mate);
+        let component = record.component_confidence[0].clone();
+        record.component_confidence.push(component);
+        record
+    }
+
+    #[test]
+    fn a_source_without_a_tie_supplies_the_end_before_a_tied_one() {
+        let single = |record| record;
+        let one_mate = |mut record: FragmentRecord| {
+            record.r2 = Some(record.r1.clone());
+            record
+        };
+        let shapes: [fn(FragmentRecord) -> FragmentRecord; 3] = [single, one_mate, with_tied_mate];
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            for shape in shapes {
+                let original = shape(repeat_start(100, orientation));
+                // The base at raw offset 1 leads outward to the end.
+                let expected = match orientation {
+                    GenomicOrientation::Forward => 99,
+                    GenomicOrientation::Reverse => 102,
+                };
+                assert_eq!(ends(&original)[0], expected);
+
+                // Both the displayed copy of the repeat and a clip there are free.
+                let mut copy = original.clone();
+                let repeat = &mut copy.representative.as_mut().unwrap().segments[0];
+                repeat.contig_id = 6;
+                repeat.columns[0].1 = Some(500);
+                assert_eq!(key(&copy), key(&original));
+                let repeat = &mut copy.representative.as_mut().unwrap().segments[0];
+                repeat.columns.clear();
+                assert_eq!(key(&copy), key(&original));
+
+                let other = shape(repeat_start(200, orientation));
+                assert_ne!(key(&other), key(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn tied_ends_of_a_pair_take_the_unique_source_between_them() {
+        let pair = |unique| {
+            let mut record = with_tied_mate(repeat_start(unique, GenomicOrientation::Forward));
+            // R2 reaches the unique source too.
+            let segments = &mut record.representative.as_mut().unwrap().segments;
+            let mut atom = segments[1].columns[0].0.unwrap();
+            atom.first.role = ReadRole::R2;
+            segments[1].columns.push((Some(atom), Some(unique + 10)));
+            record
+        };
+        assert_eq!(ends(&pair(100)), [99, 112]);
+        assert_eq!(key(&pair(100)), key(&pair(100)));
+        assert_ne!(key(&pair(100)), key(&pair(200)));
+        // Without a tie, the first aligned base gives each end.
+        let mut fixed = pair(100);
+        fixed.equal_best_distinct_identity = false;
+        assert_eq!(ends(&fixed), [10, 11]);
     }
 
     #[test]
