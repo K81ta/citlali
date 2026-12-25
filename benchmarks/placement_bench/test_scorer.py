@@ -90,13 +90,15 @@ class Bench(unittest.TestCase):
 
     def test_anchor_limit_in_a_losing_search_is_not_a_reported_limit(self):
         truth = self.truth('r', 'one:10-130:+:DNA:120=', bases='A' * 120)
-        mapping = dict(primary_words=Counter(), anchors=[], placement=None, anchor_budget_reached=True,
+        mapping = dict(primary_words=Counter(occurrences=40, flank_rejected_occurrences=35), anchors=[], placement=None, anchor_budget_reached=True,
                        seed_limit_reached=False, separated_fallback=True)
         fragment = dict(name='r', mapping=mapping,
                         report=dict(physical_resolution='direct_overlap', fragment_length=120,
                                     mapped=False, search_limited=False),
                         quantification=dict(route=None, acceptance=None))
-        limits = score.score_stages({'r': truth}, [fragment])['limits']
+        stages = score.score_stages({'r': truth}, [fragment])
+        self.assertEqual(stages['words']['flank_rejected'], [35, 40])
+        limits = stages['limits']
         self.assertEqual(limits['limited_anchor_budget'], [1, 1])
         self.assertEqual(limits['search_limited'], [0, 1])
 

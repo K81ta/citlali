@@ -1882,7 +1882,10 @@ mod tests {
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
-        writer.push(&fixture_record(0)).unwrap();
+        // A single short record may be stored verbatim. Exercise the compressed path.
+        for ordinal in 0..4 {
+            writer.push(&fixture_record(ordinal)).unwrap();
+        }
         writer.complete().unwrap();
 
         let mut bytes = std::fs::read(&path).unwrap();

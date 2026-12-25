@@ -1039,7 +1039,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         let m = &f.mapping;
         words.add(&m.primary_words);
         let truncated = m.primary_words.true_truncation_occurrences > 0;
-        let rejected = m.primary_words.flank_rejected_occurrences > 0;
         let dropped = m.primary_words.maximal_flank_dropped_hits > 0;
         let report = f.report.as_ref();
         let limited = report.is_some_and(|r| r.search_limited);
@@ -1052,10 +1051,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
             ),
             ("search_limited", limited),
             ("limited_with_true_truncation", limited && truncated),
-            (
-                "limited_only_by_flank_rejection",
-                limited && rejected && !truncated && !m.anchor_budget_reached,
-            ),
             ("limited_by_anchor_budget", m.anchor_budget_reached),
             ("unflagged_maximal_flank_drop", !limited && dropped),
             ("seed_limit_reached", m.seed_limit_reached),
