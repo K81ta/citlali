@@ -404,6 +404,10 @@ fn write_html(
                 "<!-- R2 option -->",
                 if r.paired { "<option>R2</option>" } else { "" },
             )
+            .replace(
+                "<!-- sweep visibility -->",
+                if r.sweep.is_empty() { " hidden" } else { "" },
+            )
             .as_bytes(),
     )?;
     for (i, p) in r.placements.iter().enumerate() {
@@ -455,7 +459,12 @@ fn write_html(
             "For each measured comparison: {unit} placement changes; fragment calls at matching fragment/locus identities without duplicate grouping (overlapping mates still contribute one call per fragment); unmatched fragments separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
         ),
     };
-    write!(w,"<h3>Matched-input comparisons</h3><p>{comparisons_note}</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
+    let comparison_visibility = if r.comparisons.is_empty() {
+        " hidden"
+    } else {
+        ""
+    };
+    write!(w,"<section id=\"comparison-controls\"{comparison_visibility}><h3>Matched-input comparisons</h3><p>{comparisons_note}</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
     for c in &r.comparisons {
         let p = c.placement.as_ref();
         let d = &c.molecular;
@@ -487,7 +496,7 @@ fn write_html(
             ])
         )?;
     }
-    w.write_all(b"</tbody></table></div>")?;
+    w.write_all(b"</tbody></table></div></section>")?;
     write!(w, "<script type=\"application/json\" id=\"sweep-data\">[")?;
     for (i, s) in r.sweep.iter().enumerate() {
         if i > 0 {

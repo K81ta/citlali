@@ -6,7 +6,7 @@ Use `citlali calibrate meth` before mapping a large library when choosing how mu
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
 ```
 
-By default, the screen maps the **first 40,000 fragments** (pairs or single reads) once, using the supplied `--trim` and `--trim-3p` values (zero if omitted). It then tests ignore lengths from 0 to 15 bp, one end at a time, holding the other ends at their supplied settings. At all-zero settings this is one placement and 61 quantified conditions for paired reads. For single-end input, supply `-1` alone: only the two R1 ends are tested, giving 31 conditions. Use one length per option for single-end reads, including in a case file. For paired reads alternating in a single stream, use `--interleaved FILE` instead of `-1 R1 -2 R2`.
+By default, the screen maps the **first 40,000 fragments** (pairs or single reads) once at the supplied trim lengths. It shows terminal profiles and counts CpG methylation once at the supplied ignore lengths. Unspecified lengths are zero. For single-end input, supply `-1` alone and use one length per option, including in a case file. For paired reads alternating in a single stream, use `--interleaved FILE` instead of `-1 R1 -2 R2`.
 
 End lengths work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of each read; 3′ lengths count back from its last base before any adapter. With `--end-3p fragment`, the 3′ lengths count from a known fragment end instead. This setting applies to the whole screen and is recorded in `calibrate-metadata.tsv` and `run_argv_json`.
 
@@ -19,12 +19,16 @@ For fixed-end libraries such as RRBS or amplicons where fragments with matching 
 Trimming changes placement and requires mapping again. The end profiles only count comparable bases, so a flat profile does not rule out losing bases to clipping or poor placement. To test 0, 5 and 10 bp of R2 5′ trim on a smaller prefix, with ignore set to zero:
 
 ```bash
-citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --ignore-range 0:0:1 --pairs 4000 -o results/sample-trim
+citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --pairs 4000 -o results/sample-trim
 ```
 
 With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. Compare trim settings within one report, not by comparing total counts between different prefixes.
 
-Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
+## Test ignore lengths when needed
+
+The profiles help identify candidate lengths. They do not show which molecule-level calls will change, because a base on the other mate can still support a call. To compare exact CpG counts at 0, 5 and 10 bp of R2 5′ ignore without changing placement, use `--ends r2-5p --ignore-range 0:10:5`. If you already have a saved mapping for the library, `citlali export --ignore` or `--ignore-3p` can measure updated counts without remapping.
+
+Ranges use `START:END:STEP`. Only values reached by the step are measured. Use `--ends` with either range to vary particular ends; it does not limit the end profiles. If both ranges are specified, each requested ignore length is measured for each requested trim length, one end at a time. To measure several ends together, supply a tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
 
 ```text
 name	trim	ignore	trim-3p	ignore-3p

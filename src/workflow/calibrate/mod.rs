@@ -48,7 +48,7 @@ pub(crate) struct Request {
     pub pairs: u64,
     pub ends: Vec<Axis>,
     pub trim_range: Option<SweepRange>,
-    pub ignore_range: SweepRange,
+    pub ignore_range: Option<SweepRange>,
     pub cases: Option<PathBuf>,
     pub molecule_grouping: MoleculeGroupingPolicy,
 }

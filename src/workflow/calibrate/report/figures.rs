@@ -295,9 +295,14 @@ pub(super) fn comparison(r: &Report) -> String {
         h,
         "B. Placement and molecular quantification",
         &format!(
-            "{} input {}. Gains, losses and moves are measured against the same series at trim=0.{}",
+            "{} input {}. {}{}",
             r.actual_pairs,
             r.units(),
+            if axes.is_empty() {
+                "No range sweep requested. See the measured settings for individual results."
+            } else {
+                "Gains, losses and moves are measured against the same series at trim=0."
+            },
             if r.molecule_grouping == MoleculeGroupingPolicy::None {
                 " Duplicate grouping off."
             } else {

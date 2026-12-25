@@ -42,7 +42,7 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         "-m",
         "256MiB",
     ]);
-    let screen = |label, paired, extra: &[&str]| {
+    let screen = |label: &str, paired, extra: &[&str]| {
         let out = root.join(label);
         let mut args = vec![
             "calibrate",
@@ -74,14 +74,14 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         ("paired", true, "61", ["1", "2", "3", "4"]),
         ("single", false, "31", ["1", "0", "3", "0"]),
     ] {
-        let out = screen(label, paired, &[]);
+        let out = screen(label, paired, &["--ignore", "1"]);
         let metadata = fs::read_to_string(out.join("calibrate-metadata.tsv")).unwrap();
         let unit = if paired { "pairs" } else { "reads" };
         for (key, value) in [
             (format!("prefix_requested_{unit}"), "40000"),
             (format!("prefix_observed_{unit}"), "2"),
             ("unique_placements".to_owned(), "1"),
-            ("unique_conditions".to_owned(), conditions),
+            ("unique_conditions".to_owned(), "1"),
         ] {
             assert!(metadata
                 .lines()
@@ -102,6 +102,43 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         );
 
         let sweep = fs::read_to_string(out.join("calibrate-sweep.tsv")).unwrap();
+        assert_eq!(sweep.lines().count(), 1);
+        let settings = fs::read_to_string(out.join("calibrate.tsv")).unwrap();
+        let setting = settings
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split('\t')
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &setting[7..11],
+            if paired {
+                &["1", "1", "0", "0"]
+            } else {
+                &["1", "0", "0", "0"]
+            }
+        );
+        assert!(fs::read_to_string(out.join("calibrate-comparison.svg"))
+            .unwrap()
+            .contains("No range sweep requested"));
+        let html = fs::read_to_string(out.join("calibrate.html")).unwrap();
+        assert!(html.contains("<section id=\"sweep-controls\" hidden>"));
+        assert!(html.contains("<section id=\"comparison-controls\" hidden>"));
+
+        let grid = screen(
+            &format!("{label}-grid"),
+            paired,
+            &["--ignore", "1", "--ignore-range", "0:15:1"],
+        );
+        let metadata = fs::read_to_string(grid.join("calibrate-metadata.tsv")).unwrap();
+        assert!(metadata
+            .lines()
+            .any(|line| line == format!("unique_conditions\t{conditions}")));
+        assert_eq!(
+            fs::read(out.join("calibrate-cycles.tsv")).unwrap(),
+            fs::read(grid.join("calibrate-cycles.tsv")).unwrap(),
+        );
+        let sweep = fs::read_to_string(grid.join("calibrate-sweep.tsv")).unwrap();
         let observed: Vec<_> = sweep
             .lines()
             .skip(1)
@@ -117,6 +154,58 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
             .collect();
         assert_eq!(observed, expected);
     }
+
+    let trim = screen(
+        "trim-only",
+        true,
+        &[
+            "--ends",
+            "r2-5p",
+            "--trim-range",
+            "0:2:2",
+            "--ignore",
+            "4,2",
+            "--ignore-3p",
+            "1,0",
+        ],
+    );
+    let settings = fs::read_to_string(trim.join("calibrate.tsv")).unwrap();
+    let measured = settings.lines().skip(1).collect::<Vec<_>>();
+    assert_eq!(measured.len(), 2);
+    for row in measured {
+        assert_eq!(
+            &row.split('\t').collect::<Vec<_>>()[7..11],
+            &["4", "2", "1", "0"]
+        );
+    }
+    let sweep = fs::read_to_string(trim.join("calibrate-sweep.tsv")).unwrap();
+    assert_eq!(
+        sweep.lines().skip(1).collect::<Vec<_>>(),
+        ["r2-5p\t0\t2\t0", "r2-5p\t2\t2\t1"]
+    );
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_citlali"))
+        .args([
+            "calibrate",
+            "meth",
+            "-r",
+            s(&reference),
+            "-1",
+            s(&r1),
+            "-2",
+            s(&r2),
+            "-d",
+            "directional",
+            "-o",
+            s(&root.join("ends-without-range")),
+            "--ends",
+            "r2-5p",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr)
+        .contains("--ends requires --trim-range or --ignore-range"));
 
     let cases = root.join("cases.tsv");
     fs::write(
@@ -142,6 +231,18 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
             s(&cases),
         ],
     );
+    let named_only = screen("named-only", true, &["--pairs", "1", "--cases", s(&cases)]);
+    let named_metadata = fs::read_to_string(named_only.join("calibrate-metadata.tsv")).unwrap();
+    assert!(named_metadata.contains("unique_placements\t2\n"));
+    assert!(named_metadata.contains("unique_conditions\t2\n"));
+    let named_changes = fs::read_to_string(named_only.join("calibrate-changes.tsv")).unwrap();
+    assert_eq!(named_changes.lines().count(), 2);
+    assert!(named_changes
+        .lines()
+        .nth(1)
+        .unwrap()
+        .contains("\tcase\tcase\tcase\t"));
+
     let metadata = fs::read_to_string(out.join("calibrate-metadata.tsv")).unwrap();
     assert!(metadata.contains("prefix_requested_pairs\t1\n"));
     assert!(metadata.contains("prefix_observed_pairs\t1\n"));

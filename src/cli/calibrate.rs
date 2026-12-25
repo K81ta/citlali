@@ -32,7 +32,7 @@ pub struct MethCalibration {
         value_enum,
         value_delimiter = ',',
         value_name = "END,...",
-        help = "Read ends to test one at a time (default: all ends present)"
+        help = "Read ends to vary with --trim-range or --ignore-range (default: all ends present)"
     )]
     ends: Vec<Axis>,
     #[arg(
@@ -43,11 +43,10 @@ pub struct MethCalibration {
     trim_range: Option<SweepRange>,
     #[arg(
         long,
-        default_value = "0:15:1",
         value_name = "START:END:STEP",
-        help = "Ignore lengths to test at each end for each placement, including END"
+        help = "Ignore lengths to test at each end for each placement (default: keep --ignore and --ignore-3p fixed)"
     )]
-    ignore_range: SweepRange,
+    ignore_range: Option<SweepRange>,
     #[arg(
         long,
         value_name = "TSV",
@@ -67,13 +66,17 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         .into_iter()
         .filter(|axis| paired || matches!(axis, Axis::R1Five | Axis::R1Three))
         .collect::<Vec<_>>();
-    let ends = if args.ends.is_empty() {
+    let explicit_ends = !args.ends.is_empty();
+    let ends = if !explicit_ends {
         allowed
     } else if args.ends.iter().all(|e| allowed.contains(e)) {
         args.ends
     } else {
         return Err("--ends: R2 requires paired input (-2 or --interleaved)".into());
     };
+    if explicit_ends && args.trim_range.is_none() && args.ignore_range.is_none() {
+        return Err("--ends requires --trim-range or --ignore-range; the report shows profiles for all available read ends".into());
+    }
     let mut end_intervals = m.end_intervals(Default::default())?;
     [end_intervals.ignore, end_intervals.ignore_3p] = args.meth.ignore_lengths(paired)?;
     calibrate::execute(Request {
