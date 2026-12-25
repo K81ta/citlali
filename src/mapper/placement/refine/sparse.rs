@@ -516,6 +516,8 @@ pub(in crate::mapper::placement) struct Solution {
     pub overflow: Overflow,
     /// Best score before refinement.
     pub estimate: i64,
+    /// Whether an earlier relation limited the search.
+    pub pruned_by_rival: bool,
 }
 
 pub(in crate::mapper::placement) fn solve(
@@ -581,14 +583,18 @@ pub(in crate::mapper::placement) fn solve(
             paths,
             overflow,
             estimate,
+            pruned_by_rival: false,
         }
     };
     if let Some(mut estimate) = estimate {
         if estimate.hopeless(mapper) {
-            return Ok(Solution::default());
+            return Ok(Solution {
+                pruned_by_rival: true,
+                ..Solution::default()
+            });
         }
         let mut best = estimate.best;
-        while let Some(pruned) = estimate.prune(mapper, diagonals, best) {
+        while let Some(mut pruned) = estimate.prune(mapper, diagonals, best) {
             // The passes can run again next to the witnesses of the search.
             let kept = Size::new(windows, &pruned.diagonals);
             let again = passes + kept.lattice_bytes() + kept.witness_bytes(n);
@@ -596,7 +602,7 @@ pub(in crate::mapper::placement) fn solve(
                 break;
             }
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
-            let solution = witnesses(&lattice);
+            let mut solution = witnesses(&lattice);
             debug_assert!(witness_bytes(&solution.paths) <= kept.witness_bytes(n));
             let Some(first) = solution.paths.first() else {
                 break;
@@ -606,7 +612,8 @@ pub(in crate::mapper::placement) fn solve(
                 &mut estimate,
                 sources.filter_map(|c| fragment_conversion((c.span.orientation, c.comparison))),
             );
-            if estimate.confirms(mapper, &pruned, first.score) {
+            if estimate.confirms(mapper, &mut pruned, first.score) {
+                solution.pruned_by_rival = pruned.by_rival;
                 return Ok(solution);
             }
             // Other domains can come close if the solution has methylated CpGs.

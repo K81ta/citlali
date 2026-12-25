@@ -710,6 +710,7 @@ mod tests {
             }],
             overflow: Overflow::default(),
             search_limited: false,
+            has_disagreement: false,
             _memory: mapper.scratch_account(),
         };
         let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();

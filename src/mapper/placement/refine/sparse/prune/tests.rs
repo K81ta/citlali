@@ -195,6 +195,16 @@ type MapperFor<'a, 'b> = dyn Fn(&MemoryBudget, bool) -> Mapper<'a> + 'b;
 fn each_case(
     reference: &[u8],
     cases: Vec<Case>,
+    check: impl for<'a> FnMut(usize, &MapperFor<'a, '_>),
+) {
+    each_case_with(reference, cases, |_, bases| vec![b'I'; bases.len()], check);
+}
+
+/// The same with the qualities of each mate.
+fn each_case_with(
+    reference: &[u8],
+    cases: Vec<Case>,
+    qualities: impl Fn(usize, &[u8]) -> Vec<u8>,
     mut check: impl for<'a> FnMut(usize, &MapperFor<'a, '_>),
 ) {
     let temp = tempfile::tempdir().unwrap();
@@ -210,7 +220,7 @@ fn each_case(
         let paths: Vec<_> = (reads.iter().enumerate())
             .map(|(i, bases)| {
                 let path = temp.path().join(format!("r{i}.fq"));
-                let quality = vec![b'I'; bases.len()];
+                let quality = qualities(i, bases);
                 let record = [b"@r\n", bases.as_slice(), b"\n+\n", &quality, b"\n"].concat();
                 std::fs::write(&path, record).unwrap();
                 path
@@ -519,6 +529,9 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
                 if questioned {
                     let overlap = mapper_of.question(found).ok()?;
                     mapper_of = mapper(&memory, true);
+                    if overlap.disagreed() {
+                        mapper_of.expect_disagreement();
+                    }
                     found = mapper_of.search().ok()?;
                     mapper_of.compete(&mut found, overlap).ok()?;
                     assert!(found._memory.accounted_bytes >= retained_bytes(&found));
@@ -1046,6 +1059,12 @@ fn pruning_across_relations_keeps_the_placement_and_its_confidence() {
         let pruned = map(false);
         hopeless[case % 4] += HOPELESS.get();
         assert_same_confidence(case, &full, &pruned);
+        // A questioned overlap can forbid any limit by another relation.
+        HOPELESS.set(0);
+        let mut unlimited = mapper(&memory, true);
+        unlimited.expect_disagreement();
+        unlimited.search().unwrap();
+        assert_eq!(HOPELESS.get(), 0, "case {case}");
     });
     // The cases take turns with the modes.
     assert!(hopeless.iter().all(|&count| count > 2), "{hopeless:?}");
@@ -1087,9 +1106,11 @@ fn the_state_gain_covers_a_change_of_one_mate() {
                     let disagree = mapper.profiles.mates_disagree(relation, q, conversion);
                     for swapped in [&raw[..], &raw[..1], &raw[raw.len() - 1..]] {
                         // A source changes the bases that it aligns as
-                        // methylated. If its mates disagree there, that
-                        // includes a converted base, which can be alone here.
-                        // One such base is too little to matter.
+                        // methylated. A converted base is only among them if
+                        // its mates disagree there. The bound covers such a
+                        // base in the same pair, but not alone. So relations
+                        // do not limit each other once a source with such a
+                        // pair can be reported.
                         let retained = swapped.iter().all(|&raw| {
                             let read = mapper.profiles.evidence.read(raw.mate()).unwrap();
                             let base = read.sequence()[raw.raw_offset()];
@@ -1259,5 +1280,165 @@ fn a_rival_of_the_other_conversion_keeps_the_copies_its_cpgs_exclude() {
             checked = true;
         });
         assert!(checked);
+    });
+}
+
+const LONGER: RelationKey = RelationKey::Overlap {
+    raw_fragment_length: 120,
+};
+const SHORTER: RelationKey = RelationKey::Overlap {
+    raw_fragment_length: 170,
+};
+
+/// Mates of 100 bases from a fragment of 120. R1 has read its three CpGs as
+/// methylated, and R2 as unmethylated with a lower quality. The mates also
+/// overlap by 30 bases, as a fragment of 170. A copy of that length fits them
+/// as a strand of the other conversion. It has TpG where R1 lies alone and CpG
+/// where R2 does, so that it comes close only if both change their state.
+///
+/// Weak conflicts in the shorter overlap put its relation after the longer
+/// one. With few of them, it comes first.
+fn a_copy_for_the_other_state(shorter_first: bool) -> (Vec<u8>, Case, [Vec<u8>; 2]) {
+    const CPGS: [usize; 3] = [52, 58, 64];
+    let mut random = Random(41);
+    // The bases as R2 has read them. No cytosine is left.
+    let mut read: Vec<u8> = (0..120).map(|_| b"AGT"[random.below(3)]).collect();
+    read.copy_within(20..50, 70);
+    let conflicts: &[usize] = if shorter_first {
+        &[79, 89]
+    } else {
+        &[73, 77, 81, 85, 89, 93]
+    };
+    for &q in conflicts {
+        read[q] = if read[q] == b'G' { b'T' } else { b'G' };
+    }
+    for q in CPGS {
+        read[q..q + 2].copy_from_slice(b"TG");
+    }
+    let mut copy = [&read[..100], &read[50..]].concat();
+    let mut source = read.clone();
+    for q in (0..source.len() - 1).step_by(2) {
+        if source[q] == b'T' && read[q + 1] != b'G' {
+            source[q] = b'C';
+        }
+    }
+    let mut first = read[..100].to_vec();
+    let second = reverse_complement(&read[20..]);
+    let mut qualities = [vec![b'I'; 100], vec![b'I'; 100]];
+    for q in CPGS {
+        source[q] = b'C';
+        first[q] = b'C';
+        copy[q + 50] = b'C';
+        qualities[1][119 - q] = b'0';
+    }
+    for q in conflicts {
+        qualities[1][169 - q] = b'&';
+    }
+    // Only a strand of the other conversion has A for these.
+    for base in copy.iter_mut().step_by(3).filter(|base| **base == b'A') {
+        *base = b'G';
+    }
+    // Unknown bases adjust the distance between the two.
+    let (unknown, count) = if shorter_first {
+        (&mut copy, 4)
+    } else {
+        (&mut source, 5)
+    };
+    (0..count).for_each(|i| unknown[3 + 4 * i] = b'N');
+    let mut reference = random.bases(300);
+    for bases in [
+        source.clone(),
+        copy.clone(),
+        mutate(&mut random, &copy, 10),
+        mutate(&mut random, &copy, 10),
+    ] {
+        reference.extend(bases);
+        reference.extend(random.bases(300));
+    }
+    let case = Case {
+        mode: AnalysisMode::Meth,
+        reads: vec![first, second],
+    };
+    (reference, case, qualities)
+}
+
+#[test]
+fn a_relation_that_separates_disagreeing_mates_keeps_its_state_check() {
+    for shorter_first in [false, true] {
+        let (reference, case, qualities) = a_copy_for_the_other_state(shorter_first);
+        let quality = |mate: usize, _: &[u8]| qualities[mate].clone();
+        each_case_with(&reference, vec![case], quality, |_, mapper| {
+            let memory = MemoryBudget::new(256 << 20).unwrap();
+            let order: Vec<_> = {
+                let mapper = mapper(&memory, true);
+                let drift = SearchPolicy::CORRIDOR_SLACK;
+                domain::relation_schedule(&mapper.windows, &mapper.profiles, drift)
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .collect()
+            };
+            let overlaps = if shorter_first {
+                [SHORTER, LONGER]
+            } else {
+                [LONGER, SHORTER]
+            };
+            assert_eq!(order[1..], overlaps);
+            for (disabled, questioned) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let name = format!("{shorter_first}, {disabled}, {questioned}");
+                DISABLED.set(disabled);
+                let mut searched = mapper(&memory, !questioned);
+                let mut found = searched.search().unwrap();
+                assert!(found.has_disagreement, "{name}");
+                if questioned {
+                    let overlap = searched.question(found).unwrap();
+                    assert!(overlap.disagreed(), "{name}");
+                    searched = mapper(&memory, true);
+                    searched.expect_disagreement();
+                    found = searched.search().unwrap();
+                    searched.compete(&mut found, overlap).unwrap();
+                }
+                let best = &found.ranked[0];
+                assert_eq!(best.relation, LONGER, "{name}");
+                let copy = (found.ranked.iter())
+                    .find(|w| w.relation == SHORTER && w.components.len() == 1)
+                    .expect(&name);
+                assert!(margin_phred(best.score, copy.score) > 60, "{name}");
+                let result = searched.conclude(found, &std::env::temp_dir()).unwrap();
+                assert_eq!(result.state_dependent, [true], "{name}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_state_gain_only_has_to_leave_a_sufficient_margin() {
+    let (reference, case) = distant_copies(3, 120, 0);
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = mapper(&memory, false);
+        assert!(!mapper.limited);
+        // The last two columns are for a complete and a limited search.
+        let cases = [
+            (65, 36, true, false),
+            (65, 50, false, false),
+            (75, 36, true, true),
+            (75, 46, true, false),
+            (75, 60, false, false),
+            (55, 0, false, false),
+        ];
+        for limited in [false, true] {
+            if limited {
+                mapper.expect_limit();
+            }
+            for (gap, gain, complete, after_limit) in cases {
+                assert_eq!(
+                    mapper.outdone_with_state(phred(gap), 0, phred(gain)),
+                    if limited { after_limit } else { complete },
+                    "{gap} Phred, gain {gain}, limited: {limited}"
+                );
+            }
+        }
     });
 }

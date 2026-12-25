@@ -81,6 +81,8 @@ pub(super) struct Pruned {
     pub diagonals: Vec<Vec<isize>>,
     /// The lines of each dropped domain.
     dropped: Vec<std::ops::Range<usize>>,
+    /// Whether the best score of this relation alone would have kept one.
+    pub by_rival: bool,
 }
 
 struct Step {
@@ -466,15 +468,19 @@ impl Estimate {
 
     /// Whether a path with this score is too far behind the earlier relations.
     fn outdone(&self, mapper: &Mapper<'_>, score: i64) -> bool {
-        (self.rival).is_some_and(|rival| mapper.negligible(rival, score + self.state_gain))
+        (self.rival).is_some_and(|rival| mapper.outdone_with_state(rival, score, self.state_gain))
     }
 
     /// Whether the dropped domains stay too far behind now that the best score
     /// is known.
-    pub(super) fn confirms(&self, mapper: &Mapper<'_>, pruned: &Pruned, best: i64) -> bool {
+    pub(super) fn confirms(&self, mapper: &Mapper<'_>, pruned: &mut Pruned, best: i64) -> bool {
         let confirmed = pruned.dropped.iter().all(|lines| {
             let score = self.through[lines.clone()].iter().max();
-            score.is_none_or(|&score| mapper.negligible(best, score) || self.outdone(mapper, score))
+            score.is_none_or(|&score| {
+                let own = mapper.negligible(best, score);
+                pruned.by_rival |= !own;
+                own || self.outdone(mapper, score)
+            })
         });
         #[cfg(test)]
         if confirmed {
@@ -495,22 +501,27 @@ impl Estimate {
         best: i64,
     ) -> Option<Pruned> {
         let mut dropped = Vec::new();
+        let mut by_rival = false;
         let mut end = 0;
         let diagonals = (diagonals.iter())
             .map(|shifts| {
                 let lines = end..end + shifts.len();
                 end = lines.end;
                 let value = self.through[lines.clone()].iter().max().copied();
-                if value.is_none_or(|value| {
-                    !mapper.negligible(best, value) && !self.outdone(mapper, value)
-                }) {
+                let own = value.is_some_and(|value| mapper.negligible(best, value));
+                if !own && !value.is_some_and(|value| self.outdone(mapper, value)) {
                     return shifts.clone();
                 }
+                by_rival |= !own;
                 dropped.push(lines);
                 Vec::new()
             })
             .collect();
-        (!dropped.is_empty()).then_some(Pruned { diagonals, dropped })
+        (!dropped.is_empty()).then_some(Pruned {
+            diagonals,
+            dropped,
+            by_rival,
+        })
     }
 }
 

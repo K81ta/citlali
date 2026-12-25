@@ -108,6 +108,9 @@ pub(crate) struct Witnesses {
     ranked: Vec<Ranked>,
     overflow: Overflow,
     search_limited: bool,
+    /// Whether the mates disagree on the state of a cytosine in a relation
+    /// that can be reported.
+    has_disagreement: bool,
     _memory: MemoryAccount,
 }
 
@@ -149,9 +152,8 @@ impl Witnesses {
 
     /// Score below which another relation adds nothing to the best witnesses.
     fn least(&self) -> Option<i64> {
-        let mut scores: Vec<_> = self.ranked.iter().map(|w| w.score).collect();
-        scores.sort_unstable_by_key(|&score| std::cmp::Reverse(score));
-        scores.get(SearchPolicy::witnesses() - 1).copied()
+        debug_assert!(self.ranked.windows(2).all(|w| w[0].score >= w[1].score));
+        (self.ranked.get(SearchPolicy::witnesses() - 1)).map(|w| w.score)
     }
 }
 
@@ -161,6 +163,7 @@ pub(crate) struct Incumbent {
     relation: RelationKey,
     windows: CandidateWindows,
     found: Witnesses,
+    disagreed: bool,
 }
 
 pub(crate) struct Mapper<'a> {
@@ -173,10 +176,17 @@ pub(crate) struct Mapper<'a> {
     incumbent: Option<Incumbent>,
     /// Whether the search is limited, or may be compared with one that is.
     limited: bool,
+    /// Whether the mates disagree on the state of a cytosine in a questioned
+    /// overlap that competes with this search.
+    disagreed_rival: bool,
 }
 impl Incumbent {
     pub(crate) fn limited(&self) -> bool {
         self.found.search_limited
+    }
+
+    pub(crate) fn disagreed(&self) -> bool {
+        self.disagreed
     }
 }
 
@@ -209,6 +219,7 @@ impl<'a> Mapper<'a> {
             memory,
             windows,
             incumbent: None,
+            disagreed_rival: false,
         })
     }
 
@@ -224,10 +235,27 @@ impl<'a> Mapper<'a> {
         self.limited = true;
     }
 
+    /// Allow for a questioned overlap whose mates disagree on the state of a
+    /// cytosine. No relation can then be left out because of another one.
+    pub(crate) fn expect_disagreement(&mut self) {
+        self.disagreed_rival = true;
+    }
+
     /// Whether the exact score of a competitor no longer changes the MAPQ.
     fn negligible(&self, best: i64, competing: i64) -> bool {
         let margin = crate::mapper::mapq::margin_phred(best, competing);
         crate::mapper::mapq::negligible(margin, self.limited)
+    }
+
+    /// Whether a competitor of another relation changes neither the MAPQ nor,
+    /// with this gain in the other methylation state, the state check. That
+    /// check only asks whether the margin is still sufficient.
+    fn outdone_with_state(&self, best: i64, competing: i64, gain: i64) -> bool {
+        self.negligible(best, competing)
+            && crate::mapper::mapq::sufficient(
+                crate::mapper::mapq::margin_phred(best, competing + gain),
+                self.limited,
+            )
     }
 
     /// Whether a complete, ungapped and well separated single source leaves
@@ -306,6 +334,7 @@ impl<'a> Mapper<'a> {
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
             windows: self.windows,
+            disagreed: found.has_disagreement,
             found,
         })
     }
@@ -317,6 +346,7 @@ impl<'a> Mapper<'a> {
         found: &mut Witnesses,
         mut incumbent: Incumbent,
     ) -> Result<(), MapperError> {
+        debug_assert!(!incumbent.disagreed || self.disagreed_rival);
         found._memory.ensure(self.witness_bytes())?;
         found.ranked.append(&mut incumbent.found.ranked);
         found.overflow.absorb(incumbent.found.overflow, 0);
@@ -349,6 +379,7 @@ impl<'a> Mapper<'a> {
             ranked: Vec::new(),
             overflow: Overflow::default(),
             search_limited: self.windows.search_limited,
+            has_disagreement: false,
             _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
         };
         if self.profiles.maximum <= i128::from(self.floor) {
@@ -378,53 +409,73 @@ impl<'a> Mapper<'a> {
                 + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
         found.ranked.reserve(2 * SearchPolicy::witnesses());
-        // Best score of any relation before its refinement. Refinement can add
-        // a gap that no seed proposed, in every relation that covers it. So a
-        // relation that is not refined yet only competes with such scores.
-        let mut best_estimate_total: Option<i64> = None;
-        for (upper, key) in schedule {
-            // An overlap has its own raw-to-physical correspondence. Even a
-            // relation that cannot win can supply the closest competitor.
-            // The schedule is ordered by decreasing raw emission bound.
-            if upper <= Cost::from(self.floor)
-                || found.least().is_some_and(|score| upper < Cost::from(score))
-            {
+        // The state check of a source changes both mates where they disagree on
+        // a cytosine. In another relation, the converted one can lie alone, and
+        // no estimate covers its change to the retained state. So the relations
+        // do not limit each other once such a source can be reported. If one
+        // already did, search again without these limits.
+        for cross_relation in [true, false] {
+            // Best score of any relation before its refinement. Refinement can
+            // add a gap that no seed proposed, in every relation that covers
+            // it. So a relation that is not refined yet only competes with
+            // such scores.
+            let mut best_estimate_total: Option<i64> = None;
+            let mut disagreed_reportable = false;
+            let mut pruned_by_rival = false;
+            for &(upper, key) in &schedule {
+                // An overlap has its own raw-to-physical correspondence. Even a
+                // relation that cannot win can supply the closest competitor.
+                // The schedule is ordered by decreasing raw emission bound.
+                if upper <= Cost::from(self.floor)
+                    || found.least().is_some_and(|score| upper < Cost::from(score))
+                {
+                    break;
+                }
+                let prepared = refine::PreparedRelation::new(self, key, &windows)?;
+                if prepared.interior_upper <= Cost::from(self.floor) {
+                    continue;
+                }
+                let active = if key == basic_key {
+                    &windows.basic
+                } else {
+                    &windows.overlap
+                };
+                let support = prepared.physical_support;
+                // The same score on the scale of this relation.
+                let rival = best_estimate_total
+                    .filter(|_| cross_relation && !self.disagreed_rival && !disagreed_reportable)
+                    .map(|total| total - support);
+                #[cfg(test)]
+                let rival = rival.filter(|_| refine::prunes());
+                if rival.is_some_and(|rival| {
+                    self.outdone_with_state(rival, prepared.upper, prepared.state_gain)
+                }) {
+                    pruned_by_rival = true;
+                    continue;
+                }
+                let solution = refine::solve_witnesses(self, &prepared, active, rival)?;
+                pruned_by_rival |= solution.pruned_by_rival;
+                // The reporting floor decides whether this physical
+                // configuration can win. Keep weaker competing identities
+                // in its margin even if they would not be reportable alone.
+                if solution.paths.first().is_some_and(|p| p.score > self.floor) {
+                    disagreed_reportable |= prepared.has_disagreement;
+                    found.ranked.extend(solution.paths.into_iter().map(|mut p| {
+                        p.score += support;
+                        p
+                    }));
+                    found.overflow.absorb(solution.overflow, support);
+                    best_estimate_total =
+                        best_estimate_total.max(Some(solution.estimate + support));
+                }
+                found.rank(self);
+            }
+            if !(cross_relation && pruned_by_rival && disagreed_reportable) {
+                found.has_disagreement = disagreed_reportable;
                 break;
             }
-            let prepared = refine::PreparedRelation::new(self, key, &windows)?;
-            if prepared.interior_upper <= Cost::from(self.floor) {
-                continue;
-            }
-            let active = if key == basic_key {
-                &windows.basic
-            } else {
-                &windows.overlap
-            };
-            let support = prepared.physical_support;
-            // The same score on the scale of this relation.
-            let rival = best_estimate_total.map(|total| total - support);
-            #[cfg(test)]
-            let rival = rival.filter(|_| refine::prunes());
-            if rival.is_some_and(|rival| self.negligible(rival, prepared.upper)) {
-                continue;
-            }
-            let refine::Solution {
-                paths,
-                overflow,
-                estimate,
-            } = refine::solve_witnesses(self, &prepared, active, rival)?;
-            // The reporting floor decides whether this physical
-            // configuration can win. Keep weaker competing identities
-            // in its margin even if they would not be reportable alone.
-            if paths.first().is_some_and(|p| p.score > self.floor) {
-                found.ranked.extend(paths.into_iter().map(|mut p| {
-                    p.score += support;
-                    p
-                }));
-                found.overflow.absorb(overflow, support);
-                best_estimate_total = best_estimate_total.max(Some(estimate + support));
-            }
-            found.rank(self);
+            found.ranked.clear();
+            found.overflow = Overflow::default();
         }
         drop(windows);
         drop(reference_windows);
@@ -442,6 +493,7 @@ impl<'a> Mapper<'a> {
             ranked: candidates,
             overflow,
             search_limited,
+            has_disagreement: _,
             _memory: mut witness_memory,
         } = found;
         let mut result = MappingResult::unmapped(search_limited);

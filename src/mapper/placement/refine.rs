@@ -158,12 +158,14 @@ pub(super) struct PreparedRelation {
     pub relation: Relation,
     pub physical_support: i64,
     pub interior_upper: Cost,
-    /// Bound on the refined score of any path, in either methylation state.
+    /// Bound on the refined score of any path.
     pub upper: i64,
     /// What the paths can gain where the mates disagree on the state of a
     /// cytosine. Another relation can pair these bases differently, and the
     /// state check of its sources then changes only one of them.
-    state_gain: i64,
+    pub state_gain: i64,
+    /// Whether the mates disagree on the state of any cytosine.
+    pub has_disagreement: bool,
     /// Conversions of the fragment strand on the routes of all domains.
     conversions: Vec<MethConversion>,
     interior: std::ops::Range<usize>,
@@ -184,6 +186,12 @@ impl PreparedRelation {
             + (length + 1) * size_of::<EmissionUpper>();
         memory.ensure(windows.routes.len().saturating_mul(route_bytes))?;
         let relation = mapper.profiles.relation(key);
+        let mut conversions: Vec<_> = (windows.routes.iter().copied())
+            .filter_map(fragment_conversion)
+            .collect();
+        conversions.sort_unstable_by_key(|&c| c == MethConversion::G2A);
+        conversions.dedup();
+        let mut has_disagreement = false;
         let mut shared = 0;
         let mut interior_upper = 0;
         let mut first_interior = relation.length;
@@ -194,6 +202,8 @@ impl PreparedRelation {
                 .likelihood(&relation, q, GenomicOrientation::Forward);
             let (genomic, agreement) = position_support(scores, mapper.windows.mode);
             shared += agreement;
+            has_disagreement |= (conversions.iter())
+                .any(|&conversion| mapper.profiles.mates_disagree(&relation, q, conversion));
             // Terminal continuations must start from the retained template.
             if mapper.profiles.retained(&relation, q) {
                 first_interior = first_interior.min(q);
@@ -227,17 +237,13 @@ impl PreparedRelation {
                 prefix,
             });
         }
-        let mut conversions: Vec<_> = (windows.routes.iter().copied())
-            .filter_map(fragment_conversion)
-            .collect();
-        conversions.sort_unstable_by_key(|&c| c == MethConversion::G2A);
-        conversions.dedup();
         let state_gain = (0..relation.length)
             .map(|q| state_gain(mapper, &relation, q, &conversions, &emissions))
             .sum();
         Ok(Self {
-            upper: route_upper(&emissions, mapper.policy) + state_gain,
+            upper: route_upper(&emissions, mapper.policy),
             state_gain,
+            has_disagreement,
             conversions,
             relation,
             physical_support: shared,

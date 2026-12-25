@@ -247,6 +247,9 @@ fn map_fragment<'a, 'i>(
                     if overlap.limited() {
                         mapper.expect_limit();
                     }
+                    if overlap.disagreed() {
+                        mapper.expect_disagreement();
+                    }
                     found = mapper.search()?;
                     mapper.compete(&mut found, overlap)?;
                     let result = mapper.conclude(found, context.scratch_dir)?;

@@ -218,7 +218,8 @@ impl<'a> Profiles<'a> {
         p
     }
     /// Whether the two mates have read a convertible base in different states.
-    /// If one of them had read the other state, they would agree.
+    /// If one of them had read the other state, they would agree. A base that
+    /// this relation trims counts too, as another relation can retain it.
     pub fn mates_disagree(&self, r: &Relation, q: usize, conversion: MethConversion) -> bool {
         let [Some(first), Some(second)] = self.indices(r, q) else {
             return false;
@@ -228,7 +229,7 @@ impl<'a> Profiles<'a> {
             MethConversion::G2A => (0, 2),
         };
         let [first, second] = [(0, first), (1, second)].map(|(mate, index)| {
-            let scores = self.placement_likelihood(r, mate, index);
+            let scores = self.raw[mate][index].likelihood;
             (scores[retained] - scores[converted]).signum()
         });
         first * second < 0
@@ -444,6 +445,36 @@ mod tests {
                 profiles.likelihood(&overlap, q, GenomicOrientation::Forward),
                 finalized.likelihood(&fixed, q, GenomicOrientation::Forward),
             );
+        }
+    }
+
+    #[test]
+    fn mates_disagree_on_a_cytosine_that_the_relation_trims() {
+        let dir = tempfile::tempdir().unwrap();
+        let r1 = dir.path().join("r1.fq");
+        let r2 = dir.path().join("r2.fq");
+        std::fs::write(&r1, b"@pair/1\nAACCGATT\n+\nIIIIIIII\n").unwrap();
+        std::fs::write(&r2, b"@pair/2\nATGTTTCC\n+\nIIIIIIII\n").unwrap();
+        let batch = InputReader::new(vec![FastqInput::paired(&r1, &r2)], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
+            .with_trim_lengths_3p([2, 0], crate::fragment::End3p::Read)
+            .interpret(raw)
+            .unwrap();
+        let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
+        let overlap = profiles.relation(RelationKey::Overlap {
+            raw_fragment_length: 6,
+        });
+        // R1 has G and R2 has A, but only R2 counts. The state check changes
+        // both, and another relation can retain R1.
+        assert!(!overlap.retains(ReadRole::R1, 4));
+        for q in 0..6 {
+            let disagree = profiles.mates_disagree(&overlap, q, MethConversion::G2A);
+            assert_eq!(disagree, q == 4, "{q}");
         }
     }
 
