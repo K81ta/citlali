@@ -572,8 +572,11 @@ fn detail_placement(
 ) -> Result<DetailedPlacement, MapperError> {
     let mut segments = Vec::with_capacity(placement.segments.len());
     let mut query_only_insertions = Vec::new();
+    let mut transitions = Vec::with_capacity(placement.segments.len().saturating_sub(1));
+    let mut previous_mate = None;
     for segment in &placement.segments {
-        if segment.pieces.iter().all(|p| p.span.is_none()) {
+        let mut placed = segment.pieces.iter().filter(|piece| piece.span.is_some());
+        let Some(first) = placed.next() else {
             query_only_insertions.extend(
                 segment
                     .pieces
@@ -581,7 +584,32 @@ fn detail_placement(
                     .flat_map(|p| p.assigned_atoms.iter().copied()),
             );
             continue;
+        };
+        // Unassigned runs can contain clipped bases from the other mate.
+        // Use only the first and last placed observations for the join.
+        let current_mate = first.assigned_atoms[0].first.mate();
+        if let Some(left) = previous_mate {
+            transitions.push(
+                if placement.relation == FragmentRelation::Separated
+                    && left == ReadRole::R1
+                    && current_mate == ReadRole::R2
+                {
+                    SegmentTransitionKind::UnobservedTransition
+                } else {
+                    SegmentTransitionKind::ObservedSplit
+                },
+            );
         }
+        previous_mate = Some(
+            placed
+                .next_back()
+                .unwrap_or(first)
+                .assigned_atoms
+                .last()
+                .unwrap()
+                .first
+                .mate(),
+        );
         let mut pieces = Vec::with_capacity(segment.pieces.len());
         for piece in &segment.pieces {
             let detail = detail_piece(
@@ -609,12 +637,14 @@ fn detail_placement(
         let detailed_score: i64 = segments
             .iter()
             .flat_map(|pieces| pieces.iter())
+            .filter(|piece| piece.span.is_some())
             .map(|piece| piece.score)
             .sum();
         let expected_score: i64 = placement
             .segments
             .iter()
             .flat_map(|segment| segment.pieces.iter())
+            .filter(|piece| piece.span.is_some())
             .map(|piece| piece.score)
             .sum();
         debug_assert_eq!(
@@ -622,43 +652,6 @@ fn detail_placement(
             "selected fragment alignment score differs from exact CIGAR reconstruction"
         );
     }
-    let transitions = placement
-        .segments
-        .iter()
-        .filter(|s| s.pieces.iter().any(|p| p.span.is_some()))
-        .collect::<Vec<_>>()
-        .windows(2)
-        .map(|pair| {
-            // A leading unassigned run can contain the clipped tail
-            // of the other mate. Only placed bases establish the join.
-            let left = pair[0]
-                .pieces
-                .iter()
-                .rfind(|p| p.span.is_some())
-                .unwrap()
-                .assigned_atoms
-                .last()
-                .unwrap()
-                .first
-                .mate();
-            let right = pair[1]
-                .pieces
-                .iter()
-                .find(|p| p.span.is_some())
-                .unwrap()
-                .assigned_atoms[0]
-                .first
-                .mate();
-            if placement.relation == FragmentRelation::Separated
-                && left == ReadRole::R1
-                && right == ReadRole::R2
-            {
-                SegmentTransitionKind::UnobservedTransition
-            } else {
-                SegmentTransitionKind::ObservedSplit
-            }
-        })
-        .collect();
     Ok(DetailedPlacement {
         score: placement.score,
         relation: placement.relation,
