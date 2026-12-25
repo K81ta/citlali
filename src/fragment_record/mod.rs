@@ -268,6 +268,34 @@ pub(crate) enum CorrespondenceAcceptance {
     TiedSingleSource,
 }
 
+enum SourceAcceptance {
+    Single(Option<CorrespondenceAcceptance>),
+    Multiple(Vec<Option<CorrespondenceAcceptance>>),
+}
+
+/// The source-wide confidence rules for one pass over a fragment.
+pub(crate) struct CorrespondenceConfidence<'a> {
+    record: &'a FragmentRecord,
+    sources: SourceAcceptance,
+}
+
+impl CorrespondenceConfidence<'_> {
+    pub(crate) fn acceptance(
+        &self,
+        correspondence: &RawReferenceInvariant,
+    ) -> Option<CorrespondenceAcceptance> {
+        let rules = match &self.sources {
+            SourceAcceptance::Single(rule) => (0, *rule),
+            SourceAcceptance::Multiple(rules) => {
+                let index = self.record.correspondence_component(correspondence)?;
+                (index, rules[index])
+            }
+        };
+        self.record
+            .apply_source_acceptance(rules.0, rules.1?, correspondence)
+    }
+}
+
 /// An owned record constructed by the mapper and not mutated in delivery.
 pub(crate) struct CapturedFragmentRecord(FragmentRecord);
 
@@ -363,11 +391,39 @@ impl FragmentRecord {
         self.correspondence_acceptance(correspondence).is_some()
     }
 
-    pub(crate) fn correspondence_acceptance(
+    pub(crate) fn correspondence_confidence(&self) -> CorrespondenceConfidence<'_> {
+        let sources = if self
+            .representative
+            .as_ref()
+            .is_none_or(|p| p.segments.len() == 1)
+        {
+            SourceAcceptance::Single(
+                self.representative
+                    .as_ref()
+                    .and_then(|_| self.source_acceptance(0)),
+            )
+        } else {
+            SourceAcceptance::Multiple(
+                (0..self.component_confidence.len())
+                    .map(|index| self.source_acceptance(index))
+                    .collect(),
+            )
+        };
+        CorrespondenceConfidence {
+            record: self,
+            sources,
+        }
+    }
+
+    fn correspondence_acceptance(
         &self,
         correspondence: &RawReferenceInvariant,
     ) -> Option<CorrespondenceAcceptance> {
         let index = self.correspondence_component(correspondence)?;
+        self.apply_source_acceptance(index, self.source_acceptance(index)?, correspondence)
+    }
+
+    fn source_acceptance(&self, index: usize) -> Option<CorrespondenceAcceptance> {
         let component = &self.component_confidence[index];
         let evidence = component.evidence.placement;
         if self.equal_best_distinct_identity {
@@ -386,17 +442,37 @@ impl FragmentRecord {
         {
             return Some(CorrespondenceAcceptance::Mapq);
         }
-        let shared = !evidence.unresolved_competitor
+        (!evidence.unresolved_competitor
             && evidence.aligned_atoms.min(evidence.seed_supported_atoms)
-                >= u64::from(MIN_CORRESPONDENCE_QUALITY)
-            && component.assignment.pieces.iter().any(|piece| {
-                piece.shared_reference_range.as_ref().is_some_and(|shared| {
-                    correspondence
-                        .reference_coordinate
-                        .is_some_and(|p| shared.contains(&p))
+                >= u64::from(MIN_CORRESPONDENCE_QUALITY))
+        .then_some(CorrespondenceAcceptance::SharedRange)
+    }
+
+    fn apply_source_acceptance(
+        &self,
+        index: usize,
+        rule: CorrespondenceAcceptance,
+        correspondence: &RawReferenceInvariant,
+    ) -> Option<CorrespondenceAcceptance> {
+        // Unlike MAPQ and the tie check, membership of the shared range
+        // depends on this particular reference coordinate.
+        if rule == CorrespondenceAcceptance::SharedRange {
+            let coordinate = correspondence.reference_coordinate?;
+            if !self.component_confidence[index]
+                .assignment
+                .pieces
+                .iter()
+                .any(|piece| {
+                    piece
+                        .shared_reference_range
+                        .as_ref()
+                        .is_some_and(|r| r.contains(&coordinate))
                 })
-            });
-        shared.then_some(CorrespondenceAcceptance::SharedRange)
+            {
+                return None;
+            }
+        }
+        Some(rule)
     }
 
     fn correspondence_component(&self, correspondence: &RawReferenceInvariant) -> Option<usize> {

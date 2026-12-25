@@ -285,14 +285,19 @@ impl FragmentRecord {
 
     /// Lower bound from disjoint genomic correspondences in a separated,
     /// single-source pair. The unresolved central sequence contributes no bound.
-    pub(crate) fn separated_length_lower_bound(&self, common: &AllBestInvariant) -> Option<u64> {
+    pub(crate) fn separated_length_lower_bound(
+        &self,
+        common: &AllBestInvariant,
+        confidence: &super::CorrespondenceConfidence<'_>,
+    ) -> Option<u64> {
         if self.component_confidence.len() != 1 {
             return None;
         }
         // Common correspondences are ordered by read and raw offset.
         let mut runs = [0..0, 0..0];
         for invariant in &common.raw_reference {
-            if invariant.reference_coordinate.is_none() || !self.confident_correspondence(invariant)
+            if invariant.reference_coordinate.is_none()
+                || confidence.acceptance(invariant).is_none()
             {
                 continue;
             }
