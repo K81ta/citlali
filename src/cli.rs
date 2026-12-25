@@ -11,7 +11,7 @@ use crate::fragment_record::{
     AnalysisMode, End3p, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
 };
 use crate::input::FastqInput;
-use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
+use crate::output::bam::{BamOptions, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
     ARTIFACT_FORMAT_VERSION,
@@ -50,10 +50,6 @@ bases near a known end of the fragment";
 const IGNORE_HELP: &str = "\
 Further bases after --trim to leave out of methylation counting only:
 one value or R1,R2. Alignment does not change";
-const PROJECTION_HELP: &str = "\
-Form of the BAM (default: raw)
-raw             all aligned bases of both mates
-quantification  mate overlap counted once, for external base-counting tools";
 const PLATFORM_HELP: &str = "Sequencing platform for the BAM read group (SAM PL), e.g. ILLUMINA";
 const NO_MBIAS_HELP: &str = "Leave the M-bias profiles out of the reports";
 pub(super) const NO_DEDUP_HELP: &str =
@@ -459,14 +455,6 @@ pub struct ExportArgs {
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
-    #[arg(
-        long = "projection",
-        value_name = "NAME",
-        value_enum,
-        hide_possible_values = true,
-        help = PROJECTION_HELP
-    )]
-    pub bam_projection: Option<crate::output::bam::BamProjection>,
     #[arg(long, value_name = "NAME", help = PLATFORM_HELP)]
     pub platform: Option<SamPlatform>,
     #[arg(
@@ -555,18 +543,6 @@ impl ValueEnum for MethDirectionality {
     }
 }
 
-impl ValueEnum for BamProjection {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Raw, Self::Quantification]
-    }
-    fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(match self {
-            Self::Raw => "raw",
-            Self::Quantification => "quantification",
-        }))
-    }
-}
-
 pub fn command() -> clap::Command {
     Cli::command()
 }
@@ -647,23 +623,11 @@ impl MethDirectionality {
     }
 }
 
-fn bam_options(
-    writes_bam: bool,
-    platform: Option<SamPlatform>,
-    projection: Option<BamProjection>,
-) -> Result<BamOptions, String> {
-    if !writes_bam {
-        if platform.is_some() {
-            return Err("--platform requires BAM output".to_owned());
-        }
-        if projection.is_some() {
-            return Err("--projection requires BAM output".to_owned());
-        }
+fn bam_options(writes_bam: bool, platform: Option<SamPlatform>) -> Result<BamOptions, String> {
+    if !writes_bam && platform.is_some() {
+        return Err("--platform requires BAM output".to_owned());
     }
-    Ok(BamOptions {
-        projection: projection.unwrap_or_default(),
-        platform,
-    })
+    Ok(BamOptions { platform })
 }
 
 fn analysis_request(
@@ -672,7 +636,7 @@ fn analysis_request(
     ignore: [EndLengths; 2],
     outputs: OutputRequest,
 ) -> Result<AnalysisRunRequest, String> {
-    let bam = bam_options(outputs.wants_bam(), args.platform, None)?;
+    let bam = bam_options(outputs.wants_bam(), args.platform)?;
     let end_intervals = args.input.end_intervals(ignore)?;
     Ok(AnalysisRunRequest {
         mode,
@@ -705,7 +669,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     if args.dedup {
         outputs.grouping_override = Some(MoleculeGroupingPolicy::Coordinate);
     }
-    let bam = bam_options(outputs.wants_bam(), args.platform, args.bam_projection)?;
+    let bam = bam_options(outputs.wants_bam(), args.platform)?;
     status(format_args!(
         "exporting {} into {}",
         args.artifact.display(),

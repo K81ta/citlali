@@ -9,11 +9,9 @@ use crate::fragment_record::{
 use crate::input::ReadRole;
 use crate::reference::CanonicalReference;
 
-use super::quantification::Quantification;
 use super::sort_record::{
     BamDuplicateState, BamProjectedRecord, ChemistryTag, CigarCode, CigarOp, ProjectedRecord,
 };
-use super::BamProjection;
 
 #[derive(Clone, Copy)]
 struct BamRead<'a> {
@@ -53,7 +51,6 @@ struct DraftRecord {
 fn project_fragment(
     record: &FragmentRecord,
     reference: &CanonicalReference,
-    projection: BamProjection,
 ) -> Result<Vec<ProjectedRecord>, String> {
     let r1 = BamRead {
         role: ReadRole::R1,
@@ -72,38 +69,19 @@ fn project_fragment(
     } else {
         record.representative.as_ref()
     };
-    let quant = best
-        .filter(|_| projection == BamProjection::Quantification)
-        .map(|alignment| Quantification::new(record, alignment));
     let mut geometry = [MateGeometry::default(); 2];
-    let mut r1_records = project_mate(
-        record,
-        reference,
-        r1,
-        qname.clone(),
-        best,
-        quant.as_ref(),
-        &mut geometry[0],
-    )?;
+    let mut r1_records =
+        project_mate(record, reference, r1, qname.clone(), best, &mut geometry[0])?;
     let mut r2_records = if let Some(r2) = r2 {
-        project_mate(
-            record,
-            reference,
-            r2,
-            qname,
-            best,
-            quant.as_ref(),
-            &mut geometry[1],
-        )?
+        project_mate(record, reference, r2, qname, best, &mut geometry[1])?
     } else {
         Vec::new()
     };
-    let r1_origin = assign_primary(&mut r1_records, geometry[0].primary);
-    let r2_origin = assign_primary(&mut r2_records, geometry[1].primary);
-    let component_primary = !(r1_origin && r2_origin);
+    assign_primary(&mut r1_records, geometry[0].primary);
+    assign_primary(&mut r2_records, geometry[1].primary);
     for piece in r1_records.iter_mut().chain(&mut r2_records) {
         if let Some(index) = piece.segment_index {
-            let source = (!piece.primary || component_primary).then_some(index);
+            let source = (!piece.primary).then_some(index);
             piece.mapq = record.projected_mapq(source).ok_or(
                 "mapped alignment lacks stored placement confidence or evidence for BAM export",
             )?;
@@ -130,7 +108,6 @@ fn project_fragment(
         proper,
         tlen.0,
         &r1_sa,
-        component_primary,
     )?;
     finalize_mate_records(
         &mut output,
@@ -143,7 +120,6 @@ fn project_fragment(
         proper,
         tlen.1,
         &r2_sa,
-        component_primary,
     )?;
     // An unmapped mate takes the position of its mapped mate, so that sorting keeps them together.
     if paired && let Some(mapped) = r1_primary.xor(r2_primary) {
@@ -163,7 +139,6 @@ fn project_mate(
     read: BamRead<'_>,
     qname: Vec<u8>,
     best: Option<&RepresentativeAlignment>,
-    quant: Option<&Quantification>,
     geometry: &mut MateGeometry,
 ) -> Result<Vec<DraftRecord>, String> {
     let mut records = Vec::new();
@@ -176,7 +151,6 @@ fn project_mate(
                 record,
                 reference,
                 read,
-                quant,
                 geometry,
             )?;
             for (piece_index, piece) in pieces.into_iter().enumerate() {
@@ -198,11 +172,7 @@ fn project_mate(
                     mapq: 0,
                     qname: qname.clone(),
                     seq: oriented_sequence(read.sequence(), reverse)?,
-                    qual: oriented_quality(
-                        read.quality(),
-                        reverse,
-                        quant.map(|q| (q.quality(role), piece.raw_range)),
-                    )?,
+                    qual: oriented_quality(read.quality(), reverse)?,
                 });
             }
         }
@@ -228,36 +198,17 @@ fn project_mate(
     Ok(records)
 }
 
-fn assign_primary(records: &mut [DraftRecord], raw: Option<RawPrimary>) -> bool {
-    let Some(raw) = raw else { return true };
-    let exact = records.iter().position(|r| {
-        r.segment_index == Some(raw.segment)
-            && i64::from(if r.reverse { r.end - 1 } else { r.pos }) == raw.five_prime as i64
-    });
-    let winner = exact.or_else(|| {
-        records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.segment_index.is_some())
-            .max_by_key(|(i, r)| {
-                let aligned: u64 = r
-                    .cigar
-                    .iter()
-                    .filter(|op| matches!(op.code, CigarCode::M | CigarCode::I))
-                    .map(|op| u64::from(op.len))
-                    .sum();
-                (
-                    r.segment_index == Some(raw.segment),
-                    aligned,
-                    std::cmp::Reverse(*i),
-                )
-            })
-            .map(|(i, _)| i)
-    });
-    if let Some(index) = winner {
-        records[index].primary = true;
-    }
-    exact.is_some()
+fn assign_primary(records: &mut [DraftRecord], raw: Option<RawPrimary>) {
+    let Some(raw) = raw else { return };
+    // The geometry describes a piece that was projected unchanged.
+    let record = records
+        .iter_mut()
+        .find(|r| {
+            r.segment_index == Some(raw.segment)
+                && i64::from(if r.reverse { r.end - 1 } else { r.pos }) == raw.five_prime as i64
+        })
+        .expect("the primary geometry comes from a projected piece");
+    record.primary = true;
 }
 
 #[derive(Clone)]
@@ -291,7 +242,6 @@ fn proper_pair(
     let Some([segment]) = best.map(|alignment| alignment.segments.as_slice()) else {
         return false;
     };
-    // Clipping must not turn a discontinuous or outward-order raw pair into a proper pair.
     let [first, second] = geometry;
     if first.pieces != 1 || second.pieces != 1 {
         return false;
@@ -389,7 +339,6 @@ fn finalize_mate_records(
     proper: bool,
     tlen: i32,
     sa: &[Option<String>],
-    component_primary: bool,
 ) -> Result<(), String> {
     for (index, record) in records.into_iter().enumerate() {
         let mapped_record = record.segment_index.is_some();
@@ -441,7 +390,6 @@ fn finalize_mate_records(
             md: record.md,
             sa: sa.get(index).cloned().flatten(),
             mate_cigar: mate_primary.map(|mate| mate.cigar.clone()),
-            component_primary: component_primary && record.primary && mapped_record,
             state,
             ordinal,
             mate_rank: role as u8,
@@ -497,14 +445,13 @@ struct AlignedPiece {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ColumnForMate {
+struct ColumnForMate {
     raw_offset: Option<usize>,
     ref_pos: Option<u64>,
     break_before: bool,
-    retained: bool,
 }
 
-pub(super) fn unassigned_column(
+fn unassigned_column(
     (atom, reference_pos): &(Option<RawAtom>, Option<u64>),
     assignment: &ComponentAssignment,
 ) -> bool {
@@ -534,7 +481,6 @@ fn column_groups(
     segment: &RepresentativeSegment,
     assignment: &ComponentAssignment,
     role: ReadRole,
-    quant: Option<&Quantification>,
 ) -> Vec<Vec<ColumnForMate>> {
     let reverse = segment.orientation.reverses(role);
     let step: isize = if reverse { -1 } else { 1 };
@@ -568,7 +514,6 @@ fn column_groups(
                         raw_offset: None,
                         ref_pos: c.1,
                         break_before: false,
-                        retained: true,
                     }),
             );
         }
@@ -576,7 +521,6 @@ fn column_groups(
             raw_offset: Some(raw_offset),
             ref_pos: column.1,
             break_before: pending_break,
-            retained: quant.is_none_or(|q| q.retains(atom, role)),
         });
         previous_owner = Some((index, raw_offset));
         pending_break = false;
@@ -625,7 +569,6 @@ fn project_segment_for_mate(
     record: &FragmentRecord,
     reference: &CanonicalReference,
     read: BamRead<'_>,
-    quant: Option<&Quantification>,
     geometry: &mut MateGeometry,
 ) -> Result<Vec<AlignedPiece>, String> {
     let reverse = segment.orientation.reverses(read.role);
@@ -633,49 +576,18 @@ fn project_segment_for_mate(
         segment,
         &record.component_confidence[segment_index].assignment,
         read.role,
-        quant,
     );
     let mut pieces = Vec::new();
     for group in groups {
-        if quant.is_none() || group.iter().all(|c| c.retained) {
-            if let Some(piece) = build_aligned_piece(segment, reference, read, reverse, &group)? {
-                geometry.add_piece(
-                    segment_index,
-                    piece.pos,
-                    piece.end - 1,
-                    reverse,
-                    piece.raw_range.len(),
-                );
-                pieces.push(piece);
-            }
-            continue;
-        }
-        // This group contains a removed raw observation, so it consumed query before clipping.
-        let mut reference_positions = group.iter().filter_map(|c| c.ref_pos);
-        if let Some(start) = reference_positions.next() {
-            let last = reference_positions.next_back().unwrap_or(start);
+        if let Some(piece) = build_aligned_piece(segment, reference, read, reverse, &group)? {
             geometry.add_piece(
                 segment_index,
-                start,
-                last,
+                piece.pos,
+                piece.end - 1,
                 reverse,
-                group.iter().filter(|c| c.raw_offset.is_some()).count(),
+                piece.raw_range.len(),
             );
-        }
-        for retained in group.split(|c| !c.retained) {
-            // A deletion requires flanking query observations in this projection.
-            let Some(start) = retained.iter().position(|c| c.raw_offset.is_some()) else {
-                continue;
-            };
-            let end = retained
-                .iter()
-                .rposition(|c| c.raw_offset.is_some())
-                .expect("nonempty query");
-            if let Some(piece) =
-                build_aligned_piece(segment, reference, read, reverse, &retained[start..=end])?
-            {
-                pieces.push(piece);
-            }
+            pieces.push(piece);
         }
     }
     Ok(pieces)
@@ -863,20 +775,8 @@ fn oriented_sequence(sequence: &[u8], reverse: bool) -> Result<Vec<u8>, String> 
     }
 }
 
-fn oriented_quality(
-    quality: &[u8],
-    reverse: bool,
-    adjusted: Option<(&[u8], std::ops::Range<usize>)>,
-) -> Result<Vec<u8>, String> {
+fn oriented_quality(quality: &[u8], reverse: bool) -> Result<Vec<u8>, String> {
     let mut decoded = decode_quality(quality)?;
-    if let Some((adjusted, raw_range)) = adjusted {
-        for (base, &phred33) in decoded[raw_range.clone()]
-            .iter_mut()
-            .zip(&adjusted[raw_range])
-        {
-            *base = phred33 - b'!';
-        }
-    }
     if reverse {
         decoded.reverse();
     }
@@ -892,7 +792,7 @@ fn complement_base_checked(base: u8) -> Result<u8, String> {
     }
 }
 
-pub(super) fn complement_base(base: u8) -> u8 {
+fn complement_base(base: u8) -> u8 {
     let lower = base.is_ascii_lowercase();
     let upper = match base.to_ascii_uppercase() {
         b'A' => b'T',
@@ -922,9 +822,8 @@ pub(super) fn complement_base(base: u8) -> u8 {
 pub(super) fn project_record_fragment(
     record: &FragmentRecord,
     reference: &CanonicalReference,
-    projection: BamProjection,
 ) -> Result<Vec<BamProjectedRecord>, String> {
-    let base = project_fragment(record, reference, projection)?;
+    let base = project_fragment(record, reference)?;
     let mut chemistry = ChemistryTag::default();
     if let Some(best) = &record.all_best {
         for point in &best.raw_reference {

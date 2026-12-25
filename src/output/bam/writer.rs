@@ -451,9 +451,6 @@ fn projected_data(
     if let Some(mate_cigar) = &record.mate_cigar {
         fields.push((Tag::MATE_CIGAR, SamValue::from(mate_cigar.clone())));
     }
-    if record.component_primary {
-        fields.push((Tag::new(b'Z', b'E'), SamValue::from("component")));
-    }
     if let Some(chemistry) = projected.conversion {
         let ct = chemistry == ChemistryComparison::C2T;
         let reverse = record.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0;
@@ -647,7 +644,6 @@ mod tests {
                         md: Some("60".to_owned()),
                         sa: None,
                         mate_cigar: None,
-                        component_primary: false,
                         segment_rank: 0,
                         ordinal: i as u64,
                         mate_rank: 0,

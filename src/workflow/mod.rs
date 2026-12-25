@@ -51,7 +51,7 @@ pub use crate::report::{ExecutionReport, MappingReport, SampleLibraryReport, Wor
 fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputConfig {
     BamOutputConfig {
         options,
-        bam_path: config.root.join(options.projection.filename()),
+        bam_path: config.root.join("alignments.bam"),
         external_sort: config.bam_sort.clone(),
         compression_level: config.compression_level,
         output_threads: config.output_threads.max(1),

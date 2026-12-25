@@ -166,7 +166,7 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     };
     record.validate().unwrap();
 
-    let standard = project_fragment(&record, &reference, BamProjection::Raw).unwrap();
+    let standard = project_fragment(&record, &reference).unwrap();
     assert_eq!(standard.len(), 4);
     for (mate, [left, right]) in standard.as_chunks::<2>().0.iter().enumerate() {
         let strand = if mate == 0 { '+' } else { '-' };
@@ -197,31 +197,12 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
         );
     }
 
-    let quant = project_fragment(&record, &reference, BamProjection::Quantification).unwrap();
-    assert_eq!(quant.len(), 2);
-    let (left, right) = (&quant[0], &quant[1]);
-    assert_eq!((left.mate_rank, right.mate_rank), (0, 1));
-    assert_eq!((left.pos, right.pos), (4, 1));
-    assert_eq!(cigar_string(&left.cigar), "7S2M1I3D2M11S");
-    assert_eq!(cigar_string(&right.cigar), "14S8M1S");
-    assert_eq!((left.nm, right.nm), (Some(4), Some(1)));
-    assert_eq!(
-        (left.md.as_deref(), right.md.as_deref()),
-        (Some("2^AAA2"), Some("4A3"))
-    );
-    assert_eq!((left.next_ref_id, left.next_pos, left.tlen), (1, 1, 0));
-    assert_eq!((right.next_ref_id, right.next_pos, right.tlen), (0, 4, 0));
-    assert!(left.component_primary && right.component_primary);
-    assert_eq!((left.sa.as_ref(), right.sa.as_ref()), (None, None));
-    assert_eq!(&left.qual[7..12], &[41; 5]);
-    assert_eq!(&left.qual[12..14], &[40; 2]);
-
     // An ambiguous raw base in an aligned column still consumes query and
     // reference. Tagging compares the raw/reference letters, not a score event.
     let mut ambiguous = record.clone();
     ambiguous.r1.sequence[8] = b'N';
     ambiguous.r2.as_mut().unwrap().sequence[READ_LEN as usize - 1 - 8] = b'N';
-    let rows = project_fragment(&ambiguous, &reference, BamProjection::Raw).unwrap();
+    let rows = project_fragment(&ambiguous, &reference).unwrap();
     let left = rows
         .iter()
         .filter(|row| row.ref_id == 0)
@@ -261,7 +242,7 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
         ),
     );
     interrupted.validate().unwrap();
-    let standard = project_fragment(&interrupted, &reference, BamProjection::Raw).unwrap();
+    let standard = project_fragment(&interrupted, &reference).unwrap();
     let has_left_deletion = |mate| {
         standard.iter().any(|alignment| {
             alignment.ref_id == 0

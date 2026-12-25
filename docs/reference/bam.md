@@ -1,6 +1,6 @@
 # BAM & Tags
 
-`run` and `export` write a coordinate-sorted `alignments.bam` with a BAI or CSI index, chosen for the reference. For external base-counting tools, `export` can write the [quantification projection](#quantification-projection) instead.
+`run` and `export` write a coordinate-sorted `alignments.bam` with a BAI or CSI index, chosen for the reference.
 
 ## Header
 
@@ -91,7 +91,6 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `ZY` | Every record | Conversion summary, such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The list joins resolved values with `+`, or is `none`. |
 | `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
 | `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
-| `ZE` | Quantification projection, when a mate loses its original primary piece | `component` (see [below](#mapq-and-primary-pieces)) |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |
 | `XR` | Mapped methylation records | Read conversion, `CT` or `GA` |
 | `YD` | Mapped methylation records | Bisulfite strand: `f` for `XG:Z:CT`, `r` for `XG:Z:GA` |
@@ -101,7 +100,7 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 
 ### Conversion tags
 
-In both BAM projections, `XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags.
+`XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags.
 
 | Strand | R1 `XG` | R1 `XR` | R2 `XG` | R2 `XR` |
 | --- | --- | --- | --- | --- |
@@ -110,38 +109,10 @@ In both BAM projections, `XG`, `XR` and `YD` describe the displayed alignment, i
 | CTOT | `CT` | `GA` | `CT` | `CT` |
 | CTOB | `GA` | `GA` | `GA` | `CT` |
 
-Neither projection has the per-read `XM` string that the Bismark methylation extractor needs. For molecular counts, use CITLALI's [methylation outputs](methylation.md).
+CITLALI does not write the per-read `XM` string required by the Bismark methylation extractor. Use CITLALI's [methylation outputs](methylation.md) for native molecular counts.
 
-## Quantification projection
+### Counting with an external caller
 
-`citlali export --projection quantification` writes `quantification.bam` and its index. Each base that both mates cover is aligned in only one of them, so an external tool does not count it twice.
+The BAM displays both mates, including their overlap. Use an external caller that handles overlapping mates, and check its MAPQ, base-quality, duplicate, supplementary-alignment, and end filters for your library. For example, [MethylDackel](https://github.com/dpryan79/MethylDackel#a-note-on-overlapping-reads) can count from a coordinate-sorted BAM and the matching indexed FASTA without double-counting overlapping mates.
 
-### Which mate keeps the overlap
-
-Each mate keeps its 5′ part, and the redundant 3′ part is soft-clipped.
-
-| Overlap | Kept by |
-| --- | --- |
-| R2 has a separate aligned 5′ end | R1 |
-| Only R1 has a separate aligned 5′ end | R2 |
-| Both 5′ ends lie in the overlap | Split at the midpoint of the shared aligned span, in R1 coordinates |
-| The only aligned base is shared | R1; R2 is written unmapped |
-
-The cut moves as little as possible to keep each insertion or deletion, with both aligned flanks, in one mate. If that is impossible for all of them, the cut keeps the most complete ones. A deletion is in the CIGAR when the kept piece spans both flanks. Shared inserted bases are treated like other shared bases.
-
-### Base qualities
-
-Both mates keep their original sequence, name and orientation.
-
-- **The mates agree:** the kept base has the higher of the two qualities.
-- **The mates disagree:** the kept base is unchanged and has quality zero.
-- **Aligned technical bases** have quality zero.
-- **Soft-clipped bases** keep their original qualities.
-
-Set a positive minimum base quality in the external tool to skip the bases with quality zero.
-
-### MAPQ and primary pieces
-
-Coordinates, TLEN, `NM`, `MD`, `SA`, `MC` and the index describe the clipped alignments. The proper-pair flag also requires that the original pair was proper. Duplicate flags are the same as in the standard BAM.
-
-A mate keeps its original primary source and 5′ alignment coordinate when they survive clipping. If only another piece of the same source survives, that piece becomes primary. Other sources come last. If a mate loses its original primary piece, both mapped primaries carry `ZE:Z:component`. Their MAPQ, also in `SA`, then refers to the genomic source that is displayed. Ties keep MAPQ 0.
+External callers use their own counting rules. The BAM does not encode all of CITLALI's per-base confidence checks, methylation-only end exclusions, or masks. To recover the native counts at different ignore lengths without remapping, use `citlali export --emit coverage` or select another [native methylation output](methylation.md).

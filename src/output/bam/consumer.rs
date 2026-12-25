@@ -56,7 +56,6 @@ impl ValidationContext {
 #[derive(Clone, Copy)]
 pub(crate) struct BamProjector<'a> {
     reference: &'a CanonicalReference,
-    projection: super::BamProjection,
     validation: ValidationContext,
 }
 
@@ -79,8 +78,7 @@ impl BamProjector<'_> {
                     .advice("Correct the FASTQ read names and map again to get BAM.")
             )));
         }
-        project_record_fragment(record, self.reference, self.projection)
-            .map_err(BamOutputError::Projection)
+        project_record_fragment(record, self.reference).map_err(BamOutputError::Projection)
     }
 }
 
@@ -153,7 +151,6 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn projector(&self) -> BamProjector<'a> {
         BamProjector {
             reference: self.reference,
-            projection: self.config.options.projection,
             validation: self.validation,
         }
     }
