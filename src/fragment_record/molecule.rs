@@ -16,10 +16,13 @@ pub enum MoleculeGroupingPolicy {
     None,
 }
 
-/// The mapped 5′ ends of a fragment's mates, in R1/R2 order.
+/// The mapped 5′ ends of a fragment’s mates, in R1/R2 order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoleculeKey {
     pub endpoints: Vec<MoleculeEndpoint>,
+    /// The resolved length of a single-end fragment, which fixes its other
+    /// end. Always `None` for a pair, whose second mate gives that end.
+    pub single_end_length: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +100,10 @@ impl FragmentRecord {
             };
             endpoints.push(endpoint);
         }
-        Complete(MoleculeKey { endpoints })
+        Complete(MoleculeKey {
+            endpoints,
+            single_end_length: self.physical.fragment_length.filter(|_| self.r2.is_none()),
+        })
     }
 
     /// Whether a competitor of equal score changes every genomic source. One
@@ -216,10 +222,15 @@ impl FragmentRecord {
 
 impl MoleculeKey {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + self.endpoints.len() * MoleculeEndpoint::BYTES);
+        let mut bytes = Vec::with_capacity(1 + 2 * MoleculeEndpoint::BYTES);
         bytes.push(self.endpoints.len() as u8);
         for endpoint in &self.endpoints {
             endpoint.encode(&mut bytes);
+        }
+        if self.endpoints.len() == 1 {
+            // The tag keeps an unknown length apart from every known one.
+            bytes.push(u8::from(self.single_end_length.is_some()));
+            bytes.extend_from_slice(&self.single_end_length.unwrap_or(0).to_be_bytes());
         }
         bytes
     }
@@ -610,6 +621,27 @@ mod tests {
         assert_eq!(key(&original), key(&changed));
         let opposite = record(ChemistryComparison::G2A, GenomicOrientation::Forward, true);
         assert_ne!(key(&original), key(&opposite));
+    }
+
+    #[test]
+    fn a_resolved_length_belongs_to_single_end_keys_only() {
+        for paired in [false, true] {
+            let with_length = |length| {
+                let mut record = record(
+                    ChemistryComparison::C2T,
+                    GenomicOrientation::Forward,
+                    paired,
+                );
+                record.physical.fragment_length = length;
+                key(&record).encode()
+            };
+            let mut keys: Vec<_> = [None, Some(0), Some(72), Some(88)]
+                .map(with_length)
+                .to_vec();
+            assert_eq!(with_length(Some(72)), keys[2]);
+            keys.dedup();
+            assert_eq!(keys.len(), if paired { 1 } else { 4 });
+        }
     }
 
     /// R1 and R2 as two genomic sources.

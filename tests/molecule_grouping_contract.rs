@@ -1464,6 +1464,30 @@ fn copies_with_different_five_prime_clips_are_duplicates() {
 }
 
 #[test]
+fn single_end_copies_must_agree_on_the_resolved_length() {
+    let lengths = [Some(72), Some(88), Some(72), None, None];
+    let records: Vec<_> = (2..)
+        .zip(lengths)
+        .map(|(ordinal, length)| {
+            let mut record = coordinate_record(ordinal);
+            record.physical.fragment_length = length;
+            record
+        })
+        .collect();
+    for in_memory in [true, false] {
+        let (coverage, membership, summary) =
+            export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+        let duplicates: Vec<_> = membership.iter().filter(|m| *m.1).map(|m| m.0).collect();
+        assert_eq!(duplicates, ["fragment-4", "fragment-6"]);
+        let groups = summary.execution_summary.molecule_summary.unwrap();
+        assert_eq!((groups.groups, groups.duplicates), (3, 2));
+        assert!(coverage
+            .lines()
+            .all(|row| row.ends_with("\t100.000000\t3\t0")));
+    }
+}
+
+#[test]
 fn a_reverse_end_past_the_contig_groups_with_its_copies() {
     let mut reverse = coordinate_record(2);
     let common = reverse.all_best.as_mut().unwrap();

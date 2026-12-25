@@ -6,7 +6,7 @@ These limits affect how to interpret a finished run.
 
 CITLALI identifies PCR copies by their fragment ends, orientation and conversion strand. It does not use unique molecular identifiers (UMIs). Two different molecules with the same ends on the same strand are therefore merged and counted once. This matters most at very high depth and in fixed-end libraries such as RRBS or targeted amplicons. On these libraries, `--no-dedup` avoids collapsing independent fragments, at the cost of counting true PCR copies too. Molecules from opposite converted strands stay separate. See [duplicate marking](bam.md#duplicate-marking).
 
-Single-end reads have only one sequenced 5′ end for coordinate deduplication. Without read-through into a recognizable adapter, the opposite physical end and insert length are unknown.
+Single-end reads have only one sequenced 5′ end for coordinate deduplication. Without read-through into a recognizable adapter, the opposite physical end and insert length are unknown, and molecules that share the 5′ end are merged. With read-through, the length separates them.
 
 ## Copies in a repeat can stay separate
 
