@@ -6,12 +6,9 @@ CITLALI places R1 and R2 together, as two observations of one fragment. DNA and 
 
 Mate overlap and adapter sequence show where the fragment ends. When the end is known, read bases beyond it are treated as technical sequence, such as adapter. The BAM and the fragment file still keep the original reads.
 
-An apparent overlap can be wrong: a long fragment with two similar genomic copies can have matching sequence at its opposite ends. The overlap alone is not enough when
+CITLALI compares R1 with the reverse complement of R2 at each possible fragment length. At least 12 pairs of unambiguous bases with Phred quality 10 or higher must contribute. A match scores 12; a mismatch subtracts twice the lower Phred score minus 8. The best length needs a score of at least 120 and a lead of at least 60 over the next length. This comparison uses the raw bases, including those later excluded by `--trim`.
 
-- the overlapping bases disagree substantially, weighted by quality; or
-- it would discard a read end long enough to check for an adapter.
-
-CITLALI then checks for an adapter and can use the reference to decide between the remaining possibilities. Adapter matching needs at least six bases and allows up to 10% mismatches. Each read supplies its earliest match. If both mates supply one, they must indicate the same fragment length. In a pair, the overlap at an adapter-derived length must score at least zero.
+A clear overlap identifies the fragment end even if the adapter is unknown. If a configured adapter matches at that exact boundary in either mate, it provides independent support for the length. If neither mate has a six-base tail beyond the proposed end, and mismatches cost at least 120 points relative to a perfect match at the informative positions, CITLALI leaves an adapter-unsupported length open for placement against the reference. If there is no clear overlap, CITLALI looks for the earliest adapter match in each read. If both mates supply one, they must indicate the same length; the overlapping bases at that length must score at least zero. Both adapter checks require at least six bases and allow up to 10% mismatches. A read made entirely of adapter contributes no template bases; its mate can still map.
 
 An overlap accepted without adapter evidence is still checked after placement. CITLALI searches the mates again as separated reads if the placement of the overlap
 

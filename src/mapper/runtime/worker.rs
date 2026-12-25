@@ -149,21 +149,34 @@ impl MappingWorkers<'_> {
                 .interpret(fragment)
                 .map_err(RuntimeError::Mapper)?
         };
-        let evidence = FragmentEvidenceView::new(fragment, &interpretation);
-        let candidates =
-            if can_exceed_floor(evidence, self.config.search_policy.validity_floor.score()) {
-                let Some(windows) = self.discover(evidence)? else {
-                    return Ok(None);
-                };
-                Some(windows)
-            } else {
-                None
-            };
-        // A homologous stretch at both inner ends also looks like an overlap.
+        let mut evidence = FragmentEvidenceView::new(fragment, &interpretation);
+        // A homologous stretch at both ends can look like an overlap.
         let separated = interpretation.without_direct_overlap();
-        let separated = separated
+        let mut separated = separated
             .as_ref()
             .map(|open| FragmentEvidenceView::new(fragment, open));
+        let floor = self.config.search_policy.validity_floor.score();
+        let mut can_search = can_exceed_floor(evidence, floor);
+        if !can_search
+            && let Some(open) = separated
+                .take()
+                .filter(|open| can_exceed_floor(*open, floor))
+        {
+            // The clipped overlap cannot place the fragment, but the raw
+            // mates still have enough evidence to try a separated placement.
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::separated_fallback();
+            evidence = open;
+            can_search = true;
+        }
+        let candidates = if can_search {
+            let Some(windows) = self.discover(evidence)? else {
+                return Ok(None);
+            };
+            Some(windows)
+        } else {
+            None
+        };
         let mapped = match map_fragment(
             evidence,
             candidates,
@@ -489,6 +502,18 @@ mod tests {
         assert_eq!(searched_apart.get(), separate);
         let record = mapped.record.as_record();
         assert_eq!(record.physical.fragment_length.is_none(), separate);
+        if separate {
+            let placed = record.representative.as_ref().unwrap();
+            assert_eq!(
+                placed.relation,
+                crate::fragment_record::FragmentRelation::Separated
+            );
+            assert_eq!(placed.segments.first().unwrap().reference_range.start, 1500);
+            assert_eq!(
+                placed.segments.last().unwrap().reference_range.end,
+                1500 + locus.len() as u64
+            );
+        }
         let [source] = record.component_confidence.as_slice() else {
             panic!("one source expected");
         };
@@ -532,6 +557,136 @@ mod tests {
         // The copy is solved up to 69 Phred, and dropped from 70.
         assert_eq!(solved[0], solved[1]);
         assert!(solved[1] > solved[2]);
+    }
+
+    #[test]
+    fn homologous_ends_shorter_than_the_reads_are_recovered_by_separate_search() {
+        // Both outer ends of the fragment start with the same genomic copy
+        // in fragment order. Treating the copies as one overlap clips 15
+        // bases of genuine template from each read.
+        let mut state = 41;
+        let repeat = random_bases(&mut state, 65);
+        let middle = random_bases(&mut state, 110);
+        let locus = [&repeat[..], &middle, &repeat].concat();
+        let r2 = reverse_complement(&locus[locus.len() - 80..]);
+        map_near_copy([&locus, &locus[..80], &r2], &MARGINS[0].1, [false; 2], true);
+    }
+
+    #[test]
+    fn a_trimmed_overlap_below_the_mapping_floor_only_falls_back_without_adapter_support() {
+        use crate::fragment_record::{FragmentRelation, PhysicalResolution};
+
+        const READ_LENGTH: usize = 80;
+        let mut seed = 41;
+        let repeat = random_bases(&mut seed, 12);
+        let inner = random_bases(&mut seed, 220);
+        let locus = [repeat.as_slice(), &inner, &repeat].concat();
+        let r1 = &locus[..READ_LENGTH];
+        let r2 = reverse_complement(&locus[locus.len() - READ_LENGTH..]);
+        let mut bases = random_bases(&mut seed, 1500);
+        let start = bases.len();
+        bases.extend(&locus);
+        bases.extend(random_bases(&mut seed, 1500));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("ref.fa"), [b">chr1\n", &bases[..], b"\n"].concat()).unwrap();
+        let record = |read: &[u8]| {
+            [
+                b"@fragment\n",
+                read,
+                b"\n+\n",
+                &vec![b'I'; read.len()],
+                b"\n",
+            ]
+            .concat()
+        };
+        std::fs::write(path("1.fq"), record(r1)).unwrap();
+        std::fs::write(path("2.fq"), record(&r2)).unwrap();
+        prepare_reference(&path("ref.fa"), &path("ref")).unwrap();
+        let reference = CanonicalReference::open(&path("ref")).unwrap();
+        let index = SearchIndex::open(&path("ref"), SearchSpace::Dna, &reference).unwrap();
+        let batch = InputReader::new(vec![FastqInput::paired(path("1.fq"), path("2.fq"))], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let memory = MemoryBudget::new(64 << 20).unwrap();
+        let policy = ProductionMappingPolicy::for_reference(AnalysisMode::Dna, bases.len() as u64);
+        let mut config = super::super::tests::config(memory.limit_bytes());
+        config.score_policy = policy.score;
+        config.search_policy.validity_floor = policy.validity_floor;
+
+        for (adapter, trim, direct, found) in [
+            (MateAdapter::None, 10, true, true),
+            (MateAdapter::None, 12, true, true), // no retained overlap bases
+            (MateAdapter::None, 80, true, false), // neither interpretation can place it
+            (MateAdapter::Sequence(&r1[repeat.len()..]), 10, false, false),
+        ] {
+            let interpreter = FragmentInterpreter::new([adapter, MateAdapter::None])
+                .with_primer_lengths([trim; 2]);
+            let interpretation = interpreter.interpret(raw).unwrap();
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert_eq!(evidence.physical_overlap(), Some(repeat.len()));
+            assert_eq!(interpretation.without_direct_overlap().is_some(), direct);
+            assert!(!can_exceed_floor(evidence, policy.validity_floor.score()));
+            let workers = MappingWorkers {
+                context: MapperRunContext {
+                    interpreter,
+                    mode: AnalysisMode::Dna,
+                    reference: &reference,
+                    index: std::slice::from_ref(&index),
+                    scratch_dir: dir.path(),
+                },
+                config,
+                memory: &memory,
+                progress_reserve_bytes: 0,
+                discovery_admission: DiscoveryAdmission::new(),
+                cancelled: &AtomicBool::new(false),
+            };
+            let mapped = workers
+                .map_record(raw, &mut FinalizerScratch::new())
+                .unwrap()
+                .unwrap();
+            let record = mapped.record.as_record();
+            if found {
+                let placement = record.representative.as_ref().unwrap();
+                assert_eq!(placement.relation, FragmentRelation::Separated);
+                let mut retained = [0; 2];
+                for (atom, reference) in placement.segments.iter().flat_map(|s| &s.columns) {
+                    let (Some(atom), Some(reference)) = (atom, reference) else {
+                        continue;
+                    };
+                    for raw in atom
+                        .observations()
+                        .filter(|raw| raw.raw_offset >= u64::from(trim))
+                    {
+                        let expected = match raw.role {
+                            crate::input::ReadRole::R1 => start as u64 + raw.raw_offset,
+                            crate::input::ReadRole::R2 => {
+                                (start + locus.len() - 1) as u64 - raw.raw_offset
+                            }
+                        };
+                        assert_eq!(*reference, expected, "{raw:?}");
+                        retained[raw.role.index()] += 1;
+                    }
+                }
+                assert_eq!(retained, [READ_LENGTH - trim as usize; 2]);
+                assert_eq!(record.physical.fragment_length, None);
+            } else {
+                assert!(record.representative.is_none());
+                assert_eq!(record.physical.fragment_length, Some(repeat.len() as u64));
+                assert_eq!(
+                    record.physical.resolution,
+                    if direct {
+                        PhysicalResolution::DirectOverlap
+                    } else {
+                        PhysicalResolution::AdapterSupported
+                    }
+                );
+            }
+        }
     }
 
     #[test]

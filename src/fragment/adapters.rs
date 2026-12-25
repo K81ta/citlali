@@ -76,6 +76,19 @@ impl MateAdapter<'_> {
         }
     }
 
+    /// Check a boundary already selected by the mate overlap, without looking elsewhere.
+    pub(super) fn matches_at(self, read: &[u8], role: ReadRole, start: usize) -> bool {
+        let Some(tail) = read
+            .get(start..)
+            .filter(|tail| tail.len() >= ADAPTER_MIN_ALIGNED_BASES)
+        else {
+            return false;
+        };
+        let mut found = false;
+        self.for_each_candidate(role, |_, adapter| found = found || matches(tail, adapter));
+        found
+    }
+
     pub(super) fn first_match(self, read: &[u8], role: ReadRole) -> Option<usize> {
         let end = read.len().checked_sub(ADAPTER_MIN_ALIGNED_BASES)? + 1;
         let mut first = None;

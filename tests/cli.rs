@@ -924,84 +924,113 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
 }
 
 #[test]
-fn an_adapter_only_r2_counts_the_mapped_end_like_an_empty_r2() {
+fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
     use citlali::fragment_record::{artifact::ArtifactReader, FragmentRelation};
     use citlali::runtime::memory::MemoryBudget;
+    use std::io::Read as _;
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
-    let r1 = dir.path().join("r1.fq");
-    let r2 = dir.path().join("r2.fq");
-    let left: Vec<_> = PAIRED_REFERENCE[..43]
+    let root = dir.path();
+    let reference = sample_reference(root);
+    let [r1, r2] = [root.join("r1.fq"), root.join("r2.fq")];
+    let template: Vec<_> = PAIRED_REFERENCE[..43]
         .iter()
         .map(|&base| if base == b'C' { b'T' } else { base })
         .collect();
     const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
+    let adapter = ADAPTER.as_bytes();
     let reference_data = CanonicalReference::open(&reference).unwrap();
     let memory = MemoryBudget::new(16 << 20).unwrap();
+    let options = [
+        "-d",
+        "directional",
+        "--adapter1",
+        ADAPTER,
+        "--adapter2",
+        ADAPTER,
+    ];
 
-    for (name, right) in [("empty", b"".as_slice()), ("adapter", ADAPTER.as_bytes())] {
-        write_pair([&r1, &r2], [&left, right]);
-        let out = dir.path().join(name);
-        cli::assert_success(&run_read(
-            "meth",
-            &reference,
-            [&r1, &r2],
-            &out,
-            &[
-                "-d",
-                "directional",
-                "--adapter1",
-                "none",
-                "--adapter2",
-                ADAPTER,
-            ],
-        ));
+    for (name, left, right, both) in [
+        ("empty", template.as_slice(), &b""[..], false),
+        ("adapter", template.as_slice(), adapter, false),
+        ("both", adapter, adapter, true),
+    ] {
+        write_pair([&r1, &r2], [left, right]);
+        let out = root.join(name);
+        cli::assert_success(&run_read("meth", &reference, [&r1, &r2], &out, &options));
         let archive = out.join("mapping.citlali-fragments");
         let mut reader = ArtifactReader::open(&archive, &reference_data, &memory).unwrap();
         let record = reader.next_record().unwrap().unwrap();
+        assert_eq!(record.physical.fragment_length, both.then_some(0));
         assert_eq!(
-            record.representative.as_ref().unwrap().relation,
-            FragmentRelation::SingleEnd
+            record.representative.as_ref().map(|r| &r.relation),
+            (!both).then_some(&FragmentRelation::SingleEnd)
         );
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(out.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        assert!(bam.records().map(Result::unwrap).any(|read| {
-            read.flags().is_first_segment()
-                && !read.flags().is_unmapped()
-                && read.mapping_quality().is_some_and(|q| q.get() >= 20)
-        }));
+        assert_eq!(record.r1.sequence, left);
         let mate = record.r2.as_ref().unwrap();
         assert_eq!(mate.sequence, right);
         assert!(mate.template_intervals.is_empty());
-
-        let replay = dir.path().join(format!("replay-{name}"));
-        cli::assert_success(&export(&reference, &archive, &replay, &["-e", "coverage"]));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        let header = bam.read_header().unwrap();
+        let reads: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
+        assert_eq!(reads.len(), 2);
+        for read in reads {
+            let first = read.flags().is_first_segment();
+            assert_eq!(read.flags().is_unmapped(), both || !first);
+            if read.flags().is_unmapped() {
+                assert_eq!(read.sequence().as_ref(), if first { left } else { right });
+            } else {
+                assert!(read.mapping_quality().is_some_and(|q| q.get() >= 20));
+            }
+        }
+        let replay = root.join(format!("replay-{name}"));
+        cli::assert_success(&export(
+            &reference,
+            &archive,
+            &replay,
+            &["-e", "bam,coverage"],
+        ));
+        assert_same_file("alignments.bam", &out, &replay);
         assert_same_file("methylation.cov.gz", &out, &replay);
-    }
-
-    let mut observed = String::new();
-    use std::io::Read as _;
-    flate2::read::MultiGzDecoder::new(
-        fs::File::open(dir.path().join("empty/methylation.cov.gz")).unwrap(),
-    )
-    .read_to_string(&mut observed)
-    .unwrap();
-    assert_eq!(
-        observed,
-        concat!(
+        let mut coverage = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        let expected = concat!(
             "chr1\t21\t21\t0.000000\t0\t1\n",
             "chr1\t31\t31\t0.000000\t0\t1\n",
-            "chr1\t38\t38\t0.000000\t0\t1\n",
-        )
-    );
-    assert_same_file(
-        "methylation.cov.gz",
-        &dir.path().join("empty"),
-        &dir.path().join("adapter"),
-    );
+            "chr1\t38\t38\t0.000000\t0\t1\n"
+        );
+        assert_eq!(coverage, if both { "" } else { expected });
+        cli::assert_success(
+            &Command::new(binary())
+                .args(["calibrate", "meth", "-r"])
+                .arg(&reference)
+                .arg("-1")
+                .arg(&r1)
+                .arg("-2")
+                .arg(&r2)
+                .arg("-o")
+                .arg(root.join(format!("cal-{name}")))
+                .args(options)
+                .args([
+                    "-t",
+                    "1",
+                    "-m",
+                    "512MiB",
+                    "--pairs",
+                    "1",
+                    "--trim-range",
+                    "0:0:1",
+                    "--ignore-range",
+                    "0:0:1",
+                ])
+                .output()
+                .unwrap(),
+        );
+    }
 }
 
 #[test]

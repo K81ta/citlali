@@ -24,7 +24,7 @@ Map all lanes of one library together so coordinate-based duplicate grouping can
 | A library retaining CTOT/CTOB rather than OT/OB | [`run meth -d pbat`](pbat.md) | CTOT and CTOB |
 | A library that retains both sets of orientations | `run meth -d non-directional` | Both sets |
 
-Choose the direction from the strands retained by the library protocol. `-d` selects eligible strand orientations; it does not change which bases represent methylation. CITLALI tests known Illumina adapters by default. To replace those candidates for one mate, give its adapter sequence with `--adapter1` or `--adapter2`; `none` disables adapter matching on that mate. If another program requires the sequencing platform in the BAM header, supply the real technology, for example `--platform ILLUMINA`.
+Choose the direction from the strands retained by the library protocol. `-d` selects eligible strand orientations; it does not change which bases represent methylation. CITLALI tests known Illumina adapters by default. To replace those candidates for one mate, give its adapter sequence with `--adapter1` or `--adapter2`; `none` disables adapter matching on that mate. These settings matter mainly for single-end reads and pairs with an unclear overlap. A clear mate overlap can identify the end even with an unknown adapter. If another program requires the sequencing platform in the BAM header, supply the real technology, for example `--platform ILLUMINA`.
 
 ### Single-end MspI RRBS
 

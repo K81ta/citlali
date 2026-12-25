@@ -90,10 +90,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     /// open pair with observations on both mates can propose a reference overlap.
     pub(crate) fn resolved_interpretation(self, length: usize) -> FragmentInterpretation {
         let extent = match self.extent() {
-            FragmentExtent::Open { mate_ends } => {
-                debug_assert_eq!(mate_ends, [None; 2]);
-                FragmentExtent::Reference(length)
-            }
+            FragmentExtent::Open => FragmentExtent::Reference(length),
             known => {
                 debug_assert_eq!(known.length(), Some(length));
                 known
@@ -204,7 +201,7 @@ mod tests {
             .unwrap();
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.ordinal(), raw.ordinal());
-        assert_eq!(evidence.extent(), FragmentExtent::OPEN);
+        assert_eq!(evidence.extent(), FragmentExtent::Open);
         for role in ReadRole::ALL {
             let observed = evidence.read(role).unwrap();
             let original = raw.read(observed.role()).unwrap();

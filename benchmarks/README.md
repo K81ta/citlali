@@ -18,7 +18,7 @@ Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page
 
 | File | Role |
 | --- | --- |
-| `generate.py` | Simulate ten panels with a truth table, on a small synthetic reference or on a real genome. |
+| `generate.py` | Simulate panels with a truth table, on a small synthetic reference or on a real genome. |
 | `oracle.py` | Exhaustive placement on the small reference, and edit counts of any two paths. |
 | `score.py` | Score bases, fragments, the stages of CITLALI, and single molecule CpGs. Also reads Bismark and BISCUIT runs in the layout of `compare.py`. |
 | `run_baseline.py` | Generate, run and score, then write `manifest.json`, `breakdown.json` and `breakdown.md`. |
@@ -44,6 +44,7 @@ For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces 
 
 - **Splits.** `dev` uses odd autosomes and `eval` uses even ones, with other error, variant, length and adapter settings. Develop on `dev` only.
 - **`paralog_mu`.** Two copies of a stretch differ in one base: a CpG in the first is TpG (or CpA) in the second. Each locus gets matched methylated and unmethylated molecules that cover the CpG, some molecules of the second copy, and one from an exact repeat. The small reference is built with such pairs. In a real genome they are mined, never inserted, so the word frequencies stay real.
+- **`false_overlap_short`.** Select this optional DNA panel with `--panels false_overlap_short`. A repeated sequence occurs at both outer ends of a long fragment, which can suggest an overlap shorter than either read. The two reads are actually disjoint and entirely genomic. This panel needs eligible direct repeats and leaves the default panel set unchanged.
 - **`--enlarge-budget`** raises the limits of the search: postings 16-fold, primary anchors, loci searched for the other mate, seeds per base and ranked candidates 4-fold. **`--inject-truth`** appends the true loci as anchors after discovery. Both only locate a loss.
 - **Alternatives.** A wrong placement that needs as many edits as the truth is an `equal_cost_alt`, and one that needs fewer is a `lower_cost_alt`, given the bisulfite conversion. This compares two paths. It does not prove that a read is ambiguous genome-wide.
 - **Exhaustive oracle.** Its scope is the small reference, ungapped, within `MAX_EDITS`. There, a true segment is `unique`, `tied` with another placement, or worse than one (`better_alt`).

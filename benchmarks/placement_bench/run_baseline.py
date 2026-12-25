@@ -63,7 +63,7 @@ def main():
     parser.add_argument('index', type=Path, help='output of citlali prepare for the same reference')
     parser.add_argument('regions', type=Path, help='regions JSON from generate.py')
     parser.add_argument('out', type=Path, help='output directory, new unless --rescore')
-    parser.add_argument('--panels', nargs='+', choices=generate.PANELS, default=list(generate.PANELS))
+    parser.add_argument('--panels', nargs='+', choices=generate.PANELS, default=generate.DEFAULT_PANELS)
     parser.add_argument('--arm-panels', nargs='*', choices=generate.PANELS, default=[],
                         help='panels to repeat with --enlarge-budget and with --inject-truth')
     parser.add_argument('--split', choices=generate.REGIMES, default='dev')
