@@ -78,8 +78,8 @@ impl<'a> PatOutput<'a> {
     }
 
     /// Coordinates are canonical forward C positions, sorted and deduplicated
-    /// on this contig by the caller. Dots preserve conflicts and known
-    /// uncalled CpGs, including at either end of the assigned span.
+    /// on this contig by the caller. The assigned span controls the length
+    /// limit. Only dots between called CpGs go into the output pattern.
     pub(super) fn push_molecule(&mut self, contig: u64, calls: &[(u64, u8)]) -> Result<(), String> {
         if !calls.iter().any(|&(_, base)| base != b'.') {
             return Ok(());
@@ -105,10 +105,22 @@ impl<'a> PatOutput<'a> {
             pattern.push(base);
             previous = (coordinate, site);
         }
+        let first_called = pattern
+            .iter()
+            .position(|&base| base != b'.')
+            .expect("informative call exists");
+        let last_called = pattern
+            .iter()
+            .rposition(|&base| base != b'.')
+            .expect("informative call exists");
+        pattern.truncate(last_called + 1);
+        if first_called > 0 {
+            drop(pattern.drain(..first_called));
+        }
         self.sorter
             .push(PatternRow {
                 contig,
-                start,
+                start: start + first_called as u64,
                 pattern,
             })
             .map_err(|e| e.to_string())?;
@@ -551,7 +563,8 @@ impl SortRecordCodec<PatternRow> for PatternCodec {
             return Err("invalid PAT spill row length".into());
         }
         let pattern = &bytes[16..];
-        if !pattern.iter().any(|b| matches!(b, b'C' | b'T'))
+        if !matches!(pattern.first(), Some(b'C' | b'T'))
+            || !matches!(pattern.last(), Some(b'C' | b'T'))
             || !pattern.iter().all(|b| matches!(b, b'C' | b'T' | b'.'))
         {
             return Err("invalid PAT spill pattern".into());
@@ -621,17 +634,18 @@ mod tests {
             output
                 .push_molecule(0, &[(511, b'.'), (514, b'C'), (516, b'.')])
                 .unwrap();
+            output.push_molecule(0, &[(514, b'C')]).unwrap();
             output.push_molecule(0, &[(514, b'.')]).unwrap();
             let stats = output.finish(1).unwrap();
             assert_eq!(
                 (stats.molecules, stats.patterns, stats.skipped_long),
-                (4, 3, 0)
+                (5, 3, 0)
             );
             let mut pat = String::new();
             bgzf::io::Reader::new(File::open(&stats.path).unwrap())
                 .read_to_string(&mut pat)
                 .unwrap();
-            assert_eq!(pat, "chrZ\t1\t.C.\t1\nchrZ\t1\tC.T\t2\nchrA\t4\tTC\t1\n");
+            assert_eq!(pat, "chrZ\t1\tC.T\t2\nchrZ\t2\tC\t2\nchrA\t4\tTC\t1\n");
             let index = csi::io::Reader::new(File::open(stats.index_path).unwrap())
                 .read_index()
                 .unwrap();
@@ -649,7 +663,14 @@ mod tests {
                 .unwrap()
                 .map(|row| row.unwrap().as_ref().to_owned())
                 .collect();
-            assert_eq!(rows, ["chrZ\t1\t.C.\t1", "chrZ\t1\tC.T\t2"]);
+            assert_eq!(rows, ["chrZ\t1\tC.T\t2"]);
+            let region = "chrZ:2-2".parse().unwrap();
+            let rows: Vec<_> = indexed
+                .query(&region)
+                .unwrap()
+                .map(|row| row.unwrap().as_ref().to_owned())
+                .collect();
+            assert_eq!(rows, ["chrZ\t2\tC\t2"]);
             assert_eq!(spill.high_water_bytes() > 0, name == "spill");
             digests.push((stats.path_sha256, stats.index_sha256));
         }
@@ -712,6 +733,51 @@ mod tests {
     }
 
     #[test]
+    fn trimming_moves_the_pat_start_to_the_next_csi_bin() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let fasta = dir.join("test.fa");
+        let artifact = dir.join("ref");
+        let old_start = 1_usize << INDEX_MIN_SHIFT;
+        fs::write(&fasta, format!(">chr1\n{}\n", "CG".repeat(old_start + 3))).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let spill = SpillDiskTracker::new();
+        let config = ExternalSortConfig {
+            temp_root: dir.to_owned(),
+            run_budget_divisor: 2,
+            merge_fan_in: 2,
+        };
+        let path = dir.join("test.pat.gz");
+        let mut output = PatOutput::new(&reference, path, 6, &config, &memory, &spill).unwrap();
+        let coordinate = 2 * old_start as u64;
+        output
+            .push_molecule(
+                0,
+                &[
+                    (coordinate - 2, b'.'),
+                    (coordinate, b'C'),
+                    (coordinate + 2, b'.'),
+                ],
+            )
+            .unwrap();
+        let stats = output.finish(1).unwrap();
+        let index = csi::fs::read(&stats.index_path).unwrap();
+        let mut indexed = csi::io::IndexedReader::new(File::open(&stats.path).unwrap(), index);
+        let region = format!("chr1:{old_start}-{old_start}").parse().unwrap();
+        assert!(indexed.query(&region).unwrap().next().is_none());
+        let start = old_start + 1;
+        let region = format!("chr1:{start}-{start}").parse().unwrap();
+        let rows: Vec<_> = indexed
+            .query(&region)
+            .unwrap()
+            .map(|row| row.unwrap().as_ref().to_owned())
+            .collect();
+        assert_eq!(rows, [format!("chr1\t{start}\tC\t1")]);
+    }
+
+    #[test]
     fn overlong_patterns_are_omitted_not_split() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -740,13 +806,15 @@ mod tests {
             &spill,
         )
         .unwrap();
-        output
-            .push_molecule(0, &[(0, b'C'), (2 * MAX_PATTERN_CPGS as u64, b'T')])
-            .unwrap();
+        let last = 2 * MAX_PATTERN_CPGS as u64;
+        output.push_molecule(0, &[(0, b'C'), (last, b'T')]).unwrap();
+        // Removing edge dots does not admit an overlong assigned span.
+        output.push_molecule(0, &[(0, b'.'), (last, b'T')]).unwrap();
+        output.push_molecule(0, &[(0, b'C'), (last, b'.')]).unwrap();
         let stats = output.finish(1).unwrap();
         assert_eq!(
             (stats.molecules, stats.patterns, stats.skipped_long),
-            (0, 0, 1)
+            (0, 0, 3)
         );
         let mut pat = String::new();
         bgzf::io::Reader::new(File::open(stats.path).unwrap())

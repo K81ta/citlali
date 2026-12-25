@@ -2530,6 +2530,45 @@ fn pat_counts_physical_molecules_once_and_replays() {
     assert!(pat_report["execution_summary"].get("mbias").is_none());
     assert!(!pat_only.join("methylation.cov.gz").exists());
     assert!(!pat_only.join("alignments.bam").exists());
+    // On the overlapped mates, exclude the first CpG from both observations.
+    // The saved fragment still knows its old extent, but PAT starts at CpG 2.
+    let cutoff = sequence.find("CG").unwrap() + 2;
+    let left = format!("{cutoff},0");
+    let opposite_tail = format!("0,{cutoff}");
+    let masked = work.path().join("end-excluded");
+    cli::assert_success(&export(
+        &reference,
+        &out.join("mapping.citlali-fragments"),
+        &masked,
+        &[
+            "--emit",
+            "pat",
+            "--ignore",
+            &left,
+            "--ignore-3p",
+            &opposite_tail,
+        ],
+    ));
+    let masked_pat = masked.join("methylation.pat.gz");
+    let mut masked_lines = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(&masked_pat).unwrap())
+        .read_to_string(&mut masked_lines)
+        .unwrap();
+    let masked_row = format!(
+        "chr1\t2\t{}\t1",
+        "T".repeat(sequence.matches("CG").count() - 1)
+    );
+    assert_eq!(masked_lines.trim_end(), masked_row);
+    let index = noodles_csi::fs::read(masked.join("methylation.pat.gz.csi")).unwrap();
+    let mut indexed =
+        noodles_csi::io::IndexedReader::new(fs::File::open(&masked_pat).unwrap(), index);
+    let region = "chr1:2-2".parse().unwrap();
+    let rows: Vec<_> = indexed
+        .query(&region)
+        .unwrap()
+        .map(|row| row.unwrap().as_ref().to_owned())
+        .collect();
+    assert_eq!(rows, [masked_row]);
     let plain = work.path().join("plain");
     cli::assert_success(&export(
         &reference,

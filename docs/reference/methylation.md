@@ -76,7 +76,7 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 | Column | Meaning |
 | --- | --- |
 | 1 | Contig |
-| 2 | Number of the first CpG in the pattern |
+| 2 | Number of the first called CpG in the pattern |
 | 3 | Pattern: `C` methylated, `T` unmethylated, `.` unknown, unobserved or excluded |
 | 4 | Number of molecules with this pattern |
 
@@ -85,9 +85,9 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 - Each molecule contributes once. Evidence from both mates is combined.
 - A pattern can come from a single-end or paired-end fragment mapped to one genomic source on one contig. Split fragments and paired-end fragments counted from only one resolved 5′ end can contribute to site files, but not to PAT.
 - Calls on the two strands of a CpG share one symbol. If they disagree, the symbol is `.`.
-- A pattern runs from the first to the last confidently placed CpG of the fragment. Excluded ends and unobserved CpGs in between are dots.
+- A pattern starts and ends with a called CpG. Excluded, uncalled or unobserved CpGs between them are dots.
 - A fragment without any call has no pattern.
-- A pattern over 4,096 CpGs is omitted, not cut. The report counts these omissions.
+- A fragment whose confidently placed CpG span exceeds 4,096 CpGs is omitted, not cut. The limit is checked before removing edge dots. The report counts these omissions.
 
 ### Using PAT with wgbstools
 
