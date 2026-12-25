@@ -65,6 +65,76 @@ fn report(root: &Path, dir: &str) -> serde_json::Value {
 }
 
 #[test]
+fn supplementary_sa_lists_the_middle_primary_first() {
+    use noodles_sam::alignment::record::data::field::{Tag, Value};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let first = bases(2873301, 412);
+    let middle = bases(98312345, 412);
+    let last = bases(2244391, 412);
+    fs::write(
+        root.join("ref.fa"),
+        format!(">first\n{first}\n>middle\n{middle}\n>last\n{last}\n"),
+    )
+    .unwrap();
+    let read = [&first[50..114], &middle[82..186], &last[120..184]].concat();
+    fs::write(root.join("three.fq"), fq("three", &read)).unwrap();
+    run(
+        root,
+        &["prepare", "ref.fa", "-i", "dna", "-o", "ref", "-t", "1"],
+    );
+    run(
+        root,
+        &[
+            "run", "dna", "-r", "ref", "-1", "three.fq", "-o", "mapped", "-t", "1",
+        ],
+    );
+
+    let mapped = root.join("mapped/alignments.bam");
+    let records = read_bam(&mapped);
+    assert_eq!(records.len(), 3);
+    for (record, (id, supplementary, ordered_seqs)) in records.iter().zip([
+        (0, true, ["middle", "last"]),
+        (1, false, ["first", "last"]),
+        (2, true, ["middle", "first"]),
+    ]) {
+        assert_eq!(
+            record.reference_sequence_id().transpose().unwrap(),
+            Some(id)
+        );
+        assert_eq!(record.flags().is_supplementary(), supplementary);
+        let Some(Ok(Value::String(sa))) = record.data().get(&Tag::OTHER_ALIGNMENTS) else {
+            panic!("missing SA tag");
+        };
+        let names: Vec<_> = std::str::from_utf8(sa)
+            .unwrap()
+            .split_terminator(';')
+            .map(|entry| entry.split_once(',').unwrap().0)
+            .collect();
+        assert_eq!(names, ordered_seqs);
+    }
+
+    run(
+        root,
+        &[
+            "export",
+            "mapped/mapping.citlali-fragments",
+            "-r",
+            "ref",
+            "-o",
+            "replayed",
+            "-t",
+            "1",
+        ],
+    );
+    assert_eq!(
+        bam::content(&mapped),
+        bam::content(&root.join("replayed/alignments.bam"))
+    );
+}
+
+#[test]
 fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
