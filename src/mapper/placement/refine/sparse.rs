@@ -292,12 +292,14 @@ impl<'a> Lattice<'a> {
         }
     }
 
+    /// The best paths, and whether others were left out.
     fn paths(
         &self,
-        max_mate_gap: u64,
+        mapper: &Mapper<'_>,
         excluded: Option<&Component>,
         periods: &[periodic::Period],
-    ) -> Vec<Ranked> {
+    ) -> (Vec<Ranked>, bool) {
+        let max_mate_gap = mapper.windows.max_mate_gap;
         let r = self.relation;
         let policy = self.policy;
         let restart = policy.segment_open_cost as i64;
@@ -490,8 +492,8 @@ impl<'a> Lattice<'a> {
                 trace(end, &self.lines, &previous, r.identity, &mut out);
             }
         }
-        rank_witnesses(&mut out);
-        out
+        let omitted = mapper.rank_witnesses(&mut out);
+        (out, omitted.is_some())
     }
 }
 
@@ -552,6 +554,7 @@ impl Size {
 #[derive(Default)]
 pub(in crate::mapper::placement) struct Solution {
     pub paths: Vec<Ranked>,
+    pub overflow: Overflow,
     pub unsolved: Unsolved,
 }
 
@@ -611,7 +614,11 @@ pub(in crate::mapper::placement) fn solve(
             }
             false
         };
-        let mut paths = lattice.paths(max_mate_gap, excluded, &background.periods);
+        let (mut paths, coarse_overflow) = lattice.paths(mapper, excluded, &background.periods);
+        let mut overflow = Overflow {
+            coarse_overflow,
+            omitted_score: None,
+        };
         let mut shadowed = false;
         for p in &mut paths {
             shadowed |= refine(p);
@@ -620,29 +627,31 @@ pub(in crate::mapper::placement) fn solve(
         // support test. Revisit the same lattice with uniform inserts,
         // then compare all witnesses under the same full score.
         if shadowed {
-            for mut p in lattice.paths(max_mate_gap, excluded, &[]) {
+            let (uniform, coarse_overflow) = lattice.paths(mapper, excluded, &[]);
+            overflow.coarse_overflow |= coarse_overflow;
+            for mut p in uniform {
                 p.score += background.explained(&p, &prep.relation);
                 refine(&mut p);
                 paths.push(p);
             }
         }
-        rank_witnesses(&mut paths);
-        paths
+        overflow.drop_refined(mapper.rank_witnesses(&mut paths));
+        (paths, overflow)
     };
     let mut witnesses = |lattice: &Lattice<'_>| {
-        let mut paths = evaluate(lattice, None);
+        let (mut paths, mut overflow) = evaluate(lattice, None);
         if let Some(primary) = paths.first().filter(|p| p.components.len() > 1).cloned() {
             // At a source change only one prefix survives. Exclude its exit
             // diagonal from the join, leaving cells reachable on the way to
             // other endpoints. Competitors may start on the same diagonal.
             for c in &primary.components[..primary.components.len() - 1] {
-                if let Some(other) = evaluate(lattice, Some(c)).into_iter().next() {
-                    paths.push(other);
-                }
+                let (others, omitted) = evaluate(lattice, Some(c));
+                paths.extend(others);
+                overflow.absorb(omitted, 0);
+                overflow.drop_refined(mapper.rank_witnesses(&mut paths));
             }
-            rank_witnesses(&mut paths);
         }
-        paths
+        (paths, overflow)
     };
     if let Some(mut estimate) = estimate {
         let mut best = estimate.best;
@@ -654,7 +663,8 @@ pub(in crate::mapper::placement) fn solve(
                 break;
             }
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
-            let paths = witnesses(&lattice);
+            let (paths, overflow) = witnesses(&lattice);
+            debug_assert!(witness_bytes(&paths) <= kept.witness_bytes(n));
             let Some(first) = paths.first() else { break };
             let sources = first.components.iter();
             all.relax(
@@ -663,7 +673,11 @@ pub(in crate::mapper::placement) fn solve(
             );
             if mapper.negligible(first.score, estimate.bound(&pruned)) {
                 let unsolved = all.unsolved(mapper, &estimate, &pruned);
-                return Ok(Solution { paths, unsolved });
+                return Ok(Solution {
+                    paths,
+                    overflow,
+                    unsolved,
+                });
             }
             // The best falls short if its periodic insert is rejected after
             // refinement, and other domains can come close if the solution has
@@ -671,8 +685,10 @@ pub(in crate::mapper::placement) fn solve(
             best = best.min(first.score);
         }
     }
+    let (paths, overflow) = witnesses(&all);
     Ok(Solution {
-        paths: witnesses(&all),
+        paths,
+        overflow,
         unsolved: Unsolved::default(),
     })
 }

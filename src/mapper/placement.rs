@@ -107,9 +107,39 @@ impl Component {
 /// search that found them.
 pub(crate) struct Witnesses {
     ranked: Vec<Ranked>,
+    overflow: Overflow,
     search_limited: bool,
     unsolved: Unsolved,
     _memory: MemoryAccount,
+}
+
+/// Distinct placements that were left out because the list was full.
+#[derive(Clone, Copy, Debug, Default)]
+struct Overflow {
+    /// Whether some were left out before their refinement, which could have
+    /// raised their scores. The last place in the refined list judges them.
+    coarse_overflow: bool,
+    /// Best score among those that were refined.
+    omitted_score: Option<i64>,
+}
+
+impl Overflow {
+    fn drop_refined(&mut self, best: Option<i64>) {
+        self.omitted_score = self.omitted_score.max(best);
+    }
+
+    /// Add that of another relation, whose scores lack `support`.
+    fn absorb(&mut self, other: Self, support: i64) {
+        self.coarse_overflow |= other.coarse_overflow;
+        self.drop_refined(other.omitted_score.map(|score| score + support));
+    }
+
+    /// Score that those left out can be assumed not to exceed.
+    fn bound(&self, candidates: &[Ranked]) -> Option<i64> {
+        let last = (candidates.get(SearchPolicy::witnesses() - 1)).or_else(|| candidates.last());
+        let coarse_bound = last.filter(|_| self.coarse_overflow).map(|c| c.score);
+        self.omitted_score.max(coarse_bound)
+    }
 }
 
 /// Competitors on domains too weak to be solved. Their exact scores do not
@@ -154,8 +184,10 @@ impl Unsolved {
 impl Witnesses {
     /// Dropped competitors never displace a solved one, which can be the only
     /// competitor of an earlier source.
-    fn rank(&mut self) {
-        rank_witnesses(&mut self.ranked);
+    fn rank(&mut self, mapper: &Mapper<'_>) {
+        debug_assert!(witness_bytes(&self.ranked) <= mapper.witness_bytes());
+        self.overflow
+            .drop_refined(mapper.rank_witnesses(&mut self.ranked));
         let endings = &mut self.unsolved.endings;
         endings.sort_unstable_by_key(|&score| std::cmp::Reverse(score));
         endings.truncate(SearchPolicy::witnesses());
@@ -343,8 +375,9 @@ impl<'a> Mapper<'a> {
         let unsolved = std::mem::take(&mut incumbent.found.unsolved);
         found._memory.ensure(self.witness_bytes())?;
         found.ranked.append(&mut incumbent.found.ranked);
+        found.overflow.absorb(incumbent.found.overflow, 0);
         found.unsolved.absorb(unsolved, 0);
-        found.rank();
+        found.rank(self);
         found.search_limited |= incumbent.found.search_limited;
         self.windows.adopt_seeds(&incumbent.windows);
         self.incumbent = Some(incumbent);
@@ -361,7 +394,9 @@ impl<'a> Mapper<'a> {
     }
 
     /// Room for the retained witnesses and as many new ones, and for the
-    /// competitors that were left out.
+    /// competitors that were left out. The few witnesses beyond the limit fit
+    /// too: a source needs several bases to pay for its junction, so no witness
+    /// comes near one component for each observation.
     fn witness_bytes(&self) -> usize {
         2 * SearchPolicy::witnesses()
             * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
@@ -378,6 +413,7 @@ impl<'a> Mapper<'a> {
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
         let mut found = Witnesses {
             ranked: Vec::new(),
+            overflow: Overflow::default(),
             search_limited: self.windows.search_limited,
             unsolved: Unsolved::default(),
             _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
@@ -428,8 +464,11 @@ impl<'a> Mapper<'a> {
                 &windows.overlap
             };
             let support = prepared.physical_support;
-            let refine::Solution { paths, unsolved } =
-                refine::solve_witnesses(self, &prepared, active)?;
+            let refine::Solution {
+                paths,
+                overflow,
+                unsolved,
+            } = refine::solve_witnesses(self, &prepared, active)?;
             // The reporting floor decides whether this physical
             // configuration can win. Keep weaker competing identities
             // in its margin even if they would not be reportable alone.
@@ -438,9 +477,10 @@ impl<'a> Mapper<'a> {
                     p.score += support;
                     p
                 }));
+                found.overflow.absorb(overflow, support);
                 found.unsolved.absorb(unsolved, support);
             }
-            found.rank();
+            found.rank(self);
         }
         drop(windows);
         drop(reference_windows);
@@ -456,6 +496,7 @@ impl<'a> Mapper<'a> {
     ) -> Result<MappingResult, MapperError> {
         let Witnesses {
             ranked: candidates,
+            overflow,
             search_limited,
             unsolved,
             _memory: mut witness_memory,
@@ -556,8 +597,13 @@ impl<'a> Mapper<'a> {
         features.seed_supported_atoms = (0..relation.length)
             .filter(|&q| self.profiles.seed_supported(&self.windows, &relation, q))
             .count() as u64;
-        result.component_confidence =
-            self.component_confidence(&candidates, &relation, &groups, result.search_limited);
+        result.component_confidence = self.component_confidence(
+            &candidates,
+            overflow,
+            &relation,
+            &groups,
+            result.search_limited,
+        );
         for (group, source) in groups.iter().zip(&mut result.component_confidence) {
             let competitor = (selected.components[group.clone()].iter())
                 .flat_map(|c| c.first..c.end)
@@ -649,14 +695,65 @@ impl Ranked {
         })
     }
 }
-fn rank_witnesses(candidates: &mut Vec<Ranked>) {
-    candidates.sort_unstable_by(|a, b| a.cmp_identity(b).then_with(|| b.score.cmp(&a.score)));
-    candidates.dedup_by(|a, b| a.cmp_identity(b).is_eq());
-    candidates.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.cmp_identity(b)));
-    candidates.truncate(SearchPolicy::witnesses());
+fn witness_bytes(ranked: &[Ranked]) -> usize {
+    let components: usize = ranked.iter().map(|w| w.components.len()).sum();
+    size_of_val(ranked) + components * size_of::<Component>()
 }
 
 impl Mapper<'_> {
+    /// Keep the best distinct candidates. If copies of one source fill the
+    /// list, another source of the best placement may have no competitor in
+    /// it, so the best candidate that changes such a source is kept as well.
+    /// Returns the best score among those left out.
+    fn rank_witnesses(&self, candidates: &mut Vec<Ranked>) -> Option<i64> {
+        candidates.sort_unstable_by(|a, b| a.cmp_identity(b).then_with(|| b.score.cmp(&a.score)));
+        candidates.dedup_by(|a, b| a.cmp_identity(b).is_eq());
+        candidates.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.cmp_identity(b)));
+        let limit = SearchPolicy::witnesses();
+        if candidates.len() <= limit {
+            return None;
+        }
+        let best = &candidates[0];
+        let relation = self.profiles.relation(best.relation);
+        let changes: Vec<_> = (self.source_groups(&best.components, &relation).into_iter())
+            .filter_map(|group| {
+                let source = &best.components[group];
+                (candidates.iter()).position(|c| !self.keeps_source(&relation, source, c))
+            })
+            .collect();
+        let mut omitted = None;
+        let mut index = 0;
+        candidates.retain(|c| {
+            let kept = index < limit || changes.contains(&index);
+            if !kept {
+                omitted = omitted.max(Some(c.score));
+            }
+            index += 1;
+            kept
+        });
+        omitted
+    }
+
+    /// Whether another placement has the same source with the same bases.
+    fn keeps_source(&self, relation: &Relation, source: &[Component], other: &Ranked) -> bool {
+        // Most changed sources need no grouping.
+        if !other.components.iter().any(|c| c.span == source[0].span) {
+            return false;
+        }
+        let competing = self.profiles.relation(other.relation);
+        self.source_groups(&other.components, &competing)
+            .into_iter()
+            .any(|group| {
+                confidence::same_source_assignment(
+                    &self.profiles,
+                    relation,
+                    source,
+                    &competing,
+                    &other.components[group],
+                )
+            })
+    }
+
     fn source_groups(
         &self,
         components: &[Component],

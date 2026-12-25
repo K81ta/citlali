@@ -476,7 +476,7 @@ fn dropped_domains_do_not_displace_a_solved_competitor() {
         assert!(solved > 1);
         let best = found.ranked[0].score;
         found.unsolved.endings = vec![best - 1; 2 * SearchPolicy::witnesses()];
-        found.rank();
+        found.rank(&mapper(&memory, false));
         assert_eq!(found.ranked.len(), solved);
         // They still count when another relation could be searched.
         assert_eq!(found.least(), Some(best - 1));
@@ -715,4 +715,254 @@ fn a_copy_that_fits_only_unmethylated_cpgs_still_masks_the_source() {
             assert_eq!(pruned.state_dependent, [true], "pruned, reverse: {reverse}");
         });
     }
+}
+
+/// The bases of a copy other than the first one.
+type Change = fn(usize, &mut [u8]);
+
+/// A pair of mates from two elements that have so many copies each, all too
+/// far apart to be mates. Both mates read the first copy.
+fn repeated_sources(
+    mode: AnalysisMode,
+    elements: [Vec<u8>; 2],
+    copies: [usize; 2],
+    change: Change,
+) -> (Vec<u8>, Case) {
+    let mut random = Random(18);
+    let mut reference = random.bases(300);
+    for (element, copies) in elements.iter().zip(copies) {
+        // The penalty for another source depends on the size of the reference.
+        for copy in 0..40 {
+            let mut bases = random.bases(80);
+            if copy < copies {
+                bases = element.clone();
+                if copy > 0 {
+                    change(copy, &mut bases);
+                }
+            }
+            reference.extend(bases);
+            reference.extend(random.bases(1500));
+        }
+    }
+    let [first, second] = elements;
+    let case = Case {
+        mode,
+        reads: vec![first, reverse_complement(&second)],
+    };
+    (reference, case)
+}
+
+fn same(_: usize, _: &mut [u8]) {}
+
+/// About 22 Phred behind.
+fn mismatched(_: usize, bases: &mut [u8]) {
+    bases[6] = if bases[6] == b'A' { b'C' } else { b'A' };
+}
+
+/// Behind, but close.
+fn unknown(_: usize, bases: &mut [u8]) {
+    bases[6] = b'N';
+}
+
+fn one_unknown(copy: usize, bases: &mut [u8]) {
+    if copy == 1 {
+        unknown(copy, bases);
+    } else {
+        mismatched(copy, bases);
+    }
+}
+
+/// Search for a pair from repeated sources, and check the result.
+fn with_repeats(
+    copies: [usize; 2],
+    change: Change,
+    check: impl Fn(&Mapper<'_>, &[Ranked], Overflow, MappingResult),
+) {
+    let mut random = Random(17);
+    let elements = [random.bases(80), random.bases(80)];
+    check_pair(
+        repeated_sources(AnalysisMode::Dna, elements, copies, change),
+        check,
+    );
+}
+
+fn check_pair(
+    (reference, case): (Vec<u8>, Case),
+    check: impl Fn(&Mapper<'_>, &[Ranked], Overflow, MappingResult),
+) {
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = mapper(&memory, false);
+        let found = mapper.search().unwrap();
+        let (ranked, overflow) = (found.ranked.clone(), found.overflow);
+        let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
+        assert!(!result.search_limited);
+        assert_eq!(result.component_confidence.len(), 2);
+        check(&mapper, &ranked, overflow, result);
+    });
+}
+
+fn source_mapq(result: &MappingResult) -> [u8; 2] {
+    [0, 1].map(|i| {
+        let mut evidence = result.component_confidence[i].evidence.placement;
+        evidence.aligned_atoms = evidence.physical_atoms;
+        evidence.mapq(false, evidence.equal_best_candidates > 1)
+    })
+}
+
+/// How many bases of each mate count although the placements tie.
+fn accepted(mapper: &Mapper<'_>, result: MappingResult) -> [usize; 2] {
+    assert!(result.equal_best_distinct_identity);
+    let (record, _) = crate::mapper::finalizer::finalize_fragment(
+        mapper.profiles.evidence,
+        result,
+        mapper.reference,
+        mapper.policy,
+        &mut crate::mapper::finalizer::FinalizerScratch::new(),
+    )
+    .unwrap();
+    let record = record.into_record();
+    let confidence = record.correspondence_confidence();
+    let known = &record.all_best.as_ref().unwrap().raw_reference;
+    ReadRole::ALL.map(|role| {
+        (known.iter())
+            .filter(|raw| raw.raw.role == role && confidence.acceptance(raw).is_some())
+            .count()
+    })
+}
+
+#[test]
+fn copies_of_one_source_do_not_hide_the_competitor_of_another() {
+    let limit = SearchPolicy::witnesses();
+    let margins = |copies: usize| {
+        let margins = std::cell::Cell::new([None; 2]);
+        with_repeats([1, copies], mismatched, |_, ranked, overflow, result| {
+            assert_eq!(overflow.coarse_overflow, copies > limit);
+            if copies > limit {
+                // The one that changes the first source follows the full list.
+                assert_eq!(ranked.len(), limit + 1);
+                assert!(ranked[limit].score < ranked[limit - 1].score);
+            }
+            assert_eq!(source_mapq(&result), [60, 21]);
+            margins.set([0, 1].map(|i| {
+                let evidence = result.component_confidence[i].evidence.placement;
+                (evidence.best_competitor_score).map(|score| evidence.best_score - score)
+            }));
+        });
+        margins.get()
+    };
+    let many = margins(40);
+    assert!(many[0].is_some());
+    assert_eq!(many, margins(10));
+}
+
+#[test]
+fn a_tie_with_competitors_left_out_accepts_only_the_unique_source() {
+    for copies in [10, 40] {
+        with_repeats([1, copies], same, |mapper, _, _, result| {
+            assert_eq!(source_mapq(&result), [60, 0]);
+            let bases = accepted(mapper, result);
+            assert!(bases[0] > 70, "{copies} copies, {bases:?} bases");
+            assert_eq!(bases[1], 0, "{copies} copies");
+        });
+    }
+}
+
+#[test]
+fn a_tied_competitor_beyond_the_full_list_still_counts() {
+    let limit = SearchPolicy::witnesses();
+    with_repeats([2, 40], same, |mapper, ranked, overflow, result| {
+        assert!(overflow.coarse_overflow);
+        // All others in the list have the same copy of the first source.
+        let first = ranked[0].components[0].span;
+        assert!(ranked[..limit]
+            .iter()
+            .all(|p| p.components[0].span == first));
+        assert!(ranked[limit].components[0].span != first);
+        assert_eq!(ranked[limit].score, ranked[0].score);
+        assert_eq!(source_mapq(&result), [0, 0]);
+        assert_eq!(accepted(mapper, result), [0, 0]);
+    });
+}
+
+#[test]
+fn only_close_competitors_left_out_refuse_a_shared_range() {
+    // More copies than places overflow the list before it is refined.
+    for (copies, change, shared) in [
+        (10, unknown as Change, true),
+        (40, unknown, false),
+        (40, one_unknown, true),
+    ] {
+        with_repeats([1, copies], change, |_, ranked, overflow, result| {
+            assert_eq!(overflow.coarse_overflow, copies == 40);
+            let behind = |score| margin_phred(ranked[0].score, score);
+            assert!((1..20).contains(&behind(ranked[1].score)));
+            let pieces = &result.component_confidence[0].assignment.pieces;
+            assert_eq!(pieces[0].shared_reference_range.is_some(), shared);
+        });
+    }
+}
+
+#[test]
+fn refined_competitors_left_out_have_a_known_score() {
+    // Neither source has enough copies to fill the list by itself.
+    with_repeats([2, 25], unknown, |_, ranked, overflow, _| {
+        let score = overflow.omitted_score.unwrap();
+        assert!(score <= ranked[SearchPolicy::witnesses() - 1].score);
+        assert!(margin_phred(ranked[0].score, score) < 20);
+    });
+}
+
+#[test]
+fn close_competitors_that_were_kept_do_not_stand_for_distant_ones_left_out() {
+    let limit = SearchPolicy::witnesses();
+    with_repeats([1, 40], unknown, |mapper, ranked, _, _| {
+        let best = &ranked[0];
+        let behind = |score| margin_phred(best.score, score);
+        assert!((1..20).contains(&behind(ranked[limit - 1].score)));
+        let relation = mapper.profiles.relation(best.relation);
+        let groups = mapper.source_groups(&best.components, &relation);
+        // One or two substitutions behind, which is enough for each search.
+        for (nats, limited) in [(5_i64, false), (10, true)] {
+            for coarse_overflow in [false, true] {
+                let overflow = Overflow {
+                    coarse_overflow,
+                    omitted_score: Some(best.score - (nats << 32)),
+                };
+                let confidence =
+                    mapper.component_confidence(ranked, overflow, &relation, &groups, limited);
+                let range = &confidence[0].assignment.pieces[0].shared_reference_range;
+                assert_eq!(range.is_some(), !coarse_overflow, "limited: {limited}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_copy_with_tpg_beyond_the_full_list_still_withholds_methylated_cpgs() {
+    let limit = SearchPolicy::witnesses();
+    let mut random = Random(19);
+    // No other cytosine, which would convert.
+    let mut elements =
+        [0; 2].map(|_| -> Vec<u8> { (0..80).map(|_| b"AGT"[random.below(3)]).collect() });
+    elements[0][40..42].copy_from_slice(b"CG");
+    let convert: Change = |_, bases| {
+        for base in bases.iter_mut().filter(|base| **base == b'C') {
+            *base = b'T';
+        }
+    };
+    let mode = AnalysisMode::MethDirectional;
+    let pair = repeated_sources(mode, elements, [2, 40], convert);
+    check_pair(pair, |_, ranked, _, result| {
+        // The copies of the second source fill the list.
+        let first = ranked[0].components[0].span;
+        assert!(ranked[..limit]
+            .iter()
+            .all(|p| p.components[0].span == first));
+        assert_eq!(ranked.len(), limit + 1);
+        assert!(ranked[limit].components[0].span != first);
+        // The other copy of the first source is a substitution behind.
+        assert_eq!(source_mapq(&result), [21, 0]);
+        assert_eq!(result.state_dependent, [true, false]);
+    });
 }

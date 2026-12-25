@@ -40,6 +40,7 @@ impl Mapper<'_> {
     pub(super) fn component_confidence(
         &self,
         candidates: &[Ranked],
+        overflow: Overflow,
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
         search_limited: bool,
@@ -121,15 +122,7 @@ impl Mapper<'_> {
             let retained = groups
                 .iter()
                 .map(|group| {
-                    competing_groups.iter().any(|other| {
-                        same_source_assignment(
-                            &self.profiles,
-                            relation,
-                            &selected.components[group.clone()],
-                            &competing_relation,
-                            &competitor.components[other.clone()],
-                        )
-                    })
+                    self.keeps_source(relation, &selected.components[group.clone()], competitor)
                 })
                 .collect::<Vec<_>>();
             let changed = retained.iter().filter(|&&preserved| !preserved).count();
@@ -158,12 +151,15 @@ impl Mapper<'_> {
             }
         }
         // Every competitor that keeps the source below the correspondence
-        // threshold must share the range.
+        // threshold must share the range, so none may have been left out.
+        let overflowed = (overflow.bound(candidates))
+            .is_some_and(|score| !sufficient(margin_phred(selected.score, score), search_limited));
         let close = candidates[1..].partition_point(|p| {
             !sufficient(margin_phred(selected.score, p.score), search_limited)
         });
         if close > 0
             && selected.score != candidates[1].score
+            && !overflowed
             && candidates[1..=close]
                 .iter()
                 .all(|p| p.relation == selected.relation)
@@ -255,7 +251,7 @@ pub(super) fn same_component_assignment(
             .eq((right.first..right.end).map(|q| profiles.atom(right_relation, q)))
 }
 
-fn same_source_assignment(
+pub(super) fn same_source_assignment(
     profiles: &Profiles<'_>,
     left_relation: &Relation,
     left: &[Component],

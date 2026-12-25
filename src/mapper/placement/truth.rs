@@ -559,6 +559,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             multiple.components[0].span.contig = 4;
             let summary = mapper.component_confidence(
                 &[selected.clone(), local, multiple],
+                Overflow::default(),
                 &relation,
                 &mapper.source_groups(&selected.components, &relation),
                 Default::default(),
@@ -584,6 +585,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             };
             let summary = mapper.component_confidence(
                 &[suffix.clone(), selected.clone()],
+                Overflow::default(),
                 &relation,
                 &mapper.source_groups(&suffix.components, &relation),
                 Default::default(),
@@ -597,9 +599,10 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 score: selected.score + (1 << 32),
                 ..selected.clone()
             };
-            let common = |others: &[Ranked], search| {
+            let common_with = |others: &[Ranked], overflow, search| {
                 mapper.component_confidence(
                     &[std::slice::from_ref(&primary), others].concat(),
+                    overflow,
                     &relation,
                     &mapper.source_groups(&primary.components, &relation),
                     search,
@@ -609,6 +612,8 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                     .shared_reference_range
                     .clone()
             };
+            let common =
+                |others: &[Ranked], search| common_with(others, Overflow::default(), search);
             let retained = original[3].span;
             let complete = false;
             let limited = true;
@@ -623,6 +628,41 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             let others = [selected, alternative];
             assert_eq!(common(&others, complete), range);
             assert_eq!(common(&others, limited), None);
+            // Placements left out of a full list may lie elsewhere. They
+            // matter within the same margins.
+            let limit = SearchPolicy::witnesses();
+            let behind = |nats: i64| primary.score - (nats << 32);
+            for (nats, search, expected) in [
+                (4, complete, None),
+                (5, complete, range.clone()),
+                (5, limited, None),
+                (7, limited, range.clone()),
+            ] {
+                // Of those that were refined, the best score is known.
+                let refined = Overflow {
+                    coarse_overflow: false,
+                    omitted_score: Some(behind(nats)),
+                };
+                let mut far = vec![others[0].clone(); limit];
+                far[1..].fill(Ranked {
+                    score: behind(9),
+                    ..others[0].clone()
+                });
+                assert_eq!(common_with(&far, refined, search), expected);
+                // The others count with the last place of the refined list,
+                // not with a competitor that was kept beyond it.
+                let coarse = Overflow {
+                    coarse_overflow: true,
+                    omitted_score: None,
+                };
+                let mut full = far;
+                full[1..limit - 1].fill(Ranked {
+                    score: behind(nats),
+                    ..others[0].clone()
+                });
+                assert_eq!(common_with(&full, coarse, search), expected);
+                assert_eq!(common(&full, search), range);
+            }
         }
         assert_eq!(
             placement.relation,
