@@ -89,6 +89,7 @@ struct DownstreamConsumers<'a> {
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
     meth: Option<MolecularMethylationConsumer<'a>>,
+    strands: Option<crate::report::BisulfiteStrandReport>,
 }
 
 /// The parts of the consumers that prepare a record before its ordered push.
@@ -96,6 +97,7 @@ struct DownstreamConsumers<'a> {
 struct Preparer<'a> {
     grouping: Grouping,
     bam: Option<BamProjector<'a>>,
+    count_strands: bool,
 }
 
 struct PreparedRecord {
@@ -106,14 +108,22 @@ struct PreparedRecord {
 }
 
 impl Preparer<'_> {
+    fn strand_tally(&self) -> Option<crate::report::BisulfiteStrandReport> {
+        self.count_strands.then(Default::default)
+    }
+
     fn prepare(
         &self,
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
         meth: Option<&mut EvidenceBuilder<'_>>,
+        strands: Option<&mut crate::report::BisulfiteStrandReport>,
     ) -> Result<PreparedRecord, String> {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::record(record);
+        if let Some(strands) = strands {
+            strands.observe(record);
+        }
         Ok(PreparedRecord {
             fragment_length: record
                 .physical
@@ -136,6 +146,7 @@ impl<'a> DownstreamConsumers<'a> {
                 .map(MoleculeConsumer::grouping)
                 .unwrap_or_default(),
             bam: self.bam.as_ref().map(BamConsumer::projector),
+            count_strands: self.strands.is_some(),
         }
     }
 
@@ -146,7 +157,7 @@ impl<'a> DownstreamConsumers<'a> {
     ) -> Result<(), String> {
         let preparer = self.preparer();
         let meth = self.meth.as_mut().map(|meth| meth.builder());
-        let prepared = preparer.prepare(record, derivability, meth)?;
+        let prepared = preparer.prepare(record, derivability, meth, self.strands.as_mut())?;
         self.push_prepared(prepared)
     }
 
@@ -154,13 +165,18 @@ impl<'a> DownstreamConsumers<'a> {
         &mut self,
         records: Vec<PreparedRecord>,
         counts: Option<EvidenceBuilder<'a>>,
+        strands: Option<crate::report::BisulfiteStrandReport>,
     ) -> Result<(), String> {
         if let (Some(meth), Some(counts)) = (&mut self.meth, counts) {
             meth.builder().join(counts)?;
         }
         records
             .into_iter()
-            .try_for_each(|row| self.push_prepared(row))
+            .try_for_each(|row| self.push_prepared(row))?;
+        if let (Some(total), Some(strands)) = (&mut self.strands, strands) {
+            total.join(strands);
+        }
+        Ok(())
     }
 
     fn push_prepared(&mut self, prepared: PreparedRecord) -> Result<(), String> {
@@ -255,6 +271,7 @@ fn make_consumers<'a>(
         molecule,
         bam,
         meth,
+        strands: (catalog.analysis_mode() != AnalysisMode::Dna).then(Default::default),
     })
 }
 
@@ -287,8 +304,10 @@ fn finalize(
         molecule,
         mut bam,
         mut meth,
+        strands,
     } = consumers;
     mapping_summary.fragment_lengths = fragment_lengths.into();
+    mapping_summary.bisulfite_strands = strands;
     let molecule_summary = if let Some(molecule) = molecule {
         Some(molecule.finish(bam.as_mut(), meth.as_mut())?)
     } else {
@@ -485,6 +504,7 @@ impl MappingReport {
             unmapped: summary.states[1],
             counts: summary.counts,
             fragment_lengths: Default::default(),
+            bisulfite_strands: None,
             end_intervals: source.end_intervals,
             molecule_grouping: source.molecule_grouping,
             max_mate_gap: (!single_end).then(|| catalog.max_mate_gap()),
@@ -625,3 +645,4 @@ fn export_inner(
 
 pub(crate) mod calibrate;
 pub mod command;
+mod strands;

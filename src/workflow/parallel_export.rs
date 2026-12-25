@@ -35,6 +35,7 @@ struct PreparedBlock<'a> {
     records: Vec<PreparedRecord>,
     states: [u64; 2],
     meth: Option<EvidenceBuilder<'a>>,
+    strands: Option<crate::report::BisulfiteStrandReport>,
     _credit: MemoryAccount,
 }
 
@@ -56,12 +57,15 @@ impl<'a> Context<'a> {
         let mut credit = MemoryAccount::new(&self.memory, 0);
         let mut states = [0; 2];
         let mut meth = self.meth.as_ref().map(|meth| meth.fork(&self.memory));
+        let mut strands = self.preparer.strand_tally();
         let mut decoded = block.decode(&self.memory)?;
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some((record, _scratch)) = decoded.next(&self.metadata, &self.memory)? {
             record.state.tally(&mut states);
             let key = record.molecule_key(self.policy);
-            let prepared = self.preparer.prepare(&record, key, meth.as_mut())?;
+            let prepared = self
+                .preparer
+                .prepare(&record, key, meth.as_mut(), strands.as_mut())?;
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
             credit
@@ -72,6 +76,7 @@ impl<'a> Context<'a> {
             records,
             states,
             meth,
+            strands,
             _credit: credit,
         })
     }
@@ -155,7 +160,7 @@ pub(super) fn blocks(
             match prepared {
                 Ok(prepared) => {
                     reader.tally_block(prepared.states);
-                    downstream.push_batch(prepared.records, prepared.meth)?;
+                    downstream.push_batch(prepared.records, prepared.meth, prepared.strands)?;
                 }
                 Err(block) => {
                     reader.start_block(block)?;

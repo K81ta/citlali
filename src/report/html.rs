@@ -77,6 +77,36 @@ fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
     html.push_str("</tbody></table></div>");
 }
 
+fn bisulfite_strands(html: &mut String, report: super::BisulfiteStrandReport) {
+    html.push_str("<h2>Bisulfite strands</h2><section class=\"card\"><p class=\"soft\">Counts before duplicate grouping. Percentages are shares of the classified entries in each row.</p>");
+    let mut rows = Vec::new();
+    for (label, counts, show_when_empty) in [
+        (
+            "Single-source fragments",
+            report.single_source_fragments,
+            true,
+        ),
+        ("Sources in split placements", report.split_sources, false),
+    ] {
+        let strands = counts.classified();
+        let total: u64 = strands.into_iter().sum();
+        if !show_when_empty && total == 0 && counts.unclassified == 0 {
+            continue;
+        }
+        let mut row = vec![label.to_owned()];
+        row.extend(strands.map(|n| format!("{} ({})", count(n), percent(n, total, 1))));
+        row.push(count(total));
+        row.push(count(counts.unclassified));
+        rows.push(row);
+    }
+    number_table(
+        html,
+        &["", "OT", "CTOT", "CTOB", "OB", "Classified", "Unclassified"],
+        &rows,
+    );
+    html.push_str("<p class=\"soft note\">Classification requires MAPQ of at least 20. Tied placements are unclassified, and unmapped fragments are not shown. Compare the observed strands with your library protocol.</p></section>");
+}
+
 fn per_contig(html: &mut String, report: &PerContigReport) {
     const ROW_LIMIT: usize = 40;
     let Some(first) = report.contigs.first() else {
@@ -668,6 +698,12 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         html.push_str("<p>No mapped fragments have a resolved physical length.</p>");
     }
     html.push_str("</section>");
+
+    if mapping.methylation_directionality == Some("non-directional")
+        && let Some(strands) = mapping.bisulfite_strands
+    {
+        bisulfite_strands(&mut html, strands);
+    }
 
     if let Some(details) = details {
         html.push_str("<h2>Methylation</h2><div class=\"two\"><section class=\"card\"><h3>By context</h3><p class=\"soft\">Each molecule counts once at a cytosine.</p>");
