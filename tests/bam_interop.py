@@ -19,9 +19,10 @@ PAIRED = [
     ("wgbs_fragment", 147, "left", 71),
     ("wgbs_copy", 99 | 0x400, "left", 55),
     ("wgbs_copy", 147 | 0x400, "left", 71),
-    # The unmapped mate shares the mapped mate's coordinate, not its mapped status.
-    ("partial", 0x49, "left", 55),
-    ("partial", 0x85, "left", 55),
+    # The placed mate has the same 5' end as the complete pairs, so both reads are
+    # marked. The unmapped mate shares its coordinate, not its mapped status.
+    ("partial", 0x49 | 0x400, "left", 55),
+    ("partial", 0x85 | 0x400, "left", 55),
 ]
 SINGLE = [
     ("unique", 0, "c0", 11),
