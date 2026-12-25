@@ -369,7 +369,6 @@ pub(crate) fn components(value: Vec<ComponentTrace>) {
 
 #[derive(Default, Clone, Copy, Serialize)]
 struct MaskCounts {
-    unconverted_edge: u64,
     microhomology_shift: u64,
     uncertain_extension: u64,
     unanchored_tail: u64,
@@ -378,7 +377,6 @@ struct MaskCounts {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mask {
-    UnconvertedEdge,
     MicrohomologyShift,
     UncertainExtension,
     UnanchoredTail,
@@ -398,7 +396,6 @@ pub(crate) fn masked(pass: Mask, common: &AllBestInvariant, atom: EvidenceAtom) 
             .is_ok_and(|i| common.raw_reference[i].reference_coordinate.is_some());
         if known {
             *match pass {
-                Mask::UnconvertedEdge => &mut trace.masked_atoms.unconverted_edge,
                 Mask::MicrohomologyShift => &mut trace.masked_atoms.microhomology_shift,
                 Mask::UncertainExtension => &mut trace.masked_atoms.uncertain_extension,
                 Mask::UnanchoredTail => &mut trace.masked_atoms.unanchored_tail,
@@ -1005,7 +1002,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         *routes
             .entry(f.quantification.route.unwrap_or("none"))
             .or_default() += 1;
-        masks.unconverted_edge += m.masked_atoms.unconverted_edge;
         masks.microhomology_shift += m.masked_atoms.microhomology_shift;
         masks.uncertain_extension += m.masked_atoms.uncertain_extension;
         masks.unanchored_tail += m.masked_atoms.unanchored_tail;

@@ -852,8 +852,7 @@ def score_stages(truths, trace, injected=False):
                                      'competitor_absent'), mapped),
         'mapq': {f'MAPQ {b}': [mapqs[b], mapqs.total()] for b in BIN_NAMES},
         'mapq_limited': {f'MAPQ {b}': [limited_mapqs[b], limited_mapqs.total()] for b in BIN_NAMES},
-        'masked': table(masks, ('unconverted_edge', 'microhomology_shift', 'uncertain_extension', 'unanchored_tail'),
-                        atoms),
+        'masked': table(masks, ('microhomology_shift', 'uncertain_extension', 'unanchored_tail'), atoms),
         'routes': table(routes, ('complete', 'partial', 'unavailable', 'none'), total),
     }
     if acceptance:

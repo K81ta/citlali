@@ -20,9 +20,9 @@ When the unsequenced gap between two mates exceeds `--max-mate-gap` (default: 1,
 
 When a fragment fits several places equally well, the BAM shows one of them with `ZT:i:1`. The genomic sources that differ between the places have MAPQ 0. That place may not be the true origin. The candidate search is also limited in repetitive sequence, so a better or an equally good place can be missed. MAPQ allows for this only by a [fixed reduction](bam.md#estimated-mapq), so a fragment from a large repeat family can occasionally have a high MAPQ at the wrong copy. MAPQ ranks confidence but is not a calibrated error probability. Filter by MAPQ before treating a BAM position as unique. CpG counting applies its own [confidence check](methylation.md#confidence-of-the-placement).
 
-## Calls next to a junction can be withheld
+## Unconverted inserts can appear methylated
 
-In a chimeric fragment, inserted bases can look like unconverted genomic cytosines. CITLALI withholds calls when retained non-CpG cytosines cluster at the junction. True non-CpG methylation there can be lost, together with nearby CpG calls. See [bases next to a junction](methylation.md#bases-next-to-a-junction).
+In a chimeric fragment, bases inserted at the junction can match the neighboring reference by chance. If they were not converted, CITLALI counts their cytosines as methylated. It does not look for such inserts, so a library with many long unconverted inserts can show too much methylation next to junctions. See [inserted bases at a junction](methylation.md#inserted-bases-at-a-junction).
 
 ## Similar copies can reduce CpG coverage
 
