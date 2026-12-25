@@ -82,7 +82,7 @@ impl PlacementRecords {
             let mut r =
                 ArtifactReader::open(&self.path, reference, memory).map_err(|e| e.to_string())?;
             while let Some((record, key)) = r
-                .next_record_with_molecule_key(None)
+                .next_record_with_molecule_key(policy)
                 .map_err(|e| e.to_string())?
             {
                 use_record(&record, key)?;

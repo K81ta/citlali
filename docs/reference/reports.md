@@ -56,7 +56,7 @@ Physical counts describe the original observations and inferred geometry of each
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 
-`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts always use the original run’s grouping policy, even when export overrides it, and are independent of MAPQ and duplicate selection. See [`execution_summary`](#execution_summary) for the policy and grouping results applied to the current outputs.
+`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts record the producer's key rules and grouping policy, even when the current version or export policy differs. They do not measure duplicate selection or final methylation eligibility. See [`execution_summary`](#execution_summary) for the grouping results applied to the current outputs.
 
 ## `execution_summary`
 
@@ -101,7 +101,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. With `policy: none`, each eligible fragment forms its own group, duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
+With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. `key_counts` records the current invocation's complete keys and reasons a complete key was unavailable, before partial-end handling. An incomplete key may still permit methylation calls from a partial fragment. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each eligible fragment forms its own group, duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
 
 ### `methylation_settings`
 

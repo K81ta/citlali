@@ -42,6 +42,15 @@ pub enum MappingState {
     Unmapped,
 }
 
+impl MappingState {
+    pub(crate) fn tally(self, counts: &mut [u64; 2]) {
+        counts[match self {
+            Self::Mapped => 0,
+            Self::Unmapped => 1,
+        }] += 1;
+    }
+}
+
 /// Semantic event emitted by final alignment.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,

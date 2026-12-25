@@ -586,19 +586,16 @@ fn export_inner(
         &memory,
         spill_tracker,
     )?;
-    let rekey = config
-        .outputs
-        .grouping_override
-        .filter(|&policy| policy != catalog.library().molecule_grouping);
+    let policy = config.outputs.grouping(catalog.library().molecule_grouping);
     parallel_export::blocks(
         &mut reader,
         &mut downstream,
-        rekey,
+        policy,
         &memory,
         config.output_threads,
     )?;
     // With one thread all records, otherwise only the trailer.
-    while let Some((record, key)) = reader.next_record_with_molecule_key(rekey)? {
+    while let Some((record, key)) = reader.next_record_with_molecule_key(policy)? {
         downstream.push(&record, key)?;
     }
     let summary = reader.into_summary().expect("verified end of artifact");

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::fragment_record::{
-    FragmentRecord, JunctionCut, KeyUnavailableReason, MoleculeGroupingPolicy,
+    FragmentRecord, JunctionCut, KeyUnavailableReason, MoleculeGroupingPolicy, MoleculeKeyCounts,
     MoleculeKeyDerivability,
 };
 use crate::methylation::aggregation::{
@@ -24,6 +24,9 @@ pub struct MoleculeSummary {
     pub duplicates: u64,
     /// Absent when grouping is disabled. Keys are family sizes.
     pub class_size_histogram: Option<BTreeMap<u64, u64>>,
+    /// Current coordinate-grouping key outcomes, before partial-end handling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_counts: Option<MoleculeKeyCounts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +126,7 @@ pub(crate) struct MoleculeConsumer<'a> {
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
     eligible_fragments: u64,
+    unavailable_keys: MoleculeKeyCounts,
 }
 
 impl<'a> MoleculeConsumer<'a> {
@@ -141,6 +145,7 @@ impl<'a> MoleculeConsumer<'a> {
             memory,
             spill_tracker,
             eligible_fragments: 0,
+            unavailable_keys: MoleculeKeyCounts::default(),
         })
     }
 
@@ -165,6 +170,8 @@ pub(crate) struct Prepared {
     /// Endpoints of a complete pair, which block partial copies.
     blocked: [Option<Vec<u8>>; 2],
     candidate: Option<Candidate>,
+    /// A complete key was unavailable, even if a partial endpoint was usable.
+    unavailable_key: Option<KeyUnavailableReason>,
     /// Evidence that bypasses grouping, with the ordinal of its record.
     ungrouped: Option<(MolecularEvidence, u64)>,
 }
@@ -228,6 +235,7 @@ impl Grouping {
         let key = match derivability {
             MoleculeKeyDerivability::Complete(key) => key,
             MoleculeKeyDerivability::Unavailable(reason) => {
+                prepared.unavailable_key = Some(reason);
                 prepared.unresolved = projected;
                 if let Some(meth) = meth {
                     if matches!(
@@ -296,6 +304,9 @@ impl<'a> MoleculeConsumer<'a> {
         let Some(sorter) = &mut self.sorter else {
             return Ok(());
         };
+        if let Some(reason) = prepared.unavailable_key {
+            self.unavailable_keys.add_unavailable(reason);
+        }
         let blocked = prepared.blocked.into_iter().flatten().map(|key| Candidate {
             key,
             payload: CandidatePayload::EndpointBlocked,
@@ -327,6 +338,10 @@ impl<'a> MoleculeConsumer<'a> {
             policy: MoleculeGroupingPolicy::Coordinate,
             eligible_fragments: self.eligible_fragments,
             class_size_histogram: Some(BTreeMap::new()),
+            key_counts: Some(MoleculeKeyCounts {
+                complete: self.eligible_fragments,
+                ..self.unavailable_keys
+            }),
             ..Default::default()
         };
         let mut group_ordinal = 0_u64;
@@ -672,6 +687,7 @@ mod tests {
             memory: &memory,
             spill_tracker: &spill_tracker,
             eligible_fragments: 3,
+            unavailable_keys: MoleculeKeyCounts::default(),
         }
         .finish(None, None)
         .unwrap();
