@@ -2089,19 +2089,19 @@ fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
         (
             "group",
             &b"read"[..],
-            Some("--rg"),
+            Some(("--rg", "ID")),
             "--rg (ID) must be nonempty printable ASCII",
         ),
         (
             "sample",
             &b"read"[..],
-            Some("--sample"),
+            Some(("--sample", "SM")),
             "--sample (SM) must be nonempty printable ASCII",
         ),
         (
             "library",
             &b"read"[..],
-            Some("--library"),
+            Some(("--library", "LB")),
             "--library (LB) must be nonempty printable ASCII",
         ),
     ] {
@@ -2120,7 +2120,7 @@ fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
             fs::write(path, record).unwrap();
         }
         let mut options = vec!["--direction", "directional", "--emit", "coverage"];
-        if let Some(flag) = label {
+        if let Some((flag, _)) = label {
             options.extend([flag, "試料"]);
         }
         let native = root.join(case);
@@ -2137,19 +2137,42 @@ fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
 
         options[3] = "bam";
         let bam_run = root.join(format!("{case}-bam-run"));
-        failure(
-            run_read("meth", &reference, reads, &bam_run, &options),
-            1,
-            message,
-        );
+        let run = run_read("meth", &reference, reads, &bam_run, &options);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains("The run stopped before publishing a fragment archive."));
+        assert!(stderr.contains("use --emit coverage"));
+        failure(run, 1, message);
         assert!(!bam_run.exists());
+        assert!(!root
+            .join(format!("{case}-bam-run.recovered.citlali-fragments"))
+            .exists());
+
+        let bytes = fs::read(&archive).unwrap();
         let bam_export = root.join(format!("{case}-bam-export"));
-        failure(
-            export(&reference, &archive, &bam_export, &["--emit", "bam"]),
-            1,
-            message,
-        );
+        let result = export(&reference, &archive, &bam_export, &["--emit", "bam"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("The saved fragment archive is unchanged."));
+        assert!(stderr.contains("use --emit coverage"));
+        let expected = if let Some((flag, tag)) = label {
+            assert!(stderr.contains(&format!(
+                "Map the FASTQs with a printable ASCII value for {flag} to get BAM."
+            )));
+            assert!(!stderr.contains(message));
+            format!("saved @RG {tag} must be nonempty printable ASCII")
+        } else {
+            assert!(stderr.contains("Correct the FASTQ read names and map again to get BAM."));
+            message.to_owned()
+        };
+        failure(result, 1, &expected);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
         assert!(!bam_export.exists());
+
+        if case == "star" {
+            let out = root.join("dna-bam-run");
+            let result = run_read("dna", &reference, reads, &out, &[]);
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("--emit coverage"));
+            failure(result, 1, message);
+        }
     }
 }
 
