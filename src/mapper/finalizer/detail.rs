@@ -70,14 +70,45 @@ pub(super) fn detail_exact_span(
         policy.gap_extend_cost,
     );
     if band != (0, 0) {
-        return replay_banded(
-            scratch,
-            canonical_start,
-            policy,
-            band,
-            selected_score,
-            end_columns,
-        );
+        // A placed span starts and ends with an aligned atom. The boundary
+        // outside either of those matches cannot vary along optimal paths.
+        let fixed = end_columns.map(|column| match column {
+            Some((0, 0)) => Some(canonical_start),
+            Some((index, 1)) if index + 1 == query_len => {
+                Some(canonical_start + reference_len as u64)
+            }
+            _ => None,
+        });
+        let tracked = std::array::from_fn(|i| {
+            if fixed[i].is_some() {
+                None
+            } else {
+                end_columns[i]
+            }
+        });
+        let mut detail = if tracked.iter().any(Option::is_some) {
+            replay_banded::<true>(
+                scratch,
+                canonical_start,
+                policy,
+                band,
+                selected_score,
+                tracked,
+            )
+        } else {
+            replay_banded::<false>(
+                scratch,
+                canonical_start,
+                policy,
+                band,
+                selected_score,
+                tracked,
+            )
+        }?;
+        for (boundary, fixed) in detail.endpoint_boundaries.iter_mut().zip(fixed) {
+            *boundary = fixed.or(*boundary);
+        }
+        return Ok(detail);
     }
 
     let mut score = 0_i64;
@@ -275,7 +306,7 @@ fn banded_predecessors(
     Ok((best_score, transitions))
 }
 
-fn replay_banded(
+fn replay_banded<const TRACK_ENDPOINTS: bool>(
     scratch: &mut FinalizerScratch,
     canonical_start: u64,
     policy: AlignmentPolicy,
@@ -331,18 +362,22 @@ fn replay_banded(
                     State::Aligned if reference_offset > 0 => {
                         let boundary = canonical_start + (reference_offset - 1) as u64;
                         scratch.reference_common[atom_index].merge(Some(boundary));
-                        for (common, after) in endpoint_boundaries.iter_mut().zip(edges) {
-                            if let Some(after) = after {
-                                common.merge(boundary + after);
+                        if TRACK_ENDPOINTS {
+                            for (common, after) in endpoint_boundaries.iter_mut().zip(edges) {
+                                if let Some(after) = after {
+                                    common.merge(boundary + after);
+                                }
                             }
                         }
                     }
                     State::Insertion => {
                         let boundary = canonical_start + reference_offset as u64;
                         scratch.reference_common[atom_index].merge(None);
-                        for (common, after) in endpoint_boundaries.iter_mut().zip(edges) {
-                            if after.is_some() {
-                                common.merge(boundary);
+                        if TRACK_ENDPOINTS {
+                            for (common, after) in endpoint_boundaries.iter_mut().zip(edges) {
+                                if after.is_some() {
+                                    common.merge(boundary);
+                                }
                             }
                         }
                     }
@@ -639,7 +674,7 @@ mod tests {
                 gap_open_cost: 5,
                 gap_extend_cost: 1,
             };
-            let result = replay_banded(
+            let result = replay_banded::<true>(
                 &mut scratch,
                 100,
                 policy,
@@ -666,6 +701,50 @@ mod tests {
             assert_eq!(actual.columns, expected.columns);
             assert_eq!(actual.common_correspondence, expected.common_correspondence);
             assert_eq!(actual.endpoint_boundaries, expected.endpoint_boundaries);
+        }
+    }
+
+    #[test]
+    fn fixed_endpoints_match_tracking_with_gaps_and_an_interior_target() {
+        let mut scratch = FinalizerScratch::new();
+        scratch.reference = vec![prepare_reference_base(b'A'); 40];
+        scratch.atoms = (0..41)
+            .map(|q| PreparedAtom {
+                atom: EvidenceAtom::single(RawObservationId::new(ReadRole::R1, q)),
+                likelihoods: [10, -10, -10, -10],
+            })
+            .collect();
+        let policy = AlignmentPolicy {
+            comparison: ComparisonPolicy::Dna,
+            substitution_cost: 4,
+            gap_open_cost: 5,
+            gap_extend_cost: 1,
+        };
+        let selected = 40 * 10 - 5;
+        let upper = emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods));
+        let band = crate::mapper::alignment_semantics::gap_band(
+            41,
+            40,
+            upper,
+            selected,
+            policy.gap_open_cost,
+            policy.gap_extend_cost,
+        );
+        assert_ne!(band, (0, 0));
+        for (targets, expected) in [
+            ([Some((0, 0)), Some((40, 1))], [Some(120), Some(160)]),
+            ([Some((40, 1)), Some((0, 0))], [Some(160), Some(120)]),
+            ([Some((20, 0)), Some((40, 1))], [None, Some(160)]),
+            ([Some((0, 0)), Some((20, 1))], [Some(120), None]),
+        ] {
+            let tracked =
+                replay_banded::<true>(&mut scratch, 120, policy, band, selected, targets).unwrap();
+            let direct = detail_exact_span(&mut scratch, 120, policy, selected, targets).unwrap();
+            assert_eq!(direct.endpoint_boundaries, expected);
+            assert_eq!(tracked.endpoint_boundaries, expected);
+            assert_eq!(tracked.score, direct.score);
+            assert_eq!(tracked.columns, direct.columns);
+            assert_eq!(tracked.common_correspondence, direct.common_correspondence);
         }
     }
 
