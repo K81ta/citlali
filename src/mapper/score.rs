@@ -34,23 +34,4 @@ impl WholeFragmentScorePolicy {
             self.gap_open_cost as i64
         }
     }
-
-    pub const fn validate(self) -> Result<Self, &'static str> {
-        if self.gap_extend_cost == 0 {
-            return Err("gap-extension cost must be greater than zero");
-        }
-        if self.gap_open_cost < self.gap_extend_cost {
-            return Err("gap-open cost must be at least gap-extension cost");
-        }
-        if self.substitution_cost > i64::MAX as u64 {
-            return Err("substitution cost exceeds score range");
-        }
-        if self.gap_open_cost == 0 {
-            return Err("gap-open cost must be greater than zero");
-        }
-        if self.segment_open_cost == 0 {
-            return Err("segment-open cost must be greater than zero");
-        }
-        Ok(self)
-    }
 }

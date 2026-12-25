@@ -73,10 +73,6 @@ fn active_workers(config: RuntimeConfig) -> Result<usize, RuntimeError> {
             "invalid mapping chunk byte target".to_owned(),
         ));
     }
-    config
-        .score_policy
-        .validate()
-        .map_err(|e| RuntimeError::Configuration(e.to_owned()))?;
     if config.memory_budget_bytes <= SCHEDULER_PROGRESS_RESERVE_BYTES {
         return Err(RuntimeError::Configuration(
             "memory budget must exceed durable sink and scheduler progress reservation".to_owned(),
