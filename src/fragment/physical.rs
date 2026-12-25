@@ -1,6 +1,6 @@
 //! Reference-free physical geometry; coordinates precede provenance masking.
 
-use super::{definite_base, FragmentExtent, MateAdapter};
+use super::{definite_base, FragmentExtent, MateAdapter, ADAPTER_MIN_ALIGNED_BASES};
 use crate::input::{FragmentView, ReadRole, ReadView};
 
 // Ungapped raw evidence requires informative pairs and a decisive competing-offset margin.
@@ -113,36 +113,43 @@ pub(super) fn infer(
     let first_bases = r1.overlap_bases();
     let second_bases = r2.overlap_bases();
     let reads = [first_bases.as_slice(), second_bases.as_slice()];
-    let mut best = None::<(usize, i64)>;
+    let mut best = None::<(usize, OverlapComparison)>;
     let mut runner_score = i64::MIN;
     let longest = (r1.length + r2.length).saturating_sub(MIN_OVERLAP_BASES);
     for length in MIN_OVERLAP_BASES..=longest {
         // Even an offset too weak to win can prevent a decisive margin.
         // Retain every possible runner until this cannot happen.
-        let winning_floor =
-            best.map_or(MIN_OVERLAP_SCORE, |(_, score)| score.max(MIN_OVERLAP_SCORE));
+        let winning_floor = best.map_or(MIN_OVERLAP_SCORE, |(_, best)| {
+            best.score.max(MIN_OVERLAP_SCORE)
+        });
         let threshold = winning_floor - MIN_OVERLAP_MARGIN + 1;
-        let OverlapComparison { informative, score } = compare(reads, length, threshold);
-        if informative < MIN_OVERLAP_BASES || score < threshold {
+        let comparison = compare(reads, length, threshold);
+        if comparison.informative < MIN_OVERLAP_BASES || comparison.score < threshold {
             continue;
         }
-        if best.is_none_or(|(_, prior)| score > prior) {
+        if best.is_none_or(|(_, prior)| comparison.score > prior.score) {
             if let Some((_, prior)) = best {
-                runner_score = runner_score.max(prior);
+                runner_score = runner_score.max(prior.score);
             }
-            best = Some((length, score));
+            best = Some((length, comparison));
         } else {
-            runner_score = runner_score.max(score);
+            runner_score = runner_score.max(comparison.score);
         }
     }
-    if let Some((length, _)) = best.filter(|(_, score)| {
-        *score >= MIN_OVERLAP_SCORE && runner_score <= *score - MIN_OVERLAP_MARGIN
+    if let Some((length, best)) = best.filter(|(_, best)| {
+        best.score >= MIN_OVERLAP_SCORE && runner_score <= best.score - MIN_OVERLAP_MARGIN
     }) {
         let supported = [&r1, &r2].into_iter().any(|mate| {
             adapters[mate.role.index()].matches_at(mate.read.sequence(), mate.role, length)
         });
         let extent = if supported {
             FragmentExtent::Adapter(length)
+        } else if r1.length.max(r2.length).saturating_sub(length) < ADAPTER_MIN_ALIGNED_BASES
+            && best.informative as i64 * MATCH_SCORE - best.score >= MIN_OVERLAP_SCORE
+        {
+            // Neither mate has a testable tail to trim. Resolve a discordant
+            // overlap during the joint reference search instead.
+            FragmentExtent::Open
         } else {
             FragmentExtent::Direct(length)
         };
@@ -286,26 +293,37 @@ mod tests {
     }
 
     #[test]
-    fn several_high_quality_mismatches_do_not_veto_a_clear_overlap() {
+    fn discordant_overlap_needs_a_testable_tail_before_fixing_the_length() {
         let mut first = TEMPLATE.to_vec();
-        for at in [2, 22, 38] {
+        for at in [2, 22] {
             first[at] = complement(first[at]);
         }
-        let batch = input(&first, &reverse_complement(TEMPLATE), b'F');
-        let raw = batch.fragment(0).unwrap();
-        // Raw geometry is identical even when the masks leave fewer than 12
-        // untrimmed positions shared by both reads.
-        for trim in [[0, 0], [22, 22]] {
-            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-                .with_primer_lengths(trim)
-                .interpret(raw)
-                .unwrap();
-            assert_eq!(
-                interpretation.extent,
-                FragmentExtent::Direct(TEMPLATE.len())
+        let second = reverse_complement(TEMPLATE);
+        let n = TEMPLATE.len();
+        let adapter = b"AGATCGGA";
+        for (phred, left, right, expected) in [
+            // Two Q27 disagreements lose 116 points against perfect matches;
+            // two Q28 disagreements lose 120, the threshold for leaving it open.
+            (27, &b""[..], &b""[..], FragmentExtent::Direct(n)),
+            (28, b"", b"", FragmentExtent::Open),
+            (28, b"AAAAA", b"CCCCC", FragmentExtent::Open),
+            // Either mate's six-base tail can be an unknown adapter.
+            (28, b"AAAAAA", b"", FragmentExtent::Direct(n)),
+            (28, b"", b"CCCCCC", FragmentExtent::Direct(n)),
+            (28, &adapter[..6], b"", FragmentExtent::Adapter(n)),
+        ] {
+            let batch = input(
+                &[first.as_slice(), left].concat(),
+                &[second.as_slice(), right].concat(),
+                b'!' + phred,
             );
-            let evidence = FragmentEvidenceView::new(raw, &interpretation);
-            assert_eq!(evidence.mapping_eligible(ReadRole::R1, 2), trim[0] == 0);
+            for trim in [[0, 0], [22, 22]] {
+                let interpretation = FragmentInterpreter::new([MateAdapter::Sequence(adapter); 2])
+                    .with_primer_lengths(trim)
+                    .interpret(batch.fragment(0).unwrap())
+                    .unwrap();
+                assert_eq!(interpretation.extent, expected);
+            }
         }
     }
 
