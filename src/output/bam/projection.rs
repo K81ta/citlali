@@ -3,8 +3,8 @@
 use noodles_sam::alignment::record::Flags;
 
 use crate::fragment_record::{
-    ChemistryComparison, ComponentAssignment, FragmentRecord, GenomicOrientation, MappingState,
-    RawAtom, RepresentativeAlignment, RepresentativeSegment,
+    AlignedInterval, AlignedOp, AlignedSource, ChemistryComparison, FragmentRecord,
+    GenomicOrientation,
 };
 use crate::input::ReadRole;
 use crate::reference::CanonicalReference;
@@ -60,16 +60,10 @@ fn project_fragment(
         quality: &read.quality,
     });
     let qname = record.qname.clone();
-    let best = if matches!(record.state, MappingState::Unmapped) {
-        None
-    } else {
-        record.representative.as_ref()
-    };
     let mut geometry = [MateGeometry::default(); 2];
-    let mut r1_records =
-        project_mate(record, reference, r1, qname.clone(), best, &mut geometry[0])?;
+    let mut r1_records = project_mate(record, reference, r1, qname.clone(), &mut geometry[0])?;
     let mut r2_records = if let Some(r2) = r2 {
-        project_mate(record, reference, r2, qname, best, &mut geometry[1])?
+        project_mate(record, reference, r2, qname, &mut geometry[1])?
     } else {
         Vec::new()
     };
@@ -77,13 +71,13 @@ fn project_fragment(
     assign_primary(&mut r2_records, geometry[1].primary);
     for piece in r1_records.iter_mut().chain(&mut r2_records) {
         if let Some(index) = piece.segment_index {
-            piece.mapq = record.source_mapq(index);
+            piece.mapq = record.sources[index].mapq;
         }
     }
 
     let r1_primary = primary_summary(&r1_records);
     let r2_primary = primary_summary(&r2_records);
-    let proper = proper_pair(best, &r1_records, &r2_records, &geometry);
+    let proper = proper_pair(&record.sources, &r1_records, &r2_records, &geometry);
     let tlen = template_lengths(r1_primary.as_ref(), r2_primary.as_ref())?;
 
     let paired = r2.is_some();
@@ -129,42 +123,31 @@ fn project_mate(
     reference: &CanonicalReference,
     read: BamRead<'_>,
     qname: Vec<u8>,
-    best: Option<&RepresentativeAlignment>,
     geometry: &mut MateGeometry,
 ) -> Result<Vec<DraftRecord>, String> {
     let mut records = Vec::new();
     let role = read.role;
-    if let Some(best) = best {
-        for (segment_index, segment) in best.segments.iter().enumerate() {
-            let pieces = project_segment_for_mate(
-                segment_index,
-                segment,
-                record,
-                reference,
-                read,
-                geometry,
-            )?;
-            for piece in pieces {
-                let reverse = segment.orientation.reverses(role);
-                records.push(DraftRecord {
-                    segment_index: Some(segment_index),
-                    ref_id: i32::try_from(segment.contig_id)
-                        .map_err(|_| "BAM reference id exceeds i32".to_owned())?,
-                    pos: i32::try_from(piece.pos)
-                        .map_err(|_| "BAM alignment coordinate exceeds i32".to_owned())?,
-                    end: i32::try_from(piece.end)
-                        .map_err(|_| "BAM alignment end exceeds i32".to_owned())?,
-                    reverse,
-                    cigar: piece.cigar,
-                    nm: Some(piece.nm),
-                    md: Some(piece.md),
-                    primary: false,
-                    mapq: 0,
-                    qname: qname.clone(),
-                    seq: oriented_sequence(read.sequence(), reverse)?,
-                    qual: oriented_quality(read.quality(), reverse)?,
-                });
-            }
+    for (segment_index, source) in record.sources.iter().enumerate() {
+        for piece in project_source_for_mate(segment_index, source, reference, read, geometry)? {
+            let reverse = source.orientation.reverses(role);
+            records.push(DraftRecord {
+                segment_index: Some(segment_index),
+                ref_id: i32::try_from(source.contig_id)
+                    .map_err(|_| "BAM reference id exceeds i32".to_owned())?,
+                pos: i32::try_from(piece.pos)
+                    .map_err(|_| "BAM alignment coordinate exceeds i32".to_owned())?,
+                end: i32::try_from(piece.end)
+                    .map_err(|_| "BAM alignment end exceeds i32".to_owned())?,
+                reverse,
+                cigar: piece.cigar,
+                nm: Some(piece.nm),
+                md: Some(piece.md),
+                primary: false,
+                mapq: 0,
+                qname: qname.clone(),
+                seq: oriented_sequence(read.sequence(), reverse)?,
+                qual: oriented_quality(read.quality(), reverse)?,
+            });
         }
     }
     if records.is_empty() {
@@ -223,14 +206,12 @@ fn primary_summary(records: &[DraftRecord]) -> Option<PrimarySummary> {
 }
 
 fn proper_pair(
-    best: Option<&RepresentativeAlignment>,
+    sources: &[AlignedSource],
     r1: &[DraftRecord],
     r2: &[DraftRecord],
     geometry: &[MateGeometry; 2],
 ) -> bool {
-    let Some([segment]) = best.map(|alignment| alignment.segments.as_slice()) else {
-        return false;
-    };
+    let [source] = sources else { return false };
     let [first, second] = geometry;
     if first.pieces != 1 || second.pieces != 1 {
         return false;
@@ -239,7 +220,7 @@ fn proper_pair(
     if r1.segment_index.is_none() || r2.segment_index.is_none() {
         return false;
     }
-    match segment.orientation {
+    match source.orientation {
         GenomicOrientation::Forward => first.start <= second.start,
         GenomicOrientation::Reverse => second.start <= first.start,
     }
@@ -428,199 +409,118 @@ struct AlignedPiece {
     md: String,
 }
 
-#[derive(Clone, Copy)]
-struct ColumnForMate {
-    raw_offset: Option<usize>,
-    ref_pos: Option<u64>,
-    break_before: bool,
-}
-
-fn unassigned_column(
-    (atom, reference_pos): &(Option<RawAtom>, Option<u64>),
-    assignment: &ComponentAssignment,
-) -> bool {
-    // Source intervals include affine insertions. Query-only pieces share the
-    // insertion event but neither observation of their atoms is assigned.
-    reference_pos.is_none()
-        && atom.is_some_and(|atom| {
-            !assignment
-                .pieces
-                .iter()
-                .flat_map(|piece| &piece.raw_intervals)
-                .any(|raw| {
-                    raw.role == atom.first.role
-                        && (raw.interval.start..raw.interval.end).contains(&atom.first.raw_offset)
-                })
-        })
-}
-
-fn raw_span(columns: &[ColumnForMate]) -> Option<std::ops::Range<usize>> {
-    let mut offsets = columns.iter().filter_map(|c| c.raw_offset);
-    let first = offsets.next()?;
-    let last = offsets.next_back().unwrap_or(first);
-    Some(first.min(last)..first.max(last) + 1)
-}
-
-fn column_groups(
-    segment: &RepresentativeSegment,
-    assignment: &ComponentAssignment,
-    role: ReadRole,
-) -> Vec<Vec<ColumnForMate>> {
-    let reverse = segment.orientation.reverses(role);
-    let step: isize = if reverse { -1 } else { 1 };
-    let mut columns = Vec::new();
-    let mut pending_break = true;
-    let mut previous_owner: Option<(usize, usize)> = None;
-    for (index, column) in segment.columns.iter().enumerate() {
-        let Some(atom) = column.0 else {
-            continue; // Deletions are resolved at their right physical flank.
-        };
-        let owner = atom
-            .observations()
-            .find(|raw| raw.role == role)
-            .filter(|_| !unassigned_column(column, assignment));
-        let Some(raw) = owner else {
-            previous_owner = None;
-            pending_break = true;
+/// The alignments of one mate in a source: runs in which neither the raw bases
+/// nor the reference coordinates leave a gap. The other mate alone can hold
+/// bases between two of them.
+fn mate_alignments(source: &AlignedSource, role: ReadRole) -> Vec<Vec<AlignedInterval>> {
+    let reverse = source.orientation.reverses(role);
+    let mut alignments = Vec::<Vec<AlignedInterval>>::new();
+    // Whether the last alignment can go on, and the deletions behind it. They
+    // belong to the mate only if its next raw base follows them.
+    let mut open = false;
+    let mut deletions = Vec::new();
+    for &interval in &source.intervals {
+        if interval.op == AlignedOp::Deletion {
+            deletions.push(interval);
+            continue;
+        }
+        let Some(raw) = interval.read_range(role, reverse) else {
+            open = false;
+            deletions.clear();
             continue;
         };
-        // Owned atoms already refer to positions in the corresponding raw read.
-        let raw_offset = raw.raw_offset as usize;
-        if let Some((left, offset)) = previous_owner
-            && left + 1 < index
-            && offset.checked_add_signed(step) == Some(raw_offset)
-        {
-            // Only D columns separate these consecutive physical atoms.
-            columns.extend(
-                segment.columns[left + 1..index]
-                    .iter()
-                    .map(|c| ColumnForMate {
-                        raw_offset: None,
-                        ref_pos: c.1,
-                        break_before: false,
-                    }),
-            );
-        }
-        columns.push(ColumnForMate {
-            raw_offset: Some(raw_offset),
-            ref_pos: column.1,
-            break_before: pending_break,
+        let last = alignments.last_mut().filter(|_| open);
+        let continued = last.filter(|alignment| {
+            let last = alignment.last().expect("alignments are not empty");
+            let last_raw = last
+                .read_range(role, reverse)
+                .expect("an alignment ends with a base");
+            let mut reference_end = last.reference_end();
+            for deletion in &deletions {
+                if deletion.reference_start != reference_end {
+                    return false;
+                }
+                reference_end = deletion.reference_end();
+            }
+            reference_end == interval.reference_start
+                && if reverse {
+                    raw.end == last_raw.start
+                } else {
+                    raw.start == last_raw.end
+                }
         });
-        previous_owner = Some((index, raw_offset));
-        pending_break = false;
-    }
-
-    let mut groups = Vec::<Vec<ColumnForMate>>::new();
-    let mut current = Vec::new();
-    let mut last_raw = None::<usize>;
-    let mut last_ref = None::<u64>;
-    for column in columns {
-        let raw_break = column.raw_offset.is_some_and(|raw| {
-            last_raw.is_some_and(|previous| {
-                isize::try_from(previous)
-                    .ok()
-                    .and_then(|value| value.checked_add(step))
-                    .and_then(|value| usize::try_from(value).ok())
-                    != Some(raw)
-            })
-        });
-        let ref_break = column.ref_pos.is_some_and(|position| {
-            last_ref.is_some_and(|previous| previous.checked_add(1) != Some(position))
-        });
-        if !current.is_empty() && (column.break_before || raw_break || ref_break) {
-            groups.push(std::mem::take(&mut current));
-            last_raw = None;
-            last_ref = None;
+        match continued {
+            Some(alignment) => {
+                alignment.append(&mut deletions);
+                alignment.push(interval);
+            }
+            None => {
+                deletions.clear();
+                alignments.push(vec![interval]);
+            }
         }
-        if let Some(raw) = column.raw_offset {
-            last_raw = Some(raw);
-        }
-        if let Some(position) = column.ref_pos {
-            last_ref = Some(position);
-        }
-        current.push(column);
+        open = true;
     }
-    if !current.is_empty() {
-        groups.push(current);
-    }
-
-    groups
+    alignments.retain(|alignment| alignment.iter().any(AlignedInterval::is_match));
+    alignments
 }
 
-fn project_segment_for_mate(
+fn project_source_for_mate(
     segment_index: usize,
-    segment: &RepresentativeSegment,
-    record: &FragmentRecord,
+    source: &AlignedSource,
     reference: &CanonicalReference,
     read: BamRead<'_>,
     geometry: &mut MateGeometry,
 ) -> Result<Vec<AlignedPiece>, String> {
-    let reverse = segment.orientation.reverses(read.role);
-    let groups = column_groups(
-        segment,
-        &record.component_confidence[segment_index].assignment,
-        read.role,
-    );
+    let reverse = source.orientation.reverses(read.role);
     let mut pieces = Vec::new();
-    for group in groups {
-        if let Some(piece) = build_aligned_piece(segment, reference, read, reverse, &group)? {
-            geometry.add_piece(
-                segment_index,
-                piece.pos,
-                piece.end - 1,
-                reverse,
-                piece.raw_range.len(),
-            );
-            pieces.push(piece);
-        }
+    for alignment in mate_alignments(source, read.role) {
+        let piece = build_aligned_piece(source.contig_id, reference, read, reverse, &alignment)?;
+        geometry.add_piece(
+            segment_index,
+            piece.pos,
+            piece.end - 1,
+            reverse,
+            piece.raw_range.len(),
+        );
+        pieces.push(piece);
     }
     Ok(pieces)
 }
 
 fn build_aligned_piece(
-    segment: &RepresentativeSegment,
+    contig_id: u64,
     reference: &CanonicalReference,
     read: BamRead<'_>,
     reverse: bool,
-    columns: &[ColumnForMate],
-) -> Result<Option<AlignedPiece>, String> {
-    let Some(raw_range) = raw_span(columns) else {
-        return Ok(None);
+    alignment: &[AlignedInterval],
+) -> Result<AlignedPiece, String> {
+    use std::fmt::Write as _;
+    let raw_ranges = || {
+        alignment
+            .iter()
+            .filter_map(|interval| interval.read_range(read.role, reverse))
     };
-    let mut ref_positions = columns.iter().filter_map(|column| column.ref_pos);
-    let Some(pos) = ref_positions.next() else {
-        return Ok(None);
-    };
-    let end = ref_positions
-        .next_back()
-        .unwrap_or(pos)
-        .checked_add(1)
-        .ok_or_else(|| "BAM reference end overflow".to_owned())?;
-    let span = end
-        .checked_sub(pos)
-        .ok_or_else(|| "BAM reference span underflow".to_owned())?;
+    let min_raw = raw_ranges().map(|raw| raw.start).min().unwrap_or(0) as usize;
+    let end_raw = raw_ranges().map(|raw| raw.end).max().unwrap_or(0) as usize;
+    let pos = alignment[0].reference_start;
+    let end = alignment[alignment.len() - 1].reference_end();
     let reference_bases = reference
-        .sequence_by_internal_id(segment.contig_id, pos, span)
+        .sequence_by_internal_id(contig_id, pos, end - pos)
         .map_err(|error| error.to_string())?;
 
-    let min_raw = raw_range.start;
-    let max_raw = raw_range.end - 1;
-    let (left_clip, right_clip) = if reverse {
-        (read.sequence().len().saturating_sub(max_raw + 1), min_raw)
-    } else {
-        (min_raw, read.sequence().len().saturating_sub(max_raw + 1))
-    };
-
+    let clips = (min_raw, read.sequence().len().saturating_sub(end_raw));
+    let (left_clip, right_clip) = if reverse { (clips.1, clips.0) } else { clips };
     let mut cigar = Vec::<CigarOp>::new();
     push_cigar(&mut cigar, CigarCode::S, left_clip)?;
-    for column in columns {
-        let code = match (column.raw_offset, column.ref_pos) {
-            (Some(_), Some(_)) => CigarCode::M,
-            (Some(_), None) => CigarCode::I,
-            (None, Some(_)) => CigarCode::D,
-            (None, None) => return Err("empty BAM projection column".to_owned()),
+    for interval in alignment {
+        let code = match interval.op {
+            // Runs that differ only in their certainty join here.
+            AlignedOp::Match { .. } => CigarCode::M,
+            AlignedOp::Insertion => CigarCode::I,
+            AlignedOp::Deletion => CigarCode::D,
         };
-        push_cigar(&mut cigar, code, 1)?;
+        push_cigar(&mut cigar, code, interval.length as usize)?;
     }
     push_cigar(&mut cigar, CigarCode::S, right_clip)?;
     let read_consumed = cigar
@@ -638,69 +538,55 @@ fn build_aligned_piece(
     let mut nm = 0_u32;
     let mut md = String::new();
     let mut match_count = 0_u32;
-    let mut index = 0usize;
-    while index < columns.len() {
-        let column = columns[index];
-        match (column.ref_pos, column.raw_offset) {
-            (None, _) => {
-                nm = nm.checked_add(1).ok_or_else(|| "NM overflow".to_owned())?;
-                index += 1;
-            }
-            (Some(_), None) => {
-                use std::fmt::Write as _;
-                write!(&mut md, "{match_count}^").map_err(|_| "MD formatting failed".to_owned())?;
+    let format_error = |_| "MD formatting failed".to_owned();
+    for interval in alignment {
+        let mut add_edits = |edits: u32| {
+            nm = nm.checked_add(edits).ok_or("NM overflow")?;
+            Ok::<_, String>(())
+        };
+        if interval.op == AlignedOp::Insertion {
+            add_edits(interval.length)?;
+            continue;
+        }
+        let bases = &reference_bases[(interval.reference_start - pos) as usize..]
+            [..interval.length as usize];
+        let Some(raw) = interval.read_range(read.role, reverse) else {
+            write!(&mut md, "{match_count}^").map_err(format_error)?;
+            match_count = 0;
+            md.extend(bases.iter().map(|base| base.to_ascii_uppercase() as char));
+            add_edits(interval.length)?;
+            continue;
+        };
+        let raw_bases = &read.sequence()[raw.start as usize..raw.end as usize];
+        for (index, &reference_base) in bases.iter().enumerate() {
+            let read_base = if reverse {
+                complement_base(raw_bases[raw_bases.len() - 1 - index])
+            } else {
+                raw_bases[index]
+            };
+            // SAM NM counts only definite A/C/G/T matches. Keep MD
+            // consistent with the edit count at ambiguous positions.
+            if read_base.eq_ignore_ascii_case(&reference_base)
+                && matches!(reference_base, b'A' | b'C' | b'G' | b'T')
+            {
+                match_count += 1;
+            } else {
+                write!(&mut md, "{match_count}").map_err(format_error)?;
+                md.push(reference_base.to_ascii_uppercase() as char);
                 match_count = 0;
-                while index < columns.len() && columns[index].raw_offset.is_none() {
-                    let reference_pos = columns[index]
-                        .ref_pos
-                        .ok_or_else(|| "deletion column lacks reference coordinate".to_owned())?;
-                    let base = reference_bases[(reference_pos - pos) as usize];
-                    md.push(base.to_ascii_uppercase() as char);
-                    nm = nm.checked_add(1).ok_or_else(|| "NM overflow".to_owned())?;
-                    index += 1;
-                }
-            }
-            (Some(_), Some(raw_offset)) => {
-                let reference_pos = column
-                    .ref_pos
-                    .ok_or_else(|| "match column lacks reference coordinate".to_owned())?;
-                let raw_base = read.sequence()[raw_offset];
-                let read_base = if reverse {
-                    complement_base(raw_base)
-                } else {
-                    raw_base
-                };
-                let reference_base = reference_bases[(reference_pos - pos) as usize];
-                // SAM NM counts only definite A/C/G/T matches. Keep MD
-                // consistent with the edit count at ambiguous positions.
-                if read_base.eq_ignore_ascii_case(&reference_base)
-                    && matches!(reference_base, b'A' | b'C' | b'G' | b'T')
-                {
-                    match_count = match_count
-                        .checked_add(1)
-                        .ok_or_else(|| "MD match count overflow".to_owned())?;
-                } else {
-                    use std::fmt::Write as _;
-                    write!(&mut md, "{match_count}")
-                        .map_err(|_| "MD formatting failed".to_owned())?;
-                    md.push(reference_base.to_ascii_uppercase() as char);
-                    match_count = 0;
-                    nm = nm.checked_add(1).ok_or_else(|| "NM overflow".to_owned())?;
-                }
-                index += 1;
+                add_edits(1)?;
             }
         }
     }
-    use std::fmt::Write as _;
-    write!(&mut md, "{match_count}").map_err(|_| "MD formatting failed".to_owned())?;
-    Ok(Some(AlignedPiece {
-        raw_range: min_raw..max_raw + 1,
+    write!(&mut md, "{match_count}").map_err(format_error)?;
+    Ok(AlignedPiece {
+        raw_range: min_raw..end_raw,
         pos,
         end,
         cigar,
         nm,
         md,
-    }))
+    })
 }
 
 fn push_cigar(cigar: &mut Vec<CigarOp>, code: CigarCode, len: usize) -> Result<(), String> {
@@ -807,18 +693,10 @@ pub(super) fn project_record_fragment(
     Ok(base
         .into_iter()
         .map(|alignment| {
-            let multi_source = alignment.mapped()
-                && record
-                    .representative
-                    .as_ref()
-                    .is_some_and(|best| best.segments.len() > 1);
+            let multi_source = alignment.mapped() && record.sources.len() > 1;
             let conversion = alignment
                 .mapped()
-                .then(|| {
-                    record.component_confidence[alignment.segment_rank as usize]
-                        .assignment
-                        .chemistry
-                })
+                .then(|| record.sources[alignment.segment_rank as usize].chemistry)
                 .filter(|chemistry| *chemistry != ChemistryComparison::Dna);
             BamProjectedRecord {
                 conversion,

@@ -32,7 +32,7 @@ use profiles::{Profiles, Relation, RelationKey};
 pub(crate) use state::is_cpg;
 type Cost = i128;
 
-pub(crate) use crate::fragment_record::FragmentRelation;
+pub(crate) use crate::mapper::model::FragmentRelation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct CanonicalSpan {
     pub contig: u64,
@@ -65,7 +65,7 @@ pub(crate) struct MappingResult {
     pub equal_best_distinct_identity: bool,
     pub search_limited: bool,
     pub mapq_evidence: Option<crate::mapper::mapq::MapqEvidence>,
-    pub component_confidence: Vec<crate::fragment_record::ComponentConfidence>,
+    pub component_confidence: Vec<crate::mapper::mapq::ComponentConfidence>,
     /// Sources of the best placement that hold only for methylated CpGs.
     pub state_dependent: Vec<bool>,
     pub(crate) _memory: Option<MemoryCredit>,
@@ -338,7 +338,7 @@ impl<'a> Mapper<'a> {
             && self.settled_end(&relation, c, ReadRole::R2, c.end..relation.length)
             && (c.end - c.first) as u64 == c.span.end - c.span.start
             && margin
-                .is_none_or(|m| m >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY))
+                .is_none_or(|m| m >= i128::from(crate::fragment_record::MIN_CORRESPONDENCE_QUALITY))
             && self.shortfall(&relation, c) < Cost::from(self.policy.substitution_cost)
     }
 
@@ -559,12 +559,7 @@ impl<'a> Mapper<'a> {
         let key = selected.relation;
         let mut features = crate::mapper::mapq::MapqEvidence::new(selected.score, second);
         features.observed_competitors = candidates.len().saturating_sub(1) as u64;
-        features.equal_best_candidates = candidates
-            .iter()
-            .take_while(|c| c.score == selected.score)
-            .count() as u64;
         features.physical_atoms = relation.length as u64;
-        features.genomic_sources = 0;
         let atoms = relation.length;
         let components = selected.components.len();
         let sources = groups.len();
@@ -572,9 +567,8 @@ impl<'a> Mapper<'a> {
         let output_bytes = sources * std::mem::size_of::<SegmentPlacement>()
             + pieces * std::mem::size_of::<PiecePlacement>()
             + atoms * std::mem::size_of::<EvidenceAtom>()
-            + sources * std::mem::size_of::<crate::fragment_record::ComponentConfidence>()
-            + components * std::mem::size_of::<crate::fragment_record::ComponentAssignmentPiece>()
-            + 2 * components * std::mem::size_of::<crate::fragment_record::ComponentRawInterval>()
+            + sources * std::mem::size_of::<crate::mapper::mapq::ComponentConfidence>()
+            + components * std::mem::size_of::<crate::mapper::mapq::ComponentAssignmentPiece>()
             + sources * std::mem::size_of::<bool>();
         result._memory = self
             .memory
@@ -605,7 +599,6 @@ impl<'a> Mapper<'a> {
         )?;
         let mut segments = Vec::with_capacity(sources);
         let mut cursor = 0;
-        features.genomic_sources = sources as u64;
         for group in &groups {
             let mut pieces = Vec::with_capacity(3 * group.len() + 2);
             for component in &selected.components[group.clone()] {
@@ -648,7 +641,7 @@ impl<'a> Mapper<'a> {
                 .max()
                 .filter(|&score| score > UNREACHABLE);
             if let Some(score) = competitor {
-                source.evidence.placement.bound_competitor(score);
+                source.evidence.bound_competitor(score);
             }
         }
         result.state_dependent = self.state_dependent(
@@ -668,7 +661,7 @@ impl<'a> Mapper<'a> {
         features.unresolved_competitor = result
             .component_confidence
             .iter()
-            .any(|component| component.evidence.placement.unresolved_competitor);
+            .any(|component| component.evidence.unresolved_competitor);
         result.mapq_evidence = Some(features);
         result.best = Some(Placement {
             score: selected.score,

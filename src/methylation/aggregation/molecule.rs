@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::fragment_record::{
-    ChemistryComparison, End3p, EndLengths, FragmentEndIntervals, FragmentRecord,
-    GenomicOrientation, RawObservation, RawObservationKey, SamePhysicalInvariant,
+    AlignedInterval, BaseAcceptance, ChemistryComparison, End3p, EndLengths, FragmentEndIntervals,
+    FragmentRecord, GenomicOrientation, RawObservation, RawObservationKey,
 };
 use crate::input::ReadRole;
 use crate::methylation::{
@@ -717,6 +717,21 @@ impl<'a> MolecularMethylationConsumer<'a> {
     }
 }
 
+/// The base of R1 and of R2 in one column of an interval.
+fn mate_keys(
+    interval: &AlignedInterval,
+    index: u32,
+    steps: [i64; 2],
+) -> [Option<RawObservationKey>; 2] {
+    ReadRole::ALL.map(|role| {
+        let first = i64::from(interval.read_start[role.index()]?);
+        Some(RawObservationKey {
+            role,
+            raw_offset: (first + steps[role.index()] * i64::from(index)) as u64,
+        })
+    })
+}
+
 impl EvidenceBuilder<'_> {
     /// A builder with the same settings and its own counts, charged to `memory`.
     pub(crate) fn fork(&self, memory: &MemoryBudget) -> Self {
@@ -743,18 +758,16 @@ impl EvidenceBuilder<'_> {
     }
 
     pub(crate) fn prepare(&mut self, record: &FragmentRecord) -> Result<MolecularEvidence, String> {
-        // Shared structural membership and representative rank do not depend
-        // on confidence; acceptance belongs to each finalized correspondence.
-        let common = record
-            .all_best
-            .as_ref()
-            .expect("mapped record has all-best evidence");
-        let confidence = record.correspondence_confidence();
         let mut mbias = self.mbias.as_mut();
         let mut weights = Vec::new();
-        let mut confidence_eligible = false;
+        // The bases of one source without a close competitor all count, even if
+        // no coordinate is certain.
+        let mut confidence_eligible = matches!(
+            &record.sources[..],
+            [source] if source.acceptance == Some(BaseAcceptance::Unrivaled)
+        );
         #[cfg(feature = "diagnostics")]
-        let mut acceptance = crate::diagnostics::AcceptanceTally::default();
+        let mut acceptance = crate::diagnostics::AcceptanceTally::new(record);
         let end_mask = record.end_mask(self.settings.end_excluded_bases, &self.three_prime);
         // The fragment length, for each read that reaches the far end of the fragment.
         let reached_length = ReadRole::ALL.map(|role| {
@@ -766,137 +779,126 @@ impl EvidenceBuilder<'_> {
         let excludes = |raw: RawObservationKey| !end_mask.retains(raw.role, raw.raw_offset);
 
         // A whole pattern represents one independent source.
-        let pat_contig = if self.pat
-            && !record.equal_best_distinct_identity
-            && let Some(placement) = &record.representative
-            && let [segment] = &placement.segments[..]
-        {
-            Some(segment.contig_id)
-        } else {
-            None
+        let pat_contig = match &record.sources[..] {
+            [source] if self.pat && !record.equal_best_distinct_identity => Some(source.contig_id),
+            _ => None,
         };
-        for invariant in &common.raw_reference {
-            let accepted = confidence.acceptance(invariant);
-            #[cfg(feature = "diagnostics")]
-            acceptance.add(invariant, accepted);
-            if accepted.is_none() {
+        for source in &record.sources {
+            #[cfg(not(feature = "diagnostics"))]
+            if source.acceptance.is_none() {
                 continue;
             }
-            confidence_eligible = true;
-            let partner = match invariant.same_physical {
-                SamePhysicalInvariant::Single => None,
-                SamePhysicalInvariant::Paired(partner) => {
-                    if invariant.raw > partner {
-                        continue;
-                    }
-                    Some(partner)
-                }
-                SamePhysicalInvariant::Unresolved => continue,
-            };
-            // Each mate has its own exclusions. The other one still counts.
-            let terminal_excluded = excludes(invariant.raw) && partner.is_none_or(excludes);
-            if terminal_excluded && mbias.is_none() {
-                continue;
-            }
-            let (Some(contig_id), Some(reference_coordinate), Some(orientation), Some(chemistry)) = (
-                invariant.contig_id,
-                invariant.reference_coordinate,
-                invariant.orientation,
-                invariant.chemistry,
-            ) else {
-                continue;
-            };
-            let chemistry = match chemistry {
+            let orientation = source.orientation;
+            let chemistry = match source.chemistry {
                 ChemistryComparison::C2T => Conversion::C2T,
                 ChemistryComparison::G2A => Conversion::G2A,
                 ChemistryComparison::Dna => continue,
             };
-            let contig = contigs.get(contig_id)?;
-            let Some(context) =
-                reference_context(self.reference, contig, reference_coordinate, chemistry)
-                    .map_err(|error| error.to_string())?
-            else {
-                continue;
-            };
-
-            // A calibration reports native CpG calls only.
-            if self.cpg_only && context != CytosineContext::Cg {
-                continue;
-            }
-
-            let Some(first) = record.raw_observation(invariant.raw) else {
-                continue;
-            };
-            let raw_observations = if let Some(partner) = partner {
-                let Some(second) = record.raw_observation(partner) else {
+            let contig = contigs.get(source.contig_id)?;
+            let steps = ReadRole::ALL.map(|role| if orientation.reverses(role) { -1 } else { 1 });
+            let certain = source.intervals.iter().filter(|i| i.is_certain());
+            for (interval, index) in certain
+                .flat_map(|interval| (0..interval.length).map(move |index| (interval, index)))
+            {
+                let reference_coordinate = interval.reference_start + u64::from(index);
+                let accepted = source.accepts(reference_coordinate);
+                #[cfg(not(feature = "diagnostics"))]
+                if !accepted {
                     continue;
-                };
-                [Some(first), Some(second)]
-            } else {
-                [Some(first), None]
-            };
-            let observed = raw_observations.map(|raw| {
-                let raw = raw.filter(|raw| !raw.technical)?;
-                let direction = observation_direction(&raw, orientation, chemistry)?;
-                // FASTQ input and artifact decoding both validate the range.
-                debug_assert!((33..=126).contains(&raw.quality));
-                let quality = raw.quality - 33;
-                let key = RawObservationKey {
-                    role: raw.role,
-                    raw_offset: raw.raw_offset as u64,
-                };
-                Some((key, RawMethylationEvidence { quality, direction }))
-            });
-
-            if let Some(report) = &mut mbias {
-                for &(key, RawMethylationEvidence { direction, quality }) in
-                    observed.iter().flatten()
+                }
+                if source
+                    .withholds(self.reference, reference_coordinate)
+                    .map_err(|error| error.to_string())?
                 {
-                    if !observation_can_call(quality) {
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    acceptance.add(source, accepted, interval);
+                    if !accepted {
                         continue;
                     }
-                    report.observe(key, context, chemistry, direction)?;
-                    if let Some(length) = reached_length[key.role.index()]
-                        && let Some(far_offset) = length
-                            .checked_sub(1)
-                            .and_then(|end| end.checked_sub(key.raw_offset))
+                }
+                confidence_eligible = true;
+                // The base that each mate read. Each has its own exclusions, and
+                // the other one still counts.
+                let keys = mate_keys(interval, index, steps);
+                let terminal_excluded = keys.into_iter().flatten().all(excludes);
+                if terminal_excluded && mbias.is_none() {
+                    continue;
+                }
+                let Some(context) =
+                    reference_context(self.reference, contig, reference_coordinate, chemistry)
+                        .map_err(|error| error.to_string())?
+                else {
+                    continue;
+                };
+
+                // A calibration reports native CpG calls only.
+                if self.cpg_only && context != CytosineContext::Cg {
+                    continue;
+                }
+
+                let observed = keys.map(|key| {
+                    let key = key?;
+                    let raw = record.raw_observation(key)?;
+                    let direction = observation_direction(&raw, orientation, chemistry)?;
+                    // FASTQ input and artifact decoding both validate the range.
+                    debug_assert!((33..=126).contains(&raw.quality));
+                    let quality = raw.quality - 33;
+                    Some((key, RawMethylationEvidence { quality, direction }))
+                });
+
+                if let Some(report) = &mut mbias {
+                    for &(key, RawMethylationEvidence { direction, quality }) in
+                        observed.iter().flatten()
                     {
-                        let position = RawObservationKey {
-                            raw_offset: far_offset,
-                            ..key
-                        };
-                        report.observe_far_end(position, context, chemistry, direction)?;
+                        if !observation_can_call(quality) {
+                            continue;
+                        }
+                        report.observe(key, context, chemistry, direction)?;
+                        if let Some(length) = reached_length[key.role.index()]
+                            && let Some(far_offset) = length
+                                .checked_sub(1)
+                                .and_then(|end| end.checked_sub(key.raw_offset))
+                        {
+                            let position = RawObservationKey {
+                                raw_offset: far_offset,
+                                ..key
+                            };
+                            report.observe_far_end(position, context, chemistry, direction)?;
+                        }
                     }
                 }
-            }
-            if terminal_excluded {
-                continue;
-            }
+                if terminal_excluded {
+                    continue;
+                }
 
-            let tile = Tile {
-                contig: contig_id,
-                start: reference_coordinate / TILE_SIZE * TILE_SIZE,
-            };
-            let site = Site {
-                offset: (reference_coordinate % TILE_SIZE) as u16,
-                // The canonical cytosine determines the strand even when
-                // the fragment is placed in the opposite direction.
-                orientation: if chemistry == Conversion::G2A {
-                    GenomicOrientation::Reverse
-                } else {
-                    GenomicOrientation::Forward
-                },
-                context,
-            };
-            let mut observations = [None, None];
-            let kept = observed
-                .into_iter()
-                .flatten()
-                .filter(|&(key, _)| !excludes(key));
-            for (next, (_, observation)) in kept.enumerate() {
-                observations[next] = Some(observation);
+                let tile = Tile {
+                    contig: source.contig_id,
+                    start: reference_coordinate / TILE_SIZE * TILE_SIZE,
+                };
+                let site = Site {
+                    offset: (reference_coordinate % TILE_SIZE) as u16,
+                    // The canonical cytosine determines the strand even when
+                    // the fragment is placed in the opposite direction.
+                    orientation: if chemistry == Conversion::G2A {
+                        GenomicOrientation::Reverse
+                    } else {
+                        GenomicOrientation::Forward
+                    },
+                    context,
+                };
+                let mut observations = [None, None];
+                let kept = observed
+                    .into_iter()
+                    .flatten()
+                    .filter(|&(key, _)| !excludes(key));
+                for (next, (_, observation)) in kept.enumerate() {
+                    observations[next] = Some(observation);
+                }
+                weights.push((tile, site, signed_weight(&observations)));
             }
-            weights.push((tile, site, signed_weight(&observations)));
         }
         #[cfg(feature = "diagnostics")]
         acceptance.finish(record.ordinal);

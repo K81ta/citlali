@@ -293,27 +293,37 @@ fn threads_blocks_and_memory_do_not_change_the_outputs() {
     assert_same("large block", &actual, &expected);
 }
 
-/// Replaces the payload of block `n` and gives it a valid checksum.
-fn edit_block(archive: &Path, n: usize, edit: impl FnOnce(&mut Vec<u8>)) {
+/// Edits the first column of block `n`, the qualities, and gives the block valid checksums.
+fn edit_qualities(archive: &Path, n: usize, edit: impl FnOnce(&mut Vec<u8>)) {
+    const COLUMNS: usize = 15;
+    const HEADER: usize = 16 + 8 * COLUMNS + 8;
     let mut bytes = fs::read(archive).unwrap();
     let field = |bytes: &[u8], at: usize| {
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
     };
-    let mut block = 12 + field(&bytes, 8);
+    let payload = |bytes: &[u8], block: usize| -> usize {
+        (0..COLUMNS).map(|i| field(bytes, block + 16 + 8 * i)).sum()
+    };
+    let mut block = 16 + field(&bytes, 8);
     for _ in 0..n {
-        block += 36 + field(&bytes, block + 24);
+        block += HEADER + payload(&bytes, block);
     }
-    assert_eq!(&bytes[block..block + 4], b"BLK1");
-    let payload = block + 36..block + 36 + field(&bytes, block + 24);
-    let mut decoded = vec![0; field(&bytes, block + 28)];
-    let length = zstd_safe::decompress(&mut decoded[..], &bytes[payload.clone()]).unwrap();
+    assert_eq!(&bytes[block..block + 4], b"BLK2");
+    let start = block + HEADER;
+    let column = start..start + field(&bytes, block + 16);
+    let mut decoded = vec![0; field(&bytes, block + 20)];
+    let length = zstd_safe::decompress(&mut decoded[..], &bytes[column.clone()]).unwrap();
     assert_eq!(length, decoded.len());
     edit(&mut decoded);
-    // Equal lengths mark a block that is not compressed.
+    // Equal lengths mark a column that is not compressed.
     let length = (decoded.len() as u32).to_le_bytes();
-    bytes[block + 24..block + 28].copy_from_slice(&length);
-    bytes[block + 32..block + 36].copy_from_slice(&crc32fast::hash(&decoded).to_le_bytes());
-    bytes.splice(payload, decoded);
+    bytes[block + 16..block + 20].copy_from_slice(&length);
+    bytes.splice(column, decoded);
+    let end = start + payload(&bytes, block);
+    let checksum = crc32fast::hash(&bytes[start..end]).to_le_bytes();
+    bytes[start - 8..start - 4].copy_from_slice(&checksum);
+    let checksum = crc32fast::hash(&bytes[block..start - 4]).to_le_bytes();
+    bytes[start - 4..start].copy_from_slice(&checksum);
     fs::write(archive, bytes).unwrap();
 }
 
@@ -329,10 +339,7 @@ fn a_bad_block_ends_the_export_as_with_one_thread() {
     let truncated = export(1);
     assert_eq!(export(4), truncated);
 
-    edit_block(&archive, 5, |records| {
-        let quality = records.windows(20).rposition(|w| w == [b'I'; 20]).unwrap();
-        records[quality] = 1;
-    });
+    edit_qualities(&archive, 5, |qualities| qualities[20] = 1);
     let invalid = export(1);
     assert!(invalid.contains("QUAL"), "{invalid}");
     assert_ne!(invalid, truncated);

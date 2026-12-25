@@ -137,18 +137,13 @@ fn quantify(
         &memory,
         spill,
     )?;
-    records.replay(
-        reference,
-        source.molecule_grouping,
-        &memory,
-        |record, key| {
-            crate::runtime::cancel::check()?;
-            let prepared = groups
-                .grouping()
-                .prepare(record, key, None, Some(meth.builder()))?;
-            groups.push(prepared, Some(&mut meth))
-        },
-    )?;
+    records.replay(reference, &memory, |record| {
+        crate::runtime::cancel::check()?;
+        let prepared = groups
+            .grouping()
+            .prepare(record, None, Some(meth.builder()))?;
+        groups.push(prepared, Some(&mut meth))
+    })?;
     groups.finish(None, Some(&mut meth))?;
     let metrics = meth.finish()?;
     let cg = metrics.details.context_calls.cg;

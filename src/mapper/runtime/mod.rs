@@ -829,12 +829,10 @@ mod tests {
             assert_eq!(records[0].qname, b"short");
             assert_eq!(records[0].r1.sequence, b"ACGTACGT");
             assert_eq!(records[0].r1.quality, b"!!!!!!!!");
-            assert_eq!(records[0].state, MappingState::Unmapped);
+            assert_eq!(records[0].state(), MappingState::Unmapped);
             assert!(!records[0].search_limited);
-            assert!(records[0].mapq_evidence.is_none());
             assert_eq!(records[1].qname, b"informative");
-            assert_eq!(records[1].state, MappingState::Mapped);
-            assert!(records[1].mapq_evidence.is_some());
+            assert_eq!(records[1].state(), MappingState::Mapped);
         }
     }
 
@@ -897,7 +895,6 @@ mod tests {
 
     #[test]
     fn a_questioned_overlap_competes_with_the_separated_mates() {
-        use crate::fragment_record::FragmentRelation;
         let mut random = random_bases(70);
         // The inner ends of two separated mates are copies of one repeat.
         let repeat = random(30);
@@ -917,12 +914,9 @@ mod tests {
         let r1 = &genome[350..430];
         let r2 = reverse_complement(&genome[580..660]);
         let (record, peak) = run(r1, &r2, budget).unwrap();
-        let placement = record.representative.as_ref().unwrap();
-        assert_eq!(placement.relation, FragmentRelation::Separated);
-        assert_eq!(placement.segments.len(), 1);
-        assert_eq!(placement.segments[0].reference_range, 350..660);
-        // The overlap remains as a competitor for the confidence.
-        assert!(record.mapq_evidence.unwrap().observed_competitors > 0);
+        assert_eq!(record.physical.fragment_length, None);
+        assert_eq!(record.sources.len(), 1);
+        assert_eq!(record.sources[0].reference_range(), 350..660);
 
         // The second search is charged with the first one still held.
         // A budget without room for both beside the scheduler's reserve fails.
@@ -937,14 +931,7 @@ mod tests {
         }
         let r2 = reverse_complement(&genome[740..820]);
         let (record, _) = run(&r1, &r2, budget).unwrap();
-        let placement = record.representative.as_ref().unwrap();
-        assert_eq!(
-            placement.relation,
-            FragmentRelation::Overlap {
-                r2_start_r1_index: 40
-            }
-        );
-        assert_eq!(placement.segments[0].reference_range, 700..820);
+        assert_eq!(record.sources[0].reference_range(), 700..820);
         assert_eq!(record.physical.fragment_length, Some(120));
         assert!(!record.search_limited);
     }
@@ -981,11 +968,11 @@ mod tests {
                 .run(&read, &reverse_complement(&r2), 64 << 20)
                 .unwrap();
             let start = (filler.len() + 90 + 150) as u64;
-            let placement = record.representative.as_ref().unwrap();
-            let segment = &placement.segments[0];
-            assert_eq!(segment.reference_range.start, filler.len() as u64);
-            assert!(segment.reference_range.end >= start + 30);
-            let mapq = record.source_mapq(0);
+            let source = &record.sources[0];
+            let range = source.reference_range();
+            assert_eq!(range.start, filler.len() as u64);
+            assert!(range.end >= start + 30);
+            let mapq = source.mapq;
             if copies == 1 {
                 assert!(mapq >= 20);
             } else {
@@ -1319,28 +1306,20 @@ mod tests {
                 assert_eq!(records.len(), 15);
                 if mode == AnalysisMode::Dna && paired {
                     for record in &records[12..14] {
-                        assert_eq!(record.state, crate::fragment_record::MappingState::Mapped);
+                        assert_eq!(record.state(), crate::fragment_record::MappingState::Mapped);
                         assert!(matches!(
                             record
                                 .molecule_key(crate::fragment_record::MoleculeGroupingPolicy::None),
                             crate::fragment_record::MoleculeKeyDerivability::Unavailable(_)
                         ));
-                        let common = record.all_best.as_ref().unwrap();
-                        assert_eq!(
-                            common.raw_reference.len(),
-                            record.r1.sequence.len() + record.r2.as_ref().unwrap().sequence.len()
-                        );
                     }
                 }
                 if mode == AnalysisMode::Dna && paired {
                     assert_eq!(
-                        records[14].state,
+                        records[14].state(),
                         crate::fragment_record::MappingState::Mapped
                     );
-                    assert_eq!(
-                        records[14].representative.as_ref().unwrap().segments.len(),
-                        2
-                    );
+                    assert_eq!(records[14].sources.len(), 2);
                 }
                 assert_eq!(stats.memory.current_bytes, 0);
                 assert!(stats.memory.peak_bytes <= memory);

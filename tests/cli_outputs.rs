@@ -114,7 +114,12 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
     assert!(html.contains("aria-label=\"Mapped fragments by physical length\""));
 
-    assert_eq!(record.physical.same_physical_observations, 16);
+    let joint: u32 = (record.sources.iter())
+        .flat_map(|source| &source.intervals)
+        .filter(|interval| interval.read_start.iter().all(Option::is_some))
+        .map(|interval| interval.length)
+        .sum();
+    assert_eq!(joint, 16);
     assert!(reader.next_record().unwrap().is_none());
 
     fs::write(&r2, b"").unwrap();
@@ -390,11 +395,6 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
                     execution["molecule_summary"]["key_counts"],
                     expected_report["execution_summary"]["molecule_summary"]["key_counts"]
                 );
-                if original == &separate && expected == &baseline {
-                    let producer_keys = &report["mapping_summary"]["counts"]["molecule_keys"];
-                    assert_eq!(producer_keys["complete"], 0);
-                    assert_eq!(producer_keys["assay_not_enabled"], 2);
-                }
                 if expected == &baseline {
                     assert_eq!(execution["molecule_summary"]["key_counts"]["complete"], 2);
                     assert_eq!(

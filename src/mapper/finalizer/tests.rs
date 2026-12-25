@@ -1,11 +1,11 @@
 use super::*;
 use crate::fragment::{adapters::MateAdapter, FragmentInterpretation, FragmentInterpreter};
 use crate::fragment_record::{
-    AnalysisMode, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
-    ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy, MoleculeKey,
-    MoleculeKeyDerivability, SamePhysicalInvariant,
+    AnalysisMode, MappingState, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyDerivability,
 };
 use crate::input::{FastqInput, InputReader, ReadRole};
+use crate::mapper::evidence::RawObservationId;
+use crate::mapper::mapq::{ComponentAssignment, ComponentAssignmentPiece};
 use crate::mapper::placement::{Mapper, SegmentPlacement};
 use crate::reference::prepare_reference;
 use crate::search::SearchIndex;
@@ -97,22 +97,12 @@ fn a_mate_made_of_adapter_does_not_shorten_its_partner() {
         .interpret(raw)
         .unwrap();
     let evidence = FragmentEvidenceView::new(raw, &input);
-    let (_, first, second, annotations, facts) = build_record_shell(evidence);
+    let record = build_record_shell(evidence);
+    let facts = record.physical;
     assert_eq!(facts.resolution, PhysicalResolution::AdapterSupported);
     assert_eq!(facts.fragment_length, None);
-    assert!(first.template_intervals.is_empty());
-    assert_eq!(
-        second.unwrap().template_intervals,
-        [RawInterval { start: 0, end: 8 }]
-    );
-    assert_eq!(
-        annotations,
-        [ObservationAnnotation {
-            role: ReadRole::R1,
-            raw_start: 0,
-            raw_end: 8
-        }]
-    );
+    assert_eq!(record.r1.template_end, 0);
+    assert_eq!(record.r2.unwrap().template_end, 8);
 }
 
 #[test]
@@ -134,21 +124,11 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
         let evidence = FragmentEvidenceView::new(raw, &input);
         let chosen = evidence.resolved_interpretation(4);
         let selected = FragmentEvidenceView::new(raw, &chosen);
-        let (_, _, _, annotations, facts) = build_record_shell(selected);
-        assert_eq!(facts.resolution, expected);
-        assert_eq!(facts.fragment_length, Some(4));
-        assert_eq!(
-            annotations,
-            [ObservationAnnotation {
-                role: ReadRole::R1,
-                raw_start: 4,
-                raw_end: 12
-            }]
-        );
-        assert_eq!(
-            selected.input_technical(ReadRole::R1, 4),
-            matches!(profile[0], MateAdapter::Sequence(_))
-        );
+        let record = build_record_shell(selected);
+        assert_eq!(record.physical.resolution, expected);
+        assert_eq!(record.physical.fragment_length, Some(4));
+        assert_eq!(record.r1.template_end, 4);
+        assert_eq!(record.r2.unwrap().template_end, 4);
     }
 }
 
@@ -166,36 +146,30 @@ fn complete_result(candidate: Placement) -> MappingResult {
                         piece.span.map(|span| ComponentAssignmentPiece {
                             shared_reference_range: None,
                             reference_range: span.start..span.end,
-                            raw_intervals: piece
-                                .assigned_atoms
-                                .iter()
-                                .flat_map(|atom| atom.observations())
-                                .map(|raw| ComponentRawInterval {
-                                    role: raw.mate(),
-                                    interval: RawInterval {
-                                        start: raw.raw_offset() as u64,
-                                        end: raw.raw_offset() as u64 + 1,
-                                    },
-                                })
-                                .collect(),
+                            raw_intervals: ReadRole::ALL.map(|role| {
+                                let raw: Vec<_> = (piece.assigned_atoms.iter())
+                                    .flat_map(|atom| atom.observations())
+                                    .filter(|raw| raw.mate() == role)
+                                    .map(|raw| raw.raw_offset())
+                                    .collect();
+                                raw.iter()
+                                    .min()
+                                    .zip(raw.iter().max())
+                                    .map(|(a, b)| *a..b + 1)
+                            }),
                         })
                     })
                     .collect(),
             },
-            evidence: ComponentMapqEvidence {
-                placement: MapqEvidence::new(candidate.score, None),
-                preserved_competitors: 0,
-                changed_alone_competitors: 0,
-                changed_with_others_competitors: 0,
-            },
+            evidence: MapqEvidence::new(candidate.score, None),
         })
         .collect();
     MappingResult {
         mapq_evidence: Some(MapqEvidence::new(candidate.score, None)),
         component_confidence,
+        state_dependent: vec![false; candidate.segments.len()],
         best: Some(candidate),
         equal_best_distinct_identity: false,
-        state_dependent: Vec::new(),
         search_limited: false,
         _memory: None,
     }
@@ -229,19 +203,19 @@ fn matched_piece_score(
 }
 
 #[test]
-fn gapped_overlap_keeps_both_shared_outer_atoms_even_at_a_primer() {
+fn gapped_overlap_is_certain_at_both_shared_outer_atoms_even_at_a_primer() {
     for (r1, r2, orientation, expected) in [
         (
             b"ACG",
             b"CGT",
             GenomicOrientation::Forward,
-            [Some(0), Some(4)],
+            [Some(0), Some(3)],
         ),
         (
             b"CGT",
             b"ACG",
             GenomicOrientation::Reverse,
-            [Some(4), Some(0)],
+            [Some(3), Some(0)],
         ),
     ] {
         let (_temp, reference, batch) = fixture(b"ACCG", r1, Some(r2));
@@ -264,7 +238,7 @@ fn gapped_overlap_keeps_both_shared_outer_atoms_even_at_a_primer() {
                 )
             })
             .collect();
-        let comparison = ComparisonPolicy::Dna;
+        let comparison = ComparisonPolicy::Meth(MethConversion::C2T);
         let score = matched_piece_score(resolved, &atoms, b"ACG", 1, comparison, orientation);
         let result = complete_result(Placement {
             score,
@@ -294,21 +268,19 @@ fn gapped_overlap_keeps_both_shared_outer_atoms_even_at_a_primer() {
             &mut FinalizerScratch::new(),
         )
         .unwrap()
-        .0
         .into_record();
-        let common = record.all_best.unwrap();
-        assert_eq!(common.endpoint_boundaries, expected);
-        let raw = &common.raw_reference[0];
-        assert!(raw.primer);
-        assert_eq!(raw.raw.raw_offset, 0);
-        assert_eq!(
-            raw.same_physical,
-            SamePhysicalInvariant::Paired(RawObservationKey {
-                role: ReadRole::R2,
-                raw_offset: 2,
-            })
-        );
-        assert!(common.raw_reference[1].reference_coordinate.is_none());
+        // Each mate starts at an outer atom, which the other one ends with.
+        for (role, first, last) in [
+            (ReadRole::R1, expected[0], expected[1]),
+            (ReadRole::R2, expected[1], expected[0]),
+        ] {
+            assert_eq!(record.certain_coordinate(role, 0), first);
+            assert_eq!(record.certain_coordinate(role, 1), None);
+            assert_eq!(record.certain_coordinate(role, 2), last);
+        }
+        for (raw, _) in record.sources[0].columns() {
+            assert_eq!(raw[0].map(|raw| 2 - raw), raw[1]);
+        }
     }
 }
 #[test]
@@ -324,7 +296,7 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
         &atoms,
         b"ACG",
         1,
-        ComparisonPolicy::Dna,
+        ComparisonPolicy::Meth(MethConversion::C2T),
         GenomicOrientation::Forward,
     );
     let candidate = Placement {
@@ -332,7 +304,7 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
         score,
         relation: FragmentRelation::SingleEnd,
         segments: vec![SegmentPlacement {
-            comparison: ComparisonPolicy::Dna,
+            comparison: ComparisonPolicy::Meth(MethConversion::C2T),
             pieces: vec![PiecePlacement {
                 span: Some(CanonicalSpan {
                     contig: reference.contigs()[0].internal_id,
@@ -346,8 +318,7 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
         }],
     };
     let result = complete_result(candidate);
-    let expected_assignment = result.component_confidence[0].assignment.clone();
-    let (captured, _) = finalize_fragment(
+    let captured = finalize_fragment(
         evidence,
         result,
         &reference,
@@ -355,35 +326,20 @@ fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unreso
         &mut FinalizerScratch::new(),
     )
     .unwrap();
+    let evidence = captured.evidence();
+    assert_eq!(evidence.sources.len(), 1);
+    assert_eq!(evidence.sources[0].evidence.aligned_atoms, 3);
     let record = captured.into_record();
-    assert_eq!(record.state, MappingState::Mapped);
-    let rep = record.representative.as_ref().unwrap();
-    assert_eq!(rep.objective_score, score);
-    assert_eq!(rep.segments[0].reference_range, 0..4);
-    assert_eq!(
-        rep.segments[0]
-            .columns
-            .iter()
-            .filter(|(atom, position)| atom.is_none() && position.is_some())
-            .count(),
-        1
-    );
-    let common = record.all_best.as_ref().unwrap();
-    assert_eq!(common.raw_reference[0].reference_coordinate, Some(0));
-    assert_eq!(common.raw_reference[1].reference_coordinate, None);
-    assert_eq!(common.raw_reference[2].reference_coordinate, Some(3));
+    let [source] = &record.sources[..] else {
+        panic!("one source")
+    };
+    assert_eq!(source.reference_range(), 0..4);
+    let deleted = |(raw, _): &&_| *raw == [None; 2];
+    assert_eq!(source.columns().iter().filter(deleted).count(), 1);
     // The two equally optimal deletion positions remain one canonical source
     // assignment; only the internal cytosine correspondence is unresolved.
+    assert_eq!(certain_coordinates(&record), [Some(0), None, Some(3)]);
     assert!(!record.equal_best_distinct_identity);
-    assert_eq!(record.component_confidence.len(), 1);
-    assert_eq!(
-        record.component_confidence[0].assignment.pieces[0].reference_range,
-        0..4
-    );
-    assert_eq!(
-        record.component_confidence[0].assignment,
-        expected_assignment
-    );
 }
 
 #[test]
@@ -406,7 +362,7 @@ fn exact_repeat_becomes_ambiguous_without_detail_changing_identity() {
     let mut proof = Mapper::new(hints, evidence, &reference, policy(), 0, &memory, 0).unwrap();
     let result = proof.map().unwrap();
     assert!(result.equal_best_distinct_identity);
-    let (captured, _) = finalize_fragment(
+    let captured = finalize_fragment(
         evidence,
         result,
         &reference,
@@ -415,10 +371,9 @@ fn exact_repeat_becomes_ambiguous_without_detail_changing_identity() {
     )
     .unwrap();
     let record = captured.into_record();
-    assert_eq!(record.state, MappingState::Mapped);
+    assert_eq!(record.state(), MappingState::Mapped);
     assert!(record.equal_best_distinct_identity);
-    assert!(record.representative.is_some());
-    assert!(record.all_best.is_some());
+    assert_eq!(record.mapq, 0);
 }
 
 #[test]
@@ -455,7 +410,7 @@ fn separated_pe_keeps_observed_pieces_separate() {
         result.component_confidence[0].assignment.pieces[1].reference_range,
         12..20
     );
-    let (captured, _) = finalize_fragment(
+    let captured = finalize_fragment(
         evidence,
         result,
         &reference,
@@ -464,21 +419,13 @@ fn separated_pe_keeps_observed_pieces_separate() {
     )
     .unwrap();
     let record = captured.into_record();
-    let segment = &record.representative.as_ref().unwrap().segments[0];
-    assert_eq!(segment.reference_range, 0..20);
-    assert_eq!(segment.columns.len(), 16);
-    assert_eq!(
-        segment
-            .columns
-            .iter()
-            .map(|column| column.1.unwrap())
-            .collect::<Vec<_>>(),
-        (0..8).chain(12..20).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        record.all_best.as_ref().unwrap().endpoint_boundaries,
-        [Some(0), Some(20)]
-    );
+    let source = &record.sources[0];
+    assert_eq!(source.intervals.len(), 2);
+    let columns = source.columns();
+    let coordinates: Vec<_> = columns.iter().map(|column| column.1.unwrap()).collect();
+    assert_eq!(coordinates, (0..8).chain(12..20).collect::<Vec<_>>());
+    assert_eq!(columns[0].0, [Some(0), None]);
+    assert_eq!(columns[15].0, [None, Some(0)]);
 }
 
 #[test]
@@ -518,7 +465,7 @@ fn meth_chemistry_is_recomputed_from_raw_and_canonical_bases() {
             }],
         };
         let result = complete_result(candidate);
-        let (captured, _) = finalize_fragment(
+        let captured = finalize_fragment(
             evidence,
             result,
             &reference,
@@ -527,12 +474,9 @@ fn meth_chemistry_is_recomputed_from_raw_and_canonical_bases() {
         )
         .unwrap();
         let record = captured.into_record();
-        let common = record.all_best.as_ref().unwrap();
-        assert_eq!(common.raw_reference.len(), 1);
-        assert_eq!(
-            common.raw_reference[0].chemistry,
-            Some(chemistry_comparison(expected))
-        );
+        assert_eq!(record.sources.len(), 1);
+        assert_eq!(record.sources[0].columns().len(), 1);
+        assert_eq!(record.sources[0].chemistry, chemistry_comparison(expected));
     }
 }
 
@@ -573,7 +517,7 @@ fn continuous_pe_preserves_same_physical_raw_relation() {
         }],
     };
     let result = complete_result(candidate);
-    let (captured, _) = finalize_fragment(
+    let captured = finalize_fragment(
         evidence,
         result,
         &reference,
@@ -581,27 +525,8 @@ fn continuous_pe_preserves_same_physical_raw_relation() {
         &mut FinalizerScratch::new(),
     )
     .unwrap();
-    let common = captured.into_record().all_best.unwrap();
-    let r1_key = raw_key(r1);
-    let r2_key = raw_key(r2);
-    assert_eq!(
-        common
-            .raw_reference
-            .iter()
-            .find(|entry| entry.raw == r1_key)
-            .unwrap()
-            .same_physical,
-        SamePhysicalInvariant::Paired(r2_key)
-    );
-    assert_eq!(
-        common
-            .raw_reference
-            .iter()
-            .find(|entry| entry.raw == r2_key)
-            .unwrap()
-            .same_physical,
-        SamePhysicalInvariant::Paired(r1_key)
-    );
+    let record = captured.into_record();
+    assert_eq!(record.sources[0].columns(), [([Some(0); 2], Some(0))]);
 }
 
 #[test]
@@ -662,7 +587,7 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
                 }],
             }],
         };
-        let (captured, _) = finalize_fragment(
+        let captured = finalize_fragment(
             evidence,
             complete_result(candidate),
             &reference,
@@ -678,9 +603,7 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
         };
         assert_eq!(ends.map(|end| end.unclipped_5p), expected);
         assert_eq!(
-            record.representative.as_ref().unwrap().segments[0]
-                .columns
-                .iter()
+            (record.sources[0].columns().iter())
                 .filter(|(_, coordinate)| coordinate.is_some())
                 .count(),
             7
@@ -752,7 +675,7 @@ fn chemistry_is_selected_once_for_all_pieces_in_one_segment() {
         }],
     };
     let result = complete_result(candidate);
-    let (captured, _) = finalize_fragment(
+    let captured = finalize_fragment(
         evidence,
         result,
         &reference,
@@ -760,23 +683,15 @@ fn chemistry_is_selected_once_for_all_pieces_in_one_segment() {
         &mut FinalizerScratch::new(),
     )
     .unwrap();
+    assert_eq!(captured.evidence().fragment.unwrap().best_score, c2t_total);
     let record = captured.into_record();
-    assert_eq!(
-        record.representative.as_ref().unwrap().objective_score,
-        c2t_total
-    );
-    assert!(record
-        .all_best
-        .as_ref()
-        .unwrap()
-        .raw_reference
-        .iter()
-        .all(|raw| raw.chemistry == Some(ChemistryComparison::C2T)));
+    assert_eq!(record.sources.len(), 1);
+    assert_eq!(record.sources[0].chemistry, ChemistryComparison::C2T);
 }
 
 /// Map AATT to AA and TT of AATCTT. The first T can be placed at reference 2
 /// or 4 at the same score.
-fn finalize_ambiguous_junction(comparison: ComparisonPolicy) -> FragmentRecord {
+fn finalize_ambiguous_junction(comparison: ComparisonPolicy) -> CapturedFragmentRecord {
     let (_temp, reference, batch) = fixture(b"AATCTT", b"AATT", None);
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
@@ -847,59 +762,58 @@ fn finalize_ambiguous_junction(comparison: ComparisonPolicy) -> FragmentRecord {
         &mut FinalizerScratch::new(),
     )
     .unwrap()
-    .0
-    .into_record()
 }
 
+/// Of the bases of R1.
 fn certain_coordinates(record: &FragmentRecord) -> Vec<Option<u64>> {
-    let common = record.all_best.as_ref().unwrap();
-    let raw_reference = common.raw_reference.iter();
-    raw_reference.map(|raw| raw.reference_coordinate).collect()
+    (0..record.r1.template_end)
+        .map(|raw| record.certain_coordinate(ReadRole::R1, raw))
+        .collect()
 }
 
 #[test]
 fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
     for conversion in [MethConversion::C2T, MethConversion::G2A] {
-        let record = finalize_ambiguous_junction(ComparisonPolicy::Meth(conversion));
-        // The representative displays 4 but common evidence must not claim it.
-        let representative = record.representative.as_ref().unwrap();
-        assert_eq!(representative.segments[1].columns[0].1, Some(4));
+        let captured = finalize_ambiguous_junction(ComparisonPolicy::Meth(conversion));
+        assert_eq!(
+            captured.evidence().transitions,
+            [SegmentTransitionKind::ObservedSplit]
+        );
+        let record = captured.into_record();
+        // The alignment shows 4 but the base must not count there.
+        assert_eq!(record.sources[1].columns()[0].1, Some(4));
         assert_eq!(
             certain_coordinates(&record),
             [Some(0), Some(1), None, Some(5)]
-        );
-        assert_eq!(
-            record.all_best.as_ref().unwrap().endpoint_boundaries,
-            [Some(0), None]
-        );
-        assert_eq!(
-            representative.transitions,
-            [SegmentTransitionKind::ObservedSplit]
         );
     }
 }
 
 #[test]
-fn dna_mode_skips_the_masks_without_changing_the_alignment_or_the_duplicate_key() {
-    let dna = finalize_ambiguous_junction(ComparisonPolicy::Dna);
+fn dna_mode_skips_certainty_without_changing_the_alignment_or_the_duplicate_key() {
+    let finalize = |comparison| finalize_ambiguous_junction(comparison).into_record();
+    let dna = finalize(ComparisonPolicy::Dna);
+    let meth = finalize(ComparisonPolicy::Meth(MethConversion::C2T));
     assert_eq!(
         certain_coordinates(&dna),
         [Some(0), Some(1), Some(4), Some(5)]
     );
+    let columns = |record: &FragmentRecord| -> Vec<_> {
+        record
+            .sources
+            .iter()
+            .map(|source| source.columns())
+            .collect()
+    };
+    assert_eq!(columns(&dna), columns(&meth));
 
-    // BAM records are projected from the representative alignment.
-    let meth = finalize_ambiguous_junction(ComparisonPolicy::Meth(MethConversion::C2T));
-    let (shown, masked) = (dna.representative.as_ref(), meth.representative.as_ref());
-    assert_eq!(shown.unwrap().segments, masked.unwrap().segments);
-    assert_eq!(shown.unwrap().transitions, masked.unwrap().transitions);
-
-    // Withholding the base, as the masks did, gives the same key.
+    // The certainty of a base has no influence on the key.
     let key = dna.molecule_key(MoleculeGroupingPolicy::Coordinate);
     assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
     let mut withheld = dna.clone();
-    let raw = &mut withheld.all_best.as_mut().unwrap().raw_reference[2];
-    (raw.contig_id, raw.reference_coordinate) = (None, None);
-    (raw.orientation, raw.chemistry) = (None, None);
+    for interval in withheld.sources.iter_mut().flat_map(|s| &mut s.intervals) {
+        interval.op = AlignedOp::Match { certain: false };
+    }
     assert_eq!(
         withheld.molecule_key(MoleculeGroupingPolicy::Coordinate),
         key
@@ -907,8 +821,8 @@ fn dna_mode_skips_the_masks_without_changing_the_alignment_or_the_duplicate_key(
 }
 
 #[test]
-fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
-    let sequence = b"CGATAA";
+fn a_state_dependent_source_keeps_its_certainty_and_withholds_only_cpgs() {
+    let sequence = b"CGATCA";
     let (_temp, reference, batch) = fixture(sequence, sequence, None);
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
@@ -938,89 +852,115 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
             }],
         });
         result.state_dependent = vec![state_dependent];
-        finalize_fragment(
-            evidence,
-            result,
-            &reference,
-            policy(),
-            &mut FinalizerScratch::new(),
-        )
-        .unwrap()
-        .0
-        .into_record()
+        let mut scratch = FinalizerScratch::new();
+        finalize_fragment(evidence, result, &reference, policy(), &mut scratch)
+            .unwrap()
+            .into_record()
     };
-    let before = capture(false);
+    let withheld = |record: &FragmentRecord| -> Vec<u64> {
+        let source = &record.sources[0];
+        (0..6)
+            .filter(|&coordinate| source.withholds(&reference, coordinate).unwrap())
+            .collect()
+    };
+    let (before, after) = (capture(false), capture(true));
+    assert_eq!(before.sources[0].intervals, after.sources[0].intervals);
     assert_eq!(
-        before.all_best.as_ref().unwrap().endpoint_boundaries,
-        [Some(0), None]
+        certain_coordinates(&after),
+        (0..6).map(Some).collect::<Vec<_>>()
     );
-
-    let after = capture(true);
-    let common = after.all_best.as_ref().unwrap();
-    assert_eq!(common.endpoint_boundaries, [None, None]);
-    assert_eq!(common.raw_reference[0].reference_coordinate, None);
-    assert_eq!(common.raw_reference[1].reference_coordinate, Some(1));
-    assert_eq!(before.representative, after.representative);
+    assert!(withheld(&before).is_empty());
+    assert_eq!(withheld(&after), [0]);
     let key = before.molecule_key(MoleculeGroupingPolicy::Coordinate);
     assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
     assert_eq!(after.molecule_key(MoleculeGroupingPolicy::Coordinate), key);
 }
 
 #[test]
-fn representative_retains_match_insertion_and_deletion_geometry() {
-    let first = EvidenceAtom::single(RawObservationId::new(ReadRole::R1, 0));
-    let inserted_a = EvidenceAtom::single(RawObservationId::new(ReadRole::R1, 1));
-    let inserted_b = EvidenceAtom::single(RawObservationId::new(ReadRole::R1, 2));
+fn intervals_keep_the_columns_and_split_where_the_certainty_changes() {
+    let column = |raw: Option<usize>, reference_coordinate, event| FinalizedColumn {
+        atom: raw.map(|raw| {
+            EvidenceAtom::pair(
+                RawObservationId::new(ReadRole::R1, raw),
+                RawObservationId::new(ReadRole::R2, 9 - raw),
+            )
+        }),
+        reference_coordinate,
+        event,
+    };
+    use BaseEvent::{Deletion, Exact, Insertion};
+    let columns = vec![
+        column(Some(2), Some(10), Exact),
+        column(Some(3), Some(11), Exact),
+        column(Some(4), Some(12), Exact),
+        column(Some(5), None, Insertion),
+        column(Some(6), None, Insertion),
+        column(None, Some(13), Deletion),
+        column(Some(7), Some(14), Exact),
+    ];
+    let correspondence = |column: &FinalizedColumn| {
+        let coordinate = column.reference_coordinate.filter(|&c| c != 12);
+        Some((column.atom?, coordinate))
+    };
+    let unplaced: Vec<_> = (0..2)
+        .map(|raw| column(Some(raw), None, Insertion))
+        .collect();
+    let piece = |span, columns: Vec<FinalizedColumn>| DetailedPiece {
+        span,
+        score: 0,
+        common_correspondence: columns.iter().filter_map(correspondence).collect(),
+        columns,
+        optimal_columns: None,
+        chemistry: span.map(|_| ComparisonPolicy::Meth(MethConversion::C2T)),
+    };
+    let span = CanonicalSpan {
+        contig: 1,
+        start: 10,
+        end: 15,
+        orientation: GenomicOrientation::Forward,
+    };
     let detailed = DetailedPlacement {
-        score: 7,
-        relation: FragmentRelation::SingleEnd,
-        query_only_insertions: Vec::new(),
-        segments: vec![vec![DetailedPiece {
-            span: Some(CanonicalSpan {
-                contig: 1,
-                start: 10,
-                end: 12,
-                orientation: GenomicOrientation::Forward,
-            }),
-            score: 7,
-            columns: vec![
-                FinalizedColumn {
-                    atom: Some(first),
-                    reference_coordinate: Some(10),
-                    event: BaseEvent::Exact,
-                },
-                FinalizedColumn {
-                    atom: Some(inserted_a),
-                    reference_coordinate: None,
-                    event: BaseEvent::Insertion,
-                },
-                FinalizedColumn {
-                    atom: Some(inserted_b),
-                    reference_coordinate: None,
-                    event: BaseEvent::Insertion,
-                },
-                FinalizedColumn {
-                    atom: None,
-                    reference_coordinate: Some(11),
-                    event: BaseEvent::Deletion,
-                },
-            ],
-            common_correspondence: vec![(first, Some(10)), (inserted_a, None), (inserted_b, None)],
-            optimal_columns: None,
-            chemistry: Some(ComparisonPolicy::Dna),
-        }]],
+        relation: FragmentRelation::Overlap {
+            r2_start_r1_index: 0,
+        },
+        segments: vec![vec![piece(None, unplaced), piece(Some(span), columns)]],
         transitions: Vec::new(),
     };
+    let sequence = b"ACGTACGTAC";
+    let mate = reverse_complement(sequence);
+    let (_temp, _reference, batch) = fixture(sequence, sequence, Some(&mate));
+    let interpretation = interpretation(&batch);
+    let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
+    let certain = Certainty::new(evidence, &detailed);
 
-    let (representative, aligned_atoms) = build_representative(detailed, &mut []);
-    assert_eq!(aligned_atoms, 1);
+    let interval = |op, length, raw: Option<u32>, reference_start| AlignedInterval {
+        op,
+        length,
+        read_start: [raw, raw.map(|raw| 9 - raw)],
+        reference_start,
+    };
+    let matched = |certain| AlignedOp::Match { certain };
+    let gaps = [
+        interval(AlignedOp::Insertion, 2, Some(5), 13),
+        interval(AlignedOp::Deletion, 1, None, 13),
+    ];
     assert_eq!(
-        representative.segments[0].columns,
-        vec![
-            (Some(raw_atom(first)), Some(10)),
-            (Some(raw_atom(inserted_a)), None),
-            (Some(raw_atom(inserted_b)), None),
-            (None, Some(11)),
+        aligned_intervals(&detailed.segments[0], Some(&certain)),
+        [
+            interval(matched(true), 2, Some(2), 10),
+            interval(matched(false), 1, Some(4), 12),
+            gaps[0],
+            gaps[1],
+            interval(matched(true), 1, Some(7), 14),
+        ]
+    );
+    assert_eq!(
+        aligned_intervals(&detailed.segments[0], None),
+        [
+            interval(matched(true), 3, Some(2), 10),
+            gaps[0],
+            gaps[1],
+            interval(matched(true), 1, Some(7), 14),
         ]
     );
 }
@@ -1191,7 +1131,7 @@ fn finalize_gapped(
             }],
         });
     }
-    let (captured, _) = finalize_fragment(
+    let captured = finalize_fragment(
         evidence,
         complete_result(Placement {
             physical_overlap_length: None,
@@ -1208,33 +1148,11 @@ fn finalize_gapped(
     )
     .unwrap();
     let record = captured.into_record();
-    let columns = record.representative.unwrap().segments[0]
-        .columns
-        .iter()
-        .map(|(atom, coordinate)| {
-            let atom = atom.map(|atom| {
-                let raw = atom.observations().next().unwrap();
-                let raw_offset = (raw.raw_offset as usize).checked_sub(skipped);
-                raw_offset
-                    .filter(|&raw_offset| raw.role == ReadRole::R1 && raw_offset < n)
-                    .map(offset)
-            });
-            (atom, *coordinate)
-        })
-        // Leave out the clipped bases.
-        .filter(|(atom, _)| *atom != Some(None))
-        .map(|(atom, coordinate)| (atom.flatten(), coordinate))
+    let columns = (record.sources[0].columns().into_iter())
+        .map(|(raw, coordinate)| (raw[0].map(|raw| offset(raw as usize - skipped)), coordinate))
         .collect();
-    let common = record.all_best.unwrap().raw_reference;
     let certain = (0..n)
-        .map(|atom| {
-            let key = RawObservationKey {
-                role: ReadRole::R1,
-                raw_offset: (skipped + offset(atom)) as u64,
-            };
-            let i = common.binary_search_by_key(&key, |r| r.raw).unwrap();
-            common[i].reference_coordinate
-        })
+        .map(|atom| record.certain_coordinate(ReadRole::R1, (skipped + offset(atom)) as u64))
         .collect();
     (columns, certain)
 }
@@ -1272,7 +1190,7 @@ fn an_insertion_in_a_homopolymer_is_left_aligned_whichever_base_is_poorer() {
                 &quality,
                 &insertion_at(7, poorer, 1),
                 orientation,
-                ComparisonPolicy::Dna,
+                ComparisonPolicy::Meth(MethConversion::C2T),
                 Clip::None,
             );
             assert_eq!(displayed_atoms(&columns), insertion_at(7, 1, 1));
@@ -1319,7 +1237,7 @@ fn the_end_matches_of_a_piece_stay_when_an_insertion_could_pass_them() {
                 &quality,
                 &insertion_at(5, poorer.clamp(1, 3), 1),
                 orientation,
-                ComparisonPolicy::Dna,
+                ComparisonPolicy::Meth(MethConversion::C2T),
                 Clip::None,
             );
             assert_eq!(displayed_atoms(&columns), insertion_at(5, 1, 1));
@@ -1519,7 +1437,7 @@ fn an_insertion_slides_up_to_a_deletion() {
                     &quality,
                     &optimal,
                     orientation,
-                    ComparisonPolicy::Dna,
+                    ComparisonPolicy::Meth(MethConversion::C2T),
                     Clip::None,
                 );
                 assert_eq!(cigar(&columns), displayed, "{orientation:?} {better}");

@@ -161,7 +161,6 @@ impl Grouping {
     pub(crate) fn prepare(
         self,
         record: &FragmentRecord,
-        derivability: MoleculeKeyDerivability,
         bam: Option<BamProjector<'_>>,
         meth: Option<&mut EvidenceBuilder<'_>>,
     ) -> Result<Prepared, String> {
@@ -171,7 +170,7 @@ impl Grouping {
         }
         if !self.coordinate {
             if let Some(meth) = meth {
-                if record.state == crate::fragment_record::MappingState::Mapped {
+                if record.state() == crate::fragment_record::MappingState::Mapped {
                     let evidence = meth.prepare(record)?;
                     prepared.ungrouped = Some((evidence, record.ordinal));
                 } else {
@@ -181,7 +180,7 @@ impl Grouping {
             }
             return Ok(prepared);
         }
-        let key = match derivability {
+        let key = match record.molecule_key(MoleculeGroupingPolicy::Coordinate) {
             MoleculeKeyDerivability::Complete(key) => key,
             MoleculeKeyDerivability::Unavailable(reason) => {
                 prepared.unavailable_key = Some(reason);

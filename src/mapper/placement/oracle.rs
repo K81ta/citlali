@@ -438,56 +438,23 @@ fn assert_confidence(
         Default::default(),
     );
     assert_eq!(actual.len(), selected_groups.len());
-    for (group_index, group) in selected_groups.iter().enumerate() {
-        let mut preserved = 0;
-        let mut alone = 0;
-        let mut with_others = 0;
-        let mut tied = 1;
+    for (group, summary) in selected_groups.iter().zip(&actual) {
         let mut scores = Vec::new();
         for witness in retained.iter().skip(1) {
             let other_relation = mapper.profiles.relation(witness.relation);
-            let preserved_groups: Vec<_> = selected_groups
-                .iter()
-                .map(|target| {
-                    preserves_source(
-                        mapper,
-                        selected,
-                        relation,
-                        target.clone(),
-                        witness,
-                        &other_relation,
-                    )
-                })
-                .collect();
-            if preserved_groups[group_index] {
-                preserved += 1;
-                continue;
+            let group = group.clone();
+            if !preserves_source(mapper, selected, relation, group, witness, &other_relation) {
+                scores.push(witness.score);
             }
-            let changed_groups = preserved_groups.iter().filter(|&&keep| !keep).count();
-            if changed_groups == 1
-                && groups(witness, &other_relation).len() == selected_groups.len()
-            {
-                alone += 1;
-            } else {
-                with_others += 1;
-            }
-            scores.push(witness.score);
-            tied += u64::from(witness.score == selected.score);
         }
-        let summary = &actual[group_index].evidence;
-        assert_eq!(summary.preserved_competitors, preserved, "source {group:?}");
-        assert_eq!(summary.changed_alone_competitors, alone, "source {group:?}");
+        let evidence = &summary.evidence;
+        assert_eq!(evidence.best_score, selected.score);
         assert_eq!(
-            summary.changed_with_others_competitors, with_others,
+            evidence.best_competitor_score,
+            scores.iter().copied().max(),
             "source {group:?}"
         );
-        assert_eq!(summary.placement.best_score, selected.score);
-        assert_eq!(
-            summary.placement.best_competitor_score,
-            scores.iter().copied().max()
-        );
-        assert_eq!(summary.placement.observed_competitors, scores.len() as u64);
-        assert_eq!(summary.placement.equal_best_candidates, tied);
+        assert_eq!(evidence.observed_competitors, scores.len() as u64);
     }
 }
 

@@ -80,7 +80,7 @@ impl Mapper<'_> {
 
     pub(super) fn trace_components(
         &self,
-        confidence: &[crate::fragment_record::ComponentConfidence],
+        confidence: &[crate::mapper::mapq::ComponentConfidence],
         selected: &Ranked,
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
@@ -100,7 +100,7 @@ impl Mapper<'_> {
                     unmarked |= !a.sampling.marked();
                 }
                 ComponentTrace {
-                    unresolved_competitor: c.evidence.placement.unresolved_competitor,
+                    unresolved_competitor: c.evidence.unresolved_competitor,
                     marked_anchor_reasons: marked.reasons(),
                     unmarked_anchor_support: unmarked,
                     // Evaluate independently even if an anchor already set the cap.

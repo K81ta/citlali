@@ -12,11 +12,11 @@ mod parallel_export;
 mod prepared_run;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION, FORMAT_VERSION,
+    ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION, FORMAT_VERSION,
 };
 use crate::fragment_record::{
-    AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
-    ReadGroupOverrides, RunSemanticCatalog,
+    AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, ReadGroupOverrides,
+    RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{
@@ -110,25 +110,20 @@ impl Preparer<'_> {
     fn prepare(
         &self,
         record: &FragmentRecord,
-        derivability: MoleculeKeyDerivability,
         meth: Option<&mut EvidenceBuilder<'_>>,
     ) -> Result<PreparedRecord, String> {
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::record(record);
         Ok(PreparedRecord {
             fragment_length: record
                 .physical
                 .fragment_length
-                .filter(|_| record.state == crate::fragment_record::MappingState::Mapped),
+                .filter(|_| record.state() == crate::fragment_record::MappingState::Mapped),
             contig: contigs::contig_of(record),
             strand: if self.count_strands {
                 strands::BisulfiteStrand::vote(record)
             } else {
                 None
             },
-            rows: self
-                .grouping
-                .prepare(record, derivability, self.bam, meth)?,
+            rows: self.grouping.prepare(record, self.bam, meth)?,
         })
     }
 }
@@ -146,14 +141,10 @@ impl<'a> DownstreamConsumers<'a> {
         }
     }
 
-    fn push(
-        &mut self,
-        record: &FragmentRecord,
-        derivability: MoleculeKeyDerivability,
-    ) -> Result<(), String> {
+    fn push(&mut self, record: &FragmentRecord) -> Result<(), String> {
         let preparer = self.preparer();
         let meth = self.meth.as_mut().map(|meth| meth.builder());
-        let prepared = preparer.prepare(record, derivability, meth)?;
+        let prepared = preparer.prepare(record, meth)?;
         self.push_prepared(prepared)
     }
 
@@ -466,15 +457,7 @@ fn finalize(
 }
 
 impl MappingReport {
-    fn from_artifact(catalog: &RunSemanticCatalog, summary: ArtifactSummary) -> Self {
-        Self::new(catalog, summary.mapping, Some(summary.artifact_integrity))
-    }
-
-    fn new(
-        catalog: &RunSemanticCatalog,
-        summary: MappingSummary,
-        integrity: Option<[u8; 32]>,
-    ) -> Self {
+    fn new(catalog: &RunSemanticCatalog, summary: MappingSummary) -> Self {
         let source = catalog.library();
         let single_end = !source.paired;
         Self {
@@ -487,7 +470,6 @@ impl MappingReport {
                 AnalysisMode::MethPbat => Some("pbat"),
             },
             reference_identity: catalog.reference_identity().to_owned(),
-            artifact_integrity: integrity.map(|digest| hex_lower(&digest)),
             fragments: summary.fragments,
             mapped: summary.states[0],
             unmapped: summary.states[1],
@@ -551,9 +533,9 @@ fn run(
         let summary = writer.complete()?;
         // The trailer and file sync succeeded; later failures may retain it.
         *archive_complete = true;
-        MappingReport::from_artifact(catalog, summary)
+        MappingReport::new(catalog, summary)
     } else {
-        MappingReport::new(catalog, run.tally, None)
+        MappingReport::new(catalog, run.tally)
     };
     // The mapping job owned the search indexes and joined its workers.
     memory.grow_to(config.memory_bytes);
@@ -628,23 +610,16 @@ fn export_staged(
         &memory,
         spill_tracker,
     )?;
-    let policy = config.outputs.grouping(catalog.library().molecule_grouping);
-    parallel_export::blocks(
-        &mut reader,
-        &mut downstream,
-        policy,
-        &memory,
-        config.output_threads,
-    )?;
+    parallel_export::blocks(&mut reader, &mut downstream, &memory, config.output_threads)?;
     // With one thread all records, otherwise only the trailer.
-    while let Some((record, key)) = reader.next_record_with_molecule_key(policy)? {
-        downstream.push(&record, key)?;
+    while let Some(record) = reader.next_record()? {
+        downstream.push(&record)?;
     }
     let summary = reader.into_summary().expect("verified end of artifact");
     finalize(
         None,
         Some(artifact.to_owned()),
-        MappingReport::from_artifact(&catalog, summary),
+        MappingReport::new(&catalog, summary),
         downstream,
         &memory,
         spill_tracker,

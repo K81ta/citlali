@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::fragment_record::{
-    ChemistryComparison, End3p, FragmentEndIntervals, FragmentRecord, FragmentRelation,
-    GenomicOrientation, MappingState, PhysicalResolution, RawObservationKey, SamePhysicalInvariant,
+    AlignedInterval, AlignedSource, ChemistryComparison, End3p, FragmentEndIntervals,
+    FragmentRecord, GenomicOrientation, MappingState, PhysicalResolution, RawObservationKey,
 };
 use crate::input::ReadRole;
 use crate::methylation::aggregation::observation_can_call;
@@ -259,20 +259,29 @@ fn bin(
     &mut v[bp - 1]
 }
 
-/// The raw intervals of each mate in the selected pieces. Both ends of a piece
-/// are matches, so each interval holds an aligned base of its mate. Insertions
-/// inside a piece belong to it. Bases outside every piece are soft-clipped.
+/// The raw bases of each mate in the aligned intervals. Insertions belong to
+/// them. Bases outside every interval are soft-clipped.
 fn assigned_intervals(record: &FragmentRecord) -> [Vec<Range<u64>>; 2] {
-    let mut intervals = [Vec::new(), Vec::new()];
-    for raw in record
-        .component_confidence
-        .iter()
-        .flat_map(|component| &component.assignment.pieces)
-        .flat_map(|piece| &piece.raw_intervals)
-    {
-        intervals[raw.role.index()].push(raw.interval.start..raw.interval.end);
-    }
-    intervals
+    ReadRole::ALL.map(|role| {
+        let ranges = record.sources.iter().flat_map(|s| s.read_ranges(role));
+        ranges.map(|(_, raw)| raw).collect()
+    })
+}
+
+/// The runs of certain bases of a mate, in read order.
+fn certain_runs(
+    record: &FragmentRecord,
+    role: ReadRole,
+) -> Vec<(&AlignedSource, AlignedInterval, Range<u64>)> {
+    let mut runs: Vec<_> = (record.sources.iter())
+        .flat_map(|source| {
+            (source.read_ranges(role))
+                .filter(|(interval, _)| interval.is_certain())
+                .map(move |(interval, raw)| (source, *interval, raw))
+        })
+        .collect();
+    runs.sort_unstable_by_key(|(_, _, raw)| raw.start);
+    runs
 }
 
 #[derive(Default)]
@@ -328,7 +337,7 @@ impl PlacementDiagnostics {
         record: &FragmentRecord,
         reference: &CanonicalReference,
     ) -> Result<(), String> {
-        let mapped = record.state == MappingState::Mapped;
+        let mapped = record.state() == MappingState::Mapped;
         self.counts.pairs += 1;
         self.counts.mapped += u64::from(mapped);
         self.counts.unmapped += u64::from(!mapped);
@@ -362,23 +371,20 @@ impl PlacementDiagnostics {
             let snapshot = PairSnapshot {
                 ordinal: record.ordinal,
                 mapped,
-                split: record
-                    .representative
-                    .as_ref()
-                    .is_some_and(|p| p.segments.len() > 1),
+                split: record.sources.len() > 1,
                 template_end,
                 anchors: Vec::new(),
             };
             (writer, snapshot)
         });
-        if let Some(placed) = &record.representative {
+        if mapped {
             let lengths = &mut self.counts.lengths;
-            match (record.physical.fragment_length, placed.relation) {
+            match (record.physical.fragment_length, &record.r2) {
                 (Some(bp), _) => *lengths.known.entry(bp).or_default() += 1,
-                (None, FragmentRelation::Separated) => lengths.separated += 1,
-                _ => lengths.unresolved += 1,
+                (None, Some(_)) => lengths.separated += 1,
+                (None, None) => lengths.unresolved += 1,
             }
-            let contigs: BTreeSet<_> = placed.segments.iter().map(|s| s.contig_id).collect();
+            let contigs: BTreeSet<_> = record.sources.iter().map(|s| s.contig_id).collect();
             for id in contigs {
                 let contig = reference
                     .contig_by_internal_id(id)
@@ -427,80 +433,80 @@ impl PlacementDiagnostics {
             }
         }
 
-        if let Some(common) = &record.all_best {
-            let confidence = record.correspondence_confidence();
-            for item in &common.raw_reference {
-                let (Some(id), Some(coord), Some(orientation)) =
-                    (item.contig_id, item.reference_coordinate, item.orientation)
-                else {
-                    continue;
-                };
-                if item.technical
-                    || item.primer
-                    || confidence.acceptance(item).is_none()
-                    || !mask.retains(item.raw.role, item.raw.raw_offset)
-                {
-                    continue;
-                }
-                let physical_known = item.same_physical != SamePhysicalInvariant::Unresolved;
-                if let Some((_, snapshot)) = &mut journal {
-                    Anchor::append(&mut snapshot.anchors, item.raw, id, coord, orientation);
-                }
-                let Some(raw) = record.raw_observation(item.raw) else {
-                    continue;
-                };
-                let conv = match item.chemistry {
-                    Some(ChemistryComparison::C2T) => Conversion::C2T,
-                    Some(ChemistryComparison::G2A) => Conversion::G2A,
-                    _ => continue,
-                };
-                let Some(base) = reference_strand_base(&raw, orientation) else {
-                    continue;
+        for role in ReadRole::ALL {
+            for (source, interval, run) in certain_runs(record, role) {
+                let orientation = source.orientation;
+                let conv = match source.chemistry {
+                    ChemistryComparison::C2T => Some(Conversion::C2T),
+                    ChemistryComparison::G2A => Some(Conversion::G2A),
+                    ChemistryComparison::Dna => None,
                 };
                 let ctg = reference
-                    .contig_by_internal_id(id)
+                    .contig_by_internal_id(source.contig_id)
                     .map_err(|e| e.to_string())?;
-                let expected = reference
-                    .base_at(ctg.base_offset + coord)
-                    .map_err(|e| e.to_string())?
-                    .to_ascii_uppercase();
-                if !matches!(base, b'A' | b'C' | b'G' | b'T')
-                    || !matches!(expected, b'A' | b'C' | b'G' | b'T')
-                {
-                    continue;
-                }
-                let (unconverted, converted_base) = conv.bases();
-                let convertible = expected == unconverted;
-                let converted = convertible && base == converted_base;
-                let mismatch = expected != base && !converted;
-                let context = if !mismatch
-                    && physical_known
-                    && convertible
-                    && observation_can_call(raw.quality - 33)
-                {
-                    match reference_context(reference, ctg, coord, conv)
-                        .map_err(|e| e.to_string())?
+                for raw_offset in run.clone() {
+                    let coord = if orientation.reverses(role) {
+                        interval.reference_start + (run.end - 1 - raw_offset)
+                    } else {
+                        interval.reference_start + (raw_offset - run.start)
+                    };
+                    if !source.accepts(coord)
+                        || !mask.retains(role, raw_offset)
+                        || source
+                            .withholds(reference, coord)
+                            .map_err(|e| e.to_string())?
                     {
-                        Some(CytosineContext::Cg) => Some(0),
-                        Some(CytosineContext::Chg) => Some(1),
-                        Some(CytosineContext::Chh) => Some(2),
-                        _ => None,
+                        continue;
                     }
-                } else {
-                    None
-                };
-                let role = raw.role;
-                let i = role.index();
-                let offset = raw.raw_offset;
-                for (end_id, bp) in [(0, offset + 1)]
-                    .into_iter()
-                    .chain(three_prime[i].map(|k| (k, template_end[i] as usize - offset)))
-                {
-                    let point = bin(&mut self.bins[i], role, end_id, bp);
-                    point.compared += 1;
-                    point.mismatches += u64::from(mismatch);
-                    if let Some(context) = context {
-                        point.methylation[context][usize::from(converted)] += 1;
+                    let key = RawObservationKey { role, raw_offset };
+                    if let Some((_, snapshot)) = &mut journal {
+                        let anchors = &mut snapshot.anchors;
+                        Anchor::append(anchors, key, source.contig_id, coord, orientation);
+                    }
+                    let (Some(raw), Some(conv)) = (record.raw_observation(key), conv) else {
+                        continue;
+                    };
+                    let Some(base) = reference_strand_base(&raw, orientation) else {
+                        continue;
+                    };
+                    let expected = reference
+                        .base_at(ctg.base_offset + coord)
+                        .map_err(|e| e.to_string())?
+                        .to_ascii_uppercase();
+                    if !matches!(base, b'A' | b'C' | b'G' | b'T')
+                        || !matches!(expected, b'A' | b'C' | b'G' | b'T')
+                    {
+                        continue;
+                    }
+                    let (unconverted, converted_base) = conv.bases();
+                    let convertible = expected == unconverted;
+                    let converted = convertible && base == converted_base;
+                    let mismatch = expected != base && !converted;
+                    let context =
+                        if !mismatch && convertible && observation_can_call(raw.quality - 33) {
+                            match reference_context(reference, ctg, coord, conv)
+                                .map_err(|e| e.to_string())?
+                            {
+                                Some(CytosineContext::Cg) => Some(0),
+                                Some(CytosineContext::Chg) => Some(1),
+                                Some(CytosineContext::Chh) => Some(2),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                    let i = role.index();
+                    let offset = raw.raw_offset;
+                    for (end_id, bp) in [(0, offset + 1)]
+                        .into_iter()
+                        .chain(three_prime[i].map(|k| (k, template_end[i] as usize - offset)))
+                    {
+                        let point = bin(&mut self.bins[i], role, end_id, bp);
+                        point.compared += 1;
+                        point.mismatches += u64::from(mismatch);
+                        if let Some(context) = context {
+                            point.methylation[context][usize::from(converted)] += 1;
+                        }
                     }
                 }
             }
@@ -544,10 +550,7 @@ impl PlacementDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment_record::{
-        ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence, ComponentMapqEvidence,
-        ComponentRawInterval, MapqEvidence, RawInterval, RawTemplateRead,
-    };
+    use crate::fragment_record::{AlignedOp, RawTemplateRead};
 
     fn anchor(start: u64, end: u64, coordinate: u64) -> Anchor {
         Anchor {
@@ -560,11 +563,11 @@ mod tests {
         }
     }
 
-    /// The raw intervals of one piece.
+    /// The raw bases of one aligned interval.
     type Raw<'a> = &'a [(ReadRole, Range<u64>)];
 
     /// Raw offsets eligible for clipping and actually clipped, in two
-    /// 12-base mates with the specified assignment pieces.
+    /// 12-base mates with the specified intervals of each source.
     fn clipping(
         sources: &[&[Raw<'_>]],
         ends: FragmentEndIntervals,
@@ -572,45 +575,44 @@ mod tests {
         let read = || RawTemplateRead {
             sequence: vec![b'A'; 12],
             quality: vec![b'I'; 12],
-            template_intervals: vec![RawInterval { start: 0, end: 12 }],
+            template_end: 12,
         };
-        let piece = |raw: &Raw<'_>| ComponentAssignmentPiece {
-            reference_range: 0..1,
-            shared_reference_range: None,
-            raw_intervals: raw
-                .iter()
-                .map(|&(role, Range { start, end })| ComponentRawInterval {
-                    role,
-                    interval: RawInterval { start, end },
-                })
-                .collect(),
+        let interval = |raw: &Raw<'_>| {
+            let mut read_start = [None; 2];
+            for (role, range) in *raw {
+                read_start[role.index()] = Some(match role {
+                    ReadRole::R1 => range.start,
+                    ReadRole::R2 => range.end - 1,
+                } as u32);
+            }
+            AlignedInterval {
+                op: AlignedOp::Match { certain: false },
+                length: (raw[0].1.end - raw[0].1.start) as u32,
+                read_start,
+                reference_start: 0,
+            }
         };
-        let component = |pieces: &&[Raw<'_>]| ComponentConfidence {
-            assignment: ComponentAssignment {
-                chemistry: ChemistryComparison::Dna,
-                pieces: pieces.iter().map(piece).collect(),
-            },
-            evidence: ComponentMapqEvidence {
-                placement: MapqEvidence::new(1, None),
-                preserved_competitors: 0,
-                changed_alone_competitors: 0,
-                changed_with_others_competitors: 0,
-            },
+        let source = |intervals: &&[Raw<'_>]| AlignedSource {
+            contig_id: 0,
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::Dna,
+            mapq: 0,
+            tied: false,
+            state_dependent: false,
+            has_shared_coordinates: false,
+            acceptance: None,
+            intervals: intervals.iter().map(interval).collect(),
         };
         let record = FragmentRecord {
             ordinal: 0,
             qname: b"r".to_vec(),
             r1: read(),
             r2: Some(read()),
-            annotations: Vec::new(),
             physical: Default::default(),
-            state: MappingState::Mapped,
             equal_best_distinct_identity: false,
             search_limited: false,
-            representative: None,
-            all_best: None,
-            mapq_evidence: None,
-            component_confidence: sources.iter().map(component).collect(),
+            mapq: 0,
+            sources: sources.iter().map(source).collect(),
         };
         let temp = tempfile::tempdir().unwrap();
         let fasta = temp.path().join("reference.fa");
@@ -646,7 +648,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            clipping(&[&[&[(R1, 1..8), (R2, 2..11)]]], ends),
+            clipping(&[&[&[(R1, 1..8)], &[(R2, 2..11)]]], ends),
             [((2..10).collect(), vec![8, 9]), ((1..9).collect(), vec![1])],
         );
     }
@@ -671,15 +673,15 @@ mod tests {
     }
 
     #[test]
-    fn clipped_cycles_lie_outside_every_piece_but_insertions_do_not() {
+    fn clipped_cycles_lie_outside_every_interval() {
         use ReadRole::{R1, R2};
         // A 20-base fragment split into 2S6M and 1S1M3I5M2S. R1 ends inside
         // the insertion, so bases 10 and 11 are inserted but not clipped.
         assert_eq!(
-            clipped(&[&[&[(R1, 2..8)]], &[&[(R1, 9..12), (R2, 2..11)]]]),
+            clipped(&[&[&[(R1, 2..8)]], &[&[(R1, 9..12)], &[(R2, 2..11)]]]),
             [vec![0, 1, 8], vec![0, 1, 11]]
         );
-        // One source with a piece for each mate.
+        // One source with an interval for each mate.
         assert_eq!(
             clipped(&[&[&[(R1, 1..12)], &[(R2, 3..12)]]]),
             [vec![0], vec![0, 1, 2]]

@@ -1,16 +1,17 @@
 //! Reject coordinate claims in unsupported terminal extensions.
 
 use crate::fragment::FragmentEvidenceView;
-use crate::fragment_record::{AllBestInvariant, BaseEvent, GenomicOrientation};
+use crate::fragment_record::GenomicOrientation;
 use crate::input::ReadRole;
 use crate::mapper::align::RawBaseObservation;
 use crate::mapper::alignment_semantics::prepare_reference_base;
 use crate::mapper::evidence::EvidenceAtom;
+use crate::mapper::model::BaseEvent;
 use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
 
-use super::{atom_likelihoods, common::invalidate_atom, DetailedPlacement, FinalizedColumn};
+use super::{atom_likelihoods, common::Certainty, DetailedPlacement, FinalizedColumn};
 
 /// A disruptive edit can leave a short compatible island at a mate's 3′ end.
 /// A short island beyond conflicting evidence cannot certify its source
@@ -22,7 +23,7 @@ pub(super) fn mask_unanchored_tails(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     observations: &mut Vec<RawBaseObservation>,
-    common: &mut AllBestInvariant,
+    certain: &mut Certainty,
 ) -> crate::reference::Result<()> {
     let mapped_pieces = || {
         placement
@@ -110,8 +111,11 @@ pub(super) fn mask_unanchored_tails(
             }
             if suspect && !supported {
                 #[cfg(feature = "diagnostics")]
-                crate::diagnostics::masked(crate::diagnostics::Mask::UnanchoredTail, common, atom);
-                invalidate_atom(common, atom);
+                crate::diagnostics::masked(
+                    crate::diagnostics::Mask::UnanchoredTail,
+                    certain.contains(atom),
+                );
+                certain.withdraw(atom);
             }
         }
     }

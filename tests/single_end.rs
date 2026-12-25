@@ -258,7 +258,7 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
         );
         let physical = &summary["mapping_summary"]["counts"]["physical"];
         assert_eq!(physical["adapter_resolved"], 2);
-        assert_eq!(physical["paired_fragments"], 0);
+        assert_eq!(physical["unresolved_pairs"], 0);
         let html = fs::read_to_string(dir.join("citlali.html")).unwrap();
         assert!(html.contains("<dt>Reads</dt>") && !html.contains("<h3>R2,"));
         assert_eq!(

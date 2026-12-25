@@ -86,13 +86,12 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
                 .push(record, &mut chunk.credit, fixed + chunk.rows_bytes)
                 .map_err(|e| RuntimeError::Sink(e.to_string()))?;
         }
-        let key = chunk
-            .tally
-            .push(record, self.catalog)
-            .map_err(|e| RuntimeError::Sink(e.to_string()))?;
+        chunk.tally.push(record);
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::record(&captured);
         let prepared = self
             .preparer
-            .prepare(record, key, chunk.meth.as_mut())
+            .prepare(record, chunk.meth.as_mut())
             .map_err(RuntimeError::Sink)?;
         chunk.rows_bytes = chunk.rows_bytes.saturating_add(prepared.rows.heap_bytes());
         let required = fixed
@@ -130,14 +129,13 @@ impl RunOutput<'_> {
 impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
     fn one(&mut self, captured: CapturedFragmentRecord) -> Result<(), String> {
         let record = captured.as_record();
-        let key = match &mut self.archive {
+        match &mut self.archive {
             Some(writer) => writer.push_captured(&captured)?,
-            None => self
-                .tally
-                .push(record, self.catalog)
-                .map_err(|e| e.to_string())?,
-        };
-        self.downstream.push(record, key)
+            None => self.tally.push(record),
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::record(&captured);
+        self.downstream.push(record)
     }
 
     fn chunk(&mut self, chunk: Box<PreparedChunk<'a>>) -> Result<(), String> {
@@ -152,7 +150,7 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
         } = *chunk;
         match &mut self.archive {
             Some(writer) => writer.push_chunk(first, &frames, tally)?,
-            None => self.tally.append(tally).map_err(|e| e.to_string())?,
+            None => self.tally.append(tally),
         }
         self.downstream.push_batch(records, meth)
     }

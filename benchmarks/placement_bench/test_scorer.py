@@ -108,13 +108,19 @@ class Bench(unittest.TestCase):
                        seed_limit_reached=False, masked_atoms={})
         fragment = dict(name='r', mapping=mapping,
                         report=dict(physical_resolution='direct_overlap', fragment_length=120, mapped=True,
-                                    search_limited=True, equal_best_distinct_identity=True, mapq_evidence=None,
+                                    search_limited=True, equal_best_distinct_identity=True,
+                                    mapq_evidence=dict(best_competitor_score=None, physical_atoms=120),
                                     segments=[dict(mapq=60), dict(mapq=0)]),
                         quantification=dict(route=None, acceptance=None))
         stages = score.score_stages({'r': truth}, [fragment])
         for section in ('mapq', 'mapq_limited'):
             self.assertEqual({k: v for k, v in stages[section].items() if v[0]},
                              {'MAPQ 0': [1, 2], 'MAPQ 60': [1, 2]})
+        self.assertEqual(stages['reporting']['competitor_absent'], [1, 1])
+        # A field that the trace lost must not read as zero.
+        del fragment['report']['mapq_evidence']['physical_atoms']
+        with self.assertRaises(KeyError):
+            score.score_stages({'r': truth}, [fragment])
 
     @staticmethod
     def alignments(truth, records):

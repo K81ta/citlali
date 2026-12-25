@@ -11,7 +11,7 @@ Every run and export writes both reports:
 | `citlali.html` | Report for the browser, in one file |
 | `citlali.json` | [The same results and more](../reference/reports.md) for programs |
 
-`run` also saves `mapping.citlali-fragments`, the mapping result that `export` reads. Budget disk space for it separately from the BAM, coverage files and temporary sort files. As a sizing example, at 300 bytes per read pair, 30× nominal sequencing depth of a 3.1 Gb genome with 2×150 bp reads would produce about 93 GB of saved fragments. Actual size depends on read length, quality and compression. Use `--no-fragments` if you will not need to re-export.
+`run` also saves `mapping.citlali-fragments`, the mapping result that `export` reads. Budget disk space for it separately from the BAM, coverage files and temporary sort files. As a sizing example, at 180 bytes per read pair, 30× nominal sequencing depth of a 3.1 Gb genome with 2×150 bp reads would produce about 56 GB of saved fragments. Actual size depends on read length, quality and compression. Use `--no-fragments` if you will not need to re-export.
 
 Select the other outputs with `-e` / `--emit`, separated by commas. A selection replaces the default.
 

@@ -1,7 +1,11 @@
 //! Assignment and coordinate support among the retained fragment placements.
 use super::*;
 use crate::mapper::discovery::SeedAnchor;
-use crate::mapper::mapq::{margin_phred, sufficient};
+use crate::mapper::finalizer::chemistry_comparison;
+use crate::mapper::mapq::{
+    margin_phred, sufficient, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
+    MapqEvidence,
+};
 
 /// Discovery projects R1 from the left and R2 from the right. Anchors that
 /// extend into a discarded terminal suffix cannot support the source.
@@ -44,12 +48,7 @@ impl Mapper<'_> {
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
         search_limited: bool,
-    ) -> Vec<crate::fragment_record::ComponentConfidence> {
-        use crate::fragment_record::{
-            ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
-            ComponentMapqEvidence, ComponentRawInterval, RawInterval,
-        };
-        use crate::mapper::mapq::MapqEvidence;
+    ) -> Vec<ComponentConfidence> {
         let selected = &candidates[0];
         let (anchors, discovery_length) = self.confidence_anchors(relation);
         let mut confidence = Vec::with_capacity(groups.len());
@@ -59,22 +58,13 @@ impl Mapper<'_> {
             let mut physical_atoms = 0;
             let mut seed_supported_atoms = 0;
             for component in &selected.components[group.clone()] {
-                let mut raw_intervals = Vec::with_capacity(2);
-                for role in ReadRole::ALL {
-                    if let Some(raw) = self.profiles.evidence.observation_interval(
+                let raw_intervals = ReadRole::ALL.map(|role| {
+                    (self.profiles.evidence).observation_interval(
                         role,
                         component.first..component.end,
                         relation.length,
-                    ) {
-                        raw_intervals.push(ComponentRawInterval {
-                            role,
-                            interval: RawInterval {
-                                start: raw.start as u64,
-                                end: raw.end as u64,
-                            },
-                        });
-                    }
-                }
+                    )
+                });
                 physical_atoms += (component.end - component.first) as u64;
                 seed_supported_atoms += (component.first..component.end)
                     .filter(|&q| self.profiles.seed_supported(&self.windows, relation, q))
@@ -85,35 +75,20 @@ impl Mapper<'_> {
                     raw_intervals,
                 });
             }
-            let mut summary = ComponentMapqEvidence {
-                placement: MapqEvidence::new(selected.score, None),
-                preserved_competitors: 0,
-                changed_alone_competitors: 0,
-                changed_with_others_competitors: 0,
-            };
-            summary.placement.physical_atoms = physical_atoms;
-            summary.placement.seed_supported_atoms = seed_supported_atoms;
-            summary.placement.genomic_sources = 1;
+            let mut evidence = MapqEvidence::new(selected.score, None);
+            evidence.physical_atoms = physical_atoms;
+            evidence.seed_supported_atoms = seed_supported_atoms;
             let source = &selected.components[group.clone()];
-            summary.placement.unresolved_competitor = anchors.iter().any(|a| {
+            evidence.unresolved_competitor = anchors.iter().any(|a| {
                 a.sampling.marked()
                     && supports_source(a, (discovery_length, relation.length), source)
-            }) || self
-                .periodic_competitor(relation, source);
+            }) || self.periodic_competitor(relation, source);
             confidence.push(ComponentConfidence {
                 assignment: ComponentAssignment {
-                    chemistry: match first.comparison {
-                        ComparisonPolicy::Dna => crate::fragment_record::ChemistryComparison::Dna,
-                        ComparisonPolicy::Meth(crate::mapper::align::MethConversion::C2T) => {
-                            crate::fragment_record::ChemistryComparison::C2T
-                        }
-                        ComparisonPolicy::Meth(crate::mapper::align::MethConversion::G2A) => {
-                            crate::fragment_record::ChemistryComparison::G2A
-                        }
-                    },
+                    chemistry: chemistry_comparison(first.comparison),
                     pieces,
                 },
-                evidence: summary,
+                evidence,
             });
         }
         let ungapped = if candidates.len() > 1 {
@@ -122,37 +97,13 @@ impl Mapper<'_> {
             Vec::new()
         };
         for competitor in candidates.iter().skip(1) {
-            let competing_relation = self.profiles.relation(competitor.relation);
-            let competing_groups = self.source_groups(&competitor.components, &competing_relation);
-            let retained = groups
-                .iter()
-                .map(|group| {
-                    let source = &selected.components[group.clone()];
-                    self.keeps_locus(relation, source, &ungapped[group.clone()], competitor)
-                })
-                .collect::<Vec<_>>();
-            let changed = retained.iter().filter(|&&preserved| !preserved).count();
-            for (component, preserved) in confidence.iter_mut().zip(retained) {
-                let summary = &mut component.evidence;
-                if preserved {
-                    summary.preserved_competitors += 1;
+            for (group, component) in groups.iter().zip(&mut confidence) {
+                let source = &selected.components[group.clone()];
+                if self.keeps_locus(relation, source, &ungapped[group.clone()], competitor) {
                     continue;
                 }
-                if changed == 1 && competing_groups.len() == groups.len() {
-                    summary.changed_alone_competitors += 1;
-                } else {
-                    summary.changed_with_others_competitors += 1;
-                }
-                summary.placement.best_competitor_score = Some(
-                    summary
-                        .placement
-                        .best_competitor_score
-                        .map_or(competitor.score, |score| score.max(competitor.score)),
-                );
-                summary.placement.observed_competitors += 1;
-                if competitor.score == selected.score {
-                    summary.placement.equal_best_candidates += 1;
-                }
+                component.evidence.bound_competitor(competitor.score);
+                component.evidence.observed_competitors += 1;
             }
         }
         // A base counts only where every close competitor places it at the same

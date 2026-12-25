@@ -3,7 +3,7 @@
 //! Final detailed alignment is owned by the ExactMapper Finalizer and compares
 //! raw observations with canonical bases under the selected chemistry policy.
 
-pub use crate::fragment_record::BaseEvent;
+pub use crate::mapper::model::BaseEvent;
 
 pub(crate) const UNREACHABLE: i64 = i64::MIN / 4;
 

@@ -11,7 +11,6 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `citlali_version` | CITLALI software version that mapped the fragments |
 | `methylation_directionality` | Original WGBS library setting (`directional`, `non-directional`, or `pbat`), or null for DNA |
 | `reference_identity` | Canonical reference identity |
-| `artifact_integrity` | Completed artifact digest, or null for a run with `--no-fragments` |
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
 | `counts` | Physical, search, component, and identity counts |
@@ -32,16 +31,12 @@ Physical counts describe the original observations and inferred geometry of each
 
 | Field | Meaning |
 | --- | --- |
-| `paired_fragments` | Fragments with R1 and R2 |
 | `direct_overlap_resolved` | R1/R2 physical length resolved directly from raw overlap |
 | `adapter_resolved` | Fragments with an adapter-supported boundary, including single-end reads with an adapter-determined length. A pair with one mate entirely adapter can have a boundary for that mate without a shared length. |
 | `reference_resolved` | Length established with reference-supported placement, after reference-free interpretation |
 | `unresolved_pairs` | Pairs with no resolved fragment length or adapter-supported mate boundary |
 | `short_insert` | Physical fragment shorter than both original read lengths |
 | `technical_observations` | Read bases past the end of the fragment, such as adapter |
-| `same_physical_observations` | R1/R2 pairs sampling the same physical nucleotide under a resolved fragment length |
-
-`counts.reads_by_role` reports raw read counts for `r1` and `r2`.
 
 ### `fragment_lengths`
 
@@ -72,8 +67,6 @@ Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A z
 | `search_limited` | Number of fragments for which the [search was limited](placement.md#limits-of-the-search). Each fragment counts once, even if more than one limit applied. |
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
-
-`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. The last is always zero for fragments mapped by the current version. These counts record the producer's key rules and grouping policy, even when the current version or export policy differs. They do not measure duplicate selection or final methylation eligibility. See [`execution_summary`](#execution_summary) for the grouping results applied to the current outputs.
 
 ## `execution_summary`
 

@@ -235,7 +235,7 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
 
 #[test]
 fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
-    use citlali::fragment_record::{artifact::ArtifactReader, FragmentRelation};
+    use citlali::fragment_record::artifact::ArtifactReader;
     use citlali::runtime::memory::MemoryBudget;
     use std::io::Read as _;
 
@@ -273,13 +273,14 @@ fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
         let record = reader.next_record().unwrap().unwrap();
         assert_eq!(record.physical.fragment_length, both.then_some(0));
         assert_eq!(
-            record.representative.as_ref().map(|r| &r.relation),
-            (!both).then_some(&FragmentRelation::SingleEnd)
+            record.sources.len(),
+            usize::from(!both),
+            "only R1 can be placed"
         );
         assert_eq!(record.r1.sequence, left);
         let mate = record.r2.as_ref().unwrap();
         assert_eq!(mate.sequence, right);
-        assert!(mate.template_intervals.is_empty());
+        assert_eq!(mate.template_end, 0);
         let mut bam = noodles_bam::io::reader::Builder
             .build_from_path(out.join("alignments.bam"))
             .unwrap();
@@ -1147,8 +1148,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         );
         assert!(!selected.join("mapping.citlali-fragments").exists());
         assert_eq!(details["molecule_summary"], execution["molecule_summary"]);
-        let mut expected_mapping = report["mapping_summary"].clone();
-        expected_mapping["artifact_integrity"] = serde_json::Value::Null;
+        let expected_mapping = report["mapping_summary"].clone();
         assert_eq!(selected_report["mapping_summary"], expected_mapping);
         for key in [
             "bam",
@@ -1431,11 +1431,8 @@ fn a_clipped_tail_that_matches_elsewhere_does_not_lower_the_mapq_of_the_main_bod
     let artifact = output.join("mapping.citlali-fragments");
     let mut artifact = ArtifactReader::open(&artifact, &reference, &memory).unwrap();
     let record = artifact.next_record().unwrap().unwrap();
-    assert_eq!(record.component_confidence.len(), 1);
-    // One nat is 4.343 Phred, and scores have 32 fractional bits.
-    let evidence = record.mapq_evidence.unwrap();
-    let margin = evidence.best_score - evidence.best_competitor_score.unwrap();
-    assert!((margin as f64 / 2f64.powi(32)) * 4.343 < 20.0);
+    assert_eq!(record.sources.len(), 1);
+    assert!(record.mapq < 20, "the placement of the tail is unsure");
 
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(output.join("alignments.bam"))

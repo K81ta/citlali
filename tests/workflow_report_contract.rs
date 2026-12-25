@@ -92,7 +92,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     );
     assert_eq!(
         mapping["counts"],
-        serde_json::to_value(&stored.mapping.counts).unwrap()
+        serde_json::to_value(&stored.counts).unwrap()
     );
     let execution = &report["execution_summary"];
     assert_eq!(execution["invocation"], "export");

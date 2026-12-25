@@ -1,81 +1,38 @@
-//! Common facts of the selected identity, after local all-optimal replay.
-use crate::fragment_record::{AllBestInvariant, RawReferenceInvariant, SamePhysicalInvariant};
-
+//! The bases of the selected placement whose coordinates are certain.
 use super::*;
-use crate::mapper::placement::is_cpg;
 
-fn push_atom_raw_invariants(
-    evidence: FragmentEvidenceView<'_, '_>,
-    atom: EvidenceAtom,
-    contig_id: Option<u64>,
-    reference_coordinate: Option<u64>,
-    orientation: Option<GenomicOrientation>,
-    chemistry: Option<ChemistryComparison>,
-    raw_reference: &mut Vec<RawReferenceInvariant>,
-) {
-    let first = atom.first;
-    let second = atom.second();
-    let pairs = [
-        Some((first, second)),
-        second.map(|partner| (partner, Some(first))),
-    ];
-    for (raw, partner) in pairs.into_iter().flatten() {
-        let (primer, technical) = provenance_flags(evidence, raw);
-        raw_reference.push(RawReferenceInvariant {
-            raw: raw_key(raw),
-            contig_id,
-            reference_coordinate,
-            orientation,
-            chemistry,
-            same_physical: partner.map_or(SamePhysicalInvariant::Single, |p| {
-                SamePhysicalInvariant::Paired(raw_key(p))
-            }),
-            primer,
-            technical,
-        });
-    }
-}
+/// Whether each raw base, in R1 and in R2, can only belong at its coordinate
+/// in the selected placement.
+pub(super) struct Certainty([Vec<bool>; 2]);
 
-pub(super) fn collect(
-    evidence: FragmentEvidenceView<'_, '_>,
-    placement: &DetailedPlacement,
-    account: Option<&MemoryAccount>,
-) -> Result<(AllBestInvariant, Option<MemoryAccount>), crate::mapper::error::MapperError> {
-    let mut memory = account.map(|a| MemoryAccount::new(&a.budget, a.progress_reserve_bytes));
-    let n = evidence.template_observation_count();
-    if let Some(a) = &mut memory {
-        a.ensure(n.saturating_mul(1024).saturating_add(4096))?;
-    }
-    let mut raw_reference = Vec::new();
-    for segment in &placement.segments {
-        for piece in segment {
-            let contig_id = piece.span.map(|s| s.contig);
-            let orientation = piece.span.map(|s| s.orientation);
-            let chemistry = piece.chemistry.map(chemistry_comparison);
+impl Certainty {
+    /// The bases that every optimal alignment puts at the same coordinate.
+    pub(super) fn new(
+        evidence: FragmentEvidenceView<'_, '_>,
+        placement: &DetailedPlacement,
+    ) -> Self {
+        let mut certain =
+            Self(ReadRole::ALL.map(|role| vec![false; evidence.template_offsets(role).end]));
+        for piece in placement.segments.iter().flatten() {
             for &(atom, coordinate) in &piece.common_correspondence {
-                push_atom_raw_invariants(
-                    evidence,
-                    atom,
-                    contig_id,
-                    coordinate,
-                    orientation,
-                    chemistry,
-                    &mut raw_reference,
-                );
+                for raw in atom.observations() {
+                    certain.0[raw.mate().index()][raw.raw_offset()] = coordinate.is_some();
+                }
             }
         }
+        certain
     }
-    for &atom in &placement.query_only_insertions {
-        push_atom_raw_invariants(evidence, atom, None, None, None, None, &mut raw_reference);
+
+    /// Both bases of an atom are certain, or neither is.
+    pub(super) fn contains(&self, atom: EvidenceAtom) -> bool {
+        self.0[atom.first.mate().index()][atom.first.raw_offset()]
     }
-    raw_reference.sort_by_key(|r| r.raw);
-    Ok((
-        AllBestInvariant {
-            raw_reference,
-            endpoint_boundaries: [None; 2],
-        },
-        memory,
-    ))
+
+    pub(super) fn withdraw(&mut self, atom: EvidenceAtom) {
+        for raw in atom.observations() {
+            self.0[raw.mate().index()][raw.raw_offset()] = false;
+        }
+    }
 }
 
 /// Require 19:1 local likelihood support for an extension.
@@ -87,7 +44,7 @@ pub(super) fn mask_ambiguous_junctions(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     observations: &mut Vec<RawBaseObservation>,
-    common: &mut AllBestInvariant,
+    certain: &mut Certainty,
 ) -> crate::reference::Result<()> {
     for (transition, pair) in placement
         .transitions
@@ -172,10 +129,9 @@ pub(super) fn mask_ambiguous_junctions(
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::masked(
                         crate::diagnostics::Mask::MicrohomologyShift,
-                        common,
-                        atom,
+                        certain.contains(atom),
                     );
-                    invalidate_atom(common, atom);
+                    certain.withdraw(atom);
                 }
                 alt_coordinate = if increase {
                     alt_coordinate_here.checked_add(1)
@@ -198,7 +154,7 @@ pub(super) fn mask_uncertain_extensions(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     observations: &mut Vec<RawBaseObservation>,
-    common: &mut AllBestInvariant,
+    certain: &mut Certainty,
 ) -> crate::reference::Result<()> {
     let pieces: Vec<_> = placement.segments.iter().flatten().collect();
     for (i, pair) in pieces.windows(2).enumerate() {
@@ -336,20 +292,24 @@ pub(super) fn mask_uncertain_extensions(
             .filter_map(|i| edge(i).atom)
         {
             #[cfg(feature = "diagnostics")]
-            crate::diagnostics::masked(crate::diagnostics::Mask::UncertainExtension, common, atom);
-            invalidate_atom(common, atom);
+            crate::diagnostics::masked(
+                crate::diagnostics::Mask::UncertainExtension,
+                certain.contains(atom),
+            );
+            certain.withdraw(atom);
         }
     }
     Ok(())
 }
 
-/// Withhold the CpGs of sources whose confidence rests on methylated reads.
-/// The alignment and its other bases stay as they are.
-pub(super) fn mask_state_dependent_cpgs(
+/// Trace the certain CpGs that a source withholds because its confidence rests
+/// on methylated reads. They are still marked as certain.
+#[cfg(feature = "diagnostics")]
+pub(super) fn trace_state_dependent_cpgs(
     placement: &DetailedPlacement,
     reference: &CanonicalReference,
     state_dependent: &[bool],
-    common: &mut AllBestInvariant,
+    certain: &Certainty,
 ) -> crate::reference::Result<()> {
     let sources = placement.segments.iter().zip(state_dependent);
     for piece in sources.filter(|&(_, &d)| d).flat_map(|(source, _)| source) {
@@ -361,42 +321,13 @@ pub(super) fn mask_state_dependent_cpgs(
             let (Some(atom), Some(coordinate)) = (column.atom, column.reference_coordinate) else {
                 continue;
             };
-            if is_cpg(reference, span.contig, coordinate, conversion)? {
-                #[cfg(feature = "diagnostics")]
+            if crate::mapper::placement::is_cpg(reference, span.contig, coordinate, conversion)? {
                 crate::diagnostics::masked(
                     crate::diagnostics::Mask::StateDependentCpg,
-                    common,
-                    atom,
+                    certain.contains(atom),
                 );
-                invalidate_atom(common, atom);
             }
         }
     }
     Ok(())
-}
-
-// collect stores an entry for every raw observation of every aligned atom,
-// including atoms whose precise reference coordinate remains unresolved.
-fn raw_index(common: &AllBestInvariant, raw: RawObservationId) -> usize {
-    common
-        .raw_reference
-        .binary_search_by_key(&raw_key(raw), |r| r.raw)
-        .unwrap()
-}
-
-pub(super) fn invalidate_atom(common: &mut AllBestInvariant, atom: EvidenceAtom) {
-    for raw in atom.observations() {
-        let index = raw_index(common, raw);
-        let invariant = &mut common.raw_reference[index];
-        invariant.contig_id = None;
-        invariant.reference_coordinate = None;
-        invariant.orientation = None;
-        invariant.chemistry = None;
-    }
-}
-
-fn provenance_flags(evidence: FragmentEvidenceView<'_, '_>, raw: RawObservationId) -> (bool, bool) {
-    let primer = evidence.primer_position(raw.mate(), raw.raw_offset());
-    let technical = evidence.input_technical(raw.mate(), raw.raw_offset());
-    (primer, technical)
 }

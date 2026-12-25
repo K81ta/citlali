@@ -562,6 +562,7 @@ pub(in crate::mapper) fn left_align_exhaustively(
 mod tests {
     use super::*;
     use crate::mapper::align::MethConversion;
+    use crate::mapper::evidence::RawObservationId;
 
     #[derive(Clone)]
     struct Path {

@@ -18,12 +18,13 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::fragment_record::{
-    AllBestInvariant, ChemistryComparison, CorrespondenceAcceptance, FragmentRecord,
-    GenomicOrientation, MappingState, MapqEvidence, PhysicalResolution, RawObservationKey,
-    RawReferenceInvariant, SegmentTransitionKind,
+    AlignedInterval, AlignedSource, BaseAcceptance, CapturedFragmentRecord, ChemistryComparison,
+    FragmentRecord, GenomicOrientation, MappingState, PhysicalResolution,
 };
+use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
-use crate::mapper::evidence::EvidenceAtom;
+use crate::mapper::mapq::MapqEvidence;
+use crate::mapper::model::SegmentTransitionKind;
 use crate::reference::CanonicalReference;
 
 /// Overrides that leave production behavior. The default is a plain trace.
@@ -383,25 +384,18 @@ pub(crate) enum Mask {
     StateDependentCpg,
 }
 
-/// Count an atom for the first pass that withdraws its coordinate.
-pub(crate) fn masked(pass: Mask, common: &AllBestInvariant, atom: EvidenceAtom) {
+/// Count an atom for the first pass that withdraws it.
+pub(crate) fn masked(pass: Mask, certain: bool) {
+    if !certain {
+        return;
+    }
     mapping(|trace| {
-        let key = RawObservationKey {
-            role: atom.first.mate(),
-            raw_offset: atom.first.raw_offset() as u64,
-        };
-        let known = common
-            .raw_reference
-            .binary_search_by_key(&key, |r| r.raw)
-            .is_ok_and(|i| common.raw_reference[i].reference_coordinate.is_some());
-        if known {
-            *match pass {
-                Mask::MicrohomologyShift => &mut trace.masked_atoms.microhomology_shift,
-                Mask::UncertainExtension => &mut trace.masked_atoms.uncertain_extension,
-                Mask::UnanchoredTail => &mut trace.masked_atoms.unanchored_tail,
-                Mask::StateDependentCpg => &mut trace.masked_atoms.state_dependent_cpg,
-            } += 1;
-        }
+        *match pass {
+            Mask::MicrohomologyShift => &mut trace.masked_atoms.microhomology_shift,
+            Mask::UncertainExtension => &mut trace.masked_atoms.uncertain_extension,
+            Mask::UnanchoredTail => &mut trace.masked_atoms.unanchored_tail,
+            Mask::StateDependentCpg => &mut trace.masked_atoms.state_dependent_cpg,
+        } += 1;
     });
 }
 
@@ -480,14 +474,15 @@ fn chemistry_name(chemistry: ChemistryComparison) -> &'static str {
     }
 }
 
-pub(crate) fn record(record: &FragmentRecord) {
+/// The record with the evidence that it does not keep.
+pub(crate) fn record(captured: &CapturedFragmentRecord) {
     if SESSION.get().is_none() {
         return;
     }
+    let (record, evidence) = (captured.as_record(), captured.evidence());
     let physical = &record.physical;
-    let representative = record.representative.as_ref();
     let report = ReportTrace {
-        mapped: record.state == MappingState::Mapped,
+        mapped: record.state() == MappingState::Mapped,
         physical_resolution: match physical.resolution {
             PhysicalResolution::Unresolved => "unresolved",
             PhysicalResolution::SingleEnd => "single_end",
@@ -496,41 +491,38 @@ pub(crate) fn record(record: &FragmentRecord) {
             PhysicalResolution::ReferenceSupported => "reference_supported",
         },
         fragment_length: physical.fragment_length,
-        template_ends: crate::input::ReadRole::ALL.map(|role| record.raw_template_end(role)),
+        template_ends: ReadRole::ALL.map(|role| record.raw_template_end(role)),
         read_lengths: [
             record.r1.sequence.len(),
             record.r2.as_ref().map_or(0, |r| r.sequence.len()),
         ],
         equal_best_distinct_identity: record.equal_best_distinct_identity,
         search_limited: record.search_limited,
-        mapq_evidence: record.mapq_evidence,
-        segments: representative.map_or_else(Vec::new, |r| {
-            r.segments
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let component = &record.component_confidence[i];
-                    SegmentTrace {
-                        contig: contig_name(s.contig_id),
-                        start: s.reference_range.start,
-                        end: s.reference_range.end,
-                        orientation: strand(s.orientation),
-                        comparison: chemistry_name(component.assignment.chemistry),
-                        mapq: record.source_mapq(i),
-                        evidence: component.evidence.placement,
-                    }
-                })
-                .collect()
-        }),
-        transitions: representative.map_or_else(Vec::new, |r| {
-            r.transitions
-                .iter()
-                .map(|t| match t {
-                    SegmentTransitionKind::ObservedSplit => "observed_split",
-                    SegmentTransitionKind::UnobservedTransition => "unobserved_transition",
-                })
-                .collect()
-        }),
+        mapq_evidence: evidence.fragment,
+        segments: (record.sources.iter())
+            .zip(&evidence.sources)
+            .map(|(source, component)| SegmentTrace {
+                contig: contig_name(source.contig_id),
+                start: (source.intervals.iter())
+                    .map(|interval| interval.reference_start)
+                    .min()
+                    .expect("a source has intervals"),
+                end: (source.intervals.iter())
+                    .map(AlignedInterval::reference_end)
+                    .max()
+                    .expect("a source has intervals"),
+                orientation: strand(source.orientation),
+                comparison: chemistry_name(source.chemistry),
+                mapq: source.mapq,
+                evidence: component.evidence,
+            })
+            .collect(),
+        transitions: (evidence.transitions.iter())
+            .map(|transition| match transition {
+                SegmentTransitionKind::ObservedSplit => "observed_split",
+                SegmentTransitionKind::UnobservedTransition => "unobserved_transition",
+            })
+            .collect(),
     };
     fragment(record.ordinal, |f| {
         f.ordinal = record.ordinal;
@@ -564,20 +556,30 @@ pub(crate) struct AcceptanceTally {
 }
 
 impl AcceptanceTally {
+    /// Every base of the template lacks a coordinate until `add` finds it.
+    pub(crate) fn new(record: &FragmentRecord) -> Self {
+        Self {
+            without_coordinate: (ReadRole::ALL.into_iter())
+                .map(|role| record.raw_template_end(role))
+                .sum(),
+            ..Self::default()
+        }
+    }
+
+    /// Count the bases of one certain column.
     pub(crate) fn add(
         &mut self,
-        invariant: &RawReferenceInvariant,
-        acceptance: Option<CorrespondenceAcceptance>,
+        source: &AlignedSource,
+        accepted: bool,
+        interval: &AlignedInterval,
     ) {
-        *if invariant.reference_coordinate.is_none() {
-            &mut self.without_coordinate
-        } else {
-            match acceptance {
-                Some(CorrespondenceAcceptance::Unrivaled) => &mut self.no_close_competitor,
-                Some(CorrespondenceAcceptance::Shared) => &mut self.shared_by_close_competitors,
-                None => &mut self.rejected,
-            }
-        } += 1;
+        let bases = interval.read_start.iter().flatten().count() as u64;
+        self.without_coordinate -= bases;
+        *match &source.acceptance {
+            Some(BaseAcceptance::Unrivaled) => &mut self.no_close_competitor,
+            Some(BaseAcceptance::Shared(_)) if accepted => &mut self.shared_by_close_competitors,
+            _ => &mut self.rejected,
+        } += bases;
     }
 
     pub(crate) fn finish(self, ordinal: u64) {

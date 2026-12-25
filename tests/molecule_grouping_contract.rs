@@ -1,7 +1,9 @@
 //! Shared membership, policy-specific physical site evidence, and spill invariance.
+#![allow(clippy::single_range_in_vec_init)] // `Shared` holds ranges.
+
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::*;
-use citlali::fragment_record::{AnalysisMode, GenomicOrientation, SegmentTransitionKind};
+use citlali::fragment_record::{AnalysisMode, GenomicOrientation};
 use citlali::input::ReadRole;
 use citlali::reference::CanonicalReference;
 use citlali::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
@@ -18,7 +20,7 @@ use sha2::{Digest, Sha256};
 mod cli;
 #[path = "support/fragment_record.rs"]
 mod fragment_record;
-use fragment_record::{mapq_evidence, record};
+use fragment_record::{columns, other, record, set_columns, set_mapq, source, Column};
 
 fn unavailable_keys(summary: &WorkflowSummary) -> u64 {
     let grouping = summary.execution_summary.molecule_summary.as_ref().unwrap();
@@ -312,133 +314,29 @@ fn chimera_record_with_cuts(
     right_start: u64,
 ) -> FragmentRecord {
     let mut record = record(ordinal, chemistry, b"TT", false);
-    record.mapq_evidence = Some(mapq_evidence(7));
+    record.mapq = 7;
     record.r1.sequence = b"CGCCGTCGATCG".to_vec();
     record.r1.quality = vec![b'I'; 12];
-    record.r1.template_intervals = vec![RawInterval { start: 0, end: 12 }];
+    record.r1.template_end = 12;
     record.physical.fragment_length = Some(12);
     record.r2 = Some(RawTemplateRead {
         sequence: b"CGATCGACGGCG".to_vec(),
         quality: vec![b'I'; 12],
-        template_intervals: vec![RawInterval { start: 0, end: 12 }],
+        template_end: 12,
     });
-    let mut raw_reference = Vec::new();
-    let mut segments = Vec::new();
-    let mut components = Vec::new();
-    for (component, origin, physical_range) in [(0, 0, 0..left_end), (1, 6, right_start..12)] {
-        let reference_range = physical_range.start - origin..physical_range.end - origin;
-        let mut columns = Vec::new();
-        for physical in physical_range.clone() {
-            let coordinate = physical - origin;
-            let first = RawObservationKey {
-                role: ReadRole::R1,
-                raw_offset: physical,
-            };
-            let second = RawObservationKey {
-                role: ReadRole::R2,
-                raw_offset: 11 - physical,
-            };
-            let atom = RawAtom {
-                first,
-                second: Some(second),
-            };
-            columns.push((Some(atom), Some(coordinate)));
-            for (raw, partner) in [(first, second), (second, first)] {
-                raw_reference.push(RawReferenceInvariant {
-                    raw,
-                    contig_id: Some(component),
-                    reference_coordinate: Some(coordinate),
-                    orientation: Some(GenomicOrientation::Forward),
-                    chemistry: Some(chemistry),
-                    same_physical: SamePhysicalInvariant::Paired(partner),
-                    primer: false,
-                    technical: false,
-                });
-            }
-        }
-        segments.push(RepresentativeSegment {
-            contig_id: component,
-            orientation: GenomicOrientation::Forward,
-            reference_range: reference_range.clone(),
-            columns,
-        });
-        components.push(ComponentConfidence {
-            assignment: ComponentAssignment {
-                chemistry,
-                pieces: vec![ComponentAssignmentPiece {
-                    shared_reference_range: None,
-                    reference_range,
-                    raw_intervals: vec![
-                        ComponentRawInterval {
-                            role: ReadRole::R1,
-                            interval: RawInterval {
-                                start: physical_range.start,
-                                end: physical_range.end,
-                            },
-                        },
-                        ComponentRawInterval {
-                            role: ReadRole::R2,
-                            interval: RawInterval {
-                                start: 12 - physical_range.end,
-                                end: 12 - physical_range.start,
-                            },
-                        },
-                    ],
-                }],
-            },
-            evidence: ComponentMapqEvidence {
-                placement: mapq_evidence(match component {
-                    0 => 60,
-                    _ if ordinal % 2 == 0 => 1,
-                    _ => 19,
-                }),
-                preserved_competitors: 0,
-                changed_alone_competitors: 1,
-                changed_with_others_competitors: 0,
-            },
-        });
-    }
-    let mut query_only_insertions = Vec::new();
-    for physical in left_end..right_start {
-        let first = RawObservationKey {
-            role: ReadRole::R1,
-            raw_offset: physical,
-        };
-        let second = RawObservationKey {
-            role: ReadRole::R2,
-            raw_offset: 11 - physical,
-        };
-        query_only_insertions.push(RawAtom {
-            first,
-            second: Some(second),
-        });
-        for (raw, partner) in [(first, second), (second, first)] {
-            raw_reference.push(RawReferenceInvariant {
-                raw,
-                contig_id: None,
-                reference_coordinate: None,
-                orientation: None,
-                chemistry: None,
-                same_physical: SamePhysicalInvariant::Paired(partner),
-                primer: false,
-                technical: false,
-            });
-        }
-    }
-    record.representative = Some(RepresentativeAlignment {
-        relation: FragmentRelation::Overlap {
-            r2_start_r1_index: 0,
-        },
-        objective_score: 12,
-        query_only_insertions,
-        segments,
-        transitions: vec![SegmentTransitionKind::ObservedSplit],
-    });
-    record.all_best = Some(AllBestInvariant {
-        raw_reference,
-        endpoint_boundaries: [Some(0), Some(6)],
-    });
-    record.component_confidence = components;
+    // The bases between the two sources belong to neither.
+    record.sources = [(0, 0, 0..left_end, 60), (1, 6, right_start..12, 1)]
+        .into_iter()
+        .map(|(contig, origin, physical, mapq)| {
+            let columns: Vec<Column> = physical
+                .map(|raw| ([Some(raw), Some(11 - raw)], Some(raw - origin), true))
+                .collect();
+            let mut source = source(contig, chemistry, GenomicOrientation::Forward, &columns);
+            let weak = if ordinal % 2 == 0 { mapq } else { 19 };
+            set_mapq(&mut source, if contig == 0 { 60 } else { weak });
+            source
+        })
+        .collect();
     record
 }
 
@@ -669,7 +567,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for ordinal in 0..2 {
             let mut record = chimera_record(ordinal, chemistry);
-            record.component_confidence[1].evidence.placement = mapq_evidence(60);
+            set_mapq(&mut record.sources[1], 60);
             if mode == AnalysisMode::Meth {
                 record.r1.sequence[6] = b'T';
                 record.r2.as_mut().unwrap().sequence[5] = b'A';
@@ -859,7 +757,7 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
     );
 
     let mut winner = coordinate_record(2);
-    winner.all_best.as_mut().unwrap().raw_reference[2].reference_coordinate = None;
+    withhold(&mut winner, 2);
     let duplicate = coordinate_record(3);
     let (coverage, membership, _) = export_fixture(
         &[winner, duplicate],
@@ -871,17 +769,20 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
     assert!(!membership["fragment-2"] && membership["fragment-3"]);
 }
 
+/// Makes the coordinate of one column uncertain.
+fn withhold(record: &mut FragmentRecord, column: usize) {
+    record.sources[0].intervals[column].op = AlignedOp::Match { certain: false };
+}
+
 #[test]
 fn withheld_sites_keep_the_key_and_fully_tied_sources_have_none() {
     let mut masked = coordinate_record(2);
-    let common = masked.all_best.as_mut().unwrap();
-    common.endpoint_boundaries[0] = None;
-    common.raw_reference[0].chemistry = None;
+    withhold(&mut masked, 0);
     let copy = coordinate_record(4);
     let mut equal_best = coordinate_record(3);
     equal_best.equal_best_distinct_identity = true;
-    equal_best.mapq_evidence = Some(mapq_evidence(0));
-    equal_best.component_confidence[0].evidence.placement = mapq_evidence(0);
+    equal_best.mapq = 0;
+    set_mapq(&mut equal_best.sources[0], 0);
     let records = [masked, copy, equal_best];
     let (coverage, membership, summary) =
         export_fixture(&records, MoleculeGroupingPolicy::Coordinate, false);
@@ -918,25 +819,24 @@ fn withheld_sites_keep_the_key_and_fully_tied_sources_have_none() {
     assert_eq!(grouping.groups, 3);
 }
 
+/// Turns a single-end record around on the same coordinates.
+fn reversed(mut record: FragmentRecord) -> FragmentRecord {
+    let source = &mut record.sources[0];
+    let mut columns = columns(source);
+    for (raw, coordinate, _) in &mut columns {
+        raw[0] = Some(13 - coordinate.unwrap());
+    }
+    source.orientation = GenomicOrientation::Reverse;
+    set_columns(source, &columns);
+    record
+}
+
 #[test]
 fn canonical_cytosine_rows_ignore_fragment_direction_and_keep_complementary_cpg_separate() {
     let forward = coordinate_record(2);
-    let mut reverse = coordinate_record(3);
-    for raw in &mut reverse.all_best.as_mut().unwrap().raw_reference {
-        raw.orientation = Some(GenomicOrientation::Reverse);
-        raw.reference_coordinate = Some(13 - raw.raw.raw_offset);
-    }
-    reverse.all_best.as_mut().unwrap().endpoint_boundaries[0] = Some(12);
-    let segment = &mut reverse.representative.as_mut().unwrap().segments[0];
-    segment.orientation = GenomicOrientation::Reverse;
-    for (atom, coordinate) in &mut segment.columns {
-        atom.as_mut().unwrap().first.raw_offset = 13 - coordinate.unwrap();
-    }
+    let reverse = reversed(coordinate_record(3));
     let mut opposite = coordinate_record(4);
-    for raw in &mut opposite.all_best.as_mut().unwrap().raw_reference {
-        raw.chemistry = Some(ChemistryComparison::G2A);
-    }
-    opposite.component_confidence[0].assignment.chemistry = ChemistryComparison::G2A;
+    opposite.sources[0].chemistry = ChemistryComparison::G2A;
     let (coverage, membership, _) = export_fixture(
         &[forward, reverse, opposite],
         MoleculeGroupingPolicy::Coordinate,
@@ -958,45 +858,16 @@ fn overlapping_record(ordinal: u64) -> FragmentRecord {
     let mut paired = coordinate_record(ordinal);
     paired.physical.resolution = PhysicalResolution::DirectOverlap;
     paired.physical.fragment_length = Some(14);
-    paired.physical.same_physical_observations = 12;
     paired.r2 = Some(RawTemplateRead {
         sequence: b"CGCGCGCGCGCG".to_vec(),
         quality: vec![b'I'; 12],
-        template_intervals: vec![RawInterval { start: 0, end: 12 }],
+        template_end: 12,
     });
-    paired.component_confidence[0].assignment.pieces[0]
-        .raw_intervals
-        .push(ComponentRawInterval {
-            role: ReadRole::R2,
-            interval: RawInterval { start: 0, end: 12 },
-        });
-    let common = paired.all_best.as_mut().unwrap();
-    let mut mate = Vec::new();
-    for raw in &mut common.raw_reference {
-        let partner = RawObservationKey {
-            role: ReadRole::R2,
-            raw_offset: 13 - raw.raw.raw_offset,
-        };
-        raw.same_physical = SamePhysicalInvariant::Paired(partner);
-        let mut second = raw.clone();
-        second.raw = partner;
-        second.same_physical = SamePhysicalInvariant::Paired(raw.raw);
-        mate.push(second);
+    let mut columns = columns(&paired.sources[0]);
+    for (raw, _, _) in &mut columns {
+        raw[1] = Some(13 - raw[0].unwrap());
     }
-    common.raw_reference.extend(mate);
-    common.raw_reference.sort_by_key(|raw| raw.raw);
-    common.endpoint_boundaries[1] = Some(12);
-    let representative = paired.representative.as_mut().unwrap();
-    representative.relation = FragmentRelation::Overlap {
-        r2_start_r1_index: 2,
-    };
-    for (atom, _) in &mut representative.segments[0].columns {
-        let atom = atom.as_mut().unwrap();
-        atom.second = Some(RawObservationKey {
-            role: ReadRole::R2,
-            raw_offset: 13 - atom.first.raw_offset,
-        });
-    }
+    set_columns(&mut paired.sources[0], &columns);
     paired
 }
 
@@ -1024,25 +895,8 @@ fn mate_overlap_is_joint_physical_evidence() {
 
 /// Leaves no aligned base of `role`, but keeps the saved physical facts.
 fn unplace_mate(record: &mut FragmentRecord, role: ReadRole) {
-    let common = record.all_best.as_mut().unwrap();
-    common.endpoint_boundaries[role.index()] = None;
-    common.raw_reference.retain(|raw| raw.raw.role != role);
-    for raw in &mut common.raw_reference {
-        raw.same_physical = SamePhysicalInvariant::Single;
-    }
-    let segments = &mut record.representative.as_mut().unwrap().segments;
-    for (atom, _) in segments.iter_mut().flat_map(|s| &mut s.columns) {
-        *atom = atom
-            .and_then(|atom| atom.observations().find(|raw| raw.role != role))
-            .map(|first| RawAtom {
-                first,
-                second: None,
-            });
-    }
-    for component in &mut record.component_confidence {
-        for piece in &mut component.assignment.pieces {
-            piece.raw_intervals.retain(|raw| raw.role != role);
-        }
+    for interval in record.sources.iter_mut().flat_map(|s| &mut s.intervals) {
+        interval.read_start[role.index()] = None;
     }
 }
 
@@ -1072,10 +926,7 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
         // Use the ordinary 12-base overlap fixture, with contiguous archived ordinals.
         let mut record = overlapping_record(ordinal + 2);
         record.ordinal = ordinal;
-        record.representative.as_mut().unwrap().segments[0].contig_id = contig;
-        for raw in &mut record.all_best.as_mut().unwrap().raw_reference {
-            raw.contig_id = Some(contig);
-        }
+        record.sources[0].contig_id = contig;
         match contig {
             0 => {
                 // Two copies of one known-length group, each with five M and one U.
@@ -1196,11 +1047,7 @@ fn named(mut record: FragmentRecord, name: &str) -> FragmentRecord {
 
 fn only_mate(role: ReadRole, name: &str) -> FragmentRecord {
     let mut record = named(overlapping_record(2), name);
-    let other = match role {
-        ReadRole::R1 => ReadRole::R2,
-        ReadRole::R2 => ReadRole::R1,
-    };
-    unplace_mate(&mut record, other);
+    unplace_mate(&mut record, other(role));
     record
 }
 
@@ -1287,7 +1134,9 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
         edited("q0", &|copy| copy.r1.quality.fill(b'!')),
         edited("length", &|copy| copy.physical.fragment_length = None),
         edited("fewer-sites", &|copy| {
-            copy.all_best.as_mut().unwrap().raw_reference.truncate(4);
+            for column in 4..12 {
+                withhold(copy, column);
+            }
         }),
     ];
     let records: Vec<_> = copies.into_iter().chain([best]).collect();
@@ -1302,8 +1151,8 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
     }
 
     let mut low_confidence = only_mate(ReadRole::R1, "low-confidence");
-    low_confidence.mapq_evidence = Some(mapq_evidence(19));
-    low_confidence.component_confidence[0].evidence.placement = mapq_evidence(19);
+    low_confidence.mapq = 19;
+    set_mapq(&mut low_confidence.sources[0], 19);
     let (coverage, _, summary) =
         export_fixture(&[low_confidence], MoleculeGroupingPolicy::Coordinate, false);
     assert!(coverage.is_empty());
@@ -1319,7 +1168,7 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
 fn a_competitor_that_keeps_the_only_source_does_not_withhold_its_calls() {
     // The competitor adds a source for a clipped tail, for example.
     let mut record = coordinate_record(0);
-    record.mapq_evidence = Some(mapq_evidence(7));
+    record.mapq = 7;
     let (coverage, _, summary) = export_fixture(&[record], MoleculeGroupingPolicy::None, true);
     assert_eq!(coverage.lines().count(), 6);
     assert_eq!(
@@ -1362,7 +1211,7 @@ fn only_the_placed_mate_ranks_copies_with_one_placed_mate() {
 fn a_copy_with_a_confident_source_represents_the_group_before_base_quality() {
     let copy = |name, mapq, quality| {
         let mut record = named(coordinate_record(0), name);
-        record.component_confidence[0].evidence.placement = mapq_evidence(mapq);
+        set_mapq(&mut record.sources[0], mapq);
         record.r1.quality.fill(quality);
         record
     };
@@ -1390,7 +1239,7 @@ fn a_copy_with_a_confident_source_represents_the_group_before_base_quality() {
 fn one_confident_source_of_a_tied_split_copy_is_enough() {
     let copy = |name, mapq, quality| {
         let mut record = repeat_start(name, 4);
-        record.component_confidence[1].evidence.placement = mapq_evidence(mapq);
+        set_mapq(&mut record.sources[1], mapq);
         record.r1.quality.fill(quality);
         record
     };
@@ -1405,36 +1254,20 @@ fn one_confident_source_of_a_tied_split_copy_is_enough() {
 fn repeat_start(name: &str, unique: u64) -> FragmentRecord {
     let mut record = named(coordinate_record(2), name);
     record.equal_best_distinct_identity = true;
-    record.mapq_evidence = Some(mapq_evidence(0));
-    let common = &mut record.all_best.as_mut().unwrap().raw_reference;
-    common.truncate(8);
-    let placement = record.representative.as_mut().unwrap();
-    placement.transitions = vec![SegmentTransitionKind::ObservedSplit];
-    let whole = placement.segments.pop().unwrap();
-    let component = record.component_confidence.pop().unwrap();
-    for (raw, start, mapq) in [(0..4, 0, 0), (4..8, unique, 60)] {
-        let mut columns = whole.columns[raw.start..raw.end].to_vec();
-        for (index, (_, coordinate)) in columns.iter_mut().enumerate() {
-            *coordinate = Some(start + index as u64);
-            common[raw.start + index].reference_coordinate = *coordinate;
-        }
-        placement.segments.push(RepresentativeSegment {
-            reference_range: start..start + 4,
-            columns,
-            ..whole.clone()
-        });
-        let mut component = component.clone();
-        component.evidence.placement = mapq_evidence(mapq);
-        let piece = &mut component.assignment.pieces[0];
-        piece.reference_range = start..start + 4;
-        piece.raw_intervals[0].interval = RawInterval {
-            start: raw.start as u64 + 2,
-            end: raw.end as u64 + 2,
-        };
-        // No placement moves the unique source.
-        piece.shared_reference_range = (start != 0).then_some(start..start + 4);
-        record.component_confidence.push(component);
+    record.mapq = 0;
+    let whole = record.sources.pop().unwrap();
+    let mut repeat = whole.clone();
+    repeat.intervals.truncate(4);
+    set_mapq(&mut repeat, 0);
+    let mut rest = whole;
+    rest.intervals = rest.intervals[4..8].to_vec();
+    for (interval, coordinate) in rest.intervals.iter_mut().zip(unique..) {
+        interval.reference_start = coordinate;
     }
+    // No placement moves the unique source.
+    rest.has_shared_coordinates = true;
+    rest.acceptance = Some(BaseAcceptance::Shared(vec![unique..unique + 4]));
+    record.sources = vec![repeat, rest];
     record
 }
 
@@ -1495,33 +1328,16 @@ fn bam_and_methylation_choose_the_same_representatives() {
     }
 }
 
+/// Clips further bases at the start of a mate. Those of R1 start at offset 2.
 fn clipped(mut record: FragmentRecord, role: ReadRole, bases: u64) -> FragmentRecord {
-    let first = record.r1.template_intervals[0].start;
-    let first = if role == ReadRole::R1 { first } else { 0 };
-    let is_clipped = |raw: RawObservationKey| raw.role == role && raw.raw_offset < first + bases;
-    let common = record.all_best.as_mut().unwrap();
-    common.endpoint_boundaries[role.index()] = None;
-    common.raw_reference.retain(|raw| !is_clipped(raw.raw));
-    for raw in &mut common.raw_reference {
-        if matches!(raw.same_physical, SamePhysicalInvariant::Paired(mate) if is_clipped(mate)) {
-            raw.same_physical = SamePhysicalInvariant::Single;
-        }
+    let first = if role == ReadRole::R1 { 2 } else { 0 };
+    let mut columns = columns(&record.sources[0]);
+    for (raw, _, _) in &mut columns {
+        let raw = &mut raw[role.index()];
+        *raw = raw.filter(|&raw| raw >= first + bases);
     }
-    let segment = &mut record.representative.as_mut().unwrap().segments[0];
-    segment.columns.retain_mut(|(atom, _)| {
-        let mut kept = atom.unwrap().observations().filter(|&raw| !is_clipped(raw));
-        let first = kept.next();
-        *atom = first.map(|first| RawAtom {
-            first,
-            second: kept.next(),
-        });
-        atom.is_some()
-    });
-    let start = segment.columns.iter().filter_map(|c| c.1).min().unwrap();
-    let end = segment.columns.iter().filter_map(|c| c.1).max().unwrap() + 1;
-    segment.reference_range = start..end;
-    let piece = &mut record.component_confidence[0].assignment.pieces[0];
-    piece.reference_range = start..end;
+    columns.retain(|column| column.0 != [None; 2]);
+    set_columns(&mut record.sources[0], &columns);
     record
 }
 
@@ -1585,18 +1401,7 @@ fn single_end_copies_must_agree_on_the_resolved_length() {
 
 #[test]
 fn a_reverse_end_past_the_contig_groups_with_its_copies() {
-    let mut reverse = coordinate_record(2);
-    let common = reverse.all_best.as_mut().unwrap();
-    common.endpoint_boundaries[0] = Some(12);
-    for raw in &mut common.raw_reference {
-        raw.orientation = Some(GenomicOrientation::Reverse);
-        raw.reference_coordinate = Some(13 - raw.raw.raw_offset);
-    }
-    let segment = &mut reverse.representative.as_mut().unwrap().segments[0];
-    segment.orientation = GenomicOrientation::Reverse;
-    for (atom, coordinate) in &mut segment.columns {
-        atom.as_mut().unwrap().first.raw_offset = 13 - coordinate.unwrap();
-    }
+    let reverse = reversed(coordinate_record(2));
     // The two leading bases put the end at 14 on a contig of 12 bases.
     let copy = clipped(reverse.clone(), ReadRole::R1, 3);
     let (_, _, summary) = export_fixture(
@@ -1614,12 +1419,12 @@ fn a_tied_mate_does_not_prevent_grouping_or_calls_at_the_fixed_mate() {
         let mut record = overlapping_record(ordinal);
         record.physical = Default::default();
         record.equal_best_distinct_identity = true;
-        record.mapq_evidence = Some(mapq_evidence(0));
+        record.mapq = 0;
         // R1 covers the first three CpGs and R2 the last three, as two sources.
         unlink_mates(&mut record);
-        let fixed = &mut record.component_confidence[0].assignment.pieces[0];
-        fixed.shared_reference_range = Some(fixed.reference_range.clone());
-        record.component_confidence[1].evidence.placement = mapq_evidence(0);
+        record.sources[0].has_shared_coordinates = true;
+        record.sources[0].acceptance = Some(BaseAcceptance::Shared(vec![0..6]));
+        set_mapq(&mut record.sources[1], 0);
         record
     };
     let records = [tied_mate(2), tied_mate(3)];
@@ -1643,9 +1448,8 @@ fn a_tied_mate_does_not_prevent_grouping_or_calls_at_the_fixed_mate() {
     }
     let mut all_tied = records;
     for record in &mut all_tied {
-        let fixed = &mut record.component_confidence[0];
-        fixed.evidence.placement = mapq_evidence(0);
-        fixed.assignment.pieces[0].shared_reference_range = None;
+        record.sources[0].has_shared_coordinates = false;
+        set_mapq(&mut record.sources[0], 0);
     }
     let (coverage, membership, summary) =
         export_fixture(&all_tied, MoleculeGroupingPolicy::Coordinate, false);
@@ -1660,30 +1464,21 @@ fn a_tied_source_gives_the_bases_that_all_placements_share() {
     let tied = |ordinal| {
         let mut record = coordinate_record(ordinal);
         record.equal_best_distinct_identity = true;
-        record.mapq_evidence = Some(mapq_evidence(0));
-        let component = &mut record.component_confidence[0];
-        component.evidence.placement = MapqEvidence {
-            best_competitor_score: Some(0),
-            best_score: 0,
-            ..mapq_evidence(20)
-        };
-        let piece = &mut component.assignment.pieces[0];
-        let start = piece.reference_range.start;
-        piece.shared_reference_range = Some(start..start + 2);
-        record
-    };
-    let single = |mut record: FragmentRecord| {
-        record.r2 = None;
+        record.mapq = 0;
+        let source = &mut record.sources[0];
+        set_mapq(source, 0);
+        source.has_shared_coordinates = true;
+        source.acceptance = Some(BaseAcceptance::Shared(vec![0..2]));
         record
     };
     for paired in [false, true] {
         let records = [2, 3].map(|ordinal| {
-            let record = tied(ordinal);
+            let mut record = tied(ordinal);
             if paired {
-                record
-            } else {
-                single(record)
+                // R2 is not placed.
+                record.r2 = Some(record.r1.clone());
             }
+            record
         });
         for (policy, depth, duplicates) in [
             (MoleculeGroupingPolicy::Coordinate, 1, 1),
@@ -1699,46 +1494,21 @@ fn a_tied_source_gives_the_bases_that_all_placements_share() {
 
 /// Splits an overlapping pair into an R1 source and an R2 source.
 fn unlink_mates(record: &mut FragmentRecord) {
-    let placement = record.representative.as_mut().unwrap();
-    placement.relation = FragmentRelation::Separated;
-    placement.transitions = vec![SegmentTransitionKind::UnobservedTransition];
-    let whole = placement.segments.pop().unwrap();
-    let component = record.component_confidence.pop().unwrap();
-    let mut raw_reference = Vec::new();
-    for (role, range) in [(ReadRole::R1, 0..6), (ReadRole::R2, 6..12)] {
-        let mut columns: Vec<_> = whole.columns[range.start as usize..range.end as usize].to_vec();
-        for (atom, _) in &mut columns {
-            let raw = atom.unwrap().observations().find(|raw| raw.role == role);
-            *atom = raw.map(|first| RawAtom {
-                first,
-                second: None,
-            });
-        }
-        let offsets = columns.iter().map(|c| c.0.unwrap().first.raw_offset);
-        let interval = RawInterval {
-            start: offsets.clone().min().unwrap(),
-            end: offsets.max().unwrap() + 1,
-        };
-        for raw in &record.all_best.as_ref().unwrap().raw_reference {
-            if raw.raw.role == role && (interval.start..interval.end).contains(&raw.raw.raw_offset)
-            {
-                let mut raw = raw.clone();
-                raw.same_physical = SamePhysicalInvariant::Single;
-                raw_reference.push(raw);
+    let whole = record.sources.pop().unwrap();
+    record.sources = ReadRole::ALL
+        .into_iter()
+        .zip(whole.intervals.chunks(6))
+        .map(|(role, intervals)| {
+            let mut intervals = intervals.to_vec();
+            for interval in &mut intervals {
+                interval.read_start[other(role).index()] = None;
             }
-        }
-        placement.segments.push(RepresentativeSegment {
-            reference_range: range.clone(),
-            columns,
-            ..whole.clone()
-        });
-        let mut component = component.clone();
-        component.assignment.pieces[0].reference_range = range;
-        component.assignment.pieces[0].raw_intervals =
-            vec![ComponentRawInterval { role, interval }];
-        record.component_confidence.push(component);
-    }
-    record.all_best.as_mut().unwrap().raw_reference = raw_reference;
+            AlignedSource {
+                intervals,
+                ..whole.clone()
+            }
+        })
+        .collect();
 }
 
 #[test]
@@ -1847,7 +1617,7 @@ fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
 }
 
 #[test]
-fn pat_export_limits_the_called_span_and_keeps_strand_conflicts_unresolved() {
+fn pat_export_limits_the_called_span() {
     const CONTIG_CPGS: usize = 4099;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1872,40 +1642,15 @@ fn pat_export_limits_the_called_span_and_keeps_strand_conflicts_unresolved() {
         let end = (2 * cpgs) as u64;
         record.r1.sequence = b"CG".repeat(cpgs);
         record.r1.quality = vec![b'#'; end as usize]; // Q2 supplies no PAT call.
-        record.r1.template_intervals[0] = RawInterval { start: 0, end };
+        record.r1.template_end = end;
         for &(offset, base) in calls {
             record.r1.sequence[offset] = base;
             record.r1.quality[offset] = b'I';
         }
-        let raw_reference = &mut record.all_best.as_mut().unwrap().raw_reference;
-        let exemplar = raw_reference[0].clone();
-        *raw_reference = (0..end)
-            .map(|offset| RawReferenceInvariant {
-                raw: RawObservationKey {
-                    role: ReadRole::R1,
-                    raw_offset: offset,
-                },
-                reference_coordinate: Some(offset),
-                ..exemplar.clone()
-            })
+        let columns: Vec<Column> = (0..end)
+            .map(|offset| ([Some(offset), None], Some(offset), true))
             .collect();
-        let segment = &mut record.representative.as_mut().unwrap().segments[0];
-        segment.reference_range = 0..end;
-        segment.columns = raw_reference
-            .iter()
-            .map(|r| {
-                (
-                    Some(RawAtom {
-                        first: r.raw,
-                        second: None,
-                    }),
-                    r.reference_coordinate,
-                )
-            })
-            .collect();
-        let piece = &mut record.component_confidence[0].assignment.pieces[0];
-        piece.reference_range = 0..end;
-        piece.raw_intervals[0].interval = RawInterval { start: 0, end };
+        set_columns(&mut record.sources[0], &columns);
         record
     };
 
@@ -1920,12 +1665,6 @@ fn pat_export_limits_the_called_span_and_keeps_strand_conflicts_unresolved() {
     writer
         .push(&placed(2, CONTIG_CPGS, &[(0, b'C'), (8190, b'T')]))
         .unwrap();
-    // The reader admits this record: the two opposite-strand calls at CpG 1
-    // disagree, while CpG 2 has a definite call. It is not a mapper-produced
-    // mixed-chemistry alignment. PAT must keep only the second call.
-    let mut conflict = placed(3, 2, &[(0, b'C'), (1, b'A'), (2, b'C')]);
-    conflict.all_best.as_mut().unwrap().raw_reference[1].chemistry = Some(ChemistryComparison::G2A);
-    writer.push(&conflict).unwrap();
     writer.complete().unwrap();
 
     let out = root.join("export");
@@ -1948,10 +1687,7 @@ fn pat_export_limits_the_called_span_and_keeps_strand_conflicts_unresolved() {
         .unwrap();
     assert_eq!(
         pat,
-        format!(
-            "chr1\t1\tC{}T\t1\nchr1\t2\tC\t1\nchr1\t4097\tCT\t1\n",
-            ".".repeat(4094)
-        )
+        format!("chr1\t1\tC{}T\t1\nchr1\t4097\tCT\t1\n", ".".repeat(4094))
     );
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();

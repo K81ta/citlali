@@ -1,109 +1,123 @@
 use citlali::fragment_record::*;
-use citlali::fragment_record::{GenomicOrientation, MappingState};
 use citlali::input::ReadRole;
 
-/// Evidence that projects to `mapq`; zero describes an equal-best tie.
-pub fn mapq_evidence(mapq: u8) -> MapqEvidence {
-    const BEST: i64 = 1 << 40;
-    let atoms = u64::from(mapq);
-    MapqEvidence {
-        equal_best_candidates: if mapq == 0 { 2 } else { 1 },
-        physical_atoms: atoms,
-        aligned_atoms: atoms,
-        seed_supported_atoms: atoms,
-        ..MapqEvidence::new(BEST, Some(if mapq == 0 { BEST } else { 0 }))
-    }
+/// The raw offsets of R1 and R2, the coordinate, and whether it is certain.
+pub type Column = ([Option<u64>; 2], Option<u64>, bool);
+
+/// A source with these columns, along the ascending reference.
+pub fn source(
+    contig_id: u64,
+    chemistry: ChemistryComparison,
+    orientation: GenomicOrientation,
+    columns: &[Column],
+) -> AlignedSource {
+    let mut source = AlignedSource {
+        contig_id,
+        orientation,
+        chemistry,
+        mapq: 60,
+        tied: false,
+        state_dependent: false,
+        has_shared_coordinates: false,
+        acceptance: Some(BaseAcceptance::Unrivaled),
+        intervals: Vec::new(),
+    };
+    set_columns(&mut source, columns);
+    source
 }
 
+/// Replaces the intervals by one per column.
+pub fn set_columns(source: &mut AlignedSource, columns: &[Column]) {
+    let mut next = columns[0].1.expect("starts with an aligned base");
+    source.intervals = columns
+        .iter()
+        .map(|&(raw, coordinate, certain)| {
+            let interval = AlignedInterval {
+                op: match (raw, coordinate) {
+                    ([None, None], _) => AlignedOp::Deletion,
+                    (_, None) => AlignedOp::Insertion,
+                    _ => AlignedOp::Match { certain },
+                },
+                length: 1,
+                read_start: raw.map(|raw| raw.map(|raw| raw as u32)),
+                reference_start: coordinate.unwrap_or(next),
+            };
+            next = interval.reference_end();
+            interval
+        })
+        .collect();
+}
+
+/// The columns of a source with one interval per column.
+#[allow(dead_code)]
+pub fn columns(source: &AlignedSource) -> Vec<Column> {
+    (source.intervals.iter())
+        .map(|interval| {
+            assert_eq!(interval.length, 1);
+            let coordinate =
+                (interval.op != AlignedOp::Insertion).then_some(interval.reference_start);
+            let raw = interval.read_start.map(|raw| raw.map(u64::from));
+            (raw, coordinate, interval.is_certain())
+        })
+        .collect()
+}
+
+/// The confidence that this MAPQ stands for. Zero describes an equal-best tie.
+#[allow(dead_code)]
+pub fn set_mapq(source: &mut AlignedSource, mapq: u8) {
+    source.mapq = mapq;
+    source.tied = mapq == 0;
+    source.acceptance = if mapq < 20 {
+        None
+    } else {
+        source.acceptance.take().or(Some(BaseAcceptance::Unrivaled))
+    };
+}
+
+/// Twelve bases of R1 after two unaligned ones.
 pub fn record(
     ordinal: u64,
-    source: ChemistryComparison,
+    chemistry: ChemistryComparison,
     raw_prefix: &[u8],
     tie: bool,
 ) -> FragmentRecord {
-    let mut raw_reference = Vec::new();
-    let mut columns = Vec::new();
-    for coordinate in 0..12 {
-        let raw = RawObservationKey {
-            role: ReadRole::R1,
-            raw_offset: coordinate + 2,
-        };
-        let atom = RawAtom {
-            first: raw,
-            second: None,
-        };
-        raw_reference.push(RawReferenceInvariant {
-            raw,
-            contig_id: Some(0),
-            reference_coordinate: Some(coordinate),
-            orientation: Some(GenomicOrientation::Forward),
-            chemistry: Some(source),
-            same_physical: SamePhysicalInvariant::Single,
-            primer: false,
-            technical: false,
-        });
-        columns.push((Some(atom), Some(coordinate)));
+    let mut columns: Vec<Column> = (0..12)
+        .map(|coordinate| ([Some(coordinate + 2), None], Some(coordinate), true))
+        .collect();
+    if ordinal == 1 {
+        // A different internal I/D representation has the same physical ends.
+        columns[5].1 = None;
+        columns.insert(6, ([None; 2], Some(5), true));
     }
-    let segment = RepresentativeSegment {
-        contig_id: 0,
-        orientation: GenomicOrientation::Forward,
-        reference_range: 0..12,
-        columns,
-    };
-    let evidence = mapq_evidence(if tie { 0 } else { 60 });
-    let mut record = FragmentRecord {
+    let mut source = source(0, chemistry, GenomicOrientation::Forward, &columns);
+    if tie {
+        source.mapq = 0;
+        source.tied = true;
+        source.acceptance = None;
+    }
+    let sequence = [raw_prefix, b"CGCGCGCGCGCG"].concat();
+    FragmentRecord {
         ordinal,
         qname: format!("fragment-{ordinal}").into_bytes(),
         r1: RawTemplateRead {
-            sequence: [raw_prefix, b"CGCGCGCGCGCG"].concat(),
-            quality: vec![b'I'; 14],
-            template_intervals: vec![RawInterval { start: 2, end: 14 }],
+            quality: vec![b'I'; sequence.len()],
+            template_end: sequence.len() as u64,
+            sequence,
         },
         r2: None,
-        annotations: Vec::new(),
         physical: Default::default(),
-        state: MappingState::Mapped,
         equal_best_distinct_identity: tie,
         search_limited: false,
-        representative: Some(RepresentativeAlignment {
-            relation: FragmentRelation::SingleEnd,
-            objective_score: 1,
-            query_only_insertions: Vec::new(),
-            segments: vec![segment],
-            transitions: Vec::new(),
-        }),
-        all_best: Some(AllBestInvariant {
-            raw_reference,
-            endpoint_boundaries: [Some(0), None],
-        }),
-        mapq_evidence: Some(evidence),
-        component_confidence: vec![ComponentConfidence {
-            assignment: ComponentAssignment {
-                chemistry: source,
-                pieces: vec![ComponentAssignmentPiece {
-                    shared_reference_range: None,
-                    reference_range: 0..12,
-                    raw_intervals: vec![ComponentRawInterval {
-                        role: ReadRole::R1,
-                        interval: RawInterval { start: 2, end: 14 },
-                    }],
-                }],
-            },
-            evidence: ComponentMapqEvidence {
-                placement: evidence,
-                preserved_competitors: 0,
-                changed_alone_competitors: 0,
-                changed_with_others_competitors: 0,
-            },
-        }],
-    };
-    if ordinal == 1 {
-        // A different internal I/D representation has the same physical ends.
-        let segment = &mut record.representative.as_mut().unwrap().segments[0];
-        segment.columns[5].1 = None;
-        segment.columns.insert(6, (None, Some(5)));
-        let common = record.all_best.as_mut().unwrap();
-        common.raw_reference[5].reference_coordinate = None;
+        mapq: source.mapq,
+        sources: vec![source],
     }
-    record
+}
+
+/// The other mate.
+#[allow(dead_code)]
+pub fn other(role: ReadRole) -> ReadRole {
+    match role {
+        ReadRole::R1 => ReadRole::R2,
+        ReadRole::R2 => ReadRole::R1,
+    }
 }

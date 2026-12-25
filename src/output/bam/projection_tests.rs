@@ -1,60 +1,133 @@
 use std::fs;
 
 use super::*;
-use crate::fragment_record::{
-    AllBestInvariant, BaseEvent, ComponentAssignmentPiece, ComponentConfidence,
-    ComponentMapqEvidence, ComponentRawInterval, FragmentRelation, RawInterval, RawObservationKey,
-    RawTemplateRead,
-};
-use crate::fragment_record::{MapqEvidence, SegmentTransitionKind};
+use crate::fragment_record::{AlignedColumn, BaseAcceptance, RawTemplateRead};
+use crate::mapper::align::BaseEvent;
 
 const READ_LEN: u64 = 23;
 
-fn paired_atom(offset: u64) -> RawAtom {
-    RawAtom {
-        first: RawObservationKey {
-            role: ReadRole::R1,
-            raw_offset: offset,
-        },
-        second: Some(RawObservationKey {
-            role: ReadRole::R2,
-            raw_offset: READ_LEN - 1 - offset,
-        }),
-    }
+fn both_mates(offset: u64) -> [Option<u64>; 2] {
+    [Some(offset), Some(READ_LEN - 1 - offset)]
 }
 
-fn component(start: u64, end: u64, reference_range: std::ops::Range<u64>) -> ComponentConfidence {
-    ComponentConfidence {
-        assignment: ComponentAssignment {
-            chemistry: ChemistryComparison::Dna,
-            pieces: vec![ComponentAssignmentPiece {
-                shared_reference_range: None,
-                reference_range,
-                raw_intervals: vec![
-                    ComponentRawInterval {
-                        role: ReadRole::R1,
-                        interval: RawInterval { start, end },
-                    },
-                    ComponentRawInterval {
-                        role: ReadRole::R2,
-                        interval: RawInterval {
-                            start: READ_LEN - end,
-                            end: READ_LEN - start,
-                        },
-                    },
-                ],
-            }],
-        },
-        evidence: ComponentMapqEvidence {
-            placement: MapqEvidence {
-                aligned_atoms: 21,
-                seed_supported_atoms: 21,
-                ..MapqEvidence::new(12, None)
-            },
-            preserved_competitors: 0,
-            changed_alone_competitors: 0,
-            changed_with_others_competitors: 0,
-        },
+/// Runs of one operation of a source with both mates, from an offset of R1.
+fn source(
+    contig_id: u64,
+    mapq: u8,
+    mut query: u64,
+    mut reference: u64,
+    runs: &[(BaseEvent, u64)],
+) -> AlignedSource {
+    let columns: Vec<AlignedColumn> = (runs.iter())
+        .flat_map(|&(event, length)| (0..length).map(move |_| event))
+        .map(|event| {
+            let raw = if event == BaseEvent::Deletion {
+                [None; 2]
+            } else {
+                both_mates(query)
+            };
+            let column = (raw, (event != BaseEvent::Insertion).then_some(reference));
+            query += u64::from(event != BaseEvent::Deletion);
+            reference += u64::from(event != BaseEvent::Insertion);
+            column
+        })
+        .collect();
+    let mut source = AlignedSource {
+        contig_id,
+        orientation: GenomicOrientation::Forward,
+        chemistry: ChemistryComparison::Dna,
+        mapq,
+        tied: false,
+        state_dependent: false,
+        has_shared_coordinates: false,
+        acceptance: Some(BaseAcceptance::Unrivaled),
+        intervals: Vec::new(),
+    };
+    source.set_columns(&columns);
+    source
+}
+
+/// Certainty decides what counts for methylation, not how a read aligns.
+#[test]
+fn matches_merge_across_certainty_and_mate_boundaries() {
+    let interval =
+        |certain, length, r1: Option<u32>, r2: Option<u32>, reference_start| AlignedInterval {
+            op: AlignedOp::Match { certain },
+            length,
+            read_start: [r1, r2],
+            reference_start,
+        };
+    let cigars = |source: &AlignedSource, role| -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let fasta = tmp.path().join("ref.fa");
+        fs::write(&fasta, format!(">c\n{}\n", "A".repeat(400))).unwrap();
+        let artifact = tmp.path().join("ref");
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let reference = CanonicalReference::open(&artifact).unwrap();
+        let read = BamRead {
+            role,
+            sequence: &[b'A'; 150],
+            quality: &[b'I'; 150],
+        };
+        let mut geometry = MateGeometry::default();
+        project_source_for_mate(0, source, &reference, read, &mut geometry)
+            .unwrap()
+            .iter()
+            .map(|piece| cigar_string(&piece.cigar))
+            .collect()
+    };
+    let mut source = source(0, 60, 0, 0, &[(BaseEvent::Exact, 1)]);
+    for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+        source.orientation = orientation;
+        // The mates overlap in 100 columns, and an uncertain part crosses the
+        // border of the overlap.
+        let [r1, r2]: [[Option<u32>; 4]; 2] = match orientation {
+            GenomicOrientation::Forward => [
+                [Some(0), Some(50), Some(80), None],
+                [None, Some(149), Some(119), Some(49)],
+            ],
+            GenomicOrientation::Reverse => [
+                [None, Some(149), Some(119), Some(49)],
+                [Some(0), Some(50), Some(80), None],
+            ],
+        };
+        source.intervals = [(false, 50), (false, 30), (true, 70), (true, 50)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (certain, length))| {
+                interval(certain, length, r1[i], r2[i], 100 + [0, 50, 80, 150][i])
+            })
+            .collect();
+        for role in ReadRole::ALL {
+            assert_eq!(cigars(&source, role), ["150M"], "{orientation:?} {role:?}");
+        }
+        // 80 bases before a boundary and 70 after it.
+        source.intervals = vec![
+            interval(
+                true,
+                80,
+                Some(if orientation == GenomicOrientation::Forward {
+                    0
+                } else {
+                    149
+                }),
+                None,
+                10,
+            ),
+            interval(
+                false,
+                70,
+                Some(if orientation == GenomicOrientation::Forward {
+                    80
+                } else {
+                    69
+                }),
+                None,
+                90,
+            ),
+        ];
+        assert_eq!(cigars(&source, ReadRole::R1), ["150M"], "{orientation:?}");
+        assert!(cigars(&source, ReadRole::R2).is_empty());
     }
 }
 
@@ -76,96 +149,43 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     let read = |sequence, quality| RawTemplateRead {
         sequence,
         quality: vec![quality; READ_LEN as usize],
-        template_intervals: vec![RawInterval {
-            start: 0,
-            end: READ_LEN,
-        }],
+        template_end: READ_LEN,
     };
-    let segment = |contig_id, reference_range, query_start, runs: &[(BaseEvent, u64)]| {
-        let mut query = query_start;
-        let mut reference_pos = reference_range;
-        let columns: Vec<_> = runs
-            .iter()
-            .flat_map(|&(event, length)| (0..length).map(move |_| event))
-            .map(|event| {
-                let column = (
-                    (event != BaseEvent::Deletion).then(|| paired_atom(query)),
-                    (event != BaseEvent::Insertion).then_some(reference_pos),
-                );
-                query += u64::from(event != BaseEvent::Deletion);
-                reference_pos += u64::from(event != BaseEvent::Insertion);
-                column
-            })
-            .collect();
-        RepresentativeSegment {
-            contig_id,
-            orientation: GenomicOrientation::Forward,
-            reference_range: reference_range..reference_pos,
-            columns,
-        }
-    };
-
     use BaseEvent::{Deletion, Exact, Insertion, OtherSubstitution};
-    let mut record = FragmentRecord {
+    let record = FragmentRecord {
         ordinal: 0,
         qname: b"junction".to_vec(),
         r1: read(sequence.clone(), b'I'),
         r2: Some(read(oriented_sequence(&sequence, true).unwrap(), b'J')),
-        annotations: Vec::new(),
         physical: Default::default(),
-        state: MappingState::Mapped,
         equal_best_distinct_identity: false,
         search_limited: false,
-        representative: Some(RepresentativeAlignment {
-            relation: FragmentRelation::Overlap {
-                r2_start_r1_index: 0,
-            },
-            objective_score: 12,
-            query_only_insertions: Vec::new(),
-            segments: vec![
-                segment(
-                    0,
-                    2,
-                    0,
-                    // Neither mate owns the deletion next to the unassigned
-                    // insertion. Both mates span the internal three-base deletion.
-                    &[
-                        (Insertion, 7),
-                        (Deletion, 2),
-                        (Exact, 2),
-                        (Insertion, 1),
-                        (Deletion, 3),
-                        (Exact, 2),
-                    ],
-                ),
-                segment(
-                    1,
-                    1,
-                    12,
-                    &[
-                        (Insertion, 2),
-                        (Exact, 4),
-                        (OtherSubstitution, 1),
-                        (Exact, 3),
-                        (Insertion, 1),
-                    ],
-                ),
-            ],
-            transitions: vec![SegmentTransitionKind::ObservedSplit],
-        }),
-        all_best: Some(AllBestInvariant {
-            raw_reference: Vec::new(),
-            endpoint_boundaries: [None; 2],
-        }),
-        mapq_evidence: Some(MapqEvidence {
-            aligned_atoms: 37,
-            seed_supported_atoms: 37,
-            ..MapqEvidence::new(1 << 40, Some(0))
-        }),
-        component_confidence: vec![component(7, 12, 2..11), component(14, 22, 1..9)],
+        mapq: 60,
+        sources: vec![
+            source(
+                0,
+                21,
+                7,
+                2,
+                // Neither mate owns the deletion next to the unassigned bases.
+                // Both mates span the internal three-base deletion.
+                &[
+                    (Deletion, 2),
+                    (Exact, 2),
+                    (Insertion, 1),
+                    (Deletion, 3),
+                    (Exact, 2),
+                ],
+            ),
+            source(
+                1,
+                33,
+                14,
+                1,
+                &[(Exact, 4), (OtherSubstitution, 1), (Exact, 3)],
+            ),
+        ],
     };
-    let right = &mut record.component_confidence[1].evidence.placement;
-    (right.aligned_atoms, right.seed_supported_atoms) = (33, 33);
     record.validate().unwrap();
 
     let standard = project_fragment(&record, &reference).unwrap();
@@ -200,33 +220,11 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     }
 
     // Every record has the MAPQ of its own source, and SA that of the other.
-    // After a limited search, a source of a tied fragment must cover a read.
-    for (tied, limited, covers_read, expected) in [
-        (false, false, false, [21, 33]),
-        (false, true, false, [21, 33]),
-        (true, false, false, [0, 33]),
-        (true, true, false, [0, 19]),
-        (true, true, true, [0, 33]),
-    ] {
-        let mut record = record.clone();
-        record.equal_best_distinct_identity = tied;
-        record.search_limited = limited;
-        let [left, right] = &mut record.component_confidence[..] else {
-            panic!("two sources")
-        };
-        left.evidence.placement.equal_best_candidates = 1 + u64::from(tied);
-        if covers_read {
-            right.assignment.pieces[0].raw_intervals[0].interval = RawInterval {
-                start: 0,
-                end: READ_LEN,
-            };
-        }
-        for row in project_fragment(&record, &reference).unwrap() {
-            let source = usize::try_from(row.ref_id).unwrap();
-            assert_eq!(row.mapq, expected[source]);
-            let linked = format!(",{},", expected[1 - source]);
-            assert!(row.sa.unwrap().contains(&linked));
-        }
+    for row in project_fragment(&record, &reference).unwrap() {
+        let source = usize::try_from(row.ref_id).unwrap();
+        assert_eq!(row.mapq, [21, 33][source]);
+        let linked = format!(",{},", [33, 21][source]);
+        assert!(row.sa.unwrap().contains(&linked));
     }
 
     // An ambiguous raw base in an aligned column still consumes query and
@@ -250,29 +248,13 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     // raw offsets across the deletion, but its immediate left flank is now
     // R2-only. Never skip that atom to assign the deletion to R1.
     let mut interrupted = record;
-    let segment = &mut interrupted.representative.as_mut().unwrap().segments[0];
-    let insert = segment
-        .columns
-        .iter()
-        .position(|c| c.0 == Some(paired_atom(9)))
+    let mut columns = interrupted.sources[0].columns();
+    let insert = (columns.iter())
+        .position(|column| column.0 == both_mates(9))
         .unwrap();
-    let r2 = segment.columns[insert]
-        .0
-        .as_mut()
-        .unwrap()
-        .second
-        .take()
-        .unwrap();
-    segment.columns.insert(
-        insert + 1,
-        (
-            Some(RawAtom {
-                first: r2,
-                second: None,
-            }),
-            None,
-        ),
-    );
+    let r2 = columns[insert].0[1].take();
+    columns.insert(insert + 1, ([None, r2], None));
+    interrupted.sources[0].set_columns(&columns);
     interrupted.validate().unwrap();
     let standard = project_fragment(&interrupted, &reference).unwrap();
     let has_left_deletion = |mate: Flags| {
