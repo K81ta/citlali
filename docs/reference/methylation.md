@@ -191,7 +191,7 @@ A reference copy can have T where the selected source has C (or A where its G is
 
 CITLALI changes the retained cytosines of the selected source together, including CpG, CHG and CHH, then rescores it and the retained alternatives with the same alignment model. A read C at a reference T, or its reverse-strand equivalent, is not treated as retained at that site. If an alternative gains more than the selected source and comes within the margin required for counting (Phred 20, or 30 after a [limited search](placement.md#limits-of-the-search)), native methylation counts from that source are withheld. An alternative can overlap the source on the same contig. This is a test of retained placements, not a genome-wide test of methylation-dependent mapping.
 
-This counting decision is saved for `export`. It does not remove reference coordinates, weaken a known 5′ endpoint, or change the alignment or MAPQ in either BAM projection. Compared with earlier formats, keeping a known endpoint can change which fragments are marked as duplicates. External tools consuming BAM do not automatically apply this rule.
+This counting decision is saved for `export`. It does not remove reference coordinates, weaken a known 5′ endpoint, or change the alignment or MAPQ in either BAM projection. External tools consuming BAM do not automatically apply this rule.
 
 ### Fragments with one known end
 

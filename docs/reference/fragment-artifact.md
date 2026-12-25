@@ -61,7 +61,7 @@ The Rust `AllBestInvariant` now exposes `endpoint_boundaries` in R1/R2 order ins
 
 Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
 
-The header starts with a format number. See [Compatibility](compatibility.md#saved-fragment-files) for which files this release can read.
+The header starts with a format number. See [Compatibility](compatibility.md) for which files this release can read.
 
 ## Placement and confidence
 
