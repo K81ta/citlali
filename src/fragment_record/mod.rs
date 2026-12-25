@@ -387,10 +387,6 @@ impl FragmentRecord {
         })
     }
 
-    pub(crate) fn confident_correspondence(&self, correspondence: &RawReferenceInvariant) -> bool {
-        self.correspondence_acceptance(correspondence).is_some()
-    }
-
     pub(crate) fn correspondence_confidence(&self) -> CorrespondenceConfidence<'_> {
         let sources = if self
             .representative
@@ -413,14 +409,6 @@ impl FragmentRecord {
             record: self,
             sources,
         }
-    }
-
-    fn correspondence_acceptance(
-        &self,
-        correspondence: &RawReferenceInvariant,
-    ) -> Option<CorrespondenceAcceptance> {
-        let index = self.correspondence_component(correspondence)?;
-        self.apply_source_acceptance(index, self.source_acceptance(index)?, correspondence)
     }
 
     fn source_acceptance(&self, index: usize) -> Option<CorrespondenceAcceptance> {

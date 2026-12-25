@@ -387,6 +387,7 @@ impl PlacementDiagnostics {
 
         let mask = record.end_mask(self.trim5, &[self.trim3]);
         if let Some(common) = &record.all_best {
+            let confidence = record.correspondence_confidence();
             for item in &common.raw_reference {
                 let (Some(id), Some(coord), Some(orientation)) =
                     (item.contig_id, item.reference_coordinate, item.orientation)
@@ -395,7 +396,7 @@ impl PlacementDiagnostics {
                 };
                 if item.technical
                     || item.primer
-                    || !record.confident_correspondence(item)
+                    || confidence.acceptance(item).is_none()
                     || !mask.retains(item.raw.role, item.raw.raw_offset)
                 {
                     continue;

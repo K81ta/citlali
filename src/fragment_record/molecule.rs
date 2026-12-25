@@ -200,11 +200,11 @@ impl FragmentRecord {
             if self.raw_read(role).is_none() {
                 continue;
             }
-            let endpoint = match self.molecule_endpoint(common, role, source.filter(|_| !chimeric))
-            {
-                Ok(endpoint) => endpoint,
-                Err(reason) => return Unavailable(reason),
-            };
+            let endpoint =
+                match self.molecule_endpoint(common, role, source.filter(|_| !chimeric), None) {
+                    Ok(endpoint) => endpoint,
+                    Err(reason) => return Unavailable(reason),
+                };
             source.get_or_insert(endpoint.chemistry);
             endpoints.push(endpoint);
         }
@@ -269,8 +269,11 @@ impl FragmentRecord {
             .all_best
             .as_ref()
             .expect("mapped record has all-best evidence");
-        let first = self.molecule_endpoint(common, ReadRole::R1, None);
-        let second = self.molecule_endpoint(common, ReadRole::R2, None);
+        let confidence = self
+            .equal_best_distinct_identity
+            .then(|| self.correspondence_confidence());
+        let first = self.molecule_endpoint(common, ReadRole::R1, None, confidence.as_ref());
+        let second = self.molecule_endpoint(common, ReadRole::R2, None, confidence.as_ref());
         match (first, second) {
             (Ok(endpoint), Err(KeyUnavailableReason::EndpointUnresolved))
             | (Err(KeyUnavailableReason::EndpointUnresolved), Ok(endpoint))
@@ -328,6 +331,7 @@ impl FragmentRecord {
         common: &AllBestInvariant,
         role: ReadRole,
         source: Option<ChemistryComparison>,
+        confidence: Option<&super::CorrespondenceConfidence<'_>>,
     ) -> Result<MoleculeEndpoint, KeyUnavailableReason> {
         use KeyUnavailableReason::{EndpointUnresolved, SourceUnresolved};
         // Physical Template slots retain masked raw observations. Only an
@@ -338,7 +342,7 @@ impl FragmentRecord {
             .iter()
             .find(|raw| raw.raw == target)
             .ok_or(EndpointUnresolved)?;
-        if self.equal_best_distinct_identity && !self.confident_correspondence(raw) {
+        if confidence.is_some_and(|confidence| confidence.acceptance(raw).is_none()) {
             return Err(EndpointUnresolved);
         }
         let orientation = raw.orientation.ok_or(EndpointUnresolved)?;
