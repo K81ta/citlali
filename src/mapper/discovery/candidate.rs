@@ -193,7 +193,7 @@ const COMPARED_CHAINS: usize = 512;
 #[derive(Clone, Copy)]
 struct Selection {
     anchors: usize,
-    /// Leading chains compared base by base when they exceed the anchors.
+    /// Leading chains compared base by base.
     compared: usize,
     /// Bits that a competitor may lack to the best chain on the same bases.
     gate: i32,
@@ -449,9 +449,8 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
     if seeds.len() <= limit {
         return false;
     }
-    // The order decides between equal seeds. In the whole reference, a read
-    // that begins before its contig comes before the end of the previous one.
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal() as i64, s.query_start));
+    // Merged seeds on one query and contig have distinct pairs of start
+    // coordinates: overlapping seeds on the same diagonal were coalesced.
     seeds.select_nth_unstable_by_key(limit, |s| {
         (
             Reverse(s.score()),
@@ -459,6 +458,7 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
             s.query,
             s.contig_id,
             s.support_reference_start,
+            s.query_start,
         )
     });
     seeds.truncate(limit);
@@ -670,9 +670,7 @@ impl<'a> Ranking<'a> {
             order,
             bits: vec![None; seeds.len()],
         };
-        if ranking.order.len() > limits.anchors {
-            ranking.compare(limits.compared)?;
-        }
+        ranking.compare(limits.compared)?;
         Ok(ranking)
     }
 
@@ -706,7 +704,7 @@ impl<'a> Ranking<'a> {
         Ok(self.bits(i)? + partner)
     }
 
-    /// More chains than anchors: compare the leading ones over all bases.
+    /// Rank the leading chains by their whole-sequence support.
     fn compare(&mut self, limit: usize) -> Result<(), MapperError> {
         let count = self.order.len().min(limit);
         let mut leading = Vec::with_capacity(count);
