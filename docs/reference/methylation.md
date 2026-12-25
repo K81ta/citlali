@@ -157,7 +157,7 @@ A molecule gives at most one call per site: methylated, unmethylated or NoCall.
 
 ### PCR copies
 
-Copies are grouped as in [BAM duplicate marking](bam.md#duplicate-marking). One representative fragment supplies the calls of the group, and it is the same fragment that the BAM leaves unmarked. Qualities from different copies are never added together to reach a call.
+Copies are grouped as in [BAM duplicate marking](bam.md#duplicate-marking). One representative fragment supplies the calls of the group, and it is the same fragment that the BAM leaves unmarked. A copy with a genomic source of MAPQ 20 or more is preferred, then the one with the greatest sum of base qualities, then the first in the input. The methylation state plays no role. Qualities from different copies are never added together to reach a call.
 
 With `--no-dedup`, each fragment supplies its qualifying observations separately even if another has identical ends. Two mates covering the same cytosine still supply a single call per fragment.
 

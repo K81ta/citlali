@@ -61,7 +61,7 @@ Molecule grouping uses the 5′ reference edge of each mate's first nontechnical
 
 The all-best facts store one optional endpoint boundary per mate, in R1/R2 order. The representative alignment records transitions between its segments.
 
-Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
+Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role in the keys. It is used only to [choose the representative](bam.md#duplicate-marking) of a group.
 
 The header starts with a format number. `citlali export` reads only the current fragment format. Run `citlali --version` to see the format supported by your executable. See [Compatibility](compatibility.md).
 

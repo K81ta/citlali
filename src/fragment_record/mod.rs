@@ -393,6 +393,13 @@ impl FragmentRecord {
         quality
     }
 
+    /// Whether a genomic source reaches the MAPQ that methylation calls and
+    /// common BAM filters require.
+    pub(crate) fn has_confident_source(&self) -> bool {
+        (0..self.component_confidence.len())
+            .any(|source| self.source_mapq(source) >= MIN_CORRESPONDENCE_QUALITY)
+    }
+
     fn covers_template_read(&self, assignment: &ComponentAssignment) -> bool {
         assignment.pieces.iter().any(|piece| {
             piece.raw_intervals.iter().any(|raw| {

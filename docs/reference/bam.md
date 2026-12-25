@@ -71,7 +71,7 @@ The MAPQ is calculated at export. Exporting an older format 8 fragment file agai
 
 Fragments are grouped as duplicates if their mates have the same **unclipped 5′ ends** and orientations and, for WGBS, the same conversion strands. The unclipped end is where the first base of the read would lie if every base before the first aligned one were aligned as well: `position - offset` for a read on the forward strand, and `position + 1 + offset` for a read on the reverse strand. Copies whose 5′ ends are soft-clipped by different lengths, for example at a tail, a primer or a sequencing error, therefore stay together. The end can lie outside the contig.
 
-For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role.
+For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role in the comparison.
 
 Single-end input uses the read’s own 5′ end and, if the read runs into an adapter, the resolved fragment length. Molecules that start at the same base but end at different ones, such as 72 bp and 88 bp cell-free DNA fragments, then stay separate. Reads without a resolved length, because they end inside the fragment or were trimmed beforehand, are compared only with each other. A sequencing error in the adapter can hide the length of one copy, which is then counted as a separate molecule.
 
@@ -85,7 +85,15 @@ If placements tie, the fragment can still be grouped when at least one of its ge
 
 Copies with a mate in a tied repeat can still be separated. A sequencing error or a search limit occasionally changes the set of tied placements of one copy, and with it the displayed one. See [known limitations](limitations.md#copies-in-a-repeat-can-stay-separate).
 
-One fragment represents each group: the one with the greatest sum of base qualities over the eligible template bases of its placed mates. An unplaced mate does not count, because it supports no calls. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
+One fragment represents each group. It is chosen in this order:
+
+1. A fragment with a confident source, that is, at least one genomic source with a [MAPQ](#estimated-mapq) of 20 or more, comes before one without. Only this yes-or-no property counts, not the MAPQ itself or the methylation calls.
+2. The greatest sum of base qualities over the eligible template bases of the placed mates. An unplaced mate does not count, because it supports no calls.
+3. The first in the input.
+
+Without the first rule, a copy with a sequencing error at a base that separates two similar places could represent the group because its other bases have slightly better qualities. The whole group would then give no calls, and it would disappear if the BAM is filtered by MAPQ.
+
+All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
 If a fragment is unmapped or all its sources are tied, the duplicate flag is not set and `ZD` is `unresolved`. A fragment without a matching copy has `ZD:Z:singleton`. So does a complete pair whose only copies have one placed mate, because several pairs can share that end. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
 

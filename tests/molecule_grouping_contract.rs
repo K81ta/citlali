@@ -1358,6 +1358,49 @@ fn only_the_placed_mate_ranks_copies_with_one_placed_mate() {
     }
 }
 
+#[test]
+fn a_copy_with_a_confident_source_represents_the_group_before_base_quality() {
+    let copy = |name, mapq, quality| {
+        let mut record = named(coordinate_record(0), name);
+        record.component_confidence[0].evidence.placement = mapq_evidence(mapq);
+        record.r1.quality.fill(quality);
+        record
+    };
+    for (records, representative, calls) in [
+        ([("a", 14, b'I'), ("b", 38, b'5')], "b", 6),
+        ([("a", 19, b'I'), ("b", 20, b'5')], "b", 6),
+        // Only the threshold counts, not the MAPQ itself.
+        ([("a", 38, b'5'), ("b", 21, b'I')], "b", 6),
+        ([("a", 21, b'I'), ("b", 38, b'I')], "a", 6),
+        ([("a", 14, b'5'), ("b", 3, b'I')], "b", 0),
+        ([("a", 3, b'I'), ("b", 14, b'I')], "a", 0),
+    ] {
+        let records = records.map(|(name, mapq, quality)| copy(name, mapq, quality));
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert!(!membership[representative]);
+            assert_eq!(duplicates(&membership).len(), 1);
+            assert_eq!(coverage.lines().count(), calls);
+        }
+    }
+}
+
+#[test]
+fn one_confident_source_of_a_tied_split_copy_is_enough() {
+    let copy = |name, mapq, quality| {
+        let mut record = repeat_start(name, 4);
+        record.component_confidence[1].evidence.placement = mapq_evidence(mapq);
+        record.r1.quality.fill(quality);
+        record
+    };
+    let records = [copy("weak", 19, b'I'), copy("confident", 20, b'5')];
+    let (coverage, membership, _) =
+        export_fixture(&records, MoleculeGroupingPolicy::Coordinate, false);
+    assert_eq!(duplicates(&membership), ["weak"]);
+    assert_eq!(coverage.lines().count(), 2);
+}
+
 /// A read that starts in a tied repeat and continues at `unique`.
 fn repeat_start(name: &str, unique: u64) -> FragmentRecord {
     let mut record = named(coordinate_record(2), name);
