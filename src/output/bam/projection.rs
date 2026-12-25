@@ -779,7 +779,11 @@ fn build_aligned_piece(
                     raw_base
                 };
                 let reference_base = reference_bases[(reference_pos - pos) as usize];
-                if read_base.eq_ignore_ascii_case(&reference_base) {
+                // SAM NM counts only definite A/C/G/T matches. Keep MD
+                // consistent with the edit count at ambiguous positions.
+                if read_base.eq_ignore_ascii_case(&reference_base)
+                    && matches!(reference_base, b'A' | b'C' | b'G' | b'T')
+                {
                     match_count = match_count
                         .checked_add(1)
                         .ok_or_else(|| "MD match count overflow".to_owned())?;

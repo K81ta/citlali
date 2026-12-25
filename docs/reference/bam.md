@@ -93,7 +93,7 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `YD` | Mapped methylation records | Bisulfite strand: `f` for `XG:Z:CT`, `r` for `XG:Z:GA` |
 | `RG` | Every record | Read-group ID from `--rg`, or `citlali` |
 
-`NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
+`NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. Only identical A, C, G and T bases count as matches; even two copies of the same ambiguous base count as a difference. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
 
 ### Conversion tags
 
