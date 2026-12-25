@@ -292,7 +292,7 @@ impl<'a> Lattice<'a> {
         }
     }
 
-    fn paths(
+    fn paths<const SKIP_EMPTY_R1: bool>(
         &self,
         max_mate_gap: u64,
         excluded: Option<&Component>,
@@ -307,7 +307,16 @@ impl<'a> Lattice<'a> {
         let mut ends = vec![End::EMPTY; stride];
         let cut = r.boundary.unwrap_or(r.length);
         let paired = 0 < self.left && self.left < stride;
-        let left_cells = if paired { self.left * cut } else { 0 };
+        // Exclusion leaves no R1 endpoint when the full mate belongs to
+        // the excluded exit. Its grid states cannot reach an R2 line:
+        // arcs stay in a window and mate joins only use accepted endpoints.
+        let skip_left = SKIP_EMPTY_R1
+            && paired
+            && excluded.is_some_and(|c| {
+                c.first == 0 && c.end == cut && self.lines[..self.left].iter().all(|l| l.ends_on(c))
+            });
+        let join_mates = paired && !skip_left;
+        let left_cells = if join_mates { self.left * cut } else { 0 };
         let mut previous = Vec::with_capacity(left_cells + r.length + stride);
         previous.resize(left_cells, End::EMPTY);
         let has_motif = !periods.is_empty();
@@ -326,10 +335,10 @@ impl<'a> Lattice<'a> {
             .map(|l| excluded.filter(|c| l.ends_on(c)))
             .collect();
         for (range, indices) in [(0..cut, 0..self.left), (cut..r.length, self.left..stride)] {
-            if indices.is_empty() {
+            if indices.is_empty() || (skip_left && range.start == 0) {
                 continue;
             }
-            if range.start > 0 && paired {
+            if range.start > 0 && join_mates {
                 joins = mate_joins(
                     &self.lines,
                     self.left,
@@ -448,7 +457,7 @@ impl<'a> Lattice<'a> {
                         row = end;
                     }
                     end.score -= end_clip;
-                    if paired && range.start == 0 {
+                    if join_mates && range.start == 0 {
                         previous[q * self.left + i] = end;
                     }
                     if end.score >= ends[i].score {
@@ -479,7 +488,7 @@ impl<'a> Lattice<'a> {
                 if end.score == UNREACHABLE {
                     continue;
                 }
-                if paired
+                if join_mates
                     && i < self.left
                     && (unlinked == NONE || end.score > previous[unlinked].score)
                 {
@@ -611,7 +620,7 @@ pub(in crate::mapper::placement) fn solve(
             }
             false
         };
-        let mut paths = lattice.paths(max_mate_gap, excluded, &background.periods);
+        let mut paths = lattice.paths::<true>(max_mate_gap, excluded, &background.periods);
         let mut shadowed = false;
         for p in &mut paths {
             shadowed |= refine(p);
@@ -620,7 +629,7 @@ pub(in crate::mapper::placement) fn solve(
         // support test. Revisit the same lattice with uniform inserts,
         // then compare all witnesses under the same full score.
         if shadowed {
-            for mut p in lattice.paths(max_mate_gap, excluded, &[]) {
+            for mut p in lattice.paths::<true>(max_mate_gap, excluded, &[]) {
                 p.score += background.explained(&p, &prep.relation);
                 refine(&mut p);
                 paths.push(p);

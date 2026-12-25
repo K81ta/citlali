@@ -668,6 +668,85 @@ fn convert_unmethylated(bases: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn omitting_an_endpoint_free_mate_preserves_the_excluded_witnesses() {
+    let reference = Random(88).bases(520);
+    let reads = vec![
+        reference[50..130].to_vec(),
+        reverse_complement(&reference[315..408]),
+    ];
+    let cases = vec![Case {
+        mode: AnalysisMode::Dna,
+        reads,
+    }];
+    each_case(&reference, cases, |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mapper = mapper(&memory, true);
+        let build = |mate, start, end| domain::Domain {
+            mate,
+            contig: 0,
+            start,
+            end,
+            orientation: GenomicOrientation::Forward,
+            comparison: ComparisonPolicy::Dna,
+        };
+        let domains = [build(0, 30, 150), build(1, 280, 440)];
+        let storage = ReferenceWindows::new(&mapper, &domains, &[]).unwrap();
+        let windows = storage.windows(&domains, &[]);
+        let prep = PreparedRelation::new(&mapper, mapper.profiles.basic_key(), &windows).unwrap();
+        let cut = prep.relation.boundary.expect("separated");
+        assert_eq!(cut, 80);
+        let left = Component {
+            first: 0,
+            end: cut,
+            span: domains[0].span(20, 20 + cut),
+            comparison: ComparisonPolicy::Dna,
+            score: 0,
+        };
+        // Signs are window-relative reference coordinate minus fragment query offset.
+        for r1_shifts in [vec![20], vec![20, 21]] {
+            let lattice = Lattice::new(
+                &prep,
+                &windows.basic,
+                &[r1_shifts, vec![-46, -45, -44]],
+                mapper.policy,
+            );
+            let period = periodic::Period {
+                length: 1,
+                prefix: (0..=prep.relation.length)
+                    .map(|i| i as i64 * (1 << 32))
+                    .collect(),
+                open: 1 << 32,
+            };
+            for excluded in [
+                left,
+                Component { first: 1, ..left },
+                Component {
+                    end: cut - 1,
+                    ..left
+                },
+            ] {
+                for periods in [&[][..], std::slice::from_ref(&period)] {
+                    let old = lattice.paths::<false>(1000, Some(&excluded), periods);
+                    let new = lattice.paths::<true>(1000, Some(&excluded), periods);
+                    assert!(!old.is_empty());
+                    if lattice.left == 1 && excluded == left {
+                        assert!(old
+                            .iter()
+                            .all(|w| w.components.iter().all(|c| c.first >= cut)));
+                    }
+                    assert_eq!(old.len(), new.len());
+                    for (a, b) in old.iter().zip(&new) {
+                        assert_eq!(a.cmp_identity(b), std::cmp::Ordering::Equal);
+                        assert_eq!(a.score, b.score);
+                        assert_eq!(a.components, b.components);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn a_copy_that_fits_only_unmethylated_cpgs_still_masks_the_source() {
     let mut random = Random(11);
     let mut element = random.bases(120);
