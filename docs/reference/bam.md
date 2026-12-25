@@ -43,7 +43,7 @@ Mate coordinates and flags come from the representative alignment.
 
 A primary alignment carries the MAPQ of the whole fragment. A supplementary alignment carries the MAPQ of its own genomic source. Each `SA` entry gives the MAPQ of the alignment it refers to. If placements tie, every alignment has MAPQ 0.
 
-The estimate starts from the score margin over the best competing placement, in Phred units. It cannot exceed the number of aligned, seed-supported positions, or the following maximum:
+The estimate starts from the score margin over the best competing placement, in Phred units. When no competitor score is available, it starts from the number of aligned, seed-supported positions instead. The estimate cannot exceed that support or any applicable cap:
 
 | Situation | Estimate |
 | --- | --- |
@@ -51,7 +51,7 @@ The estimate starts from the score margin over the best competing placement, in 
 | Search stopped at a limit, with a known competitor | Margin minus 10, at most 60 |
 | Complete search without a competitor | At most 30 |
 | Search stopped at a limit, without a competitor | At most 20 |
-| Another placement may compete but was not resolved | At most 19 |
+| Another placement may compete but was not resolved | As above, and at most 19 |
 
 The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It is a general rule and was not fitted to a data set. It also applies at MAPQ 20, the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement). A single substitution at a high-quality base gives a margin of about 21.7. It can therefore reach MAPQ 20 only after a complete search. After a limited search, the margin must be at least 30.
 

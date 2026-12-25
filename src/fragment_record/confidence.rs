@@ -81,16 +81,16 @@ impl MapqEvidence {
             return 0;
         }
         let support = i128::from(self.aligned_atoms.min(self.seed_supported_atoms)).max(1);
-        let margin = self
-            .best_competitor_score
-            .map_or(support, |score| margin_phred(self.best_score, score));
-        let (margin, cap) = if self.unresolved_competitor {
-            (margin, 19)
-        } else if self.competitor_absent_censored {
-            (margin, if search_limited { 20 } else { 30 })
-        } else {
-            (margin - allowance(search_limited), i128::from(MAX_MAPQ))
-        };
+        let margin = self.best_competitor_score.map_or(support, |score| {
+            margin_phred(self.best_score, score) - allowance(search_limited)
+        });
+        let mut cap = i128::from(MAX_MAPQ);
+        if self.competitor_absent_censored {
+            cap = cap.min(if search_limited { 20 } else { 30 });
+        }
+        if self.unresolved_competitor {
+            cap = cap.min(19);
+        }
         margin.clamp(1, support.min(cap)) as u8
     }
 }
@@ -148,6 +148,34 @@ mod tests {
         ] {
             assert_eq!(negligible(margin, false), unlimited);
             assert_eq!(negligible(margin, true), limited);
+        }
+    }
+
+    #[test]
+    fn an_unresolved_competitor_does_not_bypass_the_limited_search_penalty() {
+        const NAT: i64 = 1 << 32;
+        // These score gaps give margins of 21 and 35 Phred, respectively.
+        for (score_gap, unflagged, flagged) in [(5 * NAT, 11, 11), (81 * NAT / 10, 25, 19)] {
+            let mut evidence = MapqEvidence::new(100 * NAT, Some(100 * NAT - score_gap));
+            evidence.aligned_atoms = 60;
+            evidence.seed_supported_atoms = 60;
+            assert_eq!(evidence.mapq(true, false), unflagged);
+            evidence.unresolved_competitor = true;
+            assert_eq!(evidence.mapq(true, false), flagged);
+        }
+    }
+
+    #[test]
+    fn the_limited_search_penalty_does_not_reduce_support_without_a_competitor_score() {
+        for (support, complete, limited) in [(50, 30, 20), (18, 18, 18)] {
+            let mut evidence = MapqEvidence::new(0, None);
+            evidence.aligned_atoms = support;
+            evidence.seed_supported_atoms = support;
+            assert_eq!(evidence.mapq(false, false), complete);
+            assert_eq!(evidence.mapq(true, false), limited);
+            evidence.unresolved_competitor = true;
+            assert_eq!(evidence.mapq(false, false), complete.min(19));
+            assert_eq!(evidence.mapq(true, false), limited.min(19));
         }
     }
 
