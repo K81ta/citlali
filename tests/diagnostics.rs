@@ -234,9 +234,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
                         .unwrap()
                         .is_empty()
             );
-            if source["unmarked_anchor_support"].is_null() {
-                assert_eq!(mapping["separated_fallback"], true);
-            }
+            assert!(source["unmarked_anchor_support"].is_boolean());
         }
         assert!(fragment["report"]["mapq"].is_u64());
         assert!(fragment["quantification"]["route"].is_string());
@@ -254,12 +252,19 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     ));
     // A tied overlap is compared with the separated mates, a clear one is not.
     assert!(some(&|f| f["mapping"]["separated_fallback"] == true));
-    // A questioned overlap that wins retained only its marked anchors.
-    assert!(some(&|f| f["mapping"]["placement"]["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["unmarked_anchor_support"].is_null())));
+    // When the questioned overlap wins, its unmarked anchors still support
+    // the selected source. They do not overrule a tied placement.
+    assert!(some(&|f| {
+        f["mapping"]["separated_fallback"] == true
+            && f["report"]["physical_resolution"] == "direct_overlap"
+            && f["report"]["equal_best_distinct_identity"] == true
+            && f["report"]["mapq"] == 0
+            && f["mapping"]["placement"]["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["unmarked_anchor_support"] == true)
+    }));
     assert!(some(&|f| {
         f["mapping"]["separated_fallback"] == false
             && f["report"]["physical_resolution"] == "direct_overlap"
