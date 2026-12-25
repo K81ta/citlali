@@ -904,14 +904,7 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
             }
 
             let cal = format!("cal-{out}");
-            let settings = [
-                "--pairs",
-                "5",
-                "--trim-range",
-                "0:0:1",
-                "--ignore-range",
-                "0:0:1",
-            ];
+            let settings = ["--pairs", "5", "--trim-range", "0:0:1"];
             execute(&["calibrate", "meth"], &cal, &input, &settings);
             let metadata =
                 fs::read_to_string(root.join(cal).join("calibrate-metadata.tsv")).unwrap();
@@ -1023,8 +1016,6 @@ fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
                     "--pairs",
                     "1",
                     "--trim-range",
-                    "0:0:1",
-                    "--ignore-range",
                     "0:0:1",
                 ])
                 .output()

@@ -5,6 +5,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use noodles_bam::{self as bam, bai};
+use noodles_bgzf::VirtualPosition;
 use noodles_core::Position;
 use noodles_csi::{
     self as csi,
@@ -51,7 +52,7 @@ const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
 
 const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const HTS_CODEC_BUFFER_RESERVATION_BYTES: usize = 128 * 1024 + HTS_WRITE_BUFFER_BYTES;
-const HTS_INDEX_ENTRY_RESERVATION_BYTES: usize = 256;
+const HTS_BIN_ENTRY_RESERVATION_BYTES: usize = 256;
 // An alignment in an ancestor bin may add its own chunk and split one leaf
 // chunk. Include spare capacity and the copies noodles makes during optimization.
 pub(super) const HTS_INDEX_CROSSING_RESERVATION_BYTES: usize = 128;
@@ -64,41 +65,53 @@ pub(super) fn hts_base_bytes(
     reference: &CanonicalReference,
     index_kind: BamIndexKind,
 ) -> Result<usize, BamOutputError> {
+    hts_base_bytes_for_lengths(
+        reference.contigs().iter().map(|contig| contig.base_length),
+        index_kind,
+    )
+}
+
+fn hts_base_bytes_for_lengths(
+    lengths: impl IntoIterator<Item = u64>,
+    index_kind: BamIndexKind,
+) -> Result<usize, BamOutputError> {
     let (min_shift, depth, has_linear_index) = match index_kind {
         BamIndexKind::Bai => (CSI_MIN_SHIFT, 5_u32, true),
         BamIndexKind::Csi { .. } => (CSI_MIN_SHIFT, CSI_DEPTH, false),
     };
-    let mut index_entries = 0_u64;
-    for contig in reference.contigs() {
-        let length = contig.base_length.max(1);
+    let overflow =
+        || BamOutputError::Configuration("HTS index memory reservation exceeds usize".to_owned());
+    let mut bin_entries = 0_u64;
+    let mut linear_slots = 0_u64;
+    for length in lengths {
+        let length = length.max(1);
         for level in 0..=depth {
             let span = 1_u64 << (min_shift + 3 * level);
-            index_entries = index_entries
+            bin_entries = bin_entries
                 .checked_add(length.div_ceil(span))
-                .ok_or_else(|| {
-                    BamOutputError::Configuration("HTS index reservation entry overflow".to_owned())
-                })?;
+                .ok_or_else(overflow)?;
         }
         if has_linear_index {
-            let span = 1_u64 << min_shift;
-            index_entries = index_entries
-                .checked_add(length.div_ceil(span))
-                .ok_or_else(|| {
-                    BamOutputError::Configuration(
-                        "HTS linear-index reservation overflow".to_owned(),
-                    )
-                })?;
+            let windows = length.div_ceil(1_u64 << min_shift);
+            // Noodles grows one Vec<VirtualPosition> per contig with resize.
+            // Allow its four-slot minimum and both the old (below windows)
+            // and new (at most twice windows) buffers during growth.
+            let slots = windows.checked_mul(3).ok_or_else(overflow)?.max(4);
+            linear_slots = linear_slots.checked_add(slots).ok_or_else(overflow)?;
         }
     }
-    let index_bytes = usize::try_from(index_entries)
+    let bin_bytes = usize::try_from(bin_entries)
         .ok()
-        .and_then(|entries| entries.checked_mul(HTS_INDEX_ENTRY_RESERVATION_BYTES))
-        .ok_or_else(|| {
-            BamOutputError::Configuration("HTS index memory reservation exceeds usize".to_owned())
-        })?;
-    index_bytes
-        .checked_add(HTS_CODEC_BUFFER_RESERVATION_BYTES)
-        .ok_or_else(|| BamOutputError::Configuration("HTS memory reservation overflow".to_owned()))
+        .and_then(|entries| entries.checked_mul(HTS_BIN_ENTRY_RESERVATION_BYTES))
+        .ok_or_else(overflow)?;
+    let linear_bytes = usize::try_from(linear_slots)
+        .ok()
+        .and_then(|slots| slots.checked_mul(size_of::<VirtualPosition>()))
+        .ok_or_else(overflow)?;
+    bin_bytes
+        .checked_add(linear_bytes)
+        .and_then(|bytes| bytes.checked_add(HTS_CODEC_BUFFER_RESERVATION_BYTES))
+        .ok_or_else(overflow)
 }
 
 pub(super) struct BamWriter {
@@ -527,6 +540,55 @@ fn index_alignment_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bai_linear_index_reservation_covers_vector_growth() {
+        use noodles_csi::binning_index::index::reference_sequence::index::Index as _;
+
+        // Grow through every window of the largest BAI contig. Check both
+        // live storage and a reallocation holding the two capacities at once.
+        let len = 1 << 29;
+        let windows = len >> CSI_MIN_SHIFT;
+        let chunk = Chunk::new(1_u64.into(), 2_u64.into());
+        let mut linear = LinearIndex::new();
+        for i in 1..=windows {
+            let previous = linear.capacity();
+            let end = Position::new(i << CSI_MIN_SHIFT).unwrap();
+            linear.update(CSI_MIN_SHIFT as u8, 5, end, end, chunk);
+            let capacity = linear.capacity();
+            let during_growth = capacity + if capacity != previous { previous } else { 0 };
+            assert!(during_growth <= (3 * i).max(4));
+        }
+    }
+
+    #[test]
+    fn bai_reserves_linear_slots_separately_from_bins() {
+        let window = 1_u64 << CSI_MIN_SHIFT;
+        let csi = BamIndexKind::Csi {
+            min_shift: CSI_MIN_SHIFT,
+            depth: CSI_DEPTH,
+        };
+        for (length, slots) in [(1, 4), (window, 4), (window + 1, 6), (1 << 29, 3 << 15)] {
+            // One extra CSI root bin, but no BAI linear offsets.
+            let bai_bytes = hts_base_bytes_for_lengths([length], BamIndexKind::Bai).unwrap();
+            let csi_bytes = hts_base_bytes_for_lengths([length], csi).unwrap();
+            assert_eq!(
+                bai_bytes + HTS_BIN_ENTRY_RESERVATION_BYTES,
+                csi_bytes + slots * size_of::<VirtualPosition>(),
+            );
+        }
+        let lengths = [1, window + 1];
+        let bai_bytes = hts_base_bytes_for_lengths(lengths, BamIndexKind::Bai).unwrap();
+        let csi_bytes = hts_base_bytes_for_lengths(lengths, csi).unwrap();
+        assert_eq!(
+            bai_bytes + 2 * HTS_BIN_ENTRY_RESERVATION_BYTES,
+            csi_bytes + (4 + 6) * size_of::<VirtualPosition>(),
+        );
+        assert!(
+            hts_base_bytes_for_lengths(std::iter::repeat_n(u64::MAX, 64), BamIndexKind::Bai)
+                .is_err()
+        );
+    }
 
     #[test]
     fn csi_index_retains_a_hit_past_the_bai_coordinate_limit() {
