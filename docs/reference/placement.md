@@ -52,7 +52,7 @@ A source supported by any marked hit has an [unresolved competitor](bam.md#estim
 
 Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
 
-The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
+The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. While scoring a span, CITLALI skips partial alignments that cannot reach the required score, even with the best possible scores on the remaining bases and the cheapest gaps needed to reach the endpoint. Ties at the required score are retained. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
 ## Split fragments
 

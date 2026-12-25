@@ -11,66 +11,93 @@ pub(in crate::mapper::placement) struct RefinementScratch {
 
 impl RefinementScratch {
     pub(in crate::mapper::placement) fn bytes(width: usize) -> usize {
-        2 * (width + 1) * size_of::<[i64; 3]>()
+        2 * width * size_of::<[i64; 3]>()
     }
 
     pub(in crate::mapper::placement) fn new(width: usize) -> Self {
         Self {
-            previous: Vec::with_capacity(width + 1),
-            current: Vec::with_capacity(width + 1),
+            previous: Vec::with_capacity(width),
+            current: Vec::with_capacity(width),
         }
     }
 }
 
-/// The exact affine optimum of `rows` against `bases` reference classes in a
-/// band of (insertions, deletions). Both ends of the path are matches.
+/// The exact banded affine score if it reaches the floor; both ends must match.
 pub(in crate::mapper::placement) fn affine_score(
     scratch: &mut RefinementScratch,
     rows: &[[i64; 5]],
     bases: usize,
     class: impl Fn(usize) -> usize,
     (ins, del): (usize, usize),
+    (lower, mut remaining): (i64, i128),
     policy: WholeFragmentScorePolicy,
 ) -> i64 {
+    const DEAD: [i64; 3] = [UNREACHABLE; 3];
     let (n, m) = (rows.len(), bases);
-    let unreachable = [UNREACHABLE; 3];
-    // Reset the active prefix before scoring, keeping the allocated rows
-    // for the next span or competitor.
-    scratch.previous.resize(m + 1, unreachable);
-    scratch.current.resize(m + 1, unreachable);
+    if scratch.previous.len() < m {
+        scratch.previous.resize(m, DEAD);
+        scratch.current.resize(m, DEAD);
+    }
     let mut last = scratch.previous.as_mut_slice();
     let mut row = scratch.current.as_mut_slice();
-    last.fill(unreachable);
-    row.fill(unreachable);
-    last[0][0] = 0;
+    last[0] = [0, UNREACHABLE, UNREACHABLE];
+    let mut live = 0..1;
     let open = policy.gap_open_cost as i64;
     let extend = policy.gap_extend_cost as i64;
-    for i in 1..n {
-        let begin = i.saturating_sub(ins).max(1);
-        let end = m.min(i + del);
-        row[begin - 1] = unreachable;
-        if end < m {
-            row[end + 1] = unreachable;
-        }
-        let emission = &rows[i - 1];
-        let mut left = unreachable;
-        for ((cell, diagonal), (j, above)) in row[begin..=end]
-            .iter_mut()
-            .zip(&last[begin - 1..end])
-            .zip((begin..=end).zip(&last[begin..=end]))
-        {
+    for (index, emission) in rows[..n - 1].iter().enumerate() {
+        let i = index + 1;
+        remaining -= i128::from(emission.iter().copied().max().unwrap().max(0));
+        let required = (i128::from(lower) - remaining).max(i128::from(UNREACHABLE)) as i64;
+        // Leave the last base of each span for the required terminal match.
+        let begin = i.saturating_sub(ins).max(1).max(live.start);
+        let end = (m - 1).min(i + del);
+        let prior = |j| if live.contains(&j) { last[j] } else { DEAD };
+        let mut diagonal = prior(begin - 1);
+        let mut left = DEAD;
+        let mut next = 0..0;
+        for j in begin..=end {
+            if j > live.end && left == DEAD {
+                break;
+            }
+            let above = prior(j);
             let matched = diagonal[0] + emission[class(j - 1)];
             let inserted = (above[0] - open).max(above[1] - extend);
             let deleted = (left[0] - open).max(left[2] - extend);
-            // A successor uses the best score or extends the same gap.
-            left = [matched.max(inserted).max(deleted), inserted, deleted];
-            *cell = left;
+            diagonal = above;
+            let best = matched.max(inserted).max(deleted);
+            // To reach (n - 1, m - 1), this many net gap bases are unavoidable.
+            // Allow either gap to extend: even choosing the wrong direction
+            // here only makes the bound more optimistic.
+            let away = (n - 1 - i).abs_diff(m - 1 - j) as i64;
+            let reach = if away == 0 {
+                best
+            } else {
+                (best - open).max(inserted.max(deleted) - extend) - (away - 1) * extend
+            };
+            left = if reach < required {
+                DEAD
+            } else {
+                if next.is_empty() {
+                    next.start = j;
+                }
+                next.end = j + 1;
+                [best, inserted, deleted]
+            };
+            row[j] = left;
         }
+        if next.is_empty() {
+            return UNREACHABLE;
+        }
+        live = next;
         std::mem::swap(&mut last, &mut row);
     }
-    // The chosen span must end with a match. The final row's other states
-    // cannot contribute to it.
-    last[m - 1][0] + rows[n - 1][class(m - 1)]
+    if live.contains(&(m - 1)) {
+        let score = last[m - 1][0] + rows[n - 1][class(m - 1)];
+        if score >= lower {
+            return score;
+        }
+    }
+    UNREACHABLE
 }
 
 /// Recompute the exact affine optimum inside one retained pair of spans.
@@ -79,14 +106,13 @@ fn refine_span(
     scratch: &mut RefinementScratch,
     scores: &mut Vec<(Component, i64)>,
     component: &Component,
-    prep: &PreparedRelation,
+    route: &RouteEmissions,
     window: &PreparedWindow<'_>,
     policy: WholeFragmentScorePolicy,
 ) -> i64 {
     let n = component.end - component.first;
     let span = component.span;
     let m = (span.end - span.start) as usize;
-    let route = prep.emissions(&window.domain);
     let upper = route.upper(component);
     let (ins, del) = gap_band(
         n,
@@ -119,6 +145,7 @@ fn refine_span(
         m,
         |r| window.class(start + r),
         (ins, del),
+        (component.score, upper.score),
         policy,
     );
     if scores.len() < scores.capacity() {
@@ -159,13 +186,15 @@ pub(super) fn refine_path(
             .expect("a diagonal stays inside its prepared window");
         // An existing equal-length path whose deficit cannot fund even
         // the two opens needed to leave its diagonal is already optimal.
-        if component.fixed_diagonal(
-            prep.emissions(&window.domain).upper(component).score,
-            policy,
-        ) {
+        let route = prep.emissions(&window.domain);
+        if component.fixed_diagonal(route.upper(component).score, policy) {
             continue;
         }
-        let exact = refine_span(scratch, scores, component, prep, window, policy);
+        let exact = refine_span(scratch, scores, component, route, window, policy);
+        debug_assert!(
+            exact >= component.score,
+            "the sparse path attains its score"
+        );
         path.score += exact - component.score;
         component.score = exact;
     }
@@ -222,11 +251,12 @@ pub(super) fn refine_path(
             };
             let n = joined.end - joined.first;
             let m = (joined.span.end - joined.span.start) as usize;
-            let upper = prep.emissions(&window.domain).upper(&joined).score;
+            let route = prep.emissions(&window.domain);
+            let upper = route.upper(&joined).score;
             if upper - Cost::from(policy.gap_cost(n.abs_diff(m))) <= Cost::from(joined.score) {
                 continue;
             }
-            joined.score = refine_span(scratch, scores, &joined, prep, window, policy);
+            joined.score = refine_span(scratch, scores, &joined, route, window, policy);
             let improved = prefix + joined.score - separate;
             if improved > choice.0 {
                 choice = (improved, i, joined);
@@ -245,5 +275,176 @@ pub(super) fn refine_path(
             end = first;
         }
         path.components.reverse();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapper::align::MethConversion;
+    use std::cell::Cell;
+
+    fn policy(open: u64, extend: u64) -> WholeFragmentScorePolicy {
+        WholeFragmentScorePolicy {
+            gap_open_cost: open,
+            gap_extend_cost: extend,
+            substitution_cost: 17,
+            segment_open_cost: 40,
+        }
+    }
+
+    // Unpruned full matrix, with distinct match/insertion/deletion states.
+    fn dense(
+        rows: &[[i64; 5]],
+        reference: &[u8],
+        band: (usize, usize),
+        p: WholeFragmentScorePolicy,
+    ) -> i64 {
+        let (n, m) = (rows.len(), reference.len());
+        let (open, extend) = (p.gap_open_cost as i64, p.gap_extend_cost as i64);
+        let mut matrix = vec![vec![[UNREACHABLE; 3]; m + 1]; n + 1];
+        matrix[0][0][0] = 0;
+        for i in 1..=n {
+            for j in 1..=m {
+                if i.saturating_sub(j) > band.0 || j.saturating_sub(i) > band.1 {
+                    continue;
+                }
+                let [a, b, c] = matrix[i - 1][j - 1];
+                let [ma, ia, da] = matrix[i - 1][j];
+                let [ml, il, dl] = matrix[i][j - 1];
+                matrix[i][j] = [
+                    a.max(b).max(c) + rows[i - 1][usize::from(reference[j - 1])],
+                    (ma.max(da) - open).max(ia - extend),
+                    (ml.max(il) - open).max(dl - extend),
+                ];
+            }
+        }
+        matrix[n][m][0]
+    }
+
+    #[test]
+    fn threshold_preserves_the_banded_optimum_including_ties() {
+        let mut state = 241u32;
+        let mut draw = |n| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 12) as usize) % n
+        };
+        let mut scratch = RefinementScratch::default();
+        for comparison in [
+            ComparisonPolicy::Dna,
+            ComparisonPolicy::Meth(MethConversion::C2T),
+            ComparisonPolicy::Meth(MethConversion::G2A),
+        ] {
+            for _ in 0..256 {
+                let (n, m) = (1 + draw(18), 1 + draw(18));
+                let (open, extend) = (3 + draw(12), 1 + draw(3));
+                let p = policy(open as u64, extend as u64);
+                let band = (n.saturating_sub(m) + draw(n), m.saturating_sub(n) + draw(m));
+                let rows: Vec<_> = (0..n)
+                    .map(|_| {
+                        let scores = std::array::from_fn(|_| draw(35) as i64 - 17);
+                        b"ACGTN".map(|b| {
+                            prepare_reference_base(b).score(scores, comparison, p.substitution_cost)
+                        })
+                    })
+                    .collect();
+                let reference: Vec<_> = (0..m).map(|_| draw(5) as u8).collect();
+                let upper = rows
+                    .iter()
+                    .map(|r| i128::from(*r.iter().max().unwrap()))
+                    .sum();
+                let exact = dense(&rows, &reference, band, p);
+                for floor in [exact.saturating_sub(1), exact, exact + 1, 0] {
+                    // The dense sentinel is not a score on unreachable spans.
+                    let floor = floor.max(-10_000);
+                    assert_eq!(
+                        affine_score(
+                            &mut scratch,
+                            &rows,
+                            m,
+                            |j| reference[j] as usize,
+                            band,
+                            (floor, upper),
+                            p
+                        ),
+                        if exact >= floor { exact } else { UNREACHABLE },
+                        "{comparison:?}, {n}x{m}, band {band:?}, floor {floor}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tight_floor_only_visits_the_diagonal_and_its_neighbors() {
+        let n = 100;
+        let rows = vec![[10; 5]; n];
+        let class_calls = Cell::new(0);
+        let class = |_| {
+            class_calls.set(class_calls.get() + 1);
+            0
+        };
+        let score = affine_score(
+            &mut RefinementScratch::default(),
+            &rows,
+            n,
+            class,
+            (n, n),
+            (1000, 1000),
+            policy(6, 2),
+        );
+        assert_eq!(score, 1000);
+        assert!(class_calls.get() <= 4 * n);
+    }
+
+    #[test]
+    fn an_unreachable_merge_floor_does_not_poison_a_looser_cache_lookup() {
+        let rows = vec![[4, -3, -3, -3, 0]; 5];
+        let mut upper = EmissionUpper::default();
+        let mut prefix = vec![upper];
+        for row in &rows {
+            upper.include(*row.iter().max().unwrap());
+            prefix.push(upper);
+        }
+        let comparison = ComparisonPolicy::Dna;
+        let orientation = GenomicOrientation::Forward;
+        let route = RouteEmissions {
+            key: (orientation, comparison),
+            rows,
+            prefix,
+        };
+        let window = PreparedWindow {
+            domain: Domain {
+                mate: 0,
+                contig: 0,
+                orientation,
+                comparison,
+                start: 0,
+                end: 6,
+            },
+            classes: &[2; 6],
+        };
+        let mut joined = Component {
+            first: 0,
+            end: 5,
+            span: window.domain.span(0, 6),
+            comparison,
+            score: 0,
+        };
+        let mut scores = Vec::with_capacity(2);
+        let mut scratch = RefinementScratch::default();
+        let p = policy(4, 2);
+        let exact = dense(&route.rows, window.classes, (5, 6), p);
+        assert!(exact < joined.score);
+        assert_eq!(
+            refine_span(&mut scratch, &mut scores, &joined, &route, &window, p),
+            UNREACHABLE
+        );
+        joined.score = exact;
+        assert_eq!(
+            refine_span(&mut scratch, &mut scores, &joined, &route, &window, p),
+            exact
+        );
+        assert_eq!(scores.len(), 2);
     }
 }

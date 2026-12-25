@@ -281,14 +281,20 @@ impl Mapper<'_> {
             return Ok(lower);
         }
         memory.ensure(n * size_of::<Row>() + m + RefinementScratch::bytes(m))?;
-        Ok(affine_score(
+        let score = affine_score(
             &mut RefinementScratch::new(m),
             &rows,
             m,
             |r| usize::from(classes[r]),
             band,
+            (lower, upper.score),
             self.policy,
-        ))
+        );
+        debug_assert!(
+            score >= lower,
+            "the original path bounds the rescored optimum"
+        );
+        Ok(score)
     }
 
     fn row(&self, likelihoods: [i64; 4], comparison: ComparisonPolicy) -> Row {
@@ -799,6 +805,12 @@ mod tests {
                 m,
                 |r| usize::from(classes[r]),
                 (n, m),
+                (
+                    0,
+                    rows.iter()
+                        .map(|r| i128::from(*r.iter().max().unwrap()))
+                        .sum(),
+                ),
                 policy,
             );
             let coordinates = || {
