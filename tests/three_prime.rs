@@ -395,8 +395,6 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
             artifact.to_str().unwrap(),
             "-r",
             reference,
-            "--projection",
-            "quantification",
             "-e",
             emit,
             "-o",
@@ -430,11 +428,8 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
     ] {
         let direct = root.join(format!("direct-{name}"));
         let actual = root.join(format!("actual-{name}"));
-        let projected = root.join(format!("projected-{name}"));
         map(&direct, five, three);
         replay(&original, &actual, &flags);
-        // The quantification BAM projection itself is an export option.
-        replay(&direct, &projected, &[]);
         for file in [
             "methylation.cov.gz",
             "methylation.merged_CpG.cov.gz",
@@ -450,8 +445,8 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
             );
         }
         assert_eq!(
-            bam::content(&actual.join("quantification.bam")),
-            bam::content(&projected.join("quantification.bam"))
+            bam::content(&actual.join("alignments.bam")),
+            bam::content(&direct.join("alignments.bam"))
         );
         let observed = report(&actual);
         let fresh = report(&direct);

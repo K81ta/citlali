@@ -487,9 +487,6 @@ impl ArtifactWriter {
         if target_bytes == 0 || target_bytes > MAX_BLOCK {
             return Err(err("invalid artifact block target"));
         }
-        let parent = path.parent().ok_or("artifact path has no parent")?;
-        std::fs::create_dir_all(parent).map_err(err)?;
-        let file = File::create_new(path).map_err(err)?;
         let json_len = metadata.catalog.encoded_json_len().map_err(err)?;
         let admitted_json = json_len
             .checked_mul(4)
@@ -523,6 +520,14 @@ impl ArtifactWriter {
         let metadata_bytes = IO_BUFFER_BYTES
             .checked_add(metadata.catalog.owned_bytes())
             .ok_or("artifact metadata allocation overflow")?;
+        // Admit both the header and the retained writer state before touching
+        // the path. They use the same credit as the temporary buffers are freed.
+        account
+            .ensure(account.accounted_bytes.max(metadata_bytes))
+            .map_err(ArtifactError::Resource)?;
+        let parent = path.parent().ok_or("artifact path has no parent")?;
+        std::fs::create_dir_all(parent).map_err(err)?;
+        let file = File::create_new(path).map_err(err)?;
         let mut out = BufWriter::with_capacity(IO_BUFFER_BYTES, file);
         let mut artifact_hash = Sha256::new();
         let length = (header.len() as u32).to_le_bytes();
@@ -532,9 +537,7 @@ impl ArtifactWriter {
         }
         drop(header);
         drop(catalog_json);
-        account
-            .ensure(metadata_bytes)
-            .map_err(ArtifactError::Resource)?;
+        drop(account.split_off_bytes(account.accounted_bytes - metadata_bytes));
         Ok(Self {
             out,
             artifact_hash,
@@ -1243,6 +1246,36 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn rejected_header_does_not_create_the_artifact_or_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let reference = fixture_reference(temp.path());
+        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let mut metadata =
+            ArtifactMetadata::new(&fixture_catalog(&reference), &reference, &memory).unwrap();
+        let before = memory.snapshot().current_bytes;
+
+        let small = MemoryBudget::new(IO_BUFFER_BYTES).unwrap();
+        let path = temp.path().join("small/mapping.citlali-fragments");
+        assert!(matches!(
+            ArtifactWriter::create(&path, &metadata, 512, &small),
+            Err(ArtifactError::Resource(_))
+        ));
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(small.snapshot().current_bytes, 0);
+
+        metadata.contigs[0].name = "x".repeat(MAX_HEADER);
+        let path = temp.path().join("oversized/mapping.citlali-fragments");
+        let error = ArtifactWriter::create(&path, &metadata, 512, &memory)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "artifact header exceeds size limit");
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(memory.snapshot().current_bytes, before);
     }
 
     #[test]

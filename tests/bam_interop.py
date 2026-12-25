@@ -19,6 +19,9 @@ PAIRED = [
     ("wgbs_fragment", 147, "left", 71),
     ("wgbs_copy", 99 | 0x400, "left", 55),
     ("wgbs_copy", 147 | 0x400, "left", 71),
+    # The unmapped mate shares the mapped mate's coordinate, not its mapped status.
+    ("partial", 0x49, "left", 55),
+    ("partial", 0x85, "left", 55),
 ]
 SINGLE = [
     ("unique", 0, "c0", 11),
@@ -62,19 +65,33 @@ def validate(bam, fasta, picard, expected, regions, root):
         name, flag, chrom, pos, mapq, cigar, rnext, pnext, tlen, _, _, *tags = line.split("\t")
         flag, pos = int(flag), int(pos)
         counts[(name, flag, chrom, pos)] += 1
-        tags = {tag: value for tag, _, value in (field.split(":", 2) for field in tags)}
+        fields = {tag: (kind, value) for tag, kind, value in (field.split(":", 2) for field in tags)}
+        tags = {tag: value for tag, (_, value) in fields.items()}
+        assert "ZC" not in tags and "ZY" not in tags, (bam, line)
         assert tags.get("RG") == READ_GROUP["ID"], (bam, line)
+        assert tags.get("ZT") == "0", (bam, line)
+        assert tags.get("ZD") in {"singleton", "resolved_group", "unresolved"}, (bam, line)
         if not paired:
             assert (rnext, pnext, tlen) == ("*", "0", "0") and "MC" not in tags, (bam, line)
         else:
-            assert rnext == "=" and tags.get("MC") == "42M" and tags.get("YD") == "f", (bam, line)
+            assert rnext == "=", (bam, line)
+            assert tags.get("MC") == (None if flag & 0x8 else "42M"), (bam, line)
+        if paired and not (flag & 0x4):
+            assert fields.get("YD") == ("Z", "f") and tags.get("XG") == "CT", (bam, line)
+            assert tags.get("XR") == ("GA" if flag & 0x10 else "CT"), (bam, line)
+        else:
+            assert not {"XG", "XR", "YD"} & tags.keys(), (bam, line)
         if name == "split":
             split.append((f"{chrom},{pos},+,{cigar},{mapq},{tags['NM']};", tags.get("SA")))
+            assert tags.get("ZK") == ("component=0" if chrom == "c0" else "component=1"), (bam, line)
+        else:
+            assert "ZK" not in tags, (bam, line)
         if not (flag & 0x4):
             assert "NM" in tags and "MD" in tags, (bam, line)
-            # Clip and insert operations consume no reference bases. D and N do.
+        if chrom != "*":
+            # Placed unmapped mates occupy one reference base for indexed lookup.
             length = sum(int(n) for n in re.findall(r"(\d+)[MDN=X]", cigar))
-            spans.append((chrom, pos, pos + length - 1, line))
+            spans.append((chrom, pos, pos + max(length, 1) - 1, line))
     assert counts == Counter(expected), (bam, counts)
     if not paired:
         assert len(split) == 2 and split[0] == split[1][::-1], (bam, split)
@@ -112,10 +129,15 @@ def main():
     with TemporaryDirectory(prefix="citlali-bam-interop-") as directory:
         root = Path(directory)
         (root / "paired.fa").write_bytes((paired / "reference.fa").read_bytes())
+        for role in ["R1", "R2"]:
+            original = (paired / f"wgbs_{role}.fastq").read_text()
+            _, seq, _, qual = original.splitlines()[:4]
+            if role == "R2":
+                seq = "N" * len(seq)
+            (root / f"paired_{role}.fq").write_text(f"{original}@partial\n{seq}\n+\n{qual}\n")
         check(citlali, picard, root, "meth", "paired.fa",
-              ("-d", "directional", "-1", paired / "wgbs_R1.fastq",
-               "-2", paired / "wgbs_R2.fastq"), PAIRED,
-              [("left", 96, 96), ("left", 97, 97), ("left", 112, 112),
+              ("-d", "directional", "-1", "paired_R1.fq", "-2", "paired_R2.fq"), PAIRED,
+              [("left", 55, 55), ("left", 96, 96), ("left", 97, 97), ("left", 112, 112),
                ("left", 113, 113), ("right", 1, 250)])
         fasta = FIXTURES / "candidate-chimera.fa"
         (root / "single.fa").write_bytes(fasta.read_bytes())

@@ -11,7 +11,7 @@ Every run and export writes both reports:
 | `citlali.html` | Report for the browser, in one file |
 | `citlali.json` | [The same results and more](../reference/reports.md) for programs |
 
-`run` also saves `mapping.citlali-fragments`, the mapping result that `export` reads. Use `--no-fragments` to omit it.
+`run` also saves `mapping.citlali-fragments`, the mapping result that `export` reads. Budget disk space for it separately from the BAM, coverage files and temporary sort files. As a sizing example, at 300 bytes per read pair, 30× nominal sequencing depth of a 3.1 Gb genome with 2×150 bp reads would produce about 93 GB of saved fragments. Actual size depends on read length, quality and compression. Use `--no-fragments` if you will not need to re-export.
 
 Select the other outputs with `-e` / `--emit`, separated by commas. A selection replaces the default.
 
@@ -45,7 +45,7 @@ Here, counting ignores six extra bases at R2’s 5′ end and two at both 3′ e
 
 To export fragment files from CITLALI 0.3.0 or earlier, use the release that wrote them. To use CITLALI 0.4.0, remap the original FASTQs. See [compatibility](../reference/compatibility.md).
 
-Use `--projection quantification` to export `quantification.bam` and its index for external base-counting tools. It requires BAM output. See the [quantification projection](../reference/bam.md#quantification-projection).
+Use `--emit bam` for the same alignment projection as `run`, or `--emit coverage` for native molecular CpG counts. External callers can use the ordinary BAM, but follow their own rules for mate overlaps, filtering, and methylation. See [counting with an external caller](../reference/bam.md#counting-with-an-external-caller).
 
 ## Export molecular patterns
 
