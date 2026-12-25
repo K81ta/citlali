@@ -23,7 +23,7 @@ If a write fails for lack of disk space, check **both the output filesystem and 
 | Symptom | What to do |
 | --- | --- |
 | Output path exists | Reuse a completed reference with `-r`; for a new preparation, run, or export choose a new output path. |
-| Preparation stopped before completing | Rerun from the FASTA. On Linux, Ctrl-C and SIGTERM clean up the unfinished reference. A forced stop such as SIGKILL can leave a temporary directory; it is not a completed reference. |
+| Preparation stopped before completing | Rerun from the FASTA. On Unix (including Linux and macOS), Ctrl-C and SIGTERM clean up the unfinished reference. A forced stop such as SIGKILL can leave a temporary directory; it is not a completed reference. |
 | Invalid FASTA name or sequence | Check for empty, duplicate or invalid SAM contig names and unsupported sequence characters, then prepare again. |
 | Cannot read a prepared reference | Pass the directory created by `citlali prepare` to `--ref`, not the FASTA or an individual index file. If the error names a file inside the correct directory, check that the file exists and is readable. |
 | Required index missing | Prepare the original FASTA in a new directory with `--indexes dna` for `run dna`, or `--indexes meth` for `run meth` and `calibrate meth`. Use the new directory with `--ref`. Export does not require search indexes. |

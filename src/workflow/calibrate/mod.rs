@@ -18,7 +18,7 @@ use crate::molecule::MoleculeConsumer;
 use crate::reference::CanonicalReference;
 use crate::runtime::{
     budget::resolve_memory_budget, external_sort::SpillDiskTracker, memory::MemoryBudget,
-    publish::StagedDir,
+    publish::StagedDir, status,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -174,12 +174,12 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         memory.budget_bytes,
     )?;
     let inputs = request.input.into_lanes()?;
-    eprintln!(
-        "citlali: {} distinct placements, {} distinct quantifications on the same first {} {unit}",
+    status(format_args!(
+        "{} distinct placements, {} distinct quantifications on the same first {} {unit}",
         plan.groups.len(),
         plan.conditions.len(),
         request.pairs
-    );
+    ))?;
     let r1 = normalize_adapter("--adapter1", request.adapters[0].as_deref())?;
     let r2 = normalize_adapter("--adapter2", request.adapters[1].as_deref())?;
     let adapters = [r1.candidates(), r2.candidates()];
@@ -352,11 +352,11 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         comparisons,
     };
     report::write(staged.path(), &report)?;
-    eprintln!(
-        "citlali: {actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s",
+    status(format_args!(
+        "{actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s",
         map_elapsed.as_secs_f64(),
         quant_elapsed.as_secs_f64()
-    );
+    ))?;
     temp.close().map_err(|e| e.to_string())?;
     staged.publish().map_err(|e| e.to_string())
 }

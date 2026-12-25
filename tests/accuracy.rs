@@ -4,6 +4,9 @@
 //! (UCSC hg38, 0-based 30,000,000-30,100,000):
 //!   python3 benchmarks/simulate.py example/genome.fa.gz \
 //!     tests/fixtures/accuracy --pairs 200
+#[path = "support/cli.rs"]
+mod cli;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -39,7 +42,7 @@ fn read_gzip(path: &Path) -> String {
 }
 
 fn citlali(arguments: &[&str], paths: &[(&str, &Path)]) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_citlali"));
+    let mut command = Command::new(cli::binary());
     command.args(arguments).args(["-t", "2", "-m", "512MiB"]);
     for (flag, path) in paths {
         command.arg(flag).arg(path);
@@ -56,9 +59,11 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
     let root = tempfile::tempdir().unwrap();
     let (reference, run) = (root.path().join("ref"), root.path().join("run"));
     let fasta = Path::new(env!("CARGO_MANIFEST_DIR")).join("example/genome.fa.gz");
-    citlali(
-        &["prepare", fasta.to_str().unwrap(), "-i", "meth"],
-        &[("-o", &reference)],
+    cli::assert_success(
+        &cli::prepare_command(&fasta, &reference)
+            .args(["-i", "meth", "-t", "2", "-m", "512MiB"])
+            .output()
+            .unwrap(),
     );
     let reads = fixtures().join(condition);
     citlali(

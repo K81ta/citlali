@@ -228,7 +228,24 @@ impl BamWriter {
         index_kind: BamIndexKind,
         platform: Option<SamPlatform>,
     ) -> Result<Self, BamOutputError> {
-        let header = build_sam_header(reference, library, platform)?;
+        Self::create_with_header(
+            path,
+            build_sam_header(reference, library, platform)?,
+            read_group_id(library),
+            compression_level,
+            worker_count,
+            index_kind,
+        )
+    }
+
+    fn create_with_header(
+        path: &Path,
+        header: sam::Header,
+        read_group: &str,
+        compression_level: u32,
+        worker_count: usize,
+        index_kind: BamIndexKind,
+    ) -> Result<Self, BamOutputError> {
         if compression_level > 9 {
             return Err(BamOutputError::Configuration(
                 "compression_level must be in 0..=9".to_owned(),
@@ -249,13 +266,13 @@ impl BamWriter {
         Ok(Self {
             path: path.to_owned(),
             writer,
+            reference_sequence_count: header.reference_sequences().len(),
             header,
             index: NoodlesIndexBuilder::new(index_kind),
             pending_index: PendingIndexQueue::new(),
-            reference_sequence_count: reference.contigs().len(),
             records: 0,
             mapped_records: 0,
-            read_group: read_group_id(library).to_owned(),
+            read_group: read_group.to_owned(),
         })
     }
 
@@ -584,27 +601,16 @@ mod tests {
     #[test]
     fn multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries() {
         use crate::output::bam::sort_record::BamDuplicateState;
-        use crate::reference::CanonicalReference;
 
         let tmp = tempfile::tempdir().unwrap();
-        let fasta = tmp.path().join("ref.fa");
-        // Small reference for CanonicalReference; we write records directly past 2^29
-        // via BamWriter::create with CSI index kind.
-        std::fs::write(&fasta, b">chr1\nACGTACGTACGTACGT\n").unwrap();
-        let ref_dir = tmp.path().join("ref");
-        crate::reference::test_support::prepare_reference_base(&fasta, &ref_dir).unwrap();
-        let reference = CanonicalReference::open(&ref_dir).unwrap();
-
-        let library = LibraryMetadata {
-            sample_label: Some("sample1".to_owned()),
-
-            library_label: Some("lib1".to_owned()),
-            read_group: Some("rg1".to_owned()),
-            paired: false,
-            end_intervals: Default::default(),
-            molecule_grouping: Default::default(),
-            adapter_candidates: Vec::new(),
-        };
+        // A real long-contig BAM dictionary needs no equally large FASTA or
+        // search index. Every record below lies within the declared bounds.
+        let header: sam::Header = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:{}\n@RG\tID:rg1\tSM:sample1\tLB:lib1\tPL:ILLUMINA\n",
+            (1 << 29) + 100_000
+        )
+        .parse()
+        .unwrap();
 
         let high_pos: i32 = (1 << 29) + 100;
         let make_records = || -> Vec<BamProjectedRecord> {
@@ -652,7 +658,8 @@ mod tests {
             let bam_path = tmp.path().join(format!("w{workers}.bam"));
             let csi_path = tmp.path().join(format!("w{workers}.bam.csi"));
             let mut writer =
-                BamWriter::create(&bam_path, &reference, &library, 6, workers, kind, None).unwrap();
+                BamWriter::create_with_header(&bam_path, header.clone(), "rg1", 6, workers, kind)
+                    .unwrap();
             for rec in make_records() {
                 writer.write_record(rec).unwrap();
             }
@@ -687,7 +694,58 @@ mod tests {
             .records()
             .map(Result::unwrap)
             .collect();
-        assert!(!hits.is_empty());
-        assert!(hits.iter().any(|r| r.name().unwrap() == "read-01000"));
+        let expected: Vec<_> = (995..=1005).map(|i| format!("read-{i:05}")).collect();
+        let names: Vec<_> = hits.iter().map(|r| r.name().unwrap().to_string()).collect();
+        assert_eq!(names, expected);
+
+        // The diagnostics CI job enables external validation after installing
+        // both tools. The regular Rust test still exercises the full CSI path.
+        if let Some(jar) = std::env::var_os("CITLALI_TEST_PICARD_JAR") {
+            use std::process::Command;
+            let bam_path = &outputs[1].2;
+            let indexed = Command::new("samtools")
+                .arg("view")
+                .arg(bam_path)
+                .arg(format!("chr1:{query_start}-{query_end}"))
+                .output()
+                .unwrap();
+            assert!(
+                indexed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&indexed.stderr)
+            );
+            let text = std::str::from_utf8(&indexed.stdout).unwrap();
+            let external: Vec<_> = text
+                .lines()
+                .map(|line| line.split('\t').next().unwrap())
+                .collect();
+            assert_eq!(external, expected);
+
+            // No reference sequence is supplied, so this verifies structure
+            // and index offsets, not the record's reference-dependent NM.
+            // Picard warns about BAI's limit from the dictionary length even
+            // when the BAM has CSI. Keep all other validation enabled.
+            let valid = Command::new("java")
+                .arg("-jar")
+                .arg(&jar)
+                .args(["ValidateSamFile", "--INPUT"])
+                .arg(bam_path)
+                .args([
+                    "--MODE",
+                    "SUMMARY",
+                    "--INDEX_VALIDATION_STRINGENCY",
+                    "EXHAUSTIVE",
+                    "--IGNORE",
+                    "REF_SEQ_TOO_LONG_FOR_BAI",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                valid.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&valid.stdout),
+                String::from_utf8_lossy(&valid.stderr)
+            );
+        }
     }
 }

@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
 concurrency:
   group: github-pages
   cancel-in-progress: false
@@ -21,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Generate CLI reference
         run: cargo run --quiet --locked -p citlali-maintenance --bin generate-cli-reference > docs/reference/cli.md
       - name: Build documentation

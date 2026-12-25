@@ -1,5 +1,8 @@
 //! Signal the actual CLI only after its workspace contains unfinished data.
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
+
+#[path = "support/cli.rs"]
+mod cli;
 
 use signal_hook::{
     consts::{SIGINT, SIGKILL, SIGTERM},
@@ -14,8 +17,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-const CLI: &str = env!("CARGO_BIN_EXE_citlali");
 
 fn has_spill(dir: &Path) -> bool {
     fs::read_dir(dir)
@@ -93,17 +94,14 @@ fn wait_for_signal_exit(mut child: Child, group: bool) -> std::process::Output {
 }
 
 #[test]
-fn linux_interrupts_remove_only_the_invocations_workspace() {
+fn unix_interrupts_remove_only_the_invocations_workspace() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let fasta = root.join("ref.fa");
     fs::write(&fasta, b">chr1\nACTGACTGACTGACTGACTGACTGACTGACTG\n").unwrap();
     let reference = root.join("ref");
-    assert!(Command::new(CLI)
-        .arg("prepare")
-        .arg(fasta)
-        .args(["-i", "dna", "-o"])
-        .arg(&reference)
+    assert!(cli::prepare_command(&fasta, &reference)
+        .args(["-i", "dna"])
         .status()
         .unwrap()
         .success());
@@ -131,10 +129,10 @@ for sample in first second; do
     "$@" -o "$out/$sample"
 done"#,
             );
-            bash.process_group(0).arg(&outputs).arg(CLI);
+            bash.process_group(0).arg(&outputs).arg(cli::binary());
             bash
         } else {
-            Command::new(CLI)
+            Command::new(cli::binary())
         };
         // Feeding a flow of unmapped reads keeps the run alive until signalled,
         // regardless of CI speed. It exercises ordering and sorting without
@@ -213,7 +211,7 @@ fn interrupted_prepare_removes_its_stage_and_preserves_its_siblings() {
     fs::write(sibling.join("keep"), b"another job").unwrap();
     let target = root.join("reference");
     for signal in [SIGINT, SIGTERM] {
-        let mut child = Command::new(CLI)
+        let mut child = Command::new(cli::binary())
             .arg("prepare")
             .arg(&fasta)
             .args(["-i", "dna", "-t", "1", "-o"])

@@ -48,7 +48,7 @@ def single_end_reads(fasta):
     return "".join(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n" for name, seq in reads)
 
 
-def validate(bam, fasta, picard, expected, regions, root):
+def validate(bam, fasta, picard, expected, regions, root, g2a_fragments):
     # Sequential decode: every record, no filters and no index query.
     lines = run("samtools", "view", "--no-PG", "-h", bam, cwd=root, capture=True).splitlines()
     groups = [
@@ -77,8 +77,10 @@ def validate(bam, fasta, picard, expected, regions, root):
             assert rnext == "=", (bam, line)
             assert tags.get("MC") == (None if flag & 0x8 else "42M"), (bam, line)
         if paired and not (flag & 0x4):
-            assert fields.get("YD") == ("Z", "f") and tags.get("XG") == "CT", (bam, line)
-            assert tags.get("XR") == ("GA" if flag & 0x10 else "CT"), (bam, line)
+            g2a = name in g2a_fragments
+            assert fields.get("YD") == ("Z", "r" if g2a else "f"), (bam, line)
+            assert tags.get("XG") == ("GA" if g2a else "CT"), (bam, line)
+            assert tags.get("XR") == ("GA" if g2a != bool(flag & 0x10) else "CT"), (bam, line)
         else:
             assert not {"XG", "XR", "YD"} & tags.keys(), (bam, line)
         if name == "split":
@@ -110,7 +112,7 @@ def validate(bam, fasta, picard, expected, regions, root):
     return records
 
 
-def check(citlali, picard, root, kind, fasta, reads, expected, regions):
+def check(citlali, picard, root, kind, fasta, reads, expected, regions, g2a_fragments=()):
     run("samtools", "faidx", fasta, cwd=root)
     run(citlali, "prepare", fasta, "-o", "ref-" + kind, *MEMORY, cwd=root)
     source, replay = f"{kind}-run", f"{kind}-export"
@@ -118,9 +120,50 @@ def check(citlali, picard, root, kind, fasta, reads, expected, regions):
     run(citlali, "run", kind, *reads, "-o", source, *common, "--rg", READ_GROUP["ID"],
         "--sample", READ_GROUP["SM"], "--library", READ_GROUP["LB"], cwd=root)
     run(citlali, "export", f"{source}/mapping.citlali-fragments", "-o", replay, *common, cwd=root)
-    stored = validate(f"{source}/alignments.bam", fasta, picard, expected, regions, root)
-    exported = validate(f"{replay}/alignments.bam", fasta, picard, expected, regions, root)
+    stored = validate(f"{source}/alignments.bam", fasta, picard, expected, regions, root, g2a_fragments)
+    exported = validate(f"{replay}/alignments.bam", fasta, picard, expected, regions, root, g2a_fragments)
     assert exported == stored, f"{kind}: exported alignment records differ from run"
+
+
+def read_pair_fixture(root, pairs):
+    for mate in (0, 1):
+        (root / f"R{mate + 1}.fq").write_text("".join(
+            f"@{name}\n{reads[mate]}\n+\n{'I' * len(reads[mate])}\n"
+            for name, reads in pairs
+        ))
+
+
+def other_methylation_directions(citlali, picard, root, paired):
+    fasta = (paired / "reference.fa").read_text()
+    directional = tuple(
+        (paired / f"wgbs_R{mate}.fastq").read_text().splitlines()[1]
+        for mate in (1, 2)
+    )
+    # Swapping the original-top fixture's mates gives R1 from the
+    # complementary-top strand without changing the genomic source.
+    target = root / "pbat"
+    target.mkdir()
+    (target / "ref.fa").write_text(fasta)
+    read_pair_fixture(target, [("ctot", directional[::-1])])
+    check(citlali, picard, target, "meth", "ref.fa",
+          ("-d", "pbat", "-1", "R1.fq", "-2", "R2.fq"),
+          [("ctot", 83, "left", 71), ("ctot", 163, "left", 55)],
+          [("left", 55, 55), ("left", 112, 112), ("right", 1, 250)])
+
+    # Mix original-top and complementary-bottom sources in one
+    # non-directional library. The latter uses the G-to-A search space.
+    right = "".join(fasta.split(">right\n")[1].splitlines()).replace("G", "A")
+    converted = (right[54:96], right[70:112].translate(str.maketrans("ACGT", "TGCA"))[::-1])
+    target = root / "non-directional"
+    target.mkdir()
+    (target / "ref.fa").write_text(fasta)
+    read_pair_fixture(target, [("ot", directional), ("ctob", converted)])
+    check(citlali, picard, target, "meth", "ref.fa",
+          ("-d", "non-directional", "-1", "R1.fq", "-2", "R2.fq"),
+          [("ot", 99, "left", 55), ("ot", 147, "left", 71),
+           ("ctob", 99, "right", 55), ("ctob", 147, "right", 71)],
+          [("left", 55, 55), ("right", 55, 55), ("right", 112, 112), ("right", 113, 113)],
+          g2a_fragments={"ctob"})
 
 
 def main():
@@ -139,6 +182,7 @@ def main():
               ("-d", "directional", "-1", "paired_R1.fq", "-2", "paired_R2.fq"), PAIRED,
               [("left", 55, 55), ("left", 96, 96), ("left", 97, 97), ("left", 112, 112),
                ("left", 113, 113), ("right", 1, 250)])
+        other_methylation_directions(citlali, picard, root, paired)
         fasta = FIXTURES / "candidate-chimera.fa"
         (root / "single.fa").write_bytes(fasta.read_bytes())
         (root / "single.fq").write_text(single_end_reads(fasta))

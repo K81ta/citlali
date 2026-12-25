@@ -24,13 +24,15 @@ For analysis, use a computer with **at least 16 GB of installed RAM**. That is a
 
 ## Build from source
 
-To build CITLALI, install Rust with rustup and a C compiler. The checkout pins the Rust toolchain in `rust-toolchain.toml`. Cargo builds the bundled Zstandard library; leave `ZSTD_SYS_USE_PKG_CONFIG` unset to use it. Clone the repository and install the executable:
+To build CITLALI, install Rust 1.91 or newer and a C compiler. Rustup is optional. Cargo builds the bundled Zstandard library; leave `ZSTD_SYS_USE_PKG_CONFIG` unset to use it. Check out a release tag and install the executable:
 
 ```sh
-git clone https://github.com/K81ta/citlali.git
+git clone --branch v0.4.0 --depth 1 https://github.com/K81ta/citlali.git
 cd citlali
 cargo install --path . --locked
 citlali --version
 ```
+
+Replace `v0.4.0` with the release tag you want to build. Older tags, including `v0.4.0`, pin a toolchain when using rustup. To select an already installed, supported toolchain for an older tag, use `cargo +<toolchain> install --path . --locked`.
 
 The checkout contains the same `example/` as the release archives. Stay in it for the [first run](get-started.md). Building the documentation or installing downstream tools is not required.

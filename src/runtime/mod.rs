@@ -19,3 +19,14 @@ pub(crate) fn input_file_error(
         format!("cannot read {kind} {}: {error}", path.display()),
     )
 }
+
+/// A closed status stream must not prevent a workflow from publishing results.
+pub(crate) fn status(message: impl std::fmt::Display) -> Result<(), String> {
+    use std::io::{self, Write};
+
+    match writeln!(io::stderr().lock(), "citlali: {message}") {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(format!("write status to stderr: {error}")),
+    }
+}

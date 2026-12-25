@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
 jobs:
   package:
     name: Package (${{ matrix.platform }})
@@ -57,12 +60,17 @@ jobs:
       - name: Build the native executable
         shell: bash
         run: |
-          rustup toolchain install
-          rustup target add "$TARGET"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
           cargo build --release --locked --target "$TARGET" --bin citlali
       - name: Test the command line on the release target
         shell: bash
-        run: cargo test --release --locked --target "$TARGET" --test cli
+        run: >-
+          cargo test --release --locked --target "$TARGET"
+          --test cli --test cli_mapping --test cli_outputs --test fastq_streams
+      - name: Test Unix cancellation on macOS
+        if: runner.os == 'macOS' && github.event_name != 'push'
+        shell: bash
+        run: cargo test --release --locked --target "$TARGET" --test cancellation
       - name: Archive and test the packaged executable
         shell: bash
         run: |
@@ -71,6 +79,9 @@ jobs:
           cp -R licenses example release-package/
           tar -czf "citlali-$PLATFORM.tar.gz" -C release-package "$EXE" LICENSE licenses example
           tar -xzf "citlali-$PLATFORM.tar.gz" -C release-smoke
+          for notice in LICENSE licenses/*.txt; do
+            cmp "$notice" "release-smoke/$notice"
+          done
           cli="./release-smoke/$EXE"
           version=$("$cli" -V)
           expected_tag=

@@ -882,3 +882,62 @@ fn calibrate_no_dedup_counts_identical_coordinate_paired_fragments_separately() 
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn closed_stderr_does_not_prevent_workflow_publication() {
+    use std::{os::fd::OwnedFd, os::unix::net::UnixStream, process::Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/paired-workflows");
+    let reference = temp.path().join("ref");
+    run(&[
+        "prepare",
+        s(&fixture.join("reference.fa")),
+        "-i",
+        "meth",
+        "-o",
+        s(&reference),
+        "-t",
+        "1",
+        "-m",
+        "256MiB",
+    ]);
+
+    for (command, output_file) in [
+        ("run", "methylation.cov.gz"),
+        ("calibrate", "calibrate-metadata.tsv"),
+    ] {
+        let output = temp.path().join(command);
+        let (reader, stderr) = UnixStream::pair().unwrap();
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_citlali"))
+            .args([
+                command,
+                "meth",
+                "-d",
+                "directional",
+                "-t",
+                "1",
+                "-m",
+                "256MiB",
+            ])
+            .arg("-r")
+            .arg(&reference)
+            .arg("-1")
+            .arg(fixture.join("wgbs_R1.fastq"))
+            .arg("-2")
+            .arg(fixture.join("wgbs_R2.fastq"))
+            .arg("-o")
+            .arg(&output)
+            .stderr(Stdio::from(OwnedFd::from(stderr)))
+            .status()
+            .unwrap();
+
+        assert!(status.success(), "{command}: {status}");
+        assert!(
+            output.join(output_file).is_file(),
+            "{command} did not publish its result"
+        );
+    }
+}

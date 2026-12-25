@@ -1,4 +1,5 @@
 mod calibrate;
+use crate::runtime::status;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
@@ -552,7 +553,7 @@ pub fn run() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let _ = writeln!(io::stderr().lock(), "citlali: error: {message}");
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             crate::runtime::cancel::terminate_if_requested();
             ExitCode::FAILURE
         }
@@ -565,7 +566,7 @@ pub(crate) fn run_arguments(arguments: &[String]) -> Result<(), String> {
 }
 
 fn run_command(cli: Cli) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     crate::runtime::cancel::install().map_err(|e| format!("install signal handlers: {e}"))?;
     dispatch(cli)
 }
@@ -758,11 +759,6 @@ fn list_outputs(output: &Path) -> Result<(), String> {
         status(format_args!("wrote {}", path.display()))?;
     }
     Ok(())
-}
-
-fn status(message: impl std::fmt::Display) -> Result<(), String> {
-    writeln!(io::stderr().lock(), "citlali: {message}")
-        .map_err(|error| format!("write status to stderr: {error}"))
 }
 
 #[cfg(test)]

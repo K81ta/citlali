@@ -15,4 +15,4 @@ CITLALI is under active development.
 
 [Documentation](docs/index.md) · [Known limitations](docs/reference/limitations.md) · [Benchmarks](docs/reference/benchmarks.md) · [Troubleshooting](docs/troubleshooting.md) · [Build from source](docs/install.md#build-from-source) · [Issues](https://github.com/K81ta/citlali/issues)
 
-CITLALI is distributed under the [MIT License](LICENSE); see also the [bundled Zstandard notices](licenses/zstd.txt).
+CITLALI is distributed under the [MIT License](LICENSE). Release archives also include the [bundled third-party notices](licenses/).

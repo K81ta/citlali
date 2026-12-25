@@ -1,5 +1,7 @@
 //! The benchmark trace must describe the production result, not a second one.
 #![cfg(feature = "diagnostics")]
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/sequence.rs"]
 mod sequence;
 
@@ -52,6 +54,15 @@ fn bases(seed: u32, n: usize) -> Vec<u8> {
             b"ACGT"[(x >> 30) as usize]
         })
         .collect()
+}
+
+fn prepare_index(root: &Path, args: &[&str]) {
+    let output = cli::prepare_command(Path::new("ref.fa"), Path::new("ref"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    cli::assert_success(&output);
 }
 
 /// Molecules of a unique contig and of two exact copies, some with a PCR copy, and one
@@ -116,8 +127,7 @@ fn prepare(root: &Path) {
     let mut table = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
     table.write_all(truth.as_bytes()).unwrap();
     table.finish().unwrap();
-    let args = ["prepare", "ref.fa", "-o", "ref", "-m", "512MiB", "-t", "2"];
-    run(env!("CARGO_BIN_EXE_citlali"), root, &args);
+    prepare_index(root, &["-m", "512MiB", "-t", "2"]);
 }
 
 type Sites = BTreeMap<(String, u64), [u64; 2]>;
@@ -176,7 +186,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         "r2.fq",
     ];
     args.extend(["-m", "512MiB", "-t", "2", "-o", "production"]);
-    run(env!("CARGO_BIN_EXE_citlali"), root, &args);
+    run(cli::binary(), root, &args);
     diagnose(root, "one", &["-t", "1"]);
     diagnose(root, "many", &["-t", "4"]);
 
@@ -336,11 +346,7 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
         );
     }
     fs::write(root.join("reads.fq"), reads).unwrap();
-    run(
-        env!("CARGO_BIN_EXE_citlali"),
-        root,
-        &["prepare", "ref.fa", "-o", "ref", "--indexes", "dna"],
-    );
+    prepare_index(root, &["--indexes", "dna"]);
     run(
         env!("CARGO_BIN_EXE_citlali-bench-diag"),
         root,
@@ -364,7 +370,7 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
     assert!(limited > 0 && limited < fragments.len() as u64);
     assert_eq!(count("trace"), limited);
     run(
-        env!("CARGO_BIN_EXE_citlali"),
+        cli::binary(),
         root,
         &[
             "export",
@@ -433,11 +439,7 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
         )
         .unwrap();
     }
-    run(
-        env!("CARGO_BIN_EXE_citlali"),
-        root,
-        &["prepare", "ref.fa", "-i", "dna", "-o", "ref"],
-    );
+    prepare_index(root, &["-i", "dna"]);
     run(
         env!("CARGO_BIN_EXE_citlali-bench-diag"),
         root,

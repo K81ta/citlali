@@ -2,6 +2,8 @@
 //! filesystem fault is in place before the mapper can finish.
 #[path = "support/bam.rs"]
 mod bam;
+#[path = "support/cli.rs"]
+mod cli;
 
 use std::{
     fs,
@@ -12,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CLI: &str = env!("CARGO_BIN_EXE_citlali");
 const SEQ: &str =
     "ATAAGATCGGATCCGTGTCAATGCCGAGACGTTATGATCTGCTACTCGGTAAGTCCGTTGACTACTCATGAGCGTCCAACTGATGA";
 
@@ -25,7 +26,7 @@ fn checked(result: Output) {
 }
 
 fn run(root: &Path, out: &str, save: bool, fastq: &str, inject: impl FnOnce(&Path)) -> Output {
-    let mut cmd = Command::new(CLI);
+    let mut cmd = Command::new(cli::binary());
     cmd.current_dir(root).args([
         "run",
         "meth",
@@ -98,9 +99,9 @@ fn replay_sealed_archive_after_late_errors_only() {
     let root = temp.path();
     fs::write(root.join("ref.fa"), format!(">chr1\n{SEQ}\n")).unwrap();
     checked(
-        Command::new(CLI)
+        cli::prepare_command(Path::new("ref.fa"), Path::new("ref"))
             .current_dir(root)
-            .args(["prepare", "ref.fa", "-i", "meth", "-o", "ref"])
+            .args(["-i", "meth"])
             .output()
             .unwrap(),
     );
@@ -170,7 +171,7 @@ fn replay_sealed_archive_after_late_errors_only() {
         );
         let replay = format!("replay-{out}");
         checked(
-            Command::new(CLI)
+            Command::new(cli::binary())
                 .current_dir(root)
                 .args([
                     "export",
