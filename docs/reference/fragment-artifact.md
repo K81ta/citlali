@@ -61,7 +61,7 @@ The Rust `AllBestInvariant` now exposes `endpoint_boundaries` in R1/R2 order ins
 
 Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
 
-The header starts with a format number. Format 9 cannot read format 8. Export a format-8 file with the release that produced it, or rerun mapping from the FASTQs to apply the new counting policy. This change does not require rebuilding the prepared reference. See [Compatibility](compatibility.md).
+The header starts with a format number. See [Compatibility](compatibility.md#saved-fragment-files) for which files this release can read.
 
 ## Placement and confidence
 

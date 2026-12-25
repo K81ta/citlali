@@ -20,9 +20,9 @@ When a fragment fits several places equally well, the BAM shows one of them with
 
 In a chimeric fragment, inserted bases can look like unconverted genomic cytosines. CITLALI withholds calls when retained non-CpG cytosines cluster at the junction. True non-CpG methylation there can be lost, together with nearby CpG calls. See [bases next to a junction](methylation.md#bases-next-to-a-junction).
 
-## Similar copies can reduce CpG coverage
+## Similar copies can reduce methylation coverage
 
-Where another copy of a sequence has TpG or CpA in place of a CpG, only methylated molecules may be placed with confidence. If the search retained such a copy as a competing placement, CITLALI withholds the CpG calls of the source to avoid a bias toward methylation. Similar repeats and paralogs can therefore have little or no CpG coverage. A copy that the search did not retain has no effect, so this does not exclude every such CpG in the genome. See [CpGs that count only when methylated](methylation.md#cpgs-that-count-only-when-methylated).
+A retained cytosine can distinguish a genomic source from a similar copy that carries T instead of C (or A instead of G on the other conversion route). The converted observation may fit both copies. When a retained alternative makes the source's confidence depend on cytosine retention, CITLALI withholds its native CG, CHG and CHH calls. This reduces coverage in some repeats and paralogs. Copies that the search did not retain cannot be checked this way. See [sources that count only when cytosine is retained](methylation.md#sources-that-count-only-when-cytosine-is-retained).
 
 ## Outside the current scope
 
