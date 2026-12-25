@@ -239,6 +239,7 @@ pub struct MolecularMethylationMetrics {
     pub(crate) cx_report: Option<TableStats>,
     pub(crate) cpg_report: Option<TableStats>,
     pub(crate) merged_coverage: Option<TableStats>,
+    pub(crate) fragment_length_methylation: Option<(std::path::PathBuf, [u8; 32])>,
     pub mbias: Option<MbiasData>,
 }
 
@@ -1331,18 +1332,18 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let length_cpg = reducer.length_cpg.take();
         let (writer, calls, no_calls, context_calls, site_depth_histogram) = reducer.into_parts();
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
+        let mut metrics = self.builder.metrics;
         if let Some(report) = length_cpg {
             let path = coverage
                 .fragment_length_methylation_path
-                .as_deref()
                 .expect("path for enabled fragment-length report");
-            report.finish(
-                path,
+            let digest = report.finish(
+                &path,
                 [context_calls.cg.methylated, context_calls.cg.unmethylated],
             )?;
+            metrics.fragment_length_methylation = Some((path, digest));
         }
         drop(_cx_report_writer);
-        let mut metrics = self.builder.metrics;
         metrics.molecule_site_calls = calls;
         metrics.coverage_sha256 = coverage_stats.digest;
         metrics.cx_report = coverage_stats.cx_report;
