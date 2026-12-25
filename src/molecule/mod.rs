@@ -219,9 +219,7 @@ impl Grouping {
         if !self.coordinate {
             prepared.unresolved = projected;
             if let Some(meth) = meth {
-                if record.state == crate::fragment_record::MappingState::Mapped
-                    && (!record.equal_best_distinct_identity || record.has_countable_tied_source())
-                {
+                if record.state == crate::fragment_record::MappingState::Mapped {
                     let evidence = meth.prepare(record, None)?;
                     prepared.ungrouped = Some((evidence, record.ordinal));
                 } else {

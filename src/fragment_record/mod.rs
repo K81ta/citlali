@@ -420,12 +420,6 @@ impl FragmentRecord {
         }
     }
 
-    pub(crate) fn has_countable_tied_source(&self) -> bool {
-        (0..self.component_confidence.len()).any(|index| {
-            self.source_acceptance(index) == Some(CorrespondenceAcceptance::TiedSingleSource)
-        })
-    }
-
     fn source_acceptance(&self, index: usize) -> Option<CorrespondenceAcceptance> {
         let component = &self.component_confidence[index];
         let evidence = component.evidence.placement;
