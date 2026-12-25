@@ -116,13 +116,19 @@ impl Mapper<'_> {
                 evidence: summary,
             });
         }
+        let ungapped = if candidates.len() > 1 {
+            self.ungapped_components(relation, &selected.components)
+        } else {
+            Vec::new()
+        };
         for competitor in candidates.iter().skip(1) {
             let competing_relation = self.profiles.relation(competitor.relation);
             let competing_groups = self.source_groups(&competitor.components, &competing_relation);
             let retained = groups
                 .iter()
                 .map(|group| {
-                    self.keeps_locus(relation, &selected.components[group.clone()], competitor)
+                    let source = &selected.components[group.clone()];
+                    self.keeps_locus(relation, source, &ungapped[group.clone()], competitor)
                 })
                 .collect::<Vec<_>>();
             let changed = retained.iter().filter(|&&preserved| !preserved).count();
@@ -155,26 +161,38 @@ impl Mapper<'_> {
         let distant = |score| sufficient(margin_phred(selected.score, score), search_limited);
         let close = &candidates[1..];
         let close = &close[..close.partition_point(|p| !distant(p.score))];
-        let overflowed = overflow
-            .bound(candidates)
-            .is_some_and(|score| !distant(score));
+        let is_close = |score: Option<i64>| score.is_some_and(|score| !distant(score));
+        let coarse_close = is_close(last_place(candidates));
+        let unchecked_close =
+            is_close(overflow.unchecked_score) || (overflow.coarse_all && coarse_close);
+        let checked_close = is_close(overflow.checked_score);
         if close.is_empty() {
+            // Those left out with a known score are behind a full list.
+            debug_assert!(!is_close(overflow.unchecked_score) && !checked_close);
             return confidence;
         }
-        for (group, summary) in groups.iter().zip(&mut confidence) {
+        for (index, (group, summary)) in groups.iter().zip(&mut confidence).enumerate() {
             let source = &selected.components[group.clone()];
+            // A close one that was left out may change this source. If there
+            // are more sources than bits, `coarse_all` is set instead.
+            let coarse_changed = (overflow.coarse_changed.checked_shr(index as u32))
+                .is_some_and(|sources| sources & 1 != 0);
+            if unchecked_close || (coarse_close && coarse_changed) {
+                continue;
+            }
             // The best competitor that changes any base of the source is
             // always kept. If it is close, others like it may be missing. If
             // not, all those that were left out have the same assignment.
-            if overflowed
+            if checked_close
                 && !close
                     .iter()
                     .all(|p| self.keeps_assignment(relation, source, p))
             {
                 continue;
             }
-            for (piece, c) in summary.assignment.pieces.iter_mut().zip(source) {
-                piece.shared_reference_range = self.shared_range(relation, c, close);
+            let pieces = summary.assignment.pieces.iter_mut();
+            for ((piece, c), &ungapped) in pieces.zip(source).zip(&ungapped[group.clone()]) {
+                piece.shared_reference_range = self.shared_range(relation, c, ungapped, close);
             }
         }
         confidence
@@ -187,17 +205,18 @@ impl Mapper<'_> {
         &self,
         relation: &Relation,
         source: &[Component],
+        ungapped: &[bool],
         other: &Ranked,
     ) -> bool {
         let competing = self.profiles.relation(other.relation);
         let mut aligned = [0; 2];
         let mut common = [0; 2];
-        for c in source {
+        for (c, &ungapped) in source.iter().zip(ungapped) {
             for (total, role) in aligned.iter_mut().zip(ReadRole::ALL) {
                 *total += self.mate_atoms(relation, c, role).len();
             }
             for p in &other.components {
-                let atoms = self.common_atoms(relation, c, &competing, p);
+                let atoms = self.common_atoms(relation, c, ungapped, &competing, p);
                 for (total, atoms) in common.iter_mut().zip(atoms) {
                     *total += atoms.len();
                 }
@@ -243,6 +262,7 @@ impl Mapper<'_> {
         &self,
         relation: &Relation,
         c: &Component,
+        ungapped: bool,
         competing: &Relation,
         other: &Component,
     ) -> [std::ops::Range<usize>; 2] {
@@ -269,7 +289,7 @@ impl Mapper<'_> {
         // another fragment length moves the atoms of R2.
         let shifts = [0, relation.length as i128 - competing.length as i128];
         let same = shifts.map(|shift| diagonal(other) - shift == diagonal(c));
-        if same == [false; 2] || !self.ungapped(relation, c) || !self.ungapped(competing, other) {
+        if same == [false; 2] || !ungapped || !self.ungapped(competing, other) {
             return none;
         }
         [0, 1].map(|mate| {
@@ -301,6 +321,16 @@ impl Mapper<'_> {
         c.fixed_diagonal(upper, self.policy)
     }
 
+    pub(super) fn ungapped_components(
+        &self,
+        relation: &Relation,
+        components: &[Component],
+    ) -> Vec<bool> {
+        (components.iter())
+            .map(|c| self.ungapped(relation, c))
+            .collect()
+    }
+
     /// The longest interval of a component in which every other placement has
     /// the same bases at the same coordinates. Where the mates overlap, this
     /// must hold for both.
@@ -308,6 +338,7 @@ impl Mapper<'_> {
         &self,
         relation: &Relation,
         c: &Component,
+        ungapped: bool,
         others: &[Ranked],
     ) -> Option<std::ops::Range<u64>> {
         let mates = ReadRole::ALL.map(|role| self.mate_atoms(relation, c, role));
@@ -315,7 +346,7 @@ impl Mapper<'_> {
         for other in others {
             let competing = self.profiles.relation(other.relation);
             let common: Vec<_> = (other.components.iter())
-                .map(|p| self.common_atoms(relation, c, &competing, p))
+                .map(|p| self.common_atoms(relation, c, ungapped, &competing, p))
                 .collect();
             for (q, shared) in (c.first..c.end).zip(&mut shared) {
                 *shared &= (0..2).all(|mate| {

@@ -187,7 +187,7 @@ Some bases are left out to be safe:
 
 - Coordinates inside a competing alignment are known only if it cannot contain a gap. If it or the source could have one, they share either all bases of a piece, when the same bases are aligned between the same two ends, or none.
 - One continuous interval is recorded for each aligned piece. If the shared bases of a piece form several, the longest one counts.
-- If the [list of competitors](placement.md#limits-of-the-search) was full and close ones may have been left out, a source counts only if no close competitor that was kept changes any of its bases.
+- If the [list of competitors](placement.md#limits-of-the-search) was full and close ones may have been left out, a source counts only if no close competitor that was kept changes any of its bases, and none that was left out could.
 
 ### Tied placements
 

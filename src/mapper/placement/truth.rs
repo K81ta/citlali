@@ -655,8 +655,8 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 ] {
                     // Of those that were refined, the best score is known.
                     let refined = Overflow {
-                        coarse_overflow: false,
-                        omitted_score: Some(behind(nats)),
+                        checked_score: Some(behind(nats)),
+                        ..Overflow::default()
                     };
                     let mut far = vec![other.clone(); limit];
                     far[1..].fill(Ranked {
@@ -666,16 +666,19 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                     assert_eq!(&common_with(&far, refined, search), expected);
                     // The others count with the last place of the refined
                     // list, not with a competitor that was kept beyond it.
-                    let coarse = Overflow {
-                        coarse_overflow: true,
-                        omitted_score: None,
+                    let coarse = |coarse_changed| Overflow {
+                        coarse_changed,
+                        ..Overflow::default()
                     };
                     let mut full = far;
                     full[1..limit - 1].fill(Ranked {
                         score: behind(nats),
                         ..other.clone()
                     });
-                    assert_eq!(&common_with(&full, coarse, search), expected);
+                    let refused = if distant { all } else { &None };
+                    assert_eq!(&common_with(&full, coarse(0b01), search), refused);
+                    // They can only change another source.
+                    assert_eq!(&common_with(&full, coarse(0b10), search), all);
                     assert_eq!(&common(&full, search), all);
                 }
             }
