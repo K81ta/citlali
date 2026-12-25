@@ -213,7 +213,11 @@ fn ordinary_directional_fragments_and_pcr_copies() {
 
 #[test]
 fn short_fragments_that_read_into_adapters() {
-    check(score("short", "directional", "0"), [24_188, 60], [102, 0]);
+    // Looking up every second read position (#232) calls one CpG fewer than the
+    // former limit of 102, with the same bases placed. On simulated WGBS from
+    // all of GRCh38, correct CpGs rose from 277,137 to 277,465 and wrong ones
+    // fell from 422 to 396, while CPU time on real 2x100 bp WGBS fell by 17%.
+    check(score("short", "directional", "0"), [24_188, 60], [101, 0]);
 }
 
 #[test]
@@ -228,9 +232,10 @@ fn pbat_fragments_with_primer_mismatches() {
 fn chimeric_pbat_fragments() {
     // v0.1.1 recovered 317 CpGs. The deeper search finds competing placements
     // for a few of these fragments and withholds their calls.
-    // Ranking index hits by scored flanks (#230) places one base fewer than the
-    // former limit of 36,971. On 20,000 such pairs from all of GRCh38, correct
-    // bases rose from 3,465,810 to 3,465,935 and correct CpGs from 27,036 to
-    // 27,049.
-    check(score("chimera", "pbat", "6"), [36_970, 544], [304, 1]);
+    // Scored flanks (#230) and looking up every second read position (#232)
+    // together place 12 bases fewer than the former limit of 36,971. This is a
+    // deliberate trade for speed: on 20,000 such pairs from all of GRCh38,
+    // correct bases fell by 0.5% (3,465,810 to 3,447,513) while correct CpGs
+    // held (27,036 to 27,054), and CPU time on real PBAT fell by 9-16%.
+    check(score("chimera", "pbat", "6"), [36_959, 544], [304, 1]);
 }
