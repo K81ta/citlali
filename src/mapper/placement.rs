@@ -198,6 +198,12 @@ impl Incumbent {
     }
 }
 
+/// Aligned bases that only one mate has read, from which they support the
+/// position of this mate apart from the overlap. Unrelated converted bases
+/// match this far without a mismatch in about 1 of 110,000 cases. With a
+/// mismatch, the score questions the overlap.
+const OWN_BASES: usize = 12;
+
 impl<'a> Mapper<'a> {
     pub(crate) fn new(
         windows: CandidateWindows,
@@ -256,13 +262,31 @@ impl<'a> Mapper<'a> {
             .ranked
             .get(1)
             .map(|second| crate::mapper::mapq::margin_phred(best.score, second.score));
-        (0..c.first)
-            .chain(c.end..relation.length)
-            .all(|q| !self.profiles.retained(&relation, q))
+        self.settled_end(&relation, c, ReadRole::R1, 0..c.first)
+            && self.settled_end(&relation, c, ReadRole::R2, c.end..relation.length)
             && (c.end - c.first) as u64 == c.span.end - c.span.start
             && margin
                 .is_none_or(|m| m >= i128::from(crate::mapper::mapq::MIN_CORRESPONDENCE_QUALITY))
             && self.shortfall(&relation, c) < Cost::from(self.policy.substitution_cost)
+    }
+
+    /// Whether the end of the fragment that belongs to a mate leaves no reason
+    /// to doubt the overlap. Unaligned bases are one only if the mate has read
+    /// bases that the other has not, and too few of these are aligned.
+    fn settled_end(
+        &self,
+        relation: &Relation,
+        c: &Component,
+        mate: ReadRole,
+        mut unaligned: std::ops::Range<usize>,
+    ) -> bool {
+        let own = |&q: &usize| {
+            self.profiles.retained(relation, q)
+                && (self.profiles.atom(relation, q).observations()).all(|raw| raw.mate() == mate)
+        };
+        unaligned.all(|q| !self.profiles.retained(relation, q))
+            || (c.first..c.end).filter(own).count() >= OWN_BASES
+            || !(0..relation.length).any(|q| own(&q))
     }
 
     /// Score a source lacks to a perfect match of its reads, on its own
