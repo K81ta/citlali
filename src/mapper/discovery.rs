@@ -242,15 +242,7 @@ pub(crate) fn discover_candidate_windows_admitted(
     let retained = credit
         .split_off_bytes(retained_bytes(evidence))
         .expect("discovery reserves the retained windows and transient workspace");
-    discover_one(
-        evidence,
-        reference,
-        indexes,
-        mode,
-        policy,
-        SearchPolicy::anchors(),
-        Some(retained),
-    )
+    discover_one(evidence, reference, indexes, mode, policy, Some(retained))
 }
 
 fn oriented_base(raw: u8, reverse: bool) -> u8 {
@@ -305,7 +297,6 @@ pub(super) fn discover_one(
     indexes: &[SearchIndex],
     mode: AnalysisMode,
     policy: SearchPolicy,
-    budget: usize,
     memory: Option<MemoryCredit>,
 ) -> Result<CandidateWindows, MapperError> {
     let mut result = CandidateWindows {
@@ -357,7 +348,7 @@ pub(super) fn discover_one(
         }
     }
     let (anchors, search_limited) =
-        candidate::discover(reference, indexes, &routes, budget, policy.max_mate_gap)?;
+        candidate::discover(reference, indexes, &routes, policy.max_mate_gap)?;
     #[cfg(feature = "diagnostics")]
     let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
     result.search_limited = search_limited;

@@ -726,11 +726,9 @@ fn select(
     queries: &[SearchRoute],
     ranking: &mut Ranking<'_>,
     lengths: [usize; 3],
-    budget: usize,
     limits: Selection,
 ) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
-    let mut selected = Vec::with_capacity(budget);
-    let primary_limit = budget.min(limits.anchors);
+    let mut selected = Vec::with_capacity(SearchPolicy::anchors());
     let mut chosen = vec![false; seeds.len()];
     let mut coverage = lengths.map(|length| vec![0_u8; length]);
     let covered = |chain: Chain, i: usize| {
@@ -807,7 +805,7 @@ fn select(
                     *n = n.saturating_add(1);
                 }
                 while !chosen[j] {
-                    if selected.len() == primary_limit {
+                    if selected.len() == limits.anchors {
                         return Ok((selected, true));
                     }
                     chosen[j] = true;
@@ -837,7 +835,6 @@ pub(super) fn discover(
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
     queries: &[SearchRoute],
-    budget: usize,
     max_mate_gap: u64,
 ) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
     let mut state = DiscoverState::default();
@@ -893,14 +890,11 @@ pub(super) fn discover(
     let limits = Selection::default();
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
     let (mut selected, anchor_budget_reached) =
-        select(&seeds, queries, &mut ranking, lengths, budget, limits)?;
+        select(&seeds, queries, &mut ranking, lengths, limits)?;
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
-    let local = budget
-        .saturating_sub(SearchPolicy::primary_anchors())
-        .min(SearchPolicy::local_anchors());
-    if local > 0 {
-        selected.extend(mate::rescue(&mut ranking, max_mate_gap, local)?);
+    if paired {
+        selected.extend(mate::rescue(&mut ranking, max_mate_gap)?);
     }
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::rescued(selected.len() - primary);

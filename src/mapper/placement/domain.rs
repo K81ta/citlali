@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn increasing_actual_discovery_budget_nests_spans_and_physical_relations() {
+    fn discovered_anchors_admit_supported_overlap_lengths() {
         use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
         use crate::input::{FastqInput, InputReader};
         use crate::search::SearchSpace;
@@ -352,58 +352,44 @@ mod tests {
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        let mut previous_spans = BTreeSet::new();
-        let mut previous_projected_spans = BTreeSet::new();
-        let mut previous_relations = BTreeSet::new();
-        for budget in 0..=16 {
-            let windows = crate::mapper::discovery::discover_one(
-                evidence,
-                &reference,
-                std::slice::from_ref(&index),
-                AnalysisMode::Dna,
-                crate::mapper::policy::SearchPolicy::default(),
-                budget,
-                None,
-            )
-            .unwrap();
-            let domains = discover(&windows, &profiles, &reference, 3);
-            let current_spans = spans(&domains);
-            let current_projected_spans = spans(&overlap(&domains));
-            let schedule = relation_schedule(&windows, &profiles, 3);
-            assert_eq!(schedule[0], (profiles.maximum, RelationKey::Separated));
-            assert!(schedule.windows(2).all(|p| p[0].0 >= p[1].0));
-            let raw_length = ReadRole::ALL.map(|role| profiles.raw_read_length(role));
-            let support = profiles.overlap_support(1..raw_length.iter().sum());
-            for &(upper, key) in &schedule[1..] {
-                let RelationKey::Overlap {
-                    raw_fragment_length,
-                } = key
-                else {
-                    panic!()
-                };
-                assert!(support[raw_fragment_length].agreement > 0);
-                assert_eq!(upper, profiles.relation_upper(&profiles.relation(key)));
-            }
-            let current_relations = schedule
-                .into_iter()
-                .map(|(_, key)| key)
-                .collect::<BTreeSet<_>>();
-            assert!(previous_spans.is_subset(&current_spans), "budget {budget}");
-            assert!(previous_projected_spans.is_subset(&current_projected_spans));
-            assert!(previous_relations.is_subset(&current_relations));
-            previous_spans = current_spans;
-            previous_projected_spans = current_projected_spans;
-            previous_relations = current_relations;
+        let windows = crate::mapper::discovery::discover_one(
+            evidence,
+            &reference,
+            std::slice::from_ref(&index),
+            AnalysisMode::Dna,
+            crate::mapper::policy::SearchPolicy::default(),
+            None,
+        )
+        .unwrap();
+        let domains = discover(&windows, &profiles, &reference, 3);
+        assert!(!spans(&domains).is_empty());
+        let schedule = relation_schedule(&windows, &profiles, 3);
+        assert_eq!(schedule[0], (profiles.maximum, RelationKey::Separated));
+        assert!(schedule.windows(2).all(|p| p[0].0 >= p[1].0));
+        let raw_length = ReadRole::ALL.map(|role| profiles.raw_read_length(role));
+        let support = profiles.overlap_support(1..raw_length.iter().sum());
+        for &(upper, key) in &schedule[1..] {
+            let RelationKey::Overlap {
+                raw_fragment_length,
+            } = key
+            else {
+                panic!()
+            };
+            assert!(support[raw_fragment_length].agreement > 0);
+            assert_eq!(upper, profiles.relation_upper(&profiles.relation(key)));
         }
-        assert!(!previous_spans.is_empty());
+        let current_relations = schedule
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect::<BTreeSet<_>>();
         // The C run can share one through four bases. In particular,
         // the least-supported feasible overlap still gets compared.
         for raw_fragment_length in 12..=15 {
-            assert!(previous_relations.contains(&RelationKey::Overlap {
+            assert!(current_relations.contains(&RelationKey::Overlap {
                 raw_fragment_length
             }));
         }
-        assert!(!previous_relations.contains(&RelationKey::Overlap {
+        assert!(!current_relations.contains(&RelationKey::Overlap {
             raw_fragment_length: 10
         }));
     }
