@@ -1750,6 +1750,127 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
 }
 
 #[test]
+fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() {
+    use std::fmt::Write as _;
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("reference.fa");
+    let reference = dir.path().join("reference");
+    let genome = include_str!("fixtures/tied-mate-methylation.fa");
+    fs::write(&fasta, genome).unwrap();
+    cli::assert_success(&prepare_command(&fasta, &reference, &["--indexes", "meth"]));
+    let core = |name: &str| {
+        &genome
+            .lines()
+            .skip_while(|line| *line != name)
+            .nth(1)
+            .unwrap()
+            .as_bytes()[50..175]
+    };
+    let mut fastq = [String::new(), String::new()];
+    for label in ["both-tied", "state-resolves"] {
+        for (state, restore) in [("u", false), ("m", true)] {
+            let [mut first, mut second] = ["fixed", "left"].map(|role| {
+                core(&format!(">{label}-{role}"))
+                    .iter()
+                    .map(|&base| if base == b'C' { b'T' } else { base })
+                    .collect::<Vec<_>>()
+            });
+            if restore {
+                first[35] = b'C';
+                first[80] = b'C';
+                second[49] = b'C';
+            }
+            for (mate, read) in [first, reverse_complement(&second)].iter().enumerate() {
+                writeln!(
+                    fastq[mate],
+                    "@{label}-{state}/{}\n{}\n+\n{}",
+                    mate + 1,
+                    std::str::from_utf8(read).unwrap(),
+                    "I".repeat(read.len())
+                )
+                .unwrap();
+            }
+        }
+    }
+    let reads = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
+    for (path, text) in reads.iter().zip(fastq) {
+        fs::write(path, text).unwrap();
+    }
+    let out = dir.path().join("run");
+    let emit = ["--emit", "bam,coverage,cx-report,pat"];
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        reads.each_ref().map(|path| path.as_path()),
+        &out,
+        &[&["--direction", "directional", "--no-dedup"][..], &emit].concat(),
+    ));
+    let report = read_report(&out, "run");
+    assert_eq!(report["mapping_summary"]["mapped"], 4);
+    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 3);
+    let execution = &report["execution_summary"];
+    assert_eq!(execution["pat"]["patterns"], 0);
+    let mut coverage = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut coverage)
+        .unwrap();
+    for label in ["both-tied-fixed", "state-resolves-fixed"] {
+        for coordinate in [86, 131] {
+            let row = format!("{label}\t{coordinate}\t{coordinate}\t50.000000\t1\t1");
+            assert!(coverage.lines().any(|line| line == row), "missing {row}");
+        }
+    }
+    assert!(coverage.lines().all(|line| {
+        line.starts_with("both-tied-fixed\t") || line.starts_with("state-resolves-fixed\t")
+    }));
+
+    let contigs = execution["per_contig"]["contigs"].as_array().unwrap();
+    for contig in contigs {
+        let name = contig["name"].as_str().unwrap();
+        let contexts = &contig["context_calls"];
+        if name == "both-tied-fixed" {
+            for context in ["chg", "chh"] {
+                assert!(contexts[context]["unmethylated"].as_u64().unwrap() > 0);
+            }
+        }
+        if name == "both-tied-left" || name == "both-tied-right" {
+            for context in ["cg", "chg", "chh", "unresolved"] {
+                assert_eq!(contexts[context]["methylated"], 0, "{name} {context}");
+                assert_eq!(contexts[context]["unmethylated"], 0, "{name} {context}");
+            }
+        }
+    }
+    for stage in ["pre_exclusion", "final_support"] {
+        let counts = &execution["mbias"][stage]["36"]["r1"][0];
+        assert_eq!(counts["c2t_m"], 2, "{stage}");
+        assert_eq!(counts["c2t_u"], 2, "{stage}");
+    }
+    let replay = dir.path().join("export");
+    cli::assert_success(&export(
+        &reference,
+        &out.join("mapping.citlali-fragments"),
+        &replay,
+        &emit,
+    ));
+    for name in [
+        "alignments.bam",
+        "methylation.cov.gz",
+        "methylation.CX_report.txt.gz",
+        "methylation.pat.gz",
+        "methylation.pat.gz.csi",
+    ] {
+        assert_same_file(name, &out, &replay);
+    }
+    let replay_report = read_report(&replay, "export");
+    assert_eq!(replay_report["mapping_summary"], report["mapping_summary"]);
+    for key in ["methylation_details", "mbias", "per_contig"] {
+        assert_eq!(replay_report["execution_summary"][key], execution[key]);
+    }
+}
+
+#[test]
 fn a_conversion_change_at_a_junction_does_not_create_a_false_cpg() {
     use std::io::Read;
 

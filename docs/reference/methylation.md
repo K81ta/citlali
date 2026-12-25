@@ -147,7 +147,7 @@ The HTML report plots the methylation of CpG, CHG and CHH by position in the rea
 
 The other mate starts at the actual 3′ end, but the two charts need not count the same reads. R2's 5′ chart can include observations even when R1 stops inside the fragment. R1's actual 3′ chart uses only R1 reads that reach the fragment end. Look for a stretch with a fairly steady methylation level further inside the same curve and compare the end with it. A sustained rise or fall near an end often points to library preparation bias. Before excluding bases, hover over the affected positions to check their methylated and total observation counts. The table below the charts shows percentages, including for positions omitted from the plotted lines because they have less than one quarter of the observations at the deepest position for that context and read end.
 
-The charts count compatible cytosine observations with a confident saved correspondence. When grouping duplicates by position, a single-end read needs a usable 5′ placement, and a pair with neither 5′ end usable does not contribute. A fragment with distinct whole-fragment placements tied for best is also excluded. If exactly one 5′ end is usable and one genomic source is independently established, a tied pair can still contribute observations from either mate at bases that map confidently to that source. See [the conditions for tied placements](#confidence-of-the-placement). With `--no-dedup`, unmapped fragments and all fragments with distinct whole-fragment placements tied for best are excluded. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting.
+The charts count compatible cytosine observations with a confident saved correspondence, including [observations from tied placements that qualify](#tied-placements). With coordinate grouping, fragments without a usable 5′ end do not contribute. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting.
 
 Shading shows the end positions excluded from methylation counting. A base left out by `--trim` can appear in a chart only if it still has a usable saved correspondence. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
 
@@ -159,7 +159,7 @@ A molecule gives at most one call per site: methylated, unmethylated or NoCall.
 
 Copies are grouped as in [BAM duplicate marking](bam.md#duplicate-marking). One representative fragment supplies the calls of the group, and it is the same fragment that the BAM leaves unmarked. Qualities from different copies are never added together to reach a call.
 
-With `--no-dedup`, each independently placed fragment contributes separately even if another has identical ends. Two mates covering the same cytosine still supply a single call per fragment.
+With `--no-dedup`, each fragment supplies its qualifying observations separately even if another has identical ends. Two mates covering the same cytosine still supply a single call per fragment.
 
 ### Both mates at one position
 
@@ -173,17 +173,19 @@ Each length applies to one read. If only one mate leaves out a position, the bas
 
 ### Confidence of the placement
 
-A base counts only when its position in the reference is certain enough. Normally this needs a MAPQ of at least 20: that of the fragment, or that of the relevant source in a split fragment. There are two exceptions.
+A base counts only when its position in the reference is certain enough. Normally this needs a MAPQ of at least 20: that of the fragment, or that of the relevant source in a split fragment. Shared intervals and [tied placements](#tied-placements) use the rules below.
 
 **Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. A competitor is close when its margin is below 20, or below 30 after a [limited search](placement.md#limits-of-the-search). All close competitors must share the interval. The source must have enough aligned, seed-supported positions and no unresolved competitor.
 
-**Tied placements.** Fragments with equally good placements have MAPQ 0 in the BAM. With coordinate grouping, one source of a tied pair can still count when exactly one 5′ end is known and all of these hold:
+### Tied placements
+
+Fragments with equally good placements have MAPQ 0 in the BAM. A source of a tied fragment can still contribute to cytosine counts and M-bias when all of these hold:
 
 - The source has the same span, strand, chemistry and read bases in every best placement.
 - Its quality against competitors that change this source reaches 20.
 - If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read.
 
-A source that is itself tied between genomic copies never counts. With `--no-dedup`, fragments tied between placements do not contribute.
+A source that is itself tied between genomic copies does not contribute. With coordinate grouping, counting a source in a tied fragment also requires a [pair with exactly one usable 5′ end](#fragments-with-one-known-end). With `--no-dedup`, each mapped fragment is considered without a 5′ endpoint requirement, but it contributes nothing if none of its observations passes the confidence rules. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 
 ### CpGs that count only when methylated
 
