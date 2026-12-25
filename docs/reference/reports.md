@@ -70,6 +70,8 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | --- | --- |
 | `invocation` | `run` or `export` |
 | `citlali_version` | CITLALI software version that wrote this report |
+| `reference_format_version` | Format of the prepared reference opened for this invocation |
+| `fragment_format_version` | Format of the archive written by `run` or read by `export`. Null for `run --no-fragments`. |
 | `methylation_settings` | Effective coverage settings when coverage ran |
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
 | `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |

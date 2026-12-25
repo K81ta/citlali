@@ -36,18 +36,41 @@ pub(super) struct DiagnosticCycle {
     pub raw_bases: u64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default)]
 pub(super) struct DiagnosticCounts {
     pub pairs: u64,
     pub mapped: u64,
     pub unmapped: u64,
     pub no_template_reads: u64,
     pub cycles: Vec<DiagnosticCycle>,
-    /// Mapped pairs by physical length, or explicitly separated / unresolved.
-    pub lengths: BTreeMap<String, u64>,
+    pub lengths: FragmentLengths,
     pub boundary_support: BTreeMap<String, u64>,
     /// A split pair counts once on each contig it hits.
     pub contigs: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct FragmentLengths {
+    pub known: BTreeMap<u64, u64>,
+    pub separated: u64,
+    pub unresolved: u64,
+}
+
+impl FragmentLengths {
+    pub(super) fn rows(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+        self.known
+            .iter()
+            .map(|(length, &count)| (length.to_string(), count))
+            .chain(
+                [
+                    ("separated", self.separated),
+                    ("unresolved", self.unresolved),
+                ]
+                .into_iter()
+                .filter(|(_, count)| *count != 0)
+                .map(|(label, count)| (label.to_owned(), count)),
+            )
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize)]
@@ -348,12 +371,12 @@ impl PlacementDiagnostics {
             (writer, snapshot)
         });
         if let Some(placed) = &record.representative {
-            let length = match (record.physical.fragment_length, placed.relation) {
-                (Some(bp), _) => bp.to_string(),
-                (None, FragmentRelation::Separated) => "separated".to_string(),
-                _ => "unresolved".to_string(),
-            };
-            *self.counts.lengths.entry(length).or_default() += 1;
+            let lengths = &mut self.counts.lengths;
+            match (record.physical.fragment_length, placed.relation) {
+                (Some(bp), _) => *lengths.known.entry(bp).or_default() += 1,
+                (None, FragmentRelation::Separated) => lengths.separated += 1,
+                _ => lengths.unresolved += 1,
+            }
             let contigs: BTreeSet<_> = placed.segments.iter().map(|s| s.contig_id).collect();
             for id in contigs {
                 let contig = reference
@@ -366,6 +389,7 @@ impl PlacementDiagnostics {
         // Count a soft-clipped raw position only once even when a mate is
         // represented by several supplementary BAM pieces.
         let aligned = assigned_intervals(record);
+        let mask = record.end_mask(self.trim5, &[self.trim3]);
         for (role, read) in [
             (ReadRole::R1, Some(&record.r1)),
             (ReadRole::R2, record.r2.as_ref()),
@@ -386,7 +410,9 @@ impl PlacementDiagnostics {
                 .or_default() += 1;
             let bins = &mut self.bins[i];
             if !aligned[i].is_empty() {
-                for raw in 0..end.min(read.sequence.len()) {
+                let retained = mask.range(role);
+                for raw in retained.start as usize..(retained.end as usize).min(read.sequence.len())
+                {
                     let clipped = !aligned[i].iter().any(|r| r.contains(&(raw as u64)));
                     for (end_id, bp) in [(0, raw + 1)]
                         .into_iter()
@@ -400,7 +426,6 @@ impl PlacementDiagnostics {
             }
         }
 
-        let mask = record.end_mask(self.trim5, &[self.trim3]);
         if let Some(common) = &record.all_best {
             let confidence = record.correspondence_confidence();
             for item in &common.raw_reference {
@@ -533,9 +558,12 @@ mod tests {
     /// The raw intervals of one piece.
     type Raw<'a> = &'a [(ReadRole, Range<u64>)];
 
-    /// The bases of two 12-base mates that count as clipped, given the raw
-    /// intervals of each piece of each source.
-    fn clipped(sources: &[&[Raw<'_>]]) -> [Vec<usize>; 2] {
+    /// Raw offsets eligible for clipping and actually clipped, in two
+    /// 12-base mates with the specified assignment pieces.
+    fn clipping(
+        sources: &[&[Raw<'_>]],
+        ends: FragmentEndIntervals,
+    ) -> [(Vec<usize>, Vec<usize>); 2] {
         let read = || RawTemplateRead {
             sequence: vec![b'A'; 12],
             quality: vec![b'I'; 12],
@@ -585,16 +613,37 @@ mod tests {
         std::fs::write(&fasta, ">c\nACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let mut diagnostics =
-            PlacementDiagnostics::new(temp.path(), Default::default(), false).unwrap();
+        let mut diagnostics = PlacementDiagnostics::new(temp.path(), ends, false).unwrap();
         diagnostics.observe(&record, &reference).unwrap();
         diagnostics.bins.map(|ends| {
-            let cycles = ends[0].iter().enumerate();
-            cycles
-                .filter(|(_, point)| point.clipped == 1)
-                .map(|(raw, _)| raw)
-                .collect()
+            let offsets = |field: fn(&DiagnosticCycle) -> u64| {
+                ends[0]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(raw, point)| (field(point) == 1).then_some(raw))
+                    .collect()
+            };
+            (offsets(|p| p.clip_eligible), offsets(|p| p.clipped))
         })
+    }
+
+    fn clipped(sources: &[&[Raw<'_>]]) -> [Vec<usize>; 2] {
+        clipping(sources, Default::default()).map(|(_, clipped)| clipped)
+    }
+
+    #[test]
+    fn clipping_counts_only_the_positions_retained_by_trim() {
+        use crate::fragment_record::EndLengths;
+        use ReadRole::{R1, R2};
+        let ends = FragmentEndIntervals {
+            trim: EndLengths([2, 1]),
+            trim_3p: EndLengths([2, 3]),
+            ..Default::default()
+        };
+        assert_eq!(
+            clipping(&[&[&[(R1, 1..8), (R2, 2..11)]]], ends),
+            [((2..10).collect(), vec![8, 9]), ((1..9).collect(), vec![1])],
+        );
     }
 
     #[test]

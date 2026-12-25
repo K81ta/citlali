@@ -1,6 +1,6 @@
 # Reference Artifact
 
-The current reference artifact is format 4.
+Run `citlali --version` to see the prepared-reference format supported by your executable.
 
 ```text
 REF_DIR/
@@ -29,7 +29,7 @@ The reference ID identifies the ordered contigs, regardless of FASTA line wrappi
 
 The ID is `sha256:` followed by the lowercase hexadecimal digest. Changing a base (including an IUPAC ambiguity code), a contig name or the contig order changes the ID.
 
-Rebuild older prepared references from the original FASTA in a new directory. To export a fragment file saved using a version 1 reference, use the matching version of CITLALI and the original prepared reference.
+Rebuild older prepared references from the original FASTA in a new directory. To export an older fragment archive, use the producing release and the matching prepared reference.
 
 ## Sampling and coordinates
 
@@ -47,7 +47,7 @@ Sampling begins at position zero of each contig. The word length is the floor of
 | `search/c2t/index.bin` | Coordinate index using the A, C/T, G alphabet in that order |
 | `search/g2a/index.bin` | Coordinate index using the A/G, C, T alphabet in that order |
 
-The manifest contains only `format` (the integer `4`) and `contigs`. Each contig has a `name`, a `length` in bases, and an `m5` field containing the 32 hexadecimal digits of its SAM M5. In array order, each contig begins where its predecessor ends; packing continues across contig boundaries.
+The manifest contains only `format` (the prepared-reference format number) and `contigs`. Each contig has a `name`, a `length` in bases, and an `m5` field containing the 32 hexadecimal digits of its SAM M5. In array order, each contig begins where its predecessor ends; packing continues across contig boundaries.
 
 The binary components do not contain checksums or reference IDs. Checks catch malformed structure and truncation, but cannot detect all altered bytes or distinguish files from different references that have the same layout. Keep the directory together and use an external checksum to verify a transfer.
 

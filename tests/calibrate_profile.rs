@@ -121,6 +121,16 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
             .parse::<u64>()
             .unwrap()
     };
+    // Trimmed bases do not enter the clipping numerator or denominator.
+    // Raw input observables still describe the same input at both settings.
+    assert!(value("0", "R1", "read-through-3p", "1", "clip_eligible") > 0);
+    for column in ["clip_eligible", "clipped"] {
+        assert_eq!(value("1", "R1", "read-through-3p", "1", column), 0);
+    }
+    assert_eq!(
+        value("0", "R1", "5p", "1", "raw_bases"),
+        value("1", "R1", "5p", "1", "raw_bases"),
+    );
     // Trimming R1 3′ leaves the bases of R2 at the same place.
     for (mate, end, trimmed) in [("R1", "read-through-3p", 0), ("R2", "5p", 1)] {
         assert_eq!(value("0", mate, end, "1", "cpg_m"), 1);
