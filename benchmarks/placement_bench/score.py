@@ -1004,14 +1004,25 @@ def check_trace(trace):
 
 
 
+def discarded_reads(trace):
+    """The read that replaced each duplicate, or None where only some pair with the same end is known to."""
+    names = {t['ordinal']: t['name'] for t in trace}
+    discarded = {}
+    for fragment in trace:
+        quantification = fragment['quantification']
+        if quantification['duplicate_of'] is not None:
+            discarded[fragment['name']] = names[quantification['duplicate_of']]
+        elif quantification['represented_by_pair']:
+            discarded[fragment['name']] = None
+    return discarded
+
+
 def read_citlali(run):
     """Alignments, calls, discarded reads and the stage trace of a `citlali-bench-diag` run."""
     with gzip.open(run / 'stage_trace.jsonl.gz', 'rt') as lines:
         trace = [json.loads(line) for line in lines]
     check_trace(trace)
-    names = {t['ordinal']: t['name'] for t in trace}
-    discarded = {t['name']: names[t['quantification']['duplicate_of']] for t in trace
-                 if t['quantification']['duplicate_of'] is not None}
+    discarded = discarded_reads(trace)
     path, calls = run / 'molecule_cpg_calls.tsv.gz', None
     if path.exists():
         calls = [Call(r['read_name'], r['contig'], int(r['pos_0based']), r['strand'], r['state'], r['attribution_kind'])

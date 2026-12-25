@@ -2,7 +2,7 @@ use super::*;
 use crate::fragment::{adapters::MateAdapter, FragmentInterpretation, FragmentInterpreter};
 use crate::fragment_record::{
     AnalysisMode, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
-    ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy,
+    ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability, SamePhysicalInvariant,
 };
 use crate::input::{FastqInput, InputReader, ReadRole};
@@ -599,7 +599,8 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
             b"NNNNNNNNNNATGCAGT".as_slice(),
             b"ATCAGT".as_slice(),
             GenomicOrientation::Reverse,
-            [17, 13],
+            // DNA ends are in genomic order, not mate order.
+            [13, 17],
         ),
     ] {
         let (_temp, reference, batch) = fixture(reference_sequence, b"ACTGAT", Some(b"CAG"));
@@ -652,18 +653,12 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
         )
         .unwrap();
         let record = captured.into_record();
-        let MoleculeKeyDerivability::Complete(key) =
+        let MoleculeKeyDerivability::Complete(MoleculeKey::Pair(ends)) =
             record.molecule_key(MoleculeGroupingPolicy::Coordinate)
         else {
             panic!("fixed endpoints unavailable")
         };
-        assert_eq!(
-            key.endpoints
-                .iter()
-                .map(|end| end.base_between)
-                .collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(ends.map(|end| end.unclipped_5p), expected);
         assert_eq!(
             record.representative.as_ref().unwrap().segments[0]
                 .columns
@@ -852,8 +847,6 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
 
 #[test]
 fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
-    use crate::fragment_record::KeyUnavailableReason;
-
     let sequence = b"CGATAA";
     let (_temp, reference, batch) = fixture(sequence, sequence, None);
     let interpretation = interpretation(&batch);
@@ -900,10 +893,6 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
         before.all_best.as_ref().unwrap().endpoint_boundaries,
         [Some(0), None]
     );
-    assert!(matches!(
-        before.molecule_key(MoleculeGroupingPolicy::Coordinate),
-        MoleculeKeyDerivability::Complete(_)
-    ));
 
     let after = capture(true);
     let common = after.all_best.as_ref().unwrap();
@@ -911,10 +900,9 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
     assert_eq!(common.raw_reference[0].reference_coordinate, None);
     assert_eq!(common.raw_reference[1].reference_coordinate, Some(1));
     assert_eq!(before.representative, after.representative);
-    assert_eq!(
-        after.molecule_key(MoleculeGroupingPolicy::Coordinate),
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
-    );
+    let key = before.molecule_key(MoleculeGroupingPolicy::Coordinate);
+    assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
+    assert_eq!(after.molecule_key(MoleculeGroupingPolicy::Coordinate), key);
 }
 
 #[test]

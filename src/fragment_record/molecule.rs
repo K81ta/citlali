@@ -1,11 +1,10 @@
-//! Physical-template endpoints and ordered sources for duplicate grouping.
+//! Physical-template endpoints for duplicate grouping.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AllBestInvariant, ChemistryComparison, ComponentAssignmentPiece, FragmentRecord,
-    FragmentRelation, GenomicOrientation, MappingState, RawObservationKey, RawTemplateRead,
-    SamePhysicalInvariant,
+    ChemistryComparison, FragmentRecord, GenomicOrientation, MappingState, RawAtom,
+    RawObservationKey, RawTemplateRead, RepresentativeSegment,
 };
 use crate::input::ReadRole;
 
@@ -17,116 +16,28 @@ pub enum MoleculeGroupingPolicy {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MoleculeKey {
-    pub endpoints: Vec<MoleculeEndpoint>,
-    pub source: ChemistryComparison,
-    // Ordered sources and their transitions are needed only for chimeras.
-    origins: Vec<MoleculeOrigin>,
-    junctions: Vec<MoleculeJunction>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct JunctionCut {
-    pub low: u64,
-    pub high: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MoleculeOrigin {
-    contig_id: u64,
-    orientation: GenomicOrientation,
-    chemistry: ChemistryComparison,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MoleculeJunction {
-    Observed {
-        from_r2_end: bool,
-        diagonals: [i128; 2],
-        cut: JunctionCut,
-    },
-    Unobserved {
-        reference_edges: [u64; 2],
-    },
-}
-
-impl MoleculeJunction {
-    fn between(
-        left: &ComponentAssignmentPiece,
-        right: &ComponentAssignmentPiece,
-        orientations: [GenomicOrientation; 2],
-        length: Option<u64>,
-    ) -> Self {
-        let [before, after] = orientations;
-        let left_edge = match before {
-            GenomicOrientation::Forward => left.reference_range.end,
-            GenomicOrientation::Reverse => left.reference_range.start,
-        };
-        let right_edge = match after {
-            GenomicOrientation::Forward => right.reference_range.start,
-            GenomicOrientation::Reverse => right.reference_range.end,
-        };
-        // Assignment pieces have aligned endpoints. Compare the diagonal
-        // at the junction, independently of edits elsewhere in either arm.
-        let diagonal = |edge: u64, cut: u64, orientation| match orientation {
-            GenomicOrientation::Forward => i128::from(edge) - i128::from(cut),
-            GenomicOrientation::Reverse => i128::from(edge) + i128::from(cut),
-        };
-        for role in [ReadRole::R1, ReadRole::R2] {
-            let interval = |piece: &ComponentAssignmentPiece| {
-                piece
-                    .raw_intervals
-                    .iter()
-                    .find(|r| r.role == role)
-                    .map(|r| r.interval)
-            };
-            let Some((a, b)) = interval(left).zip(interval(right)) else {
-                continue;
-            };
-            // Use fragment coordinates when the length is measured.
-            // Otherwise keep R2 relative to its own end in physical order.
-            let (low, high) = match role {
-                ReadRole::R1 => (a.end, b.start),
-                ReadRole::R2 => {
-                    let end = length.unwrap_or(u64::MAX);
-                    (end - a.start, end - b.end)
-                }
-            };
-            return Self::Observed {
-                from_r2_end: role == ReadRole::R2 && length.is_none(),
-                diagonals: [
-                    diagonal(left_edge, low, before),
-                    diagonal(right_edge, high, after),
-                ],
-                cut: JunctionCut { low, high },
-            };
-        }
-        Self::Unobserved {
-            reference_edges: [left_edge, right_edge],
-        }
-    }
-}
-
-impl JunctionCut {
-    pub(crate) fn intersection(self, other: Self) -> Self {
-        Self {
-            low: self.low.max(other.low),
-            high: self.high.min(other.high),
-        }
-    }
-
-    pub(crate) fn is_empty(self) -> bool {
-        self.low > self.high
-    }
+/// The mapped ends that identify a molecule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoleculeKey {
+    /// Both mates of a pair, in R1/R2 order for WGBS and by position for DNA.
+    Pair([MoleculeEndpoint; 2]),
+    /// The only placed mate of a pair.
+    OneMate(MoleculeEndpoint),
+    /// A resolved fragment length also fixes the other end.
+    SingleEnd(MoleculeEndpoint, Option<u64>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoleculeEndpoint {
-    pub role: ReadRole,
+    /// Absent for DNA. PCR copies both strands of a duplex, and the copies of
+    /// one strand have R1 where those of the other have R2.
+    pub role: Option<ReadRole>,
     pub contig_id: u64,
+    /// The fragment’s orientation for WGBS, and the read’s own strand for DNA.
     pub orientation: GenomicOrientation,
-    pub base_between: u64,
+    /// Base-between coordinate of the first raw base, as if every base before
+    /// the first aligned one were aligned too. It can lie outside the contig.
+    pub unclipped_5p: i64,
     chemistry: ChemistryComparison,
 }
 
@@ -136,7 +47,6 @@ pub enum KeyUnavailableReason {
     EqualBest,
     AssayNotEnabled,
     EndpointUnresolved,
-    SourceUnresolved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,257 +88,155 @@ impl FragmentRecord {
         if self.state == MappingState::Unmapped {
             return Unavailable(Reason::NoPlacement);
         }
-        if self.equal_best_distinct_identity {
+        if self.every_source_tied() {
             return Unavailable(Reason::EqualBest);
         }
         if policy == MoleculeGroupingPolicy::None {
             return Unavailable(Reason::AssayNotEnabled);
         }
-        let placement = self
-            .representative
-            .as_ref()
-            .expect("mapped record has a placement");
-        let chimeric = placement.segments.len() > 1;
-        // Endpoint identity is determined by all-optimal facts, not a selected edit path.
-        let common = self
-            .all_best
-            .as_ref()
-            .expect("mapped record has all-best evidence");
-        let mut endpoints = Vec::with_capacity(if self.r2.is_some() { 2 } else { 1 });
-        let mut source = None;
-        for role in ReadRole::ALL {
-            if self.raw_read(role).is_none() {
-                continue;
-            }
-            let endpoint =
-                match self.molecule_endpoint(common, role, source.filter(|_| !chimeric), None) {
-                    Ok(endpoint) => endpoint,
-                    Err(reason) => return Unavailable(reason),
-                };
-            source.get_or_insert(endpoint.chemistry);
-            endpoints.push(endpoint);
-        }
-        let source = source.expect("mapped fragment has R1 endpoint");
-        if !chimeric && !Self::has_single_molecule_source(common, source) {
-            return Unavailable(Reason::SourceUnresolved);
-        }
-        let mut origins = Vec::new();
-        let mut junctions = Vec::new();
-        if chimeric {
-            for (segments, components) in placement
-                .segments
-                .windows(2)
-                .zip(self.component_confidence.windows(2))
-            {
-                junctions.push(MoleculeJunction::between(
-                    components[0].assignment.pieces.last().unwrap(),
-                    &components[1].assignment.pieces[0],
-                    [segments[0].orientation, segments[1].orientation],
-                    self.physical.fragment_length,
-                ));
-            }
-            for (segment, component) in placement.segments.iter().zip(&self.component_confidence) {
-                origins.push(MoleculeOrigin {
-                    contig_id: segment.contig_id,
-                    orientation: segment.orientation,
-                    chemistry: component.assignment.chemistry,
-                });
-            }
-        }
-        Complete(MoleculeKey {
-            endpoints,
-            source,
-            origins,
-            junctions,
+        let ends = ReadRole::ALL.map(|role| self.molecule_endpoint(role));
+        Complete(match (ends, &self.r2) {
+            ([Some(first), Some(second)], Some(_)) => MoleculeKey::pair(first, second),
+            ([Some(end), None] | [None, Some(end)], Some(_)) => MoleculeKey::OneMate(end),
+            ([Some(end), None], None) => MoleculeKey::SingleEnd(end, self.physical.fragment_length),
+            _ => return Unavailable(Reason::EndpointUnresolved),
         })
     }
 
-    /// An unresolved fragment may still have exactly one identifiable end.
-    /// This is a collision key for counting, never a full duplicate key.
-    pub(crate) fn partial_molecule_endpoint(&self) -> Option<MoleculeEndpoint> {
-        let placement = self
-            .representative
-            .as_ref()
-            .expect("mapped record has a placement");
-        let mate = self.r2.as_ref()?;
-        match placement.relation {
-            // Placement can use only R1 when R2 has no template bases,
-            // even if the saved R2 still contains adapter sequence.
-            FragmentRelation::SingleEnd => {}
-            // An adapter on the observed read can establish a fragment
-            // length without shared bases when the other read is empty.
-            FragmentRelation::Overlap { .. }
-                if self.physical.fragment_length.is_some()
-                    && (self.physical.same_physical_observations != 0
-                        || self.r1.sequence.is_empty()
-                        || mate.sequence.is_empty()) => {}
-            FragmentRelation::Separated if self.physical.fragment_length.is_none() => {}
-            _ => return None,
-        }
-        let common = self
-            .all_best
-            .as_ref()
-            .expect("mapped record has all-best evidence");
-        let confidence = self
-            .equal_best_distinct_identity
-            .then(|| self.correspondence_confidence());
-        let first = self.molecule_endpoint(common, ReadRole::R1, None, confidence.as_ref());
-        let second = self.molecule_endpoint(common, ReadRole::R2, None, confidence.as_ref());
-        match (first, second) {
-            (Ok(endpoint), Err(KeyUnavailableReason::EndpointUnresolved))
-            | (Err(KeyUnavailableReason::EndpointUnresolved), Ok(endpoint))
-                if placement.segments.len() > 1
-                    || Self::has_single_molecule_source(common, endpoint.chemistry) =>
-            {
-                Some(endpoint)
-            }
-            _ => None,
-        }
+    /// Whether a competitor of equal score changes this genomic source.
+    fn source_tied(&self, source: usize) -> bool {
+        let evidence = self.component_confidence[source].evidence.placement;
+        self.equal_best_distinct_identity
+            && (evidence.equal_best_candidates > 1
+                || evidence.best_competitor_score == Some(evidence.best_score))
     }
 
-    /// Lower bound from disjoint genomic correspondences in a separated,
-    /// single-source pair. The unresolved central sequence contributes no bound.
-    pub(crate) fn separated_length_lower_bound(
-        &self,
-        common: &AllBestInvariant,
-        confidence: &super::CorrespondenceConfidence<'_>,
-    ) -> Option<u64> {
-        if self.component_confidence.len() != 1 {
-            return None;
-        }
-        // Common correspondences are ordered by read and raw offset.
-        let mut runs = [0..0, 0..0];
-        for invariant in &common.raw_reference {
-            if invariant.reference_coordinate.is_none()
-                || confidence.acceptance(invariant).is_none()
-            {
-                continue;
-            }
-            let run = &mut runs[usize::from(invariant.raw.role == ReadRole::R2)];
-            let offset = invariant.raw.raw_offset;
-            if run.end != offset {
-                run.start = offset;
-            }
-            run.end = offset + 1;
-        }
-        let [left, right] = runs;
-        if left.is_empty() || right.is_empty() {
-            return None;
-        }
-        // A shared base has offsets summing to length - 1. If the shortest
-        // possible template puts these disjoint alignments in overlap, every
-        // length up to the first non-overlapping one is impossible.
-        let observed = left.end.max(right.end);
-        Some(if left.start + right.start < observed {
-            left.end + right.end
-        } else {
-            observed
-        })
+    /// One source without a tie is enough to identify a molecule.
+    fn every_source_tied(&self) -> bool {
+        self.equal_best_distinct_identity
+            && (0..self.component_confidence.len()).all(|source| self.source_tied(source))
     }
 
-    fn molecule_endpoint(
-        &self,
-        common: &AllBestInvariant,
-        role: ReadRole,
-        source: Option<ChemistryComparison>,
-        confidence: Option<&super::CorrespondenceConfidence<'_>>,
-    ) -> Result<MoleculeEndpoint, KeyUnavailableReason> {
-        use KeyUnavailableReason::{EndpointUnresolved, SourceUnresolved};
-        // Physical Template slots retain masked raw observations. Only an
-        // eligible nucleotide can define the genomic Template endpoint.
-        let target = self.molecule_observation(role).ok_or(EndpointUnresolved)?;
-        let raw = common
-            .raw_reference
+    /// The unclipped 5′ end of a mate in the representative alignment, or
+    /// `None` if no base of the mate is aligned. Clipped bases move only the
+    /// first aligned base, so copies clipped differently keep the same end.
+    /// A tied source supplies the end only if the mate has no other: molecules
+    /// that share a repeat would otherwise share the end.
+    fn molecule_endpoint(&self, role: ReadRole) -> Option<MoleculeEndpoint> {
+        let segments = &self.representative.as_ref()?.segments;
+        let (_, raw_offset, coordinate, source) = segments
             .iter()
-            .find(|raw| raw.raw == target)
-            .ok_or(EndpointUnresolved)?;
-        if confidence.is_some_and(|confidence| confidence.acceptance(raw).is_none()) {
-            return Err(EndpointUnresolved);
-        }
-        let orientation = raw.orientation.ok_or(EndpointUnresolved)?;
-        let chemistry = raw.chemistry.ok_or(SourceUnresolved)?;
-        if source.is_some_and(|source| source != chemistry) {
-            return Err(SourceUnresolved);
-        }
-        if raw.same_physical == SamePhysicalInvariant::Unresolved {
-            return Err(EndpointUnresolved);
-        }
-        Ok(MoleculeEndpoint {
-            role,
-            contig_id: raw.contig_id.ok_or(EndpointUnresolved)?,
+            .enumerate()
+            .flat_map(|(source, segment)| {
+                let tied = self.source_tied(source);
+                let aligned = move |&(atom, coordinate): &(Option<RawAtom>, Option<u64>)| {
+                    let raw = atom?.observations().find(|raw| raw.role == role)?;
+                    Some((tied, raw.raw_offset, coordinate?, source))
+                };
+                segment.columns.iter().filter_map(aligned)
+            })
+            .min()?;
+        let RepresentativeSegment {
+            contig_id,
             orientation,
-            base_between: common.endpoint_boundaries[role.index()].ok_or(EndpointUnresolved)?,
+            ..
+        } = segments[source];
+        let (strand, unclipped_5p) = if orientation.reverses(role) {
+            let end = coordinate as i64 + 1 + raw_offset as i64;
+            (GenomicOrientation::Reverse, end)
+        } else {
+            let end = coordinate as i64 - raw_offset as i64;
+            (GenomicOrientation::Forward, end)
+        };
+        let chemistry = self.component_confidence[source].assignment.chemistry;
+        let (role, orientation) = match chemistry {
+            ChemistryComparison::Dna => (None, strand),
+            ChemistryComparison::C2T | ChemistryComparison::G2A => (Some(role), orientation),
+        };
+        Some(MoleculeEndpoint {
+            role,
+            contig_id,
+            orientation,
+            unclipped_5p,
             chemistry,
         })
     }
+}
 
-    fn has_single_molecule_source(
-        common: &AllBestInvariant,
-        chemistry: ChemistryComparison,
-    ) -> bool {
-        // Internal symbolic insertions have no source and do not redefine it.
-        common
-            .raw_reference
-            .iter()
-            .all(|raw| raw.chemistry.is_none_or(|source| source == chemistry))
-    }
+/// What follows the shared end in an encoded key, in sort order.
+#[repr(u8)]
+enum KeyKind {
+    /// A pair, or a single-end fragment. The two never share a library.
+    Complete,
+    /// The other end of a pair, sorted elsewhere by its first end.
+    PairEnd,
+    OneMate,
 }
 
 impl MoleculeKey {
-    /// Encodes the source correspondence and returns the observed cut ranges.
-    pub(crate) fn encode_for_grouping(&self) -> (Vec<u8>, Vec<JunctionCut>) {
-        let mut bytes = vec![chemistry_byte(self.source), self.endpoints.len() as u8];
-        for endpoint in &self.endpoints {
-            endpoint.encode_position(&mut bytes);
-        }
-        if !self.origins.is_empty() {
-            bytes.extend_from_slice(&(self.origins.len() as u64).to_be_bytes());
-        }
-        for origin in &self.origins {
-            bytes.extend_from_slice(&origin.contig_id.to_be_bytes());
-            bytes.push(u8::from(origin.orientation == GenomicOrientation::Reverse));
-            bytes.push(chemistry_byte(origin.chemistry));
-        }
-        let mut cuts = Vec::new();
-        for junction in &self.junctions {
-            match junction {
-                MoleculeJunction::Observed {
-                    from_r2_end,
-                    diagonals,
-                    cut,
-                } => {
-                    bytes.push(1 + u8::from(*from_r2_end));
-                    for diagonal in diagonals {
-                        bytes.extend_from_slice(&diagonal.to_be_bytes());
-                    }
-                    cuts.push(*cut);
-                }
-                MoleculeJunction::Unobserved { reference_edges } => {
-                    bytes.push(0);
-                    for edge in reference_edges {
-                        bytes.extend_from_slice(&edge.to_be_bytes());
-                    }
-                }
+    /// The bytes that identify the shared end at the start of an encoded key.
+    pub(crate) const END_BYTES: usize = 19;
+
+    fn pair(first: MoleculeEndpoint, second: MoleculeEndpoint) -> Self {
+        let mut ends = [first, second];
+        // Stable, and WGBS ends differ in their role.
+        ends.sort_by_key(|end| {
+            let position = (end.contig_id, end.unclipped_5p, end.orientation);
+            (end.role, end.role.is_none().then_some(position))
+        });
+        Self::Pair(ends)
+    }
+
+    /// Keys with the same first end sort together, pairs before a fragment
+    /// with only that mate placed.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1 + 2 * Self::END_BYTES);
+        match self {
+            Self::Pair([first, second]) => {
+                first.encode(KeyKind::Complete, &mut bytes);
+                second.encode_end(&mut bytes);
+            }
+            Self::OneMate(end) => end.encode(KeyKind::OneMate, &mut bytes),
+            Self::SingleEnd(end, length) => {
+                end.encode(KeyKind::Complete, &mut bytes);
+                // The tag keeps an unknown length apart from every known one.
+                bytes.push(u8::from(length.is_some()));
+                bytes.extend_from_slice(&length.unwrap_or(0).to_be_bytes());
             }
         }
-        (bytes, cuts)
+        bytes
+    }
+
+    /// Marks the second end of a pair, which its own key does not start with.
+    pub(crate) fn second_end_marker(&self) -> Option<Vec<u8>> {
+        let Self::Pair([_, second]) = self else {
+            return None;
+        };
+        let mut bytes = Vec::with_capacity(1 + Self::END_BYTES);
+        second.encode(KeyKind::PairEnd, &mut bytes);
+        Some(bytes)
+    }
+
+    pub(crate) fn is_one_mate(encoded: &[u8]) -> bool {
+        encoded[Self::END_BYTES] == KeyKind::OneMate as u8
     }
 }
 
 impl MoleculeEndpoint {
-    /// Endpoint comparisons follow complete keys in the downstream sort.
-    pub(crate) fn collision_key(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(20);
-        bytes.extend_from_slice(&[u8::MAX, chemistry_byte(self.chemistry)]);
-        self.encode_position(&mut bytes);
-        bytes
+    fn encode(self, kind: KeyKind, bytes: &mut Vec<u8>) {
+        self.encode_end(bytes);
+        bytes.push(kind as u8);
     }
 
-    fn encode_position(self, bytes: &mut Vec<u8>) {
-        bytes.push(self.role as u8);
+    fn encode_end(self, bytes: &mut Vec<u8>) {
+        let start = bytes.len();
+        let role = self.role.map_or(0, |role| role as u8);
+        bytes.extend_from_slice(&[role, chemistry_byte(self.chemistry)]);
         bytes.extend_from_slice(&self.contig_id.to_be_bytes());
         bytes.push(u8::from(self.orientation == GenomicOrientation::Reverse));
-        bytes.extend_from_slice(&self.base_between.to_be_bytes());
+        // Flipping the sign bit makes the byte order the numeric order.
+        bytes.extend_from_slice(&(self.unclipped_5p ^ i64::MIN).to_be_bytes());
+        debug_assert_eq!(bytes.len() - start, MoleculeKey::END_BYTES);
     }
 }
 
@@ -447,7 +255,7 @@ mod tests {
         AllBestInvariant, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
         ComponentMapqEvidence, ComponentRawInterval, FragmentRelation, MapqEvidence, RawAtom,
         RawInterval, RawReferenceInvariant, RawTemplateRead, RepresentativeAlignment,
-        RepresentativeSegment, SegmentTransitionKind,
+        RepresentativeSegment, SamePhysicalInvariant, SegmentTransitionKind,
     };
 
     fn record(
@@ -558,54 +366,102 @@ mod tests {
             (GenomicOrientation::Forward, [10, 21]),
             (GenomicOrientation::Reverse, [11, 20]),
         ] {
-            let record = record(ChemistryComparison::Dna, orientation, true);
-            let MoleculeKeyDerivability::Complete(key) =
-                record.molecule_key(MoleculeGroupingPolicy::Coordinate)
-            else {
-                panic!("fixed endpoints unavailable")
-            };
-            assert_eq!(
-                key.endpoints
-                    .iter()
-                    .map(|end| end.base_between)
-                    .collect::<Vec<_>>(),
-                expected
-            );
+            let record = record(ChemistryComparison::C2T, orientation, true);
+            assert_eq!(ends(&record), expected);
+        }
+    }
+
+    fn key(record: &FragmentRecord) -> MoleculeKey {
+        match record.molecule_key(MoleculeGroupingPolicy::Coordinate) {
+            MoleculeKeyDerivability::Complete(key) => key,
+            MoleculeKeyDerivability::Unavailable(reason) => panic!("no key: {reason:?}"),
+        }
+    }
+
+    fn ends(record: &FragmentRecord) -> Vec<i64> {
+        let ends = match key(record) {
+            MoleculeKey::Pair(ends) => ends.to_vec(),
+            MoleculeKey::OneMate(end) | MoleculeKey::SingleEnd(end, _) => vec![end],
+        };
+        ends.iter().map(|end| end.unclipped_5p).collect()
+    }
+
+    /// Clips every base of `role` before `raw_offset`.
+    fn clip(record: &mut FragmentRecord, role: ReadRole, raw_offset: u64) {
+        let segment = &mut record.representative.as_mut().unwrap().segments[0];
+        segment.columns.retain(|(atom, _)| {
+            let raw = atom.unwrap().first;
+            raw.role != role || raw.raw_offset >= raw_offset
+        });
+        let common = record.all_best.as_mut().unwrap();
+        common.endpoint_boundaries[role.index()] = None;
+        common
+            .raw_reference
+            .retain(|raw| raw.raw.role != role || raw.raw.raw_offset >= raw_offset);
+    }
+
+    #[test]
+    fn clipped_and_masked_bases_keep_the_unclipped_five_prime_end() {
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let mut original = record(ChemistryComparison::C2T, orientation, true);
+            // Lay both mates out from their 5′ ends toward the interior.
+            for (atom, coordinate) in
+                &mut original.representative.as_mut().unwrap().segments[0].columns
+            {
+                let raw = atom.unwrap().first;
+                let start = if raw.role == ReadRole::R1 { 10 } else { 20 };
+                *coordinate = Some(if orientation.reverses(raw.role) {
+                    start + 1 - raw.raw_offset
+                } else {
+                    start + raw.raw_offset
+                });
+            }
+            let expected = key(&original);
+            for role in ReadRole::ALL {
+                let mut clipped = original.clone();
+                clip(&mut clipped, role, 1);
+                assert_eq!(key(&clipped), expected, "{orientation:?} {role:?}");
+            }
+            // Withholding the CpG calls does not change the physical end.
+            let mut masked = original;
+            let common = masked.all_best.as_mut().unwrap();
+            common.endpoint_boundaries = [None; 2];
+            for raw in &mut common.raw_reference {
+                (raw.contig_id, raw.reference_coordinate) = (None, None);
+                (raw.orientation, raw.chemistry) = (None, None);
+            }
+            assert_eq!(key(&masked), expected);
         }
     }
 
     #[test]
-    fn template_five_prime_edges_exclude_masked_physical_slots() {
-        let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
-        record.annotations = vec![super::super::ObservationAnnotation {
-            role: ReadRole::R2,
-            raw_start: 0,
-            raw_end: 1,
-        }];
-        for raw in &mut record.all_best.as_mut().unwrap().raw_reference {
-            if raw.raw.raw_offset == 0 {
-                raw.technical = raw.raw.role == ReadRole::R2;
-            }
+    fn unclipped_ends_can_leave_the_contig_and_sort_numerically() {
+        let mut keys = Vec::new();
+        for (orientation, coordinate, expected) in [
+            (GenomicOrientation::Forward, 0, -5),
+            (GenomicOrientation::Forward, 4, -1),
+            (GenomicOrientation::Forward, 5, 0),
+            // The contig ends at 12.
+            (GenomicOrientation::Reverse, 11, 17),
+        ] {
+            let mut record = record(ChemistryComparison::C2T, orientation, false);
+            let segment = &mut record.representative.as_mut().unwrap().segments[0];
+            segment.columns = vec![(
+                Some(RawAtom {
+                    first: RawObservationKey {
+                        role: ReadRole::R1,
+                        raw_offset: 5,
+                    },
+                    second: None,
+                }),
+                Some(coordinate),
+            )];
+            assert_eq!(ends(&record), [expected]);
+            keys.push(key(&record).encode());
         }
-        record.all_best.as_mut().unwrap().endpoint_boundaries[1] = Some(22);
-        record.validate().unwrap();
-        let MoleculeKeyDerivability::Complete(key) =
-            record.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        else {
-            panic!("eligible endpoints unavailable")
-        };
-        assert_eq!(
-            key.endpoints
-                .iter()
-                .map(|endpoint| endpoint.base_between)
-                .collect::<Vec<_>>(),
-            vec![10, 22]
-        );
-        record.annotations[0].raw_end = 2;
-        assert_eq!(
-            record.molecule_key(MoleculeGroupingPolicy::Coordinate),
-            MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
-        );
+        assert!(keys.is_sorted());
+        keys.dedup();
+        assert_eq!(keys.len(), 4);
     }
 
     fn copied_primer_record() -> FragmentRecord {
@@ -667,22 +523,11 @@ mod tests {
     #[test]
     fn copied_primer_retains_the_physical_mate_endpoint() {
         let record = copied_primer_record();
-        let MoleculeKeyDerivability::Complete(key) =
-            record.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        else {
-            panic!("eligible physical endpoints unavailable")
-        };
-        assert_eq!(
-            key.endpoints
-                .iter()
-                .map(|end| end.base_between)
-                .collect::<Vec<_>>(),
-            vec![10, 12]
-        );
+        assert_eq!(ends(&record), [10, 12]);
     }
 
     #[test]
-    fn quality_summary_matches_per_base_lookup_across_raw_intervals() {
+    fn quality_total_matches_per_base_lookup_across_raw_intervals() {
         for paired in [false, true] {
             let mut record = record(
                 ChemistryComparison::C2T,
@@ -715,10 +560,9 @@ mod tests {
                         (0..9).map(move |raw_offset| RawObservationKey { role, raw_offset })
                     })
                     .filter_map(|key| record.mapping_observation(key))
-                    .fold((0, 0), |(n, q), obs| {
-                        (n + 1, q + u64::from(obs.quality - 33))
-                    });
-                assert_eq!(record.mapping_quality_summary(), expected);
+                    .map(|raw| u64::from(raw.quality - 33))
+                    .sum::<u64>();
+                assert_eq!(record.placed_quality_total(), expected);
             }
         }
     }
@@ -726,11 +570,11 @@ mod tests {
     #[test]
     fn mapping_quality_includes_primer_and_its_copy() {
         let mut record = copied_primer_record();
-        assert_eq!(record.mapping_quality_summary(), (4, 160));
+        assert_eq!(record.placed_quality_total(), 160);
         // Both raw qualities contribute at the primer-derived physical nucleotide.
         record.r1.quality[1] = b'!';
         record.r2.as_mut().unwrap().quality[0] = b'~';
-        assert_eq!(record.mapping_quality_summary(), (4, 173));
+        assert_eq!(record.placed_quality_total(), 173);
     }
 
     #[test]
@@ -742,93 +586,299 @@ mod tests {
         let common = changed.all_best.as_mut().unwrap();
         common.raw_reference[1].reference_coordinate = None;
         common.raw_reference[1].orientation = None;
-        assert_eq!(
-            original.molecule_key(MoleculeGroupingPolicy::Coordinate),
-            changed.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        );
+        assert_eq!(key(&original), key(&changed));
         let opposite = record(ChemistryComparison::G2A, GenomicOrientation::Forward, true);
-        assert_ne!(
-            original.molecule_key(MoleculeGroupingPolicy::Coordinate),
-            opposite.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        );
-        // Source does not become optional when an internal base correspondence
-        // is unresolved across optimal paths.
-        changed.all_best.as_mut().unwrap().raw_reference[1].chemistry =
-            Some(ChemistryComparison::G2A);
-        assert_eq!(
-            changed.molecule_key(MoleculeGroupingPolicy::Coordinate),
-            MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::SourceUnresolved)
-        );
+        assert_ne!(key(&original), key(&opposite));
+    }
+
+    /// A pair whose mates align at raw offset zero, as `(contig, base, strand)`.
+    fn placed(source: ChemistryComparison, mates: [(u64, u64, char); 2]) -> FragmentRecord {
+        let mut record = split_record();
+        for (index, (contig_id, base, strand)) in mates.into_iter().enumerate() {
+            let role = ReadRole::ALL[index];
+            let forward = GenomicOrientation::Forward;
+            let orientation = if forward.reverses(role) == (strand == '-') {
+                forward
+            } else {
+                GenomicOrientation::Reverse
+            };
+            let segment = &mut record.representative.as_mut().unwrap().segments[index];
+            (segment.contig_id, segment.orientation) = (contig_id, orientation);
+            segment.reference_range = base..base + 1;
+            segment.columns.truncate(1);
+            segment.columns[0].1 = Some(base);
+            record.component_confidence[index].assignment.chemistry = source;
+        }
+        record
     }
 
     #[test]
-    fn chimeric_identity_keeps_ordered_origins_beyond_the_outer_endpoints() {
+    fn dna_pairs_ignore_which_mate_read_which_end() {
+        let dna = |mates| key(&placed(ChemistryComparison::Dna, mates));
+        let swapped = |[a, b]: [_; 2]| [b, a];
+        let pairs = [
+            [(7, 10, '+'), (7, 40, '-')], // FR
+            [(7, 10, '-'), (7, 40, '+')], // RF
+            [(7, 10, '+'), (7, 40, '+')], // FF
+            [(7, 10, '-'), (7, 40, '-')], // RR
+            [(7, 40, '+'), (8, 10, '-')], // Chimeric
+        ];
+        let mut keys = Vec::new();
+        for pair in pairs {
+            assert_eq!(dna(pair), dna(swapped(pair)));
+            let marker = dna(pair).second_end_marker().unwrap();
+            assert_eq!(marker, dna(swapped(pair)).second_end_marker().unwrap());
+            // The key starts with one end and the marker with the other.
+            assert_ne!(
+                dna(pair).encode()[..MoleculeKey::END_BYTES],
+                marker[..MoleculeKey::END_BYTES]
+            );
+            keys.push(dna(pair).encode());
+        }
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), pairs.len());
+    }
+
+    #[test]
+    fn the_four_bisulfite_strands_keep_separate_keys() {
+        use ChemistryComparison::{C2T, G2A};
+        let pair = [(7, 10, '+'), (7, 40, '-')];
+        let swapped = [pair[1], pair[0]];
+        // OT, CTOB, CTOT and OB at the same outer coordinates.
+        let mut keys = [(C2T, pair), (G2A, pair), (C2T, swapped), (G2A, swapped)]
+            .map(|(source, mates)| key(&placed(source, mates)).encode())
+            .to_vec();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn one_placed_dna_mate_shares_the_end_with_either_role() {
+        let dna = |mates| placed(ChemistryComparison::Dna, mates);
+        let (left, right) = ((7, 10, '+'), (7, 40, '-'));
+        let only = |mut record: FragmentRecord, role| {
+            for segment in &mut record.representative.as_mut().unwrap().segments {
+                segment
+                    .columns
+                    .retain(|(atom, _)| atom.unwrap().first.role == role);
+            }
+            key(&record)
+        };
+        let end = only(dna([left, right]), ReadRole::R1);
+        assert!(matches!(end, MoleculeKey::OneMate(_)));
+        assert_eq!(end, only(dna([right, left]), ReadRole::R2));
+        assert_ne!(end, only(dna([right, left]), ReadRole::R1));
+    }
+
+    #[test]
+    fn one_placed_mate_sorts_after_every_pair_and_marker_at_its_end() {
+        let pair = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
+        for role in ReadRole::ALL {
+            let mut one = pair.clone();
+            let other = if role == ReadRole::R1 {
+                ReadRole::R2
+            } else {
+                ReadRole::R1
+            };
+            clip(&mut one, other, u64::MAX);
+            let one = key(&one).encode();
+            let marker = key(&pair).second_end_marker().unwrap();
+            let shared = match role {
+                ReadRole::R1 => key(&pair).encode(),
+                ReadRole::R2 => marker,
+            };
+            assert_eq!(
+                one[..MoleculeKey::END_BYTES],
+                shared[..MoleculeKey::END_BYTES]
+            );
+            assert!(shared < one);
+            assert!(MoleculeKey::is_one_mate(&one) && !MoleculeKey::is_one_mate(&shared));
+        }
+    }
+
+    #[test]
+    fn a_resolved_length_belongs_to_single_end_keys_only() {
+        for paired in [false, true] {
+            let with_length = |length| {
+                let mut record = record(
+                    ChemistryComparison::C2T,
+                    GenomicOrientation::Forward,
+                    paired,
+                );
+                record.physical.fragment_length = length;
+                key(&record).encode()
+            };
+            let mut keys: Vec<_> = [None, Some(0), Some(72), Some(88)]
+                .map(with_length)
+                .to_vec();
+            assert_eq!(with_length(Some(72)), keys[2]);
+            keys.dedup();
+            assert_eq!(keys.len(), if paired { 1 } else { 4 });
+        }
+    }
+
+    /// R1 and R2 as two genomic sources.
+    fn split_record() -> FragmentRecord {
         let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
         let placement = record.representative.as_mut().unwrap();
-        let mut columns = std::mem::take(&mut placement.segments[0].columns);
-        columns.swap(2, 3); // R2 runs toward the fragment's interior.
-        let confidence = record.component_confidence.pop().unwrap();
-        placement.segments = columns
-            .into_iter()
-            .enumerate()
-            .map(|(i, column)| {
-                let coordinate = column.1.unwrap();
-                let raw = column.0.unwrap().first;
-                let mut component = confidence.clone();
-                let contig_id = if i == 2 { 8 } else { 7 };
-                if i == 2 {
-                    component.assignment.chemistry = ChemistryComparison::G2A;
-                }
-                component.assignment.pieces = vec![ComponentAssignmentPiece {
-                    shared_reference_range: None,
-                    reference_range: coordinate..coordinate + 1,
-                    raw_intervals: vec![ComponentRawInterval {
-                        role: raw.role,
-                        interval: RawInterval {
-                            start: raw.raw_offset,
-                            end: raw.raw_offset + 1,
-                        },
-                    }],
-                }];
-                record.component_confidence.push(component);
-                RepresentativeSegment {
-                    contig_id,
-                    orientation: GenomicOrientation::Forward,
-                    reference_range: coordinate..coordinate + 1,
-                    columns: vec![column],
-                }
-            })
-            .collect();
-        placement.transitions = vec![SegmentTransitionKind::ObservedSplit; 3];
-        let mixed = record
-            .all_best
-            .as_mut()
-            .unwrap()
-            .raw_reference
-            .iter_mut()
-            .find(|value| value.raw.role == ReadRole::R2 && value.raw.raw_offset == 1)
-            .unwrap();
-        mixed.chemistry = Some(ChemistryComparison::G2A);
+        let mut right = placement.segments[0].clone();
+        right.columns.drain(..2);
+        right.reference_range = 20..22;
+        placement.segments[0].columns.truncate(2);
+        placement.segments[0].reference_range = 10..12;
+        placement.segments.push(right);
+        placement.transitions = vec![SegmentTransitionKind::UnobservedTransition];
+        let mut right = record.component_confidence[0].clone();
+        right.assignment.pieces.remove(0);
+        record.component_confidence[0].assignment.pieces.truncate(1);
+        record.component_confidence.push(right);
         record.validate().unwrap();
-        let MoleculeKeyDerivability::Complete(original) =
-            record.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        else {
-            panic!("placed chimeric endpoints unavailable");
+        record
+    }
+
+    #[test]
+    fn chimeric_identity_uses_only_the_outer_endpoints_and_their_chemistry() {
+        let original = split_record();
+        // A further source and another junction inside the fragment.
+        let mut inner = original.clone();
+        let placement = inner.representative.as_mut().unwrap();
+        let mut middle = placement.segments[0].clone();
+        middle.contig_id = 8;
+        middle.columns.remove(0);
+        placement.segments[0].columns.truncate(1);
+        placement.segments.insert(1, middle);
+        placement
+            .transitions
+            .push(SegmentTransitionKind::ObservedSplit);
+        let component = inner.component_confidence[0].clone();
+        inner.component_confidence.insert(1, component);
+        inner.physical.fragment_length = Some(40);
+        inner.validate().unwrap();
+        assert_eq!(key(&original).encode(), key(&inner).encode());
+
+        let mut mixed = original.clone();
+        mixed.component_confidence[1].assignment.chemistry = ChemistryComparison::G2A;
+        assert_ne!(key(&original).encode(), key(&mixed).encode());
+    }
+
+    #[test]
+    fn one_source_without_a_tie_completes_the_key() {
+        let mut record = split_record();
+        let expected = key(&record);
+        record.equal_best_distinct_identity = true;
+        let evidence = |record: &mut FragmentRecord, source: usize, tied| {
+            let placement = &mut record.component_confidence[source].evidence.placement;
+            placement.equal_best_candidates = if tied { 2 } else { 1 };
         };
-        let mut swapped = record.clone();
-        swapped.representative.as_mut().unwrap().segments.swap(1, 2);
-        swapped.component_confidence.swap(1, 2);
-        swapped.validate().unwrap();
-        let MoleculeKeyDerivability::Complete(swapped) =
-            swapped.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        else {
-            panic!("placed chimeric endpoints unavailable");
+        for tied in [0, 1] {
+            evidence(&mut record, tied, true);
+            evidence(&mut record, 1 - tied, false);
+            assert_eq!(key(&record), expected);
+        }
+        evidence(&mut record, 0, true);
+        // A tied score without a solved placement is also a tie.
+        for solved in [true, false] {
+            evidence(&mut record, 1, solved);
+            record.component_confidence[1]
+                .evidence
+                .placement
+                .best_competitor_score = Some(0);
+            assert_eq!(
+                record.molecule_key(MoleculeGroupingPolicy::Coordinate),
+                MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
+            );
+        }
+    }
+
+    /// R1 starts in a tied repeat and continues in a unique source at `unique`.
+    fn repeat_start(unique: u64, orientation: GenomicOrientation) -> FragmentRecord {
+        let mut record = record(ChemistryComparison::C2T, orientation, false);
+        let placement = record.representative.as_mut().unwrap();
+        let mut right = placement.segments[0].clone();
+        placement.segments[0].columns.truncate(1);
+        right.contig_id = 8;
+        right.columns.remove(0);
+        right.columns[0].1 = Some(unique);
+        placement.segments.push(right);
+        record.equal_best_distinct_identity = true;
+        let mut component = record.component_confidence[0].clone();
+        component.evidence.placement.equal_best_candidates = 1;
+        record.component_confidence.push(component);
+        record.component_confidence[0]
+            .evidence
+            .placement
+            .equal_best_candidates = 2;
+        record
+    }
+
+    /// Adds an R2 that lies wholly in a tied repeat.
+    fn with_tied_mate(mut record: FragmentRecord) -> FragmentRecord {
+        record.r2 = Some(record.r1.clone());
+        let placement = record.representative.as_mut().unwrap();
+        placement.relation = FragmentRelation::Separated;
+        let mut mate = placement.segments[0].clone();
+        mate.contig_id = 9;
+        mate.columns[0].0.as_mut().unwrap().first.role = ReadRole::R2;
+        placement.segments.push(mate);
+        let component = record.component_confidence[0].clone();
+        record.component_confidence.push(component);
+        record
+    }
+
+    #[test]
+    fn a_source_without_a_tie_supplies_the_end_before_a_tied_one() {
+        let single = |record| record;
+        let one_mate = |mut record: FragmentRecord| {
+            record.r2 = Some(record.r1.clone());
+            record
         };
-        assert_eq!(original.endpoints, swapped.endpoints);
-        assert_ne!(
-            original.encode_for_grouping().0,
-            swapped.encode_for_grouping().0
-        );
+        let shapes: [fn(FragmentRecord) -> FragmentRecord; 3] = [single, one_mate, with_tied_mate];
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            for shape in shapes {
+                let original = shape(repeat_start(100, orientation));
+                // The base at raw offset 1 leads outward to the end.
+                let expected = match orientation {
+                    GenomicOrientation::Forward => 99,
+                    GenomicOrientation::Reverse => 102,
+                };
+                assert_eq!(ends(&original)[0], expected);
+
+                // Both the displayed copy of the repeat and a clip there are free.
+                let mut copy = original.clone();
+                let repeat = &mut copy.representative.as_mut().unwrap().segments[0];
+                repeat.contig_id = 6;
+                repeat.columns[0].1 = Some(500);
+                assert_eq!(key(&copy), key(&original));
+                let repeat = &mut copy.representative.as_mut().unwrap().segments[0];
+                repeat.columns.clear();
+                assert_eq!(key(&copy), key(&original));
+
+                let other = shape(repeat_start(200, orientation));
+                assert_ne!(key(&other), key(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn tied_ends_of_a_pair_take_the_unique_source_between_them() {
+        let pair = |unique| {
+            let mut record = with_tied_mate(repeat_start(unique, GenomicOrientation::Forward));
+            // R2 reaches the unique source too.
+            let segments = &mut record.representative.as_mut().unwrap().segments;
+            let mut atom = segments[1].columns[0].0.unwrap();
+            atom.first.role = ReadRole::R2;
+            segments[1].columns.push((Some(atom), Some(unique + 10)));
+            record
+        };
+        assert_eq!(ends(&pair(100)), [99, 112]);
+        assert_eq!(key(&pair(100)), key(&pair(100)));
+        assert_ne!(key(&pair(100)), key(&pair(200)));
+        // Without a tie, the first aligned base gives each end.
+        let mut fixed = pair(100);
+        fixed.equal_best_distinct_identity = false;
+        assert_eq!(ends(&fixed), [10, 11]);
     }
 
     #[test]
@@ -897,18 +947,21 @@ mod tests {
             MoleculeKeyDerivability::Complete(_)
         ));
         record.equal_best_distinct_identity = true;
+        record.component_confidence[0]
+            .evidence
+            .placement
+            .equal_best_candidates = 2;
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
         );
         record.equal_best_distinct_identity = false;
-        record.all_best.as_mut().unwrap().endpoint_boundaries[0] = None;
-        assert_eq!(
-            record.molecule_key(MoleculeGroupingPolicy::Coordinate),
-            MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
-        );
-        record.all_best.as_mut().unwrap().endpoint_boundaries[0] = Some(10);
-        record.all_best.as_mut().unwrap().raw_reference[0].orientation = None;
+        // R2 is present but not placed.
+        record.r2 = Some(record.r1.clone());
+        assert!(matches!(key(&record), MoleculeKey::OneMate(_)));
+        for (atom, _) in &mut record.representative.as_mut().unwrap().segments[0].columns {
+            *atom = None;
+        }
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)

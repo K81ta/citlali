@@ -241,7 +241,7 @@ pub struct MolecularMethylationMetrics {
     pub mbias: Option<MbiasData>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EvidenceDirection {
     Methylated,
     Unmethylated,
@@ -284,91 +284,10 @@ fn observation_direction(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawMethylationEvidence {
     quality: u8,
     direction: EvidenceDirection,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct EvidenceRow {
-    tile: Tile,
-    site: Site,
-    partial: PartialSite,
-    observations: [Option<RawMethylationEvidence>; 2],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum PartialSite {
-    Overlap {
-        fragment_length: u64,
-        fragment_offset: u64,
-        reverse: bool,
-    },
-    Separated {
-        raw: RawObservationKey,
-        reverse: bool,
-    },
-    Opposite {
-        raw: RawObservationKey,
-        reverse: bool,
-        minimum_length: u64,
-    },
-}
-
-impl PartialSite {
-    fn from_raw(
-        raw: RawObservationKey,
-        orientation: GenomicOrientation,
-        length: u64,
-    ) -> Option<Self> {
-        let opposite_offset = length.checked_sub(1)?.checked_sub(raw.raw_offset)?;
-        Some(Self::Overlap {
-            fragment_length: length,
-            fragment_offset: match raw.role {
-                ReadRole::R1 => raw.raw_offset,
-                ReadRole::R2 => opposite_offset,
-            },
-            reverse: orientation == GenomicOrientation::Reverse,
-        })
-    }
-
-    fn from_separated_opposite(
-        raw: RawObservationKey,
-        reverse: bool,
-        minimum_length: u64,
-    ) -> Option<Self> {
-        let distance = minimum_length - 1 - raw.raw_offset;
-        // The same physical CpG always has the same nearer end, even when
-        // observed from the other mate. R1 owns an exact midpoint.
-        (raw.raw_offset < distance || (raw.raw_offset == distance && raw.role == ReadRole::R1))
-            .then_some(Self::Opposite {
-                raw,
-                reverse,
-                minimum_length,
-            })
-    }
-
-    fn collision_position(self) -> (ReadRole, u64, bool) {
-        match self {
-            Self::Overlap {
-                fragment_length,
-                fragment_offset,
-                reverse,
-            } => {
-                let other = fragment_length - 1 - fragment_offset;
-                let (role, raw_offset) = if fragment_offset <= other {
-                    (ReadRole::R1, fragment_offset)
-                } else {
-                    (ReadRole::R2, other)
-                };
-                (role, raw_offset, reverse)
-            }
-            Self::Separated { raw, reverse } | Self::Opposite { raw, reverse, .. } => {
-                (raw.role, raw.raw_offset, reverse)
-            }
-        }
-    }
 }
 
 fn signed_weight(observations: &[Option<RawMethylationEvidence>; 2]) -> i128 {
@@ -384,29 +303,6 @@ fn signed_weight(observations: &[Option<RawMethylationEvidence>; 2]) -> i128 {
             }
         })
         .sum()
-}
-
-impl EvidenceRow {
-    fn signed_weight(&self) -> i128 {
-        signed_weight(&self.observations)
-    }
-
-    fn agrees_at_partial_site(&self, other: &Self) -> bool {
-        // A weak agreeing copy cannot veto a strong representative. Only
-        // the representative's own observations contribute to the odds.
-        self.same_partial_site(other)
-            && self.signed_weight().signum() == other.signed_weight().signum()
-    }
-
-    fn same_partial_site(&self, other: &Self) -> bool {
-        let same_position = match (self.partial, other.partial) {
-            (a @ PartialSite::Opposite { .. }, b @ PartialSite::Opposite { .. }) => {
-                a.collision_position() == b.collision_position()
-            }
-            (a, b) => a == b,
-        };
-        same_position && self.tile == other.tile && self.site == other.site
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -454,7 +350,7 @@ impl MolecularState {
     }
 
     #[cfg(feature = "diagnostics")]
-    fn trace(self, group: u64, tile: Tile, site: Site, kind: crate::diagnostics::Attribution) {
+    fn trace(self, group: u64, tile: Tile, site: Site) {
         if site.context == CytosineContext::Cg {
             crate::diagnostics::cpg_call(
                 group,
@@ -466,7 +362,6 @@ impl MolecularState {
                     Self::Unmethylated => Some(false),
                     Self::NoCall => None,
                 },
-                kind,
             );
         }
     }
@@ -480,13 +375,10 @@ struct TileCalls {
     calls: Vec<(Site, MolecularState)>,
 }
 
-/// Complete sites carry a final call.
-/// Partial evidence remains undecided until copies have been matched.
+/// The final site calls of one molecule.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MolecularEvidence {
-    partial_rows: Option<Vec<EvidenceRow>>,
     tiles: Vec<TileCalls>,
-    #[serde(skip)]
     length_bin: Option<LengthBin>,
     pat_contig: Option<u64>,
 }
@@ -497,22 +389,20 @@ fn canonical_cpg(pos: u64, orientation: GenomicOrientation) -> u64 {
 
 impl MolecularEvidence {
     pub(crate) fn heap_bytes(&self) -> usize {
-        let partial_bytes = self.partial_rows.as_ref().map_or(0, vec_bytes);
         let calls: usize = self.tiles.iter().map(|tile| vec_bytes(&tile.calls)).sum();
-        partial_bytes + vec_bytes(&self.tiles) + calls
+        vec_bytes(&self.tiles) + calls
     }
 
-    pub(crate) fn length_tag(&self) -> Option<u8> {
-        self.length_bin.map(|bin| bin as u8)
-    }
-
-    pub(crate) fn restore_length_tag(&mut self, tag: u8) -> Result<(), String> {
-        self.length_bin = Some(LengthBin::from_tag(tag)?);
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn with_length(length: Option<u64>) -> Self {
+        Self {
+            length_bin: Some(LengthBin::of(length)),
+            ..Default::default()
+        }
     }
 
     fn new(mut weights: Vec<(Tile, Site, i128)>) -> Self {
-        // Complete molecules can be scored before duplicate selection. Multiple
+        // Molecules can be scored before duplicate selection. Multiple
         // correspondences to a single cytosine always belong in the same call.
         weights.sort_unstable_by_key(|&(tile, site, _)| (tile.contig, tile.start, site));
         let mut tiles = Vec::new();
@@ -533,7 +423,6 @@ impl MolecularEvidence {
             });
         }
         Self {
-            partial_rows: None,
             tiles,
             length_bin: None,
             pat_contig: None,
@@ -570,69 +459,30 @@ impl MolecularEvidence {
             })
             .collect()
     }
-
-    pub(crate) fn retain_agreement(&mut self, other: &Self) {
-        if let (Some(rows), Some(copies)) = (&mut self.partial_rows, &other.partial_rows) {
-            rows.retain(|row| copies.iter().any(|copy| row.agrees_at_partial_site(copy)));
-        }
-    }
 }
 
-#[derive(Serialize, Deserialize)]
-enum SiteRow {
-    // Calls from one molecule in one reference tile, sharing one sort key.
-    Calls(TileCalls),
-    Partial(EvidenceRow, u64),
-}
-
+/// Orders the calls of single molecules by reference tile.
 struct EvidenceCodec;
 
-impl SortRecordCodec<SiteRow> for EvidenceCodec {
+impl SortRecordCodec<TileCalls> for EvidenceCodec {
     fn encode_sort_key(
         &self,
-        item: &SiteRow,
+        calls: &TileCalls,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        let (tile, evidence) = match item {
-            SiteRow::Calls(batch) => (batch.tile, None),
-            SiteRow::Partial(row, ordinal) => (row.tile, Some((row.site, row.partial, *ordinal))),
-        };
-        out.extend(&tile.contig.to_be_bytes())?;
-        out.extend(&tile.start.to_be_bytes())?;
-        let Some((site, partial, group_ordinal)) = evidence else {
-            return out.push(0);
-        };
-        out.push(1)?;
-        out.extend(&site.offset.to_be_bytes())?;
-        out.extend(&[site.orientation as u8, site.context as u8])?;
-        let (side, distance, reverse) = partial.collision_position();
-        out.extend(&[side as u8, u8::from(reverse)])?;
-        out.extend(&distance.to_be_bytes())?;
-        // The nearer end and distance already fix the offset for a
-        // measured length. Put direct evidence before opposite-end rows.
-        match partial {
-            PartialSite::Overlap {
-                fragment_length, ..
-            } => {
-                out.push(0)?;
-                out.extend(&fragment_length.to_be_bytes())?;
-            }
-            PartialSite::Separated { .. } => out.push(1)?,
-            PartialSite::Opposite { .. } => out.push(2)?,
-        }
-        out.extend(&group_ordinal.to_be_bytes())?;
-        Ok(())
+        out.extend(&calls.tile.contig.to_be_bytes())?;
+        out.extend(&calls.tile.start.to_be_bytes())
     }
 
     fn encode_record(
         &self,
-        item: &SiteRow,
+        calls: &TileCalls,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.postcard(item)
+        out.postcard(calls)
     }
 
-    fn decode_record(&self, encoded: &[u8]) -> Result<SiteRow, String> {
+    fn decode_record(&self, encoded: &[u8]) -> Result<TileCalls, String> {
         postcard::from_bytes(encoded).map_err(|error| error.to_string())
     }
 }
@@ -654,7 +504,7 @@ pub struct MolecularMethylationConsumer<'a> {
     reference: &'a CanonicalReference,
     coverage: BismarkCoverageConfig,
     builder: EvidenceBuilder<'a>,
-    sorter: ExternalSorter<'a, SiteRow, EvidenceCodec>,
+    sorter: ExternalSorter<'a, TileCalls, EvidenceCodec>,
     memory: &'a MemoryBudget,
     calibration: Option<CallRecords<'a>>,
     pat: Option<PatOutput<'a>>,
@@ -774,11 +624,7 @@ impl EvidenceBuilder<'_> {
         }
     }
 
-    pub(crate) fn prepare(
-        &mut self,
-        record: &FragmentRecord,
-        partial_end: Option<ReadRole>,
-    ) -> Result<MolecularEvidence, String> {
+    pub(crate) fn prepare(&mut self, record: &FragmentRecord) -> Result<MolecularEvidence, String> {
         // Shared structural membership and representative rank do not depend
         // on confidence; acceptance belongs to each finalized correspondence.
         let common = record
@@ -786,11 +632,7 @@ impl EvidenceBuilder<'_> {
             .as_ref()
             .expect("mapped record has all-best evidence");
         let confidence = record.correspondence_confidence();
-        let opposite = partial_end
-            .filter(|_| record.physical.fragment_length.is_none())
-            .and_then(|_| record.separated_length_lower_bound(common, &confidence));
         let mut mbias = self.mbias.as_mut();
-        let mut partial_rows = Vec::new();
         let mut weights = Vec::new();
         let mut confidence_eligible = false;
         #[cfg(feature = "diagnostics")]
@@ -804,10 +646,8 @@ impl EvidenceBuilder<'_> {
         });
         let excludes = |raw: RawObservationKey| !end_mask.retains(raw.role, raw.raw_offset);
 
-        // A whole pattern represents one independent source. Partial-end
-        // evidence can be valid for site totals without establishing that.
+        // A whole pattern represents one independent source.
         let pat_contig = if self.pat
-            && partial_end.is_none()
             && !record.equal_best_distinct_identity
             && let Some(placement) = &record.representative
             && let [segment] = &placement.segments[..]
@@ -863,8 +703,7 @@ impl EvidenceBuilder<'_> {
                 continue;
             };
 
-            // A calibration reports native CpG calls only. Different contexts
-            // cannot contribute to the same site or partial-site collision.
+            // A calibration reports native CpG calls only.
             if self.cpg_only && context != CytosineContext::Cg {
                 continue;
             }
@@ -918,22 +757,6 @@ impl EvidenceBuilder<'_> {
                 continue;
             }
 
-            let partial = if let Some(end) = partial_end {
-                let raw = invariant.raw;
-                let reverse = orientation == GenomicOrientation::Reverse;
-                let site = match record.physical.fragment_length {
-                    Some(length) => PartialSite::from_raw(raw, orientation, length),
-                    None if raw.role == end => Some(PartialSite::Separated { raw, reverse }),
-                    None => opposite.and_then(|minimum| {
-                        PartialSite::from_separated_opposite(raw, reverse, minimum)
-                    }),
-                };
-                let Some(site) = site else { continue };
-                Some(site)
-            } else {
-                None
-            };
-
             let tile = Tile {
                 contig: contig_id,
                 start: reference_coordinate / TILE_SIZE * TILE_SIZE,
@@ -957,45 +780,28 @@ impl EvidenceBuilder<'_> {
             for (next, (_, observation)) in kept.enumerate() {
                 observations[next] = Some(observation);
             }
-            if let Some(partial) = partial {
-                partial_rows.push(EvidenceRow {
-                    tile,
-                    site,
-                    partial,
-                    observations,
-                });
-            } else {
-                weights.push((tile, site, signed_weight(&observations)));
-            }
+            weights.push((tile, site, signed_weight(&observations)));
         }
         #[cfg(feature = "diagnostics")]
-        acceptance.finish(record.ordinal, partial_end.is_some());
-        if !confidence_eligible && partial_end.is_none() {
+        acceptance.finish(record.ordinal);
+        if !confidence_eligible {
             self.metrics.confidence_rejected_fragments += 1;
         }
-        if partial_end.is_some() {
-            Ok(MolecularEvidence {
-                partial_rows: Some(partial_rows),
-                ..Default::default()
-            })
-        } else {
-            let mut molecular = MolecularEvidence::new(weights);
-            molecular.pat_contig = pat_contig;
-            if self.length_bins {
-                molecular.length_bin = Some(LengthBin::of(record.physical.fragment_length));
-            }
-            Ok(molecular)
+        let mut molecular = MolecularEvidence::new(weights);
+        molecular.pat_contig = pat_contig;
+        if self.length_bins {
+            molecular.length_bin = Some(LengthBin::of(record.physical.fragment_length));
         }
+        Ok(molecular)
     }
 }
 
 impl<'a> MolecularMethylationConsumer<'a> {
-    /// Capture native complete calls only after production has chosen its duplicate representative.
-    pub(crate) fn compare_complete_member(
+    /// Capture native calls only after production has chosen its duplicate representative.
+    pub(crate) fn compare_member(
         &mut self,
         key: &[u8],
         ordinal: u64,
-        cuts: &[crate::fragment_record::JunctionCut],
         representative: Option<&MolecularEvidence>,
     ) -> Result<(), String> {
         let Some(journal) = self.calibration.as_mut() else {
@@ -1025,7 +831,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     .collect();
                 Item::Calls(GroupCalls {
                     representative: ordinal,
-                    cuts: cuts.to_vec(),
                     sites,
                 })
             }
@@ -1034,6 +839,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         journal.push(key, item)
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     pub(crate) fn push_group(
         &mut self,
         evidence: MolecularEvidence,
@@ -1044,14 +850,12 @@ impl<'a> MolecularMethylationConsumer<'a> {
         {
             pat.push_molecule(contig, &evidence.pat_calls(contig))?;
         }
-        // Complete calls are already reduced once per CpG after mate overlap and
+        // Calls are already reduced once per CpG after mate overlap and
         // representative selection. The site reducer only adds their finalized states.
-        if let Some(report) = &mut self.length_cpg
-            && evidence.partial_rows.is_none()
-        {
+        if let Some(report) = &mut self.length_cpg {
             let bin = evidence
                 .length_bin
-                .ok_or("missing complete fragment-length category")?;
+                .ok_or("missing fragment-length category")?;
             let mut counts = [0, 0];
             for batch in &evidence.tiles {
                 for (site, call) in &batch.calls {
@@ -1064,14 +868,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     }
                 }
             }
-            report.record_complete(bin, counts[0], counts[1]);
-        }
-        if let Some(rows) = evidence.partial_rows {
-            for row in rows {
-                self.sorter
-                    .push(SiteRow::Partial(row, group_ordinal))
-                    .map_err(|error| error.to_string())?;
-            }
+            report.record(bin, counts[0], counts[1]);
         }
         for batch in evidence.tiles {
             #[cfg(feature = "diagnostics")]
@@ -1079,9 +876,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 group: group_ordinal,
                 ..batch
             };
-            self.sorter
-                .push(SiteRow::Calls(batch))
-                .map_err(|error| error.to_string())?;
+            self.sorter.push(batch).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -1121,89 +916,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
         )
         .map_err(|error| error.to_string())?;
         let mut reducer = Reducer::new(writer, contig_calls);
-        reducer.length_cpg = self.length_cpg.take();
-        // Partial copies losing opposite ends can still describe the same
-        // molecular base. Keep one concordant call, never pool their qualities.
-        let mut pending = None::<(EvidenceRow, u64)>;
-        let mut conflict = false;
-        let mut blocker = None;
-        #[cfg(feature = "diagnostics")]
-        let mut collapsed = false;
-        let mut consume = |update: Option<SiteRow>| {
-            let (row, ordinal) = match (pending.take(), update) {
-                (Some((previous, previous_ordinal)), Some(SiteRow::Partial(row, ordinal)))
-                    if previous.same_partial_site(&row) =>
-                {
-                    let first = previous.signed_weight();
-                    let next = row.signed_weight();
-                    conflict |= first.signum() != next.signum();
-                    #[cfg(feature = "diagnostics")]
-                    if previous_ordinal != ordinal {
-                        collapsed = true;
-                        crate::diagnostics::partial_rows_collapsed();
-                    }
-                    pending = Some(if next.abs() > first.abs() {
-                        (row, ordinal)
-                    } else {
-                        (previous, previous_ordinal)
-                    });
-                    return Ok(());
-                }
-                (previous, update) => {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        reducer.collapsed = std::mem::take(&mut collapsed);
-                        if previous.is_some() && conflict {
-                            crate::diagnostics::partial_site_conflict();
-                        }
-                    }
-                    if let Some((previous, ordinal)) = previous
-                        && !std::mem::take(&mut conflict)
-                    {
-                        reducer.push(previous, ordinal)?;
-                    }
-                    match update {
-                        None => return Ok(()),
-                        Some(SiteRow::Calls(batch)) => return reducer.push_calls(batch),
-                        Some(SiteRow::Partial(row, ordinal)) => (row, ordinal),
-                    }
-                }
-            };
-            let partial = row.partial;
-            let position = (row.tile, row.site, partial.collision_position());
-            match partial {
-                // Overlaps sort in increasing length at each position.
-                // A direct call with unknown length can match any length.
-                PartialSite::Overlap {
-                    fragment_length, ..
-                } => {
-                    blocker = Some((position, fragment_length));
-                }
-                PartialSite::Separated { .. } => blocker = Some((position, u64::MAX)),
-                PartialSite::Opposite { minimum_length, .. } => {
-                    // Each remaining row has a different confirmed endpoint.
-                    if blocker.is_none_or(|(at, length)| at != position || length < minimum_length)
-                    {
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            reducer.collapsed = false;
-                        }
-                        reducer.push(row, ordinal)?;
-                    } else {
-                        #[cfg(feature = "diagnostics")]
-                        crate::diagnostics::opposite_row_blocked();
-                    }
-                    return Ok(());
-                }
-            }
-            pending = Some((row, ordinal));
-            Ok(())
-        };
         let result = self
             .sorter
-            .finish(|update| consume(Some(update)))
-            .map_err(|error| error.to_string())
-            .and_then(|()| consume(None));
+            .finish(|batch| reducer.push_calls(batch))
+            .map_err(|error| error.to_string());
         if let Err(error) = result {
             // Dropping `reducer` drops all open `TableWriter`s (joining their
             // background threads and removing their `.partial` files).
@@ -1211,11 +927,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
             return Err(error);
         }
         reducer.finish()?;
-        let length_cpg = reducer.length_cpg.take();
         let (writer, context_calls, site_depth_histogram) = reducer.into_parts();
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
         let mut metrics = self.builder.metrics;
-        if let Some(report) = length_cpg {
+        if let Some(report) = self.length_cpg {
             let path = coverage
                 .fragment_length_methylation_path
                 .expect("path for enabled fragment-length report");
@@ -1238,7 +953,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     .calibration_calls
                     .as_deref()
                     .expect("requested comparison journal"),
-                context_calls.cg,
             )?;
         }
         metrics.details.context_calls = context_calls;
@@ -1308,14 +1022,6 @@ struct Reducer<'a, 'stats> {
     writer: CoverageWriter<'a>,
     tile: Option<Tile>,
     counts: TileCounts,
-    pending: Option<(Site, u64)>,
-    /// The next pushed row stands for rows of several fragments.
-    #[cfg(feature = "diagnostics")]
-    collapsed: bool,
-    #[cfg(feature = "diagnostics")]
-    attribution: crate::diagnostics::Attribution,
-    signed_weight: i128,
-    length_cpg: Option<Box<LengthCpg>>,
     context_calls: ContextBreakdown,
     site_depth_histogram: BTreeMap<u64, u64>,
 }
@@ -1329,13 +1035,6 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             writer,
             tile: None,
             counts: TileCounts::new(),
-            pending: None,
-            #[cfg(feature = "diagnostics")]
-            collapsed: false,
-            #[cfg(feature = "diagnostics")]
-            attribution: Default::default(),
-            signed_weight: 0,
-            length_cpg: None,
             context_calls: ContextBreakdown::default(),
             site_depth_histogram: BTreeMap::new(),
         }
@@ -1353,70 +1052,17 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
         self.select_tile(batch.tile)?;
         for (site, call) in batch.calls {
             #[cfg(feature = "diagnostics")]
-            call.trace(
-                batch.group,
-                batch.tile,
-                site,
-                crate::diagnostics::Attribution::Complete,
-            );
+            call.trace(batch.group, batch.tile, site);
             self.counts.add(site, call);
         }
         Ok(())
     }
 
-    fn push(&mut self, row: EvidenceRow, ordinal: u64) -> Result<(), String> {
-        self.select_tile(row.tile)?;
-        let identity = (row.site, ordinal);
-        if self.pending != Some(identity) {
-            self.finish_molecule();
-            self.pending = Some(identity);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::diagnostics::Attribution;
-            self.attribution = self.attribution.max(match row.partial {
-                _ if self.collapsed => Attribution::Unattributable,
-                PartialSite::Opposite { .. } => Attribution::PartialOpposite,
-                _ => Attribution::PartialDirect,
-            });
-        }
-        // At most two observations per row and fewer than 2^64 rows.
-        // The Q32 weights fit in 37 bits, including at Q93.
-        self.signed_weight += row.signed_weight();
-        Ok(())
-    }
-
-    fn finish_molecule(&mut self) {
-        let Some((site, _ordinal)) = self.pending.take() else {
-            return;
-        };
-        let call = MolecularState::from_weight(std::mem::take(&mut self.signed_weight));
-        #[cfg(feature = "diagnostics")]
-        call.trace(
-            _ordinal,
-            self.tile.expect("the molecule has a tile"),
-            site,
-            std::mem::take(&mut self.attribution),
-        );
-        self.counts.add(site, call);
-        if let Some(report) = &mut self.length_cpg
-            && site.context == CytosineContext::Cg
-        {
-            match call {
-                MolecularState::Methylated => report.record_partial(true),
-                MolecularState::Unmethylated => report.record_partial(false),
-                MolecularState::NoCall => {}
-            }
-        }
-    }
-
     fn finish(&mut self) -> Result<(), String> {
-        self.finish_molecule();
         let Some(tile) = self.tile.take() else {
             return Ok(());
         };
-        // Complete calls arrive in batches within a tile. The raw
-        // evidence follows in site order. Publish each site once, in order.
+        // Calls arrive in batches within a tile. Publish each site once, in order.
         let mut contig_calls = self
             .contig_calls
             .as_deref_mut()
@@ -1491,26 +1137,6 @@ mod tests {
     }
 
     #[test]
-    fn separated_opposite_evidence_requires_proven_nearer_end() {
-        let raw = |role, raw_offset| RawObservationKey { role, raw_offset };
-        let candidate = |role, offset, length| {
-            PartialSite::from_separated_opposite(raw(role, offset), false, length)
-        };
-        // Copies of a 180-base template have different read lengths. Their
-        // usable geometry bounds are 168 and 171 bases, respectively.
-        let left = candidate(ReadRole::R1, 80, 168).unwrap();
-        assert!(candidate(ReadRole::R2, 99, 171).is_none());
-        let overlap =
-            PartialSite::from_raw(raw(ReadRole::R2, 99), GenomicOrientation::Forward, 180).unwrap();
-        assert_eq!(overlap.collision_position(), left.collision_position());
-
-        assert!(candidate(ReadRole::R1, 90, 166).is_none());
-        assert!(candidate(ReadRole::R2, 89, 166).is_none());
-        assert!(candidate(ReadRole::R1, 85, 171).is_some());
-        assert!(candidate(ReadRole::R2, 85, 171).is_none());
-    }
-
-    #[test]
     fn phred_table_matches_formula_and_i128_bound() {
         assert_eq!(PHRED_WEIGHT_Q32[0], 0);
         assert_eq!(PHRED_WEIGHT_Q32[1], 0);
@@ -1546,44 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn evidence_codec_decodes_two_raw_observations() {
-        let row = EvidenceRow {
-            tile: Tile {
-                contig: 3,
-                start: 0,
-            },
-            site: Site {
-                offset: 4,
-                orientation: GenomicOrientation::Reverse,
-                context: CytosineContext::Cg,
-            },
-            partial: PartialSite::Separated {
-                raw: RawObservationKey {
-                    role: ReadRole::R1,
-                    raw_offset: 4,
-                },
-                reverse: false,
-            },
-            observations: [
-                Some(RawMethylationEvidence {
-                    quality: 30,
-                    direction: EvidenceDirection::Methylated,
-                }),
-                Some(RawMethylationEvidence {
-                    quality: 20,
-                    direction: EvidenceDirection::Unmethylated,
-                }),
-            ],
-        };
-        let codec = EvidenceCodec;
-        let encoded = postcard::to_allocvec(&SiteRow::Partial(row.clone(), 567)).unwrap();
-        let SiteRow::Partial(decoded, 567) = codec.decode_record(&encoded).unwrap() else {
-            panic!("decoded a different kind of site row");
-        };
-        assert_eq!(decoded, row);
-    }
-
-    #[test]
     fn molecule_site_counts_once_and_requires_likelihood_odds() {
         use std::io::Read;
         let temp = tempfile::tempdir().unwrap();
@@ -1602,7 +1190,7 @@ mod tests {
         let mut per_contig = [ContextBreakdown::default()];
         let mut reducer = Reducer::new(writer, Some(&mut per_contig));
         // Two molecules independently contribute a completed call at the
-        // same coordinate as the raw evidence below.
+        // same coordinate as the molecules below.
         let tile = Tile {
             contig: 0,
             start: 0,
@@ -1636,30 +1224,20 @@ mod tests {
             .unwrap();
         // a: repeated observations still produce one molecule/site call;
         // b: Q2 lacks 95% odds; c: confident U; d: conflicting equal Q cancels.
-        for (key, quality, direction) in [
-            (1, 40, EvidenceDirection::Methylated),
-            (1, 40, EvidenceDirection::Methylated),
-            (2, 2, EvidenceDirection::Methylated),
-            (3, 40, EvidenceDirection::Unmethylated),
-            (4, 40, EvidenceDirection::Methylated),
-            (4, 40, EvidenceDirection::Unmethylated),
+        use EvidenceDirection::{Methylated, Unmethylated};
+        for molecule in [
+            &[(40, Methylated), (40, Methylated)][..],
+            &[(2, Methylated)],
+            &[(40, Unmethylated)],
+            &[(40, Methylated), (40, Unmethylated)],
         ] {
+            let weights = molecule.iter().map(|&(quality, direction)| {
+                let observation = RawMethylationEvidence { quality, direction };
+                (tile, site, signed_weight(&[Some(observation), None]))
+            });
+            let calls = MolecularEvidence::new(weights.collect()).tiles;
             reducer
-                .push(
-                    EvidenceRow {
-                        tile,
-                        site,
-                        partial: PartialSite::Separated {
-                            raw: RawObservationKey {
-                                role: ReadRole::R1,
-                                raw_offset: 4,
-                            },
-                            reverse: false,
-                        },
-                        observations: [Some(RawMethylationEvidence { quality, direction }), None],
-                    },
-                    key,
-                )
+                .push_calls(calls.into_iter().next().unwrap())
                 .unwrap();
         }
         reducer.push_calls(batches.next().unwrap()).unwrap();
@@ -1697,112 +1275,5 @@ mod tests {
             CALL_THRESHOLD_Q32,
             ((19.0_f64.ln()) * (1_u64 << 32) as f64).round() as i128
         );
-    }
-
-    #[test]
-    fn partial_site_collisions_distinguish_physical_geometry() {
-        use std::io::Read;
-
-        let temp = tempfile::tempdir().unwrap();
-        let fasta = temp.path().join("ref.fa");
-        std::fs::write(&fasta, b">chr1\nCG\n").unwrap();
-        let root = temp.path().join("ref");
-        crate::reference::prepare_reference(&fasta, &root).unwrap();
-        let reference = CanonicalReference::open(&root).unwrap();
-        let memory = MemoryBudget::new(64 * 1024).unwrap();
-        let sort_config = ExternalSortConfig {
-            temp_root: temp.path().join("sort"),
-            run_budget_divisor: 512,
-            merge_fan_in: 2,
-        };
-        let path = temp.path().join("calls.gz");
-        let mut coverage = BismarkCoverageConfig::cpg(Some(path.clone()));
-        let length_report = temp.path().join("length.tsv");
-        coverage.fragment_length_methylation_path = Some(length_report.clone());
-        let spill_tracker = SpillDiskTracker::new();
-        let mut consumer = MolecularMethylationConsumer::new(
-            &reference,
-            coverage,
-            FragmentEndIntervals::default(),
-            End3p::default(),
-            &sort_config,
-            &memory,
-            &spill_tracker,
-        )
-        .unwrap();
-        let measured = |fragment_length, fragment_offset, reverse| PartialSite::Overlap {
-            fragment_length,
-            fragment_offset,
-            reverse,
-        };
-        let first = |raw_offset| RawObservationKey {
-            role: ReadRole::R1,
-            raw_offset,
-        };
-        let opposite = |offset, length| {
-            PartialSite::from_separated_opposite(first(offset), false, length).unwrap()
-        };
-        let cases = [
-            (measured(30, 12, false), EvidenceDirection::Methylated),
-            (measured(30, 12, false), EvidenceDirection::Unmethylated),
-            (measured(31, 12, false), EvidenceDirection::Methylated),
-            (measured(30, 13, false), EvidenceDirection::Methylated),
-            (measured(30, 12, true), EvidenceDirection::Methylated),
-            // Existing support blocks only compatible copies.
-            (
-                PartialSite::Separated {
-                    raw: first(10),
-                    reverse: false,
-                },
-                EvidenceDirection::Unmethylated,
-            ),
-            (opposite(10, 50), EvidenceDirection::Methylated),
-            (opposite(12, 31), EvidenceDirection::Unmethylated),
-            // These two endpoint groups cannot be any of the shorter fragments.
-            (opposite(12, 32), EvidenceDirection::Methylated),
-            (opposite(12, 33), EvidenceDirection::Unmethylated),
-        ];
-        for (ordinal, (site, direction)) in cases.into_iter().enumerate() {
-            consumer
-                .push_group(
-                    MolecularEvidence {
-                        partial_rows: Some(vec![EvidenceRow {
-                            tile: Tile {
-                                contig: 0,
-                                start: 0,
-                            },
-                            site: Site {
-                                offset: 0,
-                                orientation: GenomicOrientation::Forward,
-                                context: CytosineContext::Cg,
-                            },
-                            partial: site,
-                            observations: [
-                                Some(RawMethylationEvidence {
-                                    quality: 40,
-                                    direction,
-                                }),
-                                None,
-                            ],
-                        }]),
-                        ..Default::default()
-                    },
-                    ordinal as u64,
-                )
-                .unwrap();
-        }
-        assert!(!consumer.finishes_in_memory());
-        let metrics = consumer.finish().unwrap();
-        let cg = metrics.details.context_calls.cg;
-        assert_eq!((cg.methylated, cg.unmethylated, cg.no_call), (4, 2, 0));
-        let text = std::fs::read_to_string(length_report).unwrap();
-        assert!(text.contains("<100\t0\t0\t0\t.\n"));
-        assert!(text.contains("unknown_length\t0\t0\t0\t.\n"));
-        assert!(text.contains("partial_call\t.\t4\t2\t0.666667\n"));
-        let mut decoded = String::new();
-        flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
-            .read_to_string(&mut decoded)
-            .unwrap();
-        assert_eq!(decoded, "chr1\t1\t1\t66.666667\t4\t2\n");
     }
 }

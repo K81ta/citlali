@@ -177,7 +177,7 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
                 .map(|(name, flag)| format!("{name}:{flag}"))
                 .collect();
             let expected = if paired {
-                "both-empty:77 both-empty:141 copy-r1:73 copy-r1:133 only-r1:73 only-r1:133 only-r2:101 only-r2:153 plain-r1:73 plain-r1:133"
+                "both-empty:77 both-empty:141 copy-r1:1097 copy-r1:1157 only-r1:73 only-r1:133 only-r2:101 only-r2:153 plain-r1:73 plain-r1:133"
             } else {
                 "both-empty:4 copy-r1:1024 only-r1:0 only-r2:4 plain-r1:0"
             };
@@ -799,7 +799,11 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
     let mut supplementary = 0;
     for record in bam.record_bufs(&header).map(Result::unwrap) {
         assert_eq!(record.mapping_quality().unwrap().get(), 0);
-        assert!(!record.flags().is_duplicate());
+        // The fixed source identifies the copies, although the repeat ties.
+        assert_eq!(
+            record.flags().is_duplicate(),
+            record.name().unwrap() == "second"
+        );
         supplementary += usize::from(record.flags().is_supplementary());
         assert_eq!(
             record.data().get(b"YD"),

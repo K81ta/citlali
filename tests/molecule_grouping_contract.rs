@@ -276,9 +276,21 @@ fn export_fixture_with_override(
         .records()
         .map(|record| {
             let record = record.unwrap();
+            let duplicate = record.flags().is_duplicate();
+            // A copy always belongs to a resolved group.
+            let tag = noodles_sam::alignment::record::data::field::Tag::new(b'Z', b'D');
+            let data = record.data();
+            assert!(
+                !duplicate
+                    || matches!(
+                        data.get(&tag).unwrap().unwrap(),
+                        noodles_sam::alignment::record::data::field::Value::String(state)
+                            if state == "resolved_group"
+                    )
+            );
             (
                 String::from_utf8(record.name().unwrap().to_vec()).unwrap(),
-                record.flags().is_duplicate(),
+                duplicate,
             )
         })
         .collect();
@@ -457,8 +469,8 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
                         record.r1.quality.fill(b'J');
                     }
                     if copy == 2 {
-                        // The outer endpoints and source diagonals still agree,
-                        // but these bases now come from the end of chr1.
+                        // The outer endpoints still agree, but these bases
+                        // now come from the end of chr1.
                         record.r1.sequence[6..8].copy_from_slice(b"AT");
                         record.r2.as_mut().unwrap().sequence[4..6].copy_from_slice(b"AT");
                     }
@@ -542,7 +554,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         let count = if grouping == MoleculeGroupingPolicy::None {
             3
         } else {
-            2
+            1
         };
         let expected: String = [1, 2, 4, 5]
             .into_iter()
@@ -579,16 +591,14 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             );
             assert_eq!(
                 alignment.flags().is_duplicate(),
-                grouping != MoleculeGroupingPolicy::None && ordinal % 3 == 0
+                grouping != MoleculeGroupingPolicy::None && ordinal % 3 != 1
             );
             let data = alignment.data();
             assert!(data.get(&Tag::new(b'Z', b'M')).is_none());
-            // The first two fragments per chemistry share a cut; the third is
-            // incompatible despite matching outer endpoints and diagonals.
+            // Matching outer endpoints group all three copies per chemistry,
+            // whatever their junctions are.
             let expected_state: &[u8] = if grouping == MoleculeGroupingPolicy::None {
                 b"unresolved"
-            } else if ordinal % 3 == 2 {
-                b"singleton"
             } else {
                 b"resolved_group"
             };
@@ -862,37 +872,35 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
 }
 
 #[test]
-fn none_uses_resolved_sites_without_endpoints_and_rejects_fully_tied_sources() {
-    let mut unresolved = coordinate_record(2);
-    unresolved.all_best.as_mut().unwrap().endpoint_boundaries[0] = None;
-    let mut source_unresolved = coordinate_record(4);
-    source_unresolved.all_best.as_mut().unwrap().raw_reference[0].chemistry = None;
+fn withheld_sites_keep_the_key_and_fully_tied_sources_have_none() {
+    let mut masked = coordinate_record(2);
+    let common = masked.all_best.as_mut().unwrap();
+    common.endpoint_boundaries[0] = None;
+    common.raw_reference[0].chemistry = None;
+    let copy = coordinate_record(4);
     let mut equal_best = coordinate_record(3);
     equal_best.equal_best_distinct_identity = true;
     equal_best.mapq_evidence = Some(mapq_evidence(0));
     equal_best.component_confidence[0].evidence.placement = mapq_evidence(0);
-    let (coverage, _, summary) = export_fixture(
-        &[
-            unresolved.clone(),
-            source_unresolved.clone(),
-            equal_best.clone(),
-        ],
-        MoleculeGroupingPolicy::Coordinate,
-        false,
-    );
-    assert!(coverage.is_empty());
-    assert_eq!(unavailable_keys(&summary), 3);
+    let records = [masked, copy, equal_best];
+    let (coverage, membership, summary) =
+        export_fixture(&records, MoleculeGroupingPolicy::Coordinate, false);
+    // The masked representative supplies every site but its first.
+    assert_eq!(coverage.lines().count(), 5);
+    assert!(coverage
+        .lines()
+        .all(|row| row.split('\t').nth(4) == Some("1")));
+    assert!(membership["fragment-4"]);
+    assert_eq!(membership.values().filter(|&&dup| dup).count(), 1);
+    assert_eq!(unavailable_keys(&summary), 1);
     assert_eq!(
         summary
             .execution_summary
             .methylation_confidence_rejected_fragments,
         Some(0)
     );
-    let (coverage, membership, summary) = export_fixture(
-        &[unresolved, source_unresolved, equal_best],
-        MoleculeGroupingPolicy::None,
-        false,
-    );
+    let (coverage, membership, summary) =
+        export_fixture(&records, MoleculeGroupingPolicy::None, false);
     assert_eq!(coverage.lines().count(), 6);
     assert!(coverage.starts_with("chr1\t1\t1\t100.000000\t1\t0\n"));
     assert!(coverage
@@ -1014,8 +1022,28 @@ fn mate_overlap_is_joint_physical_evidence() {
     }
 }
 
-fn remove_outer_boundary(record: &mut FragmentRecord, role: ReadRole) {
-    record.all_best.as_mut().unwrap().endpoint_boundaries[role.index()] = None;
+/// Leaves no aligned base of `role`, but keeps the saved physical facts.
+fn unplace_mate(record: &mut FragmentRecord, role: ReadRole) {
+    let common = record.all_best.as_mut().unwrap();
+    common.endpoint_boundaries[role.index()] = None;
+    common.raw_reference.retain(|raw| raw.raw.role != role);
+    for raw in &mut common.raw_reference {
+        raw.same_physical = SamePhysicalInvariant::Single;
+    }
+    let segments = &mut record.representative.as_mut().unwrap().segments;
+    for (atom, _) in segments.iter_mut().flat_map(|s| &mut s.columns) {
+        *atom = atom
+            .and_then(|atom| atom.observations().find(|raw| raw.role != role))
+            .map(|first| RawAtom {
+                first,
+                second: None,
+            });
+    }
+    for component in &mut record.component_confidence {
+        for piece in &mut component.assignment.pieces {
+            piece.raw_intervals.retain(|raw| raw.role != role);
+        }
+    }
 }
 
 #[test]
@@ -1055,27 +1083,17 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
                 record.r2.as_mut().unwrap().sequence[11] = b'A';
             }
             1 => record.physical.fragment_length = None,
-            // The alignment still supplies evidence, but its key is incomplete.
-            2 => remove_outer_boundary(&mut record, ReadRole::R2),
+            // Only R1 is placed, but an adapter still gives the length.
+            2 => unplace_mate(&mut record, ReadRole::R2),
             _ => unreachable!(),
         }
         writer.push(&record).unwrap();
     }
     writer.complete().unwrap();
 
-    for (policy, known, partial, total) in [
-        (
-            "--dedup",
-            "<100\t1\t5\t1\t0.833333",
-            "partial_call\t.\t6\t0\t1.000000",
-            [17, 1],
-        ),
-        (
-            "--no-dedup",
-            "<100\t3\t16\t2\t0.888889",
-            "partial_call\t.\t0\t0\t.",
-            [22, 2],
-        ),
+    for (policy, known, total) in [
+        ("--dedup", "<100\t2\t11\t1\t0.916667", [17, 1]),
+        ("--no-dedup", "<100\t3\t16\t2\t0.888889", [22, 2]),
     ] {
         let export_to = |output: &Path, emit| {
             cli::assert_success(&cli::command(&[
@@ -1114,7 +1132,6 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
                 "150-299\t0\t0\t0\t.",
                 ">=300\t0\t0\t0\t.",
                 "unknown_length\t1\t6\t0\t1.000000",
-                partial,
                 "",
             ]
             .join("\n"),
@@ -1172,220 +1189,554 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
     }
 }
 
-#[test]
-fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoint() {
-    let mut partial = overlapping_record(2);
-    remove_outer_boundary(&mut partial, ReadRole::R2);
-    let (coverage, flags, summary) = export_fixture(
-        &[partial.clone()],
-        MoleculeGroupingPolicy::Coordinate,
-        false,
-    );
-    assert_eq!(unavailable_keys(&summary), 1);
-    assert_eq!(site_calls(&summary).0, 6);
-    assert_eq!(
-        summary.execution_summary.molecule_summary.unwrap().groups,
-        0
-    );
-    assert!(!flags["fragment-2"]);
-    assert_eq!(coverage.lines().count(), 6);
-    assert!(coverage
-        .lines()
-        .all(|row| row.ends_with("\t100.000000\t1\t0")));
+fn named(mut record: FragmentRecord, name: &str) -> FragmentRecord {
+    record.qname = name.as_bytes().to_vec();
+    record
+}
 
-    let mut complete = overlapping_record(3);
-    complete.r1.sequence[2] = b'T';
-    complete.r2.as_mut().unwrap().sequence[11] = b'A';
-    let mut duplicate = complete.clone();
-    duplicate.qname = b"fragment-4".to_vec();
+fn only_mate(role: ReadRole, name: &str) -> FragmentRecord {
+    let mut record = named(overlapping_record(2), name);
+    let other = match role {
+        ReadRole::R1 => ReadRole::R2,
+        ReadRole::R2 => ReadRole::R1,
+    };
+    unplace_mate(&mut record, other);
+    record
+}
+
+fn duplicates(membership: &BTreeMap<String, bool>) -> Vec<&str> {
+    let copies = membership.iter().filter(|&(_, &duplicate)| duplicate);
+    copies.map(|(name, _)| name.as_str()).collect()
+}
+
+#[test]
+fn a_pair_represents_the_copies_with_only_one_placed_mate() {
+    let mut pair = named(overlapping_record(3), "pair");
+    pair.r1.sequence[2] = b'T';
+    pair.r2.as_mut().unwrap().sequence[11] = b'A';
+    let mut pair_copy = named(pair.clone(), "pair-copy");
+    pair_copy.r1.quality.fill(b'H');
     let (baseline, _, _) = export_fixture(
-        &[complete.clone(), duplicate.clone()],
+        &[pair.clone(), pair_copy.clone()],
         MoleculeGroupingPolicy::Coordinate,
         true,
     );
     assert!(baseline.starts_with("chr1\t1\t1\t0.000000\t0\t1\n"));
-    for (in_memory, saved, override_policy) in [
-        (false, MoleculeGroupingPolicy::Coordinate, None),
-        (true, MoleculeGroupingPolicy::Coordinate, None),
-        (
-            false,
-            MoleculeGroupingPolicy::None,
-            Some(MoleculeGroupingPolicy::Coordinate),
-        ),
-    ] {
-        let (coverage, flags, summary) = export_fixture_with_override(
-            &[partial.clone(), complete.clone(), duplicate.clone()],
-            saved,
-            override_policy,
-            in_memory,
-        );
-        assert_eq!(
-            coverage, baseline,
-            "matching partial endpoint cannot add its M"
-        );
-        assert_eq!(unavailable_keys(&summary), 1);
-        let groups = summary.execution_summary.molecule_summary.unwrap();
-        assert_eq!(groups.groups, 1);
-        assert_eq!(groups.duplicates, 1);
-        assert!(!flags["fragment-2"] && !flags["fragment-3"] && flags["fragment-4"]);
-    }
+    for role in ReadRole::ALL {
+        let alone = only_mate(role, "alone");
+        let (coverage, membership, summary) =
+            export_fixture(&[alone.clone()], MoleculeGroupingPolicy::Coordinate, false);
+        assert_eq!(coverage.lines().count(), 6);
+        assert!(duplicates(&membership).is_empty());
+        assert_eq!(unavailable_keys(&summary), 0);
 
-    let mut different_sequence = partial.clone();
-    different_sequence.qname = b"fragment-5".to_vec();
-    // This base is at the unresolved R2 edge and supplies no C2T call.
-    different_sequence.r2.as_mut().unwrap().sequence[0] = b'T';
-    let mut different_sites = partial.clone();
-    different_sites.qname = b"fragment-6".to_vec();
-    for raw in &mut different_sites.all_best.as_mut().unwrap().raw_reference {
-        if raw.reference_coordinate == Some(2) {
-            raw.reference_coordinate = None;
+        let mut better = named(alone.clone(), "better");
+        better.r1.quality.fill(b'~');
+        better.r2.as_mut().unwrap().quality.fill(b'~');
+        // Neither the input order nor a better quality lets it replace a pair.
+        let records = [better, pair.clone(), alone, pair_copy.clone()];
+        for (in_memory, saved, override_policy) in [
+            (false, MoleculeGroupingPolicy::Coordinate, None),
+            (true, MoleculeGroupingPolicy::Coordinate, None),
+            (
+                false,
+                MoleculeGroupingPolicy::None,
+                Some(MoleculeGroupingPolicy::Coordinate),
+            ),
+        ] {
+            let (coverage, membership, summary) =
+                export_fixture_with_override(&records, saved, override_policy, in_memory);
+            assert_eq!(coverage, baseline, "{role:?}");
+            assert_eq!(duplicates(&membership), ["alone", "better", "pair-copy"]);
+            assert_eq!(unavailable_keys(&summary), 0);
+            let groups = summary.execution_summary.molecule_summary.unwrap();
+            assert_eq!(
+                (groups.eligible_fragments, groups.groups, groups.duplicates),
+                (4, 1, 3)
+            );
+            assert_eq!(
+                groups.class_size_histogram,
+                Some(BTreeMap::from([(2, 1)])),
+                "a copy without its mate belongs to no particular pair"
+            );
         }
     }
-    let mut same_partial = partial.clone();
-    same_partial.qname = b"fragment-7".to_vec();
-    let mut different_call = partial.clone();
-    different_call.qname = b"fragment-8".to_vec();
-    different_call.r1.sequence[2] = b'T';
-    different_call.r2.as_mut().unwrap().sequence[11] = b'A';
-    for (contender, omitted) in [
-        (different_sequence, None),
-        (different_sites, Some(3)),
-        (different_call, Some(1)),
+}
+
+#[test]
+fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
+    let best = only_mate(ReadRole::R1, "best");
+    let (expected, _, _) =
+        export_fixture(&[best.clone()], MoleculeGroupingPolicy::Coordinate, true);
+    assert_eq!(expected.lines().count(), 6);
+    let edited = |name, edit: &dyn Fn(&mut FragmentRecord)| {
+        let mut copy = only_mate(ReadRole::R1, name);
+        copy.r1.quality[13] = b'H';
+        edit(&mut copy);
+        copy
+    };
+    // None of these can veto a call or cancel the group.
+    let copies = [
+        edited("other-base", &|copy| copy.r1.sequence[2] = b'A'),
+        edited("no-base", &|copy| copy.r1.sequence[4] = b'N'),
+        edited("opposite", &|copy| copy.r1.sequence[6] = b'T'),
+        edited("q2-opposite", &|copy| {
+            copy.r1.sequence[8] = b'T';
+            copy.r1.quality[8] = b'#';
+        }),
+        edited("q0", &|copy| copy.r1.quality.fill(b'!')),
+        edited("length", &|copy| copy.physical.fragment_length = None),
+        edited("fewer-sites", &|copy| {
+            copy.all_best.as_mut().unwrap().raw_reference.truncate(4);
+        }),
+    ];
+    let records: Vec<_> = copies.into_iter().chain([best]).collect();
+    for in_memory in [true, false] {
+        let (coverage, membership, summary) =
+            export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+        assert_eq!(coverage, expected);
+        assert!(!membership["best"]);
+        assert_eq!(duplicates(&membership).len(), 7);
+        let groups = summary.execution_summary.molecule_summary.unwrap();
+        assert_eq!(groups.class_size_histogram, Some(BTreeMap::from([(8, 1)])));
+    }
+
+    let mut low_confidence = only_mate(ReadRole::R1, "low-confidence");
+    low_confidence.mapq_evidence = Some(mapq_evidence(19));
+    low_confidence.component_confidence[0].evidence.placement = mapq_evidence(19);
+    let (coverage, _, summary) =
+        export_fixture(&[low_confidence], MoleculeGroupingPolicy::Coordinate, false);
+    assert!(coverage.is_empty());
+    assert_eq!(
+        summary
+            .execution_summary
+            .methylation_confidence_rejected_fragments,
+        Some(1)
+    );
+}
+
+#[test]
+fn only_the_placed_mate_ranks_copies_with_one_placed_mate() {
+    let copy = |role, name, placed, unplaced| {
+        let mut record = only_mate(role, name);
+        let mate = &mut record.r2.as_mut().unwrap().quality;
+        let [placed_mate, unplaced_mate] = match role {
+            ReadRole::R1 => [&mut record.r1.quality, mate],
+            ReadRole::R2 => [mate, &mut record.r1.quality],
+        };
+        placed_mate.fill(placed);
+        unplaced_mate.fill(unplaced);
+        record
+    };
+    for role in ReadRole::ALL {
+        // Q8 supports no call. Its unplaced Q93 mate must not make up for it.
+        let records = [
+            copy(role, "poor", b')', b'~'),
+            copy(role, "good", b'I', b'#'),
+        ];
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert_eq!(duplicates(&membership), ["poor"], "{role:?}");
+            assert_eq!(coverage.lines().count(), 6);
+        }
+    }
+}
+
+/// A read that starts in a tied repeat and continues at `unique`.
+fn repeat_start(name: &str, unique: u64) -> FragmentRecord {
+    let mut record = named(coordinate_record(2), name);
+    record.equal_best_distinct_identity = true;
+    record.mapq_evidence = Some(mapq_evidence(0));
+    let common = &mut record.all_best.as_mut().unwrap().raw_reference;
+    common.truncate(8);
+    let placement = record.representative.as_mut().unwrap();
+    placement.transitions = vec![SegmentTransitionKind::ObservedSplit];
+    let whole = placement.segments.pop().unwrap();
+    let component = record.component_confidence.pop().unwrap();
+    for (raw, start, mapq) in [(0..4, 0, 0), (4..8, unique, 60)] {
+        let mut columns = whole.columns[raw.start..raw.end].to_vec();
+        for (index, (_, coordinate)) in columns.iter_mut().enumerate() {
+            *coordinate = Some(start + index as u64);
+            common[raw.start + index].reference_coordinate = *coordinate;
+        }
+        placement.segments.push(RepresentativeSegment {
+            reference_range: start..start + 4,
+            columns,
+            ..whole.clone()
+        });
+        let mut component = component.clone();
+        component.evidence.placement = mapq_evidence(mapq);
+        let piece = &mut component.assignment.pieces[0];
+        piece.reference_range = start..start + 4;
+        piece.raw_intervals[0].interval = RawInterval {
+            start: raw.start as u64 + 2,
+            end: raw.end as u64 + 2,
+        };
+        record.component_confidence.push(component);
+    }
+    record
+}
+
+#[test]
+fn molecules_that_share_only_a_tied_repeat_keep_their_calls() {
+    let single = |record: FragmentRecord| record;
+    let one_mate = |mut record: FragmentRecord| {
+        record.r2 = Some(record.r1.clone());
+        record
+    };
+    let shapes: [fn(FragmentRecord) -> FragmentRecord; 2] = [single, one_mate];
+    for shape in shapes {
+        let records = [("a", 4), ("a-copy", 4), ("b", 8), ("b-copy", 8)]
+            .map(|(name, unique)| shape(repeat_start(name, unique)));
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert_eq!(duplicates(&membership), ["a-copy", "b-copy"]);
+            // One call per CpG of the unique sequence, none in the repeat.
+            let sites: Vec<_> = coverage
+                .lines()
+                .map(|row| {
+                    let fields: Vec<_> = row.split('\t').collect();
+                    (fields[1], fields[4], fields[5])
+                })
+                .collect();
+            assert_eq!(sites, ["5", "7", "9", "11"].map(|site| (site, "1", "0")));
+        }
+    }
+}
+
+#[test]
+fn bam_and_methylation_choose_the_same_representatives() {
+    // Copies that lost different mates share no end, so both represent a
+    // molecule until a pair connects them.
+    let lone = [
+        only_mate(ReadRole::R1, "r1-a"),
+        only_mate(ReadRole::R2, "r2-a"),
+        only_mate(ReadRole::R1, "r1-b"),
+        only_mate(ReadRole::R2, "r2-b"),
+    ];
+    let with_pair: Vec<_> = lone
+        .iter()
+        .cloned()
+        .chain([overlapping_record(3)])
+        .collect();
+    for (records, kept) in [(&lone[..], 2), (&with_pair[..], 1)] {
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert_eq!(membership.len() - duplicates(&membership).len(), kept);
+            assert_eq!(coverage.lines().count(), 6);
+            // Every representative adds one call to each site, and no copy does.
+            assert!(coverage
+                .lines()
+                .all(|row| row.split('\t').nth(4) == Some(&kept.to_string())));
+        }
+    }
+}
+
+fn clipped(mut record: FragmentRecord, role: ReadRole, bases: u64) -> FragmentRecord {
+    let first = record.r1.template_intervals[0].start;
+    let first = if role == ReadRole::R1 { first } else { 0 };
+    let is_clipped = |raw: RawObservationKey| raw.role == role && raw.raw_offset < first + bases;
+    let common = record.all_best.as_mut().unwrap();
+    common.endpoint_boundaries[role.index()] = None;
+    common.raw_reference.retain(|raw| !is_clipped(raw.raw));
+    for raw in &mut common.raw_reference {
+        if matches!(raw.same_physical, SamePhysicalInvariant::Paired(mate) if is_clipped(mate)) {
+            raw.same_physical = SamePhysicalInvariant::Single;
+        }
+    }
+    let segment = &mut record.representative.as_mut().unwrap().segments[0];
+    segment.columns.retain_mut(|(atom, _)| {
+        let mut kept = atom.unwrap().observations().filter(|&raw| !is_clipped(raw));
+        let first = kept.next();
+        *atom = first.map(|first| RawAtom {
+            first,
+            second: kept.next(),
+        });
+        atom.is_some()
+    });
+    let start = segment.columns.iter().filter_map(|c| c.1).min().unwrap();
+    let end = segment.columns.iter().filter_map(|c| c.1).max().unwrap() + 1;
+    segment.reference_range = start..end;
+    let piece = &mut record.component_confidence[0].assignment.pieces[0];
+    piece.reference_range = start..end;
+    record
+}
+
+#[test]
+fn copies_with_different_five_prime_clips_are_duplicates() {
+    // The bases before R1 offset 2 are never aligned here, so the unclipped
+    // end lies two bases before the start of the contig.
+    let single = [0, 1, 4].map(|bases| clipped(coordinate_record(2), ReadRole::R1, bases));
+    let paired = [
+        overlapping_record(2),
+        clipped(overlapping_record(2), ReadRole::R1, 3),
+        clipped(overlapping_record(2), ReadRole::R2, 4),
+        clipped(
+            clipped(overlapping_record(2), ReadRole::R1, 2),
+            ReadRole::R2,
+            1,
+        ),
+    ];
+    for (records, in_memory) in [
+        (&single[..], true),
+        (&single[..], false),
+        (&paired[..], true),
+        (&paired[..], false),
     ] {
-        let (coverage, flags, summary) = export_fixture(
-            &[partial.clone(), same_partial.clone(), contender],
-            MoleculeGroupingPolicy::Coordinate,
-            false,
-        );
-        assert_eq!(coverage.lines().count(), 6 - usize::from(omitted.is_some()));
+        let (coverage, _, summary) =
+            export_fixture(records, MoleculeGroupingPolicy::Coordinate, in_memory);
+        assert_eq!(unavailable_keys(&summary), 0);
+        let groups = summary.execution_summary.molecule_summary.unwrap();
+        assert_eq!(groups.groups, 1);
+        assert_eq!(groups.duplicates, records.len() as u64 - 1);
+        assert_eq!(coverage.lines().count(), 6);
         assert!(coverage
             .lines()
             .all(|row| row.ends_with("\t100.000000\t1\t0")));
-        if let Some(pos) = omitted {
-            assert!(!coverage.contains(&format!("chr1\t{pos}\t")));
-        }
-        assert_eq!(unavailable_keys(&summary), 3);
-        assert!(flags.values().all(|&duplicate| !duplicate));
     }
-    let mut low_confidence = partial;
-    low_confidence.mapq_evidence = Some(mapq_evidence(19));
-    low_confidence.component_confidence[0].evidence.placement = mapq_evidence(19);
-    let (coverage, _, _) =
-        export_fixture(&[low_confidence], MoleculeGroupingPolicy::Coordinate, false);
-    assert!(
-        coverage.is_empty(),
-        "partial recovery retains current MAPQ filter"
-    );
 }
 
 #[test]
-fn coordinate_counts_one_partial_copy_with_the_existing_representative_rank() {
-    let mut strongest = overlapping_record(2);
-    remove_outer_boundary(&mut strongest, ReadRole::R2);
-    strongest.qname = b"partial-winner".to_vec();
-    let mut weak = strongest.clone();
-    // Each weak copy alone supplies Q2 observations with the same directions.
-    // Choosing one representative preserves the existing M/U likelihood rule.
-    weak.r1.quality.fill(b'#');
-    weak.r2.as_mut().unwrap().quality.fill(b'#');
-    let mut copies: Vec<_> = (0..64)
-        .map(|index| {
-            let mut copy = weak.clone();
-            copy.qname = format!("partial-copy-{index}").into_bytes();
-            copy
+fn single_end_copies_must_agree_on_the_resolved_length() {
+    let lengths = [Some(72), Some(88), Some(72), None, None];
+    let records: Vec<_> = (2..)
+        .zip(lengths)
+        .map(|(ordinal, length)| {
+            let mut record = coordinate_record(ordinal);
+            record.physical.fragment_length = length;
+            record
         })
         .collect();
-    let (weak_coverage, _, _) =
-        export_fixture(&copies[..4], MoleculeGroupingPolicy::Coordinate, false);
-    assert!(weak_coverage.is_empty(), "weak copies do not pool evidence");
-    copies.push(strongest.clone());
-
-    let (expected, _, _) = export_fixture(&[strongest], MoleculeGroupingPolicy::Coordinate, true);
-    assert_eq!(expected.lines().count(), 6);
-    let (coverage, _, _) = export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, true);
-    let (spilled, flags, summary) =
-        export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, false);
-    assert_eq!(spilled, expected);
-    assert_eq!(coverage, expected);
-    assert_eq!(site_calls(&summary).0, 6);
-    assert_eq!(unavailable_keys(&summary), 65);
-    assert_eq!(
-        summary.execution_summary.molecule_summary.unwrap().groups,
-        0
-    );
-    assert!(flags.values().all(|&duplicate| !duplicate));
+    for in_memory in [true, false] {
+        let (coverage, membership, summary) =
+            export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+        let duplicates: Vec<_> = membership.iter().filter(|m| *m.1).map(|m| m.0).collect();
+        assert_eq!(duplicates, ["fragment-4", "fragment-6"]);
+        let groups = summary.execution_summary.molecule_summary.unwrap();
+        assert_eq!((groups.groups, groups.duplicates), (3, 2));
+        assert!(coverage
+            .lines()
+            .all(|row| row.ends_with("\t100.000000\t3\t0")));
+    }
 }
 
 #[test]
-fn separated_partial_copies_require_a_confident_read_with_a_known_endpoint() {
-    let mut first = coordinate_record(1);
-    first.representative.as_mut().unwrap().relation = FragmentRelation::Separated;
-    first.r2 = Some(RawTemplateRead {
-        sequence: b"TTAACTTGAA".to_vec(),
-        quality: vec![b'I'; 10],
-        template_intervals: vec![RawInterval { start: 0, end: 10 }],
-    });
-    let mut second = first.clone();
-    second.qname = b"second".to_vec();
-    second.r2.as_mut().unwrap().sequence[4] = b'A';
-    let copies = [first.clone(), second];
-    let (coverage, flags, summary) =
-        export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, false);
-    assert_eq!(unavailable_keys(&summary), 2);
-    assert_eq!(
-        summary.execution_summary.molecule_summary.unwrap().groups,
-        0
-    );
-    assert!(flags.values().all(|&duplicate| !duplicate));
-    assert_eq!(coverage.lines().count(), 6);
-    assert!(coverage
-        .lines()
-        .all(|row| row.ends_with("\t100.000000\t1\t0")));
-
-    // A complete molecule at the known endpoint takes precedence.
-    let mut complete = overlapping_record(3);
-    complete.r1.sequence[2] = b'T';
-    complete.r2.as_mut().unwrap().sequence[11] = b'A';
-    let (merged, _, _) = export_fixture(
-        &[first.clone(), complete],
-        MoleculeGroupingPolicy::Coordinate,
-        true,
-    );
-    assert_eq!(merged.lines().count(), 6);
-    assert!(merged.starts_with("chr1\t1\t1\t0.000000\t0\t1\n"));
-
-    remove_outer_boundary(&mut first, ReadRole::R1);
-    let (none, _, _) = export_fixture(&[first], MoleculeGroupingPolicy::Coordinate, true);
-    assert!(none.is_empty());
-}
-
-#[test]
-fn opposite_missing_endpoints_do_not_double_count_internal_sites() {
-    let mut first = overlapping_record(2);
-    let mut second = overlapping_record(3);
-    // Two copies of the same template disagree on the callable outer edge
-    // because support near the boundaries differs between the copies.
-    second.r1.quality[2] = b'H';
-    remove_outer_boundary(&mut first, ReadRole::R1);
-    remove_outer_boundary(&mut second, ReadRole::R2);
-    let (coverage, flags, summary) = export_fixture(
-        &[first.clone(), second.clone()],
+fn a_reverse_end_past_the_contig_groups_with_its_copies() {
+    let mut reverse = coordinate_record(2);
+    let common = reverse.all_best.as_mut().unwrap();
+    common.endpoint_boundaries[0] = Some(12);
+    for raw in &mut common.raw_reference {
+        raw.orientation = Some(GenomicOrientation::Reverse);
+        raw.reference_coordinate = Some(13 - raw.raw.raw_offset);
+    }
+    let segment = &mut reverse.representative.as_mut().unwrap().segments[0];
+    segment.orientation = GenomicOrientation::Reverse;
+    for (atom, coordinate) in &mut segment.columns {
+        atom.as_mut().unwrap().first.raw_offset = 13 - coordinate.unwrap();
+    }
+    // The two leading bases put the end at 14 on a contig of 12 bases.
+    let copy = clipped(reverse.clone(), ReadRole::R1, 3);
+    let (_, _, summary) = export_fixture(
+        &[reverse, copy, coordinate_record(2)],
         MoleculeGroupingPolicy::Coordinate,
         false,
     );
-    assert_eq!(unavailable_keys(&summary), 2);
-    assert!(flags.values().all(|&duplicate| !duplicate));
-    assert_eq!(coverage.lines().count(), 6);
-    assert!(coverage
-        .lines()
-        .all(|row| row.ends_with("\t100.000000\t1\t0")));
+    let groups = summary.execution_summary.molecule_summary.unwrap();
+    assert_eq!((groups.groups, groups.duplicates), (2, 1));
+}
 
-    second.r1.sequence[2] = b'T';
-    second.r2.as_mut().unwrap().sequence[11] = b'A';
-    let (conflict, _, _) =
-        export_fixture(&[first, second], MoleculeGroupingPolicy::Coordinate, true);
-    assert_eq!(conflict.lines().count(), 5);
-    assert!(!conflict.contains("chr1\t1\t"));
+#[test]
+fn a_tied_mate_does_not_prevent_grouping_or_calls_at_the_fixed_mate() {
+    let tied_mate = |ordinal| {
+        let mut record = overlapping_record(ordinal);
+        record.physical = Default::default();
+        record.equal_best_distinct_identity = true;
+        record.mapq_evidence = Some(mapq_evidence(0));
+        // R1 covers the first three CpGs and R2 the last three, as two sources.
+        unlink_mates(&mut record);
+        record.component_confidence[1].evidence.placement = mapq_evidence(0);
+        record
+    };
+    let records = [tied_mate(2), tied_mate(3)];
+    for (policy, depth, duplicates) in [
+        (MoleculeGroupingPolicy::Coordinate, "1", 1),
+        (MoleculeGroupingPolicy::None, "2", 0),
+    ] {
+        let (coverage, membership, summary) = export_fixture(&records, policy, false);
+        assert_eq!(unavailable_keys(&summary), 0);
+        // Only the source without a tie supplies calls under either policy.
+        let sites: Vec<_> = coverage
+            .lines()
+            .map(|row| {
+                let fields: Vec<_> = row.split('\t').collect();
+                assert_eq!(fields[4], depth);
+                fields[1].to_owned()
+            })
+            .collect();
+        assert_eq!(sites, ["1", "3", "5"]);
+        assert_eq!(membership.values().filter(|&&dup| dup).count(), duplicates);
+    }
+    let mut all_tied = records;
+    for record in &mut all_tied {
+        record.component_confidence[0].evidence.placement = mapq_evidence(0);
+    }
+    let (coverage, membership, summary) =
+        export_fixture(&all_tied, MoleculeGroupingPolicy::Coordinate, false);
+    assert!(coverage.is_empty());
+    assert_eq!(unavailable_keys(&summary), 2);
+    assert!(membership.values().all(|&dup| !dup));
+}
+
+/// Splits an overlapping pair into an R1 source and an R2 source.
+fn unlink_mates(record: &mut FragmentRecord) {
+    let placement = record.representative.as_mut().unwrap();
+    placement.relation = FragmentRelation::Separated;
+    placement.transitions = vec![SegmentTransitionKind::UnobservedTransition];
+    let whole = placement.segments.pop().unwrap();
+    let component = record.component_confidence.pop().unwrap();
+    let mut raw_reference = Vec::new();
+    for (role, range) in [(ReadRole::R1, 0..6), (ReadRole::R2, 6..12)] {
+        let mut columns: Vec<_> = whole.columns[range.start as usize..range.end as usize].to_vec();
+        for (atom, _) in &mut columns {
+            let raw = atom.unwrap().observations().find(|raw| raw.role == role);
+            *atom = raw.map(|first| RawAtom {
+                first,
+                second: None,
+            });
+        }
+        let offsets = columns.iter().map(|c| c.0.unwrap().first.raw_offset);
+        let interval = RawInterval {
+            start: offsets.clone().min().unwrap(),
+            end: offsets.max().unwrap() + 1,
+        };
+        for raw in &record.all_best.as_ref().unwrap().raw_reference {
+            if raw.raw.role == role && (interval.start..interval.end).contains(&raw.raw.raw_offset)
+            {
+                let mut raw = raw.clone();
+                raw.same_physical = SamePhysicalInvariant::Single;
+                raw_reference.push(raw);
+            }
+        }
+        placement.segments.push(RepresentativeSegment {
+            reference_range: range.clone(),
+            columns,
+            ..whole.clone()
+        });
+        let mut component = component.clone();
+        component.assignment.pieces[0].reference_range = range;
+        component.assignment.pieces[0].raw_intervals =
+            vec![ComponentRawInterval { role, interval }];
+        record.component_confidence.push(component);
+    }
+    record.all_best.as_mut().unwrap().raw_reference = raw_reference;
+}
+
+#[test]
+fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // A fixed pseudorandom sequence, so that every placement is unique.
+    let mut state = 1_u32;
+    let genome: Vec<u8> = (0..600)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            b"ACGT"[(state >> 16) as usize % 4]
+        })
+        .collect();
+    let fasta = root.join("ref.fa");
+    fs::write(&fasta, [b">chr1\n", &genome[..], b"\n"].concat()).unwrap();
+    let prepared = root.join("ref");
+    citlali::reference::prepare_reference(&fasta, &prepared).unwrap();
+    let reverse = |bases: &[u8]| -> Vec<u8> {
+        let complement = |base| match base {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        };
+        bases.iter().rev().map(|&base| complement(base)).collect()
+    };
+    let convert = |bases: &[u8], from, to| -> Vec<u8> {
+        let replace = |&base: &u8| if base == from { to } else { base };
+        bases.iter().map(replace).collect()
+    };
+    let mates = |template: &[u8]| [template[..80].to_vec(), reverse(template)[..80].to_vec()];
+    let (template, other) = (&genome[100..300], &genome[100..310]);
+    let swapped = |[first, second]: [Vec<u8>; 2]| [second, first];
+    let unplaced = vec![b'A'; 80];
+    let [left, right] = mates(template);
+    let dna = [
+        ("f1r2", mates(template)),
+        ("f2r1", swapped(mates(template))),
+        ("left-in-r2", [unplaced.clone(), left]),
+        ("right-in-r2", [unplaced, right]),
+        ("longer", swapped(mates(other))),
+    ];
+    let strand = |from, to| mates(&convert(template, from, to));
+    let meth = [
+        ("ot", strand(b'C', b'T')),
+        ("ctot", swapped(strand(b'C', b'T'))),
+        ("ctob", strand(b'G', b'A')),
+        ("ob", swapped(strand(b'G', b'A'))),
+    ];
+    for (mode, options, pairs, copies) in [
+        (
+            "dna",
+            &["-e", "bam"][..],
+            &dna[..],
+            &["f2r1", "left-in-r2", "right-in-r2"][..],
+        ),
+        ("meth", &["-e", "bam", "-d", "non-directional"], &meth, &[]),
+    ] {
+        let reads = [1, 2].map(|mate| root.join(format!("{mode}_{mate}.fq")));
+        for (mate, path) in reads.iter().enumerate() {
+            let quality = "I".repeat(80);
+            let text: String = pairs
+                .iter()
+                .map(|(name, reads)| {
+                    let read = std::str::from_utf8(&reads[mate]).unwrap();
+                    format!("@{name}\n{read}\n+\n{quality}\n")
+                })
+                .collect();
+            fs::write(path, text).unwrap();
+        }
+        let output = root.join(mode);
+        let mut arguments = vec![
+            "run",
+            mode,
+            "-r",
+            prepared.to_str().unwrap(),
+            "-1",
+            reads[0].to_str().unwrap(),
+            "-2",
+            reads[1].to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "-t",
+            "1",
+        ];
+        arguments.extend(options);
+        cli::assert_success(&cli::command(&arguments));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(output.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let flags: BTreeMap<String, bool> = bam
+            .records()
+            .map(|record| {
+                let record = record.unwrap();
+                (
+                    record.name().unwrap().to_string(),
+                    record.flags().is_duplicate(),
+                )
+            })
+            .collect();
+        assert_eq!(flags.len(), pairs.len());
+        assert_eq!(duplicates(&flags), copies, "{mode}");
+    }
 }
 
 #[test]

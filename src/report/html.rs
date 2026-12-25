@@ -551,7 +551,6 @@ fn unchecked_pairs(keys: &MoleculeKeyCounts, unit: &str) -> Option<String> {
     let reasons: Vec<_> = [
         (keys.endpoint_unresolved, "with an uncertain fragment end"),
         (keys.equal_best, "with placements tied for best"),
-        (keys.source_unresolved, "with an uncertain strand"),
         (keys.no_placement, "not mapped"),
     ]
     .into_iter()

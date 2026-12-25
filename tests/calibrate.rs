@@ -870,16 +870,6 @@ fn calibrate_no_dedup_counts_identical_coordinate_paired_fragments_separately() 
             row["matched_groups"].parse::<u64>().unwrap() > 0,
             "expected matched_groups > 0: {row:?}"
         );
-        for partial_col in [
-            "left_partial_m",
-            "left_partial_u",
-            "left_partial_n",
-            "right_partial_m",
-            "right_partial_u",
-            "right_partial_n",
-        ] {
-            assert_eq!(row[partial_col], "0", "expected 0 for {partial_col}");
-        }
     }
 }
 

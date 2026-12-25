@@ -83,7 +83,7 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 **CpG numbers are not base-pair coordinates.** They start at 1 and count the CpGs of the whole reference, in contig order and forward coordinate order. The index uses the number of the first CpG, as in wgbstools.
 
 - Each molecule contributes once. Evidence from both mates is combined.
-- A pattern can come from a single-end or paired-end fragment mapped to one genomic source on one contig. Split fragments and paired-end fragments counted from only one resolved 5′ end can contribute to site files, but not to PAT.
+- A pattern can come from a single-end or paired-end fragment mapped to one genomic source on one contig. Split fragments can contribute to site files, but not to PAT.
 - Calls on the two strands of a CpG share one symbol. If they disagree, the symbol is `.`.
 - A pattern starts and ends with a called CpG. Excluded, uncalled or unobserved CpGs between them are dots.
 - A fragment without any call has no pattern.
@@ -130,13 +130,13 @@ The first version uses four fixed physical-length bins: below 100 bp, 100–149 
 
 | Column | Meaning |
 | --- | --- |
-| `fragment_length_bin` | `<100`, `100-149`, `150-299`, `>=300` (bp), `unknown_length`, or `partial_call` |
-| `contributing_complete_groups` | Complete groups with at least one methylated or unmethylated CpG call; with `--no-dedup`, each eligible fragment is a group. This column is `.` for `partial_call`. |
+| `fragment_length_bin` | `<100`, `100-149`, `150-299`, `>=300` (bp), or `unknown_length` |
+| `contributing_complete_groups` | Duplicate groups with at least one methylated or unmethylated CpG call; with `--no-dedup`, each eligible fragment is a group. |
 | `methylated_cpg_calls` | Number of final methylated CpG cytosine calls |
 | `unmethylated_cpg_calls` | Number of final unmethylated CpG cytosine calls |
 | `methylated_fraction` | Methylated calls divided by total calls in the row (0 to 1), or `.` if there are none |
 
-`unknown_length` is for complete groups whose representative lacks a physical length. `partial_call` is for surviving partial evidence that is not assigned to a complete group under coordinate grouping; no length or molecule count is inferred for these calls. With `--no-dedup`, each accepted fragment supplies its own calls and is counted by its inferred length if known. Summing both count columns over all rows, including these two, gives the same methylated and unmethylated totals as `coverage`. NoCall contributes to neither total.
+`unknown_length` is for groups whose representative lacks a physical length. With `--no-dedup`, each accepted fragment supplies its own calls and is counted by its inferred length if known. Summing both count columns over all rows gives the same methylated and unmethylated totals as `coverage`. NoCall contributes to neither total.
 
 ## M-bias
 
@@ -147,7 +147,7 @@ The HTML report plots the methylation of CpG, CHG and CHH by position in the rea
 
 The other mate starts at the actual 3′ end, but the two charts need not count the same reads. R2's 5′ chart can include observations even when R1 stops inside the fragment. R1's actual 3′ chart uses only R1 reads that reach the fragment end. Look for a stretch with a fairly steady methylation level further inside the same curve and compare the end with it. A sustained rise or fall near an end often points to library preparation bias. Before excluding bases, hover over the affected positions to check their methylated and total observation counts. The table below the charts shows percentages, including for positions omitted from the plotted lines because they have less than one quarter of the observations at the deepest position for that context and read end.
 
-The charts count compatible cytosine observations with a confident saved correspondence, including [observations from tied placements that qualify](#tied-placements). With coordinate grouping, fragments without a usable 5′ end do not contribute. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting. The charts include observations whose own quality can support a call (currently Phred 9 or above). This applies only to the profiles: observations with lower quality can still support a molecule call when two mates agree.
+The charts count compatible cytosine observations with a confident saved correspondence, including [observations from tied placements that qualify](#tied-placements). With coordinate grouping, fragments whose sources are all tied do not contribute. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting. The charts include observations whose own quality can support a call (currently Phred 9 or above). This applies only to the profiles: observations with lower quality can still support a molecule call when two mates agree.
 
 Shading shows the end positions excluded from methylation counting. A base left out by `--trim` can appear in a chart only if it still has a usable saved correspondence. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
 
@@ -185,7 +185,7 @@ Fragments with equally good placements have MAPQ 0 in the BAM. A source of a tie
 - Its quality against competitors that change this source reaches 20.
 - If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read.
 
-A source that is itself tied between genomic copies does not contribute. With coordinate grouping, counting a source in a tied fragment also requires a [pair with exactly one usable 5′ end](#fragments-with-one-known-end). With `--no-dedup`, each mapped fragment is considered without a 5′ endpoint requirement, but it contributes nothing if none of its observations passes the confidence rules. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
+A source that is itself tied between genomic copies does not contribute. These rules are the same with coordinate grouping and with `--no-dedup`. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 
 ### CpGs that count only when methylated
 
@@ -195,27 +195,7 @@ CITLALI estimates whether reading the source’s methylated CpGs as unmethylated
 
 All methylated CpGs of a genomic source are changed together. The source and the alternatives that the search retained are then scored again under the same alignment model, with their insertions and deletions. An alternative can overlap the source on the same contig, as in a tandem repeat. If an alternative gains more than the source and comes within the margin that MAPQ 20 requires (20, or 30 after a [limited search](placement.md#limits-of-the-search)), all CpG calls of that source are withheld.
 
-The BAM alignment, its MAPQ and the other bases of the source stay the same. If a withheld base is the first usable base at a fragment end, that end is unknown for [duplicate marking](bam.md#duplicate-marking). The fragment file stores the decision, so `export` uses the one made during mapping.
-
-### Fragments with one known end
-
-For paired-end input, a fragment with one resolved and one unresolved 5′ end can add evidence, even when it is split over several genomic sources. Its duplicate status in the BAM stays unresolved. With coordinate grouping enabled, a single-end read whose 5′ end is unresolved does not contribute methylation calls.
-
-- If a complete group shares the known end, the fragment is not used.
-- Otherwise, fragments that share the known end are compared as possible copies. Only positions shared by all of them can count, and the highest-ranked copy supplies the bases.
-- Different known ends on the same side are different groups.
-
-Positions are matched between possible copies as follows.
-
-- **The mates overlap:** a position is defined by the fragment length, offset and orientation. Either mate can supply it.
-- **The mates are separated:** the read with the known end defines positions by read, offset and orientation.
-- **The other read of a separated pair** can add calls if both reads have confident alignments to the same source that do not overlap. CITLALI takes the shortest fragment these alignments allow. Even at that length, the base must lie in the half nearest its own end. R1 takes the middle base of an odd length. Such a base is defined by its nearer end and the distance to it, so two copies read to different lengths do not count it twice.
-
-Evidence from a known end or an overlapping fragment takes precedence if the lengths could match. Positions near an uncertain midpoint can be lost.
-
-At a shared site, the reference cytosine, the strand and the direction of the methylation support must agree. A conflict removes that site only, and a mismatch elsewhere has no effect. If fragments that lost opposite ends describe the same position in overlapping mates, only the strongest one counts.
-
-These rules are conservative. Different molecules that look the same can be undercounted.
+The BAM alignment, its MAPQ and the other bases of the source stay the same. [Duplicate marking](bam.md#duplicate-marking) is not affected. The fragment file stores the decision, so `export` uses the one made during mapping.
 
 ### Bases next to a junction
 

@@ -47,6 +47,7 @@ pub struct MoleculeKeyCounts {
     pub complete: u64,
     pub no_placement: u64,
     pub equal_best: u64,
+    /// Always zero in new files. Files from earlier versions can count it.
     pub source_unresolved: u64,
     pub assay_not_enabled: u64,
     pub endpoint_unresolved: u64,
@@ -179,7 +180,6 @@ impl MoleculeKeyCounts {
         match reason {
             KeyUnavailableReason::NoPlacement => self.no_placement += 1,
             KeyUnavailableReason::EqualBest => self.equal_best += 1,
-            KeyUnavailableReason::SourceUnresolved => self.source_unresolved += 1,
             KeyUnavailableReason::AssayNotEnabled => self.assay_not_enabled += 1,
             KeyUnavailableReason::EndpointUnresolved => self.endpoint_unresolved += 1,
         }

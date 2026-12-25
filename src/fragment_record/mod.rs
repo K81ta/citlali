@@ -558,40 +558,48 @@ impl FragmentRecord {
         self.raw_observation(key).filter(|raw| !raw.technical)
     }
 
-    /// Raw-observation count and total Phred quality for eligible Template evidence.
-    pub(crate) fn mapping_quality_summary(&self) -> (u64, u64) {
-        let mut count = 0;
-        let mut quality = 0;
-        for (role, read) in [
-            (ReadRole::R1, Some(&self.r1)),
-            (ReadRole::R2, self.r2.as_ref()),
-        ] {
-            let Some(read) = read else { continue };
-            if self.annotations.is_empty() {
-                let length = read.sequence.len().min(read.quality.len()) as u64;
-                for interval in &read.template_intervals {
-                    let end = interval.end.min(length);
-                    let start = interval.start.min(end);
-                    let qualities = &read.quality[start as usize..end as usize];
-                    count += end - start;
-                    quality += qualities.iter().map(|q| u64::from(q - 33)).sum::<u64>();
-                }
-                continue;
-            }
-            for raw_offset in read
-                .template_intervals
-                .iter()
-                .flat_map(|interval| interval.start..interval.end)
-            {
-                if let Some(observation) =
-                    self.mapping_observation(RawObservationKey { role, raw_offset })
-                {
-                    count += 1;
-                    quality += u64::from(observation.quality - 33);
-                }
-            }
+    /// Total Phred quality of the template evidence in the mates with an
+    /// aligned base. The bases of an unplaced mate support no call.
+    pub(crate) fn placed_quality_total(&self) -> u64 {
+        ReadRole::ALL
+            .into_iter()
+            .filter(|&role| self.mate_is_placed(role))
+            .map(|role| self.mapping_quality_total(role))
+            .sum()
+    }
+
+    fn mate_is_placed(&self, role: ReadRole) -> bool {
+        let segments = self.representative.iter().flat_map(|r| &r.segments);
+        segments
+            .flat_map(|segment| &segment.columns)
+            .any(|&(atom, coordinate)| {
+                coordinate.is_some()
+                    && atom.is_some_and(|atom| atom.observations().any(|raw| raw.role == role))
+            })
+    }
+
+    fn mapping_quality_total(&self, role: ReadRole) -> u64 {
+        let Some(read) = self.raw_read(role) else {
+            return 0;
+        };
+        if self.annotations.is_empty() {
+            let length = read.sequence.len().min(read.quality.len()) as u64;
+            let total = |interval: &RawInterval| {
+                let end = interval.end.min(length);
+                let start = interval.start.min(end);
+                let qualities = &read.quality[start as usize..end as usize];
+                qualities.iter().map(|q| u64::from(q - 33)).sum::<u64>()
+            };
+            return read.template_intervals.iter().map(total).sum();
         }
-        (count, quality)
+        read.template_intervals
+            .iter()
+            .flat_map(|interval| interval.start..interval.end)
+            .filter_map(|raw_offset| {
+                self.mapping_observation(RawObservationKey { role, raw_offset })
+            })
+            .map(|raw| u64::from(raw.quality - 33))
+            .sum()
     }
 }
 
@@ -608,7 +616,6 @@ pub use catalog::{AdapterCandidateSummary, EvidenceRole, LibraryMetadata, RunSem
 pub use confidence::MapqEvidence;
 pub(crate) use confidence::{margin_phred, negligible, sufficient, MIN_CORRESPONDENCE_QUALITY};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};
-pub(crate) use molecule::JunctionCut;
 pub use molecule::{
     KeyUnavailableReason, MoleculeEndpoint, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability,

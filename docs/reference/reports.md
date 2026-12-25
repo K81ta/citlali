@@ -73,7 +73,7 @@ Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A z
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 
-`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. These counts record the producer's key rules and grouping policy, even when the current version or export policy differs. They do not measure duplicate selection or final methylation eligibility. See [`execution_summary`](#execution_summary) for the grouping results applied to the current outputs.
+`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. The last is always zero for fragments mapped by the current version. These counts record the producer's key rules and grouping policy, even when the current version or export policy differs. They do not measure duplicate selection or final methylation eligibility. See [`execution_summary`](#execution_summary) for the grouping results applied to the current outputs.
 
 ## `execution_summary`
 
@@ -97,7 +97,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `methylation_details` | Molecule-site counts by context and site depth |
 | `mbias` | Cycle summaries; omitted for BAM-only output or with `--no-mbias` |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file. Zero when methylation was quantified without selecting `coverage`; null when methylation was not quantified. |
-| `methylation_confidence_rejected_fragments` | Fragments sent to full methylation processing for which no saved correspondence passes the confidence checks, counted before coordinate duplicate selection. Does not include partial-endpoint candidates or fragments that never reached methylation processing. |
+| `methylation_confidence_rejected_fragments` | Fragments sent to full methylation processing for which no saved correspondence passes the confidence checks, counted before coordinate duplicate selection. Does not include fragments that never reached methylation processing. |
 | `artifact` | Saved artifact from a run without `--no-fragments` or input artifact for export. Null for a run that skips saving. |
 | `bam`, `bam_index`, `coverage` | Published output paths |
 | `bam_sha256`, `bam_index_sha256`, `coverage_sha256` | SHA-256 digests of the corresponding files |
@@ -116,7 +116,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. `key_counts` records the current invocation's complete keys and reasons a complete key was unavailable, before partial-end handling. An incomplete key may still permit methylation calls from a partial fragment. Sum the reasons other than `complete` for the number of fragments without a complete key. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each mapped fragment forms its own group when quantification runs, even if it contributes no usable cytosine observations. Unmapped fragments are reported in `mapping_summary.unmapped`. Duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
+With `policy: coordinate`, `eligible_fragments` counts fragments with a duplicate key, `groups` counts distinct families, and `duplicates` counts the other fragments with a key. `class_size_histogram` maps family size to family count. A pair with one placed mate that a [complete pair represents](bam.md#duplicate-marking) counts in `duplicates`, but in no family size, because several pairs can share its end. `key_counts` records the current invocation's keys (`complete`) and the reasons a key was unavailable. Sum the reasons other than `complete` for the number of fragments without a key. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each mapped fragment forms its own group when quantification runs, even if it contributes no usable cytosine observations. Unmapped fragments are reported in `mapping_summary.unmapped`. Duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
 
 ### `methylation_settings`
 

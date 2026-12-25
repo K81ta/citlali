@@ -481,6 +481,16 @@ class CallTest(Bench):
         # Merging the copies of one molecule is right.
         self.assertEqual(self.calls(truths[::2], calls, {'a2': 'a'})[1], {'correct': 1})
 
+    def test_fragment_represented_by_a_pair(self):
+        truths = [self.molecule(name, 'M') for name in ('pair', 'copy', 'one_mate', 'lost')]
+        trace = [dict(ordinal=i, name=t.name, quantification=dict(duplicate_of=of, represented_by_pair=by_pair))
+                 for i, (t, of, by_pair) in enumerate(zip(truths, (None, 0, None, None), (False, False, True, False)))]
+        discarded = score.discarded_reads(trace)
+        self.assertEqual(discarded, {'copy': 'pair', 'one_mate': None})
+        made, sites, _ = self.calls(truths, [self.call('pair', 'M')], discarded)
+        self.assertEqual(made, {'correct': 1})
+        self.assertEqual(sites, {'correct': 1, 'over_merged': 1, 'discarded_unknown_rep': 1, 'no_call_or_lost': 1})
+
     def test_wrong_locus_variant_and_partial(self):
         truths = [self.molecule('a', 'M'), self.molecule('b', 'U')]
         truths[0].variants.add(('one', 1060, '+'))

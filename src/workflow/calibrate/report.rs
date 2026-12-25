@@ -211,14 +211,7 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
                 write!(header, "\t{a}_to_{b}").unwrap();
             }
         }
-        for field in [
-            "lost",
-            "gained",
-            "left_unmatched",
-            "right_unmatched",
-            "left_partial",
-            "right_partial",
-        ] {
+        for field in ["lost", "gained", "left_unmatched", "right_unmatched"] {
             for call in ["m", "u", "n"] {
                 write!(header, "\t{field}_{call}").unwrap();
             }
@@ -275,8 +268,6 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
                     &d.gained_sites,
                     &d.left_unmatched_sites,
                     &d.right_unmatched_sites,
-                    &d.left_partial_sites,
-                    &d.right_partial_sites,
                 ]) {
                     for count in values {
                         write!(w, "\t{count}")?;
@@ -462,7 +453,7 @@ fn write_html(
     if !r.comparisons.is_empty() {
         let comparisons_note = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => format!(
-            "For each measured comparison: {unit} placement changes; molecule calls at matching group/locus identities; unmatched and partial groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
+            "For each measured comparison: {unit} placement changes; molecule calls at matching group/locus identities; unmatched groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
         ),
         MoleculeGroupingPolicy::None => format!(
             "For each measured comparison: {unit} placement changes; fragment calls at matching fragment/locus identities without duplicate grouping (overlapping mates still contribute one call per fragment); unmatched fragments separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."

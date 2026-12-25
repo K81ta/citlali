@@ -4,9 +4,13 @@ These limits affect how to interpret a finished run.
 
 ## Distinct molecules can be counted as one
 
-CITLALI identifies PCR copies by their fragment ends, orientation and conversion strand. It does not use unique molecular identifiers (UMIs). Two different molecules with the same ends on the same strand are therefore merged and counted once. This matters most at very high depth and in fixed-end libraries such as RRBS or targeted amplicons. On these libraries, `--no-dedup` avoids collapsing independent fragments, at the cost of counting true PCR copies too. Molecules from opposite converted strands stay separate. See [duplicate marking](bam.md#duplicate-marking).
+CITLALI identifies PCR copies by their fragment ends, orientation and conversion strand. It does not use unique molecular identifiers (UMIs). Two different molecules with the same ends on the same strand are therefore merged and counted once. This matters most at very high depth and in fixed-end libraries such as RRBS or targeted amplicons. On these libraries, `--no-dedup` avoids collapsing independent fragments, at the cost of counting true PCR copies too. In WGBS, molecules from opposite converted strands stay separate. In DNA mode, pairs with the same ends are merged [whichever mate read which end](bam.md#duplicate-marking). See [duplicate marking](bam.md#duplicate-marking).
 
-Single-end reads have only one sequenced 5′ end for coordinate deduplication. Without read-through into a recognizable adapter, the opposite physical end and insert length are unknown.
+Single-end reads have only one sequenced 5′ end for coordinate deduplication. Without read-through into a recognizable adapter, the opposite physical end and insert length are unknown, and molecules that share the 5′ end are merged. With read-through, the length separates them.
+
+## Copies in a repeat can stay separate
+
+When one mate lies entirely in a repeat, duplicate marking uses the displayed one of its equally good placements. Identical copies get the same one. A sequencing error or a [search limit](placement.md#limits-of-the-search) can occasionally change the set of placements for one copy, so that it is displayed at another place and counted as a separate molecule. If every genomic source of a fragment is tied, its duplicate status stays [unresolved](bam.md#duplicate-marking).
 
 ## Mates far apart are not placed as one pair
 
