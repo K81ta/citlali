@@ -179,7 +179,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         plan.groups.len(),
         plan.conditions.len(),
         request.pairs
-    ))?;
+    ));
     let r1 = normalize_adapter("--adapter1", request.adapters[0].as_deref())?;
     let r2 = normalize_adapter("--adapter2", request.adapters[1].as_deref())?;
     let adapters = [r1.candidates(), r2.candidates()];
@@ -356,7 +356,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         "{actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s",
         map_elapsed.as_secs_f64(),
         quant_elapsed.as_secs_f64()
-    ))?;
+    ));
     temp.close().map_err(|e| e.to_string())?;
     staged.publish().map_err(|e| e.to_string())
 }

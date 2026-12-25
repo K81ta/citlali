@@ -10,7 +10,7 @@
 | `citlali prepare reference.fa.gz -o ref/reference --indexes dna` | Sequence and the DNA index |
 | `citlali prepare reference.fa.gz -o ref/reference --indexes meth` | Sequence and the C2T and G2A indexes |
 
-The output directory must be new. A completed reference is never replaced.
+The output path must be new or an existing empty directory. Non-empty directories and existing files are refused, so a completed reference is never replaced.
 
 If mapping reports an incompatible search index, run `citlali prepare` with the original FASTA and a new output path. Pass the new directory to `citlali run` with `-r`. See [compatibility](../reference/compatibility.md).
 

@@ -612,3 +612,110 @@ fn run_rejects_the_export_only_fragment_length_product() {
     );
     assert!(!out.exists());
 }
+
+#[test]
+fn output_accepts_existing_empty_directory_and_refuses_nonempty_or_file() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let fasta = root.join("reference.fa");
+    fs::write(
+        &fasta,
+        [b">chr1\n".as_slice(), PAIRED_REFERENCE, b"\n"].concat(),
+    )
+    .unwrap();
+    let r1 = root.join("r1.fq");
+    let r2 = root.join("r2.fq");
+    write_pair(
+        [&r1, &r2],
+        [
+            &PAIRED_REFERENCE[8..40],
+            &reverse_complement(&PAIRED_REFERENCE[24..54]),
+        ],
+    );
+
+    let ref_empty = root.join("ref-empty");
+    fs::create_dir(&ref_empty).unwrap();
+    cli::assert_success(&prepare_command(&fasta, &ref_empty, &[]));
+    assert!(ref_empty.join("manifest.json").is_file());
+
+    let run_empty = root.join("run-empty");
+    fs::create_dir(&run_empty).unwrap();
+    cli::assert_success(&run_read(
+        "meth",
+        &ref_empty,
+        [&r1, &r2],
+        &run_empty,
+        &["-d", "directional"],
+    ));
+    assert!(run_empty.join("mapping.citlali-fragments").is_file());
+
+    let export_empty = root.join("export-empty");
+    fs::create_dir(&export_empty).unwrap();
+    cli::assert_success(&export(
+        &ref_empty,
+        &run_empty.join("mapping.citlali-fragments"),
+        &export_empty,
+        &[],
+    ));
+    assert!(export_empty.join("alignments.bam").is_file());
+
+    let cal_empty = root.join("cal-empty");
+    fs::create_dir(&cal_empty).unwrap();
+    let cal_out = Command::new(binary())
+        .args(["calibrate", "meth", "-d", "directional", "-r"])
+        .arg(&ref_empty)
+        .arg("-1")
+        .arg(&r1)
+        .arg("-2")
+        .arg(&r2)
+        .args(["-t", "1", "-m", "512MiB", "-o"])
+        .arg(&cal_empty)
+        .output()
+        .unwrap();
+    cli::assert_success(&cal_out);
+    assert!(cal_empty.join("calibrate-metadata.tsv").is_file());
+
+    let nonempty = root.join("nonempty");
+    fs::create_dir(&nonempty).unwrap();
+    fs::write(nonempty.join("sentinel"), b"keep").unwrap();
+    let existing_file = root.join("existing-file");
+    fs::write(&existing_file, b"keep-file").unwrap();
+    for target in [&nonempty, &existing_file] {
+        failure(prepare_command(&fasta, target, &[]), 1, "already exists");
+        failure(
+            run_read(
+                "meth",
+                &ref_empty,
+                [&r1, &r2],
+                target,
+                &["-d", "directional"],
+            ),
+            1,
+            "already exists",
+        );
+        failure(
+            export(
+                &ref_empty,
+                &run_empty.join("mapping.citlali-fragments"),
+                target,
+                &[],
+            ),
+            1,
+            "already exists",
+        );
+        let cal_fail = Command::new(binary())
+            .args(["calibrate", "meth", "-d", "directional", "-r"])
+            .arg(&ref_empty)
+            .arg("-1")
+            .arg(&r1)
+            .arg("-2")
+            .arg(&r2)
+            .args(["-t", "1", "-m", "512MiB", "-o"])
+            .arg(target)
+            .output()
+            .unwrap();
+        failure(cal_fail, 1, "already exists");
+    }
+    assert_eq!(fs::read(nonempty.join("sentinel")).unwrap(), b"keep");
+    assert_eq!(fs::read(&existing_file).unwrap(), b"keep-file");
+}

@@ -8,7 +8,7 @@ Bioconda is not currently available. If there is no native release for your syst
 
 This site documents the current source on `main`. If you installed a release, run `citlali --version` and use the `docs/` directory at the matching [release tag](https://github.com/K81ta/citlali/tags).
 
-Visit [GitHub Releases](https://github.com/K81ta/citlali/releases) and choose the archive for your platform. Compare its SHA-256 digest with `SHA256SUMS`, then extract the archive.
+Visit [GitHub Releases](https://github.com/K81ta/citlali/releases) and choose the archive for your platform. Compare its SHA-256 digest with `SHA256SUMS`, then extract the archive. Extracting `citlali-<platform>.tar.gz` creates a `citlali-<version>-<platform>/` directory containing the executable, `LICENSE`, `THIRDPARTY.yml`, and `example/`.
 
 | Archive | Platform |
 | --- | --- |
@@ -18,7 +18,7 @@ Visit [GitHub Releases](https://github.com/K81ta/citlali/releases) and choose th
 | `citlali-macos-x86_64.tar.gz` | Mac with an Intel processor |
 | `citlali-windows-x86_64.tar.gz` | Windows on Intel or AMD |
 
-From the extracted directory, run `./citlali --version` on Linux or macOS, or `.\citlali.exe --version` in Windows PowerShell. Use that executable or add its directory to `PATH` before following the examples. The archive also contains `example/`, a small dataset for the [first run](get-started.md).
+From that directory, run `./citlali --version` on Linux or macOS, or `.\citlali.exe --version` in Windows PowerShell. Use that executable or add its directory to `PATH` before following the examples. The `example/` directory holds a small dataset for the [first run](get-started.md).
 
 For analysis, use a computer with **at least 16 GB of installed RAM**. That is a machine requirement, not a request to give the entire machine to CITLALI. See [memory and scratch space](guide/results.md#memory-budget).
 

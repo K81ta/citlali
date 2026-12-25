@@ -22,7 +22,7 @@ If a write fails for lack of disk space, check **both the output filesystem and 
 
 | Symptom | What to do |
 | --- | --- |
-| Output path exists | Reuse a completed reference with `-r`; for a new preparation, run, or export choose a new output path. |
+| Output path exists | The output path must be new or an existing empty directory; non-empty directories and existing files are refused. Reuse a completed reference with `-r`; for a new preparation, run, or export choose a new or empty output path. |
 | Preparation stopped before completing | Rerun from the FASTA. On Unix (including Linux and macOS), Ctrl-C and SIGTERM clean up the unfinished reference. A forced stop such as SIGKILL can leave a temporary directory; it is not a completed reference. |
 | Invalid FASTA name or sequence | Check for empty, duplicate or invalid SAM contig names and unsupported sequence characters, then prepare again. |
 | Cannot read a prepared reference | Pass the directory created by `citlali prepare` to `--ref`, not the FASTA or an individual index file. If the error names a file inside the correct directory, check that the file exists and is readable. |

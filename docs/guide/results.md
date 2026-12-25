@@ -46,7 +46,7 @@ A listed contig with zero observations is different from a contig name absent fr
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/sample-export
 ```
 
-The output directory must be new. Export does not need the FASTQs or the search indexes. Use `-t` / `--threads` to limit the CPU threads used to prepare and compress the outputs (default: available CPUs). By default, export reuses the saved end settings. To change methylation counting after inspecting M-bias, override either ignore length without remapping:
+The output path must be new or an existing empty directory; non-empty directories and existing files are refused. Export does not need the FASTQs or the search indexes. Use `-t` / `--threads` to limit the CPU threads used to prepare and compress the outputs (default: available CPUs). By default, export reuses the saved end settings. To change methylation counting after inspecting M-bias, override either ignore length without remapping:
 
 ```bash
 citlali export results/sample/mapping.citlali-fragments -r refs/meth -o results/recount --ignore 0,6 --ignore-3p 2
@@ -136,7 +136,7 @@ to add other metrics from the [CITLALI JSON report](../reference/reports.md).
 
 `run` and `export` build their outputs in a temporary directory beside the output path. Sorting uses a second temporary directory, also beside the output path. Use `--tmp` to place this one under another existing directory.
 
-The output path must be new. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again.
+The output path must be new or an existing empty directory; non-empty directories and existing files are refused. The complete result directory appears there in one step (an atomic rename), so it never holds a partial result. `prepare` works in the same way. If a command fails, fix the error and run it again.
 
 On Unix (including Linux and macOS), Ctrl-C (SIGINT) and SIGTERM ask `prepare`, `run`, `export`, and `calibrate` to stop, discard their unpublished output, and remove their own scratch before exiting with the received signal. If input is blocked on a pipe, also stop its producer. Use a job-private directory for `--tmp` on a scheduler: SIGKILL cannot be handled and can leave scratch and an unpublished stage behind.
 

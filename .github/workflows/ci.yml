@@ -61,6 +61,8 @@ jobs:
         run: CITLALI_BIN="$PWD/target/debug" python3 -m unittest discover -s benchmarks/placement_bench -v
       - name: Test the real-data validation scripts
         run: python3 -m unittest discover -s benchmarks/real_validation -v
+      - name: Test the third-party license bundler
+        run: python3 -m unittest discover -s maintenance -v
       - name: Generate CLI reference
         run: cargo run --quiet --locked -p citlali-maintenance --bin generate-cli-reference > docs/reference/cli.md
       - name: Build documentation

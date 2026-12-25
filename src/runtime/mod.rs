@@ -20,13 +20,10 @@ pub(crate) fn input_file_error(
     )
 }
 
-/// A closed status stream must not prevent a workflow from publishing results.
-pub(crate) fn status(message: impl std::fmt::Display) -> Result<(), String> {
+/// Status lines are informational; a closed or unwritable stderr stream must
+/// not abort a workflow or turn a published result into a failed exit code.
+pub(crate) fn status(message: impl std::fmt::Display) {
     use std::io::{self, Write};
 
-    match writeln!(io::stderr().lock(), "citlali: {message}") {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(format!("write status to stderr: {error}")),
-    }
+    let _ = writeln!(io::stderr().lock(), "citlali: {message}");
 }

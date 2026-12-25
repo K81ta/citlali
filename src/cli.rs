@@ -125,7 +125,7 @@ pub struct PrepareArgs {
         short = 'o',
         long = "out",
         value_name = "DIR",
-        help = "New directory for the prepared reference"
+        help = "New or empty directory for the prepared reference"
     )]
     pub output: PathBuf,
     #[arg(
@@ -227,7 +227,7 @@ pub struct MappingArgs {
         short = 'o',
         long = "out",
         value_name = "DIR",
-        help = "New directory for results and reports"
+        help = "New or empty directory for results and reports"
     )]
     pub output: PathBuf,
     #[arg(
@@ -477,7 +477,7 @@ pub struct ExportArgs {
         short = 'o',
         long = "out",
         value_name = "DIR",
-        help = "New directory for results and reports"
+        help = "New or empty directory for results and reports"
     )]
     pub output: PathBuf,
     #[arg(
@@ -596,7 +596,7 @@ fn dispatch_run(command: RunCommand) -> Result<(), String> {
             "single-end"
         },
         request.output.display()
-    ))?;
+    ));
     let output = request.output.clone();
     let summary = execute_run(request).map_err(|error| error.to_string())?;
     workflow_status(&summary, &output)
@@ -675,7 +675,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         "exporting {} into {}",
         args.artifact.display(),
         args.output.display()
-    ))?;
+    ));
     let summary = execute_export(
         &args.reference,
         &args.artifact,
@@ -693,7 +693,7 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
     status(format_args!(
         "preparing reference: {}",
         args.input.display()
-    ))?;
+    ));
     let selected = match (
         args.indexes.contains(&PrepareIndex::Dna),
         args.indexes.contains(&PrepareIndex::Meth),
@@ -718,7 +718,7 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
         outcome.contig_count,
         outcome.base_count,
         outcome.reference_id
-    ))?;
+    ));
     status(format_args!(
         "built indexes: {}",
         match selected {
@@ -726,7 +726,7 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
             PrepareComponents::Dna => "dna",
             PrepareComponents::Meth => "meth",
         }
-    ))?;
+    ));
     Ok(())
 }
 
@@ -740,11 +740,11 @@ fn workflow_status(summary: &WorkflowSummary, output: &Path) -> Result<(), Strin
         mapping.mapped,
         mapping.fragments,
         results.wall_time_ms as f64 / 1000.0
-    ))?;
+    ));
     list_outputs(output)
 }
 
-/// The directory is new, so it holds only what the command wrote.
+/// The output directory was absent or empty, so it holds only what the command wrote.
 fn list_outputs(output: &Path) -> Result<(), String> {
     let mut files = std::fs::read_dir(output)
         .and_then(|entries| {
@@ -756,7 +756,7 @@ fn list_outputs(output: &Path) -> Result<(), String> {
     // The HTML report comes first: it is what a user opens next.
     files.sort_by_key(|path| (path.extension() != Some("html".as_ref()), path.clone()));
     for path in files {
-        status(format_args!("wrote {}", path.display()))?;
+        status(format_args!("wrote {}", path.display()));
     }
     Ok(())
 }

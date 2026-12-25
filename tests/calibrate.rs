@@ -908,36 +908,45 @@ fn closed_stderr_does_not_prevent_workflow_publication() {
         ("run", "methylation.cov.gz"),
         ("calibrate", "calibrate-metadata.tsv"),
     ] {
-        let output = temp.path().join(command);
-        let (reader, stderr) = UnixStream::pair().unwrap();
-        drop(reader);
-        let status = Command::new(env!("CARGO_BIN_EXE_citlali"))
-            .args([
-                command,
-                "meth",
-                "-d",
-                "directional",
-                "-t",
-                "1",
-                "-m",
-                "256MiB",
-            ])
-            .arg("-r")
-            .arg(&reference)
-            .arg("-1")
-            .arg(fixture.join("wgbs_R1.fastq"))
-            .arg("-2")
-            .arg(fixture.join("wgbs_R2.fastq"))
-            .arg("-o")
-            .arg(&output)
-            .stderr(Stdio::from(OwnedFd::from(stderr)))
-            .status()
-            .unwrap();
+        for mode in ["broken_pipe", "read_only_fd"] {
+            let output = temp.path().join(format!("{command}-{mode}"));
+            let stderr = match mode {
+                "broken_pipe" => {
+                    let (reader, writer) = UnixStream::pair().unwrap();
+                    drop(reader);
+                    Stdio::from(OwnedFd::from(writer))
+                }
+                "read_only_fd" => Stdio::from(std::fs::File::open("/dev/null").unwrap()),
+                _ => unreachable!(),
+            };
+            let status = Command::new(env!("CARGO_BIN_EXE_citlali"))
+                .args([
+                    command,
+                    "meth",
+                    "-d",
+                    "directional",
+                    "-t",
+                    "1",
+                    "-m",
+                    "256MiB",
+                ])
+                .arg("-r")
+                .arg(&reference)
+                .arg("-1")
+                .arg(fixture.join("wgbs_R1.fastq"))
+                .arg("-2")
+                .arg(fixture.join("wgbs_R2.fastq"))
+                .arg("-o")
+                .arg(&output)
+                .stderr(stderr)
+                .status()
+                .unwrap();
 
-        assert!(status.success(), "{command}: {status}");
-        assert!(
-            output.join(output_file).is_file(),
-            "{command} did not publish its result"
-        );
+            assert!(status.success(), "{command} ({mode}): {status}");
+            assert!(
+                output.join(output_file).is_file(),
+                "{command} ({mode}) did not publish its result"
+            );
+        }
     }
 }

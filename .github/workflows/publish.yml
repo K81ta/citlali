@@ -2,11 +2,11 @@ name: Publish release
 
 on:
   pull_request:
-    paths: [.github/workflows/publish.yml, CITATION.cff]
+    paths: [.github/workflows/publish.yml, CITATION.cff, maintenance/bundle_licenses.py]
   push:
     branches: [main]
     tags: ['v*']
-    paths: [CITATION.cff, .github/workflows/publish.yml]
+    paths: [CITATION.cff, .github/workflows/publish.yml, maintenance/bundle_licenses.py]
   workflow_dispatch:
 
 permissions:
@@ -74,16 +74,35 @@ jobs:
       - name: Archive and test the packaged executable
         shell: bash
         run: |
-          mkdir release-package release-smoke
-          cp "target/$TARGET/release/$EXE" LICENSE release-package/
-          cp -R licenses example release-package/
-          tar -czf "citlali-$PLATFORM.tar.gz" -C release-package "$EXE" LICENSE licenses example
+          PYTHON=python3
+          if ! "$PYTHON" -c 'import sys' >/dev/null 2>&1; then PYTHON=python; fi
+          "$PYTHON" maintenance/bundle_licenses.py --target "$TARGET" --output THIRDPARTY.yml
+          built_version=$("target/$TARGET/release/$EXE" -V)
+          built_version=${built_version%$'\r'}
+          pkg_version=${built_version#citlali }
+          if [[ -z "$pkg_version" || "$pkg_version" == "$built_version" ]]; then
+            echo "Cannot read the package version from: $built_version" >&2
+            exit 1
+          fi
+          root_dir="citlali-$pkg_version-$PLATFORM"
+          mkdir -p "release-package/$root_dir" release-smoke
+          cp "target/$TARGET/release/$EXE" LICENSE THIRDPARTY.yml "release-package/$root_dir/"
+          cp -R example "release-package/$root_dir/"
+          tar -czf "citlali-$PLATFORM.tar.gz" -C release-package "$root_dir"
           tar -xzf "citlali-$PLATFORM.tar.gz" -C release-smoke
-          for notice in LICENSE licenses/*.txt; do
-            cmp "$notice" "release-smoke/$notice"
-          done
-          cli="./release-smoke/$EXE"
+          if [[ "$(ls -A release-smoke)" != "$root_dir" ]]; then
+            echo "The archive must hold only $root_dir at its top level" >&2
+            exit 1
+          fi
+          cmp LICENSE "release-smoke/$root_dir/LICENSE"
+          cmp THIRDPARTY.yml "release-smoke/$root_dir/THIRDPARTY.yml"
+          cli="./release-smoke/$root_dir/$EXE"
           version=$("$cli" -V)
+          version=${version%$'\r'}
+          if [[ "$version" != "$built_version" ]]; then
+            echo "Packaged version $version does not match $built_version" >&2
+            exit 1
+          fi
           expected_tag=
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             expected_tag=$GITHUB_REF_NAME
@@ -98,7 +117,7 @@ jobs:
             exit 1
           fi
           # The commands of docs/get-started.md, in the extracted archive.
-          cd release-smoke
+          cd "release-smoke/$root_dir"
           export PATH="$PWD:$PATH"
           citlali prepare example/genome.fa.gz -i meth -o refs/example
           citlali run meth -r refs/example -1 example/sample_R1.fastq.gz -2 example/sample_R2.fastq.gz -d directional -o results/example

@@ -578,8 +578,8 @@ fn run(
     )
 }
 
-/// Replay an archive into a new output directory with caller-selected budgets.
-/// Like the CLI, this refuses an existing directory and publishes all
+/// Replay an archive into a new or empty output directory with caller-selected budgets.
+/// Like the CLI, this refuses a non-empty directory or non-directory path and publishes all
 /// completed files together. The summary is returned without writing reports.
 pub fn export(
     artifact: &Path,
