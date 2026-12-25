@@ -43,7 +43,12 @@ pub fn parse_memory_size(value: &str) -> Result<u64, String> {
         "m" | "mb" | "mib" => 1024 * 1024,
         "g" | "gb" | "gib" => 1024 * 1024 * 1024,
         "t" | "tb" | "tib" => 1024_u64.pow(4),
-        _ => return Err("memory suffix must be B, KiB, MiB, GiB, or TiB".to_owned()),
+        _ => {
+            return Err(
+                "memory suffix must be B, K/KB/KiB, M/MB/MiB, G/GB/GiB, or T/TB/TiB (powers of 1024; no suffix means bytes)"
+                    .to_owned(),
+            );
+        }
     };
     number
         .checked_mul(multiplier)
@@ -52,6 +57,9 @@ pub fn parse_memory_size(value: &str) -> Result<u64, String> {
 
 pub(crate) fn resolve_memory_budget(explicit: Option<u64>) -> Result<MemoryPlan, &'static str> {
     if let Some(bytes) = explicit {
+        if bytes == 0 {
+            return Err("--mem must be greater than zero");
+        }
         return Ok(MemoryPlan {
             budget_bytes: bytes,
             source: MemoryBudgetSource::Explicit,
@@ -358,6 +366,38 @@ fn detected_memory_ceiling() -> Option<(u64, MemoryBudgetSource)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_budget_must_be_positive() {
+        assert_eq!(
+            resolve_memory_budget(Some(0)),
+            Err("--mem must be greater than zero")
+        );
+        assert_eq!(resolve_memory_budget(Some(1)).unwrap().budget_bytes, 1);
+    }
+
+    #[test]
+    fn memory_suffixes_use_powers_of_1024() {
+        assert_eq!(parse_memory_size("2"), Ok(2));
+        assert_eq!(parse_memory_size("2 b"), Ok(2));
+        let unsupported = parse_memory_size("2 XB").unwrap_err();
+        for (power, aliases) in ["K/KB/KiB", "M/MB/MiB", "G/GB/GiB", "T/TB/TiB"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(unsupported.contains(aliases));
+            for alias in aliases.split('/') {
+                let bytes = 2 * 1024_u64.pow(power as u32 + 1);
+                assert_eq!(parse_memory_size(&format!("2 {alias}")), Ok(bytes));
+                assert_eq!(
+                    parse_memory_size(&format!("2{}", alias.to_ascii_lowercase())),
+                    Ok(bytes)
+                );
+            }
+        }
+        assert!(unsupported.contains("powers of 1024"));
+        assert!(parse_memory_size("18446744073709551615KiB").is_err());
+    }
 
     #[test]
     fn auto_budget_reserves_memory_for_the_host() {

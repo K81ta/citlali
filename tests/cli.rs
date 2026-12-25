@@ -253,22 +253,11 @@ fn usage_errors_use_stderr_and_exit_two() {
 }
 
 #[test]
-fn invalid_prepare_resources_use_stderr_and_exit_one() {
+fn zero_prepare_threads_use_stderr_and_exit_one() {
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("reference.fa");
     fs::write(&fasta, b">chr1\nGATCACGTTGCAAGTCGATCTAGC\n").unwrap();
     let reference = dir.path().join("ref");
-    let no_memory = run(&[
-        "prepare",
-        fasta.to_str().unwrap(),
-        "-o",
-        reference.to_str().unwrap(),
-        "-m",
-        "0",
-    ]);
-    assert!(!String::from_utf8_lossy(&no_memory.stderr).contains("--memory"));
-    failure(no_memory, 1, "the memory budget is 0 bytes");
-    assert!(!reference.exists());
     failure(
         run(&[
             "prepare",
@@ -282,6 +271,54 @@ fn invalid_prepare_resources_use_stderr_and_exit_one() {
         "threads",
     );
     assert!(!reference.exists());
+}
+
+#[test]
+fn zero_memory_budget_fails_before_input_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    let output = dir.path().join("uncreated/result");
+    let out = output.to_str().unwrap();
+
+    for args in [
+        vec!["prepare", missing, "-o", out, "-m", "0"],
+        vec![
+            "run", "dna", "-r", missing, "-1", missing, "-o", out, "-m", "0",
+        ],
+        vec![
+            "run",
+            "meth",
+            "--direction",
+            "directional",
+            "-r",
+            missing,
+            "-1",
+            missing,
+            "-o",
+            out,
+            "-m",
+            "0",
+        ],
+        vec!["export", "-r", missing, "-o", out, "--mem", "0MiB", missing],
+        vec![
+            "calibrate",
+            "meth",
+            "--direction",
+            "directional",
+            "-r",
+            missing,
+            "-1",
+            missing,
+            "-o",
+            out,
+            "--mem",
+            "0",
+        ],
+    ] {
+        failure(run(&args), 1, "--mem must be greater than zero");
+    }
+    assert!(!output.parent().unwrap().exists());
 }
 
 #[test]

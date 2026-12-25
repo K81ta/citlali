@@ -1,5 +1,5 @@
 use super::error::{invalid, resource, Result};
-use super::resource::{plan_reference_resources, PrepareResourceRequest};
+use super::resource::plan_reference_resources;
 use crate::reference::CanonicalReference;
 use crate::search::{SearchError, SearchSpace};
 use rayon::prelude::*;
@@ -7,11 +7,12 @@ use std::path::Path;
 
 pub(super) fn build_with_resources(
     root: &Path,
-    resources: &PrepareResourceRequest,
+    budget: u64,
+    threads: Option<usize>,
     canonical: &CanonicalReference,
     selected: &[SearchSpace],
 ) -> Result<()> {
-    let plan = plan_reference_resources(canonical.contigs(), selected, resources)?;
+    let plan = plan_reference_resources(canonical.contigs(), selected, budget, threads)?;
     let threads = plan.threads;
     let pool = (threads > 1)
         .then(|| {

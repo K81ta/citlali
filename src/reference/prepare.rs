@@ -4,6 +4,7 @@ use super::cpg_rank::RankWriter;
 use super::error::{invalid, resource, Result};
 use super::packing::{base_code, GlobalBaseWriter};
 use super::resource::PrepareResourceRequest;
+use crate::runtime::budget::resolve_memory_budget;
 use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
@@ -67,6 +68,9 @@ pub fn prepare_reference_with_components(
             "reference artifact target must end in a directory name",
         ));
     }
+    let budget = resolve_memory_budget(resources.memory_bytes)
+        .map_err(resource)?
+        .budget_bytes;
     let workspace = StagedDir::create(output, PREPARE_TEMP_PREFIX)?;
     let manifest = write_canonical_artifact(
         input,
@@ -77,7 +81,8 @@ pub fn prepare_reference_with_components(
     let reference = super::CanonicalReference::from_manifest(workspace.path(), manifest)?;
     super::build::build_with_resources(
         workspace.path(),
-        resources,
+        budget,
+        resources.threads,
         &reference,
         components.search_spaces(),
     )?;

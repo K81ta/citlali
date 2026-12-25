@@ -299,6 +299,7 @@ pub fn execute_run(
 fn execute_run_inner(
     request: AnalysisRunRequest,
 ) -> Result<crate::workflow::WorkflowSummary, String> {
+    let memory = resolve_memory_budget(request.memory_bytes)?;
     let paired = request.input.is_paired();
     let inputs = request.input.into_lanes()?;
     let products = request.outputs.resolve(request.mode)?;
@@ -308,7 +309,6 @@ fn execute_run_inner(
     let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
     let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;
     let adapters = [adapters_r1.candidates(), adapters_r2.candidates()];
-    let memory = resolve_memory_budget(request.memory_bytes)?;
     let OpenedMapping {
         reference,
         indexes,
