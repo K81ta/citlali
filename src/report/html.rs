@@ -510,7 +510,7 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
 fn unchecked_pairs(keys: &MoleculeKeyCounts, unit: &str) -> Option<String> {
     let reasons: Vec<_> = [
         (keys.endpoint_unresolved, "with an uncertain fragment end"),
-        (keys.equal_best, "with several equally good positions"),
+        (keys.equal_best, "with placements tied for best"),
         (keys.source_unresolved, "with an uncertain strand"),
         (keys.no_placement, "not mapped"),
     ]
@@ -610,8 +610,8 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     put!(html, "<h2>Mapping and duplicates</h2><div class=\"two\"><section class=\"card\"><h3>Where the {heading} went</h3><div class=\"bar\" aria-hidden=\"true\">");
     let tied = mapping.equal_best_distinct_identity;
     let outcomes = [
-        ("One best position", mapping.mapped - tied, BLUE),
-        ("Several equally good positions", tied, ORANGE),
+        ("Mapped without a detected tie", mapping.mapped - tied, BLUE),
+        ("Mapped with placements tied for best", tied, ORANGE),
         ("Not mapped", mapping.unmapped, MUTE),
     ];
     for (_, value, color) in outcomes.iter().filter(|outcome| outcome.1 > 0) {
@@ -749,6 +749,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     let saved = artifact.filter(|_| run.invocation == "run");
     let path = |report: &Option<super::CytosineReport>| report.as_ref().map(|r| r.path.clone());
     let pat = run.pat.as_ref();
+    let fragment_length_methylation = run.fragment_length_methylation.as_ref();
     let files = [
         ("Alignments", run.bam.clone(), &run.bam_sha256),
         (
@@ -761,6 +762,11 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             "CpG coverage, strands merged",
             path(&run.merged_coverage),
             &run.merged_coverage.as_ref().map(|r| r.sha256.clone()),
+        ),
+        (
+            "CpG calls by physical fragment length",
+            fragment_length_methylation.map(|report| report.path.clone()),
+            &fragment_length_methylation.map(|report| report.sha256.clone()),
         ),
         (
             "All CpGs in the reference",

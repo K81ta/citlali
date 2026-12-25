@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
 
+use crate::runtime::digest::Sha256Writer;
+
 const COMPLETE_BINS: [&str; 5] = ["<100", "100-149", "150-299", ">=300", "unknown_length"];
 const PARTIAL: usize = COMPLETE_BINS.len();
 
@@ -59,7 +61,7 @@ impl LengthCpg {
         }
     }
 
-    pub(super) fn finish(self, path: &Path, expected: [u64; 2]) -> Result<(), String> {
+    pub(super) fn finish(self, path: &Path, expected: [u64; 2]) -> Result<[u8; 32], String> {
         let observed = self
             .0
             .iter()
@@ -69,8 +71,8 @@ impl LengthCpg {
                 "fragment-length CpG totals {observed:?} differ from final totals {expected:?}"
             ));
         }
-        let write = || -> std::io::Result<()> {
-            let mut file = File::create_new(path)?;
+        let write = || -> std::io::Result<[u8; 32]> {
+            let mut file = Sha256Writer::new(File::create_new(path)?);
             writeln!(file, "fragment_length_bin\tcontributing_complete_groups\tmethylated_cpg_calls\tunmethylated_cpg_calls\tmethylated_fraction")?;
             for (idx, (groups, methylated, unmethylated)) in self.0.into_iter().enumerate() {
                 let bin = COMPLETE_BINS.get(idx).copied().unwrap_or("partial_call");
@@ -89,7 +91,8 @@ impl LengthCpg {
                     writeln!(file, ".")?;
                 }
             }
-            Ok(())
+            file.get_ref().sync_all()?;
+            Ok(file.digest())
         };
         write().map_err(|error| {
             format!(

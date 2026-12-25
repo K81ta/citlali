@@ -3,7 +3,7 @@ use super::contract::{write_manifest, Manifest, ARTIFACT_FORMAT_VERSION, BASES_P
 use super::cpg_rank::RankWriter;
 use super::error::{invalid, resource, Result};
 use super::packing::{base_code, GlobalBaseWriter};
-use super::resource::PrepareResourceRequest;
+use super::resource::{PrepareResourceRequest, MIN_RESERVE_BYTES};
 use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
 use noodles_fasta as fasta;
@@ -66,6 +66,17 @@ pub fn prepare_reference_with_components(
         return Err(invalid(
             "reference artifact target must end in a directory name",
         ));
+    }
+    // The reserve alone cannot consume the entire budget: the reference
+    // and at least one search index still need memory.
+    if let Some(bytes) = resources
+        .memory_bytes
+        .filter(|&bytes| bytes <= MIN_RESERVE_BYTES)
+    {
+        return Err(resource(format!(
+            "prepare requires more than {} MiB of memory; the memory budget is {bytes} bytes",
+            MIN_RESERVE_BYTES / (1024 * 1024)
+        )));
     }
     let workspace = StagedDir::create(output, PREPARE_TEMP_PREFIX)?;
     let manifest = write_canonical_artifact(

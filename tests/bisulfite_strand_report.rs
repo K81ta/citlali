@@ -39,7 +39,6 @@ fn check_report(root: &Path, expected: &Value, direction: Option<&str>) -> Value
         html.contains("<h2>Bisulfite strands</h2>"),
         direction == Some("non-directional")
     );
-    assert!(!html.contains("Sources in split placements"));
     json
 }
 

@@ -153,6 +153,8 @@ When `merged-coverage` is selected, `execution_summary.merged_coverage` gives th
 
 When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fields for the genome-wide CpG report. Its `sites` counts all rows, including uncovered CpGs.
 
+When export selects `fragment-length-methylation`, `execution_summary.fragment_length_methylation` gives the published `path` and `sha256` digest of [`methylation.fragment-length.tsv`](methylation.md#cpg-calls-by-fragment-length). The field is absent otherwise.
+
 ### `mbias`
 
 The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps from a 1-based position to counts of raw observations. Each entry has `r1` and `r2` arrays of CG, CHG, and CHH counts, in this order, with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` fields.
@@ -168,3 +170,7 @@ The maps use different denominators. `final_support` assigns each existing call 
 ## HTML
 
 `citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, depth, M-bias, bisulfite strands for non-directional runs, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.
+
+The mapping table counts mapped fragments with or without a detected equal-best alternative. Not finding a tie does not imply a unique or high-confidence placement.
+
+When exported, the fragment-length methylation TSV is linked under Files and its digest appears under Checksums.

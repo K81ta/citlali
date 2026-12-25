@@ -5,7 +5,7 @@ use crate::search::{build_memory_bound, SearchSpace};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
-const MIN_RESERVE_BYTES: u64 = 128 * MIB;
+pub(super) const MIN_RESERVE_BYTES: u64 = 128 * MIB;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrepareResourceRequest {
