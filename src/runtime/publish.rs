@@ -18,15 +18,15 @@ impl StagedDir {
     pub(crate) fn create(target: impl Into<PathBuf>, prefix: &str) -> io::Result<Self> {
         let (target, parent) = normalize_target(&target.into())?;
         let existing = require_absent_or_empty_dir(&target)?;
-        if let Some(permissions) = &existing {
-            require_owner_access(&target, permissions)?;
+        if let Some(attributes) = &existing {
+            require_owner_access(&target, &attributes.permissions)?;
         }
         fs::create_dir_all(&parent)?;
         let mut builder = Builder::new();
         builder.prefix(prefix);
         // A new directory keeps this mode; the umask still applies. The stage
         // for an existing directory stays private until it takes over that
-        // directory's mode, so access is never wider than the user chose.
+        // directory's group and mode, so access is never wider than the user chose.
         #[cfg(unix)]
         if existing.is_none() {
             builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o777));
@@ -43,9 +43,9 @@ impl StagedDir {
                 error
             }
         })?;
-        if let Some(permissions) = existing {
-            probe_replaceable(&target, &temp.path().join("probe"))?;
-            copy_permissions(temp.path(), permissions)?;
+        if let Some(attributes) = existing {
+            probe_replaceable(&target, temp.path())?;
+            attributes.apply(temp.path(), &target)?;
         }
         Ok(Self {
             temp,
@@ -75,13 +75,16 @@ impl StagedDir {
         // be replaced. An empty directory created after this check can be.
         let existing = require_absent_or_empty_dir(&self.target)?;
         let existed_empty = existing.is_some();
-        let staged_permissions = fs::metadata(self.temp.path())?.permissions();
-        if let Some(permissions) = existing {
-            copy_permissions(self.temp.path(), permissions)?;
-        }
-        if let Err(error) = publish_rename(self.temp.path(), &self.target, existed_empty) {
+        let staged = DirAttributes::new(&fs::symlink_metadata(self.temp.path())?);
+        let applied = match existing {
+            Some(attributes) => attributes.apply(self.temp.path(), &self.target),
+            None => Ok(()),
+        };
+        if let Err(error) =
+            applied.and_then(|()| publish_rename(self.temp.path(), &self.target, existed_empty))
+        {
             // Recovery and cleanup still need access to the stage.
-            let _ = copy_permissions(self.temp.path(), staged_permissions);
+            staged.restore(self.temp.path());
             return Err(error);
         }
         self.temp.disable_cleanup(true);
@@ -151,14 +154,64 @@ fn is_empty_dir(target: &Path) -> io::Result<bool> {
     }
 }
 
-/// Returns the permissions of `target` if it is an existing plain empty
+/// What a stage takes over from the empty directory it replaces.
+struct DirAttributes {
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    gid: u32,
+}
+
+impl DirAttributes {
+    fn new(metadata: &fs::Metadata) -> Self {
+        Self {
+            permissions: metadata.permissions(),
+            #[cfg(unix)]
+            gid: std::os::unix::fs::MetadataExt::gid(metadata),
+        }
+    }
+
+    /// Give `staged` the group and mode of `target`. The group comes first:
+    /// changing it can clear the setgid bit, and the mode must never grant
+    /// access to the wrong group.
+    #[cfg(unix)]
+    fn apply(self, staged: &Path, target: &Path) -> io::Result<()> {
+        copy_group(staged, self.gid).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot keep group {} of existing output directory {} (use a new output path, or change the directory to a group you belong to): {error}",
+                    self.gid,
+                    target.display()
+                ),
+            )
+        })?;
+        copy_permissions(staged, self.permissions)
+    }
+
+    #[cfg(not(unix))]
+    fn apply(self, _staged: &Path, _target: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Best effort: restore the mode even if the group cannot be restored.
+    #[cfg(unix)]
+    fn restore(self, staged: &Path) {
+        let _ = copy_group(staged, self.gid);
+        let _ = copy_permissions(staged, self.permissions);
+    }
+
+    #[cfg(not(unix))]
+    fn restore(self, _staged: &Path) {}
+}
+
+/// Returns the attributes of `target` if it is an existing plain empty
 /// directory, `Ok(None)` if absent, and `Err(AlreadyExists)` for any other
 /// entry (files, non-empty directories, symlinks, or Windows reparse points).
-fn require_absent_or_empty_dir(target: &Path) -> io::Result<Option<fs::Permissions>> {
+fn require_absent_or_empty_dir(target: &Path) -> io::Result<Option<DirAttributes>> {
     match fs::symlink_metadata(target) {
         Ok(metadata) => {
             if is_plain_dir(&metadata) && is_empty_dir(target)? {
-                Ok(Some(metadata.permissions()))
+                Ok(Some(DirAttributes::new(&metadata)))
             } else {
                 Err(already_exists(target))
             }
@@ -192,17 +245,21 @@ fn require_owner_access(_target: &Path, _permissions: &fs::Permissions) -> io::R
 }
 
 #[cfg(unix)]
+fn copy_group(staged: &Path, gid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if fs::symlink_metadata(staged)?.gid() == gid {
+        return Ok(());
+    }
+    std::os::unix::fs::chown(staged, None, Some(gid))
+}
+
+#[cfg(unix)]
 fn copy_permissions(staged: &Path, permissions: fs::Permissions) -> io::Result<()> {
     // Some filesystems have fixed modes and refuse every change.
     if fs::metadata(staged)?.permissions() == permissions {
         return Ok(());
     }
     fs::set_permissions(staged, permissions)
-}
-
-#[cfg(not(unix))]
-fn copy_permissions(_staged: &Path, _permissions: fs::Permissions) -> io::Result<()> {
-    Ok(())
 }
 
 fn unreplaceable(target: &Path, error: &io::Error) -> io::Error {
@@ -216,30 +273,43 @@ fn unreplaceable(target: &Path, error: &io::Error) -> io::Error {
     )
 }
 
-/// Move the empty `target` to `probe`, inside the stage, and back. A mount
-/// point refuses this, as it would refuse the final rename after all the work.
+/// Check that the empty `target` can be replaced, without ever moving it: ask
+/// to rename it onto a non-empty directory inside the stage. A mount point
+/// refuses the rename itself, as it would refuse the final rename after all
+/// the work; any other directory fails only because the probe is not empty.
 /// Device numbers alone would miss a bind mount from the same filesystem.
-fn probe_replaceable(target: &Path, probe: &Path) -> io::Result<()> {
-    match fs::rename(target, probe) {
-        Ok(()) => fs::rename(probe, target).map_err(|error| {
-            io::Error::new(
+#[cfg(unix)]
+fn probe_replaceable(target: &Path, staged: &Path) -> io::Result<()> {
+    let probe = staged.join("probe");
+    fs::create_dir(&probe)?;
+    fs::File::create(probe.join("sentinel"))?;
+    match fs::rename(target, &probe) {
+        Err(error)
+            if matches!(
                 error.kind(),
-                format!(
-                    "could not restore the empty output directory {} after checking that it can be replaced: {error}",
-                    target.display()
-                ),
-            )
-        }),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+            ) => {}
         // overlayfs cannot move a directory from a lower layer (such as a
         // container image) but can replace it.
-        #[cfg(unix)]
         Err(error)
-            if error.kind() == io::ErrorKind::CrossesDevices && on_parent_device(target)? =>
-        {
-            Ok(())
+            if error.kind() == io::ErrorKind::CrossesDevices && on_parent_device(target)? => {}
+        Err(error) => return Err(unreplaceable(target, &error)),
+        // No conforming filesystem replaces a non-empty directory.
+        Ok(()) => {
+            fs::rename(&probe, target)?;
+            return Err(io::Error::other(format!(
+                "cannot check whether existing output directory {} can be replaced: the filesystem replaced a non-empty directory",
+                target.display()
+            )));
         }
-        Err(error) => Err(unreplaceable(target, &error)),
     }
+    fs::remove_dir_all(&probe)
+}
+
+/// Mount points and junctions are reparse points, which are already refused.
+#[cfg(not(unix))]
+fn probe_replaceable(_target: &Path, _staged: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -422,16 +492,10 @@ mod tests {
     }
 
     #[test]
-    fn unreplaceable_directory_is_kept_and_error_suggests_a_subdirectory() {
+    fn unreplaceable_directory_error_suggests_a_subdirectory() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("out");
-        fs::create_dir(&target).unwrap();
         let suggestion = target.join("sample").display().to_string();
-
-        let error = probe_replaceable(&target, &root.path().join("missing/probe")).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(error.to_string().contains(&suggestion), "{error}");
-        assert!(target.is_dir());
 
         for kind in [
             io::ErrorKind::ResourceBusy,
@@ -449,7 +513,7 @@ mod tests {
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     #[cfg(unix)]
@@ -482,6 +546,122 @@ mod tests {
         create_dir_with_mode(&target, 0o700);
         staged.publish().unwrap();
         assert_eq!(mode(&target), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_empty_directory_is_never_moved_before_publication() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let inode = fs::metadata(&empty).unwrap().ino();
+
+        // Like `-o ../empty` from inside `empty`, this path resolves only
+        // while the directory stays in place.
+        let target = empty.join("../empty");
+        let staged = StagedDir::create(&target, ".citlali-test-").unwrap();
+        assert_eq!(fs::read_dir(staged.path()).unwrap().count(), 0);
+        assert_eq!(fs::metadata(&empty).unwrap().ino(), inode);
+        drop(staged);
+        assert_eq!(fs::metadata(&empty).unwrap().ino(), inode);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+        // The probe cannot be set up.
+        probe_replaceable(&target, &root.path().join("missing")).unwrap_err();
+        assert_eq!(fs::metadata(&empty).unwrap().ino(), inode);
+
+        // The rename is refused for a reason other than the non-empty probe.
+        let file = root.path().join("file");
+        fs::write(&file, b"keep").unwrap();
+        let stage = tempfile::tempdir_in(root.path()).unwrap();
+        let error = probe_replaceable(&file, stage.path()).unwrap_err();
+        assert!(error.to_string().contains("mount point"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+
+        let staged = StagedDir::create(&target, ".citlali-test-").unwrap();
+        fs::write(staged.path().join("result.txt"), b"ok").unwrap();
+        staged.publish().unwrap();
+        assert_eq!(fs::read(empty.join("result.txt")).unwrap(), b"ok");
+    }
+
+    #[cfg(unix)]
+    fn id(option: &str) -> Vec<u32> {
+        let output = std::process::Command::new("id")
+            .arg(option)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_keeps_the_group_and_mode_of_an_existing_empty_directory() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let gid = |path: &Path| fs::metadata(path).unwrap().gid();
+        let default_gid = gid(root.path());
+        // With a single group this still checks the unchanged group.
+        let group = id("-G")
+            .into_iter()
+            .find(|&group| group != default_gid && chown(root.path(), None, Some(group)).is_ok())
+            .unwrap_or(default_gid);
+        chown(root.path(), None, Some(default_gid)).unwrap();
+        let create_target = |path: &Path, mode| {
+            fs::create_dir(path).unwrap();
+            chown(path, None, Some(group)).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        for expected in [0o750, 0o2770] {
+            let target = root.path().join(format!("before-{expected:o}"));
+            create_target(&target, expected);
+            let staged = StagedDir::create(&target, ".citlali-test-").unwrap();
+            assert_eq!((gid(staged.path()), mode(staged.path())), (group, expected));
+            staged.publish().unwrap();
+            assert_eq!((gid(&target), mode(&target)), (group, expected));
+
+            let target = root.path().join(format!("during-{expected:o}"));
+            let staged = StagedDir::create(&target, ".citlali-test-").unwrap();
+            create_target(&target, expected);
+            staged.publish().unwrap();
+            assert_eq!((gid(&target), mode(&target)), (group, expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_that_cannot_be_kept_is_an_error() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if id("-u") == [0] {
+            return; // root may choose any group
+        }
+        let groups = id("-G");
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        create_dir_with_mode(&stage, 0o700);
+        let default_gid = fs::metadata(&stage).unwrap().gid();
+        let gid = (1..)
+            .find(|gid| *gid != default_gid && !groups.contains(gid))
+            .unwrap();
+        let attributes = DirAttributes {
+            permissions: fs::Permissions::from_mode(0o750),
+            gid,
+        };
+        let error = attributes
+            .apply(&stage, &root.path().join("out"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains(&format!("group {gid}")),
+            "{error}"
+        );
+        assert_eq!(mode(&stage), 0o700);
+        assert_eq!(fs::metadata(&stage).unwrap().gid(), default_gid);
     }
 
     #[cfg(unix)]
