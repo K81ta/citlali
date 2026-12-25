@@ -184,8 +184,14 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         |w| {
             for (i, p) in r.placements.iter().enumerate() {
                 let d = &p.diagnostics;
+                for (category, n) in d.lengths.rows() {
+                    writeln!(
+                        w,
+                        "{i}\tmapped_fragment_length_bp\t{}\t{n}",
+                        text_json(&category)
+                    )?;
+                }
                 for (m, counts) in [
-                    ("mapped_fragment_length_bp", &d.lengths),
                     ("boundary_support", &d.boundary_support),
                     ("contig", &d.contigs),
                 ] {
@@ -438,18 +444,18 @@ fn write_html(
             )?;
         }
         write!(w,"]</script><template id=\"physical-{i}\"><p>{} mapped · {} unmapped · {} reads without a template interval.</p><table><thead><tr><th>Measure</th><th>Category</th><th>Count</th></tr></thead><tbody>",d.mapped,d.unmapped,d.no_template_reads)?;
-        for (label, counts) in [
-            ("Boundary support", &d.boundary_support),
-            ("Fragment length (bp)", &d.lengths),
-            ("Contig", &d.contigs),
-        ] {
-            for (key, n) in counts {
-                writeln!(
-                    w,
-                    "{}",
-                    cells([label.to_owned(), key.to_owned(), n.to_string()])
-                )?;
-            }
+        let rows = d
+            .boundary_support
+            .iter()
+            .map(|(key, &n)| ("Boundary support", key.clone(), n))
+            .chain(
+                d.lengths
+                    .rows()
+                    .map(|(key, n)| ("Fragment length (bp)", key, n)),
+            )
+            .chain(d.contigs.iter().map(|(key, &n)| ("Contig", key.clone(), n)));
+        for (label, key, n) in rows {
+            writeln!(w, "{}", cells([label.to_owned(), key, n.to_string()]))?;
         }
         writeln!(w, "</tbody></table></template>")?;
     }
@@ -501,7 +507,7 @@ fn write_html(
 
 #[cfg(test)]
 mod tests {
-    use super::super::diagnostics::DiagnosticCycle;
+    use super::super::diagnostics::{DiagnosticCycle, FragmentLengths};
     use super::*;
 
     #[test]
@@ -527,7 +533,11 @@ mod tests {
                 mapped: 2,
                 pairs: 3,
                 unmapped: 1,
-                lengths: [("48".into(), 1), ("separated".into(), 1)].into(),
+                lengths: FragmentLengths {
+                    known: [(1000, 1), (100, 2), (48, 3)].into(),
+                    separated: 4,
+                    unresolved: 5,
+                },
                 cycles: vec![
                     DiagnosticCycle {
                         mate: "R1",
@@ -595,6 +605,20 @@ mod tests {
             .all(|l| columns(l) == columns(rows.lines().next().unwrap())));
         let raw = read("calibrate-cycles.tsv");
         assert!(raw.contains("0\tR1\tread-through-3p\t1\t1\t3\t4\t"));
+        let distributions = read("calibrate-distributions.tsv");
+        assert_eq!(
+            distributions
+                .lines()
+                .filter_map(|line| line.strip_prefix("0\tmapped_fragment_length_bp\t"))
+                .collect::<Vec<_>>(),
+            [
+                "\"48\"\t3",
+                "\"100\"\t2",
+                "\"1000\"\t1",
+                "\"separated\"\t4",
+                "\"unresolved\"\t5"
+            ]
+        );
         let diffs = read("calibrate-changes.tsv");
         let mut diff_lines = diffs.lines();
         let head = diff_lines.next().unwrap().split('\t').collect::<Vec<_>>();
@@ -613,6 +637,14 @@ mod tests {
         let html = read("calibrate.html");
         assert!(html.contains("duplicate grouping: By fragment coordinates."));
         assert!(html.contains("Counts are molecule–CpG calls after grouping."));
+        let row = |category| {
+            html.find(&format!("<td>Fragment length (bp)</td><td>{category}</td>"))
+                .unwrap()
+        };
+        assert!(["48", "100", "1000", "separated", "unresolved"]
+            .map(row)
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
         assert!(!html.contains("</script><test>"));
         assert!(html.contains("&lt;/script&gt;&lt;test&gt;"));
         assert!(html.contains(&read("calibrate-diagnostic.svg")));
