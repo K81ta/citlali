@@ -140,7 +140,7 @@ The first version uses four fixed physical-length bins: below 100 bp, 100–149 
 
 ## M-bias
 
-The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots and the corresponding JSON data. This does not change methylation calls. Paired-end data have four charts; single-end data show only R1:
+The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots and the corresponding JSON data. This does not change methylation calls. Paired-end data have four charts; single-end data have the two R1 charts:
 
 - **R1 and R2, 5′ end** count from the first base of the read.
 - **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included.

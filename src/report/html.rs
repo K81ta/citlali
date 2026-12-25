@@ -93,7 +93,7 @@ fn bisulfite_strands(html: &mut String, counts: super::BisulfiteStrandCounts) {
     html.push_str("<p class=\"soft note\">Classification requires one source and a fragment MAPQ of at least 20. Split, tied and low-confidence placements are unclassified. Unmapped fragments are excluded. Compare the observed strands with your library protocol.</p></section>");
 }
 
-fn per_contig(html: &mut String, report: &PerContigReport) {
+fn per_contig(html: &mut String, report: &PerContigReport, methylation: bool) {
     const ROW_LIMIT: usize = 40;
     let Some(first) = report.contigs.first() else {
         return;
@@ -147,11 +147,11 @@ fn per_contig(html: &mut String, report: &PerContigReport) {
         .collect();
     let headings = ["Contig", "Mapped fragments", "CG", "CHG", "CHH"];
     number_table(html, &headings[..if quantify { 5 } else { 2 }], &rows);
-    html.push_str(if quantify {
-        "<p class=\"soft note\">Cells show the methylated fraction (methylated/unmethylated molecule calls).</p>"
-    } else {
-        "<p class=\"soft note\">Methylation counts are not available because quantification did not run.</p>"
-    });
+    if quantify {
+        html.push_str("<p class=\"soft note\">Cells show the methylated fraction (methylated/unmethylated molecule calls).</p>");
+    } else if methylation {
+        html.push_str("<p class=\"soft note\">Methylation counts are not available because quantification did not run.</p>");
+    }
     html.push_str("</section>");
 }
 
@@ -219,7 +219,7 @@ fn round_up(value: u64) -> u64 {
     }
 }
 
-/// Columns for the counts at 1, 2, 3, ... The last column pools a long tail.
+/// Keep exact depths near ordinary peaks and wider bins for deep libraries.
 fn histogram(
     html: &mut String,
     counts: &BTreeMap<u64, u64>,
@@ -228,14 +228,19 @@ fn histogram(
     unit: &str,
 ) {
     let largest = counts.keys().next_back().copied().unwrap_or(1).max(1);
-    // Three times the median shows the whole peak of an ordinary library.
-    let last = largest.min((3 * median(counts).unwrap_or(0)).clamp(30, 100));
+    // Show the main distribution and pool the remaining long tail. Bound
+    // the number of drawn bars, rather than the greatest displayable depth.
+    let focus = largest.min(median(counts).unwrap_or(0).saturating_mul(3).max(30));
+    let width = round_up(focus.div_ceil(100));
+    let last = focus.div_ceil(width);
     let mut columns = vec![0_u64; last as usize];
     for (&key, &value) in counts.range(1..) {
-        columns[key.min(last) as usize - 1] += value;
+        columns[key.div_ceil(width).min(last) as usize - 1] += value;
     }
     draw_columns(html, columns, title, x_title, unit, |key| {
-        (key, key, key == last && largest > last)
+        let low = (key - 1) * width + 1;
+        let high = low.saturating_add(width - 1);
+        (low, high.min(largest), key == last && largest > high)
     });
 }
 
@@ -255,11 +260,12 @@ fn draw_columns(
     let step = (WIDTH - LEFT) / last as f64;
     let width = (step - 2.0).min(24.0);
     let every = round_up(last.div_ceil(12));
+    let pooled_tail = bounds(last).2;
     for (key, value) in (1..=last).zip(columns) {
         let middle = LEFT + step * (key as f64 - 0.5);
         let (low, high, pooled) = bounds(key);
         let tick = format!("{low}{}", if pooled { "+" } else { "" });
-        let label = if high > low {
+        let label = if !pooled && high > low {
             format!("{low}–{high}")
         } else {
             tick.clone()
@@ -289,10 +295,7 @@ fn draw_columns(
                 );
             }
         }
-        let labelled = match every {
-            1 | 2 => (key - 1).is_multiple_of(every),
-            _ => key == 1 || key.is_multiple_of(every),
-        };
+        let labelled = (key - 1).is_multiple_of(every) && (!pooled_tail || last - key >= every);
         if labelled || pooled {
             x_label(html, middle, plot, &tick);
         }
@@ -379,20 +382,31 @@ fn end_plot(html: &mut String, end: &ReadEnd, last: u64) {
     // CpG is drawn last, on top.
     for (context, (_, color)) in CONTEXTS.into_iter().enumerate().rev() {
         let mut path = String::new();
-        let mut previous = None;
-        for (position, methylated, total) in end.drawn(context) {
+        let mut previous: Option<u64> = None;
+        let mut points = end.drawn(context).peekable();
+        while let Some((position, methylated, total)) = points.next() {
             let share = methylated as f64 / total as f64;
-            let joined = previous == Some(position - 1);
-            put!(
-                path,
-                "{}{:.1} {:.1}",
-                if joined { 'L' } else { 'M' },
-                x(position),
-                TOP + plot * (1.0 - share)
-            );
+            let (x, y) = (x(position), TOP + plot * (1.0 - share));
+            let joined = previous.is_some_and(|bp| bp.checked_add(1) == Some(position));
+            let joins_next = position.checked_add(1).is_some_and(|next| {
+                points
+                    .peek()
+                    .is_some_and(|&(position, _, _)| position == next)
+            });
+            if !joined && !joins_next {
+                // A move command alone does not draw an isolated observation.
+                put!(
+                    html,
+                    "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2\" fill=\"{color}\"/>"
+                );
+            } else {
+                put!(path, "{}{x:.1} {y:.1}", if joined { 'L' } else { 'M' });
+            }
             previous = Some(position);
         }
-        put!(html, "<path class=\"ln\" stroke=\"{color}\" d=\"{path}\"/>");
+        if !path.is_empty() {
+            put!(html, "<path class=\"ln\" stroke=\"{color}\" d=\"{path}\"/>");
+        }
     }
     for position in 1..=last {
         let mut label = format!("Base {position} from {place}");
@@ -657,11 +671,14 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     if let Some(median) = lengths.median_bp {
         put!(
             &mut html,
-            "<p>{} of {} mapped fragments have a resolved physical length. Median: {} bp.</p>",
+            "<p>{} of {} mapped fragments have a resolved physical length. Median of this subset: {} bp.</p>",
             count(lengths.resolved),
             count(mapping.mapped),
             count(median)
         );
+        if !mapping.single_end {
+            html.push_str("<p class=\"soft note\">Pairs without a determined physical length are not included, so this distribution can favor shorter fragments.</p>");
+        }
         let largest = *lengths.histogram.last_key_value().unwrap().0;
         // Unlike depth or family size, a whole size distribution can lie above 100 bp.
         let width = round_up(largest.div_ceil(60));
@@ -742,7 +759,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         mbias(&mut html, data, five, three, mapping.single_end);
     }
 
-    per_contig(&mut html, &run.per_contig);
+    per_contig(&mut html, &run.per_contig, methylation);
 
     html.push_str("<h2>Files</h2><section class=\"card\">");
     let artifact = run.artifact.as_deref();
@@ -838,6 +855,13 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     if let Some(gap) = mapping.max_mate_gap {
         add("Maximum unsequenced mate gap", format!("{gap} bp"));
     }
+    let read_ends = |[r1, r2]: [u32; 2]| {
+        if mapping.single_end {
+            format!("{r1} bases")
+        } else {
+            format!("R1 {r1}, R2 {r2} bases")
+        }
+    };
     let ends = &mapping.end_intervals;
     let export = run.invocation == "export";
     for (label, lengths, applies) in [
@@ -863,8 +887,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         ),
     ] {
         if applies {
-            let [r1, r2] = lengths.0;
-            add(label, format!("R1 {r1}, R2 {r2} bases"));
+            add(label, read_ends(lengths.0));
         }
     }
     let start = |end| super::three_prime_start(end).to_owned();
@@ -876,8 +899,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             ("Applied ignore at the read start (5′)", settings.ignore),
             ("Applied ignore at the read end (3′)", settings.ignore_3p),
         ] {
-            let [r1, r2] = lengths.0;
-            add(label, format!("R1 {r1}, R2 {r2} bases"));
+            add(label, read_ends(lengths.0));
         }
         if settings.ignore_3p != Default::default() {
             add("Applied 3′ ignore counts from", start(settings.end_3p));
@@ -936,12 +958,121 @@ mod tests {
                 contigs,
                 multi_contig_fragments: 3,
             },
+            false,
         );
         assert!(html.contains("Showing 40 of 41 contigs"));
         assert!(html.find("scaffold-40<").unwrap() < html.find("scaffold-0<").unwrap());
         assert!(html.contains("scaffold-38<"));
         assert!(!html.contains("scaffold-39<"));
         assert!(!html.contains(">CHG<"));
+        assert!(!html.contains("quantification did not run"));
+        html.clear();
+        per_contig(
+            &mut html,
+            &PerContigReport {
+                contigs: vec![super::super::ContigReport {
+                    name: "lambda".into(),
+                    mapped_fragments: 1,
+                    context_calls: None,
+                }],
+                multi_contig_fragments: 0,
+            },
+            true,
+        );
+        assert!(html.contains("quantification did not run"));
+    }
+
+    #[test]
+    fn deep_histogram_keeps_its_main_distribution_and_labels_the_tail() {
+        let mut html = String::new();
+        histogram(
+            &mut html,
+            &BTreeMap::from([(451, 40), (919, 35), (10_000, 1)]),
+            "Depth",
+            "Molecules",
+            "cytosines",
+        );
+        assert!(html.contains("<title>441–460: 40 cytosines</title>"));
+        assert!(html.contains("<title>901–920: 35 cytosines</title>"));
+        assert!(html.contains("<title>1341+: 1 cytosines</title>"));
+        assert!(!html.contains("100+"));
+    }
+
+    #[test]
+    fn column_labels_keep_even_intervals_and_leave_room_for_the_tail() {
+        let mut html = String::new();
+        draw_columns(&mut html, vec![1; 60], "Length", "bp", "fragments", |key| {
+            let low = (key - 1) * 5;
+            (low, low + 4, false)
+        });
+        let labels: Vec<_> = html
+            .split("<text ")
+            .filter_map(|text| {
+                if !text.contains("y=\"171\"") {
+                    return None;
+                }
+                text.split_once('>')?
+                    .1
+                    .split_once("</text>")
+                    .map(|(label, _)| label)
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            ["0", "25", "50", "75", "100", "125", "150", "175", "200", "225", "250", "275"]
+        );
+
+        html.clear();
+        draw_columns(
+            &mut html,
+            vec![1; 32],
+            "Copies",
+            "Copies",
+            "molecules",
+            |key| (key, key, key == 32),
+        );
+        assert!(html.contains(">26</text>"));
+        assert!(!html.contains(">31</text>"));
+        assert!(html.contains(">32+</text>"));
+    }
+
+    #[test]
+    fn mbias_draws_isolated_points_without_connecting_over_low_depth() {
+        let evidence = |methylated, unmethylated| {
+            let mut bin = RawCycleEvidence::default();
+            bin.r1[0].c2t_m = methylated;
+            bin.r1[0].c2t_u = unmethylated;
+            bin
+        };
+        let positions = BTreeMap::from([
+            (1, evidence(2, 6)),
+            (2, evidence(4, 4)),
+            (3, evidence(1, 0)),
+            (4, evidence(6, 2)),
+        ]);
+        let mut html = String::new();
+        end_plot(
+            &mut html,
+            &ReadEnd {
+                mate: 0,
+                name: "5′",
+                positions: &positions,
+                excluded: 0,
+                right: false,
+            },
+            4,
+        );
+        assert_eq!(html.matches("<circle ").count(), 1);
+        let (_, line) = html
+            .split_once("<path class=\"ln\" stroke=\"var(--blue)\" d=\"")
+            .unwrap();
+        let (coords, _) = line.split_once('"').unwrap();
+        assert_eq!(coords.matches('M').count(), 1);
+        assert_eq!(coords.matches('L').count(), 1);
+        assert!(
+            html.contains("CpG: 100.0% (1 of 1)"),
+            "unplotted counts are still available"
+        );
     }
 
     #[test]

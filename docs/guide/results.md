@@ -25,7 +25,18 @@ Select the other outputs with `-e` / `--emit`, separated by commas. A selection 
 | `pat` | `methylation.pat.gz` and `methylation.pat.gz.csi` | [CpG patterns of single molecules](../reference/methylation.md#molecular-cpg-patterns) |
 | `fragment-length-methylation` (export only) | `methylation.fragment-length.tsv` | [Final CpG calls by physical fragment length](../reference/methylation.md#cpg-calls-by-fragment-length) |
 
-For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA runs accept only `bam`. The reports include [M-bias](../reference/methylation.md#m-bias) whenever methylation is counted; a BAM-only selection does not count it.
+For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA runs accept only `bam`. The reports include [M-bias](../reference/methylation.md#m-bias) when methylation is counted, unless you use `--no-mbias`. A BAM-only selection does not count methylation.
+
+The HTML per-contig table shows at most 40 contigs. To inspect a spike-in not shown there, use its exact reference name:
+
+```sh
+jq --arg contig lambda '
+  .execution_summary.per_contig.contigs[]
+  | select(.name == $contig)
+' results/sample/citlali.json
+```
+
+A listed contig with zero observations is different from a contig name absent from the reference. For methylation BAM-only output, `context_calls` is null because no calls were counted.
 
 ## Export
 

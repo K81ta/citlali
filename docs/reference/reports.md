@@ -20,6 +20,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `bisulfite_strands` | OT, CTOT, CTOB and OB counts before duplicate grouping; omitted in DNA mode |
 | `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order, and `end_3p`, where the 3′ lengths start (`read` or `fragment`) |
 | `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
+| `max_mate_gap` | Maximum unsequenced gap considered between paired reads, in base pairs; omitted for single-end input |
 | `adapter_candidates` | Adapter sequences considered for each input read role |
 | `single_end` | True for single-end input; omitted for paired-end libraries. R2 lengths in the fixed-width end arrays are zero for single-end input. |
 | `sample_library` | Sample and library names (`sample_label` and `library_label`) when supplied |
@@ -141,7 +142,7 @@ The HTML table shows at most 40 contigs, in descending mapped fragment count, br
 
 `context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. The report includes all processed context categories. The coverage file contains CpG sites.
 
-`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations.
+`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. The HTML depth and copies-per-molecule charts use wider bins for deep distributions and can pool the upper tail. A label ending in `+` includes every value from that lower bound upward. The JSON histograms retain the exact counts at each value.
 
 `whole_confidence_rejected_fragments` and `component_confidence_rejected_fragments` partition confidence-only exclusions by fragment topology. Structural ineligibility is accounted separately by `unavailable_molecule_keys`.
 

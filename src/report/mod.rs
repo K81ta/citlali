@@ -324,5 +324,12 @@ mod tests {
         assert!(html.contains("<h1>A &amp; B</h1>"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
+        assert!(html.contains("R1 0, R2 0 bases"));
+        let mut single = report;
+        single.mapping_summary.single_end = true;
+        let html = html::render(&single);
+        assert!(html.contains("Reads</dt>"));
+        assert!(html.contains("Trimmed at the read start (5′)</th><td>0 bases"));
+        assert!(!html.contains("R2 0 bases"));
     }
 }
