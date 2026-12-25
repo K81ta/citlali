@@ -76,7 +76,7 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 | Column | Meaning |
 | --- | --- |
 | 1 | Contig |
-| 2 | Number of the first CpG in the pattern |
+| 2 | Number of the first called CpG in the pattern |
 | 3 | Pattern: `C` methylated, `T` unmethylated, `.` unknown, unobserved or excluded |
 | 4 | Number of molecules with this pattern |
 
@@ -85,9 +85,9 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 - Each molecule contributes once. Evidence from both mates is combined.
 - A pattern can come from a single-end or paired-end fragment mapped to one genomic source on one contig. Split fragments and paired-end fragments counted from only one resolved 5′ end can contribute to site files, but not to PAT.
 - Calls on the two strands of a CpG share one symbol. If they disagree, the symbol is `.`.
-- A pattern runs from the first to the last confidently placed CpG of the fragment. Excluded ends and unobserved CpGs in between are dots.
+- A pattern starts and ends with a called CpG. Excluded, uncalled or unobserved CpGs between them are dots.
 - A fragment without any call has no pattern.
-- A pattern over 4,096 CpGs is omitted, not cut. The report counts these omissions.
+- A pattern longer than 4,096 CpGs from its first call to its last is omitted, not cut. Dots between calls count toward the limit; uncalled positions outside them do not. The report counts these omissions.
 
 ### Using PAT with wgbstools
 
@@ -145,11 +145,11 @@ The HTML report plots the methylation of CpG, CHG and CHH by position in the rea
 - **R1 and R2, 5′ end** count from the first base of the read.
 - **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included.
 
-The other mate starts at the actual 3′ end, but the two charts need not count the same reads. R2's 5′ chart can include observations even when R1 stops inside the fragment. R1's actual 3′ chart uses only R1 reads that reach the fragment end. Compare the end with the level further inside the read, and check how many observations support each position in the table.
+The other mate starts at the actual 3′ end, but the two charts need not count the same reads. R2's 5′ chart can include observations even when R1 stops inside the fragment. R1's actual 3′ chart uses only R1 reads that reach the fragment end. Compare the end with the level further inside the read. Hover over a chart position to see its methylated and total observation counts. The table below the charts shows percentages, including for positions omitted from the plotted lines because they have less than one quarter of the observations at the deepest position for that context and read end.
 
-The charts use compatible cytosine observations with a confident saved placement from fragments passed to methylation processing. Some fragments displayed in BAM, including some with unresolved ends, never enter that step. Among the observations that qualify, both overlapping mates and PCR copies can contribute before end exclusions and molecule-site counting.
+The charts count compatible cytosine observations with a confident saved correspondence. With coordinate grouping, a paired fragment without a complete grouping key can still contribute if one end qualifies for partial counting. A fragment with neither a complete key nor a qualifying end can appear in BAM without contributing to the charts. With `--no-dedup`, unmapped fragments and fragments with distinct, equally good placements are not examined for methylation. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting.
 
-Shading shows the end positions excluded from methylation counting. A base left out by `--trim` can appear in a chart only if it still has a usable saved correspondence. Positions with less than a quarter of the observations of the deepest position are not drawn; the table below the charts has them all. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
+Shading shows the end positions excluded from methylation counting. A base left out by `--trim` can appear in a chart only if it still has a usable saved correspondence. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
 
 ## Counting rules
 
