@@ -447,13 +447,19 @@ fn set_published_paths(
     output: &Path,
     save_fragments: bool,
 ) {
+    let fragment_length_methylation = execution.fragment_length_methylation.as_mut();
     let paths = [
         &mut execution.bam,
         &mut execution.bam_index,
         &mut execution.coverage,
     ];
     let saved_artifact = save_fragments.then_some(&mut execution.artifact);
-    for path in paths.into_iter().chain(saved_artifact).flatten() {
+    for path in paths
+        .into_iter()
+        .chain(saved_artifact)
+        .flatten()
+        .chain(fragment_length_methylation.map(|table| &mut table.path))
+    {
         // These products are named files directly inside the stage. An export's
         // input artifact is not a product and retains its original path.
         *path = output.join(path.file_name().expect("staged output has a filename"));

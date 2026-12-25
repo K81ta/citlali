@@ -100,6 +100,12 @@ pub struct CytosineReport {
     pub sites: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputFileReport {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PerContigReport {
     pub contigs: Vec<ContigReport>,
@@ -146,6 +152,8 @@ pub struct ExecutionReport {
     pub cpg_report: Option<CytosineReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merged_coverage: Option<CytosineReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragment_length_methylation: Option<OutputFileReport>,
     pub bam_sha256: Option<String>,
     pub bam_index_sha256: Option<String>,
     pub coverage_sha256: Option<String>,
@@ -229,7 +237,7 @@ mod tests {
                 artifact_integrity: Some("def".into()),
                 fragments: 4,
                 mapped: 3,
-                equal_best_distinct_identity: 0,
+                equal_best_distinct_identity: 1,
                 unmapped: 1,
                 counts: MappingCounts::default(),
                 fragment_lengths: FragmentLengthReport::default(),
@@ -268,6 +276,7 @@ mod tests {
                 cx_report: None,
                 cpg_report: None,
                 merged_coverage: None,
+                fragment_length_methylation: None,
                 mbias: None,
                 bam_sha256: None,
                 bam_index_sha256: None,
@@ -289,6 +298,8 @@ mod tests {
         let html = html::render(&report);
         assert!(html.contains("Read pairs</dt><dd class=\"n\">4<"));
         assert!(html.contains("Mapped</dt><dd class=\"n\">75.0%<"));
+        assert!(html.contains("Mapped without a detected tie</th><td>2</td><td>50.0%</td>"));
+        assert!(html.contains("Mapped with placements tied for best</th><td>1</td><td>25.0%</td>"));
         assert!(html.contains("Run time</th><td>0.0 s"));
         assert!(!html.contains("Mapping threads") && !html.contains("Methylation"));
         assert!(html.contains("<h1>A &amp; B</h1>"));

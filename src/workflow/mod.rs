@@ -436,6 +436,13 @@ fn finalize(
                 sha256: hex_lower(&report.sha256),
                 sites: report.rows,
             }),
+        fragment_length_methylation: meth
+            .as_mut()
+            .and_then(|m| m.fragment_length_methylation.take())
+            .map(|(path, digest)| crate::report::OutputFileReport {
+                path,
+                sha256: hex_lower(&digest),
+            }),
         bam_sha256: bam_stats.as_ref().map(|bam| hex_lower(&bam.bam_sha256)),
         bam_index_sha256: bam_stats.map(|bam| hex_lower(&bam.index_sha256)),
         coverage_sha256: meth
