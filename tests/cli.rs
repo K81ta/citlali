@@ -185,10 +185,17 @@ fn public_help_and_version_match_the_compact_command_tree() {
                 .chain(path.iter().copied())
                 .collect::<Vec<_>>()
                 .join("-");
-            assert_eq!(
-                String::from_utf8(output.stdout).unwrap(),
-                format!("{name} {}\n", env!("CARGO_PKG_VERSION"))
-            );
+            let version = citlali::version();
+            let expected = if flag == "-V" {
+                format!("{name} {version}\n")
+            } else {
+                let reference = citlali::reference::ARTIFACT_FORMAT_VERSION;
+                let fragment = citlali::fragment_record::artifact::FORMAT_VERSION;
+                format!(
+                    "{name} {version}\nPrepared reference format: {reference}\nFragment artifact format: {fragment}\n"
+                )
+            };
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         }
     }
 }
@@ -2270,6 +2277,14 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     assert_eq!(report["mode"], "meth");
     let execution = &report["execution_summary"];
     assert_eq!(
+        execution["reference_format_version"],
+        citlali::reference::ARTIFACT_FORMAT_VERSION
+    );
+    assert_eq!(
+        execution["fragment_format_version"],
+        citlali::fragment_record::artifact::FORMAT_VERSION
+    );
+    assert_eq!(
         execution["coverage"],
         output.join("methylation.cov.gz").to_str().unwrap()
     );
@@ -2311,6 +2326,14 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         let selected_report = read_report(&selected, "run");
         let details = &selected_report["execution_summary"];
         assert!(details["artifact"].is_null());
+        assert_eq!(
+            details["reference_format_version"],
+            citlali::reference::ARTIFACT_FORMAT_VERSION
+        );
+        assert_eq!(
+            details.get("fragment_format_version"),
+            Some(&serde_json::Value::Null)
+        );
         assert!(!selected.join("mapping.citlali-fragments").exists());
         assert_eq!(details["molecule_summary"], execution["molecule_summary"]);
         let mut expected_mapping = report["mapping_summary"].clone();

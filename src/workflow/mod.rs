@@ -13,7 +13,7 @@ mod parallel_export;
 mod prepared_run;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
+    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION, FORMAT_VERSION,
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
@@ -27,7 +27,7 @@ pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::BamOptions;
 use crate::output::{BamConsumer, BamDuplicateState, BamOutputConfig, BamProjector};
-use crate::reference::CanonicalReference;
+use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::digest::hex_lower;
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
@@ -365,6 +365,8 @@ fn finalize(
     let execution_summary = ExecutionReport {
         invocation: if run.is_some() { "run" } else { "export" },
         citlali_version: crate::version(),
+        reference_format_version: ARTIFACT_FORMAT_VERSION,
+        fragment_format_version: artifact.as_ref().map(|_| FORMAT_VERSION),
         memory: None,
         mapping_workers: run.map(|stats| stats.active_worker_count),
         mapper_memory_budget_bytes: run.map(|stats| stats.memory.limit_bytes),
