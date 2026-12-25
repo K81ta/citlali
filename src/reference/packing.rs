@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-pub(crate) const BASE_CODE_T: u8 = 0x8;
+const BASE_CODE_T: u8 = 0x8;
 
 // Packing emits single bytes, but digest implementations process whole blocks.
 pub(super) struct ByteBatch {

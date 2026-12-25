@@ -32,7 +32,7 @@ The middle of a separated pair stays unsequenced. On one genomic source, the ref
 
 ## Searching for candidates
 
-CITLALI looks up short words from the reads in the index and joins compatible hits.
+CITLALI looks up short words from the reads in the index and joins compatible hits. Among the examined occurrences of a word, it keeps those with the highest sum of the best prefix scores on the two flanks (+1 per match, −2 per mismatch, at most eight bases per side). The same scores apply when ranking seeds and joining them into chains, counting only newly covered positions. For tied converted hits, a retained read C against reference T (G against A in G2A) distinguishes otherwise identical converted bases.
 
 - Words with more than 256 index entries are left out if rarer words cover enough of the search sequence: four separate stretches, each of 16 bases for DNA and 20 for converted sequence on a human-sized reference. A place that matches any of these stretches is still examined. The search then counts as limited, because a more distant copy can be missed.
 - Space is reserved for parts of the fragment that have no hit yet.
@@ -72,6 +72,6 @@ The search is heuristic, so a better place can be missed. It limits
 - the hits kept: 48 per search, plus 16 for mates found near the other mate;
 - the competing placements kept.
 
-The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first uses the bases that follow it to rule out entries that match worse. These entries do not count as unexamined.
+The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 48. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first narrows the list by an exact prefix of the bases that follow the word, before scoring both flanks. Entries discarded by this filter do not count as unexamined.
 
 After a limited search, the [estimated MAPQ](bam.md#estimated-mapq) allows for a competitor that was not seen. This allowance is a fixed 10 Phred. An equally good copy beyond the 512 compared chains can therefore stay unseen while the next copy that was seen lies far behind, and the fragment then gets a high MAPQ although its origin is ambiguous. If several best placements tie, CITLALI always reports the same one, with MAPQ 0. The [JSON report](reports.md#other-counts) gives the search counts.

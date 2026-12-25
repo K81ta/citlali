@@ -218,7 +218,7 @@ impl<'a> PackedQuery<'a> {
 /// The bases of a query word that conversion spared. They tell some copies of
 /// the same transformed word apart.
 pub(super) struct Conserved {
-    codes: u128,
+    converted: u128,
     marks: u128,
 }
 
@@ -229,16 +229,26 @@ impl Conserved {
 
     pub(super) fn new(word: &[u8], base: u8) -> Self {
         debug_assert!(word.len() <= Self::MAX_BASES);
-        let code = u128::from(base_code(base).expect("a definite base"));
+        // The ordinary mismatches were already penalized by flank scoring.
+        // Only original C/T (or G/A) differences vanished during conversion.
+        let counterpart = match base {
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => unreachable!(),
+        };
+        let code = u128::from(base_code(counterpart).expect("a definite base"));
         let (mut codes, mut marks) = (0, 0);
         for (i, _) in word.iter().enumerate().filter(|&(_, &b)| b == base) {
             codes |= code << (124 - 4 * i);
             marks |= 1 << (124 - 4 * i);
         }
-        Self { codes, marks }
+        Self {
+            converted: codes,
+            marks,
+        }
     }
 
-    /// How many of them differ from the reference bases from a position on.
+    /// Conflicts with an exact reference counterpart in the collapsed alphabet.
     #[inline]
     pub(super) fn conflicts(&self, reference: &CanonicalReference, position: u64) -> Result<u8> {
         if self.marks == 0 {
@@ -256,7 +266,7 @@ impl Conserved {
                 }
             }
         }
-        Ok(lanes(word ^ self.codes).count_ones() as u8)
+        Ok((self.marks & !lanes(word ^ self.converted)).count_ones() as u8)
     }
 }
 
@@ -406,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn conserved_bases_conflict_like_single_bases() {
+    fn only_conversion_hidden_conflicts_break_ties() {
         let directory = tempfile::tempdir().unwrap();
         let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
         let mut bases = b"ACMGRSVTWYHKDBN".repeat(6);
@@ -417,12 +427,15 @@ mod tests {
         let query = b"CGTACCGNGGCATCCGGTTACGCAGCGTCAG";
         assert_eq!(query.len(), Conserved::MAX_BASES);
         for base in *b"CG" {
+            let counterpart = if base == b'C' { b'T' } else { b'A' };
             for length in 0..=query.len() {
                 let conserved = Conserved::new(&query[..length], base);
                 for position in 0..=bases.len() - length {
                     let expected = (0..length)
                         .filter(|&i| query[i] == base)
-                        .filter(|&i| reference.base_at((position + i) as u64).unwrap() != base)
+                        .filter(|&i| {
+                            reference.base_at((position + i) as u64).unwrap() == counterpart
+                        })
                         .count();
                     let found = conserved.conflicts(&reference, position as u64).unwrap();
                     assert_eq!(usize::from(found), expected);

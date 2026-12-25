@@ -4,7 +4,7 @@
 use super::format::{invalid, AMBIGUOUS};
 use super::runtime::PostingList;
 use super::{Result, SearchIndex, SearchSpace};
-use crate::reference::{packed_base_at, CanonicalReference, ContigRecord, BASE_CODE_T};
+use crate::reference::{base_code, packed_base_at, CanonicalReference, ContigRecord};
 
 /// Marks the end of a query word with an ambiguous base. No key is as large.
 const NO_KEY: u32 = u32::MAX;
@@ -28,15 +28,45 @@ pub(crate) struct SearchScratch {
 pub(crate) struct WordQuery<'a> {
     pub(crate) bases: &'a [u8],
     pub(crate) limit: usize,
-    pub(crate) min_flank: usize,
+    pub(crate) min_flank_score: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct WordHit {
     /// Reference coordinate of the word itself before extension.
     pub(crate) global: u64,
     pub(crate) left: u8,
     pub(crate) right: u8,
+    pub(crate) score: u8,
+    left_errors: u8,
+    right_errors: u8,
+}
+
+impl WordHit {
+    #[inline]
+    fn scored(global: u64, left_errors: u8, right_errors: u8) -> Self {
+        let left = LEFT_SCORES[usize::from(left_errors)];
+        let right = RIGHT_SCORES[usize::from(right_errors)];
+        Self {
+            global,
+            left: left.length,
+            right: right.length,
+            score: left.value + right.value,
+            left_errors,
+            right_errors,
+        }
+    }
+
+    /// Mismatches inside the winning flank prefixes, anchored at the end
+    /// of the hit: bit zero corresponds to its last base.
+    pub(crate) fn mismatch_mask(self, k: usize) -> u32 {
+        if self.score == self.left + self.right {
+            return 0;
+        }
+        let left = u32::from(self.left_errors) & ((1 << self.left) - 1);
+        let right = u32::from(self.right_errors) >> (8 - self.right);
+        left << (k + usize::from(self.right)) | right
+    }
 }
 
 /// Resolve reference coordinates, starting from the contig found last.
@@ -72,11 +102,10 @@ impl<'a> ContigCursor<'a> {
 pub(crate) struct WordMatches<'a> {
     pub(crate) start: usize,
     pub(crate) occurrences: usize,
-    /// Occurrences left by the search on the right flank. The rest are
-    /// located well enough to know that they extend worse.
+    /// Occurrences left by the exact right-flank filter, before scoring.
     pub(crate) available: usize,
     pub(crate) examined: usize,
-    /// The best hits, all with the same number of flanking bases.
+    /// The best hits, tied by score but not necessarily by length.
     pub(crate) hits: &'a [WordHit],
 }
 
@@ -87,23 +116,65 @@ impl WordMatches<'_> {
     }
 }
 
-/// The packed flanks of a query word and how many of their bases count.
+#[derive(Clone, Copy)]
+struct FlankScore {
+    value: u8,
+    length: u8,
+}
+
+const fn flank_scores(right: bool) -> [FlankScore; 256] {
+    let zero = FlankScore {
+        value: 0,
+        length: 0,
+    };
+    let mut scores = [zero; 256];
+    let mut mask = 0;
+    while mask < scores.len() {
+        let mut best = zero;
+        let mut sum = 0;
+        let mut offset = 0;
+        while offset < 8 {
+            let bit = if right { 7 - offset } else { offset };
+            sum += if mask & (1 << bit) == 0 { 1 } else { -2 };
+            if sum > best.value as i8 {
+                best = FlankScore {
+                    value: sum as u8,
+                    length: offset + 1,
+                };
+            }
+            offset += 1;
+        }
+        scores[mask] = best;
+        mask += 1;
+    }
+    scores
+}
+
+const LEFT_SCORES: [FlankScore; 256] = flank_scores(false);
+const RIGHT_SCORES: [FlankScore; 256] = flank_scores(true);
+
+/// Two-bit query bases and one bit per ambiguous or missing base.
 #[derive(Clone, Copy)]
 struct Flanks {
     code: u32,
-    left: usize,
-    right: usize,
+    left_unknown: u8,
+    right_unknown: u8,
 }
 
 impl Flanks {
-    /// Matching bases next to the word, at most eight on either side. The
-    /// added bit marks the end of the usable flank.
     #[inline]
-    fn compare(self, context: u32) -> (usize, usize) {
+    fn score(self, context: u32, global: u64) -> WordHit {
+        // Collapse each two-bit difference to one bit, preserving order.
         let diff = self.code ^ context;
-        let left = (diff | 1 << (2 * self.left)).trailing_zeros() / 2;
-        let right = (diff | (1 << 31) >> (2 * self.right)).leading_zeros() / 2;
-        (left as usize, right as usize)
+        let diff = (diff | (diff >> 1)) & 0x5555_5555;
+        let diff = (diff | (diff >> 1)) & 0x3333_3333;
+        let diff = (diff | (diff >> 2)) & 0x0f0f_0f0f;
+        let diff = (diff | (diff >> 4)) & 0x00ff_00ff;
+        WordHit::scored(
+            global,
+            diff as u8 | self.left_unknown,
+            (diff >> 16) as u8 | self.right_unknown,
+        )
     }
 }
 
@@ -148,17 +219,18 @@ fn narrow(
     len: usize,
     context: impl Fn(usize) -> u32,
     prefetch: impl Fn(usize),
-    Flanks { code, right, .. }: Flanks,
+    flanks: Flanks,
     limit: usize,
 ) -> std::ops::Range<usize> {
+    let right = flanks.right_unknown.leading_zeros();
     if len <= limit || right == 0 {
         return 0..len;
     }
-    let target = code & (u32::MAX << (32 - 2 * right));
+    let target = flanks.code & (u32::MAX << (32 - 2 * right));
     let insertion = partition(0..len, |i| context(i) < target, &prefetch);
     // Shared bases of the closest occurrence outside of a range.
     let next = |range: &std::ops::Range<usize>| {
-        let shared = |i: usize| ((context(i) ^ target).leading_zeros() / 2).min(right as u32);
+        let shared = |i: usize| ((context(i) ^ target).leading_zeros() / 2).min(right);
         let before = range.start.checked_sub(1).map_or(0, shared);
         before.max(if range.end < len {
             shared(range.end)
@@ -203,7 +275,7 @@ struct Lookup<'a> {
     start: usize,
     k: usize,
     flanks: Flanks,
-    min_flank: usize,
+    min_flank_score: usize,
     bucket: PostingList<'a>,
     range: std::ops::Range<usize>,
     examined: usize,
@@ -226,44 +298,36 @@ impl Lookup<'_> {
         }
     }
 
-    /// The packed contexts alone bound the flanks from above. They are exact
-    /// but for DNA, where padding and T use the same two bits. Rank by them
-    /// first and look at the reference only for the hits that remain, and
-    /// only where it is irregular.
+    /// Packed DNA contexts can mistake padding or an ambiguous base for T.
+    /// Check the packed winners first, and rank again only if none survives.
     fn best_hits(&self, cursor: &mut ContigCursor<'_>, hits: &mut Vec<WordHit>) -> Result<()> {
-        hits.clear();
-        let mut best = self.min_flank;
-        self.occurrences(|context, global| {
-            let (left, right) = self.flanks.compare(context);
-            let span = left + right;
-            if span < best {
-                return;
-            }
-            if span > best {
-                best = span;
-                hits.clear();
-            }
-            hits.push(WordHit {
-                global,
-                left: left as u8,
-                right: right as u8,
-            });
-        });
-        if self.space != SearchSpace::Dna || !hits.iter().any(|hit| self.may_shorten(hit)) {
+        self.rank::<false>(
+            cursor,
+            hits,
+            #[cfg(feature = "diagnostics")]
+            &mut Default::default(),
+        )?;
+        if self.space != SearchSpace::Dna || hits.is_empty() {
             return Ok(());
         }
         let mut count = 0;
         for i in 0..hits.len() {
             let hit = hits[i];
-            if !self.may_shorten(&hit) || self.confirm(cursor, hit)? == hit {
-                hits[count] = hit;
+            let end = hit.global + (self.k + usize::from(hit.right)) as u64;
+            let start = hit.global.saturating_sub(u64::from(hit.left));
+            let confirmed = if self.reference.may_be_irregular(start..end) {
+                self.confirm(cursor, hit)?
+            } else {
+                hit
+            };
+            if confirmed.score == hit.score {
+                hits[count] = confirmed;
                 count += 1;
             }
         }
         hits.truncate(count);
         if count == 0 {
-            // An occurrence with a lower bound can now be the best.
-            self.confirmed_hits(
+            self.rank::<true>(
                 cursor,
                 hits,
                 #[cfg(feature = "diagnostics")]
@@ -273,66 +337,53 @@ impl Lookup<'_> {
         Ok(())
     }
 
-    #[inline]
-    fn may_shorten(&self, hit: &WordHit) -> bool {
-        let end = hit.global + (self.k + usize::from(hit.right)) as u64;
-        self.reference
-            .may_be_irregular(hit.global.saturating_sub(u64::from(hit.left))..end)
-    }
-
-    /// Validate T matches of DNA against the real flanks, so that padding can
-    /// neither hide nor displace a real hit at a contig boundary or ambiguity.
+    /// Recompute a DNA flank inside its contig. Fixing a false T match
+    /// reduces every prefix that contains it by three, so no prefix beyond
+    /// the first packed maximum can beat that maximum after correction.
     fn confirm(&self, cursor: &mut ContigCursor<'_>, hit: WordHit) -> Result<WordHit> {
         let (contig, position) = cursor.locate(hit.global, self.k)?;
         let after = position + self.k as u64;
         let length = self.reference.contigs()[contig as usize].base_length;
-        let left = usize::from(hit.left).min(position as usize);
-        let right = usize::from(hit.right).min((length - after) as usize);
         let packed_bases = self.reference.packed_bases();
-        let definite = |q: usize, r: u64| {
-            self.letters[q] != 3 || packed_base_at(packed_bases, r) == BASE_CODE_T
+        let definite_codes = b"ACGT".map(|base| base_code(base).unwrap());
+        let same = |q: usize, r: u64| {
+            definite_codes
+                .get(usize::from(self.letters[q]))
+                .is_some_and(|&code| packed_base_at(packed_bases, r) == code)
         };
-        let end = self.start + self.k;
-        let left = (0..left)
-            .take_while(|&j| definite(self.start - j - 1, hit.global - j as u64 - 1))
-            .count();
-        let right = (0..right)
-            .take_while(|&j| definite(end + j, hit.global + (self.k + j) as u64))
-            .count();
-        Ok(WordHit {
-            global: hit.global,
-            left: left as u8,
-            right: right as u8,
-        })
+        let mut left = u8::MAX;
+        for i in 0..u64::from(hit.left).min(position) {
+            if same(self.start - i as usize - 1, hit.global - i - 1) {
+                left &= !(1 << i);
+            }
+        }
+        let mut right = u8::MAX;
+        for i in 0..u64::from(hit.right).min(length - after) {
+            if same(
+                self.start + self.k + i as usize,
+                hit.global + self.k as u64 + i,
+            ) {
+                right &= !(0x80 >> i);
+            }
+        }
+        Ok(WordHit::scored(hit.global, left, right))
     }
 
-    /// The best hits, with every occurrence that could be one confirmed
-    /// before the next is compared to it.
-    fn confirmed_hits(
+    fn rank<const CONFIRM: bool>(
         &self,
         cursor: &mut ContigCursor<'_>,
         hits: &mut Vec<WordHit>,
         #[cfg(feature = "diagnostics")] tally: &mut crate::diagnostics::WordTally,
     ) -> Result<()> {
         hits.clear();
-        let mut best = self.min_flank;
+        let mut best = self.min_flank_score;
         let mut result = Ok(());
         self.occurrences(|context, global| {
             if result.is_err() {
                 return;
             }
-            let (left, right) = self.flanks.compare(context);
-            if left + right < best {
-                #[cfg(feature = "diagnostics")]
-                tally.dropped(left + right, self.min_flank);
-                return;
-            }
-            let mut hit = WordHit {
-                global,
-                left: left as u8,
-                right: right as u8,
-            };
-            if self.space == SearchSpace::Dna {
+            let mut hit = self.flanks.score(context, global);
+            if CONFIRM && self.space == SearchSpace::Dna && usize::from(hit.score) >= best {
                 match self.confirm(cursor, hit) {
                     Ok(confirmed) => hit = confirmed,
                     Err(error) => {
@@ -341,14 +392,14 @@ impl Lookup<'_> {
                     }
                 }
             }
-            let span = usize::from(hit.left) + usize::from(hit.right);
-            if span < best {
+            let score = usize::from(hit.score);
+            if score < best {
                 #[cfg(feature = "diagnostics")]
-                tally.dropped(span, self.min_flank);
+                tally.dropped(score, self.min_flank_score);
                 return;
             }
-            if span > best {
-                best = span;
+            if score > best {
+                best = score;
                 #[cfg(feature = "diagnostics")]
                 tally.displaced(hits.len());
                 hits.clear();
@@ -384,9 +435,9 @@ impl SearchIndex {
     /// A rolling code visits all query offsets, so a run of k + stride - 1
     /// definite matching bases necessarily contains an indexed word.
     /// Ambiguities always break a word. A nonempty bucket still contributes
-    /// its search counts when no hit reaches the requested number of matching
-    /// flanking bases. Words with more occurrences than the limit are left
-    /// unexamined if the others identify every close place.
+    /// its search counts when no hit reaches the minimum flank score. Words
+    /// with more occurrences than the limit are left unexamined if the others
+    /// identify every close place.
     pub(crate) fn matching_words(
         &self,
         reference: &CanonicalReference,
@@ -397,7 +448,7 @@ impl SearchIndex {
         let WordQuery {
             bases: query,
             limit,
-            min_flank,
+            min_flank_score,
         } = query;
         let k = self.key_len();
         if query.len() < k {
@@ -477,8 +528,8 @@ impl SearchIndex {
             }
             let flanks = Flanks {
                 code: (context as u32) << 16 | ((context >> (2 * left_shift)) as u32 & 0xffff),
-                left: (gaps >> left_shift).trailing_zeros().min(8) as usize,
-                right: (gaps as u8).leading_zeros() as usize,
+                left_unknown: (gaps >> left_shift) as u8,
+                right_unknown: gaps as u8,
             };
             let range = narrow(
                 bucket.len(),
@@ -496,7 +547,7 @@ impl SearchIndex {
                 start,
                 k,
                 flanks,
-                min_flank,
+                min_flank_score,
                 bucket,
                 range,
                 examined,
@@ -509,13 +560,19 @@ impl SearchIndex {
                 let mut confirmed = Vec::new();
                 #[cfg(feature = "diagnostics")]
                 let mut tally = Default::default();
-                lookup.confirmed_hits(
+                lookup.rank::<true>(
                     &mut cursor,
                     &mut confirmed,
                     #[cfg(feature = "diagnostics")]
                     &mut tally,
                 )?;
-                assert_eq!(*hits, confirmed);
+                // Confirmation does not inspect bases beyond the winning
+                // prefix, so compare only the bits that affect the emitted hit.
+                assert_eq!(hits.len(), confirmed.len());
+                let result = |h: WordHit| (h.global, h.left, h.right, h.score, h.mismatch_mask(k));
+                for (&packed, verified) in hits.iter().zip(confirmed) {
+                    assert_eq!(result(packed), result(verified));
+                }
                 #[cfg(feature = "diagnostics")]
                 tally.finish(bucket.len(), available, examined);
             }
@@ -536,6 +593,18 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn direct_score(matches: impl IntoIterator<Item = bool>) -> (u8, u8) {
+        let mut sum = 0;
+        let mut best = (0, 0);
+        for (i, matches) in matches.into_iter().enumerate() {
+            sum += if matches { 1 } else { -2 };
+            if sum > i32::from(best.0) {
+                best = (sum as u8, i as u8 + 1);
+            }
+        }
+        best
+    }
+
     // Enumerate directly from the FASTA sequences. No packed digits, rolling
     // keys or context masks are shared with the index implementation.
     #[test]
@@ -545,6 +614,8 @@ mod tests {
             b"TTAGTACGTTNATACGCAGTACGTTTT",
             b"TNRGATCCGTTTATACGCAACTACGCTTTT",
             b"TTAATACATTATATATCCGGGGC",
+            b"AAAATTTTAGTACGTTTNTTGTT",
+            b"AAAATTTTAGTACGTTTTTAGAT",
         ];
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("r.fa");
@@ -558,7 +629,7 @@ mod tests {
         std::fs::write(&path, fasta).unwrap();
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let query = b"TTTAGTACGTTTTNATACGCAACTACGCTTTTAGTACGTT";
+        let query = b"AAAANTTTAGTACGTTTTNATACGCAACTACGCTTTTAGTACGTTTTTTGTT";
         for space in SearchSpace::ALL {
             let index = SearchIndex::open(&artifact, space, &reference).unwrap();
             let transform = |base| match (space, base) {
@@ -582,22 +653,28 @@ mod tests {
                         {
                             continue;
                         }
-                        let left = (1..=8.min(q).min(r))
-                            .take_while(|&i| same(query[q - i], seq[r - i]))
-                            .count();
-                        let right = (0..8.min(query.len() - q - k).min(seq.len() - r - k))
-                            .take_while(|&i| same(query[q + k + i], seq[r + k + i]))
-                            .count();
-                        groups
-                            .entry(digits(&seq[r..r + k]))
-                            .or_default()
-                            .push((c as u64, r as u64, left, right));
+                        let left = direct_score(
+                            (1..=8).map(|i| i <= q && i <= r && same(query[q - i], seq[r - i])),
+                        );
+                        let right = direct_score((0..8).map(|i| {
+                            query
+                                .get(q + k + i)
+                                .zip(seq.get(r + k + i))
+                                .is_some_and(|(&a, &b)| same(a, b))
+                        }));
+                        groups.entry(digits(&seq[r..r + k])).or_default().push((
+                            c as u64,
+                            r as u64,
+                            left.1,
+                            right.1,
+                            left.0 + right.0,
+                        ));
                     }
                 }
                 for (word, mut positions) in groups {
-                    let best = positions.iter().map(|h| h.2 + h.3).max().unwrap();
+                    let best = positions.iter().map(|h| h.4).max().unwrap();
                     let n = positions.len();
-                    positions.retain(|h| h.2 + h.3 == best);
+                    positions.retain(|h| h.4 == best);
                     expected.insert((q, word), (n, positions));
                 }
             }
@@ -609,7 +686,7 @@ mod tests {
                     WordQuery {
                         bases: query,
                         limit: 256,
-                        min_flank: 0,
+                        min_flank_score: 0,
                     },
                     &mut scratch,
                     |word| {
@@ -621,12 +698,20 @@ mod tests {
                             .iter()
                             .map(|h| {
                                 let (contig, position) = cursor.locate(h.global, k).unwrap();
-                                let flanks = (usize::from(h.left), usize::from(h.right));
-                                (contig, position, flanks.0, flanks.1)
+                                let seq = sequences[contig as usize];
+                                let query_end = word.start + k + usize::from(h.right);
+                                let reference_end = position as usize + k + usize::from(h.right);
+                                let expected_errors = (0..usize::from(h.left + h.right) + k)
+                                    .filter(|&i| {
+                                        !same(query[query_end - i - 1], seq[reference_end - i - 1])
+                                    })
+                                    .fold(0_u32, |mask, i| mask | (1 << i));
+                                assert_eq!(h.mismatch_mask(k), expected_errors, "{space:?}");
+                                (contig, position, h.left, h.right, h.score)
                             })
                             .collect();
                         positions.sort_unstable();
-                        let (c, r, _, _) = positions[0];
+                        let (c, r, _, _, _) = positions[0];
                         let key = digits(&sequences[c as usize][r as usize..r as usize + k]);
                         assert!(actual
                             .insert((word.start, key), (word.occurrences, positions))
@@ -665,7 +750,7 @@ mod tests {
                     WordQuery {
                         bases: b"ACGTTGCACCGATTAC",
                         limit,
-                        min_flank: 0,
+                        min_flank_score: 0,
                     },
                     &mut SearchScratch::default(),
                     |word| {
@@ -713,7 +798,7 @@ mod tests {
             let query = WordQuery {
                 bases: query,
                 limit: LIMIT,
-                min_flank: 0,
+                min_flank_score: 0,
             };
             let count = |word: WordMatches<'_>| {
                 common += usize::from(word.occurrences > LIMIT);
@@ -797,8 +882,8 @@ mod tests {
                     for limit in [1, 2, 4, 32, 256, 1024] {
                         let flanks = Flanks {
                             code,
-                            left: 8,
-                            right,
+                            left_unknown: 0,
+                            right_unknown: u8::MAX.checked_shr(right as u32).unwrap_or(0),
                         };
                         let found =
                             narrow(len, |i| contexts[i], |i| assert!(i < len), flanks, limit);
@@ -811,20 +896,37 @@ mod tests {
     }
 
     #[test]
-    fn flanks_count_matching_bases_within_their_ends() {
-        let mut state = 9_u64;
-        for _ in 0..2000 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let (code, change) = ((state >> 32) as u32, 1 << (state >> 27 & 31));
-            for context in [code, code ^ change, !code] {
-                let same = |shift: usize| (code ^ context) >> shift & 3 == 0;
-                for (left, right) in (0..=8).flat_map(|l| [(l, 8), (8, l), (l, l)]) {
-                    let expected = (
-                        (0..left).take_while(|j| same(2 * j)).count(),
-                        (0..right).take_while(|j| same(30 - 2 * j)).count(),
-                    );
-                    assert_eq!(Flanks { code, left, right }.compare(context), expected);
+    fn packed_flanks_match_direct_scoring_for_all_patterns() {
+        for left in 0..=u8::MAX {
+            let right = left.wrapping_mul(139).rotate_left(3);
+            let expected_left = direct_score((0..8).map(|j| left & (1 << j) == 0));
+            let expected_right = direct_score((0..8).map(|j| right & (0x80 >> j) == 0));
+            for unknown in [0, 0xaa, u8::MAX] {
+                let mut context = 0;
+                for j in 0..8 {
+                    if left & !unknown & (1 << j) != 0 {
+                        context |= 1 << (2 * j);
+                    }
+                    if right & !unknown & (0x80 >> j) != 0 {
+                        context |= 1 << (31 - 2 * j);
+                    }
                 }
+                let flanks = Flanks {
+                    code: 0,
+                    left_unknown: unknown & left,
+                    right_unknown: unknown & right,
+                };
+                let hit = flanks.score(context, 17);
+                assert_eq!(
+                    (hit.global, hit.left, hit.right, hit.score),
+                    (
+                        17,
+                        expected_left.1,
+                        expected_right.1,
+                        expected_left.0 + expected_right.0
+                    ),
+                    "{left:08b} {right:08b}"
+                );
             }
         }
     }
@@ -861,6 +963,14 @@ mod tests {
 
     /// Contig, position and flanks of the hits of the first query word.
     fn first_word(fixture: &Fixture, query: &[u8]) -> Vec<(u64, u64, u8, u8)> {
+        first_word_with_limit(fixture, query, 1024)
+    }
+
+    fn first_word_with_limit(
+        fixture: &Fixture,
+        query: &[u8],
+        limit: usize,
+    ) -> Vec<(u64, u64, u8, u8)> {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::begin_test();
         let mut found = Vec::new();
@@ -868,8 +978,8 @@ mod tests {
         let k = fixture.index.key_len();
         let query = WordQuery {
             bases: query,
-            limit: 1024,
-            min_flank: 3,
+            limit,
+            min_flank_score: 3,
         };
         fixture
             .index
@@ -894,6 +1004,38 @@ mod tests {
     }
 
     #[test]
+    fn a_mismatch_can_hide_a_longer_better_flank() {
+        let word = b"ACGTTGCA".as_slice();
+        let with_flank = |flank: &[u8]| [word, flank].concat();
+        let query = with_flank(b"ACGTACGT");
+        let decoy = with_flank(b"ACGAGGCC");
+        let origin = with_flank(b"ACTTACGT");
+        let fixture = dna(&[decoy.clone(), origin.clone()]);
+        assert_eq!(first_word(&fixture, &query), [(1, 0, 0, 8)]);
+
+        // With many decoys, the existing exact-prefix filter selects their
+        // range before scoring. This is not an exhaustive ranking.
+        let mut copies = vec![decoy; 256];
+        copies.push(origin);
+        let fixture = dna(&copies);
+        let hits = first_word_with_limit(&fixture, &query, 256);
+        assert_eq!(hits.len(), 256);
+        assert!(hits
+            .iter()
+            .all(|&(contig, _, _, right)| contig < 256 && right == 3));
+    }
+
+    #[test]
+    fn a_tied_score_keeps_different_flank_lengths() {
+        let word = b"ACGTTGCA".as_slice();
+        let with_flank = |flank: &[u8]| [word, flank].concat();
+        let fixture = dna(&[with_flank(b"ACGAGGCC"), with_flank(b"ACTTACCC")]);
+        let mut hits = first_word(&fixture, &with_flank(b"ACGTACGT"));
+        hits.sort_unstable();
+        assert_eq!(hits, [(0, 0, 0, 3), (1, 0, 0, 6)]);
+    }
+
+    #[test]
     fn a_hit_that_padding_overrates_gives_way_to_a_real_one() {
         let word = b"ACGTTGCA".as_slice();
         // In the index, eight T follow the word at the end of a contig and
@@ -913,6 +1055,16 @@ mod tests {
         // Without any other occurrence, none reaches the minimum.
         let fixture = dna(&[ending, ambiguous]);
         assert_eq!(first_word(&fixture, &query), []);
+    }
+
+    #[test]
+    fn a_corrected_ambiguous_hit_can_tie_a_shorter_packed_hit() {
+        let word = b"ACGTTGCA".as_slice();
+        let with_flank = |flank: &[u8]| [word, flank].concat();
+        let fixture = dna(&[with_flank(b"TTNTTTTT"), with_flank(b"TTTTTGGG")]);
+        let mut hits = first_word(&fixture, &with_flank(b"TTTTTTTT"));
+        hits.sort_unstable();
+        assert_eq!(hits, [(0, 0, 0, 8), (1, 0, 0, 5)]);
     }
 
     #[cfg(feature = "diagnostics")]
@@ -966,7 +1118,7 @@ mod tests {
                     WordQuery {
                         bases: &query,
                         limit,
-                        min_flank: 3,
+                        min_flank_score: 3,
                     },
                     &mut SearchScratch::default(),
                     |_| {

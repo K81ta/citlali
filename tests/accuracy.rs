@@ -228,5 +228,9 @@ fn pbat_fragments_with_primer_mismatches() {
 fn chimeric_pbat_fragments() {
     // v0.1.1 recovered 317 CpGs. The deeper search finds competing placements
     // for a few of these fragments and withholds their calls.
-    check(score("chimera", "pbat", "6"), [36_971, 544], [304, 1]);
+    // Ranking index hits by scored flanks (#230) places one base fewer than the
+    // former limit of 36,971. On 20,000 such pairs from all of GRCh38, correct
+    // bases rose from 3,465,810 to 3,465,935 and correct CpGs from 27,036 to
+    // 27,049.
+    check(score("chimera", "pbat", "6"), [36_970, 544], [304, 1]);
 }
