@@ -55,7 +55,7 @@ A complete decode validates the following properties.
 
 A consumer must reach the completed trailer for full artifact validation.
 
-Molecule grouping uses the 5′ reference edge of each mate's first nontechnical template observation. An edge must be common to all optimal paths; if that observation has no usable edge or is later masked, no other base replaces it. Contig and orientation come from the saved raw correspondence for the same observation. An insertion can retain a base-between edge without an aligned reference base.
+Molecule grouping uses the 5′ reference edge of each mate's first nontechnical template observation. An edge must be common to all optimal paths; if that observation has no usable edge or is later masked, no other base replaces it. Contig and orientation come from the saved raw correspondence for the same observation.
 
 The Rust `AllBestInvariant` now exposes `endpoint_boundaries` in R1/R2 order instead of per-base boundary rows; it no longer carries a second copy of alignment topology. `RepresentativeAlignment` still records its transitions.
 

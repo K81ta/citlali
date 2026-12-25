@@ -572,11 +572,15 @@ pub(crate) struct AcceptanceTally {
 }
 
 impl AcceptanceTally {
-    pub(crate) fn add(&mut self, record: &FragmentRecord, invariant: &RawReferenceInvariant) {
+    pub(crate) fn add(
+        &mut self,
+        invariant: &RawReferenceInvariant,
+        acceptance: Option<CorrespondenceAcceptance>,
+    ) {
         *if invariant.reference_coordinate.is_none() {
             &mut self.without_coordinate
         } else {
-            match record.correspondence_acceptance(invariant) {
+            match acceptance {
                 Some(CorrespondenceAcceptance::Mapq) => &mut self.mapq_ge_20,
                 Some(CorrespondenceAcceptance::SharedRange) => &mut self.shared_range_exception,
                 Some(CorrespondenceAcceptance::TiedSingleSource) => {

@@ -882,9 +882,10 @@ impl EvidenceBuilder<'_> {
             .all_best
             .as_ref()
             .expect("mapped record has all-best evidence");
+        let confidence = record.correspondence_confidence();
         let opposite = partial_end
             .filter(|_| record.physical.fragment_length.is_none())
-            .and_then(|_| record.separated_length_lower_bound(common));
+            .and_then(|_| record.separated_length_lower_bound(common, &confidence));
         let mut mbias = self.mbias.as_mut();
         let mut partial_rows = Vec::new();
         let mut weights = Vec::new();
@@ -915,9 +916,10 @@ impl EvidenceBuilder<'_> {
         };
         let mut pat_window: Option<PatWindow> = None;
         for invariant in &common.raw_reference {
+            let accepted = confidence.acceptance(invariant);
             #[cfg(feature = "diagnostics")]
-            acceptance.add(record, invariant);
-            if !record.confident_correspondence(invariant) {
+            acceptance.add(invariant, accepted);
+            if accepted.is_none() {
                 continue;
             }
             confidence_eligible = true;

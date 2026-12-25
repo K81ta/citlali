@@ -200,11 +200,11 @@ impl FragmentRecord {
             if self.raw_read(role).is_none() {
                 continue;
             }
-            let endpoint = match self.molecule_endpoint(common, role, source.filter(|_| !chimeric))
-            {
-                Ok(endpoint) => endpoint,
-                Err(reason) => return Unavailable(reason),
-            };
+            let endpoint =
+                match self.molecule_endpoint(common, role, source.filter(|_| !chimeric), None) {
+                    Ok(endpoint) => endpoint,
+                    Err(reason) => return Unavailable(reason),
+                };
             source.get_or_insert(endpoint.chemistry);
             endpoints.push(endpoint);
         }
@@ -269,8 +269,11 @@ impl FragmentRecord {
             .all_best
             .as_ref()
             .expect("mapped record has all-best evidence");
-        let first = self.molecule_endpoint(common, ReadRole::R1, None);
-        let second = self.molecule_endpoint(common, ReadRole::R2, None);
+        let confidence = self
+            .equal_best_distinct_identity
+            .then(|| self.correspondence_confidence());
+        let first = self.molecule_endpoint(common, ReadRole::R1, None, confidence.as_ref());
+        let second = self.molecule_endpoint(common, ReadRole::R2, None, confidence.as_ref());
         match (first, second) {
             (Ok(endpoint), Err(KeyUnavailableReason::EndpointUnresolved))
             | (Err(KeyUnavailableReason::EndpointUnresolved), Ok(endpoint))
@@ -285,14 +288,19 @@ impl FragmentRecord {
 
     /// Lower bound from disjoint genomic correspondences in a separated,
     /// single-source pair. The unresolved central sequence contributes no bound.
-    pub(crate) fn separated_length_lower_bound(&self, common: &AllBestInvariant) -> Option<u64> {
+    pub(crate) fn separated_length_lower_bound(
+        &self,
+        common: &AllBestInvariant,
+        confidence: &super::CorrespondenceConfidence<'_>,
+    ) -> Option<u64> {
         if self.component_confidence.len() != 1 {
             return None;
         }
         // Common correspondences are ordered by read and raw offset.
         let mut runs = [0..0, 0..0];
         for invariant in &common.raw_reference {
-            if invariant.reference_coordinate.is_none() || !self.confident_correspondence(invariant)
+            if invariant.reference_coordinate.is_none()
+                || confidence.acceptance(invariant).is_none()
             {
                 continue;
             }
@@ -323,6 +331,7 @@ impl FragmentRecord {
         common: &AllBestInvariant,
         role: ReadRole,
         source: Option<ChemistryComparison>,
+        confidence: Option<&super::CorrespondenceConfidence<'_>>,
     ) -> Result<MoleculeEndpoint, KeyUnavailableReason> {
         use KeyUnavailableReason::{EndpointUnresolved, SourceUnresolved};
         // Physical Template slots retain masked raw observations. Only an
@@ -333,7 +342,7 @@ impl FragmentRecord {
             .iter()
             .find(|raw| raw.raw == target)
             .ok_or(EndpointUnresolved)?;
-        if self.equal_best_distinct_identity && !self.confident_correspondence(raw) {
+        if confidence.is_some_and(|confidence| confidence.acceptance(raw).is_none()) {
             return Err(EndpointUnresolved);
         }
         let orientation = raw.orientation.ok_or(EndpointUnresolved)?;
@@ -820,6 +829,56 @@ mod tests {
             original.encode_for_grouping().0,
             swapped.encode_for_grouping().0
         );
+    }
+
+    #[test]
+    fn cached_confidence_keeps_source_membership_and_the_shared_range_exception() {
+        use super::super::CorrespondenceAcceptance::{Mapq, SharedRange, TiedSingleSource};
+
+        let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
+        let segments = &mut record.representative.as_mut().unwrap().segments;
+        let columns = segments[0].columns.split_off(2);
+        segments[0].reference_range = 10..12;
+        segments.push(RepresentativeSegment {
+            reference_range: 20..22,
+            columns,
+            ..segments[0].clone()
+        });
+        let mut right = record.component_confidence[0].clone();
+        right.assignment.pieces.remove(0);
+        right.evidence.placement.aligned_atoms = 40;
+        right.evidence.placement.seed_supported_atoms = 40;
+        let left = &mut record.component_confidence[0];
+        left.assignment.pieces.truncate(1);
+        left.assignment.pieces[0].shared_reference_range = Some(10..11);
+        left.evidence.placement = MapqEvidence {
+            aligned_atoms: 40,
+            seed_supported_atoms: 40,
+            ..MapqEvidence::new(1_i64 << 32, Some(0))
+        };
+        record.component_confidence.push(right);
+
+        for (tied, expected) in [
+            (false, [Some(SharedRange), None, Some(Mapq), Some(Mapq)]),
+            (
+                true,
+                [None, None, Some(TiedSingleSource), Some(TiedSingleSource)],
+            ),
+        ] {
+            record.equal_best_distinct_identity = tied;
+            let confidence = record.correspondence_confidence();
+            let raw = &record.all_best.as_ref().unwrap().raw_reference;
+            assert_eq!(
+                std::array::from_fn(|i| confidence.acceptance(&raw[i])),
+                expected,
+            );
+            // The coordinate alone does not link the observation to a source.
+            let wrong_mate = RawReferenceInvariant {
+                raw: raw[0].raw,
+                ..raw[2].clone()
+            };
+            assert_eq!(confidence.acceptance(&wrong_mate), None);
+        }
     }
 
     #[test]

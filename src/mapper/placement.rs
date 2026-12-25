@@ -515,13 +515,6 @@ impl<'a> Mapper<'a> {
         }
         let mut output_scratch =
             MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes);
-        let largest_junction = selected
-            .components
-            .windows(2)
-            .filter(|pair| relation.observed_junction(pair[0].end, pair[1].first))
-            .map(|pair| pair[1].first - pair[0].end)
-            .max()
-            .unwrap_or(0);
         output_scratch.ensure(
             atoms * (std::mem::size_of::<EvidenceAtom>() + std::mem::size_of::<(usize, i64)>())
                 + (components
@@ -531,8 +524,7 @@ impl<'a> Mapper<'a> {
                         .max()
                         .unwrap_or(0))
                     * std::mem::size_of::<std::ops::Range<usize>>()
-                + sources * std::mem::size_of::<bool>()
-                + JunctionBackground::workspace_bytes(self.floor, largest_junction),
+                + sources * std::mem::size_of::<bool>(),
         )?;
         let mut segments = Vec::with_capacity(sources);
         let mut cursor = 0;
@@ -540,13 +532,7 @@ impl<'a> Mapper<'a> {
         for group in &groups {
             let mut pieces = Vec::with_capacity(3 * group.len() + 2);
             for component in &selected.components[group.clone()] {
-                self.insertions(
-                    &relation,
-                    cursor,
-                    component.first,
-                    component.comparison,
-                    &mut pieces,
-                );
+                self.insertions(&relation, cursor, component.first, &mut pieces);
                 pieces.push(PiecePlacement {
                     span: Some(component.span),
                     score: component.score,
@@ -565,7 +551,6 @@ impl<'a> Mapper<'a> {
             &relation,
             cursor,
             relation.length,
-            selected.components.last().unwrap().comparison,
             &mut segments.last_mut().expect("nonempty placement").pieces,
         );
         features.seed_supported_atoms = (0..relation.length)
@@ -622,22 +607,17 @@ impl<'a> Mapper<'a> {
         relation: &Relation,
         first: usize,
         end: usize,
-        comparison: ComparisonPolicy,
         pieces: &mut Vec<PiecePlacement>,
     ) {
         let cut = relation.boundary.filter(|&b| first < b && b < end);
-        let observed_join = relation.observed_junction(first, end);
         let mut start = first;
         for stop in cut.into_iter().chain([end]) {
             if start < stop {
                 pieces.push(PiecePlacement {
                     span: None,
-                    score: if observed_join {
-                        JunctionBackground::new(self, relation, start..stop, comparison)
-                            .gain(start, stop)
-                    } else {
-                        -self.policy.clip_cost(stop - start)
-                    },
+                    // Its contribution was scored when the placement was
+                    // selected; there is no aligned span to reconstruct.
+                    score: 0,
                     assigned_atoms: (start..stop)
                         .map(|q| self.profiles.atom(relation, q))
                         .collect(),

@@ -46,7 +46,6 @@ pub(super) struct DetailedPiece {
     pub score: i64,
     pub columns: Vec<FinalizedColumn>,
     pub common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
-    pub endpoint_boundaries: [Option<u64>; 2],
     pub chemistry: Option<ComparisonPolicy>,
 }
 
@@ -91,13 +90,6 @@ impl<T: Copy + Eq> CommonValue<T> {
             Self::Unset => *self = Self::Single(value),
             Self::Single(current) if current != value => *self = Self::Conflict,
             Self::Single(_) | Self::Conflict => {}
-        }
-    }
-
-    fn single(self) -> Option<T> {
-        match self {
-            Self::Single(value) => Some(value),
-            Self::Unset | Self::Conflict => None,
         }
     }
 }
@@ -286,7 +278,6 @@ struct ExactDetail {
     score: i64,
     columns: Vec<FinalizedColumn>,
     common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
-    endpoint_boundaries: [Option<u64>; 2],
 }
 
 pub(super) fn raw_key(raw: RawObservationId) -> RawObservationKey {
@@ -426,7 +417,7 @@ pub(crate) fn finalize_fragment(
         r2.as_ref()
             .and_then(|read| read.first_molecule_observation(ReadRole::R2, &annotations)),
     ];
-    let detailed = detail_placement(evidence, &first, reference, policy, scratch, targets)?;
+    let detailed = detail_placement(evidence, &first, reference, policy, scratch)?;
     let (mut all_best, memory) = common::collect(evidence, &detailed, scratch.memory.as_ref())?;
     common::mask_ambiguous_junctions(
         evidence,
@@ -458,22 +449,22 @@ pub(crate) fn finalize_fragment(
     common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
         .map_err(|error| MapperError::Invalid(error.to_string()))?;
 
-    // Masks can clear a selected observation. Do not take a new endpoint
-    // farther into the read even when a surviving base has a coordinate.
-    for (boundary, target) in all_best.endpoint_boundaries.iter_mut().zip(targets) {
-        if boundary.is_some()
-            && target
-                .and_then(|raw| {
-                    all_best
-                        .raw_reference
-                        .binary_search_by_key(&raw, |r| r.raw)
-                        .ok()
-                })
-                .is_none_or(|i| all_best.raw_reference[i].contig_id.is_none())
-        {
-            *boundary = None;
-        }
-    }
+    // The record shell keeps a raw prefix and annotates only the suffix,
+    // so each present target is raw offset zero, even at a primer. In a
+    // separated pair or an overlap, R1's target is the first physical atom
+    // and R2's is the last. If a contiguous aligned piece contains either
+    // atom, it is a fixed match at the piece edge (reversed on the other
+    // strand). Use that coordinate only if it survived the masks.
+    all_best.endpoint_boundaries = targets.map(|target| {
+        let target = target?;
+        debug_assert_eq!(target.raw_offset, 0);
+        let i = all_best
+            .raw_reference
+            .binary_search_by_key(&target, |raw| raw.raw)
+            .ok()?;
+        let raw = &all_best.raw_reference[i];
+        Some(raw.reference_coordinate? + u64::from(raw.orientation?.reverses(target.role)))
+    });
 
     let (representative, total_aligned_atoms) =
         build_representative(detailed, &mut component_confidence);
@@ -568,12 +559,14 @@ fn detail_placement(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     scratch: &mut FinalizerScratch,
-    targets: [Option<RawObservationKey>; 2],
 ) -> Result<DetailedPlacement, MapperError> {
     let mut segments = Vec::with_capacity(placement.segments.len());
     let mut query_only_insertions = Vec::new();
+    let mut transitions = Vec::with_capacity(placement.segments.len().saturating_sub(1));
+    let mut previous_mate = None;
     for segment in &placement.segments {
-        if segment.pieces.iter().all(|p| p.span.is_none()) {
+        let mut placed = segment.pieces.iter().filter(|piece| piece.span.is_some());
+        let Some(first) = placed.next() else {
             query_only_insertions.extend(
                 segment
                     .pieces
@@ -581,7 +574,32 @@ fn detail_placement(
                     .flat_map(|p| p.assigned_atoms.iter().copied()),
             );
             continue;
+        };
+        // Unassigned runs can contain clipped bases from the other mate.
+        // Use only the first and last placed observations for the join.
+        let current_mate = first.assigned_atoms[0].first.mate();
+        if let Some(left) = previous_mate {
+            transitions.push(
+                if placement.relation == FragmentRelation::Separated
+                    && left == ReadRole::R1
+                    && current_mate == ReadRole::R2
+                {
+                    SegmentTransitionKind::UnobservedTransition
+                } else {
+                    SegmentTransitionKind::ObservedSplit
+                },
+            );
         }
+        previous_mate = Some(
+            placed
+                .next_back()
+                .unwrap_or(first)
+                .assigned_atoms
+                .last()
+                .unwrap()
+                .first
+                .mate(),
+        );
         let mut pieces = Vec::with_capacity(segment.pieces.len());
         for piece in &segment.pieces {
             let detail = detail_piece(
@@ -591,14 +609,12 @@ fn detail_placement(
                 segment.comparison,
                 policy,
                 scratch,
-                targets,
             )?;
             pieces.push(DetailedPiece {
                 span: piece.span,
                 score: detail.score,
                 columns: detail.columns,
                 common_correspondence: detail.common_correspondence,
-                endpoint_boundaries: detail.endpoint_boundaries,
                 chemistry: piece.span.map(|_| segment.comparison),
             });
         }
@@ -609,12 +625,14 @@ fn detail_placement(
         let detailed_score: i64 = segments
             .iter()
             .flat_map(|pieces| pieces.iter())
+            .filter(|piece| piece.span.is_some())
             .map(|piece| piece.score)
             .sum();
         let expected_score: i64 = placement
             .segments
             .iter()
             .flat_map(|segment| segment.pieces.iter())
+            .filter(|piece| piece.span.is_some())
             .map(|piece| piece.score)
             .sum();
         debug_assert_eq!(
@@ -622,43 +640,6 @@ fn detail_placement(
             "selected fragment alignment score differs from exact CIGAR reconstruction"
         );
     }
-    let transitions = placement
-        .segments
-        .iter()
-        .filter(|s| s.pieces.iter().any(|p| p.span.is_some()))
-        .collect::<Vec<_>>()
-        .windows(2)
-        .map(|pair| {
-            // A leading unassigned run can contain the clipped tail
-            // of the other mate. Only placed bases establish the join.
-            let left = pair[0]
-                .pieces
-                .iter()
-                .rfind(|p| p.span.is_some())
-                .unwrap()
-                .assigned_atoms
-                .last()
-                .unwrap()
-                .first
-                .mate();
-            let right = pair[1]
-                .pieces
-                .iter()
-                .find(|p| p.span.is_some())
-                .unwrap()
-                .assigned_atoms[0]
-                .first
-                .mate();
-            if placement.relation == FragmentRelation::Separated
-                && left == ReadRole::R1
-                && right == ReadRole::R2
-            {
-                SegmentTransitionKind::UnobservedTransition
-            } else {
-                SegmentTransitionKind::ObservedSplit
-            }
-        })
-        .collect();
     Ok(DetailedPlacement {
         score: placement.score,
         relation: placement.relation,
@@ -675,7 +656,6 @@ fn detail_piece(
     comparison: ComparisonPolicy,
     policy: WholeFragmentScorePolicy,
     scratch: &mut FinalizerScratch,
-    targets: [Option<RawObservationKey>; 2],
 ) -> Result<ExactDetail, MapperError> {
     let Some(span) = piece.span else {
         let atoms = &piece.assigned_atoms;
@@ -690,7 +670,6 @@ fn detail_piece(
                 })
                 .collect(),
             common_correspondence: atoms.iter().map(|&atom| (atom, None)).collect(),
-            endpoint_boundaries: [None; 2],
         });
     };
     let reference_len = span.end - span.start;
@@ -703,25 +682,8 @@ fn detail_piece(
         gap_open_cost: policy.gap_open_cost,
         gap_extend_cost: policy.gap_extend_cost,
     };
-    let end_columns = targets.map(|target| {
-        let target = target?;
-        let index = scratch
-            .atoms
-            .iter()
-            .position(|atom| atom.atom.observations().any(|raw| raw_key(raw) == target))?;
-        // R2 runs in the opposite physical direction; edges are in reference order.
-        let after =
-            (target.role == ReadRole::R2) == (span.orientation == GenomicOrientation::Forward);
-        Some((index, u64::from(after)))
-    });
-    detail_exact_span(
-        scratch,
-        span.start,
-        alignment_policy,
-        piece.score,
-        end_columns,
-    )
-    .map_err(|error: io::Error| MapperError::Invalid(error.to_string()))
+    detail_exact_span(scratch, span.start, alignment_policy, piece.score)
+        .map_err(|error: io::Error| MapperError::Invalid(error.to_string()))
 }
 
 /// The reference coordinate of each atom on the representative path, or `None`

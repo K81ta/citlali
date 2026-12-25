@@ -211,6 +211,89 @@ fn matched_piece_score(
 }
 
 #[test]
+fn gapped_overlap_keeps_both_shared_outer_atoms_even_at_a_primer() {
+    for (r1, r2, orientation, expected) in [
+        (
+            b"ACG",
+            b"CGT",
+            GenomicOrientation::Forward,
+            [Some(0), Some(4)],
+        ),
+        (
+            b"CGT",
+            b"ACG",
+            GenomicOrientation::Reverse,
+            [Some(4), Some(0)],
+        ),
+    ] {
+        let (_temp, reference, batch) = fixture(b"ACCG", r1, Some(r2));
+        let raw = batch.fragment(0).unwrap();
+        let interpreted = FragmentInterpreter::new([MateAdapter::None; 2])
+            .with_primer_lengths([1, 0])
+            .interpret(raw)
+            .unwrap();
+        let evidence = FragmentEvidenceView::new(raw, &interpreted);
+        let resolved = evidence.resolved_interpretation(3);
+        let resolved = FragmentEvidenceView::new(raw, &resolved);
+        let atoms: Box<_> = (0..3)
+            .map(|q| {
+                let [Some(a), Some(b)] = crate::fragment::observation_offsets(q, 3, [3; 2]) else {
+                    panic!("both mates cover the whole template")
+                };
+                EvidenceAtom::pair(
+                    RawObservationId::new(ReadRole::R1, a),
+                    RawObservationId::new(ReadRole::R2, b),
+                )
+            })
+            .collect();
+        let comparison = ComparisonPolicy::Dna;
+        let score = matched_piece_score(resolved, &atoms, b"ACG", 1, comparison, orientation);
+        let result = complete_result(Placement {
+            score,
+            physical_overlap_length: Some(3),
+            relation: FragmentRelation::Overlap {
+                r2_start_r1_index: 0,
+            },
+            segments: vec![SegmentPlacement {
+                comparison,
+                pieces: vec![PiecePlacement {
+                    span: Some(CanonicalSpan {
+                        contig: reference.contigs()[0].internal_id,
+                        start: 0,
+                        end: 4,
+                        orientation,
+                    }),
+                    score,
+                    assigned_atoms: atoms,
+                }],
+            }],
+        });
+        let record = finalize_fragment(
+            evidence,
+            result,
+            &reference,
+            policy(),
+            &mut FinalizerScratch::new(),
+        )
+        .unwrap()
+        .0
+        .into_record();
+        let common = record.all_best.unwrap();
+        assert_eq!(common.endpoint_boundaries, expected);
+        let raw = &common.raw_reference[0];
+        assert!(raw.primer);
+        assert_eq!(raw.raw.raw_offset, 0);
+        assert_eq!(
+            raw.same_physical,
+            SamePhysicalInvariant::Paired(RawObservationKey {
+                role: ReadRole::R2,
+                raw_offset: 2,
+            })
+        );
+        assert!(common.raw_reference[1].reference_coordinate.is_none());
+    }
+}
+#[test]
 fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unresolved() {
     let (_temp, reference, batch) = fixture(b"ACCG", b"ACG", None);
     let interpretation = interpretation(&batch);
@@ -874,7 +957,6 @@ fn representative_retains_match_insertion_and_deletion_geometry() {
                 },
             ],
             common_correspondence: vec![(first, Some(10)), (inserted_a, None), (inserted_b, None)],
-            endpoint_boundaries: [Some(10), None],
             chemistry: Some(ComparisonPolicy::Dna),
         }]],
         transitions: Vec::new(),
