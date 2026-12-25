@@ -31,12 +31,13 @@ pub(super) fn mask_unanchored_tails(
             .flat_map(|segment| segment.iter())
             .filter_map(|piece| piece.span.map(|span| (piece, span)))
     };
-    if mapped_pieces().all(|(piece, _)| piece.columns.iter().all(|c| compatible(c.event))) {
+    if mapped_pieces().all(|(piece, _)| piece.scored_columns().iter().all(|c| compatible(c.event)))
+    {
         return Ok(());
     }
     let mut last_mapped = [None; 2];
     for (piece, _) in mapped_pieces() {
-        for column in &piece.columns {
+        for column in piece.scored_columns() {
             if let (Some(atom), Some(_)) = (column.atom, column.reference_coordinate) {
                 for raw in atom.observations() {
                     let end = &mut last_mapped[raw.mate().index()];
@@ -52,7 +53,7 @@ pub(super) fn mask_unanchored_tails(
         })
     });
     for (piece, span) in mapped_pieces() {
-        let columns = &piece.columns;
+        let columns = piece.scored_columns();
         if columns.iter().all(|column| compatible(column.event)) {
             continue;
         }

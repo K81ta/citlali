@@ -60,6 +60,15 @@ The selected places are first compared by an estimated score. Those that are at 
 
 Exact words require definite bases. In alignment scoring, an IUPAC read symbol such as `R` supplies evidence for its allowed bases (`A` or `G`), not for one base chosen from that set. `N` supplies no evidence. An ambiguous reference base supplies no genomic score.
 
+### Position of an insertion
+
+In a homopolymer or a repeat, an insertion fits several positions almost equally well, and small quality differences between the bases would decide between them. After the best alignment is found, CITLALI slides each insertion along the matches next to it. It can touch a deletion but not cross it, and it does not join another insertion. A position is plausible if its likelihood is less than 19 times lower than that of the best alignment, with all other gaps in place.
+
+- The BAM shows the leftmost plausible position on the reference, on either strand.
+- Read bases between the outermost plausible positions have no certain coordinate and give no [methylation evidence](methylation.md#bases-without-a-certain-coordinate).
+
+The first and the last match of each placed piece never move, so its ends stay the same. Where overlapping mates form one piece, an insertion can still slide past the inner end of a mate, which changes the position or the soft clip of that mate. The score and MAPQ remain those of the best alignment.
+
 ## Split fragments
 
 CITLALI compares contiguous and split placements. The score includes insertions, deletions, unassigned bases and a cost for each additional genomic source.

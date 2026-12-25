@@ -145,7 +145,7 @@ impl Mapper<'_> {
     }
 
     /// The reference coordinate of each atom of a component on its
-    /// representative optimal path, or `None` for an inserted atom.
+    /// displayed path, or `None` for an inserted atom.
     fn aligned_coordinates(
         &self,
         relation: &Relation,
@@ -346,6 +346,7 @@ mod tests {
     use super::*;
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
+    use crate::mapper::finalizer::left_align_exhaustively;
     use GenomicOrientation::{Forward, Reverse};
     use MethConversion::{C2T, G2A};
 
@@ -555,8 +556,8 @@ mod tests {
     #[test]
     fn coordinates_and_changed_scores_match_all_enumerated_paths() {
         let mut state = 71;
-        let [mut inserted, mut deleted, mut compensated, mut mixed, mut lost, mut gained] =
-            [0_usize; 6];
+        let [mut inserted, mut deleted, mut compensated, mut mixed, mut lost, mut gained, mut shifted] =
+            [0_usize; 7];
         let contig: Vec<u8> = (0..60)
             .map(|_| b"ACGT"[random(&mut state, 4)])
             .chain(*b"ACGNCGTACG")
@@ -624,7 +625,9 @@ mod tests {
                 let actual = mapper
                     .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
                     .unwrap();
-                assert_eq!(actual, coordinates, "{round}");
+                let displayed = left_aligned(mapper, &relation, &component, &coordinates);
+                shifted += usize::from(displayed != coordinates);
+                assert_eq!(actual, displayed, "{round}");
                 assert_eq!(
                     mapper
                         .rescore_component(&relation, &component, &swapped, fragment_conversion)
@@ -652,21 +655,147 @@ mod tests {
                 lost += usize::from(expected < score);
             });
         }
-        for seen in [inserted, deleted, compensated, mixed, lost, gained] {
-            assert!(
-                seen >= 5,
-                "{:?}",
-                [inserted, deleted, compensated, mixed, lost, gained]
-            );
-        }
+        let seen = [inserted, deleted, compensated, mixed, lost, gained, shifted];
+        assert!(seen.iter().all(|&n| n >= 5), "{seen:?}");
         assert_eq!(budget.snapshot().current_bytes, 0);
     }
 
+    /// The displayed path for the optimal one of a component. Both give the
+    /// coordinates in fragment order.
+    fn left_aligned(
+        mapper: &Mapper<'_>,
+        relation: &Relation,
+        c: &Component,
+        optimal: &[Option<u64>],
+    ) -> Vec<Option<u64>> {
+        let along_reference = |path: &[Option<u64>]| {
+            let mut path = path.to_vec();
+            if c.span.orientation == Reverse {
+                path.reverse();
+            }
+            path
+        };
+        let classes = mapper.reference_classes(c.span).unwrap();
+        let rows: Vec<_> = atoms_along_reference(c)
+            .map(|q| {
+                let read = mapper.profiles.likelihood(relation, q, c.span.orientation);
+                mapper.row(read, c.comparison)
+            })
+            .collect();
+        let score = |path: &[Option<u64>]| {
+            rows.iter()
+                .zip(path)
+                .filter_map(|(row, p)| {
+                    Some(row[usize::from(classes[((*p)? - c.span.start) as usize])])
+                })
+                .sum()
+        };
+        let (displayed, _) = left_align_exhaustively(&along_reference(optimal), score);
+        along_reference(&displayed)
+    }
+
+    /// The coordinate of each atom of one component, in fragment order, as the
+    /// finalizer displays it.
+    fn finalized_coordinates(
+        mapper: &mut Mapper<'_>,
+        relation: &Relation,
+        component: Component,
+    ) -> Vec<Option<u64>> {
+        use crate::mapper::finalizer::{finalize_fragment, raw_atom};
+        let found = Witnesses {
+            ranked: vec![Ranked {
+                score: component.score,
+                relation: relation.identity,
+                components: vec![component],
+            }],
+            overflow: Overflow::default(),
+            search_limited: false,
+            unsolved: Unsolved::default(),
+            _memory: mapper.scratch_account(),
+        };
+        let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
+        let (captured, _) = finalize_fragment(
+            mapper.profiles.evidence,
+            result,
+            mapper.reference,
+            mapper.policy,
+            &mut FinalizerScratch::new(),
+        )
+        .unwrap();
+        let representative = captured.into_record().representative.unwrap();
+        let mut finalized: Vec<_> = representative.segments[0]
+            .columns
+            .iter()
+            .filter_map(|&(atom, coordinate)| Some((atom?, coordinate)))
+            .collect();
+        if component.span.orientation == Reverse {
+            finalized.reverse();
+        }
+        let atoms: Vec<_> = (component.first..component.end)
+            .map(|q| raw_atom(mapper.profiles.atom(relation, q)))
+            .collect();
+        let (shown, coordinates): (Vec<_>, Vec<_>) = finalized.into_iter().unzip();
+        assert_eq!(shown, atoms);
+        coordinates
+    }
+
     /// CpGs are looked up on the path of `aligned_coordinates` and withheld on
-    /// the path of the finalizer, so both must break ties alike.
+    /// the path of the finalizer, so both must move an insertion alike.
+    #[test]
+    fn an_insertion_is_left_aligned_like_the_finalizer_on_both_strands() {
+        let reference = open_reference(&[b"TACGCGCGAT"]);
+        for comparison in [C2T, G2A].map(ComparisonPolicy::Meth) {
+            for orientation in [Forward, Reverse] {
+                // One CG too many. Its two poorest bases are the cheapest to
+                // insert, but the evidence for that place is negligible.
+                let mut read = b"TACGCGCGCGAT".to_vec();
+                let mut quality = b"??????::????".to_vec();
+                if orientation == Reverse {
+                    read = b"ATCGCGCGCGTA".to_vec();
+                    quality.reverse();
+                }
+                let reads = [(read, quality)];
+                with_mapper(&reference, &reads, CHEAP_GAPS, &budget(), |mapper| {
+                    let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+                    let mut component = Component {
+                        first: 0,
+                        end: 12,
+                        span: CanonicalSpan {
+                            contig: 0,
+                            start: 0,
+                            end: 10,
+                            orientation,
+                        },
+                        comparison,
+                        score: 0,
+                    };
+                    let (score, _, optimal) = Paths::best(mapper, &relation, component);
+                    component.score = score;
+                    let coordinates = mapper
+                        .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                        .unwrap();
+                    let mut expected: Vec<_> = [Some(0), Some(1), None, None]
+                        .into_iter()
+                        .chain((2..10).map(Some))
+                        .collect();
+                    if orientation == Reverse {
+                        expected.reverse();
+                    }
+                    assert_ne!(optimal, expected);
+                    assert_eq!(coordinates, expected, "{comparison:?} {orientation:?}");
+                    assert_eq!(
+                        finalized_coordinates(mapper, &relation, component),
+                        expected,
+                        "{comparison:?} {orientation:?}"
+                    );
+                });
+            }
+        }
+    }
+
+    /// Both must also break ties alike.
     #[test]
     fn reverse_strand_tied_deletion_matches_finalizer_representative_path() {
-        use crate::mapper::finalizer::{finalize_fragment, raw_atom};
         // The molecule lacks one of the two equal bases. Only one of them
         // belongs to the CpG.
         for (contig, comparison, cpg) in [
@@ -712,41 +841,8 @@ mod tests {
                         .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
                         .unwrap();
                     assert_eq!(coordinates, expected, "{comparison:?} {orientation:?}");
-                    let actual: Vec<_> = (0..6)
-                        .map(|q| raw_atom(mapper.profiles.atom(&relation, q)))
-                        .zip(coordinates)
-                        .collect();
-
-                    let found = Witnesses {
-                        ranked: vec![Ranked {
-                            score,
-                            relation: RelationKey::SingleEnd,
-                            components: vec![component],
-                        }],
-                        overflow: Overflow::default(),
-                        search_limited: false,
-                        unsolved: Unsolved::default(),
-                        _memory: mapper.scratch_account(),
-                    };
-                    let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
-                    let (captured, _) = finalize_fragment(
-                        mapper.profiles.evidence,
-                        result,
-                        &reference,
-                        CHEAP_GAPS,
-                        &mut FinalizerScratch::new(),
-                    )
-                    .unwrap();
-                    let representative = captured.into_record().representative.unwrap();
-                    let mut finalized: Vec<_> = representative.segments[0]
-                        .columns
-                        .iter()
-                        .filter_map(|&(atom, coordinate)| Some((atom?, coordinate)))
-                        .collect();
-                    if orientation == Reverse {
-                        finalized.reverse();
-                    }
-                    assert_eq!(actual, finalized, "{comparison:?} {orientation:?}");
+                    let finalized = finalized_coordinates(mapper, &relation, component);
+                    assert_eq!(coordinates, finalized, "{comparison:?} {orientation:?}");
                 });
             }
         }

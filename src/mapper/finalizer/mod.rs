@@ -31,6 +31,8 @@ mod common;
 mod detail;
 mod terminal;
 
+#[cfg(test)]
+pub(super) use detail::left_align_exhaustively;
 use detail::{detail_exact_span, representative_exact_span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +46,20 @@ pub(super) struct FinalizedColumn {
 pub(super) struct DetailedPiece {
     pub span: Option<CanonicalSpan>,
     pub score: i64,
+    /// The displayed alignment, with its insertions left-aligned.
     pub columns: Vec<FinalizedColumn>,
+    /// The optimal alignment, where it differs from the displayed one.
+    pub optimal_columns: Option<Vec<FinalizedColumn>>,
     pub common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
     pub chemistry: Option<ComparisonPolicy>,
+}
+
+impl DetailedPiece {
+    /// The columns to score. The displayed ones can score up to `MARGIN` less
+    /// for each insertion.
+    fn scored_columns(&self) -> &[FinalizedColumn] {
+        self.optimal_columns.as_ref().unwrap_or(&self.columns)
+    }
 }
 
 #[derive(Debug)]
@@ -277,6 +290,7 @@ impl<'a> FinalizerScratch<'a> {
 struct ExactDetail {
     score: i64,
     columns: Vec<FinalizedColumn>,
+    optimal_columns: Option<Vec<FinalizedColumn>>,
     common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
 }
 
@@ -614,6 +628,7 @@ fn detail_placement(
                 span: piece.span,
                 score: detail.score,
                 columns: detail.columns,
+                optimal_columns: detail.optimal_columns,
                 common_correspondence: detail.common_correspondence,
                 chemistry: piece.span.map(|_| segment.comparison),
             });
@@ -669,6 +684,7 @@ fn detail_piece(
                     event: BaseEvent::Insertion,
                 })
                 .collect(),
+            optimal_columns: None,
             common_correspondence: atoms.iter().map(|&atom| (atom, None)).collect(),
         });
     };

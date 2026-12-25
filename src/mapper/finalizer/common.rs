@@ -79,7 +79,7 @@ pub(super) fn collect(
 }
 
 /// Require 19:1 local likelihood support for a base or extension.
-const MARGIN: i64 = 12_646_269_121;
+pub(super) const MARGIN: i64 = 12_646_269_121;
 
 /// Under exchangeable non-CpG retention, this is the probability of at
 /// least the observed leading run given the arm's total retention. Round up
@@ -325,49 +325,144 @@ pub(super) fn mask_uncertain_extensions(
     observations: &mut Vec<RawBaseObservation>,
     common: &mut AllBestInvariant,
 ) -> crate::reference::Result<()> {
-    let pieces = || placement.segments.iter().flat_map(|s| s.iter());
-    for (a, b) in pieces().zip(pieces().skip(1)) {
+    let pieces: Vec<_> = placement.segments.iter().flatten().collect();
+    for (i, pair) in pieces.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
         let (aligned, span, unplaced, tail) = match (a.span, b.span) {
             (Some(span), None) => (a, span, b, true),
             (None, Some(span)) => (b, span, a, false),
             _ => continue,
         };
-        let columns = &aligned.columns;
+        let mate = |piece: &DetailedPiece| piece.common_correspondence[0].0.first.mate();
+        // Only a run at the end of the fragment or of a separated mate pays
+        // for its clip. One between two sources is part of their junction.
+        // An unplaced run never holds bases of both separated mates.
+        let beyond = if tail {
+            pieces.get(i + 2)
+        } else {
+            i.checked_sub(1).map(|i| &pieces[i])
+        };
+        let clip_cost = if beyond.is_none_or(|beyond| {
+            placement.relation == FragmentRelation::Separated && mate(beyond) != mate(unplaced)
+        }) {
+            policy.clip_cost(unplaced.common_correspondence.len())
+        } else {
+            0
+        };
+        let columns = aligned.scored_columns();
         let reverse = tail == (span.orientation == GenomicOrientation::Forward);
         let comparison = aligned.chemistry.unwrap();
-        let mut margin = 0;
-        let mut uncertain = 0;
-        let edge = |i| &columns[if reverse { columns.len() - 1 - i } else { i }];
-        // A mismatch farther in can make the whole extension dispensable
-        // even after several matching bases at its tip. Compare every
-        // ungapped contraction that leaves a nonempty aligned piece.
-        for index in 0..columns.len().saturating_sub(1) {
-            let col = edge(index);
-            let (Some(atom), Some(coordinate)) = (col.atom, col.reference_coordinate) else {
-                break;
-            };
-            if placement.relation == FragmentRelation::Separated
-                && unplaced.common_correspondence[0].0.first.mate() != atom.first.mate()
-            {
-                break;
-            }
+        let contig_length = reference.contigs()[span.contig as usize].base_length;
+        let mut score = |atom, coordinate| {
             let likelihoods = atom_likelihoods(evidence, atom, span.orientation, observations);
             let likelihoods = genomic_likelihoods(likelihoods, comparison);
             let base =
                 prepare_reference_base(reference.base_by_internal_id(span.contig, coordinate)?);
-            margin += base.score(likelihoods, comparison, policy.substitution_cost);
+            Ok::<_, crate::reference::ReferenceError>(base.score(
+                likelihoods,
+                comparison,
+                policy.substitution_cost,
+            ))
+        };
+        let mut margin = 0;
+        // By the distance from the edge.
+        let mut uncertain = vec![false; columns.len()];
+        let edge = |i| &columns[if reverse { columns.len() - 1 - i } else { i }];
+        // Unplaced atoms from the one next to the piece.
+        let clipped = &unplaced.common_correspondence;
+        let clipped =
+            (0..clipped.len()).map(|i| clipped[if tail { i } else { clipped.len() - 1 - i }].0);
+        // A mismatch farther in can make the whole extension dispensable
+        // even after several matching bases at its tip, and so can a gap.
+        // Compare every contraction that leaves a piece with a match at its
+        // end. The last column is always a match, so it stays.
+        let mut dispensable = 0;
+        for index in 0..columns.len().saturating_sub(1) {
+            let col = edge(index);
+            // A deletion lies between two bases, so the next base shows
+            // whether the other mate begins.
+            if placement.relation == FragmentRelation::Separated
+                && (col.atom).is_some_and(|atom| mate(unplaced) != atom.first.mate())
+            {
+                break;
+            }
+            let gap = if let (Some(atom), Some(coordinate)) = (col.atom, col.reference_coordinate) {
+                margin += score(atom, coordinate)?;
+                false
+            } else {
+                margin -= if index > 0 && edge(index - 1).event == col.event {
+                    policy.gap_extend_cost
+                } else {
+                    policy.gap_open_cost
+                } as i64;
+                true
+            };
+            let inner = edge(index + 1);
+            let (Some(inner_atom), Some(inner_coordinate)) =
+                (inner.atom, inner.reference_coordinate)
+            else {
+                continue;
+            };
             if margin < MARGIN {
-                uncertain = index + 1;
+                dispensable = index + 1;
+                continue;
+            }
+            if !gap {
+                continue;
+            }
+            // Instead of ending at the gap, the inner match can continue on
+            // its diagonal without the gap. In a repeat this keeps the score
+            // of the repeat, whichever end of it holds the gap. It can go on
+            // into the unplaced run, and saves the clip if it takes all of it.
+            // If such an alignment is plausible, the atoms that it clips are
+            // uncertain, and so are those that it aligns to another base.
+            let mut outside = (0..=index)
+                .rev()
+                .filter_map(|i| edge(i).atom.map(|atom| (Some(i), atom)))
+                .chain(clipped.clone().map(|atom| (None, atom)));
+            let mut coordinate = inner_coordinate;
+            let mut advantage = margin;
+            let mut changed = Vec::new();
+            let plausible = loop {
+                let Some((column, atom)) = outside.next() else {
+                    break advantage - clip_cost < MARGIN;
+                };
+                let next = if reverse {
+                    Some(coordinate + 1).filter(|&next| next < contig_length)
+                } else {
+                    coordinate.checked_sub(1)
+                };
+                let Some(next) = next else {
+                    break false;
+                };
+                if placement.relation == FragmentRelation::Separated
+                    && atom.first.mate() != inner_atom.first.mate()
+                {
+                    break false;
+                }
+                coordinate = next;
+                advantage -= score(atom, coordinate)?;
+                changed
+                    .extend(column.filter(|&i| edge(i).reference_coordinate != Some(coordinate)));
+                if advantage < MARGIN {
+                    break true;
+                }
+            };
+            if plausible {
+                let cut_off = outside.filter_map(|(column, _)| column);
+                for i in changed.into_iter().chain(cut_off) {
+                    uncertain[i] = true;
+                }
             }
         }
-        for i in 0..uncertain {
+        uncertain[..dispensable].fill(true);
+        for atom in (0..columns.len())
+            .filter(|&i| uncertain[i])
+            .filter_map(|i| edge(i).atom)
+        {
             #[cfg(feature = "diagnostics")]
-            crate::diagnostics::masked(
-                crate::diagnostics::Mask::UncertainExtension,
-                common,
-                edge(i).atom.unwrap(),
-            );
-            invalidate_atom(common, edge(i).atom.unwrap());
+            crate::diagnostics::masked(crate::diagnostics::Mask::UncertainExtension, common, atom);
+            invalidate_atom(common, atom);
         }
     }
     Ok(())

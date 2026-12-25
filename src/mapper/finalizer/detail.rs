@@ -1,5 +1,6 @@
 use std::io;
 
+use super::common::MARGIN;
 use super::*;
 use crate::runtime::temp_arena::TempArray;
 
@@ -89,13 +90,14 @@ pub(super) fn detail_exact_span(
     Ok(ExactDetail {
         score,
         columns,
+        optimal_columns: None,
         common_correspondence,
     })
 }
 
-/// The representative path alone: its score, and the coordinate of each atom or
-/// `None` for an insertion. The facts common to all optimal paths need a second
-/// pass over the table, which this omits.
+/// The displayed path alone: the optimal score, and the coordinate of each atom
+/// or `None` for an insertion. The facts common to all optimal paths need a
+/// second pass over the table, which this omits.
 pub(super) fn representative_exact_span(
     scratch: &mut FinalizerScratch,
     canonical_start: u64,
@@ -125,18 +127,15 @@ pub(super) fn representative_exact_span(
         return Ok((selected_score, coordinates.collect()));
     }
     let (score, mut transitions) = banded_predecessors(scratch, policy, band, selected_score)?;
-    let mut coordinates = Vec::with_capacity(query_len);
-    walk_representative(
-        scratch,
-        &mut transitions,
-        State::Aligned,
-        |state, _, r| match state {
-            State::Aligned => coordinates.push(Some(canonical_start + (r - 1) as u64)),
-            State::Insertion => coordinates.push(None),
-            State::Deletion => {}
-        },
-    )?;
-    coordinates.reverse();
+    let mut coordinates = representative_path(scratch, &mut transitions, canonical_start)?;
+    left_align_insertions(
+        &scratch.atoms,
+        &scratch.reference,
+        canonical_start,
+        policy,
+        &mut coordinates,
+        |_| {},
+    );
     Ok((score, coordinates))
 }
 
@@ -281,14 +280,6 @@ fn replay_banded(
         .resize(query_len, CommonValue::Unset);
     scratch.reference_common.fill(CommonValue::Unset);
 
-    let traceback_columns = representative_traceback(
-        scratch,
-        &mut transitions,
-        canonical_start,
-        policy,
-        State::Aligned,
-    )?;
-
     // Reuse the rolling score rows as two rows of reachability flags. Starting
     // from every best terminal state, following the persisted optimal masks
     // visits exactly the global all-best subgraph.
@@ -349,6 +340,17 @@ fn replay_banded(
         scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
     }
 
+    let optimal = representative_path(scratch, &mut transitions, canonical_start)?;
+    let mut coordinates = optimal.clone();
+    left_align_insertions(
+        &scratch.atoms,
+        &scratch.reference,
+        canonical_start,
+        policy,
+        &mut coordinates,
+        |atoms| scratch.reference_common[atoms].fill(CommonValue::Conflict),
+    );
+
     let common_correspondence = scratch
         .atoms
         .iter()
@@ -361,57 +363,25 @@ fn replay_banded(
         .collect();
     Ok(ExactDetail {
         score: best_score,
-        columns: traceback_columns,
+        columns: path_columns(scratch, canonical_start, policy, &coordinates),
+        optimal_columns: (coordinates != optimal)
+            .then(|| path_columns(scratch, canonical_start, policy, &optimal)),
         common_correspondence,
     })
 }
 
-fn representative_traceback(
+/// The coordinate of each atom on the representative optimal path, or `None`
+/// for an insertion. Ties prefer a match, then an insertion, then a deletion,
+/// from the last operation to the first.
+fn representative_path(
     scratch: &FinalizerScratch,
     transitions: &mut PredecessorMatrix,
     canonical_start: u64,
-    policy: AlignmentPolicy,
-    state: State,
-) -> io::Result<Vec<FinalizedColumn>> {
-    let mut output = Vec::with_capacity(scratch.atoms.len() + scratch.reference.len());
-    walk_representative(scratch, transitions, state, |state, q, r| {
-        let coordinate = |r: usize| Some(canonical_start + (r - 1) as u64);
-        output.push(match state {
-            State::Aligned => {
-                let atom = scratch.atoms[q - 1];
-                FinalizedColumn {
-                    atom: Some(atom.atom),
-                    reference_coordinate: coordinate(r),
-                    event: emission_at(atom.likelihoods, scratch.reference[r - 1], policy).event,
-                }
-            }
-            State::Insertion => FinalizedColumn {
-                atom: Some(scratch.atoms[q - 1].atom),
-                reference_coordinate: None,
-                event: BaseEvent::Insertion,
-            },
-            State::Deletion => FinalizedColumn {
-                atom: None,
-                reference_coordinate: coordinate(r),
-                event: BaseEvent::Deletion,
-            },
-        });
-    })?;
-    output.reverse();
-    Ok(output)
-}
-
-/// Visit the operations of the representative path from the last to the first,
-/// each with the numbers of atoms and reference bases up to and including it.
-/// Ties prefer a match, then an insertion, then a deletion.
-fn walk_representative(
-    scratch: &FinalizerScratch,
-    transitions: &mut PredecessorMatrix,
-    mut state: State,
-    mut visit: impl FnMut(State, usize, usize),
-) -> io::Result<()> {
+) -> io::Result<Vec<Option<u64>>> {
     let mut query_index = scratch.atoms.len();
     let mut reference_offset = scratch.reference.len();
+    let mut coordinates = vec![None; query_index];
+    let mut state = State::Aligned;
     while query_index > 0 || reference_offset > 0 {
         let index = reference_offset - query_index.saturating_sub(transitions.max_insertions);
         let mask = transitions.read(query_index * transitions.stride + index)?;
@@ -419,12 +389,121 @@ fn walk_representative(
             .into_iter()
             .find(|parent| mask & transition_bit(state, *parent) != 0)
             .expect("reachable DP cell has an optimal predecessor");
-        visit(state, query_index, reference_offset);
+        if state == State::Aligned {
+            coordinates[query_index - 1] = Some(canonical_start + (reference_offset - 1) as u64);
+        }
         query_index -= usize::from(state != State::Deletion);
         reference_offset -= usize::from(state != State::Insertion);
         state = previous;
     }
-    Ok(())
+    Ok(coordinates)
+}
+
+/// Move each insertion to the lowest reference position that the evidence does
+/// not reject, and report the atoms whose assignment is uncertain.
+///
+/// An insertion slides over the matches next to it. It can touch a deletion but
+/// not cross it, and a match stays between two insertions. The gap cost stays
+/// the same, so only the emissions of the atoms it passes change. A
+/// position is plausible if it loses less than `MARGIN` against the optimal
+/// path, with all other gaps in place. `withhold` receives every atom between
+/// the outermost plausible positions, inserted ones included. The first and the
+/// last match never move. Atoms and coordinates ascend along the reference, so
+/// both strands of a molecule give the same alignment.
+fn left_align_insertions(
+    atoms: &[PreparedAtom],
+    reference: &[PreparedReferenceBase],
+    start: u64,
+    policy: AlignmentPolicy,
+    coordinates: &mut [Option<u64>],
+    mut withhold: impl FnMut(std::ops::Range<usize>),
+) {
+    let score = |atom: usize, coordinate: u64| {
+        let base = reference[(coordinate - start) as usize];
+        emission_at(atoms[atom].likelihoods, base, policy).score
+    };
+    // From the first insertion to the last. A shift to the left changes nothing
+    // from the end of the insertion on, so each one is judged on the optimal path.
+    let mut previous_end = 0;
+    while let Some(matches) = coordinates[previous_end..].iter().position(Option::is_none) {
+        let first = previous_end + matches;
+        let inserted = coordinates[first..].iter().take_while(|c| c.is_none());
+        let length = inserted.count();
+        let end = first + length;
+
+        let (mut left, mut gain) = (0, 0);
+        for step in 1..matches {
+            let passed = first - step;
+            let coordinate = coordinates[passed].expect("only matches are passed");
+            gain += score(passed + length, coordinate) - score(passed, coordinate);
+            if gain > -MARGIN {
+                left = step;
+            }
+            // The match before the passed one separates this insertion from
+            // any other. Stop at a deletion between the two.
+            if coordinates[passed - 1] != Some(coordinate - 1) {
+                break;
+            }
+        }
+        let (mut right, mut gain) = (0, 0);
+        for step in 1..coordinates.len() - end {
+            let passed = end + step - 1;
+            let coordinate = coordinates[passed].expect("only matches are passed");
+            let Some(next) = coordinates[passed + 1] else {
+                break;
+            };
+            gain += score(passed - length, coordinate) - score(passed, coordinate);
+            if gain > -MARGIN {
+                right = step;
+            }
+            if next != coordinate + 1 {
+                break;
+            }
+        }
+
+        if left + right > 0 {
+            withhold(first - left..end + right);
+        }
+        let shifted = first - left;
+        coordinates.copy_within(shifted..first, shifted + length);
+        coordinates[shifted..shifted + length].fill(None);
+        previous_end = end;
+    }
+}
+
+/// The columns of a path given by the coordinates of its atoms. A deletion next
+/// to an insertion comes first, as on the representative path.
+fn path_columns(
+    scratch: &FinalizerScratch,
+    canonical_start: u64,
+    policy: AlignmentPolicy,
+    coordinates: &[Option<u64>],
+) -> Vec<FinalizedColumn> {
+    let mut output = Vec::with_capacity(scratch.atoms.len() + scratch.reference.len());
+    let mut next = canonical_start;
+    for (i, (atom, &coordinate)) in scratch.atoms.iter().zip(coordinates).enumerate() {
+        if i == 0 || coordinates[i - 1].is_some() {
+            let matched = coordinates[i..].iter().find_map(|&c| c);
+            let matched = matched.expect("a placed piece ends with a match");
+            output.extend((next..matched).map(|deleted| FinalizedColumn {
+                atom: None,
+                reference_coordinate: Some(deleted),
+                event: BaseEvent::Deletion,
+            }));
+            next = matched;
+        }
+        let event = coordinate.map_or(BaseEvent::Insertion, |coordinate| {
+            next = coordinate + 1;
+            let base = scratch.reference[(coordinate - canonical_start) as usize];
+            emission_at(atom.likelihoods, base, policy).event
+        });
+        output.push(FinalizedColumn {
+            atom: Some(atom.atom),
+            reference_coordinate: coordinate,
+            event,
+        });
+    }
+    output
 }
 
 fn emission_at(
@@ -437,6 +516,46 @@ fn emission_at(
 
 const fn transition_bit(target: State, parent: State) -> u16 {
     1_u16 << (target.index() * STATE_COUNT + parent.index())
+}
+
+/// The path and the withheld atoms that `left_align_insertions` must give,
+/// from the total score of every complete path with one insertion moved.
+#[cfg(test)]
+pub(in crate::mapper) fn left_align_exhaustively(
+    optimal: &[Option<u64>],
+    score: impl Fn(&[Option<u64>]) -> i64,
+) -> (Vec<Option<u64>>, Vec<bool>) {
+    let consecutive = |path: &[Option<u64>]| {
+        path.iter().all(Option::is_some) && path.windows(2).all(|w| w[0].map(|c| c + 1) == w[1])
+    };
+    let mut displayed = optimal.to_vec();
+    let mut withheld = vec![false; optimal.len()];
+    let starts = (1..optimal.len()).filter(|&i| optimal[i].is_none() && optimal[i - 1].is_some());
+    for first in starts.rev() {
+        let length = optimal[first..].iter().take_while(|c| c.is_none()).count();
+        let moved = |path: &[Option<u64>], to: usize| {
+            let mut path = path.to_vec();
+            path.drain(first..first + length);
+            path.splice(to..to, std::iter::repeat_n(None, length));
+            path
+        };
+        let mut matches = optimal.to_vec();
+        matches.drain(first..first + length);
+        let plausible: Vec<_> = (1..matches.len())
+            .filter(|&to| {
+                to == first
+                    || to < first && matches[to - 1].is_some() && consecutive(&matches[to..first])
+                    || to > first && matches[to].is_some() && consecutive(&matches[first..to])
+            })
+            .filter(|&to| score(optimal) - score(&moved(optimal, to)) < MARGIN)
+            .collect();
+        let (leftmost, rightmost) = (plausible[0], *plausible.last().unwrap());
+        if leftmost < rightmost {
+            withheld[leftmost..rightmost + length].fill(true);
+        }
+        displayed = moved(&displayed, leftmost);
+    }
+    (displayed, withheld)
 }
 
 #[cfg(test)]
@@ -670,7 +789,114 @@ mod tests {
     }
 
     #[test]
+    fn insertions_move_left_within_the_margin_and_withhold_what_changes() {
+        use crate::mapper::align::ObservationOrientation;
+        let mut random = 267_u64;
+        let (mut moved, mut fixed, mut several, mut near_deletion) = (0, 0, 0, 0);
+        for round in 0..3000 {
+            let mut next = |n: u64| {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (random >> 33) % n
+            };
+            // Short alphabets give homopolymers and repeats.
+            let alphabet: &[u8] = [b"AA".as_slice(), b"AC", b"CG", b"ACGT"][round % 4];
+            let bases = next(12) as usize + 3;
+            let reference: Vec<u8> = (0..bases)
+                .map(|_| alphabet[next(alphabet.len() as u64) as usize])
+                .collect();
+            let mut coordinates = Vec::new();
+            for r in 0..bases {
+                let inner = r > 0 && r + 1 < bases;
+                if inner && next(6) == 0 {
+                    continue;
+                }
+                if r > 0 && next(4) == 0 {
+                    coordinates.extend(vec![None; next(3) as usize + 1]);
+                }
+                coordinates.push(Some(100 + r as u64));
+            }
+            let atoms: Vec<_> = coordinates
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let base = match c {
+                        Some(c) if next(12) > 0 => reference[(c - 100) as usize],
+                        _ => alphabet[next(alphabet.len() as u64) as usize],
+                    };
+                    let quality = [2, 10, 25, 30, 40][next(5) as usize];
+                    let observation =
+                        RawBaseObservation::new(base, quality, ObservationOrientation::AsObserved);
+                    PreparedAtom {
+                        atom: EvidenceAtom::single(RawObservationId::new(
+                            crate::input::ReadRole::R1,
+                            i,
+                        )),
+                        likelihoods: prepare_likelihoods(&[observation]),
+                    }
+                })
+                .collect();
+            let policy = AlignmentPolicy {
+                comparison: [
+                    ComparisonPolicy::Dna,
+                    ComparisonPolicy::Meth(MethConversion::C2T),
+                    ComparisonPolicy::Meth(MethConversion::G2A),
+                ][round / 4 % 3],
+                substitution_cost: 5 << 32,
+                gap_open_cost: 7 << 32,
+                gap_extend_cost: 1 << 30,
+            };
+            // Moving an insertion keeps every gap, so the gap costs cancel.
+            let score = |path: &[Option<u64>]| {
+                atoms
+                    .iter()
+                    .zip(path)
+                    .filter_map(|(atom, c)| {
+                        let base = reference[((*c)? - 100) as usize];
+                        Some(emission(atom.likelihoods, base, policy))
+                    })
+                    .sum()
+            };
+            let (expected, expected_withheld) = left_align_exhaustively(&coordinates, score);
+            let prepared: Vec<_> = reference
+                .iter()
+                .map(|&b| prepare_reference_base(b))
+                .collect();
+            let mut actual = coordinates.clone();
+            let mut withheld = vec![false; atoms.len()];
+            left_align_insertions(&atoms, &prepared, 100, policy, &mut actual, |range| {
+                withheld[range].fill(true)
+            });
+            assert_eq!(actual, expected, "round {round}: {coordinates:?}");
+            assert_eq!(
+                withheld, expected_withheld,
+                "round {round}: {coordinates:?}"
+            );
+            for end in [0, atoms.len() - 1] {
+                assert_eq!(actual[end], coordinates[end]);
+                assert!(!withheld[end]);
+            }
+            let insertions = coordinates
+                .chunk_by(|a, b| a.is_none() == b.is_none())
+                .filter(|run| run[0].is_none())
+                .count();
+            if actual != coordinates {
+                moved += 1;
+                several += usize::from(insertions > 1);
+                near_deletion += usize::from(coordinates.iter().flatten().count() < bases);
+            } else {
+                fixed += usize::from(insertions > 0);
+            }
+        }
+        for seen in [moved, fixed, several, near_deletion] {
+            assert!(seen > 100, "{:?}", [moved, fixed, several, near_deletion]);
+        }
+    }
+
+    #[test]
     fn finalizer_matches_all_exhaustive_optimal_operation_strings() {
+        // One unit of the small scores exceeds `MARGIN`, so that only exact
+        // ties are uncertain.
+        const UNIT: i64 = 1 << 34;
         let mut random = 562_u64;
         let mut multiple_optima = 0;
         for round in 0..241 {
@@ -698,13 +924,16 @@ mod tests {
                     .to_vec();
                 (query, b"GAAT".to_vec())
             } else if round < 3 {
-                (vec![[5, 0, 0, 0], [0, 5, 0, 0]], b"AC".to_vec())
+                (
+                    vec![[5 * UNIT, 0, 0, 0], [0, 5 * UNIT, 0, 0]],
+                    b"AC".to_vec(),
+                )
             } else {
                 let n = (next() % 4 + 2) as usize;
                 let m = (next() % 4 + 2) as usize;
                 (
                     (0..n)
-                        .map(|_| std::array::from_fn(|_| next() as i64 % 9 - 5))
+                        .map(|_| std::array::from_fn(|_| (next() as i64 % 9 - 5) * UNIT))
                         .collect(),
                     (0..m).map(|_| b"ACGTN"[(next() % 5) as usize]).collect(),
                 )
@@ -717,9 +946,17 @@ mod tests {
             ][round % 3];
             let p = AlignmentPolicy {
                 comparison,
-                substitution_cost: if round == 240 { 4 << 32 } else { 4 },
-                gap_open_cost: if round == 240 { 5 << 32 } else { 3 },
-                gap_extend_cost: if round == 240 { 1 << 32 } else { 1 },
+                substitution_cost: if round == 240 {
+                    4 << 32
+                } else {
+                    4 * UNIT as u64
+                },
+                gap_open_cost: if round == 240 {
+                    5 << 32
+                } else {
+                    3 * UNIT as u64
+                },
+                gap_extend_cost: if round == 240 { 1 << 32 } else { UNIT as u64 },
             };
             let mut paths = Vec::new();
             enumerate(

@@ -29,7 +29,7 @@ The choice of the representative is deterministic: the same input gives the same
 - **Reverse strand:** SEQ is reverse-complemented and QUAL is reversed, as SAM requires.
 - **Split reads:** additional pieces of a read are supplementary alignments, connected with `SA`. On a supplementary record, the first `SA` entry points to the primary alignment.
 - **Soft clips:** bases outside the displayed alignment are soft-clipped. This includes unassigned bases at read ends and between genomic sources.
-- **Insertions:** an insertion assigned to the displayed source uses an `I` operation.
+- **Insertions:** an insertion assigned to the displayed source uses an `I` operation. In a repeat it is [left-aligned](placement.md#position-of-an-insertion) on the reference, on either strand.
 - **One mate mapped:** the unmapped mate takes the reference name and position of its mate's primary alignment, as the SAM specification recommends. A region query returns both.
 - **No mate mapped:** both records have no position and come last in the file.
 
