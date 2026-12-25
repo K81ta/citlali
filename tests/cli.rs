@@ -2175,6 +2175,129 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
 }
 
 #[test]
+fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = sample_reference(root);
+    let paths = [root.join("R1.fq"), root.join("R2.fq")];
+    let reads = paths.each_ref().map(|path| path.as_path());
+    let reverse = reverse_complement(PAIRED_REFERENCE);
+    for (case, name, label, message) in [
+        (
+            "at",
+            &b"a@b"[..],
+            None,
+            "invalid BAM read name \"a@b\" at fragment 1",
+        ),
+        (
+            "star",
+            &b"*"[..],
+            None,
+            "invalid BAM read name \"*\" at fragment 1",
+        ),
+        (
+            "del",
+            &b"a\x7f"[..],
+            None,
+            "invalid BAM read name \"a\\x7f\" at fragment 1",
+        ),
+        (
+            "non-ascii",
+            &b"a\xff"[..],
+            None,
+            "invalid BAM read name \"a\\xff\" at fragment 1",
+        ),
+        (
+            "group",
+            &b"read"[..],
+            Some(("--rg", "ID")),
+            "--rg (ID) must be nonempty printable ASCII",
+        ),
+        (
+            "sample",
+            &b"read"[..],
+            Some(("--sample", "SM")),
+            "--sample (SM) must be nonempty printable ASCII",
+        ),
+        (
+            "library",
+            &b"read"[..],
+            Some(("--library", "LB")),
+            "--library (LB) must be nonempty printable ASCII",
+        ),
+    ] {
+        for (index, (path, sequence)) in reads
+            .into_iter()
+            .zip([PAIRED_REFERENCE, &reverse])
+            .enumerate()
+        {
+            let mut record = vec![b'@'];
+            record.extend_from_slice(name);
+            record.extend_from_slice(if index == 0 { b"/1\n" } else { b"/2\n" });
+            record.extend_from_slice(sequence);
+            record.extend_from_slice(b"\n+\n");
+            record.extend(std::iter::repeat_n(b'I', sequence.len()));
+            record.push(b'\n');
+            fs::write(path, record).unwrap();
+        }
+        let mut options = vec!["--direction", "directional", "--emit", "coverage"];
+        if let Some((flag, _)) = label {
+            options.extend([flag, "試料"]);
+        }
+        let native = root.join(case);
+        cli::assert_success(&run_read("meth", &reference, reads, &native, &options));
+        let archive = native.join("mapping.citlali-fragments");
+        let replay = root.join(format!("{case}-coverage"));
+        cli::assert_success(&export(
+            &reference,
+            &archive,
+            &replay,
+            &["--emit", "coverage"],
+        ));
+        assert_same_file("methylation.cov.gz", &native, &replay);
+
+        options[3] = "bam";
+        let bam_run = root.join(format!("{case}-bam-run"));
+        let run = run_read("meth", &reference, reads, &bam_run, &options);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains("The run stopped before publishing a fragment archive."));
+        assert!(stderr.contains("use --emit coverage"));
+        failure(run, 1, message);
+        assert!(!bam_run.exists());
+        assert!(!root
+            .join(format!("{case}-bam-run.recovered.citlali-fragments"))
+            .exists());
+
+        let bytes = fs::read(&archive).unwrap();
+        let bam_export = root.join(format!("{case}-bam-export"));
+        let result = export(&reference, &archive, &bam_export, &["--emit", "bam"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("The saved fragment archive is unchanged."));
+        assert!(stderr.contains("use --emit coverage"));
+        let expected = if let Some((flag, tag)) = label {
+            assert!(stderr.contains(&format!(
+                "Map the FASTQs with a printable ASCII value for {flag} to get BAM."
+            )));
+            assert!(!stderr.contains(message));
+            format!("saved @RG {tag} must be nonempty printable ASCII")
+        } else {
+            assert!(stderr.contains("Correct the FASTQ read names and map again to get BAM."));
+            message.to_owned()
+        };
+        failure(result, 1, &expected);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert!(!bam_export.exists());
+
+        if case == "star" {
+            let out = root.join("dna-bam-run");
+            let result = run_read("dna", &reference, reads, &out, &[]);
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("--emit coverage"));
+            failure(result, 1, message);
+        }
+    }
+}
+
+#[test]
 fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
     use noodles_sam::alignment::record_buf::data::field::Value;
     use noodles_sam::header::record::value::map::read_group::tag::{LIBRARY, SAMPLE};
@@ -2198,7 +2321,7 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
         ("none", None, None, None),
         ("sample", Some("specimen-A"), None, None),
         ("library", None, Some("library-B"), None),
-        ("both", Some("specimen-A"), Some("library-B"), Some("run-C")),
+        ("both", Some("specimen A"), Some("library B"), Some("run C")),
     ] {
         let mut args = vec!["--direction", "directional"];
         for (flag, value) in [
