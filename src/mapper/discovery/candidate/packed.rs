@@ -2,7 +2,7 @@
 //! result is exactly that of the comparison base by base, which also remains
 //! in use for a block with an ambiguous base on either side.
 use super::SearchSpace;
-use crate::reference::{base_code, decode_base, occupied, packed_word, CanonicalReference};
+use crate::reference::{decode_base, occupied, packed_word};
 use crate::search::{Result, SearchError};
 
 const BLOCK: usize = 16;
@@ -215,61 +215,6 @@ impl<'a> PackedQuery<'a> {
     }
 }
 
-/// The bases of a query word that conversion spared. They tell some copies of
-/// the same transformed word apart.
-pub(super) struct Conserved {
-    converted: u128,
-    marks: u128,
-}
-
-impl Conserved {
-    /// An extended word has at most 31 bases, so with a leading half byte it
-    /// fits the sixteen bytes that are read at once.
-    pub(super) const MAX_BASES: usize = 31;
-
-    pub(super) fn new(word: &[u8], base: u8) -> Self {
-        debug_assert!(word.len() <= Self::MAX_BASES);
-        // The ordinary mismatches were already penalized by flank scoring.
-        // Only original C/T (or G/A) differences vanished during conversion.
-        let counterpart = match base {
-            b'C' => b'T',
-            b'G' => b'A',
-            _ => unreachable!(),
-        };
-        let code = u128::from(base_code(counterpart).expect("a definite base"));
-        let (mut codes, mut marks) = (0, 0);
-        for (i, _) in word.iter().enumerate().filter(|&(_, &b)| b == base) {
-            codes |= code << (124 - 4 * i);
-            marks |= 1 << (124 - 4 * i);
-        }
-        Self {
-            converted: codes,
-            marks,
-        }
-    }
-
-    /// Conflicts with an exact reference counterpart in the collapsed alphabet.
-    #[inline]
-    pub(super) fn conflicts(&self, reference: &CanonicalReference, position: u64) -> Result<u8> {
-        if self.marks == 0 {
-            return Ok(0);
-        }
-        let bases = reference.packed_bases();
-        let word = (u128::from(packed_word(bases, position)) << 64)
-            | u128::from(packed_word(bases, position + BLOCK as u64));
-        let lanes = |w: u128| (w | (w >> 1) | (w >> 2) | (w >> 3)) & self.marks;
-        if lanes(word) != self.marks {
-            // Report a reserved code like any other read of it.
-            for i in 0..Self::MAX_BASES as u64 {
-                if (self.marks >> (124 - 4 * i)) & 1 != 0 {
-                    decoded(bases, position + i)?;
-                }
-            }
-        }
-        Ok((self.marks & !lanes(word ^ self.converted)).count_ones() as u8)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,34 +358,5 @@ mod tests {
             assert!(found.is_err());
         }
         assert!(query.matched(&reference, 0..25, 0).is_ok());
-    }
-
-    #[test]
-    fn only_conversion_hidden_conflicts_break_ties() {
-        let directory = tempfile::tempdir().unwrap();
-        let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
-        let mut bases = b"ACMGRSVTWYHKDBN".repeat(6);
-        bases.extend(b"CGCGGCCCGTCAG");
-        std::fs::write(&fasta, [b">r\n", bases.as_slice(), b"\n"].concat()).unwrap();
-        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
-        let reference = CanonicalReference::open(&artifact).unwrap();
-        let query = b"CGTACCGNGGCATCCGGTTACGCAGCGTCAG";
-        assert_eq!(query.len(), Conserved::MAX_BASES);
-        for base in *b"CG" {
-            let counterpart = if base == b'C' { b'T' } else { b'A' };
-            for length in 0..=query.len() {
-                let conserved = Conserved::new(&query[..length], base);
-                for position in 0..=bases.len() - length {
-                    let expected = (0..length)
-                        .filter(|&i| query[i] == base)
-                        .filter(|&i| {
-                            reference.base_at((position + i) as u64).unwrap() == counterpart
-                        })
-                        .count();
-                    let found = conserved.conflicts(&reference, position as u64).unwrap();
-                    assert_eq!(usize::from(found), expected);
-                }
-            }
-        }
     }
 }
