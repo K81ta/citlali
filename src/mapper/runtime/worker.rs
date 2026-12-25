@@ -418,14 +418,13 @@ mod tests {
     /// Map a pair on a reference with a second copy that differs at the given
     /// positions of R1. `limited` tells which of the searches of the overlap
     /// and of the separated mates reports that it left something unexamined.
-    /// Returns the margin of the competitor, the number of solved ones, and
-    /// the MAPQ.
+    /// Returns the margin of the competitor, if one was solved, and the MAPQ.
     fn map_near_copy(
         [locus, r1, r2]: [&[u8]; 3],
         differences: &[(usize, u8)],
         limited: [bool; 2],
         separate: bool,
-    ) -> (i128, u64, u8) {
+    ) -> (Option<i128>, u8) {
         let mut state = 5;
         let mut copy = locus.to_vec();
         let mut quality = vec![b'I'; r1.len()];
@@ -518,10 +517,9 @@ mod tests {
             panic!("one source expected");
         };
         let evidence = source.evidence.placement;
-        let second = evidence.best_competitor_score.unwrap();
+        let margin = |second| crate::mapper::mapq::margin_phred(evidence.best_score, second);
         (
-            crate::mapper::mapq::margin_phred(evidence.best_score, second),
-            evidence.observed_competitors,
+            evidence.best_competitor_score.map(margin),
             evidence.mapq(record.search_limited, record.equal_best_distinct_identity),
         )
     }
@@ -545,18 +543,17 @@ mod tests {
         let [left, repeat, middle, right] = [70, 40, 60, 70].map(|n| random_bases(&mut state, n));
         let locus = [&left[..], &repeat, &middle, &repeat, &right].concat();
         let r2 = reverse_complement(&locus[locus.len() - 110..]);
-        let solved = MARGINS.map(|(margin, differences)| {
+        for (margin, differences) in MARGINS {
             let map =
                 |limited| map_near_copy([&locus, &locus[..110], &r2], &differences, limited, true);
             let expected = map([true, true]);
-            assert_eq!((expected.0, i128::from(expected.2)), (margin, margin - 10));
+            // The copy is solved up to 69 Phred, and dropped from 70.
+            let solved = expected.0.filter(|&found| found <= 70);
+            assert_eq!(solved, (margin < 70).then_some(margin));
+            assert_eq!(i128::from(expected.1), margin - 10);
             assert_eq!(map([true, false]), expected, "margin {margin}");
             assert_eq!(map([false, true]), expected, "margin {margin}");
-            expected.1
-        });
-        // The copy is solved up to 69 Phred, and dropped from 70.
-        assert_eq!(solved[0], solved[1]);
-        assert!(solved[1] > solved[2]);
+        }
     }
 
     #[test]
@@ -851,14 +848,13 @@ mod tests {
         let locus = random_bases(&mut state, 180);
         let r2 = reverse_complement(&locus[70..]);
         for (margin, differences) in MARGINS {
-            let (found, solved, mapq) = map_near_copy(
+            let (found, mapq) = map_near_copy(
                 [&locus, &locus[..110], &r2],
                 &differences,
                 [false; 2],
                 false,
             );
-            assert_eq!((found, mapq), (margin, 60));
-            assert_eq!(solved, u64::from(margin < 70), "margin {margin}");
+            assert_eq!((found, mapq), ((margin < 70).then_some(margin), 60));
         }
     }
 }

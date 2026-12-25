@@ -7,6 +7,8 @@ use crate::mapper::align::UNREACHABLE;
 use std::collections::VecDeque;
 
 mod prune;
+#[cfg(test)]
+pub(in crate::mapper::placement) use prune::prunes;
 
 const NONE: usize = usize::MAX;
 #[derive(Clone, Copy)]
@@ -507,12 +509,13 @@ impl Size {
     }
 }
 
-/// The ranked witnesses of one relation, and the domains that were left out.
+/// The ranked witnesses of one relation.
 #[derive(Default)]
 pub(in crate::mapper::placement) struct Solution {
     pub paths: Vec<Ranked>,
     pub overflow: Overflow,
-    pub unsolved: Unsolved,
+    /// Best score before refinement.
+    pub estimate: i64,
 }
 
 pub(in crate::mapper::placement) fn solve(
@@ -520,6 +523,7 @@ pub(in crate::mapper::placement) fn solve(
     prep: &PreparedRelation,
     windows: &[PreparedWindow<'_>],
     diagonals: &[Vec<isize>],
+    rival: Option<i64>,
 ) -> Result<Solution, MapperError> {
     let count: usize = diagonals.iter().map(Vec::len).sum();
     if count == 0 {
@@ -538,17 +542,18 @@ pub(in crate::mapper::placement) fn solve(
     // Dropping domains must not need more than solving all of them, whatever
     // the budget. The lattice of all lines stays next to the estimate.
     let base = shared + size.lattice_bytes();
-    let passes = base + size.estimate_bytes(mapper, prep, windows.len());
-    let estimated = passes <= full && mapper.has_room_for_unsolved(windows.len());
+    let passes = base + size.estimate_bytes(prep, windows.len());
+    let estimated = passes <= full;
     let all = Lattice::new(prep, windows, diagonals, mapper.policy);
     let max_mate_gap = mapper.windows.max_mate_gap;
     let estimate = estimated
-        .then(|| all.estimate(diagonals.len(), max_mate_gap))
+        .then(|| all.estimate(diagonals.len(), max_mate_gap, prep, rival))
         .flatten();
     let mut scores = Vec::with_capacity(2 * count);
     let mut scratch = RefinementScratch::new(width);
     let mut evaluate = |lattice: &Lattice<'_>, excluded: Option<&Component>| {
         let (mut paths, coarse_overflow) = lattice.paths(mapper, excluded);
+        let coarse = paths.first().map_or(UNREACHABLE, |p| p.score);
         let mut overflow = Overflow {
             coarse_overflow,
             omitted_score: None,
@@ -557,24 +562,31 @@ pub(in crate::mapper::placement) fn solve(
             refine_path(&mut scratch, &mut scores, p, prep, windows, mapper.policy);
         }
         overflow.drop_refined(mapper.rank_witnesses(&mut paths));
-        (paths, overflow)
+        (paths, overflow, coarse)
     };
     let mut witnesses = |lattice: &Lattice<'_>| {
-        let (mut paths, mut overflow) = evaluate(lattice, None);
+        let (mut paths, mut overflow, estimate) = evaluate(lattice, None);
         if let Some(primary) = paths.first().filter(|p| p.components.len() > 1).cloned() {
             // At a source change only one prefix survives. Exclude its exit
             // diagonal from the join, leaving cells reachable on the way to
             // other endpoints. Competitors may start on the same diagonal.
             for c in &primary.components[..primary.components.len() - 1] {
-                let (others, omitted) = evaluate(lattice, Some(c));
+                let (others, omitted, _) = evaluate(lattice, Some(c));
                 paths.extend(others);
                 overflow.absorb(omitted, 0);
                 overflow.drop_refined(mapper.rank_witnesses(&mut paths));
             }
         }
-        (paths, overflow)
+        Solution {
+            paths,
+            overflow,
+            estimate,
+        }
     };
     if let Some(mut estimate) = estimate {
+        if estimate.hopeless(mapper) {
+            return Ok(Solution::default());
+        }
         let mut best = estimate.best;
         while let Some(pruned) = estimate.prune(mapper, diagonals, best) {
             // The passes can run again next to the witnesses of the search.
@@ -584,31 +596,23 @@ pub(in crate::mapper::placement) fn solve(
                 break;
             }
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
-            let (paths, overflow) = witnesses(&lattice);
-            debug_assert!(witness_bytes(&paths) <= kept.witness_bytes(n));
-            let Some(first) = paths.first() else { break };
+            let solution = witnesses(&lattice);
+            debug_assert!(witness_bytes(&solution.paths) <= kept.witness_bytes(n));
+            let Some(first) = solution.paths.first() else {
+                break;
+            };
             let sources = first.components.iter();
             all.relax(
                 &mut estimate,
-                sources.map(|c| (c.span.orientation, c.comparison)),
+                sources.filter_map(|c| fragment_conversion((c.span.orientation, c.comparison))),
             );
-            if mapper.negligible(first.score, estimate.bound(&pruned)) {
-                let unsolved = all.unsolved(mapper, &estimate, &pruned);
-                return Ok(Solution {
-                    paths,
-                    overflow,
-                    unsolved,
-                });
+            if estimate.confirms(mapper, &pruned, first.score) {
+                return Ok(solution);
             }
             // Other domains can come close if the solution has methylated CpGs.
             // Keep the domains that could compete with it.
             best = best.min(first.score);
         }
     }
-    let (paths, overflow) = witnesses(&all);
-    Ok(Solution {
-        paths,
-        overflow,
-        unsolved: Unsolved::default(),
-    })
+    Ok(witnesses(&all))
 }

@@ -56,7 +56,7 @@ A source supported by any marked hit has an [unresolved competitor](bam.md#estim
 
 Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
 
-The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
+The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are left out. The others are then aligned with affine gap costs. CITLALI compares each possible overlap of two mates separately, and also leaves out places that are this far behind the best estimate for an earlier overlap or for separate mates. Places that are left out are not recorded as competitors. In bisulfite data, the distance allows for a change of the methylation state. The estimate can be too low for a place that needs a gap no hit suggests. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
 Exact words require definite bases. In alignment scoring, an IUPAC read symbol such as `R` supplies evidence for its allowed bases (`A` or `G`), not for one base chosen from that set. `N` supplies no evidence. An ambiguous reference base supplies no genomic score.
 

@@ -184,23 +184,6 @@ impl<'a> Profiles<'a> {
             _ => unreachable!("relation covers its atoms"),
         }
     }
-    /// Number of raw observations, whatever part of the reads is used.
-    pub(super) fn raw_length(&self) -> usize {
-        ReadRole::ALL
-            .map(|role| self.raw_read_length(role))
-            .iter()
-            .sum()
-    }
-    /// The raw observations at a position, counted through both reads.
-    pub(super) fn raw_indices(&self, r: &Relation, q: usize) -> impl Iterator<Item = usize> {
-        let second = self.raw_read_length(ReadRole::R1);
-        self.atom(r, q)
-            .observations()
-            .map(move |id| match id.mate() {
-                ReadRole::R1 => id.raw_offset(),
-                ReadRole::R2 => second + id.raw_offset(),
-            })
-    }
     pub(super) fn seed_supported(
         &self,
         windows: &CandidateWindows,
@@ -233,6 +216,22 @@ impl<'a> Profiles<'a> {
             p.reverse();
         }
         p
+    }
+    /// Whether the two mates have read a convertible base in different states.
+    /// If one of them had read the other state, they would agree.
+    pub fn mates_disagree(&self, r: &Relation, q: usize, conversion: MethConversion) -> bool {
+        let [Some(first), Some(second)] = self.indices(r, q) else {
+            return false;
+        };
+        let (converted, retained) = match conversion {
+            MethConversion::C2T => (3, 1),
+            MethConversion::G2A => (0, 2),
+        };
+        let [first, second] = [(0, first), (1, second)].map(|(mate, index)| {
+            let scores = self.placement_likelihood(r, mate, index);
+            (scores[retained] - scores[converted]).signum()
+        });
+        first * second < 0
     }
     /// The likelihood of an atom if the observations in `swapped`, which is
     /// sorted, had been read in the other state of a convertible base. The

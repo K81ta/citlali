@@ -7,6 +7,9 @@ use std::cell::Cell;
 
 thread_local! {
     pub(super) static DISABLED: Cell<bool> = const { Cell::new(false) };
+    /// Domains that a search left out, and relations it left out as a whole.
+    pub(super) static DROPPED: Cell<usize> = const { Cell::new(0) };
+    pub(super) static HOPELESS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Random(u64);
@@ -23,14 +26,12 @@ impl Random {
 }
 
 /// All paths through two tiny mates. `through` and `ending` keep the best
-/// score of the paths that use each line, and of those that end on it, and
-/// `rows` that of the paths that use a line at an observation.
+/// score of the paths that use each line, and of those that end on it.
 struct Paths<'a> {
     halves: &'a [Half; 2],
     joins: &'a [Join],
     through: Vec<Score>,
     ending: Vec<Score>,
-    rows: [Vec<Score>; 2],
 }
 impl Paths<'_> {
     fn extend(
@@ -39,23 +40,21 @@ impl Paths<'_> {
         line: usize,
         q: usize,
         score: Score,
-        used: &mut Vec<[usize; 3]>,
+        used: &mut Vec<[usize; 2]>,
     ) {
         let half = &self.halves[mate];
         let n = half.length;
         let score = score + half.emissions[q * half.lines + line];
         let clipped = score - half.clip(n - 1 - q);
         let base = mate * self.halves[0].lines;
-        used.push([mate, q, line]);
+        used.push([mate, line]);
         let unread = if mate == 0 { half.clip } else { 0 };
         let total = clipped - unread;
         self.ending[base + line] = self.ending[base + line].max(total);
-        for &[mate, q, line] in used.iter() {
+        for &[mate, line] in used.iter() {
             let lines = self.halves[0].lines;
             let through = &mut self.through[mate * lines + line];
             *through = (*through).max(total);
-            let cell = &mut self.rows[mate][q * lines + line];
-            *cell = (*cell).max(total);
         }
         if q + 1 < n {
             self.extend(mate, line, q + 1, score, used);
@@ -94,10 +93,9 @@ fn line_values_match_the_best_of_all_paths() {
     for round in 0..80 {
         let clip = 1 + random.below(5) as Score;
         let restart = 1 + random.below(9) as Score;
-        let halves = [0, n].map(|first| Half {
+        let halves = [(); 2].map(|_| Half {
             lines,
             length: n,
-            first,
             emissions: (0..lines * n)
                 .map(|_| 4 - random.below(12) as Score)
                 .collect(),
@@ -124,7 +122,6 @@ fn line_values_match_the_best_of_all_paths() {
             joins: &joins,
             through: vec![OUTSIDE; 2 * lines],
             ending: vec![OUTSIDE; 2 * lines],
-            rows: [(); 2].map(|_| vec![OUTSIDE; n * lines]),
         };
         for (mate, half) in halves.iter().enumerate() {
             for (q, line) in (0..n).flat_map(|q| (0..lines).map(move |line| (q, line))) {
@@ -136,15 +133,11 @@ fn line_values_match_the_best_of_all_paths() {
             scores.into_iter().map(|s| i64::from(s) << SHIFT).collect()
         };
         let (through, ending) = (wide(paths.through), wide(paths.ending));
-        // The rows of the estimate run from the last observation backward.
-        let backward =
-            |rows: Vec<Score>| -> Vec<_> { rows.rchunks(lines).flatten().copied().collect() };
-        let rows = paths.rows.map(backward);
-        let estimate = Estimate::new(halves, joins);
+        let (estimate, line) = Estimate::new(halves, joins).unwrap();
         let actual = super::through(&estimate.halves, &estimate.forward, &estimate.joins);
-        assert_eq!(actual.lines, through);
-        assert_eq!(actual.rows, rows);
-        assert_eq!(estimate.ending, ending);
+        assert_eq!(actual, through);
+        assert_eq!(Some(&estimate.best), ending.iter().max());
+        assert_eq!(estimate.best, ending[line]);
     }
 }
 
@@ -274,9 +267,10 @@ fn compare(
     each_case(reference, cases, |index, mapper| {
         let map = |disabled| {
             DISABLED.set(disabled);
+            DROPPED.set(0);
             let mut mapper = mapper(&memory, false);
             let found = mapper.search().unwrap();
-            let dropped = found.unsolved.endings.len();
+            let dropped = DROPPED.get();
             (
                 mapper.conclude(found, &std::env::temp_dir()).unwrap(),
                 dropped,
@@ -325,11 +319,15 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
 /// Copies of one element at several distances from each other.
 fn repeats(random: &mut Random) -> (Vec<u8>, Vec<usize>) {
     let element = random.bases(400);
+    copies(random, &element)
+}
+
+fn copies(random: &mut Random, element: &[u8]) -> (Vec<u8>, Vec<usize>) {
     let mut reference = random.bases(300);
     let mut starts = Vec::new();
     for rate in [400, 60, 25, 25, 12, 12, 8, 8] {
         starts.push(reference.len());
-        reference.extend(mutate(random, &element, rate));
+        reference.extend(mutate(random, element, rate));
         reference.extend(random.bases(300));
     }
     (reference, starts)
@@ -406,22 +404,21 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
         assert!(dropped > 0);
         for result in [&full, &pruned] {
             let evidence = result.mapq_evidence.unwrap();
-            assert!(evidence.best_competitor_score.is_some());
             assert_eq!(mapq(result, evidence), 60);
             let source = result.component_confidence[0].evidence.placement;
-            assert!(source.best_competitor_score.is_some());
+            assert_eq!(mapq(result, source), 60);
         }
         // Only the pruned search has no solved competitor.
         assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
-        assert_eq!(pruned.mapq_evidence.unwrap().observed_competitors, 0);
+        let pruned = pruned.mapq_evidence.unwrap();
+        assert_eq!(pruned.observed_competitors, 0);
+        assert_eq!(pruned.best_competitor_score, None);
     });
 }
 
 #[test]
-fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
-    // The read joins two elements, and the first has distant copies. The best
-    // path that ends on such a copy keeps the first element and takes only a
-    // few bases at the end of the read from the copy.
+fn each_source_of_a_split_read_keeps_its_mapq_without_the_dropped_domains() {
+    // The read joins two elements, and the first has distant copies.
     let mut random = Random(21);
     let read = random.bases(130);
     let mut reference = random.bases(300);
@@ -437,30 +434,17 @@ fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
     };
     compare(&reference, vec![case], |_, [full, pruned], dropped| {
         assert!(dropped > 0);
-        assert_eq!(full.best, pruned.best);
-        let first = [&full, &pruned].map(|result| {
-            assert_eq!(result.component_confidence.len(), 2);
-            let evidence = result.component_confidence[0].evidence.placement;
-            margin_phred(evidence.best_score, evidence.best_competitor_score.unwrap())
-        });
-        assert_eq!(first, [65, 65]);
-    });
-}
-
-#[test]
-fn dropped_domains_do_not_displace_a_solved_competitor() {
-    let (reference, case) = distant_copies(3, 120, 1);
-    each_case(&reference, vec![case], |_, mapper| {
-        let memory = MemoryBudget::new(256 << 20).unwrap();
-        let mut found = mapper(&memory, false).search().unwrap();
-        let solved = found.ranked.len();
-        assert!(solved > 1);
-        let best = found.ranked[0].score;
-        found.unsolved.endings = vec![best - 1; 2 * SearchPolicy::witnesses()];
-        found.rank(&mapper(&memory, false));
-        assert_eq!(found.ranked.len(), solved);
-        // They still count when another relation could be searched.
-        assert_eq!(found.least(), Some(best - 1));
+        assert_same_confidence(0, &full, &pruned);
+        assert_eq!(pruned.component_confidence.len(), 2);
+        let first = pruned.component_confidence[0].evidence.placement;
+        assert!(first
+            .best_competitor_score
+            .is_none_or(|score| margin_phred(first.best_score, score) >= 60));
+        for source in &pruned.component_confidence {
+            let evidence = source.evidence.placement;
+            let support = evidence.seed_supported_atoms.min(60) as u8;
+            assert_eq!(mapq(&pruned, evidence), support);
+        }
     });
 }
 
@@ -529,8 +513,9 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
                 DISABLED.set(disabled);
                 let memory = MemoryBudget::new(bytes).unwrap();
                 let mut mapper_of = mapper(&memory, false);
+                DROPPED.set(0);
                 let mut found = mapper_of.search().ok()?;
-                let dropped = found.unsolved.endings.len();
+                let dropped = DROPPED.get();
                 if questioned {
                     let overlap = mapper_of.question(found).ok()?;
                     mapper_of = mapper(&memory, true);
@@ -555,13 +540,12 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
 }
 
 #[test]
-fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
-    let (reference, mut case) = distant_copies(3, 120, 8);
-    case.reads = long_adapters(&case.reads[0], 1500);
+fn the_estimate_accounts_for_all_that_the_passes_hold() {
+    let (reference, case) = distant_copies(3, 120, 8);
     each_case(&reference, vec![case], |_, mapper| {
         DISABLED.set(false);
         let memory = MemoryBudget::new(256 << 20).unwrap();
-        let mut mapper = mapper(&memory, false);
+        let mapper = mapper(&memory, false);
         let domains = domain::discover(&mapper.windows, &mapper.profiles, mapper.reference, 40);
         let references = ReferenceWindows::new(&mapper, &domains, &[]).unwrap();
         let windows = references.windows(&domains, &[]);
@@ -572,11 +556,8 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
             .map(|w| proposals::terminal_shifts(&mapper, &prep, w, &mut Vec::new()))
             .collect();
         let lattice = Lattice::new(&prep, windows, &diagonals, mapper.policy);
-        let estimate = lattice.estimate(windows.len(), 1000).unwrap();
+        let estimate = lattice.estimate(windows.len(), 1000, &prep, None).unwrap();
         let pruned = estimate.prune(&mapper, &diagonals, estimate.best).unwrap();
-        let unsolved = lattice.unsolved(&mapper, &estimate, &pruned);
-        assert_eq!(prep.relation.length, 120);
-        assert_eq!(unsolved.explaining.len(), 2 * (120 + ADAPTER.len() + 1500));
         // All that the passes hold at the end, before they release a part.
         let halves = lattice.halves(&[]);
         let passes = forward(&halves, &estimate.joins);
@@ -584,28 +565,15 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
             .chain((passes.iter()).flat_map(|p| [p.rows.capacity(), p.maxima.capacity()]))
             .sum();
         let steps: usize = halves.iter().map(|half| half.steps.capacity()).sum();
-        let used = rows * size_of::<Score>()
-            + steps * size_of::<Step>()
-            + estimate.bytes(&pruned)
-            + unsolved.bytes();
+        let used = rows * size_of::<Score>() + steps * size_of::<Step>() + estimate.bytes(&pruned);
         let size = Size::new(windows, &diagonals);
-        assert!(size.estimate_bytes(&mapper, &prep, windows.len()) >= used);
-
-        // The retained competitors share the room for witnesses.
-        let found = mapper.search().unwrap();
-        assert_eq!(
-            found.unsolved.explaining.len(),
-            2 * (120 + ADAPTER.len() + 1500)
-        );
-        assert!(found._memory.accounted_bytes >= retained_bytes(&found));
+        assert!(size.estimate_bytes(&prep, windows.len()) >= used);
     });
 }
 
 fn retained_bytes(found: &Witnesses) -> usize {
     let components: usize = found.ranked.iter().map(|w| w.components.capacity()).sum();
-    found.ranked.capacity() * size_of::<Ranked>()
-        + components * size_of::<Component>()
-        + found.unsolved.bytes()
+    found.ranked.capacity() * size_of::<Ranked>() + components * size_of::<Component>()
 }
 
 #[test]
@@ -620,12 +588,12 @@ fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
         each_case(&reference, vec![case], |_, mapper| {
             let question = |disabled| {
                 DISABLED.set(disabled);
+                DROPPED.set(0);
                 let memory = MemoryBudget::new(256 << 20).unwrap();
                 let mut mapper = mapper(&memory, false);
                 let found = mapper.search().unwrap();
-                assert_eq!(found.unsolved.bytes() > 0, !disabled);
+                assert_eq!(DROPPED.get() > 0, !disabled);
                 let found = mapper.question(found).unwrap().found;
-                assert_eq!(found.unsolved.bytes() > 0, !disabled);
                 assert!(found._memory.accounted_bytes >= retained_bytes(&found));
                 (found.ranked.len(), found._memory.accounted_bytes)
             };
@@ -945,5 +913,351 @@ fn a_copy_with_tpg_beyond_the_full_list_still_withholds_methylated_cpgs() {
         // The other copy of the first source is a substitution behind.
         assert_eq!(source_mapq(&result), [21, 0]);
         assert_eq!(result.state_dependent, [true, false]);
+    });
+}
+
+/// What a relation finds if no other relation limits it. All scores include
+/// the support of the relation.
+struct Searched {
+    key: RelationKey,
+    estimate: i64,
+    refined: i64,
+    upper: i64,
+}
+
+/// Search each scheduled relation on its own. `check` also takes the parts
+/// that a search with a rival needs.
+fn each_relation(
+    mapper: &Mapper<'_>,
+    mut check: impl FnMut(&PreparedRelation, &[PreparedWindow<'_>], &[Vec<isize>]),
+) -> Vec<Searched> {
+    let drift = SearchPolicy::CORRIDOR_SLACK;
+    let domains = domain::discover(&mapper.windows, &mapper.profiles, mapper.reference, drift);
+    let overlap = domain::overlap(&domains);
+    let references = ReferenceWindows::new(mapper, &domains, &overlap).unwrap();
+    let windows = references.windows(&domains, &overlap);
+    let mut searched = Vec::new();
+    for (_, key) in domain::relation_schedule(&mapper.windows, &mapper.profiles, drift) {
+        let prep = PreparedRelation::new(mapper, key, &windows).unwrap();
+        let active = if key == mapper.profiles.basic_key() {
+            &windows.basic
+        } else {
+            &windows.overlap
+        };
+        let diagonals: Vec<_> = (active.iter())
+            .map(|w| proposals::terminal_shifts(mapper, &prep, w, &mut Vec::new()))
+            .collect();
+        let solution = solve(mapper, &prep, active, &diagonals, None).unwrap();
+        if let Some(first) = solution.paths.first() {
+            assert!(solution.estimate <= first.score);
+            let [estimate, refined, upper] =
+                [solution.estimate, first.score, prep.upper].map(|s| s + prep.physical_support);
+            searched.push(Searched {
+                key,
+                estimate,
+                refined,
+                upper,
+            });
+        }
+        check(&prep, active, &diagonals);
+    }
+    searched
+}
+
+/// The least lead at which a competitor is this many Phred behind.
+fn phred(margin: i64) -> i64 {
+    (margin * (1000_i64 << 32)) / 4343 + 1
+}
+
+/// Both ends of a fragment.
+fn mates(fragment: &[u8], length: usize) -> Vec<Vec<u8>> {
+    let end = &fragment[fragment.len() - length..];
+    vec![fragment[..length].to_vec(), reverse_complement(end)]
+}
+
+/// Convert most cytosines of a strand, but few of those in a CpG.
+fn convert(random: &mut Random, bases: &[u8]) -> Vec<u8> {
+    let mut read = convert_unmethylated(bases);
+    for base in &mut read {
+        if *base == b'C' && random.below(4) == 0 {
+            *base = b'T';
+        }
+    }
+    read
+}
+
+/// Overlapping mates of repeated elements, in one mode after the other. Each element is
+/// a tandem repeat, so that the mates also match at other fragment lengths.
+fn overlapping_pairs(random: &mut Random, count: usize, error_rate: usize) -> (Vec<u8>, Vec<Case>) {
+    let unit = random.bases(11);
+    let element: Vec<u8> = (0..40).flat_map(|_| mutate(random, &unit, 12)).collect();
+    let (reference, starts) = copies(random, &element[..400]);
+    let modes = [
+        AnalysisMode::Dna,
+        AnalysisMode::MethDirectional,
+        AnalysisMode::MethPbat,
+        AnalysisMode::Meth,
+    ];
+    let cases = (0..count).map(|round| {
+        let mode = modes[round % modes.len()];
+        let length = 110 + random.below(80);
+        let start = starts[random.below(starts.len())] + random.below(400 - length);
+        let mut fragment = mutate(random, &reference[start..start + length], 80);
+        if random.below(3) == 0 {
+            add_nearby_indels(random, &mut fragment);
+        }
+        if random.below(2) == 0 {
+            fragment = reverse_complement(&fragment);
+        }
+        // PBAT reads the strand opposite to the converted one.
+        let complementary = match mode {
+            AnalysisMode::Meth => random.below(2) == 0,
+            other => other == AnalysisMode::MethPbat,
+        };
+        if mode != AnalysisMode::Dna {
+            fragment = convert(random, &fragment);
+        }
+        if complementary {
+            fragment = reverse_complement(&fragment);
+        }
+        // Errors make the mates disagree.
+        let reads = (mates(&fragment, 100).iter())
+            .map(|read| mutate(random, read, error_rate))
+            .collect();
+        Case { mode, reads }
+    });
+    let cases = cases.collect();
+    (reference, cases)
+}
+
+#[test]
+fn pruning_across_relations_keeps_the_placement_and_its_confidence() {
+    let mut random = Random(11);
+    let (reference, cases) = overlapping_pairs(&mut random, 160, 60);
+    let memory = MemoryBudget::new(256 << 20).unwrap();
+    let mut hopeless = [0; 4];
+    each_case(&reference, cases, |case, mapper| {
+        let map = |disabled| {
+            DISABLED.set(disabled);
+            mapper(&memory, true).map().unwrap()
+        };
+        let full = map(true);
+        HOPELESS.set(0);
+        let pruned = map(false);
+        hopeless[case % 4] += HOPELESS.get();
+        assert_same_confidence(case, &full, &pruned);
+    });
+    // The cases take turns with the modes.
+    assert!(hopeless.iter().all(|&count| count > 2), "{hopeless:?}");
+}
+
+#[test]
+fn no_path_of_a_relation_exceeds_its_bound() {
+    let mut random = Random(17);
+    let (reference, cases) = overlapping_pairs(&mut random, 60, 60);
+    let memory = MemoryBudget::new(256 << 20).unwrap();
+    let mut relations = 0;
+    each_case(&reference, cases, |case, mapper| {
+        DISABLED.set(true);
+        for searched in each_relation(&mapper(&memory, false), |_, _, _| {}) {
+            assert!(searched.refined <= searched.upper, "case {case}");
+            relations += 1;
+        }
+    });
+    assert!(relations > 80, "{relations}");
+}
+
+#[test]
+fn the_state_gain_covers_a_change_of_one_mate() {
+    let mut random = Random(29);
+    let (reference, cases) = overlapping_pairs(&mut random, 80, 12);
+    let memory = MemoryBudget::new(256 << 20).unwrap();
+    let mut gains = 0;
+    each_case(&reference, cases, |case, mapper| {
+        let mapper = mapper(&memory, false);
+        each_relation(&mapper, |prep, _, _| {
+            let (relation, routes) = (&prep.relation, &prep.emissions);
+            let mut total = 0;
+            for q in 0..relation.length {
+                let gain = state_gain(&mapper, relation, q, &prep.conversions, routes);
+                total += gain;
+                gains += usize::from(gain > 0);
+                let raw: Vec<_> = mapper.profiles.atom(relation, q).observations().collect();
+                for &conversion in &prep.conversions {
+                    let disagree = mapper.profiles.mates_disagree(relation, q, conversion);
+                    for swapped in [&raw[..], &raw[..1], &raw[raw.len() - 1..]] {
+                        // A source changes the bases that it aligns as
+                        // methylated. If its mates disagree there, that
+                        // includes a converted base, which can be alone here.
+                        // One such base is too little to matter.
+                        let retained = swapped.iter().all(|&raw| {
+                            let read = mapper.profiles.evidence.read(raw.mate()).unwrap();
+                            let base = read.sequence()[raw.raw_offset()];
+                            let first =
+                                (conversion == MethConversion::C2T) == (raw.mate() == ReadRole::R1);
+                            base == if first { b'C' } else { b'G' }
+                        });
+                        if !retained && !disagree {
+                            continue;
+                        }
+                        for route in routes {
+                            let (orientation, comparison) = route.key;
+                            let other = other_state(&prep.conversions, orientation);
+                            let scores = genomic_likelihoods(
+                                mapper.profiles.likelihood_swapping(
+                                    relation,
+                                    q,
+                                    orientation,
+                                    conversion,
+                                    swapped,
+                                ),
+                                comparison,
+                            );
+                            let cost = mapper.policy.substitution_cost;
+                            for (class, base) in b"ACGTN".iter().enumerate() {
+                                let base = prepare_reference_base(*base);
+                                let changed = base.score(scores, comparison, cost);
+                                let row = route.rows[q];
+                                let relaxed = row[class].max(row[other[class]]);
+                                assert!(changed <= relaxed + gain, "case {case}, atom {q}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(prep.state_gain, total);
+        });
+    });
+    assert!(gains > 20, "{gains}");
+}
+
+#[test]
+fn a_relation_far_behind_another_is_not_solved_at_all() {
+    let (reference, case) = distant_copies(3, 120, 8);
+    each_case(&reference, vec![case], |_, mapper| {
+        DISABLED.set(false);
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mapper = mapper(&memory, false);
+        let mut checked = false;
+        each_relation(&mapper, |prep, windows, diagonals| {
+            let solve = |rival| solve(&mapper, prep, windows, diagonals, rival).unwrap();
+            let alone = solve(None);
+            assert!(!alone.paths.is_empty());
+            // Solving all domains after all would return their paths.
+            HOPELESS.set(0);
+            let far = solve(Some(alone.estimate + phred(62)));
+            assert_eq!(HOPELESS.get(), 1);
+            assert!(far.paths.is_empty());
+            assert!(!far.overflow.coarse_overflow);
+            assert_eq!(far.overflow.omitted_score, None);
+            // A closer relation leaves the best domain.
+            let near = solve(Some(alone.estimate + phred(58)));
+            assert_eq!(HOPELESS.get(), 1);
+            assert_eq!(near.paths[0].score, alone.paths[0].score);
+            assert_eq!(near.estimate, alone.estimate);
+            checked = true;
+        });
+        assert!(checked);
+    });
+}
+
+#[test]
+fn a_refined_relation_does_not_drop_an_overlap_with_the_same_unseeded_gaps() {
+    // Both ends of the fragment start with the same sequence, so that the mates
+    // also match as an overlap of its length. They have an insertion and a
+    // deletion around bases that no seed covers. Two separated mates gain
+    // twice when these gaps are found, and an overlap once.
+    let mut random = Random(61);
+    let end = random.bases(65);
+    let locus = [&end[..], &random.bases(100), &end].concat();
+    let mut reference = random.bases(300);
+    for rate in [1000, 12, 12] {
+        reference.extend(mutate(&mut random, &locus, rate));
+        reference.extend(random.bases(300));
+    }
+    let mut changed = end.clone();
+    changed.remove(29);
+    let inserted = b"ACGT"[(b"ACGT".iter().position(|&b| b == end[37]).unwrap() + 1) % 4];
+    changed.insert(36, inserted);
+    let fragment = [&changed[..], &locus[65..165], &changed].concat();
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: mates(&fragment, 72),
+    };
+    let memory = MemoryBudget::new(256 << 20).unwrap();
+    each_case(&reference, vec![case], |_, mapper| {
+        DISABLED.set(false);
+        let mut mapper = mapper(&memory, true);
+        let searched = each_relation(&mapper, |_, _, _| {});
+        let of = |key| searched.iter().find(|s| s.key == key).unwrap();
+        let shorter = RelationKey::Overlap {
+            raw_fragment_length: 65,
+        };
+        let (separated, overlap) = (of(RelationKey::Separated), of(shorter));
+        // The refined score would drop the overlap, but the estimate does not.
+        assert!(mapper.negligible(separated.refined, overlap.estimate));
+        assert!(!mapper.negligible(separated.estimate, overlap.estimate));
+        let found = mapper.search().unwrap();
+        assert_eq!(found.ranked[0].relation, RelationKey::Separated);
+        assert!(found.ranked.iter().any(|w| w.relation == shorter));
+    });
+}
+
+#[test]
+fn a_rival_of_the_other_conversion_keeps_the_copies_its_cpgs_exclude() {
+    // The read keeps the cytosines of its CpGs. The copies have TpG there and
+    // are compared as strands of the other conversion only.
+    let mut random = Random(11);
+    let mut element = random.bases(120);
+    for i in 1..element.len() {
+        if element[i - 1..=i] == *b"CG" {
+            element[i] = b'A';
+        }
+    }
+    for start in [20, 55, 90] {
+        element[start..start + 2].copy_from_slice(b"CG");
+    }
+    let read = convert_unmethylated(&element);
+    let copy: Vec<u8> = (read.iter())
+        .map(|&b| if b == b'C' { b'T' } else { b })
+        .collect();
+    let mut reference = random.bases(300);
+    for bases in [
+        copy.clone(),
+        mutate(&mut random, &copy, 8),
+        mutate(&mut random, &copy, 8),
+    ] {
+        reference.extend(bases);
+        reference.extend(random.bases(300));
+    }
+    let case = Case {
+        mode: AnalysisMode::Meth,
+        reads: vec![read],
+    };
+    each_case(&reference, vec![case], |_, mapper| {
+        DISABLED.set(false);
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mapper = mapper(&memory, false);
+        let mut checked = false;
+        each_relation(&mapper, |prep, windows, diagonals| {
+            assert_eq!(prep.conversions, [MethConversion::C2T, MethConversion::G2A]);
+            let other = |w: &PreparedWindow<'_>| {
+                let route = (w.domain.orientation, w.domain.comparison);
+                fragment_conversion(route) == Some(MethConversion::G2A)
+            };
+            let diagonals: Vec<_> = (windows.iter().zip(diagonals))
+                .map(|(w, shifts)| if other(w) { shifts.clone() } else { Vec::new() })
+                .collect();
+            let solve = |rival| solve(&mapper, prep, windows, &diagonals, rival).unwrap();
+            let alone = solve(None);
+            let rival = alone.estimate + phred(62);
+            assert!(mapper.negligible(rival, alone.estimate));
+            let kept = solve(Some(rival));
+            assert_eq!(kept.paths[0].components, alone.paths[0].components);
+            // The three CpGs do not make up for any distance.
+            assert!(solve(Some(alone.estimate + phred(400))).paths.is_empty());
+            checked = true;
+        });
+        assert!(checked);
     });
 }

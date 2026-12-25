@@ -2,13 +2,18 @@
 //! selection is finite. A seed can contribute nearby affine extensions before
 //! exact refinement of the selected spans.
 use super::*;
-use crate::mapper::alignment_semantics::{position_support, prepare_reference_base, EmissionUpper};
+use crate::mapper::align::MethConversion;
+use crate::mapper::alignment_semantics::{
+    genomic_likelihoods, position_support, prepare_reference_base, EmissionUpper,
+};
 use domain::Domain;
 
 mod exact;
 mod proposals;
 mod sparse;
 pub(super) use exact::{affine_score, RefinementScratch};
+#[cfg(test)]
+pub(super) use sparse::prunes;
 pub(super) use sparse::{solve, Solution};
 
 pub(super) struct PreparedWindow<'a> {
@@ -121,6 +126,22 @@ pub(super) struct PreparedWindows<'a> {
     pub overlap: Vec<PreparedWindow<'a>>,
     routes: Vec<(GenomicOrientation, ComparisonPolicy)>,
 }
+
+/// The conversion of the fragment strand that aligns on this route.
+fn fragment_conversion(
+    (orientation, comparison): (GenomicOrientation, ComparisonPolicy),
+) -> Option<MethConversion> {
+    let ComparisonPolicy::Meth(conversion) = comparison else {
+        return None;
+    };
+    let forward = orientation == GenomicOrientation::Forward;
+    Some(if forward == (conversion == MethConversion::C2T) {
+        MethConversion::C2T
+    } else {
+        MethConversion::G2A
+    })
+}
+
 struct RouteEmissions {
     key: (GenomicOrientation, ComparisonPolicy),
     rows: Vec<[i64; 5]>,
@@ -137,6 +158,14 @@ pub(super) struct PreparedRelation {
     pub relation: Relation,
     pub physical_support: i64,
     pub interior_upper: Cost,
+    /// Bound on the refined score of any path, in either methylation state.
+    pub upper: i64,
+    /// What the paths can gain where the mates disagree on the state of a
+    /// cytosine. Another relation can pair these bases differently, and the
+    /// state check of its sources then changes only one of them.
+    state_gain: i64,
+    /// Conversions of the fragment strand on the routes of all domains.
+    conversions: Vec<MethConversion>,
     interior: std::ops::Range<usize>,
     emissions: Vec<RouteEmissions>,
     _memory: MemoryAccount,
@@ -198,7 +227,18 @@ impl PreparedRelation {
                 prefix,
             });
         }
+        let mut conversions: Vec<_> = (windows.routes.iter().copied())
+            .filter_map(fragment_conversion)
+            .collect();
+        conversions.sort_unstable_by_key(|&c| c == MethConversion::G2A);
+        conversions.dedup();
+        let state_gain = (0..relation.length)
+            .map(|q| state_gain(mapper, &relation, q, &conversions, &emissions))
+            .sum();
         Ok(Self {
+            upper: route_upper(&emissions, mapper.policy) + state_gain,
+            state_gain,
+            conversions,
             relation,
             physical_support: shared,
             interior_upper,
@@ -215,10 +255,63 @@ impl PreparedRelation {
     }
 }
 
+/// Bound on the score of all paths. A path that changes its route has to open
+/// another source.
+fn route_upper(emissions: &[RouteEmissions], policy: WholeFragmentScorePolicy) -> i64 {
+    let total = |route: &RouteEmissions| route.prefix.last().map_or(0, |upper| upper.score);
+    let single = emissions.iter().map(total).max().unwrap_or(0);
+    let length = emissions.first().map_or(0, |route| route.rows.len());
+    let mixed: Cost = (0..length)
+        .map(|q| {
+            let rows = emissions.iter().flat_map(|route| route.rows[q]);
+            Cost::from(rows.max().unwrap_or(0).max(0))
+        })
+        .sum();
+    single.max(mixed - Cost::from(policy.segment_open_cost)) as i64
+}
+
+/// The most that an atom can gain on any route if one of two mates that
+/// disagree had read the other state of a convertible base.
+fn state_gain(
+    mapper: &Mapper<'_>,
+    relation: &Relation,
+    q: usize,
+    conversions: &[MethConversion],
+    emissions: &[RouteEmissions],
+) -> i64 {
+    let profiles = &mapper.profiles;
+    let mut gain = 0;
+    for &conversion in conversions {
+        if !profiles.mates_disagree(relation, q, conversion) {
+            continue;
+        }
+        for changed in profiles.atom(relation, q).observations() {
+            for route in emissions {
+                let (orientation, comparison) = route.key;
+                let likelihoods = genomic_likelihoods(
+                    profiles.likelihood_swapping(relation, q, orientation, conversion, &[changed]),
+                    comparison,
+                );
+                for (base, before) in b"ACGTN".iter().zip(route.rows[q]) {
+                    let after = prepare_reference_base(*base).score(
+                        likelihoods,
+                        comparison,
+                        mapper.policy.substitution_cost,
+                    );
+                    gain = gain.max(after - before);
+                }
+            }
+        }
+    }
+    gain
+}
+
+/// `rival` is the best score of the earlier relations before refinement.
 pub(super) fn solve_witnesses(
     mapper: &Mapper<'_>,
     prepared: &PreparedRelation,
     windows: &[PreparedWindow<'_>],
+    rival: Option<i64>,
 ) -> Result<Solution, MapperError> {
     let anchor_count = mapper.windows.anchors.len();
     let radius = SearchPolicy::CORRIDOR_SLACK.min(mapper.policy.competitive_gap());
@@ -236,7 +329,7 @@ pub(super) fn solve_witnesses(
         .iter()
         .map(|w| proposals::terminal_shifts(mapper, prepared, w, &mut prefix))
         .collect::<Vec<_>>();
-    solve(mapper, prepared, windows, &diagonals)
+    solve(mapper, prepared, windows, &diagonals, rival)
 }
 
 pub(super) fn same_separated_source(

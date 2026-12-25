@@ -69,11 +69,6 @@ impl MapqEvidence {
         }
     }
 
-    /// Include the score of a competitor that was seen but not solved.
-    pub(crate) fn bound_competitor(&mut self, score: i64) {
-        self.best_competitor_score = self.best_competitor_score.max(Some(score));
-    }
-
     /// Convert a retained score margin into a conservative estimate, without
     /// claiming empirical calibration or an exhaustive search.
     pub(crate) fn mapq(self, search_limited: bool, tied: bool) -> u8 {
@@ -174,15 +169,6 @@ mod tests {
                 evidence.unresolved_competitor = true;
                 assert_eq!(evidence.mapq(limited, false), expected.min(19));
             }
-        }
-    }
-
-    #[test]
-    fn the_better_of_a_solved_and_an_unsolved_competitor_counts() {
-        for (solved, unsolved, best) in [(None, 5, 5), (Some(3), 5, 5), (Some(7), 5, 7)] {
-            let mut evidence = MapqEvidence::new(100, solved);
-            evidence.bound_competitor(unsolved);
-            assert_eq!(evidence.best_competitor_score, Some(best));
         }
     }
 }
