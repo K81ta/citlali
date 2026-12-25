@@ -10,7 +10,7 @@ use crate::input::ReadRole;
 use crate::reference::CanonicalReference;
 
 use super::sort_record::{
-    BamDuplicateState, BamProjectedRecord, ChemistryTag, CigarCode, CigarOp, ProjectedRecord,
+    BamDuplicateState, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord,
 };
 
 #[derive(Clone, Copy)]
@@ -63,8 +63,7 @@ fn project_fragment(
         quality: &read.quality,
     });
     let qname = record.qname.clone();
-    let state = record.state;
-    let best = if matches!(state, MappingState::Unmapped) {
+    let best = if matches!(record.state, MappingState::Unmapped) {
         None
     } else {
         record.representative.as_ref()
@@ -99,7 +98,6 @@ fn project_fragment(
     let mut output = Vec::with_capacity(r1_records.len() + r2_records.len());
     finalize_mate_records(
         &mut output,
-        state,
         record.ordinal,
         r1_records,
         ReadRole::R1,
@@ -111,7 +109,6 @@ fn project_fragment(
     )?;
     finalize_mate_records(
         &mut output,
-        state,
         record.ordinal,
         r2_records,
         ReadRole::R2,
@@ -330,7 +327,6 @@ fn sa_strings(
 #[allow(clippy::too_many_arguments)]
 fn finalize_mate_records(
     output: &mut Vec<ProjectedRecord>,
-    state: MappingState,
     ordinal: u64,
     records: Vec<DraftRecord>,
     role: ReadRole,
@@ -390,7 +386,6 @@ fn finalize_mate_records(
             md: record.md,
             sa: sa.get(index).cloned().flatten(),
             mate_cigar: mate_primary.map(|mate| mate.cigar.clone()),
-            state,
             ordinal,
             mate_rank: role as u8,
             segment_rank: match record.segment_index {
@@ -820,16 +815,6 @@ pub(super) fn project_record_fragment(
     reference: &CanonicalReference,
 ) -> Result<Vec<BamProjectedRecord>, String> {
     let base = project_fragment(record, reference)?;
-    let mut chemistry = ChemistryTag::default();
-    if let Some(best) = &record.all_best {
-        for point in &best.raw_reference {
-            if point.reference_coordinate.is_some() {
-                chemistry.add(point.chemistry);
-            }
-        }
-    } else {
-        chemistry.add(None);
-    }
     Ok(base
         .into_iter()
         .map(|alignment| {
@@ -849,7 +834,6 @@ pub(super) fn project_record_fragment(
             BamProjectedRecord {
                 conversion,
                 record: alignment,
-                chemistry,
                 duplicate_state: BamDuplicateState::Singleton,
                 multi_source,
                 equal_best: record.equal_best_distinct_identity,

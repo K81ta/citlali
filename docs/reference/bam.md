@@ -82,13 +82,11 @@ Fragments with matching sources are ordered by the upper bounds of their cuts, t
 
 ## CITLALI-specific fields
 
-These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark; `YD` follows [BISCUIT](https://huishenlab.github.io/biscuit/docs/alignment/understand_bam.html).
+These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a standard SAM tag. `XG` and `XR` follow Bismark; `YD` uses the [bwa-meth](https://github.com/brentp/bwa-meth/blob/master/bwameth.py) string form, which [BISCUIT accepts](https://github.com/zhou-lab/biscuit/blob/master/src/bsstrand.c).
 
 | Tag | Presence | Value |
 | --- | --- | --- |
-| `ZC` | Every record | `mapped` or `unmapped` |
 | `ZT` | Every record | `1` if different placements tie, otherwise `0` |
-| `ZY` | Every record | Conversion summary, such as `unresolved=0;tuples=c2t+g2a`. The unresolved flag is `0` or `1`. The list joins resolved values with `+`, or is `none`. |
 | `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
 | `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |
@@ -96,11 +94,13 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 | `YD` | Mapped methylation records | Bisulfite strand: `f` for `XG:Z:CT`, `r` for `XG:Z:GA` |
 | `RG` | Every record | Read-group ID from `--rg`, or `citlali` |
 
+Use flag `0x4` to check whether a record is unmapped and, for a paired record, flag `0x8` to check the mate. An unmapped mate may have the position of the mapped mate without being mapped itself.
+
 `NM`, `MD`, `SA` and `MC` have their standard SAM meanings and describe the displayed alignments. `NM` and `MD` count every difference from the reference, including C/T and G/A differences caused by conversion. Only identical A, C, G and T bases count as matches; even two copies of the same ambiguous base count as a difference. `MC` is the CIGAR of the mate's primary record and is present whenever that mate is mapped.
 
 ### Conversion tags
 
-`XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags.
+`XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags. BAM does not summarize the conversion evidence shared across all placements tied for best; that evidence remains in the saved fragment artifact.
 
 | Strand | R1 `XG` | R1 `XR` | R2 `XG` | R2 `XR` |
 | --- | --- | --- | --- | --- |
