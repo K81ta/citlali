@@ -1211,6 +1211,72 @@ fn bisulfite_strand_tags_agree_across_directions_and_bam_projections() {
 }
 
 #[test]
+fn ambiguous_reads_keep_the_same_candidate_on_both_strands() {
+    use std::fmt::Write as _;
+
+    // All three copies share the seed. Only the last fits every definite
+    // base. The first ambiguity run used to stop the forward chain's
+    // continuation, so the origin was absent from refinement.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fasta = root.join("ref.fa");
+    fs::write(
+        &fasta,
+        concat!(
+            ">decoy1\nTAACCGCTATGAACACGGATAAGGAGATAAGGTCGAGGCTTGGGTACCCGCGTCGGAATAAAATCAGGAATCCAGACGCA\n",
+            ">decoy2\nTAACCGCTATGAACACGGATAAGGAGATAAGGTCGAGGCCTGGGTACCCGGTTCGGTATAAAATCAGGAGTCTAGACGCA\n",
+            ">origin\nTAACCGCTATGAACACGGATAAGGAGATAAGGTCGAGGCTTGGGTACCCGCGTCGGAATAAAATCAGGAGTCTAGACGCA\n"
+        ),
+    )
+    .unwrap();
+    let index = root.join("index");
+    prepare(&fasta, &index);
+
+    let reads = root.join("reads.fq");
+    let forward =
+        "TAACCGCTATGAACACGGATRRRRRRATAAGRTCGAGRCTTGGRTACCCRCGTCGRAATAARATCAGRAGTCTRGACGCR";
+    let reverse =
+        "YGCGTCYAGACTYCTGATYTTATTYCGACGYGGGTAYCCAAGYCTCGAYCTTATYYYYYYATCCGTGTTCATAGCGGTTA";
+    let mut fastq = String::new();
+    for (name, read) in [("forward", forward), ("reverse", reverse)] {
+        writeln!(fastq, "@{name}\n{read}\n+\n{}", "I".repeat(read.len())).unwrap();
+    }
+    fs::write(&reads, fastq).unwrap();
+    let output = root.join("output");
+    cli::assert_success(
+        &Command::new(binary())
+            .args(["run", "dna", "--no-dedup", "-t", "1", "-m", "512MiB"])
+            .arg("-r")
+            .arg(index)
+            .arg("-1")
+            .arg(reads)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap(),
+    );
+
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].mapping_quality(), records[1].mapping_quality());
+    for record in records {
+        let name = record.name().unwrap().to_string();
+        assert!(!record.flags().is_unmapped(), "{name}");
+        assert_eq!(record.flags().is_reverse_complemented(), name == "reverse");
+        assert_eq!(
+            record.reference_sequence_id().unwrap().unwrap(),
+            2,
+            "{name}"
+        );
+        assert!(record.sequence().iter().eq(forward.bytes()), "{name}");
+    }
+}
+
+#[test]
 fn repetitive_mates_find_the_joint_origin_and_its_competitor() {
     let root = tempfile::tempdir().unwrap();
     let r1 = root.path().join("r1.fq");
