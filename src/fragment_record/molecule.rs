@@ -528,6 +528,7 @@ mod tests {
             }),
             mapq_evidence: None,
             component_confidence: vec![ComponentConfidence {
+                methylation_withheld: false,
                 assignment: ComponentAssignment {
                     chemistry: source,
                     pieces: roles
@@ -856,6 +857,7 @@ mod tests {
             seed_supported_atoms: 40,
             ..MapqEvidence::new(1_i64 << 32, Some(0))
         };
+        right.methylation_withheld = true;
         record.component_confidence.push(right);
 
         for (tied, expected) in [
@@ -871,6 +873,10 @@ mod tests {
             assert_eq!(
                 std::array::from_fn(|i| confidence.acceptance(&raw[i])),
                 expected,
+            );
+            assert_eq!(
+                std::array::from_fn(|i| confidence.methylation_acceptance(&raw[i])),
+                [expected[0], expected[1], None, None],
             );
             // The coordinate alone does not link the observation to a source.
             let wrong_mate = RawReferenceInvariant {

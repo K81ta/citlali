@@ -328,6 +328,7 @@ impl SpanTrace {
 
 #[derive(Serialize)]
 pub(crate) struct ComponentTrace {
+    pub(crate) methylation_withheld: bool,
     pub(crate) unresolved_competitor: bool,
     /// Immediate discovery limits on the retained anchors supporting this source.
     pub(crate) marked_anchor_reasons: Vec<&'static str>,
@@ -374,7 +375,6 @@ struct MaskCounts {
     microhomology_shift: u64,
     uncertain_extension: u64,
     unanchored_tail: u64,
-    state_dependent_cpg: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -383,7 +383,6 @@ pub(crate) enum Mask {
     MicrohomologyShift,
     UncertainExtension,
     UnanchoredTail,
-    StateDependentCpg,
 }
 
 /// Count an atom for the first pass that withdraws its coordinate.
@@ -403,7 +402,6 @@ pub(crate) fn masked(pass: Mask, common: &AllBestInvariant, atom: EvidenceAtom) 
                 Mask::MicrohomologyShift => &mut trace.masked_atoms.microhomology_shift,
                 Mask::UncertainExtension => &mut trace.masked_atoms.uncertain_extension,
                 Mask::UnanchoredTail => &mut trace.masked_atoms.unanchored_tail,
-                Mask::StateDependentCpg => &mut trace.masked_atoms.state_dependent_cpg,
             } += 1;
         }
     });
@@ -1075,7 +1073,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         masks.microhomology_shift += m.masked_atoms.microhomology_shift;
         masks.uncertain_extension += m.masked_atoms.uncertain_extension;
         masks.unanchored_tail += m.masked_atoms.unanchored_tail;
-        masks.state_dependent_cpg += m.masked_atoms.state_dependent_cpg;
         let a = &f.quantification.acceptance;
         acceptance.mapq_ge_20 += a.mapq_ge_20;
         acceptance.shared_range_exception += a.shared_range_exception;

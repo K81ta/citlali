@@ -319,6 +319,7 @@ fn chimera_record_with_cuts(
             columns,
         });
         components.push(ComponentConfidence {
+            methylation_withheld: false,
             assignment: ComponentAssignment {
                 chemistry,
                 pieces: vec![ComponentAssignmentPiece {

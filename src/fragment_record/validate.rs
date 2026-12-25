@@ -2,8 +2,8 @@
 
 use super::artifact::ArtifactContig;
 use super::{
-    FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead, RunSemanticCatalog,
-    SamePhysicalInvariant,
+    ChemistryComparison, FragmentRecord, MappingState, MapqEvidence, RawAtom, RawTemplateRead,
+    RunSemanticCatalog, SamePhysicalInvariant,
 };
 
 impl FragmentRecord {
@@ -140,6 +140,11 @@ impl FragmentRecord {
             return Err("component confidence differs from selected source topology".to_owned());
         }
         for (component, segment) in self.component_confidence.iter().zip(segments) {
+            if component.methylation_withheld
+                && component.assignment.chemistry == ChemistryComparison::Dna
+            {
+                return Err("DNA source cannot withhold methylation evidence".to_owned());
+            }
             if let Some(order) = compare_competitor(component.evidence.placement) {
                 if order.is_gt() {
                     return Err(

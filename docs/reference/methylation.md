@@ -185,15 +185,13 @@ A base counts only when its position in the reference is certain enough. Normall
 
 A source that is itself tied between genomic copies never counts. With `--no-dedup`, fragments tied between placements do not contribute.
 
-### CpGs that count only when methylated
+### Sources that count only when cytosine is retained
 
-Another copy of a sequence can have TpG where the selected place has CpG, or CpA when the G is converted. A methylated CpG then separates the two copies, but an unmethylated one fits both. Counting such a place would find methylated molecules and miss unmethylated ones.
+A reference copy can have T where the selected source has C (or A where its G is converted). A read that retains a cytosine then excludes the other copy, but a converted read can fit both. Counting only the first kind of read can bias methylation estimates, even at other cytosines of the same source.
 
-CITLALI estimates whether reading the source’s methylated CpGs as unmethylated would make a retained alternative placement competitive. This check is not a genome-wide test of methylation-dependent mapping.
+CITLALI changes the retained cytosines of the selected source together, including CpG, CHG and CHH, then rescores it and the retained alternatives with the same alignment model. A read C at a reference T, or its reverse-strand equivalent, is not treated as retained at that site. If an alternative gains more than the selected source and comes within the margin required for counting (Phred 20, or 30 after a [limited search](placement.md#limits-of-the-search)), native methylation counts from that source are withheld. An alternative can overlap the source on the same contig. This is a test of retained placements, not a genome-wide test of methylation-dependent mapping.
 
-All methylated CpGs of a genomic source are changed together. The source and the alternatives that the search retained are then scored again under the same alignment model, with their insertions and deletions. An alternative can overlap the source on the same contig, as in a tandem repeat. If an alternative gains more than the source and comes within the margin that MAPQ 20 requires (20, or 30 after a [limited search](placement.md#limits-of-the-search)), all CpG calls of that source are withheld.
-
-The BAM alignment, its MAPQ and the other bases of the source stay the same. If a withheld base is the first usable base at a fragment end, that end is unknown for [duplicate marking](bam.md#duplicate-marking). The fragment file stores the decision, so `export` uses the one made during mapping.
+This counting decision is saved for `export`. It does not remove reference coordinates, weaken a known 5′ endpoint, or change the alignment or MAPQ in either BAM projection. Compared with earlier formats, keeping a known endpoint can change which fragments are marked as duplicates. External tools consuming BAM do not automatically apply this rule.
 
 ### Fragments with one known end
 

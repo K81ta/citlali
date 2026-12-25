@@ -27,10 +27,10 @@ fn atoms_along_reference(c: &Component) -> impl ExactSizeIterator<Item = usize> 
 }
 
 impl Mapper<'_> {
-    /// Tell for each source whether it would lose its confidence if its CpGs
-    /// had been read as unmethylated. Where another copy has TpG, a retained
-    /// C excludes that copy but T matches both. Only methylated molecules
-    /// would then be counted, so the source cannot inform a methylation level.
+    /// Tell for each source whether it would lose its confidence if its
+    /// retained cytosines had converted. Where another copy has T instead of
+    /// C, a retained C excludes that copy but T matches both. Counting only
+    /// the molecules that retained C can bias methylation estimates.
     ///
     /// Every retained competitor is rescored, also one that overlaps the
     /// source: in a tandem repeat it puts the same read base elsewhere.
@@ -54,7 +54,7 @@ impl Mapper<'_> {
             };
             let mut memory = self.scratch_account();
             let methylated =
-                self.methylated_cpgs(relation, source, conversion, &mut memory, scratch_dir)?;
+                self.retained_cytosines(relation, source, conversion, &mut memory, scratch_dir)?;
             if methylated.is_empty() {
                 continue;
             }
@@ -102,9 +102,11 @@ impl Mapper<'_> {
         MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes)
     }
 
-    /// Observations of the CpGs of a source that were read as methylated,
-    /// in order. `memory` keeps the credit of the result.
-    fn methylated_cpgs(
+    /// Observations of reference cytosines read as retained, in order.
+    /// A read C against reference T (or read G against reference A) can
+    /// represent a sequence variant, not the state of this reference site.
+    /// `memory` keeps the credit of the result.
+    fn retained_cytosines(
         &self,
         relation: &Relation,
         source: &[Component],
@@ -131,10 +133,15 @@ impl Mapper<'_> {
                 };
                 let [a, cytosine, g, t] = self.profiles.likelihood(relation, q, s.span.orientation);
                 let retained = match conversion {
-                    MethConversion::C2T => cytosine > t,
-                    MethConversion::G2A => g > a,
+                    MethConversion::C2T => (cytosine > t).then_some(b'C'),
+                    MethConversion::G2A => (g > a).then_some(b'G'),
                 };
-                if retained && is_cpg(self.reference, s.span.contig, coordinate, conversion)? {
+                if let Some(base) = retained
+                    && self
+                        .reference
+                        .base_by_internal_id(s.span.contig, coordinate)?
+                        == base
+                {
                     observations.extend(self.profiles.atom(relation, q).observations());
                 }
             }
@@ -319,26 +326,6 @@ impl Mapper<'_> {
         }
         Ok(bases)
     }
-}
-
-/// Whether a coordinate holds the convertible base of a CpG.
-pub(crate) fn is_cpg(
-    reference: &CanonicalReference,
-    contig: u64,
-    coordinate: u64,
-    conversion: MethConversion,
-) -> crate::reference::Result<bool> {
-    let base = |p| reference.base_by_internal_id(contig, p);
-    Ok(match conversion {
-        MethConversion::C2T => {
-            base(coordinate)? == b'C'
-                && coordinate + 1 < reference.contigs()[contig as usize].base_length
-                && base(coordinate + 1)? == b'G'
-        }
-        MethConversion::G2A => {
-            base(coordinate)? == b'G' && coordinate > 0 && base(coordinate - 1)? == b'C'
-        }
-    })
 }
 
 #[cfg(test)]
@@ -1037,7 +1024,7 @@ mod tests {
                 let methylated = [RawObservationId::new(ReadRole::R1, 15)];
                 assert_eq!(
                     mapper
-                        .methylated_cpgs(
+                        .retained_cytosines(
                             &relation,
                             &[source],
                             C2T,
@@ -1106,6 +1093,39 @@ mod tests {
     }
 
     #[test]
+    fn a_read_c_at_reference_t_is_not_retained_methylation_evidence() {
+        let (original, _) = copies();
+        let reference = open_reference(&[&original]);
+        let mut read = original[5..45].to_vec();
+        assert_eq!(read[0], b'T');
+        read[0] = b'C';
+        let budget = budget();
+        let policy =
+            crate::mapper::policy::ProductionMappingPolicy::for_reference(AnalysisMode::Meth, 100)
+                .score;
+        with_mapper(
+            &reference,
+            &[(read, vec![b'I'; 40])],
+            policy,
+            &budget,
+            |mapper| {
+                let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+                let source = ungapped(mapper, &relation, 0, 0..40, 5);
+                let observations = mapper
+                    .retained_cytosines(
+                        &relation,
+                        &[source],
+                        C2T,
+                        &mut mapper.scratch_account(),
+                        &std::env::temp_dir(),
+                    )
+                    .unwrap();
+                assert_eq!(observations, [RawObservationId::new(ReadRole::R1, 15)]);
+            },
+        );
+    }
+
+    #[test]
     fn a_source_that_gains_itself_cancels_where_it_is_preserved() {
         let mut state = 79;
         let budget = budget();
@@ -1128,7 +1148,7 @@ mod tests {
                     source.score = Paths::best(mapper, &relation, source).0;
                     let mut memory = mapper.scratch_account();
                     let methylated = mapper
-                        .methylated_cpgs(
+                        .retained_cytosines(
                             &relation,
                             &[source],
                             C2T,

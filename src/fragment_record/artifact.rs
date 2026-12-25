@@ -57,7 +57,7 @@ fn grow_buffer(
 
 pub const EXTENSION: &str = "citlali-fragments";
 /// Increase this whenever the layout below changes. Older files are refused.
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -1184,6 +1184,7 @@ mod tests {
             endpoint_boundaries: [Some(0), Some(1)],
         });
         valid.component_confidence = vec![ComponentConfidence {
+            methylation_withheld: false,
             assignment: ComponentAssignment {
                 chemistry: ChemistryComparison::Dna,
                 pieces: vec![ComponentAssignmentPiece {

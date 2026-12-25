@@ -25,6 +25,7 @@ fn paired_atom(offset: u64) -> RawAtom {
 
 fn component(start: u64, end: u64, reference_range: std::ops::Range<u64>) -> ComponentConfidence {
     ComponentConfidence {
+        methylation_withheld: false,
         assignment: ComponentAssignment {
             chemistry: ChemistryComparison::Dna,
             pieces: vec![ComponentAssignmentPiece {

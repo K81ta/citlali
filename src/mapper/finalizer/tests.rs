@@ -139,6 +139,7 @@ fn complete_result(candidate: Placement) -> MappingResult {
         .segments
         .iter()
         .map(|segment| ComponentConfidence {
+            methylation_withheld: false,
             assignment: ComponentAssignment {
                 chemistry: chemistry_comparison(segment.comparison),
                 pieces: segment
@@ -177,7 +178,6 @@ fn complete_result(candidate: Placement) -> MappingResult {
         component_confidence,
         best: Some(candidate),
         equal_best_distinct_identity: false,
-        state_dependent: Vec::new(),
         search_limited: false,
         _memory: None,
     }
@@ -851,10 +851,8 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
 }
 
 #[test]
-fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
-    use crate::fragment_record::KeyUnavailableReason;
-
-    let sequence = b"CGATAA";
+fn methylation_withholding_preserves_the_five_prime_endpoint() {
+    let sequence = b"CGATAAGTTTATACCCAGCGACAAATGTGCGTAGCGT";
     let (_temp, reference, batch) = fixture(sequence, sequence, None);
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
@@ -883,7 +881,8 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
                 }],
             }],
         });
-        result.state_dependent = vec![state_dependent];
+        result.component_confidence[0].methylation_withheld = state_dependent;
+        result.mapq_evidence.as_mut().unwrap().seed_supported_atoms = sequence.len() as u64;
         finalize_fragment(
             evidence,
             result,
@@ -906,15 +905,17 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
     ));
 
     let after = capture(true);
-    let common = after.all_best.as_ref().unwrap();
-    assert_eq!(common.endpoint_boundaries, [None, None]);
-    assert_eq!(common.raw_reference[0].reference_coordinate, None);
-    assert_eq!(common.raw_reference[1].reference_coordinate, Some(1));
+    assert_eq!(before.all_best, after.all_best);
     assert_eq!(before.representative, after.representative);
     assert_eq!(
-        after.molecule_key(MoleculeGroupingPolicy::Coordinate),
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
+        before.molecule_key(MoleculeGroupingPolicy::Coordinate),
+        after.molecule_key(MoleculeGroupingPolicy::Coordinate)
     );
+    let confidence = after.correspondence_confidence();
+    for raw in &after.all_best.as_ref().unwrap().raw_reference {
+        assert!(confidence.acceptance(raw).is_some());
+        assert!(confidence.methylation_acceptance(raw).is_none());
+    }
 }
 
 #[test]

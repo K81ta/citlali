@@ -78,6 +78,7 @@ pub fn record(
         }),
         mapq_evidence: Some(evidence),
         component_confidence: vec![ComponentConfidence {
+            methylation_withheld: false,
             assignment: ComponentAssignment {
                 chemistry: source,
                 pieces: vec![ComponentAssignmentPiece {

@@ -221,6 +221,9 @@ pub struct ComponentMapqEvidence {
 pub struct ComponentConfidence {
     pub assignment: ComponentAssignment,
     pub evidence: ComponentMapqEvidence,
+    /// The placement relies on retained cytosines. Keep its geometry,
+    /// but do not count methylation observations from this source.
+    pub methylation_withheld: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -258,7 +261,7 @@ pub struct FragmentRecord {
     pub component_confidence: Vec<ComponentConfidence>,
 }
 
-/// The rule that admits a correspondence to quantification.
+/// Positional confidence before assay-specific counting filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CorrespondenceAcceptance {
     Mapq,
@@ -284,6 +287,21 @@ impl CorrespondenceConfidence<'_> {
         &self,
         correspondence: &RawReferenceInvariant,
     ) -> Option<CorrespondenceAcceptance> {
+        self.accepted_source(correspondence).map(|(_, rule)| rule)
+    }
+
+    pub(crate) fn methylation_acceptance(
+        &self,
+        correspondence: &RawReferenceInvariant,
+    ) -> Option<CorrespondenceAcceptance> {
+        let (index, rule) = self.accepted_source(correspondence)?;
+        (!self.record.component_confidence[index].methylation_withheld).then_some(rule)
+    }
+
+    fn accepted_source(
+        &self,
+        correspondence: &RawReferenceInvariant,
+    ) -> Option<(usize, CorrespondenceAcceptance)> {
         let rules = match &self.sources {
             SourceAcceptance::Single(rule) => (0, *rule),
             SourceAcceptance::Multiple(rules) => {
@@ -293,6 +311,7 @@ impl CorrespondenceConfidence<'_> {
         };
         self.record
             .apply_source_acceptance(rules.0, rules.1?, correspondence)
+            .map(|rule| (rules.0, rule))
     }
 }
 

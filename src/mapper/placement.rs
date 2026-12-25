@@ -30,7 +30,6 @@ pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
 use periodic::JunctionBackground;
 use profiles::{Profiles, Relation, RelationKey};
-pub(crate) use state::is_cpg;
 type Cost = i128;
 
 pub(crate) use crate::fragment_record::FragmentRelation;
@@ -67,8 +66,6 @@ pub(crate) struct MappingResult {
     pub search_limited: bool,
     pub mapq_evidence: Option<crate::mapper::mapq::MapqEvidence>,
     pub component_confidence: Vec<crate::fragment_record::ComponentConfidence>,
-    /// Sources of the best placement that hold only for methylated CpGs.
-    pub state_dependent: Vec<bool>,
     pub(crate) _memory: Option<MemoryCredit>,
 }
 impl MappingResult {
@@ -79,7 +76,6 @@ impl MappingResult {
             search_limited,
             mapq_evidence: None,
             component_confidence: Vec::new(),
-            state_dependent: Vec::new(),
             _memory: None,
         }
     }
@@ -569,13 +565,16 @@ impl<'a> Mapper<'a> {
                 source.evidence.placement.bound_competitor(score);
             }
         }
-        result.state_dependent = self.state_dependent(
+        let state_dependent = self.state_dependent(
             &candidates,
             &relation,
             &groups,
             result.search_limited,
             scratch_dir,
         )?;
+        for (component, dependent) in result.component_confidence.iter_mut().zip(state_dependent) {
+            component.methylation_withheld = dependent;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace_components(
             &result.component_confidence,

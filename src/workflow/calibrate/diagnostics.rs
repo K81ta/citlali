@@ -430,7 +430,13 @@ impl PlacementDiagnostics {
                 let convertible = expected == unconverted;
                 let converted = convertible && base == converted_base;
                 let mismatch = expected != base && !converted;
-                let context = if !mismatch && physical_known && convertible {
+                // Keep placement anchors and mismatch counts independent of
+                // whether the methylation observations would be biased.
+                let context = if !mismatch
+                    && physical_known
+                    && convertible
+                    && confidence.methylation_acceptance(item).is_some()
+                {
                     match reference_context(reference, ctg, coord, conv)
                         .map_err(|e| e.to_string())?
                     {
@@ -533,6 +539,7 @@ mod tests {
                 .collect(),
         };
         let component = |pieces: &&[Raw<'_>]| ComponentConfidence {
+            methylation_withheld: false,
             assignment: ComponentAssignment {
                 chemistry: ChemistryComparison::Dna,
                 pieces: pieces.iter().map(piece).collect(),

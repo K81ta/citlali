@@ -916,7 +916,7 @@ impl EvidenceBuilder<'_> {
         };
         let mut pat_window: Option<PatWindow> = None;
         for invariant in &common.raw_reference {
-            let accepted = confidence.acceptance(invariant);
+            let accepted = confidence.methylation_acceptance(invariant);
             #[cfg(feature = "diagnostics")]
             acceptance.add(invariant, accepted);
             if accepted.is_none() {

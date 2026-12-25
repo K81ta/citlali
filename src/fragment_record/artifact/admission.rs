@@ -168,7 +168,7 @@ layout!(ComponentPieceLayout { reference_range: std::ops::Range<u64>,
     raw_intervals: Seq<ComponentRawInterval> } => raw_intervals);
 layout!(ComponentAssignmentLayout { chemistry: ChemistryComparison,
     pieces: Seq<ComponentPieceLayout, ComponentAssignmentPiece> } => pieces);
-layout!(ComponentConfidenceLayout { assignment: ComponentAssignmentLayout, evidence: ComponentMapqEvidence } => assignment);
+layout!(ComponentConfidenceLayout { assignment: ComponentAssignmentLayout, evidence: ComponentMapqEvidence, methylation_withheld: bool } => assignment);
 layout!(RecordLayout { ordinal: u64, qname: Seq<u8>, r1: ReadLayout,
     r2: Option<ReadLayout>, annotations: Seq<ObservationAnnotation>, physical: PhysicalFragmentFacts, state: MappingState,
     equal_best_distinct_identity: bool, search_limited: bool, representative: Option<RepresentativeLayout>, all_best: Option<CommonLayout>,

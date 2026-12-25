@@ -261,9 +261,9 @@ struct Through {
 /// What the light passes know about the lines of a lattice.
 pub(super) struct Estimate<'a> {
     /// Best score of a complete path through each line. A cytosine that was
-    /// read as methylated matches either state here. If the CpGs of the source
-    /// had been read as unmethylated, the source would keep its score, but a
-    /// copy with TpG would gain. No copy that then comes close may be dropped.
+    /// read as methylated matches either state here. Cytosines of the source may be
+    /// read as converted; a copy with T may then gain. Do not drop any copy
+    /// that can come close under that counterfactual.
     through: Through,
     /// Score of the best path that ends on the line, as the read is.
     ending: Vec<i64>,

@@ -834,7 +834,10 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual(result['calls']['correct'][1], calls.total())
                 table = score.markdown({panel: result})
                 if panel == 'paralog_mu':
-                    self.assertTrue(any(f['mapping']['masked_atoms']['state_dependent_cpg'] > 0 for f in trace))
+                    self.assertTrue(any(
+                        c['methylation_withheld']
+                        for f in trace for c in f['mapping']['placement']['components']
+                    ))
                     for recovered in ('M_recovered', 'U_recovered'):
                         self.assertEqual(result['focus'][recovered][0], 0)
                         self.assertGreater(result['focus'][recovered][1], 0)

@@ -61,7 +61,7 @@ The Rust `AllBestInvariant` now exposes `endpoint_boundaries` in R1/R2 order ins
 
 Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
 
-The header starts with a format number. `citlali export` reads only the current format; see [Compatibility](compatibility.md).
+The header starts with a format number. Format 9 cannot read format 8. Export a format-8 file with the release that produced it, or rerun mapping from the FASTQs to apply the new counting policy. This change does not require rebuilding the prepared reference. See [Compatibility](compatibility.md).
 
 ## Placement and confidence
 
@@ -69,4 +69,4 @@ The summary `states` array is ordered `[Mapped, Unmapped]`. Every record stores 
 
 Each genomic source stores its contig, orientation, assigned reference span, chemistry, and raw R1/R2 intervals. Separated mate pieces can belong to the same genomic source. Evidence for an unassigned or query-only base retains its raw observation without a genomic coordinate.
 
-Confidence evidence records the selected score, best retained distinct competitor score when available, whether missing or unresolved competitors limit confidence, and counts of retained competitors, ties, and physical, aligned, or seed-supported positions. Component evidence tracks the highest retained score that changes each source assignment and can record a shared reference interval supported by nearby competitors. These counts cover the retained placements from the heuristic search. A distinct equal-best tie keeps a mapped representative with MAPQ 0. A source preserved by the tied placements can supply [methylation evidence](methylation.md#confidence-of-the-placement). Export applies the current molecular counting rules to the saved placements. [Placement search](placement.md) · [BAM projection](bam.md#placement-projection)
+Confidence evidence records the selected score, best retained distinct competitor score when available, whether missing or unresolved competitors limit confidence, and counts of retained competitors, ties, and physical, aligned, or seed-supported positions. Component evidence tracks the highest retained score that changes each source assignment and can record a shared reference interval supported by nearby competitors. Format 9 also stores one native methylation-withholding flag per source, independent of its coordinates and 5′ endpoints. These counts cover the retained placements from the heuristic search. A distinct equal-best tie keeps a mapped representative with MAPQ 0. A source preserved by the tied placements can supply [methylation evidence](methylation.md#confidence-of-the-placement). Export applies the current molecular counting rules to the saved placements. [Placement search](placement.md) · [BAM projection](bam.md#placement-projection)

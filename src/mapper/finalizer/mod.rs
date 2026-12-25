@@ -382,7 +382,6 @@ pub(crate) fn finalize_fragment(
         search_limited,
         mapq_evidence,
         mut component_confidence,
-        state_dependent,
         ..
     } = proof;
     let Some(first) = best else {
@@ -446,9 +445,6 @@ pub(crate) fn finalize_fragment(
         &mut all_best,
     )
     .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
-        .map_err(|error| MapperError::Invalid(error.to_string()))?;
-
     // The record shell keeps a raw prefix and annotates only the suffix,
     // so each present target is raw offset zero, even at a primer. In a
     // separated pair or an overlap, R1's target is the first physical atom

@@ -327,7 +327,6 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
     };
     assert_eq!(close(evidence), close(other), "case {case}");
     assert_eq!(mapq(full, evidence), mapq(pruned, other), "case {case}");
-    assert_eq!(full.state_dependent, pruned.state_dependent, "case {case}");
     for (a, b) in full
         .component_confidence
         .iter()
@@ -335,6 +334,10 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
     {
         let (x, y) = (a.evidence.placement, b.evidence.placement);
         assert_eq!(a.assignment, b.assignment, "case {case}");
+        assert_eq!(
+            a.methylation_withheld, b.methylation_withheld,
+            "case {case}"
+        );
         assert_eq!(close(x), close(y), "case {case}");
         assert_eq!(mapq(full, x), mapq(pruned, y), "case {case}");
     }
@@ -711,8 +714,14 @@ fn a_copy_that_fits_only_unmethylated_cpgs_still_masks_the_source() {
         compare(&reference, vec![case], |_, [full, pruned], dropped| {
             assert!(dropped > 0);
             assert_eq!(full.best, pruned.best);
-            assert_eq!(full.state_dependent, [true], "reverse: {reverse}");
-            assert_eq!(pruned.state_dependent, [true], "pruned, reverse: {reverse}");
+            assert!(
+                full.component_confidence[0].methylation_withheld,
+                "reverse: {reverse}"
+            );
+            assert!(
+                pruned.component_confidence[0].methylation_withheld,
+                "pruned, reverse: {reverse}"
+            );
         });
     }
 }

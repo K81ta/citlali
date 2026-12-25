@@ -100,6 +100,7 @@ impl Mapper<'_> {
             }) || self
                 .periodic_competitor(relation, source);
             confidence.push(ComponentConfidence {
+                methylation_withheld: false,
                 assignment: ComponentAssignment {
                     chemistry: match first.comparison {
                         ComparisonPolicy::Dna => crate::fragment_record::ChemistryComparison::Dna,

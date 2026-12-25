@@ -317,3 +317,38 @@ fn compensating_gaps_shift_the_compared_bases() {
         "TpG and another difference",
     );
 }
+
+#[test]
+fn a_chg_or_chh_difference_can_bias_cpg_calls_from_the_same_source() {
+    for motif in [b"CAG", b"CAT"] {
+        let sites = [160, 190];
+        let mut original = with_cpgs(98312345, 320, &sites);
+        original[145..148].copy_from_slice(motif);
+        let mut copy = original.clone();
+        copy[145] = b'T';
+        let molecule = &original[100..220];
+        for mirror in [false, true] {
+            let oriented = |s: &[u8]| {
+                if mirror {
+                    sequence::reverse_complement(s)
+                } else {
+                    s.to_vec()
+                }
+            };
+            let original = oriented(&original);
+            let copy = oriented(&copy);
+            let contigs = [("original", original.as_slice()), ("copy", copy.as_slice())];
+            for retained in [false, true] {
+                let mut read = convert(molecule, retained);
+                if retained {
+                    read[45] = b'C';
+                }
+                assert_eq!(
+                    coverage(&contigs, &read),
+                    [],
+                    "{motif:?} {mirror} {retained}"
+                );
+            }
+        }
+    }
+}
