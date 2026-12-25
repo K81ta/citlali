@@ -13,8 +13,6 @@ pub(super) type Diagonal = (Reverse<i32>, i32, Run);
 /// Start and end of consecutive query bases.
 type Run = (u32, u32);
 
-/// Words of this length select the diagonals to compare.
-const WORD: usize = 8;
 /// Matched information, in bits, that an ungapped segment needs to identify
 /// one of the 2^17 pairs of a read base and a corridor position by chance
 /// less than once in a hundred searches.
@@ -132,7 +130,13 @@ fn best_segment(
 /// Rolling codes of the words without an ambiguous base, by end position.
 fn words(space: SearchSpace, bases: &[u8], mut visit: impl FnMut(usize, u32)) {
     let radix = space.radix();
-    let modulus = radix.pow(WORD as u32);
+    // Conversion collapses the alphabet, so an 8-base word admits many
+    // more chance diagonals in the corridor than it does for DNA.
+    let length = match space {
+        SearchSpace::Dna => 8,
+        SearchSpace::C2t | SearchSpace::G2a => 10,
+    };
+    let modulus = radix.pow(length as u32);
     let (mut code, mut run) = (0, 0);
     for (i, &base) in bases.iter().enumerate() {
         let Some(digit) = space.digit(base) else {
@@ -141,8 +145,8 @@ fn words(space: SearchSpace, bases: &[u8], mut visit: impl FnMut(usize, u32)) {
         };
         code = (code * radix + u32::from(digit)) % modulus;
         run += 1;
-        if run >= WORD {
-            visit(i + 1 - WORD, code);
+        if run >= length {
+            visit(i + 1 - length, code);
         }
     }
 }

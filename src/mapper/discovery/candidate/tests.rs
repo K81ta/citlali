@@ -338,6 +338,41 @@ fn a_mate_without_an_anchor_is_found_beside_the_other() {
 }
 
 #[test]
+fn mate_rescue_requires_an_exact_word_in_its_search_space() {
+    let bases = random(91, 1200);
+    let genome = genome(std::slice::from_ref(&bases));
+    for (comparison, word) in [
+        (ComparisonPolicy::Dna, 8),
+        (ComparisonPolicy::Meth(MethConversion::C2T), 10),
+        (ComparisonPolicy::Meth(MethConversion::G2A), 10),
+    ] {
+        for longest in [word - 1, word] {
+            let mut mate = bases[540..600].to_vec();
+            // Errors break the word on the true diagonal, but leave ample
+            // matched information on either side to pass the segment cutoff.
+            mutate(&mut mate, longest..60, longest + 1);
+            for base in &mut mate {
+                match (comparison, *base) {
+                    (ComparisonPolicy::Meth(MethConversion::C2T), b'C') => *base = b'T',
+                    (ComparisonPolicy::Meth(MethConversion::G2A), b'G') => *base = b'A',
+                    _ => {}
+                }
+            }
+            let mut queries = pair(&bases[100..160], &mate);
+            for query in &mut queries {
+                query.comparison = comparison;
+            }
+            let found = beside(&genome, &queries, &[exact(0, 0, 100, 60)]);
+            assert_eq!(
+                on(&found, 1, 0, 540).is_some(),
+                longest == word,
+                "{comparison:?}, longest exact run: {longest}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_mate_beside_unsearched_copies_stays_uncertain() {
     let repeat = random(71, 60);
     let per_mate = SearchPolicy::local_loci();

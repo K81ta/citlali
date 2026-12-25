@@ -40,7 +40,7 @@ Among the examined occurrences of a word, CITLALI keeps those with the highest s
 - If there are more than 48 chains of compatible hits, the leading 512 are ranked again by comparing all their bases with the reference, including bases between and beyond the hits. Competitors beyond these 512 are not examined, and the search then counts as limited.
 - Once every part of the fragment has its best hits, four more competitors are kept in any case. Further ones must come within 20 bits of the best kept chain on the same bases. A match counts two bits, or one if conversion merges the base, and a mismatch costs five. If only one mate has a hit at a place, the other mate counts as a perfect match.
 
-When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
+When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). The nearby search compares positions that share an exact 8-base word in DNA, or a 10-base word in the converted alphabet for methylation data. It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
 
 - more placements compete at that place;
 - a competing place was not searched; or
