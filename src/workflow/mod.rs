@@ -13,7 +13,7 @@ mod parallel_export;
 mod prepared_run;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION,
+    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION, FORMAT_VERSION,
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
@@ -27,7 +27,7 @@ pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::{BamInput, BamOptions};
 use crate::output::{BamConsumer, BamDuplicateState, BamOutputConfig, BamProjector};
-use crate::reference::CanonicalReference;
+use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::digest::hex_lower;
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
@@ -89,7 +89,7 @@ struct DownstreamConsumers<'a> {
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
     meth: Option<MolecularMethylationConsumer<'a>>,
-    strands: Option<crate::report::BisulfiteStrandReport>,
+    strands: Option<crate::report::BisulfiteStrandCounts>,
 }
 
 /// The parts of the consumers that prepare a record before its ordered push.
@@ -104,32 +104,30 @@ struct PreparedRecord {
     /// Only of a mapped fragment.
     fragment_length: Option<u64>,
     contig: Option<Option<u64>>,
+    strand: Option<strands::BisulfiteStrand>,
     rows: Prepared,
 }
 
 impl Preparer<'_> {
-    fn strand_tally(&self) -> Option<crate::report::BisulfiteStrandReport> {
-        self.count_strands.then(Default::default)
-    }
-
     fn prepare(
         &self,
         record: &FragmentRecord,
         derivability: MoleculeKeyDerivability,
         meth: Option<&mut EvidenceBuilder<'_>>,
-        strands: Option<&mut crate::report::BisulfiteStrandReport>,
     ) -> Result<PreparedRecord, String> {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::record(record);
-        if let Some(strands) = strands {
-            strands.observe(record);
-        }
         Ok(PreparedRecord {
             fragment_length: record
                 .physical
                 .fragment_length
                 .filter(|_| record.state == crate::fragment_record::MappingState::Mapped),
             contig: contigs::contig_of(record),
+            strand: if self.count_strands {
+                strands::BisulfiteStrand::vote(record)
+            } else {
+                None
+            },
             rows: self
                 .grouping
                 .prepare(record, derivability, self.bam, meth)?,
@@ -157,7 +155,7 @@ impl<'a> DownstreamConsumers<'a> {
     ) -> Result<(), String> {
         let preparer = self.preparer();
         let meth = self.meth.as_mut().map(|meth| meth.builder());
-        let prepared = preparer.prepare(record, derivability, meth, self.strands.as_mut())?;
+        let prepared = preparer.prepare(record, derivability, meth)?;
         self.push_prepared(prepared)
     }
 
@@ -165,18 +163,13 @@ impl<'a> DownstreamConsumers<'a> {
         &mut self,
         records: Vec<PreparedRecord>,
         counts: Option<EvidenceBuilder<'a>>,
-        strands: Option<crate::report::BisulfiteStrandReport>,
     ) -> Result<(), String> {
         if let (Some(meth), Some(counts)) = (&mut self.meth, counts) {
             meth.builder().join(counts)?;
         }
         records
             .into_iter()
-            .try_for_each(|row| self.push_prepared(row))?;
-        if let (Some(total), Some(strands)) = (&mut self.strands, strands) {
-            total.join(strands);
-        }
-        Ok(())
+            .try_for_each(|row| self.push_prepared(row))
     }
 
     fn push_prepared(&mut self, prepared: PreparedRecord) -> Result<(), String> {
@@ -185,6 +178,9 @@ impl<'a> DownstreamConsumers<'a> {
             *self.fragment_lengths.entry(bp).or_default() += 1;
         }
         self.contigs.add(prepared.contig);
+        if let (Some(strands), Some(vote)) = (&mut self.strands, prepared.strand) {
+            strands.observe(vote);
+        }
         let mut rows = prepared.rows;
         if let Some(bam) = &mut self.bam {
             let unresolved = std::mem::take(&mut rows.unresolved);
@@ -386,6 +382,8 @@ fn finalize(
     let execution_summary = ExecutionReport {
         invocation: if run.is_some() { "run" } else { "export" },
         citlali_version: crate::version(),
+        reference_format_version: ARTIFACT_FORMAT_VERSION,
+        fragment_format_version: artifact.as_ref().map(|_| FORMAT_VERSION),
         memory: None,
         mapping_workers: run.map(|stats| stats.active_worker_count),
         mapper_memory_budget_bytes: run.map(|stats| stats.memory.limit_bytes),

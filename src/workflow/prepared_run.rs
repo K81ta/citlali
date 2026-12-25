@@ -35,7 +35,6 @@ struct PreparedChunk<'a> {
     rows_bytes: usize,
     frames: EncodedRecords,
     meth: Option<EvidenceBuilder<'a>>,
-    strands: Option<crate::report::BisulfiteStrandReport>,
     credit: MemoryAccount,
 }
 
@@ -65,7 +64,6 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
                 .meth
                 .as_ref()
                 .map(|m| m.fork_with_reserve(&credit.budget, credit.progress_reserve_bytes)),
-            strands: self.preparer.strand_tally(),
             credit,
         }))
     }
@@ -94,7 +92,7 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
             .map_err(|e| RuntimeError::Sink(e.to_string()))?;
         let prepared = self
             .preparer
-            .prepare(record, key, chunk.meth.as_mut(), chunk.strands.as_mut())
+            .prepare(record, key, chunk.meth.as_mut())
             .map_err(RuntimeError::Sink)?;
         chunk.rows_bytes = chunk.rows_bytes.saturating_add(prepared.rows.heap_bytes());
         let required = fixed
@@ -149,7 +147,6 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
             records,
             frames,
             meth,
-            strands,
             credit: _credit,
             ..
         } = *chunk;
@@ -157,7 +154,7 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
             Some(writer) => writer.push_chunk(first, &frames, tally)?,
             None => self.tally.append(tally).map_err(|e| e.to_string())?,
         }
-        self.downstream.push_batch(records, meth, strands)
+        self.downstream.push_batch(records, meth)
     }
 }
 

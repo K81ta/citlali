@@ -232,22 +232,22 @@ impl Plan {
                 });
             }
         }
-        let trim_ids: BTreeMap<_, _> = sweep
-            .iter()
-            .map(|s| ((s.axis, s.trim), s.condition))
-            .collect();
-        for s in &sweep {
-            if s.trim == 0 {
-                continue;
-            }
-            for (kind, t) in [("from_zero", 0), ("adjacent", s.trim - 1)] {
-                if let Some(&from) = trim_ids.get(&(s.axis, t)) {
+        for series in sweep.chunk_by(|a, b| a.axis == b.axis) {
+            let zero = series.first().filter(|s| s.trim == 0);
+            for (previous, next) in series.iter().zip(series.iter().skip(1)) {
+                let mut add_edge = |from: &TrimPoint, kind| {
                     edges.push(Edge {
-                        from,
-                        to: s.condition,
-                        axis: Some(s.axis),
+                        from: from.condition,
+                        to: next.condition,
+                        axis: Some(next.axis),
                         kind,
                     });
+                };
+                if let Some(zero) = zero {
+                    add_edge(zero, "from_zero");
+                }
+                if previous.trim != 0 {
+                    add_edge(previous, "adjacent");
                 }
             }
         }
@@ -277,6 +277,66 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trim_edges_use_the_previous_measured_point_without_repeating_zero() {
+        let trim_edges = |range: &str, ends: &[Axis]| {
+            let plan = Plan::new(
+                Condition {
+                    trim: [0; 4],
+                    ignore: [0; 4],
+                },
+                ends,
+                Some(range.parse().unwrap()),
+                None,
+                true,
+                1_000_000,
+            )
+            .unwrap();
+            plan.edges
+                .iter()
+                .map(|e| {
+                    let axis = e.axis.unwrap();
+                    (
+                        axis,
+                        plan.conditions[e.from].trim[axis],
+                        plan.conditions[e.to].trim[axis],
+                        e.kind,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            trim_edges("0:3:1", &[Axis::R1Five]),
+            [
+                (0, 0, 1, "from_zero"),
+                (0, 0, 2, "from_zero"),
+                (0, 1, 2, "adjacent"),
+                (0, 0, 3, "from_zero"),
+                (0, 2, 3, "adjacent"),
+            ],
+        );
+        assert_eq!(
+            trim_edges("0:10:5", &[Axis::R1Five, Axis::R2Five]),
+            [
+                (0, 0, 5, "from_zero"),
+                (0, 0, 10, "from_zero"),
+                (0, 5, 10, "adjacent"),
+                (1, 0, 5, "from_zero"),
+                (1, 0, 10, "from_zero"),
+                (1, 5, 10, "adjacent"),
+            ],
+        );
+        assert_eq!(
+            trim_edges("6:12:2", &[Axis::R1Three]),
+            [
+                (2, 6, 8, "adjacent"),
+                (2, 8, 10, "adjacent"),
+                (2, 10, 12, "adjacent")
+            ],
+        );
+    }
+
     #[test]
     fn independent_ends_share_only_identical_complete_settings() {
         let r = "0:15:1".parse().unwrap();

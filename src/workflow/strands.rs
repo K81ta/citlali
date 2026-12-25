@@ -1,68 +1,65 @@
-//! Bisulfite strand QC from selected sources, before duplicate grouping.
+//! Bisulfite strand QC from mapped fragments, before duplicate grouping.
 use crate::fragment_record::{
-    ChemistryComparison, FragmentRecord, GenomicOrientation, MIN_CORRESPONDENCE_QUALITY,
+    ChemistryComparison, FragmentRecord, GenomicOrientation, MappingState,
+    MIN_CORRESPONDENCE_QUALITY,
 };
-use crate::report::{BisulfiteStrandCounts, BisulfiteStrandReport};
+use crate::report::BisulfiteStrandCounts;
 
-impl BisulfiteStrandReport {
-    pub(super) fn observe(&mut self, record: &FragmentRecord) {
-        let Some(alignment) = &record.representative else {
-            return;
-        };
-        let split = alignment.segments.len() > 1;
-        let counts = if split {
-            &mut self.split_sources
-        } else {
-            &mut self.single_source_fragments
-        };
-        for (index, (segment, source)) in alignment
-            .segments
-            .iter()
-            .zip(&record.component_confidence)
-            .enumerate()
-        {
-            // Orientation is in the R1 frame, even when this source has only R2.
-            let mapq = record.projected_mapq(split.then_some(index));
-            counts.observe(segment.orientation, source.assignment.chemistry, mapq);
+/// One compact vote per mapped methylation fragment, independent of the
+/// number of sources, mates, and output records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum BisulfiteStrand {
+    Ot,
+    Ctot,
+    Ctob,
+    Ob,
+    Unclassified,
+}
+
+impl BisulfiteStrand {
+    pub(super) fn vote(record: &FragmentRecord) -> Option<Self> {
+        use ChemistryComparison::{Dna, C2T, G2A};
+        use GenomicOrientation::{Forward, Reverse};
+        if record.state != MappingState::Mapped {
+            return None;
         }
-    }
-
-    pub(super) fn join(&mut self, other: Self) {
-        self.single_source_fragments
-            .join(other.single_source_fragments);
-        self.split_sources.join(other.split_sources);
+        let segments = record
+            .representative
+            .as_ref()
+            .map(|r| r.segments.as_slice());
+        let vote = match (segments, record.component_confidence.as_slice()) {
+            (Some([segment]), [source])
+                if !record.equal_best_distinct_identity
+                    && record
+                        .projected_mapq(None)
+                        .is_some_and(|q| q >= MIN_CORRESPONDENCE_QUALITY) =>
+            {
+                // Saved orientation is in the R1 frame, even when only R2 maps.
+                match (segment.orientation, source.assignment.chemistry) {
+                    (Forward, C2T) => Self::Ot,
+                    (Reverse, C2T) => Self::Ctot,
+                    (Forward, G2A) => Self::Ctob,
+                    (Reverse, G2A) => Self::Ob,
+                    (_, Dna) => Self::Unclassified,
+                }
+            }
+            _ => Self::Unclassified,
+        };
+        Some(vote)
     }
 }
 
 impl BisulfiteStrandCounts {
-    fn observe(
-        &mut self,
-        orientation: GenomicOrientation,
-        chemistry: ChemistryComparison,
-        mapq: Option<u8>,
-    ) {
-        use ChemistryComparison::{Dna, C2T, G2A};
-        use GenomicOrientation::{Forward, Reverse};
-        if mapq.is_none_or(|q| q < MIN_CORRESPONDENCE_QUALITY) {
-            self.unclassified += 1;
-            return;
-        }
-        let count = match (orientation, chemistry) {
-            (Forward, C2T) => &mut self.ot,
-            (Reverse, C2T) => &mut self.ctot,
-            (Forward, G2A) => &mut self.ctob,
-            (Reverse, G2A) => &mut self.ob,
-            (_, Dna) => &mut self.unclassified,
+    pub(super) fn observe(&mut self, vote: BisulfiteStrand) {
+        let count = match vote {
+            BisulfiteStrand::Ot => &mut self.ot,
+            BisulfiteStrand::Ctot => &mut self.ctot,
+            BisulfiteStrand::Ctob => &mut self.ctob,
+            BisulfiteStrand::Ob => &mut self.ob,
+            BisulfiteStrand::Unclassified => &mut self.unclassified,
         };
         *count += 1;
-    }
-
-    fn join(&mut self, other: Self) {
-        self.ot += other.ot;
-        self.ctot += other.ctot;
-        self.ctob += other.ctob;
-        self.ob += other.ob;
-        self.unclassified += other.unclassified;
     }
 }
 
@@ -71,12 +68,13 @@ mod tests {
     use super::*;
     use crate::fragment_record::{
         ComponentAssignment, ComponentConfidence, ComponentMapqEvidence, FragmentRelation,
-        MappingState, MapqEvidence, RawTemplateRead, RepresentativeAlignment,
-        RepresentativeSegment,
+        MapqEvidence, RawTemplateRead, RepresentativeAlignment, RepresentativeSegment,
     };
 
     #[test]
-    fn separates_fragment_and_split_source_denominators() {
+    fn one_vote_per_mapped_fragment_including_unclassified_placements() {
+        assert_eq!(size_of::<Option<BisulfiteStrand>>(), 1);
+        use BisulfiteStrand::{Ctot, Unclassified};
         use ChemistryComparison::{C2T, G2A};
         use GenomicOrientation::{Forward, Reverse};
         let source = |chemistry| {
@@ -129,10 +127,22 @@ mod tests {
             component_confidence: vec![source(C2T)],
         };
 
-        let mut counts = BisulfiteStrandReport::default();
-        counts.observe(&record); // CTOT, single source
-        record.mapq_evidence = None;
-        counts.observe(&record); // no reported fragment MAPQ
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
+        record.search_limited = true;
+        assert_eq!(record.projected_mapq(None), Some(20));
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
+        record.mapq_evidence.as_mut().unwrap().unresolved_competitor = true;
+        assert_eq!(record.projected_mapq(None), Some(19));
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
+        record.mapq_evidence.as_mut().unwrap().unresolved_competitor = false;
+        record.search_limited = false;
+        record.equal_best_distinct_identity = true;
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
+        record.equal_best_distinct_identity = false;
+        let mapq = record.mapq_evidence.take();
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
+        record.mapq_evidence = mapq;
+
         record
             .representative
             .as_mut()
@@ -140,18 +150,9 @@ mod tests {
             .segments
             .push(segment(Forward));
         record.component_confidence.push(source(G2A));
-        let mut another_block = BisulfiteStrandReport::default();
-        another_block.observe(&record); // CTOT and CTOB, split (source MAPQ)
-        record.equal_best_distinct_identity = true;
-        another_block.observe(&record); // two unclassified sources
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
+        record.state = MappingState::Unmapped;
         record.representative = None;
-        another_block.observe(&record); // no placement does not change either row
-        counts.join(another_block);
-
-        assert_eq!(counts.single_source_fragments.ctot, 1);
-        assert_eq!(counts.single_source_fragments.unclassified, 1);
-        assert_eq!(counts.split_sources.ctot, 1);
-        assert_eq!(counts.split_sources.ctob, 1);
-        assert_eq!(counts.split_sources.unclassified, 2);
+        assert_eq!(BisulfiteStrand::vote(&record), None);
     }
 }

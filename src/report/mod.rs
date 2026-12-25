@@ -38,7 +38,7 @@ pub struct MappingReport {
     pub counts: MappingCounts,
     pub fragment_lengths: FragmentLengthReport,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub bisulfite_strands: Option<BisulfiteStrandReport>,
+    pub bisulfite_strands: Option<BisulfiteStrandCounts>,
     pub end_intervals: FragmentEndIntervals,
     pub molecule_grouping: MoleculeGroupingPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,13 +47,7 @@ pub struct MappingReport {
     pub sample_library: SampleLibraryReport,
 }
 
-/// Two denominators: sequenced fragments with one source, and sources of split placements.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-pub struct BisulfiteStrandReport {
-    pub single_source_fragments: BisulfiteStrandCounts,
-    pub split_sources: BisulfiteStrandCounts,
-}
-
+/// Each mapped fragment has one count, before duplicate grouping.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct BisulfiteStrandCounts {
     pub ot: u64,
@@ -141,6 +135,8 @@ pub struct ContigReport {
 pub struct ExecutionReport {
     pub invocation: &'static str,
     pub citlali_version: &'static str,
+    pub reference_format_version: u32,
+    pub fragment_format_version: Option<u32>,
     pub methylation_settings: Option<MethylationSettings>,
     pub bam_records: Option<u64>,
     pub mapped_bam_records: Option<u64>,
@@ -268,6 +264,8 @@ mod tests {
             execution_summary: ExecutionReport {
                 invocation: "export",
                 citlali_version: "test",
+                reference_format_version: crate::reference::ARTIFACT_FORMAT_VERSION,
+                fragment_format_version: None,
                 methylation_settings: None,
                 bam_records: None,
                 mapped_bam_records: None,

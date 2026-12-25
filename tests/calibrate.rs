@@ -174,6 +174,41 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
     assert!(comparison.contains("Fixed ignore: 5′ 4,2; 3′ 1,0 bp (R1,R2)"));
     let changes = fs::read_to_string(trim.join("calibrate-changes.tsv")).unwrap();
     assert!(changes.contains("\tr2-5p\tfrom_zero\t"));
+    let assert_edges = |out: &Path, expected: &[&str]| {
+        let file = fs::read_to_string(out.join("calibrate-changes.tsv")).unwrap();
+        let edges: Vec<_> = file
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').take(4).collect::<Vec<_>>().join("\t"))
+            .collect();
+        assert_eq!(edges, expected);
+    };
+    let coarse = screen(
+        "coarse-trim",
+        true,
+        &["--ends", "r2-5p", "--trim-range", "0:10:5"],
+    );
+    assert_edges(
+        &coarse,
+        &[
+            "0\t1\tr2-5p\tfrom_zero",
+            "0\t2\tr2-5p\tfrom_zero",
+            "1\t2\tr2-5p\tadjacent",
+        ],
+    );
+    let no_zero = screen(
+        "nonzero-trim",
+        false,
+        &["--ends", "r1-3p", "--trim-range", "6:12:3"],
+    );
+    assert_edges(
+        &no_zero,
+        &["0\t1\tr1-3p\tadjacent", "1\t2\tr1-3p\tadjacent"],
+    );
+    let comparison = fs::read_to_string(no_zero.join("calibrate-comparison.svg")).unwrap();
+    assert!(comparison.contains("Read placement vs previous trim"));
+    assert!(!comparison.contains("placement vs 0 bp trim"));
+
     let point = screen(
         "one-trim-point",
         false,

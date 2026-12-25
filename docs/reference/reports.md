@@ -51,9 +51,9 @@ Physical counts describe the original observations and inferred geometry of each
 
 ### `bisulfite_strands`
 
-`single_source_fragments` counts each mapped single-end read or read pair placed on one genomic source once, before duplicate grouping. It uses the fragment MAPQ. `split_sources` counts each source of a split placement once and uses that source's MAPQ, so one split fragment can contribute more than once to this row. Two mates on the same source count once, even when they do not overlap. A source with only R2 aligned is still classified in the orientation of R1.
+Every mapped single-end read or read pair contributes exactly once, before duplicate grouping. The sum of `ot`, `ctot`, `ctob`, `ob`, and `unclassified` equals `mapping_summary.mapped`. Unmapped fragments do not contribute. Two mates on the same source count once, even when they do not overlap. A fragment with only R2 aligned is still classified in the orientation of R1.
 
-Each object has `ot`, `ctot`, `ctob`, `ob`, and `unclassified` counts. Placements below MAPQ 20, including fragments with tied best placements, and placements without a stored MAPQ are unclassified; unmapped fragments are not included. A strand's percentage is its count divided by the sum of the four named strands in that object. A tied fragment can still yield methylation observations at a resolved source, but it does not contribute to these percentages.
+The four named strands require a single source and a fragment MAPQ of at least 20. Split or tied placements, and fragments with a lower or missing MAPQ, are unclassified. A strand's percentage is its share of the sum of the four named strands, not of all mapped fragments. Unclassified fragments can still yield methylation observations at a resolved source.
 
 | Strand | R1 orientation against the reference | Reference conversion |
 | --- | --- | --- |
@@ -86,6 +86,8 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | --- | --- |
 | `invocation` | `run` or `export` |
 | `citlali_version` | CITLALI software version that wrote this report |
+| `reference_format_version` | Format of the prepared reference opened for this invocation |
+| `fragment_format_version` | Format of the archive written by `run` or read by `export`. Null for `run --no-fragments`. |
 | `methylation_settings` | Effective coverage settings when coverage ran |
 | `bam_records`, `mapped_bam_records` | BAM record and mapped-record counts |
 | `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |

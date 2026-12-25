@@ -77,34 +77,20 @@ fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
     html.push_str("</tbody></table></div>");
 }
 
-fn bisulfite_strands(html: &mut String, report: super::BisulfiteStrandReport) {
-    html.push_str("<h2>Bisulfite strands</h2><section class=\"card\"><p class=\"soft\">Counts before duplicate grouping. Percentages are shares of the classified entries in each row.</p>");
-    let mut rows = Vec::new();
-    for (label, counts, show_when_empty) in [
-        (
-            "Single-source fragments",
-            report.single_source_fragments,
-            true,
-        ),
-        ("Sources in split placements", report.split_sources, false),
-    ] {
-        let strands = counts.classified();
-        let total: u64 = strands.into_iter().sum();
-        if !show_when_empty && total == 0 && counts.unclassified == 0 {
-            continue;
-        }
-        let mut row = vec![label.to_owned()];
-        row.extend(strands.map(|n| format!("{} ({})", count(n), percent(n, total, 1))));
-        row.push(count(total));
-        row.push(count(counts.unclassified));
-        rows.push(row);
-    }
+fn bisulfite_strands(html: &mut String, counts: super::BisulfiteStrandCounts) {
+    html.push_str("<h2>Bisulfite strands</h2><section class=\"card\"><p class=\"soft\">Each mapped fragment counts once, before duplicate grouping. Percentages are shares of classified fragments.</p>");
+    let strands = counts.classified();
+    let total: u64 = strands.into_iter().sum();
+    let mut row = vec!["Mapped fragments".to_owned()];
+    row.extend(strands.map(|n| format!("{} ({})", count(n), percent(n, total, 1))));
+    row.push(count(total));
+    row.push(count(counts.unclassified));
     number_table(
         html,
         &["", "OT", "CTOT", "CTOB", "OB", "Classified", "Unclassified"],
-        &rows,
+        &[row],
     );
-    html.push_str("<p class=\"soft note\">Classification requires MAPQ of at least 20. Tied placements are unclassified, and unmapped fragments are not shown. Compare the observed strands with your library protocol.</p></section>");
+    html.push_str("<p class=\"soft note\">Classification requires one source and a fragment MAPQ of at least 20. Split, tied and low-confidence placements are unclassified. Unmapped fragments are excluded. Compare the observed strands with your library protocol.</p></section>");
 }
 
 fn per_contig(html: &mut String, report: &PerContigReport) {
