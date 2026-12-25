@@ -40,14 +40,16 @@ struct PreparedBlock<'a> {
 
 struct Job<'a> {
     block: StoredBlock,
-    done: Sender<(StoredBlock, Result<PreparedBlock<'a>, String>)>,
+    done: Sender<Result<PreparedBlock<'a>, StoredBlock>>,
 }
 
 impl<'a> Context<'a> {
     fn run(&self, Job { block, done }: Job<'a>) {
-        let prepared = self.prepare(&block);
+        // Only a serial retry needs the stored payload. Release its
+        // bytes and parent-budget credit before handing off a success.
+        let result = self.prepare(&block).map_err(|_| block);
         // Nobody waits after an error of the caller.
-        let _ = done.send((block, prepared));
+        let _ = done.send(result);
     }
 
     fn prepare(&self, block: &StoredBlock) -> Result<PreparedBlock<'a>, String> {
@@ -150,17 +152,20 @@ pub(super) fn blocks(
                 }
                 done => done.ok(),
             };
-            let (block, prepared) = done.ok_or("export thread stopped")?;
+            let prepared = done.ok_or("export thread stopped")?;
             waiting.pop_front();
-            let Ok(prepared) = prepared else {
-                reader.start_block(block)?;
-                while let Some((record, key)) = reader.next_in_block(rekey)? {
-                    downstream.push(&record, key)?;
+            match prepared {
+                Ok(prepared) => {
+                    reader.tally_block(prepared.tally)?;
+                    downstream.push_batch(prepared.records, prepared.meth)?;
                 }
-                continue;
-            };
-            reader.tally_block(prepared.tally)?;
-            downstream.push_batch(prepared.records, prepared.meth)?;
+                Err(block) => {
+                    reader.start_block(block)?;
+                    while let Some((record, key)) = reader.next_in_block(rekey)? {
+                        downstream.push(&record, key)?;
+                    }
+                }
+            }
         }
     })
 }
