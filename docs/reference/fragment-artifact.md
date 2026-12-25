@@ -51,17 +51,17 @@ A complete decode validates the following properties.
 - Format version, bounded lengths, and block CRCs
 - Fragment ordinal continuity and consistency with the library’s single-end or paired-end layout
 - Annotation ranges, representative alignments, segment assignments, and confidence evidence
-- Common correspondence and boundary facts used to derive molecule identity
+- Common correspondence and boundary facts
 - Reference identity and contig dictionary
 - Trailer checksum, fragment total and mapped/unmapped totals, stream digest, and EOF
 
 A consumer must reach the completed trailer for full artifact validation. Other summary counts are kept as recorded by the producer for reporting, not recomputed for validation.
 
-Molecule grouping uses the 5′ reference edge of each mate's first nontechnical template observation. An edge must be common to all optimal paths; if that observation has no usable edge or is later masked, no other base replaces it. Contig and orientation come from the saved raw correspondence for the same observation.
+Molecule grouping uses the unclipped 5′ end of each mate in the deterministic representative alignment. It is extended outward from the mate's earliest aligned base in a source that does not tie. A tied source supplies the end only when the mate has no other. The key combines these ends with their contig and orientation, the read role and conversion strand for bisulfite libraries, and the resolved fragment length, if known, for single-end reads. Coordinates withheld from the common correspondence do not affect the key.
 
-The all-best facts store one optional endpoint boundary per mate, in R1/R2 order. The representative alignment records transitions between its segments.
+Format 8 still stores one optional endpoint boundary per mate in the all-best facts, in R1/R2 order. The representative alignment records transitions between its segments.
 
-Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role in the keys. It is used only to [choose the representative](bam.md#duplicate-marking) of a group.
+Downstream processing derives molecule keys and group identifiers from the representative alignment. MAPQ plays no role in the keys. It is used only to [choose the representative](bam.md#duplicate-marking) of a group.
 
 The header starts with a format number. `citlali export` reads only the current fragment format. Run `citlali --version` to see the format supported by your executable. See [Compatibility](compatibility.md).
 

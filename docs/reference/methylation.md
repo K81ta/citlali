@@ -214,8 +214,8 @@ Late sequencing cycles can fail, so that the 3′ end of a read is mostly errors
 
 For each mate, starting from its 5′ end within an aligned part of a source:
 
-1. The **anchor** is the end of the last run of at least 8 consecutive bases that fit the reference, counting converted cytosines as a fit. A mismatch, an insertion or a deletion ends a run.
-2. The costs of all mismatches, insertions and deletions after the anchor are added up. A mismatch costs less when its base quality is low. Bases left unassigned at the 3′ end add the cost of one gap.
+1. The **anchor** is the end of the last run of at least 8 consecutive bases that fit the reference, counting converted cytosines as a fit. A mismatch, an N, an insertion or a deletion ends a run.
+2. The costs of all mismatches, insertions and deletions after the anchor are added up. A mismatch costs less when its base quality is low. Bases left unassigned at the 3′ end add the cost of a one-base gap, regardless of how many bases are unassigned.
 3. If this sum is at least the cost of starting another genomic source, the aligned bases after the anchor are withheld.
 
 A single mismatch or a short gap near the end is therefore not enough. The rule does not apply if the mate has no anchor in that part, or if the mate continues in another part after it. A base that the other mate also covers stays when it lies within the anchored part of that mate.
