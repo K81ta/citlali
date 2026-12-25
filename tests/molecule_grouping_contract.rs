@@ -1544,6 +1544,111 @@ fn unlink_mates(record: &mut FragmentRecord) {
 }
 
 #[test]
+fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // A fixed pseudorandom sequence, so that every placement is unique.
+    let mut state = 1_u32;
+    let genome: Vec<u8> = (0..600)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            b"ACGT"[(state >> 16) as usize % 4]
+        })
+        .collect();
+    let fasta = root.join("ref.fa");
+    fs::write(&fasta, [b">chr1\n", &genome[..], b"\n"].concat()).unwrap();
+    let prepared = root.join("ref");
+    citlali::reference::prepare_reference(&fasta, &prepared).unwrap();
+    let reverse = |bases: &[u8]| -> Vec<u8> {
+        let complement = |base| match base {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        };
+        bases.iter().rev().map(|&base| complement(base)).collect()
+    };
+    let convert = |bases: &[u8], from, to| -> Vec<u8> {
+        let replace = |&base: &u8| if base == from { to } else { base };
+        bases.iter().map(replace).collect()
+    };
+    let mates = |template: &[u8]| [template[..80].to_vec(), reverse(template)[..80].to_vec()];
+    let (template, other) = (&genome[100..300], &genome[100..310]);
+    let swapped = |[first, second]: [Vec<u8>; 2]| [second, first];
+    let unplaced = vec![b'A'; 80];
+    let [left, right] = mates(template);
+    let dna = [
+        ("f1r2", mates(template)),
+        ("f2r1", swapped(mates(template))),
+        ("left-in-r2", [unplaced.clone(), left]),
+        ("right-in-r2", [unplaced, right]),
+        ("longer", swapped(mates(other))),
+    ];
+    let strand = |from, to| mates(&convert(template, from, to));
+    let meth = [
+        ("ot", strand(b'C', b'T')),
+        ("ctot", swapped(strand(b'C', b'T'))),
+        ("ctob", strand(b'G', b'A')),
+        ("ob", swapped(strand(b'G', b'A'))),
+    ];
+    for (mode, options, pairs, copies) in [
+        (
+            "dna",
+            &["-e", "bam"][..],
+            &dna[..],
+            &["f2r1", "left-in-r2", "right-in-r2"][..],
+        ),
+        ("meth", &["-e", "bam", "-d", "non-directional"], &meth, &[]),
+    ] {
+        let reads = [1, 2].map(|mate| root.join(format!("{mode}_{mate}.fq")));
+        for (mate, path) in reads.iter().enumerate() {
+            let quality = "I".repeat(80);
+            let text: String = pairs
+                .iter()
+                .map(|(name, reads)| {
+                    let read = std::str::from_utf8(&reads[mate]).unwrap();
+                    format!("@{name}\n{read}\n+\n{quality}\n")
+                })
+                .collect();
+            fs::write(path, text).unwrap();
+        }
+        let output = root.join(mode);
+        let mut arguments = vec![
+            "run",
+            mode,
+            "-r",
+            prepared.to_str().unwrap(),
+            "-1",
+            reads[0].to_str().unwrap(),
+            "-2",
+            reads[1].to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "-t",
+            "1",
+        ];
+        arguments.extend(options);
+        cli::assert_success(&cli::command(&arguments));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(output.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let flags: BTreeMap<String, bool> = bam
+            .records()
+            .map(|record| {
+                let record = record.unwrap();
+                (
+                    record.name().unwrap().to_string(),
+                    record.flags().is_duplicate(),
+                )
+            })
+            .collect();
+        assert_eq!(flags.len(), pairs.len());
+        assert_eq!(duplicates(&flags), copies, "{mode}");
+    }
+}
+
+#[test]
 fn pat_export_limits_the_called_span_and_keeps_strand_conflicts_unresolved() {
     const CONTIG_CPGS: usize = 4099;
     let dir = tempfile::tempdir().unwrap();

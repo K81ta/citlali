@@ -19,7 +19,7 @@ pub enum MoleculeGroupingPolicy {
 /// The mapped ends that identify a molecule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoleculeKey {
-    /// Both mates of a pair, in R1/R2 order.
+    /// Both mates of a pair, in R1/R2 order for WGBS and by position for DNA.
     Pair([MoleculeEndpoint; 2]),
     /// The only placed mate of a pair.
     OneMate(MoleculeEndpoint),
@@ -29,8 +29,11 @@ pub enum MoleculeKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoleculeEndpoint {
-    pub role: ReadRole,
+    /// Absent for DNA. PCR copies both strands of a duplex, and the copies of
+    /// one strand have R1 where those of the other have R2.
+    pub role: Option<ReadRole>,
     pub contig_id: u64,
+    /// The fragment’s orientation for WGBS, and the read’s own strand for DNA.
     pub orientation: GenomicOrientation,
     /// Base-between coordinate of the first raw base, as if every base before
     /// the first aligned one were aligned too. It can lie outside the contig.
@@ -93,7 +96,7 @@ impl FragmentRecord {
         }
         let ends = ReadRole::ALL.map(|role| self.molecule_endpoint(role));
         Complete(match (ends, &self.r2) {
-            ([Some(first), Some(second)], Some(_)) => MoleculeKey::Pair([first, second]),
+            ([Some(first), Some(second)], Some(_)) => MoleculeKey::pair(first, second),
             ([Some(end), None] | [None, Some(end)], Some(_)) => MoleculeKey::OneMate(end),
             ([Some(end), None], None) => MoleculeKey::SingleEnd(end, self.physical.fragment_length),
             _ => return Unavailable(Reason::EndpointUnresolved),
@@ -132,16 +135,24 @@ impl FragmentRecord {
             orientation,
             ..
         } = segments[source];
+        let (strand, unclipped_5p) = if orientation.reverses(role) {
+            let end = coordinate as i64 + 1 + raw_offset as i64;
+            (GenomicOrientation::Reverse, end)
+        } else {
+            let end = coordinate as i64 - raw_offset as i64;
+            (GenomicOrientation::Forward, end)
+        };
+        let chemistry = self.component_confidence[source].assignment.chemistry;
+        let (role, orientation) = match chemistry {
+            ChemistryComparison::Dna => (None, strand),
+            ChemistryComparison::C2T | ChemistryComparison::G2A => (Some(role), orientation),
+        };
         Some(MoleculeEndpoint {
             role,
             contig_id,
             orientation,
-            unclipped_5p: if orientation.reverses(role) {
-                coordinate as i64 + 1 + raw_offset as i64
-            } else {
-                coordinate as i64 - raw_offset as i64
-            },
-            chemistry: self.component_confidence[source].assignment.chemistry,
+            unclipped_5p,
+            chemistry,
         })
     }
 }
@@ -159,6 +170,16 @@ enum KeyKind {
 impl MoleculeKey {
     /// The bytes that identify the shared end at the start of an encoded key.
     pub(crate) const END_BYTES: usize = 19;
+
+    fn pair(first: MoleculeEndpoint, second: MoleculeEndpoint) -> Self {
+        let mut ends = [first, second];
+        // Stable, and WGBS ends differ in their role.
+        ends.sort_by_key(|end| {
+            let position = (end.contig_id, end.unclipped_5p, end.orientation);
+            (end.role, end.role.is_none().then_some(position))
+        });
+        Self::Pair(ends)
+    }
 
     /// Keys with the same first end sort together, pairs before a fragment
     /// with only that mate placed.
@@ -203,7 +224,8 @@ impl MoleculeEndpoint {
 
     fn encode_end(self, bytes: &mut Vec<u8>) {
         let start = bytes.len();
-        bytes.extend_from_slice(&[self.role as u8, chemistry_byte(self.chemistry)]);
+        let role = self.role.map_or(0, |role| role as u8);
+        bytes.extend_from_slice(&[role, chemistry_byte(self.chemistry)]);
         bytes.extend_from_slice(&self.contig_id.to_be_bytes());
         bytes.push(u8::from(self.orientation == GenomicOrientation::Reverse));
         // Flipping the sign bit makes the byte order the numeric order.
@@ -338,7 +360,7 @@ mod tests {
             (GenomicOrientation::Forward, [10, 21]),
             (GenomicOrientation::Reverse, [11, 20]),
         ] {
-            let record = record(ChemistryComparison::Dna, orientation, true);
+            let record = record(ChemistryComparison::C2T, orientation, true);
             assert_eq!(ends(&record), expected);
         }
     }
@@ -562,6 +584,87 @@ mod tests {
         assert_eq!(key(&original), key(&changed));
         let opposite = record(ChemistryComparison::G2A, GenomicOrientation::Forward, true);
         assert_ne!(key(&original), key(&opposite));
+    }
+
+    /// A pair whose mates align at raw offset zero, as `(contig, base, strand)`.
+    fn placed(source: ChemistryComparison, mates: [(u64, u64, char); 2]) -> FragmentRecord {
+        let mut record = split_record();
+        for (index, (contig_id, base, strand)) in mates.into_iter().enumerate() {
+            let role = ReadRole::ALL[index];
+            let forward = GenomicOrientation::Forward;
+            let orientation = if forward.reverses(role) == (strand == '-') {
+                forward
+            } else {
+                GenomicOrientation::Reverse
+            };
+            let segment = &mut record.representative.as_mut().unwrap().segments[index];
+            (segment.contig_id, segment.orientation) = (contig_id, orientation);
+            segment.reference_range = base..base + 1;
+            segment.columns.truncate(1);
+            segment.columns[0].1 = Some(base);
+            record.component_confidence[index].assignment.chemistry = source;
+        }
+        record
+    }
+
+    #[test]
+    fn dna_pairs_ignore_which_mate_read_which_end() {
+        let dna = |mates| key(&placed(ChemistryComparison::Dna, mates));
+        let swapped = |[a, b]: [_; 2]| [b, a];
+        let pairs = [
+            [(7, 10, '+'), (7, 40, '-')], // FR
+            [(7, 10, '-'), (7, 40, '+')], // RF
+            [(7, 10, '+'), (7, 40, '+')], // FF
+            [(7, 10, '-'), (7, 40, '-')], // RR
+            [(7, 40, '+'), (8, 10, '-')], // Chimeric
+        ];
+        let mut keys = Vec::new();
+        for pair in pairs {
+            assert_eq!(dna(pair), dna(swapped(pair)));
+            let marker = dna(pair).second_end_marker().unwrap();
+            assert_eq!(marker, dna(swapped(pair)).second_end_marker().unwrap());
+            // The key starts with one end and the marker with the other.
+            assert_ne!(
+                dna(pair).encode()[..MoleculeKey::END_BYTES],
+                marker[..MoleculeKey::END_BYTES]
+            );
+            keys.push(dna(pair).encode());
+        }
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), pairs.len());
+    }
+
+    #[test]
+    fn the_four_bisulfite_strands_keep_separate_keys() {
+        use ChemistryComparison::{C2T, G2A};
+        let pair = [(7, 10, '+'), (7, 40, '-')];
+        let swapped = [pair[1], pair[0]];
+        // OT, CTOB, CTOT and OB at the same outer coordinates.
+        let mut keys = [(C2T, pair), (G2A, pair), (C2T, swapped), (G2A, swapped)]
+            .map(|(source, mates)| key(&placed(source, mates)).encode())
+            .to_vec();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn one_placed_dna_mate_shares_the_end_with_either_role() {
+        let dna = |mates| placed(ChemistryComparison::Dna, mates);
+        let (left, right) = ((7, 10, '+'), (7, 40, '-'));
+        let only = |mut record: FragmentRecord, role| {
+            for segment in &mut record.representative.as_mut().unwrap().segments {
+                segment
+                    .columns
+                    .retain(|(atom, _)| atom.unwrap().first.role == role);
+            }
+            key(&record)
+        };
+        let end = only(dna([left, right]), ReadRole::R1);
+        assert!(matches!(end, MoleculeKey::OneMate(_)));
+        assert_eq!(end, only(dna([right, left]), ReadRole::R2));
+        assert_ne!(end, only(dna([right, left]), ReadRole::R1));
     }
 
     #[test]

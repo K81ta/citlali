@@ -599,7 +599,8 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
             b"NNNNNNNNNNATGCAGT".as_slice(),
             b"ATCAGT".as_slice(),
             GenomicOrientation::Reverse,
-            [17, 13],
+            // DNA ends are in genomic order, not mate order.
+            [13, 17],
         ),
     ] {
         let (_temp, reference, batch) = fixture(reference_sequence, b"ACTGAT", Some(b"CAG"));
