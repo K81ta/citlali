@@ -1,5 +1,7 @@
 # Compare methylation end settings
 
+> This guide describes the current source (`main`). The downloadable v0.4.0 release defaults to 1,024 fragments and sweeps both trim and ignore lengths from 0 to 15 bp. See the [v0.4.0 calibration guide](https://github.com/K81ta/citlali/blob/v0.4.0/docs/guide/calibrate.md) when using that release.
+
 Use `citlali calibrate meth` before mapping a large library when choosing how much of each read end to exclude. It runs the same mapper and molecule-level CpG caller as `run meth` on the same prefix of the input FASTQ(s). It measures alternatives; it does not choose or apply a setting. Use the prepared reference and FASTQs from [your WGBS workflow](../get-started.md) and the **same direction as your production run** (for example `pbat` if your library retains CTOT/CTOB).
 
 ```bash
@@ -22,7 +24,7 @@ Trimming changes placement and requires mapping again. The end profiles only cou
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --ignore-range 0:0:1 --pairs 4000 -o results/sample-trim
 ```
 
-With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. If you want the previous full sweep, use `--pairs 1024 --trim-range 0:15:1`. Compare trim settings within one report, not by comparing total counts between different prefixes.
+With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. To sweep trim lengths from 0 to 15 bp on the first 1,024 fragments, use `--pairs 1024 --trim-range 0:15:1`. Compare trim settings within one report, not by comparing total counts between different prefixes.
 
 Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
 
