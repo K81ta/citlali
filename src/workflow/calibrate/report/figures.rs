@@ -1,5 +1,5 @@
 //! Vector figures from the same integer counts written to the source tables.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use super::{PlacementRow, Report, AXES};
@@ -212,90 +212,71 @@ fn swatch(value: f64, max: f64) -> String {
         (244. - 117. * t) as u8
     )
 }
-struct Heat<'a> {
-    title: &'a str,
-    xs: &'a [u32],
-    ys: &'a [u32],
-    row_labels: Option<&'a [&'a str]>,
-    values: BTreeMap<(u32, u32), f64>,
-    ceiling: f64,
-    unit: &'a str,
-}
-impl Heat<'_> {
-    fn draw(&self, out: &mut String, frame: &Frame) {
-        frame.label(out, self.title);
-        if self.xs.is_empty() || self.ys.is_empty() {
-            return;
-        }
-        let nx = self.xs.len() as f64;
-        let ny = self.ys.len() as f64;
-        let (cw, ch) = (frame.w / nx, frame.h / ny);
-        write!(
-            out,
-            r##"<rect x="{}" y="{}" width="{}" height="{}" fill="white" stroke="#88999d"/>"##,
-            frame.x, frame.y, frame.w, frame.h
-        )
-        .unwrap();
-        for (col, &k) in self.xs.iter().enumerate() {
-            for (row, &i) in self.ys.iter().enumerate() {
-                let Some(&value) = self.values.get(&(k, i)) else {
-                    continue;
-                };
-                let x = frame.x + col as f64 * cw;
-                let y = frame.y + (self.ys.len() - 1 - row) as f64 * ch;
-                let paint = swatch(value, self.ceiling);
-                write!(out,r#"<rect x="{x:.2}" y="{y:.2}" width="{cw:.2}" height="{ch:.2}" fill="{paint}"><title>trim {k}; {}: {value:.2}{}</title></rect>"#,self.row_labels.map_or_else(||format!("ignore {i}"),|l|l[row].to_string()),self.unit).unwrap();
+fn length_heat(out: &mut String, frame: &Frame, points: &[(u32, [u64; 6])]) {
+    let labels = ["&lt;50", "50–99", "100–149", "150–199", "200–299", "≥300"];
+    let ceiling = points
+        .iter()
+        .flat_map(|(_, n)| n)
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let cw = frame.w / points.len() as f64;
+    let ch = frame.h / labels.len() as f64;
+    frame.label(out, "Mapped fragment lengths (bp)");
+    for (col, (trim, counts)) in points.iter().enumerate() {
+        let x = frame.x + col as f64 * cw;
+        for (row, (label, count)) in labels.iter().zip(*counts).enumerate() {
+            let y = frame.y + (labels.len() - 1 - row) as f64 * ch;
+            let paint = swatch(count as f64, ceiling as f64);
+            write!(out,r#"<rect x="{x:.2}" y="{y:.2}" width="{cw:.2}" height="{ch:.2}" fill="{paint}"><title>trim {trim}; {label}: {count}</title></rect>"#).unwrap();
+            if col == 0 {
+                write!(
+                    out,
+                    r#"<text x="{}" y="{:.2}" font-size="10" text-anchor="end">{label}</text>"#,
+                    frame.x - 3.,
+                    y + 0.5 * ch + 3.
+                )
+                .unwrap();
             }
         }
-        for (i, x) in self.xs.iter().enumerate() {
-            if nx > 6. && i != 0 && i + 1 != self.xs.len() {
-                continue;
-            }
+        if points.len() <= 6 || col == 0 || col + 1 == points.len() {
             write!(
                 out,
-                r#"<text x="{:.2}" y="{}" font-size="10" text-anchor="middle">{x}</text>"#,
-                frame.x + (i as f64 + 0.5) * cw,
+                r#"<text x="{:.2}" y="{}" font-size="10" text-anchor="middle">{trim}</text>"#,
+                x + 0.5 * cw,
                 frame.y + frame.h + 13.
             )
             .unwrap();
         }
-        for (i, y) in self.ys.iter().enumerate() {
-            if self.row_labels.is_none() && ny > 5. && i != 0 && i + 1 != self.ys.len() {
-                continue;
-            }
-            let text = self
-                .row_labels
-                .map_or_else(|| y.to_string(), |labels| labels[i].to_owned());
-            write!(
-                out,
-                r#"<text x="{}" y="{:.2}" font-size="10" text-anchor="end">{text}</text>"#,
-                frame.x - 3.,
-                frame.y + (ny - i as f64 - 0.5) * ch + 3.
-            )
-            .unwrap();
-        }
-        write!(
-            out,
-            r#"<text x="{}" y="{}" font-size="11">trim (bp); color: 0–{:.0}{}</text>"#,
-            frame.x,
-            frame.y + frame.h + 28.,
-            self.ceiling,
-            self.unit
-        )
-        .unwrap();
     }
+    write!(
+        out,
+        r#"<text x="{}" y="{}" font-size="11">trim (bp); color: 0–{ceiling}</text>"#,
+        frame.x,
+        frame.y + frame.h + 28.
+    )
+    .unwrap();
 }
-pub(super) fn comparison(r: &Report) -> String {
-    let axes: Vec<_> = (0..4)
-        .filter(|&a| r.sweep.iter().any(|s| s.axis == a))
-        .collect();
-    let h = 135 + axes.len() * 195;
+
+pub(super) fn comparison(r: &Report) -> Option<String> {
+    let series = AXES
+        .iter()
+        .enumerate()
+        .filter_map(|(axis, name)| {
+            let points: Vec<_> = r.sweep.iter().filter(|s| s.axis == axis).collect();
+            (points.len() > 1).then_some((axis, name, points))
+        })
+        .collect::<Vec<_>>();
+    if series.is_empty() {
+        return None;
+    }
+    let height = 135 + series.len() * 195;
     let mut out = svg(
         1150,
-        h,
-        "B. Placement and molecular quantification",
+        height,
+        "B. Placement and molecular quantification by trim",
         &format!(
-            "{} input {}. Gains, losses and moves are measured against the same series at trim=0.{}",
+            "{} input {}. Each series varies trim at one end, keeping ignore fixed.{}",
             r.actual_pairs,
             r.units(),
             if r.molecule_grouping == MoleculeGroupingPolicy::None {
@@ -305,185 +286,177 @@ pub(super) fn comparison(r: &Report) -> String {
             }
         ),
     );
-    for (row, &axis) in axes.iter().enumerate() {
-        let s: Vec<_> = r.sweep.iter().filter(|s| s.axis == axis).collect();
-        let xs: Vec<_> = s
+    for (row, (axis, name, points)) in series.into_iter().enumerate() {
+        let fixed = r.conditions[points[0].condition].setting;
+        let range = (
+            u64::from(points[0].trim),
+            u64::from(points.last().unwrap().trim),
+        );
+        let other_trim = AXES
             .iter()
-            .map(|v| v.trim)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let ys: Vec<_> = s
-            .iter()
-            .map(|v| v.ignore)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let range = (u64::from(xs[0]), u64::from(*xs.last().unwrap()));
-        let y = 112. + 195. * row as f64;
-        write!(
-            out,
-            r#"<text x="22" y="{}" font-weight="bold" font-size="16">{}</text>"#,
-            y - 33.,
-            AXES[axis]
-        )
-        .unwrap();
-        let fixed = r.conditions[s[0].condition].setting;
-        let fixed_values = |vals: [u32; 4]| {
-            vals.into_iter()
-                .enumerate()
-                .filter(|(end, _)| r.paired || end.is_multiple_of(2))
-                .map(|(end, n)| {
-                    if end == axis {
-                        "·".into()
-                    } else {
-                        n.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",")
+            .zip(fixed.trim)
+            .enumerate()
+            .filter(|(end, _)| *end != axis && (r.paired || end.is_multiple_of(2)))
+            .map(|(_, (label, n))| format!("{label} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ignore = if r.paired {
+            trim_label(fixed.ignore)
+        } else {
+            format!("5′ {}; 3′ {} bp", fixed.ignore[0], fixed.ignore[2])
         };
-        write!(out,r#"<text x="105" y="{}" font-size="12">Other ends fixed • trim [{}]; ignore [{}] • order: {}</text>"#,y-33.,fixed_values(fixed.trim),fixed_values(fixed.ignore),if r.paired {"R1 5′, R2 5′, R1 3′, R2 3′"} else {"R1 5′, R1 3′"}).unwrap();
-        let mut changes = BTreeMap::new();
-        if xs.contains(&0) {
-            changes.insert(0, [0, 0, 0]);
-        }
-        for c in &r.comparisons {
-            if c.axis == Some(axis)
-                && c.along == "trim"
-                && c.kind == "from_zero"
-                && let Some(d) = &c.placement
-            {
-                changes.insert(
-                    r.conditions[c.to].setting.trim[axis],
-                    [d.gained, d.lost, d.moved],
-                );
-            }
-        }
-        let p = Frame {
+        let y = 112. + 195. * row as f64;
+        write!(out,r#"<text x="22" y="{}" font-weight="bold" font-size="16">{name}</text><text x="105" y="{}" font-size="12">Other trim (bp): {other_trim} • Fixed ignore: {ignore}</text>"#,y-33.,y-33.).unwrap();
+        let frame = Frame {
             x: 59.,
             y,
             w: 180.,
             h: 90.,
         };
-        let ymax = changes
-            .values()
-            .flatten()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        p.label(&mut out, "Pairs vs 0 bp trim");
-        p.axes(&mut out, range.0, range.1, "0", &ymax.to_string());
-        for (idx, color) in [BLUE, ORANGE, GREEN].into_iter().enumerate() {
-            p.points(
-                &mut out,
-                changes.iter().map(|(&k, v)| (k as u64, v[idx] as f64)),
-                range,
-                ymax as f64,
-                color,
-            );
-        }
-        write!(
-            out,
-            r#"<text x="59" y="{}" font-size="11">trim (bp)</text>"#,
-            y + 118.
-        )
-        .unwrap();
-        let mut lengths = BTreeMap::new();
-        for v in &s {
-            let key = r.conditions[v.condition].placement;
-            if lengths.contains_key(&(v.trim, 0)) {
-                continue;
-            }
-            let mut bins = [0u64; 6];
-            for (k, n) in &r.placements[key].diagnostics.lengths {
-                if let Ok(length) = k.parse::<u64>() {
-                    bins[match length {
-                        0..=49 => 0,
-                        50..=99 => 1,
-                        100..=149 => 2,
-                        150..=199 => 3,
-                        200..=299 => 4,
-                        _ => 5,
-                    }] += n;
+        frame.label(
+            &mut out,
+            if r.paired {
+                "Pair placement vs 0 bp trim"
+            } else {
+                "Read placement vs 0 bp trim"
+            },
+        );
+        if range.0 == 0 {
+            let mut changes = BTreeMap::from([(0, [0, 0, 0])]);
+            for c in &r.comparisons {
+                if c.axis == Some(axis)
+                    && c.kind == "from_zero"
+                    && let Some(d) = &c.placement
+                {
+                    changes.insert(
+                        r.conditions[c.to].setting.trim[axis],
+                        [d.gained, d.lost, d.moved],
+                    );
                 }
             }
-            for (idx, value) in bins.into_iter().enumerate() {
-                lengths.insert((v.trim, idx as u32), value as f64);
+            let ymax = changes
+                .values()
+                .flatten()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            frame.axes(&mut out, range.0, range.1, "0", &ymax.to_string());
+            for (idx, color) in [BLUE, ORANGE, GREEN].into_iter().enumerate() {
+                frame.points(
+                    &mut out,
+                    changes.iter().map(|(&k, v)| (k as u64, v[idx] as f64)),
+                    range,
+                    ymax as f64,
+                    color,
+                );
             }
+            write!(
+                out,
+                r#"<text x="59" y="{}" font-size="11">trim (bp)</text>"#,
+                y + 118.
+            )
+            .unwrap();
+        } else {
+            write!(
+                out,
+                r#"<text x="59" y="{}" font-size="11">0 bp was not measured.</text>"#,
+                y + 24.
+            )
+            .unwrap();
         }
-        let labels = ["&lt;50", "50–99", "100–149", "150–199", "200–299", "≥300"];
-        let ceiling = lengths.values().copied().fold(0., f64::max);
-        Heat {
-            title: if r.paired {
-                "Mapped pairs by length (bp)"
-            } else {
-                "Known lengths (bp)"
-            },
-            xs: &xs,
-            ys: &[0, 1, 2, 3, 4, 5],
-            row_labels: Some(&labels),
-            values: lengths,
-            ceiling,
-            unit: "",
-        }
-        .draw(
+        let lengths: Vec<_> = points
+            .iter()
+            .map(|v| {
+                let mut bins = [0u64; 6];
+                let placement = r.conditions[v.condition].placement;
+                for (k, n) in &r.placements[placement].diagnostics.lengths {
+                    if let Ok(length) = k.parse::<u64>() {
+                        bins[match length {
+                            0..=49 => 0,
+                            50..=99 => 1,
+                            100..=149 => 2,
+                            150..=199 => 3,
+                            200..=299 => 4,
+                            _ => 5,
+                        }] += n;
+                    }
+                }
+                (v.trim, bins)
+            })
+            .collect();
+        length_heat(
             &mut out,
             &Frame {
                 x: 337.,
                 w: 177.,
-                ..p
+                ..frame
             },
+            &lengths,
         );
-        let mut retained = BTreeMap::new();
-        let mut rates = BTreeMap::new();
-        for v in s {
-            let c = &r.conditions[v.condition].counts;
-            let n = c.methylated + c.unmethylated;
-            retained.insert((v.trim, v.ignore), n as f64);
-            if n > 0 {
-                rates.insert((v.trim, v.ignore), 100. * c.methylated as f64 / n as f64);
-            }
-        }
-        let ceiling = retained.values().copied().fold(0., f64::max);
-        Heat {
-            title: "Molecule CpG calls (M+U)",
-            xs: &xs,
-            ys: &ys,
-            row_labels: None,
-            values: retained,
-            ceiling,
-            unit: "",
-        }
-        .draw(
+        let measured: Vec<_> = points
+            .iter()
+            .map(|p| {
+                let c = &r.conditions[p.condition].counts;
+                (
+                    u64::from(p.trim),
+                    c.methylated,
+                    c.methylated + c.unmethylated,
+                )
+            })
+            .collect();
+        let label = match r.molecule_grouping {
+            MoleculeGroupingPolicy::Coordinate => "Molecule",
+            MoleculeGroupingPolicy::None => "Fragment",
+        };
+        let plot = Frame {
+            x: 614.,
+            w: 190.,
+            ..frame
+        };
+        let ymax = measured
+            .iter()
+            .map(|&(_, _, n)| n)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        plot.label(&mut out, &format!("{label} CpG calls (M+U)"));
+        plot.axes(&mut out, range.0, range.1, "0", &ymax.to_string());
+        plot.points(
             &mut out,
-            &Frame {
-                x: 603.,
-                w: 190.,
-                ..p
-            },
+            measured.iter().map(|&(t, _, n)| (t, n as f64)),
+            range,
+            ymax as f64,
+            BLUE,
         );
-        Heat {
-            title: "Molecule CpG methylated (%)",
-            xs: &xs,
-            ys: &ys,
-            row_labels: None,
-            values: rates,
-            ceiling: 100.,
-            unit: "%",
-        }
-        .draw(
+        let plot = Frame {
+            x: 909.,
+            w: 190.,
+            ..frame
+        };
+        plot.label(&mut out, &format!("{label} CpG methylated (%)"));
+        plot.axes(&mut out, range.0, range.1, "0", "100");
+        plot.points(
             &mut out,
-            &Frame {
-                x: 897.,
-                w: 190.,
-                ..p
-            },
+            measured
+                .iter()
+                .filter(|&&(_, _, n)| n > 0)
+                .map(|&(t, m, n)| (t, 100. * m as f64 / n as f64)),
+            range,
+            100.,
+            BLUE,
         );
+        for x in [614, 909] {
+            write!(
+                out,
+                r#"<text x="{x}" y="{}" font-size="11">trim (bp)</text>"#,
+                y + 118.
+            )
+            .unwrap();
+        }
     }
-    write!(out,r#"<text x="24" y="{}"><tspan fill="{BLUE}">● gained</tspan>  <tspan fill="{ORANGE}">● lost</tspan>  <tspan fill="{GREEN}">● moved</tspan>  • Heatmaps: light = 0; dark = panel maximum; white = unmeasured/undefined.</text><text x="24" y="{}">Molecule panels: rows = additional ignore (bp). Only measured levels are shown. Unresolved fragment lengths are tabulated separately.</text></g></svg>"#,h-36,h-15).unwrap();
-    out
+    write!(out,r#"<text x="24" y="{}"><tspan fill="{BLUE}">● gained</tspan>  <tspan fill="{ORANGE}">● lost</tspan>  <tspan fill="{GREEN}">● moved</tspan> • Placement changes compared with 0 bp trim, where measured.</text><text x="24" y="{}">CpG panels show measured lengths only; zero CpG calls means no rate point. Unresolved fragment lengths are in the source tables.</text></g></svg>"#,height-36,height-15).unwrap();
+    Some(out)
 }
 
 #[cfg(test)]

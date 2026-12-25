@@ -9,7 +9,7 @@ use crate::workflow::calibrate::{self, Axis, Request, SweepRange};
 #[derive(Debug, Subcommand)]
 pub enum CalibrateCommand {
     #[command(
-        about = "Compare trim and ignore lengths on the first fragments of a methylation library"
+        about = "Profile read ends and compare explicit settings on the first fragments of a methylation library"
     )]
     Meth(MethCalibration),
 }
@@ -32,22 +32,15 @@ pub struct MethCalibration {
         value_enum,
         value_delimiter = ',',
         value_name = "END,...",
-        help = "Read ends to test one at a time (default: all ends present)"
+        help = "Read ends to vary with --trim-range (default: all ends present)"
     )]
     ends: Vec<Axis>,
     #[arg(
         long,
         value_name = "START:END:STEP",
-        help = "Trim lengths to test at each end, including END (default: keep --trim and --trim-3p fixed)"
+        help = "Trim lengths to test at each end (keep --ignore and --ignore-3p fixed)"
     )]
     trim_range: Option<SweepRange>,
-    #[arg(
-        long,
-        default_value = "0:15:1",
-        value_name = "START:END:STEP",
-        help = "Ignore lengths to test at each end for each placement, including END"
-    )]
-    ignore_range: SweepRange,
     #[arg(
         long,
         value_name = "TSV",
@@ -67,7 +60,12 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         .into_iter()
         .filter(|axis| paired || matches!(axis, Axis::R1Five | Axis::R1Three))
         .collect::<Vec<_>>();
-    let ends = if args.ends.is_empty() {
+    let ends = if args.trim_range.is_none() {
+        if !args.ends.is_empty() {
+            return Err("--ends requires --trim-range; the report shows profiles for all available read ends".into());
+        }
+        Vec::new()
+    } else if args.ends.is_empty() {
         allowed
     } else if args.ends.iter().all(|e| allowed.contains(e)) {
         args.ends
@@ -90,7 +88,6 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         pairs: args.pairs.get(),
         ends,
         trim_range: args.trim_range,
-        ignore_range: args.ignore_range,
         cases: args.cases,
         molecule_grouping: if args.no_dedup {
             MoleculeGroupingPolicy::None
