@@ -77,14 +77,12 @@ impl<'a> PatOutput<'a> {
         })
     }
 
-    /// Coordinates are canonical forward C positions, sorted and deduplicated
-    /// on this contig by the caller. The assigned span controls the length
-    /// limit. Only dots between called CpGs go into the output pattern.
+    /// Called CpGs in canonical forward coordinates, sorted and deduplicated
+    /// on this contig by the caller. Only gaps between calls become dots.
     pub(super) fn push_molecule(&mut self, contig: u64, calls: &[(u64, u8)]) -> Result<(), String> {
-        if !calls.iter().any(|&(_, base)| base != b'.') {
+        let Some((&(first, base), remaining)) = calls.split_first() else {
             return Ok(());
-        }
-        let (&(first, base), remaining) = calls.split_first().expect("informative call exists");
+        };
         let (contig_record, prefixes) = self.rank.contig(contig)?;
         let start = self.rank.position(contig_record, prefixes, first, None)?;
         let mut pattern = vec![base];
@@ -105,22 +103,10 @@ impl<'a> PatOutput<'a> {
             pattern.push(base);
             previous = (coordinate, site);
         }
-        let first_called = pattern
-            .iter()
-            .position(|&base| base != b'.')
-            .expect("informative call exists");
-        let last_called = pattern
-            .iter()
-            .rposition(|&base| base != b'.')
-            .expect("informative call exists");
-        pattern.truncate(last_called + 1);
-        if first_called > 0 {
-            drop(pattern.drain(..first_called));
-        }
         self.sorter
             .push(PatternRow {
                 contig,
-                start: start + first_called as u64,
+                start,
                 pattern,
             })
             .map_err(|e| e.to_string())?;
@@ -628,14 +614,13 @@ mod tests {
             output.push_molecule(1, &[(1, b'T'), (4, b'C')]).unwrap();
             for _ in 0..2 {
                 output
-                    .push_molecule(0, &[(511, b'C'), (514, b'.'), (516, b'T')])
+                    .push_molecule(0, &[(511, b'C'), (516, b'T')])
                     .unwrap();
             }
-            output
-                .push_molecule(0, &[(511, b'.'), (514, b'C'), (516, b'.')])
-                .unwrap();
-            output.push_molecule(0, &[(514, b'C')]).unwrap();
-            output.push_molecule(0, &[(514, b'.')]).unwrap();
+            for _ in 0..2 {
+                output.push_molecule(0, &[(514, b'C')]).unwrap();
+            }
+            output.push_molecule(0, &[]).unwrap();
             let stats = output.finish(1).unwrap();
             assert_eq!(
                 (stats.molecules, stats.patterns, stats.skipped_long),
@@ -733,51 +718,6 @@ mod tests {
     }
 
     #[test]
-    fn trimming_moves_the_pat_start_to_the_next_csi_bin() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let fasta = dir.join("test.fa");
-        let artifact = dir.join("ref");
-        let old_start = 1_usize << INDEX_MIN_SHIFT;
-        fs::write(&fasta, format!(">chr1\n{}\n", "CG".repeat(old_start + 3))).unwrap();
-        crate::reference::test_support::prepare_reference_base(&fasta, &artifact).unwrap();
-        let reference = CanonicalReference::open(&artifact).unwrap();
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let spill = SpillDiskTracker::new();
-        let config = ExternalSortConfig {
-            temp_root: dir.to_owned(),
-            run_budget_divisor: 2,
-            merge_fan_in: 2,
-        };
-        let path = dir.join("test.pat.gz");
-        let mut output = PatOutput::new(&reference, path, 6, &config, &memory, &spill).unwrap();
-        let coordinate = 2 * old_start as u64;
-        output
-            .push_molecule(
-                0,
-                &[
-                    (coordinate - 2, b'.'),
-                    (coordinate, b'C'),
-                    (coordinate + 2, b'.'),
-                ],
-            )
-            .unwrap();
-        let stats = output.finish(1).unwrap();
-        let index = csi::fs::read(&stats.index_path).unwrap();
-        let mut indexed = csi::io::IndexedReader::new(File::open(&stats.path).unwrap(), index);
-        let region = format!("chr1:{old_start}-{old_start}").parse().unwrap();
-        assert!(indexed.query(&region).unwrap().next().is_none());
-        let start = old_start + 1;
-        let region = format!("chr1:{start}-{start}").parse().unwrap();
-        let rows: Vec<_> = indexed
-            .query(&region)
-            .unwrap()
-            .map(|row| row.unwrap().as_ref().to_owned())
-            .collect();
-        assert_eq!(rows, [format!("chr1\t{start}\tC\t1")]);
-    }
-
-    #[test]
     fn overlong_patterns_are_omitted_not_split() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -808,13 +748,10 @@ mod tests {
         .unwrap();
         let last = 2 * MAX_PATTERN_CPGS as u64;
         output.push_molecule(0, &[(0, b'C'), (last, b'T')]).unwrap();
-        // Removing edge dots does not admit an overlong assigned span.
-        output.push_molecule(0, &[(0, b'.'), (last, b'T')]).unwrap();
-        output.push_molecule(0, &[(0, b'C'), (last, b'.')]).unwrap();
         let stats = output.finish(1).unwrap();
         assert_eq!(
             (stats.molecules, stats.patterns, stats.skipped_long),
-            (0, 0, 3)
+            (0, 0, 1)
         );
         let mut pat = String::new();
         bgzf::io::Reader::new(File::open(stats.path).unwrap())

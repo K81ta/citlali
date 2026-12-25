@@ -77,7 +77,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `per_contig` | Mapped fragments and methylation calls by reference contig |
 | `methylation_details` | Molecule/site and raw-cycle methylation information |
 | `mbias` | Optional cycle summaries; present when quantifying methylation unless `--no-mbias` is given |
-| `methylation_sites` | Rows emitted to the selected CpG coverage file |
+| `methylation_sites` | Rows emitted to the selected CpG coverage file. Zero when methylation was quantified without selecting `coverage`; null when methylation was not quantified. |
 | `unavailable_molecule_keys` | Fragments considered unavailable by the WGBS grouping policy, including partial-endpoint candidates |
 | `methylation_confidence_rejected_fragments` | Eligible fragments rejected by the methylation correspondence confidence checks |
 | `methylation_evidence_rows` | Cytosine-site rows sent to molecule/site aggregation |

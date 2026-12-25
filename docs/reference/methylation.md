@@ -87,7 +87,7 @@ Cytosines with an ambiguous context, or without a methylated or unmethylated cal
 - Calls on the two strands of a CpG share one symbol. If they disagree, the symbol is `.`.
 - A pattern starts and ends with a called CpG. Excluded, uncalled or unobserved CpGs between them are dots.
 - A fragment without any call has no pattern.
-- A fragment whose confidently placed CpG span exceeds 4,096 CpGs is omitted, not cut. The limit is checked before removing edge dots. The report counts these omissions.
+- A pattern longer than 4,096 CpGs from its first call to its last is omitted, not cut. Dots between calls count toward the limit; uncalled positions outside them do not. The report counts these omissions.
 
 ### Using PAT with wgbstools
 

@@ -2583,6 +2583,75 @@ fn pat_counts_physical_molecules_once_and_replays() {
 }
 
 #[test]
+fn cpg_coverage_and_report_count_both_strands_next_to_unknown_reference_bases() {
+    use std::io::Read;
+
+    let work = tempfile::tempdir().unwrap();
+    let fasta = work.path().join("reference.fa");
+    let reference = work.path().join("reference");
+    let (left, right) = PAIRED_REFERENCE.split_at(32);
+    let reference_bases = [left, b"NCGN", right].concat();
+    fs::write(
+        &fasta,
+        [b">chr1\n".as_slice(), &reference_bases, b"\n"].concat(),
+    )
+    .unwrap();
+    cli::assert_success(&prepare_command(&fasta, &reference, &["--indexes", "meth"]));
+
+    let r1 = work.path().join("r1.fq");
+    let r2 = work.path().join("r2.fq");
+    let emit = ["--emit", "coverage,cpg-report"];
+    for (label, direction, unconverted, converted, offset, strand) in [
+        ("forward", "directional", b'C', b'T', 1, '+'),
+        ("reverse", "pbat", b'G', b'A', 2, '-'),
+    ] {
+        let read: Vec<_> = reference_bases
+            .iter()
+            .map(|&base| match base {
+                b'N' => b'A',
+                other if other == unconverted => converted,
+                other => other,
+            })
+            .collect();
+        write_pair([&r1, &r2], [&read, &reverse_complement(&read)]);
+        let out = work.path().join(format!("run-{label}"));
+        cli::assert_success(&run_read(
+            "meth",
+            &reference,
+            [&r1, &r2],
+            &out,
+            &[&["--direction", direction][..], &emit].concat(),
+        ));
+        let replay = work.path().join(format!("export-{label}"));
+        cli::assert_success(&export(
+            &reference,
+            &out.join("mapping.citlali-fragments"),
+            &replay,
+            &emit,
+        ));
+
+        let position = left.len() + offset + 1;
+        for (file, row) in [
+            (
+                "methylation.cov.gz",
+                format!("chr1\t{position}\t{position}\t0.000000\t0\t1"),
+            ),
+            (
+                "methylation.CpG_report.txt.gz",
+                format!("chr1\t{position}\t{strand}\t0\t1\tCG\tCGN"),
+            ),
+        ] {
+            assert_same_file(file, &out, &replay);
+            let mut contents = String::new();
+            flate2::read::MultiGzDecoder::new(fs::File::open(out.join(file)).unwrap())
+                .read_to_string(&mut contents)
+                .unwrap();
+            assert!(contents.lines().any(|line| line == row), "missing {row}");
+        }
+    }
+}
+
+#[test]
 fn cx_report_matches_stranded_callable_totals_and_saved_export() {
     use std::collections::BTreeMap;
     use std::io::Read;
@@ -2769,6 +2838,28 @@ fn cx_report_matches_stranded_callable_totals_and_saved_export() {
     let replay_report = read_report(&replay, "export");
     assert!(replay_report["execution_summary"]["coverage"].is_null());
     assert!(replay_report["execution_summary"]["coverage_sha256"].is_null());
+    assert_eq!(execution["methylation_sites"], called.len());
+    for report_only in [replay_report, genome_report, read_report(&merged, "export")] {
+        let summary = &report_only["execution_summary"];
+        assert_eq!(summary["methylation_sites"], 0);
+        assert_eq!(
+            summary["methylation_details"]["context_calls"],
+            execution["methylation_details"]["context_calls"]
+        );
+    }
+    let cx_only_run = work.path().join("run-cx-only");
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        [&r1, &r2],
+        &cx_only_run,
+        &["--direction", "pbat", "--emit", "cx-report"],
+    ));
+    let report = read_report(&cx_only_run, "run");
+    assert_eq!(report["execution_summary"]["methylation_sites"], 0);
+    assert_same_file("methylation.CX_report.txt.gz", &out, &cx_only_run);
+    assert!(!cx_only_run.join("methylation.cov.gz").exists());
+
     let plain = work.path().join("plain");
     cli::assert_success(&export(&reference, &artifact, &plain, &[]));
     assert!(!plain.join("methylation.CX_report.txt.gz").exists());
@@ -2964,6 +3055,101 @@ fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
     assert!(replay.join("methylation.CX_report.txt.gz").is_file());
     assert!(!replay.join("methylation.cov.gz").exists());
     assert!(!replay.join("alignments.bam").exists());
+}
+
+#[test]
+fn bam_nm_and_md_report_ambiguous_bases_as_differences() {
+    use noodles_sam::alignment::record::data::field::Tag;
+    use noodles_sam::alignment::record_buf::data::field::Value;
+
+    let mut bases = *b"GCGACTTTTCTCAAATTAAGTTGCTAGCGGAAGTCCTTAATGGCAATCGTGGCAAGTGATCGAATACATGTTGCCAGTATAGGGTTATACATATCGTTGTCGGCAACGTAAGGAATAAGTC";
+    let mut read = bases;
+    // C/T conversion, two equal ambiguous symbols, a compatible ambiguous
+    // read base, and an N on only one side in each direction.
+    for (i, reference, observed) in [
+        (30, b'C', b'T'),
+        (50, b'N', b'N'),
+        (60, b'R', b'R'),
+        (70, b'A', b'R'),
+        (80, b'N', b'A'),
+        (90, b'C', b'N'),
+    ] {
+        bases[i] = reference;
+        read[i] = observed;
+    }
+    bases.make_ascii_lowercase();
+    read.make_ascii_lowercase();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fasta = root.join("genome.fa");
+    let reads = root.join("reads.fq");
+    let reference = root.join("ref");
+    fs::write(
+        &fasta,
+        format!(">chr1\n{}\n", std::str::from_utf8(&bases).unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        &reads,
+        format!(
+            "@read\n{}\n+\n{}\n",
+            std::str::from_utf8(&read).unwrap(),
+            "I".repeat(read.len())
+        ),
+    )
+    .unwrap();
+    prepare(&fasta, &reference);
+
+    for mode in ["dna", "meth"] {
+        let mapped = root.join(mode);
+        let replayed = root.join(format!("{mode}-export"));
+        let mut command = Command::new(binary());
+        command
+            .args(["run", mode, "-t", "1", "-m", "512MiB"])
+            .arg("-r")
+            .arg(&reference)
+            .arg("-1")
+            .arg(&reads)
+            .arg("-o")
+            .arg(&mapped);
+        if mode == "meth" {
+            command.args(["-d", "directional"]);
+        }
+        cli::assert_success(&command.output().unwrap());
+        cli::assert_success(&export(
+            &reference,
+            &mapped.join("mapping.citlali-fragments"),
+            &replayed,
+            &[],
+        ));
+        assert_same_file("alignments.bam", &mapped, &replayed);
+        if mode == "meth" {
+            assert_same_file("methylation.cov.gz", &mapped, &replayed);
+        }
+
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(mapped.join("alignments.bam"))
+            .unwrap();
+        let header = bam.read_header().unwrap();
+        let mut records = bam.record_bufs(&header);
+        let record = records.next().unwrap().unwrap();
+        assert!(records.next().is_none());
+        assert!(!record.flags().is_unmapped() && !record.flags().is_reverse_complemented());
+        assert_eq!(record.alignment_start().unwrap().get(), 1);
+        assert_eq!(
+            record
+                .data()
+                .get(&Tag::EDIT_DISTANCE)
+                .and_then(Value::as_int),
+            Some(6),
+            "{mode}",
+        );
+        assert_eq!(
+            record.data().get(&Tag::MISMATCHED_POSITIONS),
+            Some(&Value::from("30C19N9R9A9N9C30")),
+            "{mode}",
+        );
+    }
 }
 
 #[test]
