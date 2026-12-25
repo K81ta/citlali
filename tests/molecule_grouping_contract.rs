@@ -1331,3 +1331,128 @@ fn opposite_missing_endpoints_do_not_double_count_internal_sites() {
     assert_eq!(conflict.lines().count(), 5);
     assert!(!conflict.contains("chr1\t1\t"));
 }
+
+#[test]
+fn pat_export_limits_the_called_span_and_keeps_strand_conflicts_unresolved() {
+    const CONTIG_CPGS: usize = 4099;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fasta = root.join("ref.fa");
+    fs::write(&fasta, format!(">chr1\n{}\n", "CG".repeat(CONTIG_CPGS))).unwrap();
+    let prepared = root.join("ref");
+    citlali::reference::prepare_reference(&fasta, &prepared).unwrap();
+    let reference = CanonicalReference::open(&prepared).unwrap();
+    let mut entry = LibraryMetadata::new(false, FragmentEndIntervals::default());
+    entry.molecule_grouping = MoleculeGroupingPolicy::None;
+    let catalog =
+        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
+    let artifact = root.join("mapping.citlali-fragments");
+    let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
+
+    let placed = |ordinal, cpgs: usize, calls: &[(usize, u8)]| {
+        let mut record = record(2, ChemistryComparison::C2T, b"", false);
+        record.ordinal = ordinal;
+        record.qname = format!("fragment-{ordinal}").into_bytes();
+        let end = (2 * cpgs) as u64;
+        record.r1.sequence = b"CG".repeat(cpgs);
+        record.r1.quality = vec![b'#'; end as usize]; // Q2 supplies no PAT call.
+        record.r1.template_intervals[0] = RawInterval { start: 0, end };
+        for &(offset, base) in calls {
+            record.r1.sequence[offset] = base;
+            record.r1.quality[offset] = b'I';
+        }
+        let raw_reference = &mut record.all_best.as_mut().unwrap().raw_reference;
+        let exemplar = raw_reference[0].clone();
+        *raw_reference = (0..end)
+            .map(|offset| RawReferenceInvariant {
+                raw: RawObservationKey {
+                    role: ReadRole::R1,
+                    raw_offset: offset,
+                },
+                reference_coordinate: Some(offset),
+                ..exemplar.clone()
+            })
+            .collect();
+        let segment = &mut record.representative.as_mut().unwrap().segments[0];
+        segment.reference_range = 0..end;
+        segment.columns = raw_reference
+            .iter()
+            .map(|r| {
+                (
+                    Some(RawAtom {
+                        first: r.raw,
+                        second: None,
+                    }),
+                    r.reference_coordinate,
+                )
+            })
+            .collect();
+        let piece = &mut record.component_confidence[0].assignment.pieces[0];
+        piece.reference_range = 0..end;
+        piece.raw_intervals[0].interval = RawInterval { start: 0, end };
+        record
+    };
+
+    // Both padded flanks are confidently placed, but only bins 4097 and 4098
+    // emit calls. A second molecule really has 4097 CpGs between its calls.
+    writer
+        .push(&placed(0, CONTIG_CPGS, &[(8192, b'C'), (8194, b'T')]))
+        .unwrap();
+    writer
+        .push(&placed(1, CONTIG_CPGS, &[(0, b'C'), (8192, b'T')]))
+        .unwrap();
+    writer
+        .push(&placed(2, CONTIG_CPGS, &[(0, b'C'), (8190, b'T')]))
+        .unwrap();
+    // The reader admits this record: the two opposite-strand calls at CpG 1
+    // disagree, while CpG 2 has a definite call. It is not a mapper-produced
+    // mixed-chemistry alignment. PAT must keep only the second call.
+    let mut conflict = placed(3, 2, &[(0, b'C'), (1, b'A'), (2, b'C')]);
+    conflict.all_best.as_mut().unwrap().raw_reference[1].chemistry = Some(ChemistryComparison::G2A);
+    writer.push(&conflict).unwrap();
+    writer.complete().unwrap();
+
+    let out = root.join("export");
+    cli::assert_success(&cli::command(&[
+        "export",
+        "-r",
+        prepared.to_str().unwrap(),
+        artifact.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--emit",
+        "pat",
+        "-m",
+        "64MiB",
+    ]));
+    let path = out.join("methylation.pat.gz");
+    let mut pat = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(&path).unwrap())
+        .read_to_string(&mut pat)
+        .unwrap();
+    assert_eq!(
+        pat,
+        format!(
+            "chr1\t1\tC{}T\t1\nchr1\t2\tC\t1\nchr1\t4097\tCT\t1\n",
+            ".".repeat(4094)
+        )
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();
+    assert_eq!(report["execution_summary"]["pat"]["overlong"], 1);
+    let index = noodles_csi::fs::read(out.join("methylation.pat.gz.csi")).unwrap();
+    let mut indexed = noodles_csi::io::IndexedReader::new(fs::File::open(path).unwrap(), index);
+    assert!(indexed
+        .query(&"chr1:4096-4096".parse().unwrap())
+        .unwrap()
+        .next()
+        .is_none());
+    let hit = indexed
+        .query(&"chr1:4097-4097".parse().unwrap())
+        .unwrap()
+        .map(|row| row.unwrap().as_ref().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(hit, ["chr1\t4097\tCT\t1"]);
+}

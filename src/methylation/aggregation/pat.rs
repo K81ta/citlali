@@ -77,14 +77,12 @@ impl<'a> PatOutput<'a> {
         })
     }
 
-    /// Coordinates are canonical forward C positions, sorted and deduplicated
-    /// on this contig by the caller. Dots preserve conflicts and known
-    /// uncalled CpGs, including at either end of the assigned span.
+    /// Called CpGs in canonical forward coordinates, sorted and deduplicated
+    /// on this contig by the caller. Only gaps between calls become dots.
     pub(super) fn push_molecule(&mut self, contig: u64, calls: &[(u64, u8)]) -> Result<(), String> {
-        if !calls.iter().any(|&(_, base)| base != b'.') {
+        let Some((&(first, base), remaining)) = calls.split_first() else {
             return Ok(());
-        }
-        let (&(first, base), remaining) = calls.split_first().expect("informative call exists");
+        };
         let (contig_record, prefixes) = self.rank.contig(contig)?;
         let start = self.rank.position(contig_record, prefixes, first, None)?;
         let mut pattern = vec![base];
@@ -551,7 +549,8 @@ impl SortRecordCodec<PatternRow> for PatternCodec {
             return Err("invalid PAT spill row length".into());
         }
         let pattern = &bytes[16..];
-        if !pattern.iter().any(|b| matches!(b, b'C' | b'T'))
+        if !matches!(pattern.first(), Some(b'C' | b'T'))
+            || !matches!(pattern.last(), Some(b'C' | b'T'))
             || !pattern.iter().all(|b| matches!(b, b'C' | b'T' | b'.'))
         {
             return Err("invalid PAT spill pattern".into());
@@ -615,23 +614,23 @@ mod tests {
             output.push_molecule(1, &[(1, b'T'), (4, b'C')]).unwrap();
             for _ in 0..2 {
                 output
-                    .push_molecule(0, &[(511, b'C'), (514, b'.'), (516, b'T')])
+                    .push_molecule(0, &[(511, b'C'), (516, b'T')])
                     .unwrap();
             }
-            output
-                .push_molecule(0, &[(511, b'.'), (514, b'C'), (516, b'.')])
-                .unwrap();
-            output.push_molecule(0, &[(514, b'.')]).unwrap();
+            for _ in 0..2 {
+                output.push_molecule(0, &[(514, b'C')]).unwrap();
+            }
+            output.push_molecule(0, &[]).unwrap();
             let stats = output.finish(1).unwrap();
             assert_eq!(
                 (stats.molecules, stats.patterns, stats.skipped_long),
-                (4, 3, 0)
+                (5, 3, 0)
             );
             let mut pat = String::new();
             bgzf::io::Reader::new(File::open(&stats.path).unwrap())
                 .read_to_string(&mut pat)
                 .unwrap();
-            assert_eq!(pat, "chrZ\t1\t.C.\t1\nchrZ\t1\tC.T\t2\nchrA\t4\tTC\t1\n");
+            assert_eq!(pat, "chrZ\t1\tC.T\t2\nchrZ\t2\tC\t2\nchrA\t4\tTC\t1\n");
             let index = csi::io::Reader::new(File::open(stats.index_path).unwrap())
                 .read_index()
                 .unwrap();
@@ -649,7 +648,14 @@ mod tests {
                 .unwrap()
                 .map(|row| row.unwrap().as_ref().to_owned())
                 .collect();
-            assert_eq!(rows, ["chrZ\t1\t.C.\t1", "chrZ\t1\tC.T\t2"]);
+            assert_eq!(rows, ["chrZ\t1\tC.T\t2"]);
+            let region = "chrZ:2-2".parse().unwrap();
+            let rows: Vec<_> = indexed
+                .query(&region)
+                .unwrap()
+                .map(|row| row.unwrap().as_ref().to_owned())
+                .collect();
+            assert_eq!(rows, ["chrZ\t2\tC\t2"]);
             assert_eq!(spill.high_water_bytes() > 0, name == "spill");
             digests.push((stats.path_sha256, stats.index_sha256));
         }
@@ -740,9 +746,8 @@ mod tests {
             &spill,
         )
         .unwrap();
-        output
-            .push_molecule(0, &[(0, b'C'), (2 * MAX_PATTERN_CPGS as u64, b'T')])
-            .unwrap();
+        let last = 2 * MAX_PATTERN_CPGS as u64;
+        output.push_molecule(0, &[(0, b'C'), (last, b'T')]).unwrap();
         let stats = output.finish(1).unwrap();
         assert_eq!(
             (stats.molecules, stats.patterns, stats.skipped_long),
