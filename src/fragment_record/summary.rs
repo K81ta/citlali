@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FragmentRecord, KeyUnavailableReason, LibraryMetadata, MappingState, MoleculeKeyDerivability,
+    FragmentRecord, KeyUnavailableReason, MappingState, MoleculeKeyDerivability,
     ObservationAnnotation, PhysicalResolution, RunSemanticCatalog,
 };
 use crate::input::ReadRole;
@@ -132,8 +132,8 @@ impl std::error::Error for TallyError {}
 fn count_record(
     counts: &mut MappingCounts,
     record: &FragmentRecord,
-    source: &LibraryMetadata,
-) -> Result<MoleculeKeyDerivability, TallyError> {
+    paired: bool,
+) -> Result<(), TallyError> {
     if record.equal_best_distinct_identity {
         counts.equal_best_distinct_identity += 1;
     }
@@ -178,30 +178,41 @@ fn count_record(
         counts.component_confidence.components += record.component_confidence.len() as u64;
     }
     counts.reads_by_role.r1 += 1;
-    counts.reads_by_role.r2 += u64::from(source.paired);
-    let derivability = record.molecule_key(source.molecule_grouping);
-    match &derivability {
-        MoleculeKeyDerivability::Complete(_) => counts.molecule_keys.complete += 1,
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::NoPlacement) => {
-            counts.molecule_keys.no_placement += 1;
-        }
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest) => {
-            counts.molecule_keys.equal_best += 1;
-        }
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::SourceUnresolved) => {
-            counts.molecule_keys.source_unresolved += 1;
-        }
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::AssayNotEnabled) => {
-            counts.molecule_keys.assay_not_enabled += 1;
-        }
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved) => {
-            counts.molecule_keys.endpoint_unresolved += 1;
+    counts.reads_by_role.r2 += u64::from(paired);
+    Ok(())
+}
+
+impl MoleculeKeyCounts {
+    pub(crate) fn add_unavailable(&mut self, reason: KeyUnavailableReason) {
+        match reason {
+            KeyUnavailableReason::NoPlacement => self.no_placement += 1,
+            KeyUnavailableReason::EqualBest => self.equal_best += 1,
+            KeyUnavailableReason::SourceUnresolved => self.source_unresolved += 1,
+            KeyUnavailableReason::AssayNotEnabled => self.assay_not_enabled += 1,
+            KeyUnavailableReason::EndpointUnresolved => self.endpoint_unresolved += 1,
         }
     }
-    Ok(derivability)
 }
 
 impl MappingCounts {
+    /// Compare facts encoded by the records and their header, not conclusions
+    /// derived by the producer's version of the molecule-key rules.
+    fn same_encoded_facts(&self, other: &Self) -> bool {
+        let Self {
+            equal_best_distinct_identity,
+            physical,
+            search_limited,
+            component_confidence,
+            reads_by_role,
+            molecule_keys: _,
+        } = self;
+        *equal_best_distinct_identity == other.equal_best_distinct_identity
+            && *physical == other.physical
+            && *search_limited == other.search_limited
+            && *component_confidence == other.component_confidence
+            && *reads_by_role == other.reads_by_role
+    }
+
     fn merge(&mut self, block: Self) -> Result<(), TallyError> {
         // Names every field, so that a new one cannot be forgotten.
         macro_rules! merge {
@@ -240,10 +251,32 @@ impl MappingSummary {
         catalog: &RunSemanticCatalog,
     ) -> Result<MoleculeKeyDerivability, TallyError> {
         let source = catalog.library();
-        let derivability = count_record(&mut self.counts, record, source)?;
+        self.push_encoded_facts(record, source.paired)?;
+        let key = record.molecule_key(source.molecule_grouping);
+        match key {
+            MoleculeKeyDerivability::Complete(_) => self.counts.molecule_keys.complete += 1,
+            MoleculeKeyDerivability::Unavailable(reason) => {
+                self.counts.molecule_keys.add_unavailable(reason);
+            }
+        }
+        Ok(key)
+    }
+
+    pub(crate) fn push_encoded_facts(
+        &mut self,
+        record: &FragmentRecord,
+        paired: bool,
+    ) -> Result<(), TallyError> {
+        count_record(&mut self.counts, record, paired)?;
         count_state(&mut self.states, record.state);
         self.fragments += 1;
-        Ok(derivability)
+        Ok(())
+    }
+
+    pub(crate) fn same_encoded_facts(&self, other: &Self) -> bool {
+        self.fragments == other.fragments
+            && self.states == other.states
+            && self.counts.same_encoded_facts(&other.counts)
     }
 
     pub(crate) fn append(&mut self, block: Self) -> Result<(), TallyError> {
@@ -313,8 +346,8 @@ mod tests {
     #[test]
     fn tally_rejects_overflowing_unbounded_wire_counters() {
         use crate::fragment_record::{
-            AnalysisMode, FragmentEndIntervals, MoleculeGroupingPolicy, PhysicalFragmentFacts,
-            RawInterval, RawTemplateRead,
+            AnalysisMode, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
+            PhysicalFragmentFacts, RawInterval, RawTemplateRead,
         };
 
         let catalog = RunSemanticCatalog::new(

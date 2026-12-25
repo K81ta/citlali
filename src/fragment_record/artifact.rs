@@ -845,19 +845,19 @@ impl ArtifactReader {
     }
     pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
         Ok(self
-            .next_record_with_molecule_key(None)?
+            .next_record_with_molecule_key(self.metadata.catalog.library().molecule_grouping)?
             .map(|(record, _)| record))
     }
 
     pub(crate) fn next_record_with_molecule_key(
         &mut self,
-        rekey: Option<MoleculeGroupingPolicy>,
+        policy: MoleculeGroupingPolicy,
     ) -> Result<Option<(AdmittedFragmentRecord, MoleculeKeyDerivability)>> {
         if self.summary.is_some() {
             return Ok(None);
         }
         while self.block.is_some() || self.start_next_block()? {
-            if let Some(record) = self.next_in_block(rekey)? {
+            if let Some(record) = self.next_in_block(policy)? {
                 return Ok(Some(record));
             }
         }
@@ -879,7 +879,7 @@ impl ArtifactReader {
 
     pub(crate) fn next_in_block(
         &mut self,
-        rekey: Option<MoleculeGroupingPolicy>,
+        policy: MoleculeGroupingPolicy,
     ) -> Result<Option<(AdmittedFragmentRecord, MoleculeKeyDerivability)>> {
         let Some(block) = &mut self.block else {
             return Ok(None);
@@ -888,10 +888,10 @@ impl ArtifactReader {
             self.block = None;
             return Ok(None);
         };
-        // Verify the saved tally under the original policy. If export changes it,
-        // derive the output key while the per-record scratch credit is still held.
-        let key = self.tally.push(&record, &self.metadata.catalog)?;
-        let key = rekey.map_or(key, |policy| record.molecule_key(policy));
+        self.tally
+            .push_encoded_facts(&record, self.metadata.catalog.library().paired)?;
+        // Derive the output key while the per-record scratch credit is still held.
+        let key = record.molecule_key(policy);
         Ok(Some((record, key)))
     }
 
@@ -914,7 +914,9 @@ impl ArtifactReader {
             return Err(err("artifact trailer checksum mismatch"));
         }
         let summary: ArtifactSummary = postcard::from_bytes(&bytes).map_err(err)?;
-        if summary.artifact_integrity != digest(&self.hash) || summary.mapping != self.tally {
+        if summary.artifact_integrity != digest(&self.hash)
+            || !summary.mapping.same_encoded_facts(&self.tally)
+        {
             return Err(err("artifact summary mismatch"));
         }
         let mut extra = [0u8; 1];

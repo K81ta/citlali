@@ -24,7 +24,7 @@ const BLOCK_BYTES: usize = 16 * 1024 * 1024;
 
 struct Context<'a> {
     metadata: Arc<ArtifactMetadata>,
-    rekey: Option<MoleculeGroupingPolicy>,
+    policy: MoleculeGroupingPolicy,
     preparer: Preparer<'a>,
     meth: Option<EvidenceBuilder<'a>>,
     /// Apart from the memory of the sorts, so that neither can starve the other.
@@ -59,10 +59,10 @@ impl<'a> Context<'a> {
         let mut decoded = block.decode(&self.memory)?;
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some((record, _scratch)) = decoded.next(&self.metadata, &self.memory)? {
-            let key = tally
-                .push(&record, &self.metadata.catalog)
+            tally
+                .push_encoded_facts(&record, self.metadata.catalog.library().paired)
                 .map_err(|error| error.to_string())?;
-            let key = self.rekey.map_or(key, |policy| record.molecule_key(policy));
+            let key = record.molecule_key(self.policy);
             let prepared = self.preparer.prepare(&record, key, meth.as_mut())?;
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
@@ -83,7 +83,7 @@ impl<'a> Context<'a> {
 pub(super) fn blocks(
     reader: &mut ArtifactReader,
     downstream: &mut DownstreamConsumers<'_>,
-    rekey: Option<MoleculeGroupingPolicy>,
+    policy: MoleculeGroupingPolicy,
     memory: &MemoryBudget,
     threads: usize,
 ) -> Result<(), String> {
@@ -103,7 +103,7 @@ pub(super) fn blocks(
     let ahead = workers * BLOCKS_PER_WORKER;
     let context = &Context {
         metadata: reader.metadata().clone(),
-        rekey,
+        policy,
         preparer: downstream.preparer(),
         meth: downstream
             .meth
@@ -161,7 +161,7 @@ pub(super) fn blocks(
                 }
                 Err(block) => {
                     reader.start_block(block)?;
-                    while let Some((record, key)) = reader.next_in_block(rekey)? {
+                    while let Some((record, key)) = reader.next_in_block(policy)? {
                         downstream.push(&record, key)?;
                     }
                 }

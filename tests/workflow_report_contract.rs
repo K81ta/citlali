@@ -1,13 +1,16 @@
 //! CLI export of archived placement confidence and reporting after replay.
+#[path = "support/bam.rs"]
+mod bam;
 #[path = "support/cli.rs"]
 mod cli;
 #[path = "support/fragment_record.rs"]
 mod fragment_record;
 
-use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
+use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactSummary, ArtifactWriter};
 use citlali::fragment_record::AnalysisMode;
 use citlali::fragment_record::{
-    ChemistryComparison, FragmentEndIntervals, LibraryMetadata, RunSemanticCatalog,
+    ChemistryComparison, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
+    RunSemanticCatalog,
 };
 use citlali::reference::CanonicalReference;
 use citlali::runtime::memory::MemoryBudget;
@@ -127,4 +130,156 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     let damaged = dir.path().join("truncated-export");
     assert!(!export_to(&damaged, "all").status.success());
     assert!(!damaged.exists());
+}
+
+fn replace_trailer(bytes: &[u8], old: &ArtifactSummary, updated: &ArtifactSummary) -> Vec<u8> {
+    // Simulate another format-8 producer's tally without changing any of its
+    // record blocks, header, or stream digest.
+    let old_payload = postcard::to_allocvec(old).unwrap();
+    let end = bytes.len() - 12 - old_payload.len();
+    assert_eq!(&bytes[end..end + 4], b"END1");
+    assert_eq!(&bytes[end + 8..bytes.len() - 4], old_payload);
+    let payload = postcard::to_allocvec(updated).unwrap();
+    let mut result = bytes[..end + 4].to_vec();
+    result.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    result.extend_from_slice(&payload);
+    result.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+    result
+}
+
+#[test]
+fn export_keeps_producer_key_counts_and_checks_encoded_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("genome.fa");
+    fs::write(&fasta, b">chr1\nCGCGCGCGCGCG\n").unwrap();
+    let reference_path = dir.path().join("reference");
+    citlali::reference::prepare_reference(&fasta, &reference_path).unwrap();
+    let reference = CanonicalReference::open(&reference_path).unwrap();
+    let artifact = dir.path().join("mapping.citlali-fragments");
+    let mut entry = LibraryMetadata::new(false, FragmentEndIntervals::default());
+    entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
+    let catalog =
+        RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Dna, entry).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
+    let mut writer = ArtifactWriter::create(&artifact, &metadata, 1, &memory).unwrap();
+    writer
+        .push(&fragment_record::record(
+            0,
+            ChemistryComparison::Dna,
+            b"TT",
+            false,
+        ))
+        .unwrap();
+    writer
+        .push(&fragment_record::record(
+            1,
+            ChemistryComparison::Dna,
+            b"TT",
+            true,
+        ))
+        .unwrap();
+    let saved = writer.complete().unwrap();
+    assert_eq!(saved.mapping.counts.molecule_keys.complete, 1);
+    assert_eq!(saved.mapping.counts.molecule_keys.equal_best, 1);
+    let bytes = fs::read(&artifact).unwrap();
+
+    let mut prior = saved.clone();
+    prior.mapping.counts.molecule_keys.complete = 0;
+    prior.mapping.counts.molecule_keys.endpoint_unresolved = 1;
+    let archived = replace_trailer(&bytes, &saved, &prior);
+    fs::write(&artifact, &archived).unwrap();
+
+    let export = |output: &std::path::Path, threads, extra| {
+        let mut args = vec![
+            "export",
+            "--emit",
+            "bam",
+            "-r",
+            reference_path.to_str().unwrap(),
+            artifact.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "-t",
+            threads,
+            "--mem",
+            "512MiB",
+        ];
+        args.extend(extra);
+        cli::command(&args)
+    };
+    let mut first_mapping = None;
+    let mut first_summary = None;
+    for (label, threads, flag) in [
+        ("inherited", "1", None),
+        ("parallel", "4", Some("--dedup")),
+        ("ungrouped", "1", Some("--no-dedup")),
+    ] {
+        let output = dir.path().join(label);
+        cli::assert_success(&export(&output, threads, flag));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
+        let mapping = &report["mapping_summary"];
+        assert_eq!(
+            mapping["counts"],
+            serde_json::to_value(&prior.mapping.counts).unwrap()
+        );
+        assert_eq!(mapping["mapped"], 2);
+        if let Some(other) = &first_mapping {
+            assert_eq!(mapping, other);
+        } else {
+            first_mapping = Some(mapping.clone());
+        }
+        let execution = &report["execution_summary"];
+        let html = fs::read_to_string(output.join("citlali.html")).unwrap();
+        if label == "ungrouped" {
+            assert_eq!(execution["molecule_grouping"], "none");
+            assert!(execution["molecule_summary"].is_null());
+            assert!(!html.contains("not checked for duplicates"));
+        } else {
+            assert_eq!(execution["molecule_grouping"], "coordinate");
+            let summary = &execution["molecule_summary"];
+            assert_eq!(summary["eligible_fragments"], 1);
+            assert_eq!(
+                summary["key_counts"],
+                serde_json::to_value(&saved.mapping.counts.molecule_keys).unwrap()
+            );
+            assert!(
+                html.contains("not checked for duplicates: 1 with several equally good positions.")
+            );
+            assert!(!html.contains("with an uncertain fragment end"));
+            if let Some(other) = &first_summary {
+                assert_eq!(summary, other);
+            } else {
+                first_summary = Some(summary.clone());
+            }
+        }
+    }
+
+    assert_eq!(
+        bam::content(&dir.path().join("inherited/alignments.bam")),
+        bam::content(&dir.path().join("parallel/alignments.bam"))
+    );
+
+    for (label, mutate) in [
+        (
+            "fragment-count",
+            (|s: &mut ArtifactSummary| s.mapping.fragments += 1) as fn(&mut ArtifactSummary),
+        ),
+        ("mapping-state", |s: &mut ArtifactSummary| {
+            s.mapping.states = [1, 1]
+        }),
+        ("read-count", |s: &mut ArtifactSummary| {
+            s.mapping.counts.reads_by_role.r1 += 1
+        }),
+    ] {
+        let mut invalid = prior.clone();
+        mutate(&mut invalid);
+        fs::write(&artifact, replace_trailer(&bytes, &saved, &invalid)).unwrap();
+        let output = dir.path().join(label);
+        let failed = export(&output, "1", None);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("artifact summary mismatch"));
+        assert!(!output.exists());
+    }
 }
