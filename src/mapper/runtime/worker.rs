@@ -261,7 +261,7 @@ fn map_fragment<'a, 'i>(
                 _ => mapper.conclude(found, context.scratch_dir)?,
             }
         } else {
-            MappingResult::unmapped(Default::default())
+            MappingResult::unmapped(false)
         };
     let record_bytes = record_memory_upper_bound(evidence)?;
     let record_memory = memory
@@ -475,8 +475,8 @@ mod tests {
             let (index, mode) = (context.index, context.mode);
             let mut windows =
                 discover_candidate_windows(evidence, &reference, index, mode, &memory, 0).unwrap();
-            assert!(!windows.diagnostics.limited());
-            windows.diagnostics.anchor_budget_reached = limited;
+            assert!(!windows.search_limited);
+            windows.search_limited = limited;
             windows
         };
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -522,7 +522,7 @@ mod tests {
         (
             crate::mapper::mapq::margin_phred(evidence.best_score, second),
             evidence.observed_competitors,
-            evidence.mapq(record.search, record.equal_best_distinct_identity),
+            evidence.mapq(record.search_limited, record.equal_best_distinct_identity),
         )
     }
 

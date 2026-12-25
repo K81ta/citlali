@@ -309,12 +309,12 @@ fn compare(
 
 fn mapq(result: &MappingResult, mut evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
     evidence.aligned_atoms = evidence.physical_atoms;
-    evidence.mapq(result.search, result.equal_best_distinct_identity)
+    evidence.mapq(result.search_limited, result.equal_best_distinct_identity)
 }
 
 /// The same placement, and the same confidence in it and in its sources.
 fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingResult) {
-    let search = full.search;
+    let limited = full.search_limited;
     assert_eq!(full.best, pruned.best, "case {case}");
     let Some(evidence) = full.mapq_evidence else {
         return;
@@ -323,7 +323,7 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
     // A competitor that decides anything has its exact score.
     let close = |e: crate::mapper::mapq::MapqEvidence| {
         e.best_competitor_score
-            .filter(|&score| !negligible(margin_phred(e.best_score, score), search.limited()))
+            .filter(|&score| !negligible(margin_phred(e.best_score, score), limited))
     };
     assert_eq!(close(evidence), close(other), "case {case}");
     assert_eq!(mapq(full, evidence), mapq(pruned, other), "case {case}");

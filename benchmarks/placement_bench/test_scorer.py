@@ -88,6 +88,18 @@ class Bench(unittest.TestCase):
             'true_fragment_len': str(length), 'segments': segments, 'cpg_truth': cpgs} | row
         return score.Truth(fields, [bases[:read], revcomp(bases)[:read]][:mates], self.fasta.fetch)
 
+    def test_anchor_limit_in_a_losing_search_is_not_a_reported_limit(self):
+        truth = self.truth('r', 'one:10-130:+:DNA:120=', bases='A' * 120)
+        mapping = dict(primary_words=Counter(), anchors=[], placement=None, anchor_budget_reached=True,
+                       seed_limit_reached=False, separated_fallback=True)
+        fragment = dict(name='r', mapping=mapping,
+                        report=dict(physical_resolution='direct_overlap', fragment_length=120,
+                                    mapped=False, search_limited=False),
+                        quantification=dict(route=None, acceptance=None))
+        limits = score.score_stages({'r': truth}, [fragment])['limits']
+        self.assertEqual(limits['limited_anchor_budget'], [1, 1])
+        self.assertEqual(limits['search_limited'], [0, 1])
+
     @staticmethod
     def alignments(truth, records):
         """Records given as (mate, contig, start, reverse, chemistry, first offset, length[, MAPQ])."""

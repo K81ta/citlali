@@ -120,7 +120,9 @@ SECTIONS = {
         'true one of the two was found.'),
     'limits': (
         'Stage 2: search limits',
-        'Of all fragments. `limited_*` splits `search_limited` by cause. `maximal_flank_drop` is not flagged as '
+        'Of all fragments. `search_limited` is the limit flag used for the reported placement. The cause counts '
+        'cover both searches if an overlap was checked against the separated mates, including the losing search. '
+        '`limited_anchor_budget` counts a seed or anchor budget reached in either search. `maximal_flank_drop` is not flagged as '
         'limited by the mapper. `rescue_added_anchors`: a mate was searched beside the other one, and anchors '
         'were added. Causes can overlap.'),
     'words': (
@@ -795,7 +797,7 @@ def score_stages(truths, trace, injected=False):
         limits['search_limited'] += report['search_limited']
         limits['limited_true_truncation'] += truncated
         limits['limited_flank_rejection_only'] += rejected and not truncated
-        limits['limited_anchor_budget'] += report['anchor_budget_reached'] or mapping['seed_limit_reached']
+        limits['limited_anchor_budget'] += mapping['anchor_budget_reached'] or mapping['seed_limit_reached']
         limits['maximal_flank_drop'] += words['maximal_flank_dropped_hits'] > 0
         limits['rescue_added_anchors'] += any(a['origin'] == 'rescue' for a in anchors)
         # 3. Ranking.
@@ -976,7 +978,7 @@ def relocate(a, reads):
 
 
 # The fields of `mapping` in the stage trace, as `src/diagnostics.rs` writes them.
-MAPPING_FIELDS = {'primary_words', 'thinned_hits', 'seed_limit_reached', 'rescued_anchors', 'separated_fallback',
+MAPPING_FIELDS = {'primary_words', 'thinned_hits', 'seed_limit_reached', 'anchor_budget_reached', 'rescued_anchors', 'separated_fallback',
                   'anchors', 'placement', 'masked_atoms'}
 
 

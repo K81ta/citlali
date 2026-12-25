@@ -64,7 +64,7 @@ pub fn record(
         physical: Default::default(),
         state: MappingState::Mapped,
         equal_best_distinct_identity: tie,
-        search: Default::default(),
+        search_limited: false,
         representative: Some(RepresentativeAlignment {
             relation: FragmentRelation::SingleEnd,
             objective_score: 1,

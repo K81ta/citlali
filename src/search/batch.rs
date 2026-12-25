@@ -102,6 +102,7 @@ impl<'a> ContigCursor<'a> {
 
 pub(crate) struct WordMatches<'a> {
     pub(crate) start: usize,
+    #[cfg(test)]
     pub(crate) occurrences: usize,
     /// Occurrences left by the exact right-flank filter, before scoring.
     pub(crate) available: usize,
@@ -572,6 +573,7 @@ impl SearchIndex {
                 crate::diagnostics::WordTally::default().finish(bucket.len(), bucket.len(), 0);
                 consume(WordMatches {
                     start,
+                    #[cfg(test)]
                     occurrences: bucket.len(),
                     available: bucket.len(),
                     examined: 0,
@@ -631,6 +633,7 @@ impl SearchIndex {
             }
             consume(WordMatches {
                 start,
+                #[cfg(test)]
                 occurrences: bucket.len(),
                 available,
                 examined,

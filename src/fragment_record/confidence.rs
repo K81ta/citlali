@@ -29,49 +29,9 @@ pub(crate) fn negligible(margin: i128, limited: bool) -> bool {
     margin - allowance(limited) >= i128::from(MAX_MAPQ)
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SearchDiagnostics {
-    pub seed_occurrences: u64,
-    pub retained_anchors: u64,
-    pub genomic_candidates: u64,
-    pub anchor_budget_reached: bool,
-    pub unlocated_occurrences: u64,
-    /// R1/R2/shared, then forward/reverse, then DNA/C2T/G2A.
-    pub route_anchors: [u64; 18],
-}
-
-impl SearchDiagnostics {
-    pub(crate) fn limited(&self) -> bool {
-        self.anchor_budget_reached || self.unlocated_occurrences > 0
-    }
-
-    fn allowance(&self) -> i128 {
-        allowance(self.limited())
-    }
-
-    /// Whether a competitor is far enough behind, in Phred units, to accept
-    /// the correspondences of the selected placement.
-    pub(crate) fn sufficient(&self, margin: i128) -> bool {
-        margin - self.allowance() >= i128::from(MIN_CORRESPONDENCE_QUALITY)
-    }
-
-    /// Add the search of the same reads under another physical relation.
-    pub(crate) fn absorb(&mut self, other: Self) {
-        self.seed_occurrences += other.seed_occurrences;
-        self.retained_anchors += other.retained_anchors;
-        self.genomic_candidates += other.genomic_candidates;
-        self.anchor_budget_reached |= other.anchor_budget_reached;
-        self.unlocated_occurrences += other.unlocated_occurrences;
-        for (mine, theirs) in self.route_anchors.iter_mut().zip(other.route_anchors) {
-            *mine += theirs;
-        }
-    }
-
-    /// Take over what another search left unexamined.
-    pub(crate) fn limit_as(&mut self, other: &Self) {
-        self.anchor_budget_reached = other.anchor_budget_reached;
-        self.unlocated_occurrences = other.unlocated_occurrences;
-    }
+/// Whether the score margin supports accepting the selected correspondences.
+pub(crate) fn sufficient(margin: i128, limited: bool) -> bool {
+    margin - allowance(limited) >= i128::from(MIN_CORRESPONDENCE_QUALITY)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -116,7 +76,7 @@ impl MapqEvidence {
 
     /// Convert a retained score margin into a conservative estimate, without
     /// claiming empirical calibration or an exhaustive search.
-    pub(crate) fn mapq(self, search: SearchDiagnostics, tied: bool) -> u8 {
+    pub(crate) fn mapq(self, search_limited: bool, tied: bool) -> u8 {
         if tied {
             return 0;
         }
@@ -127,9 +87,9 @@ impl MapqEvidence {
         let (margin, cap) = if self.unresolved_competitor {
             (margin, 19)
         } else if self.competitor_absent_censored {
-            (margin, if search.limited() { 20 } else { 30 })
+            (margin, if search_limited { 20 } else { 30 })
         } else {
-            (margin - search.allowance(), i128::from(MAX_MAPQ))
+            (margin - allowance(search_limited), i128::from(MAX_MAPQ))
         };
         margin.clamp(1, support.min(cap)) as u8
     }
@@ -142,17 +102,11 @@ mod tests {
     #[test]
     fn mapq_follows_the_score_margin_and_search_limits() {
         const NAT: i64 = 1 << 32;
-        let search = SearchDiagnostics::default();
         let mut evidence = MapqEvidence::new(100 * NAT, Some(98 * NAT));
         evidence.aligned_atoms = 60;
         evidence.seed_supported_atoms = 40;
-        assert_eq!(evidence.mapq(search, false), 8);
-        assert_eq!(evidence.mapq(search, true), 0);
-        let repeat_search = SearchDiagnostics {
-            anchor_budget_reached: true,
-            unlocated_occurrences: 300,
-            ..search
-        };
+        assert_eq!(evidence.mapq(false, false), 8);
+        assert_eq!(evidence.mapq(false, true), 0);
         let repeat = MapqEvidence {
             best_competitor_score: Some(60 * NAT),
             ..evidence
@@ -169,7 +123,7 @@ mod tests {
                 seed_supported_atoms: support,
                 ..evidence
             };
-            evidence.mapq(repeat_search, false)
+            evidence.mapq(true, false)
         };
         // Margins of 4, 6, 7 and 10 nats are 17, 26, 30 and 43 Phred. One
         // substitution does not reach the correspondence threshold.
@@ -180,11 +134,11 @@ mod tests {
         assert_eq!(limited(Some(60 * NAT), 80), 60);
         assert_eq!(limited(Some(60 * NAT), 40), 40);
         assert_eq!(limited(None, 80), 20);
-        assert_eq!(unresolved.mapq(repeat_search, false), 19);
-        assert_eq!(unresolved.mapq(repeat_search, true), 0);
-        for (search, accepted) in [(search, 20), (repeat_search, 30)] {
-            assert!(!search.sufficient(accepted - 1));
-            assert!(search.sufficient(accepted));
+        assert_eq!(unresolved.mapq(true, false), 19);
+        assert_eq!(unresolved.mapq(true, true), 0);
+        for (limited, accepted) in [(false, 20), (true, 30)] {
+            assert!(!sufficient(accepted - 1, limited));
+            assert!(sufficient(accepted, limited));
         }
         for (margin, unlimited, limited) in [
             (59, false, false),

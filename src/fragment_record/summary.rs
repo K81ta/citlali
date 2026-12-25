@@ -12,7 +12,7 @@ use crate::input::ReadRole;
 pub struct MappingCounts {
     pub equal_best_distinct_identity: u64,
     pub physical: PhysicalCounts,
-    pub search: SearchCounts,
+    pub search_limited: u64,
     pub component_confidence: ComponentCounts,
     pub reads_by_role: ReadCounts,
     pub molecule_keys: MoleculeKeyCounts,
@@ -28,16 +28,6 @@ pub struct PhysicalCounts {
     pub short_insert: u64,
     pub technical_observations: u64,
     pub same_physical_observations: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchCounts {
-    pub seed_occurrences: u64,
-    pub retained_anchors: u64,
-    pub genomic_candidates: u64,
-    pub unlocated_occurrences: u64,
-    pub anchor_budget_reached: u64,
-    pub route_anchors: [u64; 18],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,38 +172,7 @@ fn count_record(
                 covered_observations(&record.annotations, role, read_len);
         }
     }
-    let search = record.search;
-    add_unbounded(
-        &mut counts.search.seed_occurrences,
-        search.seed_occurrences,
-        "search.seed_occurrences",
-    )?;
-    add_unbounded(
-        &mut counts.search.retained_anchors,
-        search.retained_anchors,
-        "search.retained_anchors",
-    )?;
-    add_unbounded(
-        &mut counts.search.genomic_candidates,
-        search.genomic_candidates,
-        "search.genomic_candidates",
-    )?;
-    add_unbounded(
-        &mut counts.search.unlocated_occurrences,
-        search.unlocated_occurrences,
-        "search.unlocated_occurrences",
-    )?;
-    if search.anchor_budget_reached {
-        counts.search.anchor_budget_reached += 1;
-    }
-    for (total, value) in counts
-        .search
-        .route_anchors
-        .iter_mut()
-        .zip(search.route_anchors)
-    {
-        add_unbounded(total, value, "search.route_anchors")?;
-    }
+    counts.search_limited += u64::from(record.search_limited);
     if record.component_confidence.len() > 1 {
         counts.component_confidence.multi_source_fragments += 1;
         counts.component_confidence.components += record.component_confidence.len() as u64;
@@ -246,8 +205,8 @@ impl MappingCounts {
     fn merge(&mut self, block: Self) -> Result<(), TallyError> {
         // Names every field, so that a new one cannot be forgotten.
         macro_rules! merge {
-            ($($group:ident: $ty:ident { $($field:ident),* $(; $rest:ident)? })*) => {$(
-                let $ty { $($field,)* $($rest)? } = block.$group;
+            ($($group:ident: $ty:ident { $($field:ident),* })*) => {$(
+                let $ty { $($field,)* } = block.$group;
                 $(add_unbounded(
                     &mut self.$group.$field,
                     $field,
@@ -256,15 +215,12 @@ impl MappingCounts {
             )*};
         }
         self.equal_best_distinct_identity += block.equal_best_distinct_identity;
+        self.search_limited += block.search_limited;
         merge! {
             physical: PhysicalCounts {
                 paired_fragments, direct_overlap_resolved, adapter_resolved, reference_resolved,
                 unresolved_pairs, short_insert,
                 technical_observations, same_physical_observations
-            }
-            search: SearchCounts {
-                seed_occurrences, retained_anchors, genomic_candidates, unlocated_occurrences,
-                anchor_budget_reached; route_anchors
             }
             component_confidence: ComponentCounts { multi_source_fragments, components }
             reads_by_role: ReadCounts { r1, r2 }
@@ -272,10 +228,6 @@ impl MappingCounts {
                 complete, no_placement, equal_best, source_unresolved, assay_not_enabled,
                 endpoint_unresolved
             }
-        }
-        let totals = &mut self.search.route_anchors;
-        for (total, value) in totals.iter_mut().zip(route_anchors) {
-            add_unbounded(total, value, "search.route_anchors")?;
         }
         Ok(())
     }
@@ -362,7 +314,7 @@ mod tests {
     fn tally_rejects_overflowing_unbounded_wire_counters() {
         use crate::fragment_record::{
             AnalysisMode, FragmentEndIntervals, MoleculeGroupingPolicy, PhysicalFragmentFacts,
-            RawInterval, RawTemplateRead, SearchDiagnostics,
+            RawInterval, RawTemplateRead,
         };
 
         let catalog = RunSemanticCatalog::new(
@@ -380,40 +332,31 @@ mod tests {
             },
         )
         .unwrap();
-        let make_record =
-            |ordinal: u64, seed_occurrences: u64, same_physical: u64| FragmentRecord {
-                ordinal,
-                qname: b"r".to_vec(),
-                r1: RawTemplateRead {
-                    sequence: b"ACGT".to_vec(),
-                    quality: b"IIII".to_vec(),
-                    template_intervals: vec![RawInterval { start: 0, end: 4 }],
-                },
-                r2: None,
-                annotations: Vec::new(),
-                physical: PhysicalFragmentFacts {
-                    same_physical_observations: same_physical,
-                    ..PhysicalFragmentFacts::default()
-                },
-                state: MappingState::Unmapped,
-                equal_best_distinct_identity: false,
-                search: SearchDiagnostics {
-                    seed_occurrences,
-                    ..SearchDiagnostics::default()
-                },
-                representative: None,
-                all_best: None,
-                mapq_evidence: None,
-                component_confidence: Vec::new(),
-            };
+        let make_record = |ordinal: u64, same_physical: u64| FragmentRecord {
+            ordinal,
+            qname: b"r".to_vec(),
+            r1: RawTemplateRead {
+                sequence: b"ACGT".to_vec(),
+                quality: b"IIII".to_vec(),
+                template_intervals: vec![RawInterval { start: 0, end: 4 }],
+            },
+            r2: None,
+            annotations: Vec::new(),
+            physical: PhysicalFragmentFacts {
+                same_physical_observations: same_physical,
+                ..PhysicalFragmentFacts::default()
+            },
+            state: MappingState::Unmapped,
+            equal_best_distinct_identity: false,
+            search_limited: false,
+            representative: None,
+            all_best: None,
+            mapq_evidence: None,
+            component_confidence: Vec::new(),
+        };
         let mut tally = MappingSummary::default();
-        tally.push(&make_record(0, u64::MAX, 0), &catalog).unwrap();
-        let error = tally.push(&make_record(1, 1, 0), &catalog).unwrap_err();
-        assert!(matches!(error, TallyError("search.seed_occurrences")));
-
-        let mut tally = MappingSummary::default();
-        tally.push(&make_record(0, 0, u64::MAX), &catalog).unwrap();
-        let error = tally.push(&make_record(1, 0, 1), &catalog).unwrap_err();
+        tally.push(&make_record(0, u64::MAX), &catalog).unwrap();
+        let error = tally.push(&make_record(1, 1), &catalog).unwrap_err();
         assert!(matches!(
             error,
             TallyError("physical.same_physical_observations")

@@ -341,6 +341,33 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
         ],
     );
     let fragments = trace(&root.join("trace"));
+    let count = |directory: &str| {
+        let report: Value =
+            serde_json::from_slice(&fs::read(root.join(directory).join("citlali.json")).unwrap())
+                .unwrap();
+        let counts = &report["mapping_summary"]["counts"];
+        assert!(counts.get("search").is_none());
+        counts["search_limited"].as_u64().unwrap()
+    };
+    let limited = fragments
+        .iter()
+        .filter(|f| f["report"]["search_limited"] == true)
+        .count() as u64;
+    assert!(limited > 0 && limited < fragments.len() as u64);
+    assert_eq!(count("trace"), limited);
+    run(
+        env!("CARGO_BIN_EXE_citlali"),
+        root,
+        &[
+            "export",
+            "trace/mapping.citlali-fragments",
+            "-r",
+            "ref",
+            "-o",
+            "export",
+        ],
+    );
+    assert_eq!(count("export"), limited);
     let sources: Vec<_> = fragments
         .iter()
         .map(|f| &f["mapping"]["placement"]["components"][0])
@@ -366,5 +393,57 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
     assert!(
         reasons.contains(&Value::from("equally_good_word_hits_dropped")),
         "{both}"
+    );
+}
+
+#[test]
+fn repeated_mate_placements_reach_the_anchor_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fragment = bases(237, 240);
+    let mut reference = Vec::new();
+    for i in 0..64 {
+        writeln!(reference, ">copy{i}").unwrap();
+        reference.extend(bases(100 + i, 32));
+        reference.extend(&fragment);
+        reference.extend(bases(200 + i, 32));
+        reference.push(b'\n');
+    }
+    fs::write(root.join("ref.fa"), reference).unwrap();
+    for (mate, seq) in [
+        fragment[..55].to_vec(),
+        sequence::reverse_complement(&fragment[185..]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("r{}.fq", mate + 1);
+        let read = std::str::from_utf8(seq).unwrap();
+        fs::write(
+            root.join(name),
+            format!("@p\n{read}\n+\n{}\n", "I".repeat(read.len())),
+        )
+        .unwrap();
+    }
+    run(
+        env!("CARGO_BIN_EXE_citlali"),
+        root,
+        &["prepare", "ref.fa", "-i", "dna", "-o", "ref"],
+    );
+    run(
+        env!("CARGO_BIN_EXE_citlali-bench-diag"),
+        root,
+        &[
+            "--mode", "dna", "-r", "ref", "-1", "r1.fq", "-2", "r2.fq", "-o", "trace", "-t", "1",
+        ],
+    );
+    let output = root.join("trace");
+    let observed = trace(&output);
+    assert_eq!(observed[0]["mapping"]["anchor_budget_reached"], true);
+    assert_eq!(observed[0]["mapping"]["seed_limit_reached"], false);
+    assert_eq!(observed[0]["report"]["search_limited"], true);
+    assert_eq!(
+        summary(&output)["fragment_counts"]["limited_by_anchor_budget"],
+        1
     );
 }
