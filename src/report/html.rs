@@ -227,20 +227,46 @@ fn histogram(
     x_title: &str,
     unit: &str,
 ) {
-    let largest = counts.keys().next_back().copied().unwrap_or(1).max(1);
-    // Show the main distribution and pool the remaining long tail. Bound
-    // the number of drawn bars, rather than the greatest displayable depth.
-    let focus = largest.min(median(counts).unwrap_or(0).saturating_mul(3).max(30));
-    let width = round_up(focus.div_ceil(100));
-    let last = focus.div_ceil(width);
-    let mut columns = vec![0_u64; last as usize];
+    let largest = counts
+        .range(1..)
+        .rev()
+        .find_map(|(&depth, &weight)| (weight != 0).then_some(depth))
+        .unwrap_or(1);
+    // Nearest-rank p99 is ceil(0.99 * n) = n - floor(n / 100).
+    let p99 = weighted_rank(counts, |n| n - n / 100).unwrap_or(1);
+    // Keep a deep peak with enough mass even when the median is shallow.
+    let focus = largest.min(
+        median(counts)
+            .unwrap_or(0)
+            .saturating_mul(3)
+            .max(30)
+            .max(p99),
+    );
+    // Reserve one bin for the tail so it cannot swallow the last main bin.
+    const MAX_COLUMNS: u64 = 100;
+    let tail = u64::from(largest > focus);
+    let width = round_up(focus.div_ceil(MAX_COLUMNS - tail));
+    let regular = focus.div_ceil(width);
+    let mut columns = vec![0_u64; (regular + tail) as usize];
     for (&key, &value) in counts.range(1..) {
-        columns[key.div_ceil(width).min(last) as usize - 1] += value;
+        if value == 0 {
+            continue;
+        }
+        let column = if key <= focus {
+            key.div_ceil(width) - 1
+        } else {
+            regular
+        };
+        columns[column as usize] += value;
     }
     draw_columns(html, columns, title, x_title, unit, |key| {
-        let low = (key - 1) * width + 1;
-        let high = low.saturating_add(width - 1);
-        (low, high.min(largest), key == last && largest > high)
+        if key > regular {
+            (focus + 1, largest, true)
+        } else {
+            let low = (key - 1) * width + 1;
+            let high = low.saturating_add(width - 1).min(focus);
+            (low, high, false)
+        }
     });
 }
 
@@ -536,13 +562,24 @@ fn unchecked_pairs(keys: &MoleculeKeyCounts, unit: &str) -> Option<String> {
         .then(|| format!("{unit} not checked for duplicates: {}.", reasons.join(", ")))
 }
 
-fn median(histogram: &BTreeMap<u64, u64>) -> Option<u64> {
-    let total: u64 = histogram.range(1..).map(|(_, count)| count).sum();
+fn weighted_rank(histogram: &BTreeMap<u64, u64>, rank: impl FnOnce(u128) -> u128) -> Option<u64> {
+    let total: u128 = histogram
+        .range(1..)
+        .map(|(_, &count)| u128::from(count))
+        .sum();
+    if total == 0 {
+        return None;
+    }
+    let rank = rank(total);
     let mut seen = 0;
-    histogram.range(1..).find_map(|(&key, count)| {
-        seen += count;
-        (seen * 2 >= total).then_some(key)
+    histogram.range(1..).find_map(|(&key, &count)| {
+        seen += u128::from(count);
+        (seen >= rank).then_some(key)
     })
+}
+
+fn median(histogram: &BTreeMap<u64, u64>) -> Option<u64> {
+    weighted_rank(histogram, |n| n.div_ceil(2))
 }
 
 pub(super) fn render(summary: &WorkflowSummary) -> String {
@@ -622,7 +659,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     html.push_str("</dl>");
 
     put!(html, "<h2>Mapping and duplicates</h2><div class=\"two\"><section class=\"card\"><h3>Where the {heading} went</h3><div class=\"bar\" aria-hidden=\"true\">");
-    let tied = mapping.equal_best_distinct_identity;
+    let tied = mapping.counts.equal_best_distinct_identity;
     let outcomes = [
         ("Mapped without a detected tie", mapping.mapped - tied, BLUE),
         ("Mapped with placements tied for best", tied, ORANGE),
@@ -987,15 +1024,98 @@ mod tests {
         let mut html = String::new();
         histogram(
             &mut html,
-            &BTreeMap::from([(451, 40), (919, 35), (10_000, 1)]),
+            &BTreeMap::from([(451, 70), (919, 50), (10_000, 1)]),
             "Depth",
             "Molecules",
             "cytosines",
         );
-        assert!(html.contains("<title>441–460: 40 cytosines</title>"));
-        assert!(html.contains("<title>901–920: 35 cytosines</title>"));
-        assert!(html.contains("<title>1341+: 1 cytosines</title>"));
-        assert!(!html.contains("100+"));
+        assert!(html.contains("<title>441–460: 70 cytosines</title>"));
+        assert!(html.contains("<title>901–920: 50 cytosines</title>"));
+        assert!(html.contains("<title>1354+: 1 cytosines</title>"));
+        assert!(html.contains(">1354+</text>"));
+    }
+
+    #[test]
+    fn weighted_p99_keeps_a_deep_peak_distinct_from_its_tail() {
+        let mut html = String::new();
+        let counts = BTreeMap::from([(1, 4_900), (2, 4_900), (500, 199), (800, 1)]);
+        assert_eq!(median(&counts), Some(2));
+        assert_eq!(weighted_rank(&counts, |n| n - n / 100), Some(500));
+        histogram(&mut html, &counts, "Depth", "Molecules", "cytosines");
+        assert!(html.contains("<title>1–10: 9,800 cytosines</title>"));
+        assert!(html.contains("<title>491–500: 199 cytosines</title>"));
+        assert!(html.contains("<title>501+: 1 cytosines</title>"));
+        assert!(html.contains(">501+</text>"));
+        assert!(!html.contains("491+"));
+
+        html.clear();
+        histogram(
+            &mut html,
+            &BTreeMap::from([(1, 900), (507, 20), (509, 1), (10_000, 1)]),
+            "Copies",
+            "Pairs per molecule",
+            "molecules",
+        );
+        assert!(html.contains("<title>501–507: 20 molecules</title>"));
+        assert!(html.contains("<title>508+: 2 molecules</title>"));
+        assert!(html.contains(">508+</text>"));
+    }
+
+    #[test]
+    fn p99_pools_a_small_tail_and_does_not_extend_past_observed_values() {
+        let rank = |n| n - n / 100;
+        assert_eq!(
+            weighted_rank(&BTreeMap::from([(1, 99), (500, 1)]), rank),
+            Some(1)
+        );
+        assert_eq!(
+            weighted_rank(&BTreeMap::from([(1, 98), (500, 2)]), rank),
+            Some(500)
+        );
+        let mut html = String::new();
+        histogram(
+            &mut html,
+            &BTreeMap::from([(1, 1_000), (500, 8), (10_000, 1)]),
+            "Depth",
+            "Molecules",
+            "cytosines",
+        );
+        assert!(html.contains("<title>31+: 9 cytosines</title>"));
+        assert!(!html.contains("<title>500"));
+        html.clear();
+        histogram(
+            &mut html,
+            &BTreeMap::from([(1, 10), (4, 1)]),
+            "Copies",
+            "Pairs per molecule",
+            "molecules",
+        );
+        assert!(html.contains("<title>4: 1 molecules</title>"));
+        let labels: Vec<_> = html
+            .split("<text ")
+            .filter(|text| text.starts_with('x') && text.contains("y=\"171\""))
+            .map(|text| {
+                text.split_once('>')
+                    .unwrap()
+                    .1
+                    .split_once("</text>")
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert_eq!(labels, ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn histogram_caps_bars_and_axis_ticks_with_a_tail() {
+        let mut html = String::new();
+        let mut counts: BTreeMap<_, _> = (1..=990).map(|depth| (depth, 1)).collect();
+        counts.insert(1, 9_999);
+        counts.insert(10_000, 1);
+        histogram(&mut html, &counts, "Depth", "Molecules", "cytosines");
+        assert!(html.matches("<path class=\"col\"").count() <= 100);
+        assert!(html.matches("y=\"171\"").count() <= 13);
+        assert!(html.contains("+</text>"));
     }
 
     #[test]

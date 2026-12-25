@@ -6,7 +6,7 @@ use citlali::input::ReadRole;
 use citlali::reference::CanonicalReference;
 use citlali::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
 use citlali::runtime::memory::MemoryBudget;
-use citlali::workflow::{export, WorkflowOutputConfig};
+use citlali::workflow::{export, WorkflowOutputConfig, WorkflowSummary};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -19,6 +19,36 @@ mod cli;
 #[path = "support/fragment_record.rs"]
 mod fragment_record;
 use fragment_record::{mapq_evidence, record};
+
+fn unavailable_keys(summary: &WorkflowSummary) -> u64 {
+    let grouping = summary.execution_summary.molecule_summary.as_ref().unwrap();
+    let Some(keys) = &grouping.key_counts else {
+        assert_eq!(grouping.policy, MoleculeGroupingPolicy::None);
+        return summary.mapping_summary.unmapped;
+    };
+    keys.no_placement
+        + keys.equal_best
+        + keys.source_unresolved
+        + keys.assay_not_enabled
+        + keys.endpoint_unresolved
+}
+
+fn site_calls(summary: &WorkflowSummary) -> (u64, u64) {
+    let contexts = &summary
+        .execution_summary
+        .methylation_details
+        .as_ref()
+        .unwrap()
+        .context_calls;
+    [contexts.cg, contexts.chg, contexts.chh, contexts.unresolved]
+        .into_iter()
+        .fold((0, 0), |(total, no_call), counts| {
+            (
+                total + counts.methylated + counts.unmethylated + counts.no_call,
+                no_call + counts.no_call,
+            )
+        })
+}
 
 #[test]
 fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() {
@@ -93,14 +123,14 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
                 .downstream_memory_budget_high_water_bytes
                 <= memory_bytes as u64
         );
-        assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(1));
+        assert_eq!(unavailable_keys(&summary), 1);
         assert_eq!(
             summary
                 .execution_summary
                 .methylation_confidence_rejected_fragments,
             Some(0)
         );
-        assert_eq!(summary.execution_summary.molecule_site_calls, Some(12));
+        assert_eq!(site_calls(&summary).0, 12);
         let molecule = summary.execution_summary.molecule_summary.as_ref().unwrap();
         assert_eq!(molecule.eligible_fragments, 2 * FAMILY + 1);
         assert_eq!(molecule.groups, 2);
@@ -496,7 +526,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             &SpillDiskTracker::new(),
         )
         .unwrap();
-        assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(0));
+        assert_eq!(unavailable_keys(&summary), 0);
         assert_eq!(
             summary
                 .execution_summary
@@ -782,8 +812,7 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
         let (coverage, membership, summary) =
             export_fixture(&records, MoleculeGroupingPolicy::Coordinate, false);
         assert_eq!(coverage, "chr1\t3\t3\t100.000000\t1\t0\nchr1\t5\t5\t100.000000\t1\t0\nchr1\t7\t7\t100.000000\t1\t0\nchr1\t9\t9\t100.000000\t1\t0\nchr1\t11\t11\t100.000000\t1\t0\n");
-        assert_eq!(summary.execution_summary.molecule_site_calls, Some(6));
-        assert_eq!(summary.execution_summary.methylation_no_calls, Some(1));
+        assert_eq!(site_calls(&summary), (6, 1));
         assert!(!membership["fragment-2"]);
         assert_eq!(
             membership.values().filter(|&&duplicate| duplicate).count(),
@@ -802,11 +831,8 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
             .lines()
             .all(|row| row.split('\t').nth(4).unwrap() == size.to_string()));
         assert!(membership.values().all(|&duplicate| !duplicate));
-        assert_eq!(
-            summary.execution_summary.molecule_site_calls,
-            Some(6 * size)
-        );
-        assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(0));
+        assert_eq!(site_calls(&summary).0, 6 * size);
+        assert_eq!(unavailable_keys(&summary), 0);
     }
 
     let mut winner = coordinate_record(2);
@@ -855,7 +881,7 @@ fn none_uses_resolved_sites_without_endpoints_and_rejects_fully_tied_sources() {
         false,
     );
     assert!(coverage.is_empty());
-    assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(3));
+    assert_eq!(unavailable_keys(&summary), 3);
     assert_eq!(
         summary
             .execution_summary
@@ -876,16 +902,9 @@ fn none_uses_resolved_sites_without_endpoints_and_rejects_fully_tied_sources() {
     assert!(membership.values().all(|&duplicate| !duplicate));
     // The fully tied fragment still supplies no calls. It is processed as an
     // individual group, not discarded for lack of a grouping key.
+    assert_eq!(unavailable_keys(&summary), 0);
     let execution = summary.execution_summary;
-    assert_eq!(execution.unavailable_molecule_keys, Some(0));
     assert_eq!(execution.methylation_confidence_rejected_fragments, Some(1));
-    assert_eq!(
-        execution
-            .methylation_details
-            .unwrap()
-            .whole_confidence_rejected_fragments,
-        1
-    );
     let grouping = execution.molecule_summary.unwrap();
     assert_eq!(grouping.eligible_fragments, 3);
     assert_eq!(grouping.groups, 3);
@@ -991,7 +1010,7 @@ fn mate_overlap_is_joint_physical_evidence() {
         assert!(coverage
             .lines()
             .all(|row| row.split('\t').nth(4) == Some("1")));
-        assert_eq!(summary.execution_summary.molecule_site_calls, Some(6));
+        assert_eq!(site_calls(&summary).0, 6);
     }
 }
 
@@ -1162,8 +1181,8 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
         MoleculeGroupingPolicy::Coordinate,
         false,
     );
-    assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(1));
-    assert_eq!(summary.execution_summary.molecule_site_calls, Some(6));
+    assert_eq!(unavailable_keys(&summary), 1);
+    assert_eq!(site_calls(&summary).0, 6);
     assert_eq!(
         summary.execution_summary.molecule_summary.unwrap().groups,
         0
@@ -1204,7 +1223,7 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
             coverage, baseline,
             "matching partial endpoint cannot add its M"
         );
-        assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(1));
+        assert_eq!(unavailable_keys(&summary), 1);
         let groups = summary.execution_summary.molecule_summary.unwrap();
         assert_eq!(groups.groups, 1);
         assert_eq!(groups.duplicates, 1);
@@ -1245,7 +1264,7 @@ fn partial_copies_keep_only_concordant_sites_unless_blocked_by_a_complete_endpoi
         if let Some(pos) = omitted {
             assert!(!coverage.contains(&format!("chr1\t{pos}\t")));
         }
-        assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(3));
+        assert_eq!(unavailable_keys(&summary), 3);
         assert!(flags.values().all(|&duplicate| !duplicate));
     }
     let mut low_confidence = partial;
@@ -1288,11 +1307,8 @@ fn coordinate_counts_one_partial_copy_with_the_existing_representative_rank() {
         export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, false);
     assert_eq!(spilled, expected);
     assert_eq!(coverage, expected);
-    assert_eq!(summary.execution_summary.molecule_site_calls, Some(6));
-    assert_eq!(
-        summary.execution_summary.unavailable_molecule_keys,
-        Some(65)
-    );
+    assert_eq!(site_calls(&summary).0, 6);
+    assert_eq!(unavailable_keys(&summary), 65);
     assert_eq!(
         summary.execution_summary.molecule_summary.unwrap().groups,
         0
@@ -1315,7 +1331,7 @@ fn separated_partial_copies_require_a_confident_read_with_a_known_endpoint() {
     let copies = [first.clone(), second];
     let (coverage, flags, summary) =
         export_fixture(&copies, MoleculeGroupingPolicy::Coordinate, false);
-    assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(2));
+    assert_eq!(unavailable_keys(&summary), 2);
     assert_eq!(
         summary.execution_summary.molecule_summary.unwrap().groups,
         0
@@ -1357,7 +1373,7 @@ fn opposite_missing_endpoints_do_not_double_count_internal_sites() {
         MoleculeGroupingPolicy::Coordinate,
         false,
     );
-    assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(2));
+    assert_eq!(unavailable_keys(&summary), 2);
     assert!(flags.values().all(|&duplicate| !duplicate));
     assert_eq!(coverage.lines().count(), 6);
     assert!(coverage

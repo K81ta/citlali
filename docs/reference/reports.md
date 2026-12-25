@@ -14,7 +14,6 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `artifact_integrity` | Completed artifact digest, or null for a run with `--no-fragments` |
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
-| `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `counts` | Physical, search, component, and identity counts |
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
 | `bisulfite_strands` | OT, CTOT, CTOB and OB counts before duplicate grouping; omitted in DNA mode |
@@ -69,6 +68,7 @@ Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A z
 
 | Field in `counts` | Meaning |
 | --- | --- |
+| `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `search_limited` | Number of fragments for which the [search was limited](placement.md#limits-of-the-search). Each fragment counts once, even if more than one limit applied. |
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
@@ -94,14 +94,10 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `per_contig` | Mapped fragments and methylation calls by reference contig |
-| `methylation_details` | Molecule-site counts, site depth, and confidence rejection counts |
+| `methylation_details` | Molecule-site counts by context and site depth |
 | `mbias` | Cycle summaries; omitted for BAM-only output or with `--no-mbias` |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file. Zero when methylation was quantified without selecting `coverage`; null when methylation was not quantified. |
-| `unavailable_molecule_keys` | With coordinate grouping, fragments without a complete key, including partial-endpoint candidates. With `--no-dedup`, unmapped fragments. |
-| `methylation_confidence_rejected_fragments` | Fragments processed without partial-endpoint handling for which no saved observation passes the correspondence confidence checks |
-| `methylation_evidence_rows` | Cytosine-site rows sent to molecule/site aggregation |
-| `molecule_site_calls` | Molecule/site outcomes, including NoCall |
-| `methylation_no_calls` | Inconclusive molecule/site calls |
+| `methylation_confidence_rejected_fragments` | Fragments sent to full methylation processing for which no saved correspondence passes the confidence checks, counted before coordinate duplicate selection. Does not include partial-endpoint candidates or fragments that never reached methylation processing. |
 | `artifact` | Saved artifact from a run without `--no-fragments` or input artifact for export. Null for a run that skips saving. |
 | `bam`, `bam_index`, `coverage` | Published output paths |
 | `bam_sha256`, `bam_index_sha256`, `coverage_sha256` | SHA-256 digests of the corresponding files |
@@ -120,7 +116,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. `key_counts` records the current invocation's complete keys and reasons a complete key was unavailable, before partial-end handling. An incomplete key may still permit methylation calls from a partial fragment. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each mapped fragment forms its own group when quantification runs, even if it contributes no usable cytosine observations. Duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
+With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. `key_counts` records the current invocation's complete keys and reasons a complete key was unavailable, before partial-end handling. An incomplete key may still permit methylation calls from a partial fragment. Sum the reasons other than `complete` for the number of fragments without a complete key. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each mapped fragment forms its own group when quantification runs, even if it contributes no usable cytosine observations. Unmapped fragments are reported in `mapping_summary.unmapped`. Duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
 
 ### `methylation_settings`
 
@@ -140,11 +136,9 @@ The HTML table shows at most 40 contigs, in descending mapped fragment count, br
 
 ### `methylation_details`
 
-`context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. The report includes all processed context categories. The coverage file contains CpG sites.
+`context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. The report includes all processed context categories, even unresolved contexts not written to a coverage file. Sum `no_call` across the four contexts for the total number of inconclusive molecule/site outcomes, or sum `methylated`, `unmethylated`, and `no_call` across those contexts for all outcomes.
 
 `site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. The HTML depth and copies-per-molecule charts use wider bins for deep distributions and can pool the upper tail. A label ending in `+` includes every value from that lower bound upward. The JSON histograms retain the exact counts at each value.
-
-`whole_confidence_rejected_fragments` and `component_confidence_rejected_fragments` partition confidence-only exclusions by fragment topology. Structural ineligibility is accounted separately by `unavailable_molecule_keys`.
 
 When `pat` is selected, `execution_summary.pat` records the pattern and index paths and SHA-256 digests, the number of contributing molecules, the number of distinct pattern rows, and `overlong` (molecules omitted because the CpG span exceeds the PAT limit). Otherwise the field is absent.
 

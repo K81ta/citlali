@@ -397,13 +397,9 @@ fn finalize(
         bam_records: bam_stats.as_ref().map(|bam| bam.records),
         mapped_bam_records: bam_stats.as_ref().map(|bam| bam.mapped_records),
         methylation_sites: meth.as_ref().map(|m| m.sites),
-        unavailable_molecule_keys: meth.as_ref().map(|m| m.unavailable_keys),
         methylation_confidence_rejected_fragments: meth
             .as_ref()
             .map(|m| m.confidence_rejected_fragments),
-        methylation_evidence_rows: meth.as_ref().map(|m| m.evidence_rows),
-        molecule_site_calls: meth.as_ref().map(|m| m.molecule_site_calls),
-        methylation_no_calls: meth.as_ref().map(|m| m.no_calls),
         molecule_grouping: molecule_summary
             .as_ref()
             .map_or(MoleculeGroupingPolicy::None, |m| m.policy),
@@ -503,7 +499,6 @@ impl MappingReport {
             artifact_integrity: integrity.map(|digest| hex_lower(&digest)),
             fragments: summary.fragments,
             mapped: summary.states[0],
-            equal_best_distinct_identity: summary.counts.equal_best_distinct_identity,
             unmapped: summary.states[1],
             counts: summary.counts,
             fragment_lengths: Default::default(),

@@ -125,6 +125,11 @@ const PHRED_WEIGHT_Q32: [u64; 94] = [
     96691111186,
 ];
 
+/// Whether one observation alone reaches the molecule-call odds threshold.
+pub(crate) fn observation_can_call(quality: u8) -> bool {
+    i128::from(PHRED_WEIGHT_Q32[usize::from(quality)]) >= CALL_THRESHOLD_Q32
+}
+
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct ContextCallCounts {
     pub methylated: u64,
@@ -204,8 +209,6 @@ impl RawCycleEvidence {
 pub struct MethylationDetails {
     pub context_calls: ContextBreakdown,
     pub site_depth_histogram: BTreeMap<u64, u64>,
-    pub whole_confidence_rejected_fragments: u64,
-    pub component_confidence_rejected_fragments: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -225,12 +228,7 @@ fn is_zero_pair(ends: &[u64; 2]) -> bool {
 
 #[derive(Debug, Clone, Default)]
 pub struct MolecularMethylationMetrics {
-    pub fragments: u64,
-    pub unavailable_keys: u64,
     pub confidence_rejected_fragments: u64,
-    pub evidence_rows: u64,
-    pub molecule_site_calls: u64,
-    pub no_calls: u64,
     pub sites: u64,
     pub details: MethylationDetails,
     pub path: Option<std::path::PathBuf>,
@@ -488,7 +486,6 @@ struct TileCalls {
 pub(crate) struct MolecularEvidence {
     partial_rows: Option<Vec<EvidenceRow>>,
     tiles: Vec<TileCalls>,
-    complete_rows: u64,
     #[serde(skip)]
     length_bin: Option<LengthBin>,
     pat_contig: Option<u64>,
@@ -538,7 +535,6 @@ impl MolecularEvidence {
         Self {
             partial_rows: None,
             tiles,
-            complete_rows: weights.len() as u64,
             length_bin: None,
             pat_contig: None,
         }
@@ -771,22 +767,11 @@ impl EvidenceBuilder<'_> {
     /// Adds the counts of a fork.
     pub(crate) fn join(&mut self, fork: Self) -> Result<(), String> {
         let (total, counts) = (&mut self.metrics, fork.metrics);
-        total.fragments += counts.fragments;
-        total.unavailable_keys += counts.unavailable_keys;
         total.confidence_rejected_fragments += counts.confidence_rejected_fragments;
-        let (total, counts) = (&mut total.details, counts.details);
-        total.whole_confidence_rejected_fragments += counts.whole_confidence_rejected_fragments;
-        total.component_confidence_rejected_fragments +=
-            counts.component_confidence_rejected_fragments;
         match (&mut self.mbias, fork.mbias) {
             (Some(total), Some(counts)) => total.append(counts),
             _ => Ok(()),
         }
-    }
-
-    pub(crate) fn unavailable(&mut self) {
-        self.metrics.fragments += 1;
-        self.metrics.unavailable_keys += 1;
     }
 
     pub(crate) fn prepare(
@@ -794,10 +779,6 @@ impl EvidenceBuilder<'_> {
         record: &FragmentRecord,
         partial_end: Option<ReadRole>,
     ) -> Result<MolecularEvidence, String> {
-        self.metrics.fragments += 1;
-        if partial_end.is_some() {
-            self.metrics.unavailable_keys += 1;
-        }
         // Shared structural membership and representative rank do not depend
         // on confidence; acceptance belongs to each finalized correspondence.
         let common = record
@@ -913,7 +894,12 @@ impl EvidenceBuilder<'_> {
             });
 
             if let Some(report) = &mut mbias {
-                for &(key, RawMethylationEvidence { direction, .. }) in observed.iter().flatten() {
+                for &(key, RawMethylationEvidence { direction, quality }) in
+                    observed.iter().flatten()
+                {
+                    if !observation_can_call(quality) {
+                        continue;
+                    }
                     report.observe(key, context, chemistry, direction)?;
                     if let Some(length) = reached_length[key.role.index()]
                         && let Some(far_offset) = length
@@ -986,11 +972,6 @@ impl EvidenceBuilder<'_> {
         acceptance.finish(record.ordinal, partial_end.is_some());
         if !confidence_eligible && partial_end.is_none() {
             self.metrics.confidence_rejected_fragments += 1;
-            if record.component_confidence.len() > 1 {
-                self.metrics.details.component_confidence_rejected_fragments += 1;
-            } else {
-                self.metrics.details.whole_confidence_rejected_fragments += 1;
-            }
         }
         if partial_end.is_some() {
             Ok(MolecularEvidence {
@@ -1085,9 +1066,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             }
             report.record_complete(bin, counts[0], counts[1]);
         }
-        self.builder.metrics.evidence_rows += evidence.complete_rows;
         if let Some(rows) = evidence.partial_rows {
-            self.builder.metrics.evidence_rows += rows.len() as u64;
             for row in rows {
                 self.sorter
                     .push(SiteRow::Partial(row, group_ordinal))
@@ -1233,7 +1212,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         }
         reducer.finish()?;
         let length_cpg = reducer.length_cpg.take();
-        let (writer, calls, no_calls, context_calls, site_depth_histogram) = reducer.into_parts();
+        let (writer, context_calls, site_depth_histogram) = reducer.into_parts();
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
         let mut metrics = self.builder.metrics;
         if let Some(report) = length_cpg {
@@ -1247,13 +1226,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
             metrics.fragment_length_methylation = Some((path, digest));
         }
         drop(_cx_report_writer);
-        metrics.molecule_site_calls = calls;
         metrics.coverage_sha256 = coverage_stats.digest;
         metrics.cx_report = coverage_stats.cx_report;
         metrics.cpg_report = coverage_stats.cpg_report;
         metrics.merged_coverage = coverage_stats.merged_coverage;
         metrics.path = coverage.coverage_path;
-        metrics.no_calls = no_calls;
         metrics.sites = coverage_stats.records_written;
         if let Some(calibration) = self.calibration {
             calibration.finish(
@@ -1339,8 +1316,6 @@ struct Reducer<'a, 'stats> {
     attribution: crate::diagnostics::Attribution,
     signed_weight: i128,
     length_cpg: Option<Box<LengthCpg>>,
-    calls: u64,
-    no_calls: u64,
     context_calls: ContextBreakdown,
     site_depth_histogram: BTreeMap<u64, u64>,
 }
@@ -1361,8 +1336,6 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
             attribution: Default::default(),
             signed_weight: 0,
             length_cpg: None,
-            calls: 0,
-            no_calls: 0,
             context_calls: ContextBreakdown::default(),
             site_depth_histogram: BTreeMap::new(),
         }
@@ -1378,7 +1351,6 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
 
     fn push_calls(&mut self, batch: TileCalls) -> Result<(), String> {
         self.select_tile(batch.tile)?;
-        // Each outcome has at least one observation in evidence_rows.
         for (site, call) in batch.calls {
             #[cfg(feature = "diagnostics")]
             call.trace(
@@ -1459,8 +1431,6 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
                     .add_site(methylated, unmethylated, no_call);
             }
             let depth = methylated + unmethylated;
-            self.calls += depth + no_call;
-            self.no_calls += no_call;
             *self.site_depth_histogram.entry(depth).or_default() += 1;
             if site.context != CytosineContext::Unresolved {
                 self.writer
@@ -1470,22 +1440,8 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
         Ok(())
     }
 
-    fn into_parts(
-        self,
-    ) -> (
-        CoverageWriter<'a>,
-        u64,
-        u64,
-        ContextBreakdown,
-        BTreeMap<u64, u64>,
-    ) {
-        (
-            self.writer,
-            self.calls,
-            self.no_calls,
-            self.context_calls,
-            self.site_depth_histogram,
-        )
+    fn into_parts(self) -> (CoverageWriter<'a>, ContextBreakdown, BTreeMap<u64, u64>) {
+        (self.writer, self.context_calls, self.site_depth_histogram)
     }
 }
 
@@ -1573,6 +1529,8 @@ mod tests {
 
     #[test]
     fn two_subthreshold_observations_can_support_one_call() {
+        assert!(!observation_can_call(8));
+        assert!(observation_can_call(9));
         let observation = Some(RawMethylationEvidence {
             quality: 8,
             direction: EvidenceDirection::Methylated,
@@ -1707,9 +1665,13 @@ mod tests {
         reducer.push_calls(batches.next().unwrap()).unwrap();
         assert!(batches.next().is_none());
         reducer.finish().unwrap();
-        let (writer, calls, no_calls, _, _) = reducer.into_parts();
+        let (writer, calls, _) = reducer.into_parts();
         writer.finish().unwrap();
-        assert_eq!((calls, no_calls), (7, 2));
+        let cg = calls.cg;
+        assert_eq!(
+            (cg.methylated + cg.unmethylated + cg.no_call, cg.no_call),
+            (7, 2)
+        );
         let cg = per_contig[0].cg;
         assert_eq!(
             (
@@ -1831,7 +1793,8 @@ mod tests {
         }
         assert!(!consumer.finishes_in_memory());
         let metrics = consumer.finish().unwrap();
-        assert_eq!(metrics.molecule_site_calls, 6);
+        let cg = metrics.details.context_calls.cg;
+        assert_eq!((cg.methylated, cg.unmethylated, cg.no_call), (4, 2, 0));
         let text = std::fs::read_to_string(length_report).unwrap();
         assert!(text.contains("<100\t0\t0\t0\t.\n"));
         assert!(text.contains("unknown_length\t0\t0\t0\t.\n"));

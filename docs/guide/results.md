@@ -75,10 +75,18 @@ in the same order as the report paths. In this example the IDs are `S1` and
 `S2`, even though both output directories are named `run`. Counts are
 fragments: one read for single-end input or one pair for paired-end input.
 Use letters, digits, dots, underscores or hyphens in IDs. The `--fullnames`
-flag tells MultiQC to keep suffixes in those IDs.
+flag tells MultiQC to keep suffixes in those IDs. The duplicate percentage is
+duplicate fragments divided by fragments eligible for coordinate grouping.
+The CpG and CHH percentages use methylated calls divided by methylated plus
+unmethylated calls, without NoCall. The example calculates percentages from
+JSON counts; a blank means the metric did not apply or its denominator was zero.
 
 ```bash
 content=$(jq -s --argjson ids '["S1", "S2"]' '
+  def percent($numerator; $denominator):
+    if $denominator > 0 then 100 * $numerator / $denominator else null end;
+  def methylation_percent:
+    percent(.methylated; .methylated + .unmethylated);
   ($ids | group_by(.) | map(select(length > 1) | .[0])) as $duplicates
   | if any($ids[]; length == 0 or test("[^[:alnum:]_.-]")) then
       error("Use letters, digits, dots, underscores or hyphens in MultiQC row IDs")
@@ -89,17 +97,31 @@ content=$(jq -s --argjson ids '["S1", "S2"]' '
     else . end
   | {
       id: "citlali_mapping",
-      section_name: "CITLALI mapping",
+      section_name: "CITLALI sample summary",
       plot_type: "table",
-      pconfig: {id: "citlali_fragments", title: "CITLALI input and mapped fragments"},
+      pconfig: {id: "citlali_fragments", title: "CITLALI sample metrics"},
       headers: {
         input_fragments: {title: "Input fragments"},
-        mapped_fragments: {title: "Mapped fragments"}
+        mapped_fragments: {title: "Mapped fragments"},
+        duplicates_pct: {title: "Duplicates", suffix: "%"},
+        cpg_methylation_pct: {title: "CpG methylation", suffix: "%"},
+        chh_methylation_pct: {title: "CHH methylation", suffix: "%", format: "{:,.2f}"}
       },
       data: (to_entries | map({
         key: $ids[.key],
-        value: (.value.mapping_summary
-          | {input_fragments: .fragments, mapped_fragments: .mapped})
+        value: (.value
+          | .execution_summary.molecule_summary as $molecules
+          | .execution_summary.methylation_details.context_calls as $calls
+          | {
+              input_fragments: .mapping_summary.fragments,
+              mapped_fragments: .mapping_summary.mapped,
+              duplicates_pct: (if $molecules.policy == "coordinate"
+                then percent($molecules.duplicates; $molecules.eligible_fragments)
+                else null end),
+              cpg_methylation_pct: ($calls.cg | methylation_percent),
+              chh_methylation_pct: ($calls.chh | methylation_percent)
+            }
+          | with_entries(select(.value != null)))
       }) | from_entries)
     }' results/S1/run/citlali.json results/S2/run/citlali.json) &&
 printf '%s\n' "$content" > citlali_mapping_mqc.json &&

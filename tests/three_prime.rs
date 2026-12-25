@@ -323,7 +323,7 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
             report["mapping_summary"]
         );
         assert_eq!(
-            report["mapping_summary"]["equal_best_distinct_identity"], expected_ties,
+            report["mapping_summary"]["counts"]["equal_best_distinct_identity"], expected_ties,
             "{name}: {}",
             report["mapping_summary"]
         );

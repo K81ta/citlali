@@ -1759,7 +1759,10 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
         &["--direction", "pbat", "--trim", "6"],
     ));
     let report = read_report(&out, "run");
-    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 2);
+    assert_eq!(
+        report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
+        2
+    );
     let per_contig = &report["execution_summary"]["per_contig"];
     assert_eq!(per_contig["multi_contig_fragments"], 2);
     let rows = per_contig["contigs"].as_array().unwrap();
@@ -1858,7 +1861,10 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
     ));
     let report = read_report(&out, "run");
     assert_eq!(report["mapping_summary"]["mapped"], 4);
-    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 3);
+    assert_eq!(
+        report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
+        3
+    );
     let execution = &report["execution_summary"];
     assert_eq!(execution["pat"]["patterns"], 0);
     let mut coverage = String::new();

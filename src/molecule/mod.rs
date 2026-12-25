@@ -225,7 +225,6 @@ impl Grouping {
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::quantification_unavailable(record.ordinal);
-                    meth.unavailable();
                 }
             }
             return Ok(prepared);
@@ -253,7 +252,6 @@ impl Grouping {
                     } else {
                         #[cfg(feature = "diagnostics")]
                         crate::diagnostics::quantification_unavailable(record.ordinal);
-                        meth.unavailable();
                     }
                 }
                 return Ok(prepared);

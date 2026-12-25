@@ -17,10 +17,12 @@ mod molecule;
 mod pat;
 
 pub use mbias::MbiasData;
+pub(crate) use molecule::{
+    observation_can_call, EvidenceBuilder, MolecularEvidence, RawCycleEvidence,
+};
 pub use molecule::{
     ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
 };
-pub(crate) use molecule::{EvidenceBuilder, MolecularEvidence, RawCycleEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethylationSiteKey {
