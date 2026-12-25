@@ -298,7 +298,8 @@ impl<'a> Profiles<'a> {
     }
     /// Physical-length upper bounds are indexed by raw fragment length F.
     /// Raw observations contribute for F > raw_offset. A paired observation
-    /// changes exactly one bound, F = R1_offset + R2_offset + 1.
+    /// changes exactly one bound, F = R1_offset + R2_offset + 1. The
+    /// reference-supported lengths arrive in strictly increasing order.
     pub(super) fn overlap_support(
         &self,
         lengths: impl Iterator<Item = usize>,
@@ -307,22 +308,17 @@ impl<'a> Profiles<'a> {
             .raw_read_length(ReadRole::R1)
             .saturating_add(self.raw_read_length(ReadRole::R2));
         let mut bounds = vec![OverlapSupport::default(); limit];
-        let prefixes = self.raw.each_ref().map(|observations| {
-            let mut prefix = Vec::with_capacity(observations.len() + 1);
-            prefix.push(0);
-            for observation in observations {
-                prefix.push(prefix.last().unwrap() + observation.upper());
-            }
-            prefix
-        });
+        let mut counted = [0; 2];
+        let mut single = [0; 2];
         let [left, right] = self.raw.each_ref().map(Vec::as_slice);
         for length in lengths {
             let trim = self
                 .evidence
                 .has_end_trim()
                 .then(|| self.evidence.trim_mask(Some(length)));
-            // Start with both mates scored independently. A change in length
-            // can move a trim boundary, but retains one interval of each mate.
+            // As the fragment grows, the 5′ boundary is fixed and the 3′
+            // boundary can only advance. Extend each mate's sum once across
+            // newly retained observations, even if some lengths were skipped.
             let [a, b] = ReadRole::ALL.map(|role| {
                 let m = role.index();
                 let end = length.min(self.raw[m].len());
@@ -330,9 +326,14 @@ impl<'a> Profiles<'a> {
                     let r = mask.range(role);
                     (r.start as usize).min(end)..(r.end as usize).min(end)
                 });
-                bounds[length].upper += prefixes[m][kept.end] - prefixes[m][kept.start];
+                single[m] += self.raw[m][counted[m].max(kept.start)..kept.end]
+                    .iter()
+                    .map(RawProfile::upper)
+                    .sum::<Cost>();
+                counted[m] = kept.end;
                 kept
             });
+            bounds[length].upper = single.iter().sum();
             // Replace the two individual bounds by their joint score only
             // where both retained intervals cover the same physical position.
             for i in a.start.max(length - b.end)..a.end.min(length - b.start) {
@@ -452,8 +453,10 @@ mod tests {
                     .interpret(raw)
                     .unwrap();
                 let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
-                let support = profiles.overlap_support(1..profiles.len());
-                for (length, bound) in support.iter().enumerate().skip(1) {
+                let lengths = (1..profiles.len()).filter(|n| n % 4 != 2);
+                let support = profiles.overlap_support(lengths.clone());
+                for length in lengths {
+                    let bound = support[length];
                     let r = profiles.relation(RelationKey::Overlap {
                         raw_fragment_length: length,
                     });
