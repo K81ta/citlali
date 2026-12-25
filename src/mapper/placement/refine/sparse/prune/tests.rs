@@ -1,5 +1,5 @@
 use super::*;
-use crate::fragment::{AdapterProfile, FragmentInterpreter};
+use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
 use crate::input::{FastqInput, InputReader};
 use crate::mapper::mapq::{margin_phred, negligible};
 use crate::mapper::policy::ProductionMappingPolicy;
@@ -250,15 +250,12 @@ fn each_case(
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
         let adapter = (reads[0].windows(ADAPTER.len()).any(|w| w == ADAPTER)).then_some(ADAPTER);
-        let adapters = AdapterProfile {
-            r1: adapter,
-            r2: adapter,
-        };
+        let adapters = [adapter.map_or(MateAdapter::None, MateAdapter::Sequence); 2];
         let interpretation = FragmentInterpreter::new(adapters).interpret(raw).unwrap();
         // An adapter proves where the insert ends, so the mapper never searches
         // such mates apart. The memory test does.
         let open = (interpretation.without_direct_overlap()).unwrap_or_else(|| {
-            let unknown = FragmentInterpreter::new(AdapterProfile::none());
+            let unknown = FragmentInterpreter::new([MateAdapter::None; 2]);
             unknown.interpret(raw).unwrap()
         });
         let bases = reference.contigs().iter().map(|c| c.base_length).sum();

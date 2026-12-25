@@ -1,7 +1,6 @@
 //! 3' read-through adapter candidates used by production runs.
 
-#[cfg(test)]
-use super::AdapterProfile;
+use super::{definite_base, ADAPTER_MIN_ALIGNED_BASES};
 use crate::input::ReadRole;
 
 pub(crate) const fn is_adapter_base(base: u8) -> bool {
@@ -15,6 +14,7 @@ struct KnownAdapter {
 }
 
 /// Illumina adapter trimming sequences, grouped by the read in which they occur.
+/// The shorter TruSeq DNA Methylation sequences are prefixes of these TruSeq entries.
 ///
 /// Sources:
 /// https://support-docs.illumina.com/SHARE/AdapterSequences/Content/SingleIndexes.htm
@@ -24,10 +24,6 @@ const R1_KNOWN: &[KnownAdapter] = &[
     KnownAdapter {
         id: "truseq-r1",
         sequence: b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
-    },
-    KnownAdapter {
-        id: "truseq-dna-methylation-r1",
-        sequence: b"AGATCGGAAGAGCACACGTCTGAAC",
     },
     KnownAdapter {
         id: "illumina-prep-nextera",
@@ -43,10 +39,6 @@ const R2_KNOWN: &[KnownAdapter] = &[
     KnownAdapter {
         id: "truseq-r2",
         sequence: b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT",
-    },
-    KnownAdapter {
-        id: "truseq-dna-methylation-r2",
-        sequence: b"AGATCGGAAGAGCGTCGTGTAGGGA",
     },
     KnownAdapter {
         id: "illumina-prep-nextera",
@@ -66,34 +58,13 @@ pub enum MateAdapter<'a> {
     Sequence(&'a [u8]),
 }
 
-/// Adapter detection policy for the read pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdapterCandidateSource<'a> {
-    #[cfg(test)]
-    Explicit(AdapterProfile<'a>),
-    #[cfg(test)]
-    KnownIllumina,
-    PerMate([MateAdapter<'a>; 2]),
-}
-
-impl<'a> AdapterCandidateSource<'a> {
+impl MateAdapter<'_> {
     /// Visits the exact candidates used by matching and artifact provenance.
-    pub fn for_each_candidate(self, role: ReadRole, mut visit: impl FnMut(&str, &[u8])) {
-        let source = match self {
-            #[cfg(test)]
-            Self::Explicit(profile) => match role {
-                ReadRole::R1 => profile.r1,
-                ReadRole::R2 => profile.r2,
-            }
-            .map_or(MateAdapter::None, MateAdapter::Sequence),
-            #[cfg(test)]
-            Self::KnownIllumina => MateAdapter::Known,
-            Self::PerMate(sources) => sources[role.index()],
-        };
-        match source {
-            MateAdapter::None => {}
-            MateAdapter::Sequence(sequence) => visit("user", sequence),
-            MateAdapter::Known => {
+    pub(crate) fn for_each_candidate(self, role: ReadRole, mut visit: impl FnMut(&str, &[u8])) {
+        match self {
+            Self::None => {}
+            Self::Sequence(sequence) => visit("user", sequence),
+            Self::Known => {
                 let candidates = match role {
                     ReadRole::R1 => R1_KNOWN,
                     ReadRole::R2 => R2_KNOWN,
@@ -101,6 +72,110 @@ impl<'a> AdapterCandidateSource<'a> {
                 for candidate in candidates {
                     visit(candidate.id, candidate.sequence);
                 }
+            }
+        }
+    }
+
+    pub(super) fn first_match(self, read: &[u8], role: ReadRole) -> Option<usize> {
+        let end = read.len().checked_sub(ADAPTER_MIN_ALIGNED_BASES)? + 1;
+        let mut first = None;
+        self.for_each_candidate(role, |_, adapter| {
+            if let Some(start) =
+                (0..first.unwrap_or(end)).find(|&start| matches(&read[start..], adapter))
+            {
+                first = Some(start);
+            }
+        });
+        first
+    }
+}
+
+fn matches(tail: &[u8], adapter: &[u8]) -> bool {
+    let aligned = tail.len().min(adapter.len());
+    if aligned < ADAPTER_MIN_ALIGNED_BASES {
+        return false;
+    }
+    // An early exit must use the budget for the entire compared span,
+    // not the number of bases checked so far.
+    let allowed_mismatches = aligned / 10;
+    let mut mismatches = 0;
+    for (&observed, &expected) in tail.iter().zip(adapter) {
+        match (definite_base(observed), definite_base(expected)) {
+            (Some(observed), Some(expected)) if observed == expected => {}
+            (Some(_), Some(_)) => {
+                mismatches += 1;
+                if mismatches > allowed_mismatches {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_ten_percent_mismatches_over_the_whole_compared_span() {
+        let adapter = R1_KNOWN[0].sequence;
+        let source = MateAdapter::Sequence(adapter);
+        let observed = |len, errors| {
+            let mut observed = adapter[..len].to_vec();
+            // All mismatches are at the start of the adapter.
+            for base in &mut observed[..errors] {
+                *base = if *base == b'A' { b'C' } else { b'A' };
+            }
+            observed
+        };
+        for (len, errors, expected) in [
+            (adapter.len(), 3, Some(0)),
+            (adapter.len(), 4, None),
+            (30, 3, Some(0)),
+            (29, 3, None),
+            (10, 1, Some(0)),
+            (9, 1, None),
+            (6, 0, Some(0)),
+            (5, 0, None),
+        ] {
+            assert_eq!(
+                source.first_match(&observed(len, errors), ReadRole::R1),
+                expected,
+                "{len} bases, {errors} mismatches"
+            );
+        }
+    }
+
+    #[test]
+    fn takes_the_leftmost_hit_across_all_candidates() {
+        for (role, candidates) in [(ReadRole::R1, R1_KNOWN), (ReadRole::R2, R2_KNOWN)] {
+            let observed = [b"GGGGG", candidates[2].sequence, candidates[0].sequence].concat();
+            assert_eq!(
+                MateAdapter::Known.first_match(&observed, role),
+                Some(5),
+                "{role:?}"
+            );
+            assert_eq!(MateAdapter::None.first_match(&observed, role), None);
+        }
+    }
+
+    #[test]
+    fn raw_ambiguous_bases_do_not_supply_terminal_adapter_evidence() {
+        let source = MateAdapter::Sequence(b"ACGTCAGTGA");
+        let read = b"GGGGGacgtcagtga";
+        assert_eq!(source.first_match(read, ReadRole::R1), Some(5));
+        for symbol in b"NRYSWKMBDHVnryswkmbdhv" {
+            for offset in [0, 7] {
+                let mut ambiguous_read = read.to_vec();
+                ambiguous_read[5 + offset] = *symbol;
+                assert_eq!(
+                    source.first_match(&ambiguous_read, ReadRole::R1),
+                    None,
+                    "symbol {} at adapter offset {offset}",
+                    char::from(*symbol)
+                );
             }
         }
     }

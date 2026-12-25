@@ -11,7 +11,7 @@ An apparent overlap can be wrong: a long fragment with two similar genomic copie
 - the overlapping bases disagree substantially, weighted by quality; or
 - it would discard a read end long enough to check for an adapter.
 
-CITLALI then checks for an adapter and can use the reference to decide between the remaining possibilities.
+CITLALI then checks for an adapter and can use the reference to decide between the remaining possibilities. Adapter matching needs at least six bases and allows up to 10% mismatches. Each read supplies its earliest match. If both mates supply one, they must indicate the same fragment length. In a pair, the overlap at an adapter-derived length must score at least zero.
 
 An overlap accepted without adapter evidence is still checked after placement. CITLALI searches the mates again as separated reads if the placement of the overlap
 

@@ -8,7 +8,6 @@ use self::{
 use super::command::{
     external_sort_config, fragment_interpreter, make_catalog, normalize_adapter, open_mapping,
 };
-use crate::fragment::AdapterCandidateSource;
 use crate::fragment_record::{
     AnalysisMode, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
 };
@@ -185,7 +184,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     );
     let r1 = normalize_adapter("--adapter1", request.adapters[0].as_deref())?;
     let r2 = normalize_adapter("--adapter2", request.adapters[1].as_deref())?;
-    let adapters = AdapterCandidateSource::PerMate([r1.candidates(), r2.candidates()]);
+    let adapters = [r1.candidates(), r2.candidates()];
     let opened = open_mapping(
         &request.reference,
         request.mode,
