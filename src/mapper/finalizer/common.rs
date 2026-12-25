@@ -47,7 +47,6 @@ pub(super) fn collect(
         a.ensure(n.saturating_mul(1024).saturating_add(4096))?;
     }
     let mut raw_reference = Vec::new();
-    let mut endpoint_boundaries = [None; 2];
     for segment in &placement.segments {
         for piece in segment {
             let contig_id = piece.span.map(|s| s.contig);
@@ -64,15 +63,6 @@ pub(super) fn collect(
                     &mut raw_reference,
                 );
             }
-            for (endpoint, boundary) in endpoint_boundaries
-                .iter_mut()
-                .zip(piece.endpoint_boundaries)
-            {
-                if boundary.is_some() {
-                    debug_assert!(endpoint.is_none());
-                    *endpoint = boundary;
-                }
-            }
         }
     }
     for &atom in &placement.query_only_insertions {
@@ -82,7 +72,7 @@ pub(super) fn collect(
     Ok((
         AllBestInvariant {
             raw_reference,
-            endpoint_boundaries,
+            endpoint_boundaries: [None; 2],
         },
         memory,
     ))

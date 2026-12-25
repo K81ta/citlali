@@ -55,7 +55,6 @@ pub(super) fn detail_exact_span(
     canonical_start: u64,
     policy: AlignmentPolicy,
     selected_score: i64,
-    end_columns: [Option<(usize, u64)>; 2],
 ) -> io::Result<ExactDetail> {
     let upper = emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods));
 
@@ -70,45 +69,7 @@ pub(super) fn detail_exact_span(
         policy.gap_extend_cost,
     );
     if band != (0, 0) {
-        // A placed span starts and ends with an aligned atom. The boundary
-        // outside either of those matches cannot vary along optimal paths.
-        let fixed = end_columns.map(|column| match column {
-            Some((0, 0)) => Some(canonical_start),
-            Some((index, 1)) if index + 1 == query_len => {
-                Some(canonical_start + reference_len as u64)
-            }
-            _ => None,
-        });
-        let tracked = std::array::from_fn(|i| {
-            if fixed[i].is_some() {
-                None
-            } else {
-                end_columns[i]
-            }
-        });
-        let mut detail = if tracked.iter().any(Option::is_some) {
-            replay_banded::<true>(
-                scratch,
-                canonical_start,
-                policy,
-                band,
-                selected_score,
-                tracked,
-            )
-        } else {
-            replay_banded::<false>(
-                scratch,
-                canonical_start,
-                policy,
-                band,
-                selected_score,
-                tracked,
-            )
-        }?;
-        for (boundary, fixed) in detail.endpoint_boundaries.iter_mut().zip(fixed) {
-            *boundary = fixed.or(*boundary);
-        }
-        return Ok(detail);
+        return replay_banded(scratch, canonical_start, policy, band, selected_score);
     }
 
     let mut score = 0_i64;
@@ -129,8 +90,6 @@ pub(super) fn detail_exact_span(
         score,
         columns,
         common_correspondence,
-        endpoint_boundaries: end_columns
-            .map(|column| column.map(|(index, after)| canonical_start + index as u64 + after)),
     })
 }
 
@@ -306,13 +265,12 @@ fn banded_predecessors(
     Ok((best_score, transitions))
 }
 
-fn replay_banded<const TRACK_ENDPOINTS: bool>(
+fn replay_banded(
     scratch: &mut FinalizerScratch,
     canonical_start: u64,
     policy: AlignmentPolicy,
     band: (usize, usize),
     selected_score: i64,
-    end_columns: [Option<(usize, u64)>; 2],
 ) -> io::Result<ExactDetail> {
     let query_len = scratch.atoms.len();
     let reference_len = scratch.reference.len();
@@ -322,7 +280,6 @@ fn replay_banded<const TRACK_ENDPOINTS: bool>(
         .reference_common
         .resize(query_len, CommonValue::Unset);
     scratch.reference_common.fill(CommonValue::Unset);
-    let mut endpoint_boundaries = [CommonValue::Unset; 2];
 
     let traceback_columns = representative_traceback(
         scratch,
@@ -342,8 +299,6 @@ fn replay_banded<const TRACK_ENDPOINTS: bool>(
 
     for query_index in (1..=query_len).rev() {
         let atom_index = query_index - 1;
-        let edges = end_columns
-            .map(|column| column.and_then(|(index, after)| (index == atom_index).then_some(after)));
         let start = *band_range(query_index, band, reference_len).start();
         let previous_start = query_index.saturating_sub(1).saturating_sub(band.0);
         for reference_offset in band_range(query_index, band, reference_len).rev() {
@@ -360,26 +315,11 @@ fn replay_banded<const TRACK_ENDPOINTS: bool>(
 
                 match target {
                     State::Aligned if reference_offset > 0 => {
-                        let boundary = canonical_start + (reference_offset - 1) as u64;
-                        scratch.reference_common[atom_index].merge(Some(boundary));
-                        if TRACK_ENDPOINTS {
-                            for (common, after) in endpoint_boundaries.iter_mut().zip(edges) {
-                                if let Some(after) = after {
-                                    common.merge(boundary + after);
-                                }
-                            }
-                        }
+                        let coordinate = canonical_start + (reference_offset - 1) as u64;
+                        scratch.reference_common[atom_index].merge(Some(coordinate));
                     }
                     State::Insertion => {
-                        let boundary = canonical_start + reference_offset as u64;
                         scratch.reference_common[atom_index].merge(None);
-                        if TRACK_ENDPOINTS {
-                            for (common, after) in endpoint_boundaries.iter_mut().zip(edges) {
-                                if after.is_some() {
-                                    common.merge(boundary);
-                                }
-                            }
-                        }
                     }
                     State::Aligned | State::Deletion => {}
                 }
@@ -423,7 +363,6 @@ fn replay_banded<const TRACK_ENDPOINTS: bool>(
         score: best_score,
         columns: traceback_columns,
         common_correspondence,
-        endpoint_boundaries: endpoint_boundaries.map(CommonValue::single),
     })
 }
 
@@ -509,7 +448,6 @@ mod tests {
     struct Path {
         score: i64,
         coordinates: Vec<Option<u64>>,
-        boundaries: Vec<[u64; 2]>,
     }
     fn emission(likelihood: [i64; 4], base: u8, p: AlignmentPolicy) -> i64 {
         let Some(r) = b"ACGT".iter().position(|&b| b == base) else {
@@ -551,7 +489,6 @@ mod tests {
             let mut next = path.clone();
             next.score += emission(query[q], reference[r], p);
             next.coordinates.push(Some(r as u64));
-            next.boundaries.push([r as u64, (r + 1) as u64]);
             enumerate(q + 1, r + 1, b'M', query, reference, p, next, output);
         }
         // A normalized component starts and ends in M. Outer insertions are
@@ -564,7 +501,6 @@ mod tests {
                 p.gap_open_cost
             } as i64;
             next.coordinates.push(None);
-            next.boundaries.push([r as u64; 2]);
             enumerate(q + 1, r, b'I', query, reference, p, next, output);
         }
         if q > 0 && r > 0 && r < reference.len() {
@@ -620,7 +556,7 @@ mod tests {
         // Fixed by independent full-grid scoring on the original synthetic
         // pair (43M3I46M4D32M2I47M, one optimal path).
         let score = 1_541_108_369_234;
-        let result = detail_exact_span(&mut scratch, 204, policy, score, [None; 2]).unwrap();
+        let result = detail_exact_span(&mut scratch, 204, policy, score).unwrap();
         assert_eq!(result.score, score);
         let ops: String = result
             .columns
@@ -648,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn spilled_tied_gap_keeps_representative_common_calls_and_boundaries() {
+    fn spilled_tied_gap_keeps_representative_and_common_correspondence() {
         use crate::runtime::memory::MemoryBudget;
         // Removing one A can be placed anywhere inside the A run.
         let root = tempfile::tempdir().unwrap();
@@ -674,22 +610,13 @@ mod tests {
                 gap_open_cost: 5,
                 gap_extend_cost: 1,
             };
-            let result = replay_banded::<true>(
-                &mut scratch,
-                100,
-                policy,
-                (12, 12),
-                150 * 10 - 5,
-                [Some((0, 0)), Some((75, 1))],
-            )
-            .unwrap();
+            let result = replay_banded(&mut scratch, 100, policy, (12, 12), 150 * 10 - 5).unwrap();
             assert_eq!(dir.read_dir().unwrap().count(), 0);
             (result, budget.snapshot().peak_bytes)
         };
         let (expected, bytes) = run("resident", 1 << 16);
         assert_eq!(bytes, 152 * 25 * 2);
         assert_eq!(expected.score, 150 * 10 - 5);
-        assert_eq!(expected.endpoint_boundaries, [Some(100), None]);
         assert!(expected
             .columns
             .iter()
@@ -700,51 +627,6 @@ mod tests {
             assert_eq!(actual.score, expected.score);
             assert_eq!(actual.columns, expected.columns);
             assert_eq!(actual.common_correspondence, expected.common_correspondence);
-            assert_eq!(actual.endpoint_boundaries, expected.endpoint_boundaries);
-        }
-    }
-
-    #[test]
-    fn fixed_endpoints_match_tracking_with_gaps_and_an_interior_target() {
-        let mut scratch = FinalizerScratch::new();
-        scratch.reference = vec![prepare_reference_base(b'A'); 40];
-        scratch.atoms = (0..41)
-            .map(|q| PreparedAtom {
-                atom: EvidenceAtom::single(RawObservationId::new(ReadRole::R1, q)),
-                likelihoods: [10, -10, -10, -10],
-            })
-            .collect();
-        let policy = AlignmentPolicy {
-            comparison: ComparisonPolicy::Dna,
-            substitution_cost: 4,
-            gap_open_cost: 5,
-            gap_extend_cost: 1,
-        };
-        let selected = 40 * 10 - 5;
-        let upper = emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods));
-        let band = crate::mapper::alignment_semantics::gap_band(
-            41,
-            40,
-            upper,
-            selected,
-            policy.gap_open_cost,
-            policy.gap_extend_cost,
-        );
-        assert_ne!(band, (0, 0));
-        for (targets, expected) in [
-            ([Some((0, 0)), Some((40, 1))], [Some(120), Some(160)]),
-            ([Some((40, 1)), Some((0, 0))], [Some(160), Some(120)]),
-            ([Some((20, 0)), Some((40, 1))], [None, Some(160)]),
-            ([Some((0, 0)), Some((20, 1))], [Some(120), None]),
-        ] {
-            let tracked =
-                replay_banded::<true>(&mut scratch, 120, policy, band, selected, targets).unwrap();
-            let direct = detail_exact_span(&mut scratch, 120, policy, selected, targets).unwrap();
-            assert_eq!(direct.endpoint_boundaries, expected);
-            assert_eq!(tracked.endpoint_boundaries, expected);
-            assert_eq!(tracked.score, direct.score);
-            assert_eq!(tracked.columns, direct.columns);
-            assert_eq!(tracked.common_correspondence, direct.common_correspondence);
         }
     }
 
@@ -775,8 +657,7 @@ mod tests {
         // Four matches and exactly one opening of each gap. Both gap
         // directions are needed to attain this bound inside the fixed endpoints.
         let score = 4 * reward - 2 * p.gap_open_cost as i64;
-        let result =
-            detail_exact_span(&mut scratch, 0, p, score, [Some((1, 0)), Some((1, 1))]).unwrap();
+        let result = detail_exact_span(&mut scratch, 0, p, score).unwrap();
         assert_eq!(result.score, score);
         assert_eq!(
             result
@@ -786,7 +667,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(0), None, Some(1), Some(2), Some(4)],
         );
-        assert_eq!(result.endpoint_boundaries, [Some(1), Some(1)]);
     }
 
     #[test]
@@ -852,7 +732,6 @@ mod tests {
                 Path {
                     score: 0,
                     coordinates: Vec::new(),
-                    boundaries: Vec::new(),
                 },
                 &mut paths,
             );
@@ -876,15 +755,7 @@ mod tests {
                 .iter()
                 .map(|&b| prepare_reference_base(b))
                 .collect();
-            let q = round % n;
-            let actual = detail_exact_span(
-                &mut scratch,
-                0,
-                p,
-                selected_score,
-                [Some((q, 0)), Some((q, 1))],
-            )
-            .unwrap();
+            let actual = detail_exact_span(&mut scratch, 0, p, selected_score).unwrap();
             assert_eq!(actual.score, best);
             if round == 240 {
                 assert_eq!(best, -27_724_969_852);
@@ -909,16 +780,6 @@ mod tests {
                 assert_eq!(
                     actual.common_correspondence[q].1, expected,
                     "round {round}, atom {q}"
-                );
-            }
-            for edge in 0..2 {
-                let expected = paths
-                    .iter()
-                    .all(|p| p.boundaries[q][edge] == paths[0].boundaries[q][edge])
-                    .then_some(paths[0].boundaries[q][edge]);
-                assert_eq!(
-                    actual.endpoint_boundaries[edge], expected,
-                    "round {round}, atom {q}, edge {edge}"
                 );
             }
         }
