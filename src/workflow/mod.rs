@@ -216,7 +216,7 @@ fn make_consumers<'a>(
         ..saved
     };
     let meth = products.has_methylation();
-    let contigs = ContigTally::new(reference, meth, memory)?;
+    let contigs = ContigTally::new(reference, memory)?;
     let bam = if !products.contains(OutputKind::Bam) {
         None
     } else {
@@ -293,7 +293,7 @@ fn finalize(
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
         fragment_lengths,
-        mut contigs,
+        contigs,
         molecule,
         mut bam,
         mut meth,
@@ -340,16 +340,8 @@ fn finalize(
         (output_threads, output_threads, 0)
     };
     let finish_meth = || {
-        meth.map(|meth| {
-            timed(|| {
-                meth.finish_with_contigs_and_threads(
-                    contigs.context_calls.as_deref_mut(),
-                    meth_threads,
-                    meth_headroom_bytes,
-                )
-            })
-        })
-        .transpose()
+        meth.map(|meth| timed(|| meth.finish_with_threads(meth_threads, meth_headroom_bytes)))
+            .transpose()
     };
     let finish_bam = || {
         bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads, duplicates)))
@@ -404,7 +396,7 @@ fn finalize(
             .as_ref()
             .map_or(MoleculeGroupingPolicy::None, |m| m.policy),
         molecule_summary,
-        per_contig: contigs.finish(),
+        per_contig: contigs.finish(meth.as_ref().and_then(|m| m.contig_calls.as_ref())),
         artifact,
         bam: bam_stats.as_ref().map(|bam| bam.path.clone()),
         bam_index: bam_stats.as_ref().map(|bam| bam.index_path.clone()),

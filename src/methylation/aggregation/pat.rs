@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use noodles_core::Position;
 use noodles_csi::{
@@ -17,15 +18,16 @@ use noodles_csi::{
     },
 };
 
+use super::cpg_counts::CpgRank;
 use crate::output::bgzf::{
     acquire_worker_memory, workers_for_background_threads, BgzfWriter, PendingIndexQueue,
 };
-use crate::reference::{CanonicalReference, ContigRecord, CpgScan, RANK_BLOCK};
+use crate::reference::CanonicalReference;
 use crate::runtime::digest::Sha256Writer;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+use crate::runtime::memory::MemoryBudget;
 
 pub(super) const MAX_PATTERN_CPGS: usize = 4096;
 const INDEX_MIN_SHIFT: u8 = 12;
@@ -36,7 +38,8 @@ const PAT_IO_BUFFER_BYTES: usize = 64 * 1024;
 type PatSorter<'a> = ExternalSorter<'a, PatternRow, PatternCodec>;
 
 pub(super) struct PatOutput<'a> {
-    rank: CpgRank<'a>,
+    /// Shared with the CpG counts.
+    pub(super) rank: Rc<CpgRank<'a>>,
     sorter: PatSorter<'a>,
     memory: &'a MemoryBudget,
     path: PathBuf,
@@ -66,7 +69,12 @@ impl<'a> PatOutput<'a> {
         spill: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
         Ok(Self {
-            rank: CpgRank::build(reference, memory)?,
+            rank: Rc::new(CpgRank::build(
+                reference,
+                memory
+                    .reserve_now(CpgRank::bytes(reference))
+                    .map_err(|e| format!("PAT rank checkpoints: {e}"))?,
+            )?),
             sorter: ExternalSorter::new(PatternCodec, config, memory, spill)
                 .map_err(|e| e.to_string())?,
             memory,
@@ -83,30 +91,27 @@ impl<'a> PatOutput<'a> {
         let Some((&(first, base), remaining)) = calls.split_first() else {
             return Ok(());
         };
-        let (contig_record, prefixes) = self.rank.contig(contig)?;
-        let start = self.rank.position(contig_record, prefixes, first, None)?;
+        let start = self.rank.ordinal(contig, first)?;
         let mut pattern = vec![base];
-        let mut previous = (first, start);
+        let mut previous = first;
         for &(coordinate, base) in remaining {
-            if coordinate <= previous.0 {
+            if coordinate <= previous {
                 return Err("PAT calls are not strictly coordinate-sorted".into());
             }
-            let site = self
-                .rank
-                .position(contig_record, prefixes, coordinate, Some(previous))?;
-            let offset = site - start;
+            let offset = self.rank.ordinal(contig, coordinate)? - start;
             if offset >= MAX_PATTERN_CPGS as u64 {
                 self.skipped_long += 1;
                 return Ok(());
             }
             pattern.resize(offset as usize, b'.');
             pattern.push(base);
-            previous = (coordinate, site);
+            previous = coordinate;
         }
         self.sorter
             .push(PatternRow {
                 contig,
-                start,
+                // PAT counts CpGs from one.
+                start: start + 1,
                 pattern,
             })
             .map_err(|e| e.to_string())?;
@@ -129,6 +134,7 @@ impl<'a> PatOutput<'a> {
             .find(|depth| rank.total <= (1_u64 << (INDEX_MIN_SHIFT + 3 * depth)))
             .ok_or("PAT CpG ranks exceed the representable CSI range")?;
         let sink_bytes = pat_sink_bytes(reference, rank.total, depth, molecules)?;
+        // The CpG counts were dropped before, so this releases the checkpoints.
         drop(rank);
         let _sink_credit = sorter
             .reserve_for_sink(sink_bytes)
@@ -366,153 +372,6 @@ fn finish_file(output: BufWriter<Sha256Writer<File>>) -> Result<[u8; 32], String
     Ok(output.digest())
 }
 
-/// A single rank checkpoint per block, indexed by small contig descriptors.
-/// Never counts a C and G on opposite sides of a contig boundary.
-struct CpgRank<'a> {
-    reference: &'a CanonicalReference,
-    // Offsets include a sentinel for the final contig.
-    offsets: Vec<usize>,
-    prefixes: Vec<u64>,
-    total: u64,
-    _memory: MemoryCredit,
-}
-
-impl<'a> CpgRank<'a> {
-    fn build(reference: &'a CanonicalReference, budget: &MemoryBudget) -> Result<Self, String> {
-        let count = reference
-            .contigs()
-            .iter()
-            .try_fold(0_usize, |sum, contig| {
-                usize::try_from(contig.base_length.div_ceil(RANK_BLOCK))
-                    .ok()
-                    .and_then(|n| sum.checked_add(n))
-                    .ok_or("PAT rank checkpoint count overflow")
-            })?;
-        let offsets_len = reference
-            .contigs()
-            .len()
-            .checked_add(1)
-            .ok_or("PAT contig count overflow")?;
-        let bytes = count
-            .checked_mul(size_of::<u64>())
-            .and_then(|n| {
-                offsets_len
-                    .checked_mul(size_of::<usize>())
-                    .and_then(|m| n.checked_add(m))
-            })
-            .ok_or("PAT rank memory size overflow")?;
-        let memory = budget
-            .reserve_now(bytes)
-            .map_err(|e| format!("PAT rank checkpoints: {e}"))?;
-        let mut prefixes = Vec::new();
-        prefixes
-            .try_reserve_exact(count)
-            .map_err(|e| e.to_string())?;
-        let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(offsets_len)
-            .map_err(|e| e.to_string())?;
-        let mut offset = 0;
-        for contig in reference.contigs() {
-            offsets.push(offset);
-            offset += contig.base_length.div_ceil(RANK_BLOCK) as usize;
-        }
-        offsets.push(offset);
-        let total = match reference
-            .load_cpg_rank(count, &mut prefixes)
-            .map_err(|e| e.to_string())?
-        {
-            Some(total) => total,
-            None => {
-                let mut scan = CpgScan::default();
-                for contig in reference.contigs() {
-                    scan.start_contig();
-                    for pos in 0..contig.base_length {
-                        let base = reference
-                            .base_at(contig.base_offset + pos)
-                            .map_err(|e| e.to_string())?;
-                        if let Some(rank) = scan.push(base) {
-                            prefixes.push(rank);
-                        }
-                    }
-                }
-                scan.total()
-            }
-        };
-        Ok(Self {
-            reference,
-            offsets,
-            prefixes,
-            total,
-            _memory: memory,
-        })
-    }
-
-    fn contig(&self, id: u64) -> Result<(&ContigRecord, &[u64]), String> {
-        let contig = self
-            .reference
-            .contig_by_internal_id(id)
-            .map_err(|e| e.to_string())?;
-        let id = id as usize;
-        Ok((
-            contig,
-            &self.prefixes[self.offsets[id]..self.offsets[id + 1]],
-        ))
-    }
-
-    fn position(
-        &self,
-        contig: &ContigRecord,
-        prefixes: &[u64],
-        position: u64,
-        previous: Option<(u64, u64)>,
-    ) -> Result<u64, String> {
-        if position >= contig.base_length.saturating_sub(1) {
-            return Err(format!(
-                "PAT CpG is outside reference contig {}",
-                contig.name
-            ));
-        }
-        let base = |p| {
-            self.reference
-                .base_at(contig.base_offset + p)
-                .map_err(|e| e.to_string())
-        };
-        let (mut p, mut rank) = previous
-            .filter(|&(p, _)| p / RANK_BLOCK == position / RANK_BLOCK)
-            .map_or_else(
-                || {
-                    (
-                        position / RANK_BLOCK * RANK_BLOCK,
-                        prefixes[(position / RANK_BLOCK) as usize],
-                    )
-                },
-                |(p, rank)| (p + 1, rank),
-            );
-        let mut current = base(p)?;
-        while p < position {
-            let next = base(p + 1)?;
-            rank += u64::from(current == b'C' && next == b'G');
-            p += 1;
-            current = next;
-        }
-        if current != b'C' || base(position + 1)? != b'G' {
-            return Err(format!(
-                "PAT coordinate {}:{position} is not a forward CpG",
-                contig.name
-            ));
-        }
-        let ordinal = rank + 1;
-        if ordinal > self.total || previous.is_some_and(|(_, prior)| ordinal <= prior) {
-            return Err(format!(
-                "inconsistent PAT CpG rank for {}:{position}; rebuild the reference with `citlali prepare`",
-                contig.name
-            ));
-        }
-        Ok(ordinal)
-    }
-}
-
 #[derive(PartialEq, Eq)]
 struct PatternRow {
     contig: u64,
@@ -570,6 +429,7 @@ mod tests {
     use std::io::{BufRead, Read};
 
     use super::*;
+    use crate::reference::RANK_BLOCK;
 
     #[test]
     fn ranks_patterns_and_index_are_stable_across_spill() {
@@ -679,42 +539,35 @@ mod tests {
         let mut unordered = original.clone();
         unordered[8..16].copy_from_slice(&4_u64.to_le_bytes());
         std::fs::write(&rank, unordered).unwrap();
-        assert!(
-            matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("checkpoints or total"))
-        );
+        let build = || {
+            let credit = memory.reserve_now(CpgRank::bytes(&cached)).unwrap();
+            CpgRank::build(&cached, credit)
+        };
+        assert!(matches!(build(), Err(e) if e.contains("checkpoints or total")));
         // A stale cache can pass the structural checks but still assign
         // the same ordinal to two different CpGs across a block boundary.
+        // The bounds of the blocks expose it.
         let mut stale = original.clone();
         stale[8..16].copy_from_slice(&0_u64.to_le_bytes());
         std::fs::write(&rank, &stale).unwrap();
-        let checked = CpgRank::build(&cached, &memory).unwrap();
-        let (ctg, prefixes) = checked.contig(0).unwrap();
-        let first = checked.position(ctg, prefixes, 511, None).unwrap();
         assert!(
-            matches!(checked.position(ctg, prefixes, 514, Some((511, first))), Err(e) if e.contains("citlali prepare"))
+            matches!(build().unwrap().ordinal(0, 511), Err(e) if e.contains("citlali prepare"))
         );
-        drop(checked);
 
         // A plausible but too-small total is likewise detected at use.
         let mut low_total = original.clone();
         let total_offset = low_total.len() - 8;
         low_total[total_offset..].copy_from_slice(&3_u64.to_le_bytes());
         std::fs::write(&rank, low_total).unwrap();
-        let checked = CpgRank::build(&cached, &memory).unwrap();
-        let (ctg, prefixes) = checked.contig(1).unwrap();
-        assert!(
-            matches!(checked.position(ctg, prefixes, 1, None), Err(e) if e.contains("citlali prepare"))
-        );
-        drop(checked);
+        assert!(matches!(build().unwrap().ordinal(1, 1), Err(e) if e.contains("citlali prepare")));
 
         for n in [original.len() - 1, original.len() - 8] {
             std::fs::write(&rank, &original[..n]).unwrap();
-            assert!(
-                matches!(CpgRank::build(&cached, &memory), Err(e) if e.contains("byte count mismatch"))
-            );
+            assert!(matches!(build(), Err(e) if e.contains("byte count mismatch")));
         }
         std::fs::remove_file(&rank).unwrap();
-        assert!(CpgRank::build(&cached, &memory).is_ok());
+        let rebuilt = build().unwrap();
+        assert_eq!((&rebuilt.prefixes[..], rebuilt.total), (&[0, 1, 3][..], 5));
     }
 
     #[test]

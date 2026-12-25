@@ -152,7 +152,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
             .methylation_details
             .as_ref()
             .unwrap();
-        assert_eq!(details.context_calls.cg.callable_sites, 12);
+        assert_eq!(details.context_calls.cg.callable_sites, Some(12));
         assert_eq!(details.context_calls.cg.no_call, 0);
         let mut bam = noodles_bam::io::reader::Builder
             .build_from_path(output.join("alignments.bam"))

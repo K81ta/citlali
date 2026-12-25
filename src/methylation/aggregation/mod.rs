@@ -7,9 +7,11 @@ use std::path::PathBuf;
 
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
+use crate::reference::{CanonicalReference, ContigRecord};
 
 pub(crate) mod call_records;
 mod coverage;
+mod cpg_counts;
 mod cytosine_report;
 mod fragment_length;
 mod mbias;
@@ -18,7 +20,7 @@ mod pat;
 
 pub use mbias::MbiasData;
 pub(crate) use molecule::{
-    observation_can_call, EvidenceBuilder, MolecularEvidence, RawCycleEvidence,
+    observation_can_call, ContigCalls, EvidenceBuilder, MolecularEvidence, RawCycleEvidence,
 };
 pub use molecule::{
     ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
@@ -31,6 +33,33 @@ pub struct MethylationSiteKey {
     /// Canonical cytosine strand: forward C2T or reverse G2A.
     pub genomic_orientation: GenomicOrientation,
     pub context: CytosineContext,
+}
+
+/// Keeps the contig descriptor from site to site, which mostly stay on one contig.
+struct ContigCursor<'a> {
+    reference: &'a CanonicalReference,
+    current: Option<&'a ContigRecord>,
+}
+
+impl<'a> ContigCursor<'a> {
+    fn new(reference: &'a CanonicalReference) -> Self {
+        Self {
+            reference,
+            current: None,
+        }
+    }
+
+    fn get(&mut self, id: u64) -> Result<&'a ContigRecord, String> {
+        match self.current {
+            Some(contig) if contig.internal_id == id => Ok(contig),
+            _ => {
+                let contig = self.reference.contig_by_internal_id(id);
+                let contig = contig.map_err(|error| error.to_string())?;
+                self.current = Some(contig);
+                Ok(contig)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

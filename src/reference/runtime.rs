@@ -1,9 +1,10 @@
 use super::contigs::{base_count, reference_digest, sha256_label, ContigRecord};
 use super::contract::{load_manifest, Manifest, BASES_PATH, CPG_RANK_PATH};
-use super::cpg_rank::read_rank;
+use super::cpg_rank::{count_cpgs, cpg_positions, read_cpg_count, read_rank, RANK_BLOCK};
 use super::error::{invalid, resource, Result};
 use super::packing::{
-    decode_base, map_file, packed_base_at, validate_base_padding, IrregularBlocks,
+    decode_base, map_file, packed_base_at, reserved_base_code, validate_base_padding,
+    IrregularBlocks, BASE_PAIRS,
 };
 use crate::runtime::prefetch::prefetch;
 use crate::search::SearchSpace;
@@ -17,6 +18,7 @@ pub struct CanonicalReference {
     contigs: Vec<ContigRecord>,
     bases: Mmap,
     cpg_rank: PathBuf,
+    cpg_count: OnceLock<u64>,
     irregular: OnceLock<IrregularBlocks>,
 }
 
@@ -80,16 +82,63 @@ impl CanonicalReference {
             contigs,
             bases,
             cpg_rank: root.join(CPG_RANK_PATH),
+            cpg_count: OnceLock::new(),
             irregular: OnceLock::new(),
         })
     }
 
-    pub(crate) fn load_cpg_rank(
+    /// The number of rank checkpoints, one for each started block of a contig.
+    pub(crate) fn cpg_rank_blocks(&self) -> usize {
+        let blocks = |contig: &ContigRecord| contig.base_length.div_ceil(RANK_BLOCK);
+        self.contigs.iter().map(blocks).sum::<u64>() as usize
+    }
+
+    /// Fills in the number of CpGs before each block and returns the total.
+    pub(crate) fn load_cpg_rank(&self, prefixes: &mut Vec<u64>) -> Result<u64> {
+        let blocks = self.cpg_rank_blocks();
+        if let Some(total) = read_rank(&self.cpg_rank, self.base_count(), blocks, prefixes)? {
+            return Ok(total);
+        }
+        let mut total = 0;
+        for contig in &self.contigs {
+            for start in (0..contig.base_length).step_by(RANK_BLOCK as usize) {
+                prefixes.push(total);
+                total += self.count_cpgs(contig, start..start + RANK_BLOCK);
+            }
+        }
+        Ok(total)
+    }
+
+    /// The number of CpGs in the reference. A reference prepared for DNA only
+    /// has to be scanned, once.
+    pub(crate) fn cpg_count(&self) -> Result<u64> {
+        if let Some(&count) = self.cpg_count.get() {
+            return Ok(count);
+        }
+        let blocks = self.cpg_rank_blocks();
+        let count = match read_cpg_count(&self.cpg_rank, self.base_count(), blocks)? {
+            Some(count) => count,
+            None => {
+                let whole = |contig| self.count_cpgs(contig, 0..contig.base_length);
+                self.contigs.iter().map(whole).sum()
+            }
+        };
+        Ok(*self.cpg_count.get_or_init(|| count))
+    }
+
+    /// Counts the CpGs that start in `range` and end on the same contig.
+    pub(crate) fn count_cpgs(&self, contig: &ContigRecord, range: Range<u64>) -> u64 {
+        count_cpgs(&self.bases, cpg_starts(contig, range))
+    }
+
+    /// The positions of the CpGs that `count_cpgs` counts.
+    pub(crate) fn cpg_positions(
         &self,
-        count: usize,
-        prefixes: &mut Vec<u64>,
-    ) -> Result<Option<u64>> {
-        read_rank(&self.cpg_rank, self.base_count(), count, prefixes)
+        contig: &ContigRecord,
+        range: Range<u64>,
+    ) -> impl Iterator<Item = u64> + '_ {
+        let offset = contig.base_offset;
+        cpg_positions(&self.bases, cpg_starts(contig, range)).map(move |p| p - offset)
     }
 
     pub fn base_count(&self) -> u64 {
@@ -194,17 +243,27 @@ impl CanonicalReference {
             position += 1;
         }
         let pairs = &self.bases[(position / 2) as usize..(end / 2).max(position / 2) as usize];
-        for &pair in pairs {
-            output.extend([
-                project(decode_base(pair >> 4)?),
-                project(decode_base(pair & 0x0f)?),
-            ]);
+        let decoded = output.len();
+        output.resize(decoded + 2 * pairs.len(), 0);
+        for (bases, &pair) in output[decoded..].as_chunks_mut().0.iter_mut().zip(pairs) {
+            let decoded = BASE_PAIRS[usize::from(pair)];
+            if decoded[0] == 0 || decoded[1] == 0 {
+                return Err(reserved_base_code());
+            }
+            *bases = decoded.map(&project);
         }
         if position < end && end % 2 == 1 {
             output.push(project(self.base_at(end - 1)?));
         }
         Ok(())
     }
+}
+
+/// The packed positions in a range of a contig that can start a CpG, which the
+/// last base cannot.
+fn cpg_starts(contig: &ContigRecord, range: Range<u64>) -> Range<u64> {
+    let end = range.end.min(contig.base_length.saturating_sub(1));
+    contig.base_offset + range.start.min(end)..contig.base_offset + end
 }
 
 #[cfg(test)]
@@ -246,6 +305,49 @@ mod tests {
             assert!(open(spaces, fixed).is_ok());
             assert!(open(spaces, fixed - 1).is_err());
         }
+    }
+
+    #[test]
+    fn cpgs_are_counted_within_contigs_from_every_offset() {
+        let directory = tempfile::tempdir().unwrap();
+        let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
+        // Pairs across words and across contigs, soft-masked and ambiguous bases.
+        let long = [b"cgCGNCGACgSGCS".repeat(5), b"C".to_vec()].concat();
+        let contigs: [&[u8]; 4] = [&long, b"GCG", b"C", b"GTTCG"];
+        let mut text = Vec::new();
+        for (i, contig) in contigs.iter().enumerate() {
+            text.extend(format!(">c{i}\n").bytes().chain(contig.iter().copied()));
+            text.push(b'\n');
+        }
+        std::fs::write(&fasta, text).unwrap();
+        crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+        let open = || CanonicalReference::open(&artifact).unwrap();
+        let reference = open();
+        let mut total = 0;
+        for (contig, bases) in reference.contigs().iter().zip(contigs) {
+            let bases = bases.to_ascii_uppercase();
+            let starts: Vec<_> = (0..contig.base_length)
+                .filter(|&p| bases[p as usize..].starts_with(b"CG"))
+                .collect();
+            total += starts.len() as u64;
+            for start in 0..=contig.base_length {
+                for end in start..=contig.base_length + 1 {
+                    let expected: Vec<_> = starts
+                        .iter()
+                        .copied()
+                        .filter(|p| (start..end).contains(p))
+                        .collect();
+                    let found: Vec<_> = reference.cpg_positions(contig, start..end).collect();
+                    assert_eq!(found, expected);
+                    let count = reference.count_cpgs(contig, start..end);
+                    assert_eq!(count, expected.len() as u64);
+                }
+            }
+        }
+        assert_eq!(reference.cpg_count().unwrap(), total);
+        // A reference prepared for DNA only has no rank file.
+        std::fs::remove_file(artifact.join(CPG_RANK_PATH)).unwrap();
+        assert_eq!(open().cpg_count().unwrap(), total);
     }
 
     #[test]

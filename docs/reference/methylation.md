@@ -59,8 +59,8 @@ Merging assumes that both strands have the same methylation. Keep the strands se
 | 7 | Trinucleotide on that strand, such as `CGT` |
 
 - It lists both cytosines of every CpG in the prepared reference, in reference order. Uncovered cytosines have zero counts.
-- The counts equal those in `methylation.cov.gz`.
-- As in Bismark, a cytosine whose trinucleotide would cross a contig end is omitted. So are both cytosines of a CpG that ends a contig.
+- The counts equal those in `methylation.cov.gz`, which also lists covered cytosines that this report omits at contig ends.
+- As in Bismark, a cytosine whose trinucleotide would cross a contig end is omitted. So are both cytosines of a CpG that ends a contig, and the reverse-strand cytosine of a CpG that starts one.
 - A human genome gives nearly 60 million rows.
 
 ## CX report

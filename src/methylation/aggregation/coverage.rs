@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use super::cytosine_report::{CpgReportWriter, CxReportWriter};
-use super::{BismarkCoverageConfig, MethylationSiteKey, SiteAggregationError};
+use super::{BismarkCoverageConfig, ContigCursor, MethylationSiteKey, SiteAggregationError};
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::output::bgzf::{
@@ -173,7 +173,7 @@ impl TableWriter {
 /// CpG coverage summed over both strands, as in Bismark's merged CpG evidence.
 struct MergedCoverageWriter<'a> {
     table: TableWriter,
-    reference: &'a CanonicalReference,
+    contigs: ContigCursor<'a>,
     /// Contig, 0-based position of the C, and counts of the CpG being read.
     pending: Option<(u64, u64, [u64; 2])>,
 }
@@ -209,10 +209,7 @@ impl MergedCoverageWriter<'_> {
         let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
             return Ok(());
         };
-        let contig = self
-            .reference
-            .contig_by_internal_id(contig)
-            .map_err(|error| error.to_string())?;
+        let contig = self.contigs.get(contig)?;
         self.table.write_row(format_args!(
             "{}\t{}\t{}\t{percent}\t{methylated}\t{unmethylated}",
             contig.name,
@@ -241,7 +238,7 @@ pub(super) struct CoverageWriter<'a> {
     cx_report: Option<CxReportWriter<'a>>,
     cpg_report: Option<CpgReportWriter<'a>>,
     merged_coverage: Option<MergedCoverageWriter<'a>>,
-    reference: &'a CanonicalReference,
+    contigs: ContigCursor<'a>,
 }
 
 impl<'a> CoverageWriter<'a> {
@@ -307,7 +304,7 @@ impl<'a> CoverageWriter<'a> {
                         memory,
                         headroom_bytes,
                     )?,
-                    reference,
+                    contigs: ContigCursor::new(reference),
                     pending: None,
                 })
             })
@@ -317,7 +314,7 @@ impl<'a> CoverageWriter<'a> {
             cx_report,
             cpg_report,
             merged_coverage,
-            reference,
+            contigs: ContigCursor::new(reference),
         })
     }
 
@@ -362,10 +359,7 @@ impl<'a> CoverageWriter<'a> {
         let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
             return Ok(());
         };
-        let contig = self
-            .reference
-            .contig_by_internal_id(key.contig_id)
-            .map_err(|error| error.to_string())?;
+        let contig = self.contigs.get(key.contig_id)?;
         // Evidence construction bounds the coordinate to this contig.
         let coordinate = key.reference_coordinate + 1;
         coverage.write_row(format_args!(
