@@ -28,7 +28,6 @@ mod trace;
 #[cfg(test)]
 pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
-use periodic::JunctionBackground;
 use profiles::{Profiles, Relation, RelationKey};
 pub(crate) use state::is_cpg;
 type Cost = i128;

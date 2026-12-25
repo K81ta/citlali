@@ -26,7 +26,7 @@ impl Random {
 /// score of the paths that use each line, and of those that end on it, and
 /// `rows` that of the paths that use a line at an observation.
 struct Paths<'a> {
-    halves: &'a [Half<'a>; 2],
+    halves: &'a [Half; 2],
     joins: &'a [Join],
     through: Vec<Score>,
     ending: Vec<Score>,
@@ -66,15 +66,8 @@ impl Paths<'_> {
                     self.extend(mate, step.to, next, score - step.cost, used);
                 }
             }
-            let gain = (half.periods.iter())
-                .filter(|p| next > q + 2 * p.length)
-                .map(|p| {
-                    let (start, end) = (half.first + q + 1 + p.length, half.first + next);
-                    narrow(p.prefix[end] - p.prefix[start] - p.open)
-                })
-                .fold(0, Score::max);
             for other in 0..half.lines {
-                self.extend(mate, other, next, score + gain - half.restart, used);
+                self.extend(mate, other, next, score - half.restart, used);
             }
         }
         if mate == 0 {
@@ -99,16 +92,6 @@ fn line_values_match_the_best_of_all_paths() {
     let mut random = Random(88);
     let (lines, n) = (2, 4);
     for round in 0..80 {
-        let unit = 1_i64 << SHIFT;
-        let mut prefix = vec![0; 2];
-        for _ in 1..2 * n {
-            prefix.push(prefix.last().unwrap() + unit * (6 - random.below(8) as i64));
-        }
-        let periods = [periodic::Period {
-            length: 1,
-            prefix,
-            open: unit * random.below(4) as i64,
-        }];
         let clip = 1 + random.below(5) as Score;
         let restart = 1 + random.below(9) as Score;
         let halves = [0, n].map(|first| Half {
@@ -128,7 +111,6 @@ fn line_values_match_the_best_of_all_paths() {
                 .into(),
             clip,
             restart,
-            periods: &periods,
         });
         // Mates that overlap, touch, or leave a gap.
         let joins: Vec<_> = (0..round % 3)
@@ -590,13 +572,13 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
             .map(|w| proposals::terminal_shifts(&mapper, &prep, w, &mut Vec::new()))
             .collect();
         let lattice = Lattice::new(&prep, windows, &diagonals, mapper.policy);
-        let estimate = lattice.estimate(windows.len(), 1000, &[]).unwrap();
+        let estimate = lattice.estimate(windows.len(), 1000).unwrap();
         let pruned = estimate.prune(&mapper, &diagonals, estimate.best).unwrap();
         let unsolved = lattice.unsolved(&mapper, &estimate, &pruned);
         assert_eq!(prep.relation.length, 120);
         assert_eq!(unsolved.explaining.len(), 2 * (120 + ADAPTER.len() + 1500));
         // All that the passes hold at the end, before they release a part.
-        let halves = lattice.halves(&[], &[]);
+        let halves = lattice.halves(&[]);
         let passes = forward(&halves, &estimate.joins);
         let rows: usize = (halves.iter().map(|half| half.emissions.capacity()))
             .chain((passes.iter()).flat_map(|p| [p.rows.capacity(), p.maxima.capacity()]))

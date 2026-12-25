@@ -263,53 +263,7 @@ struct Cuts<'a> {
 }
 
 impl Cuts<'_> {
-    fn junction_background(&self, first: usize, end: usize, comparison: ComparisonPolicy) -> i64 {
-        // Test intervals have no configured primers. Score each legal
-        // period directly within the interval, with no shared prefix table.
-        let bit = (2.0_f64.ln() * (1_u64 << 32) as f64).round() as i64;
-        let reward_limit = if comparison == ComparisonPolicy::Dna {
-            2 * bit
-        } else {
-            bit
-        };
-        let observed = |q| {
-            self.mapper
-                .profiles
-                .likelihood(self.relation, q, GenomicOrientation::Forward)
-                .into_iter()
-                .enumerate()
-                .max_by_key(|&(_, s)| s)
-                .unwrap()
-        };
-        let mut best = 0;
-        for period in 1..=((end - first) / 2).min((self.mapper.floor / (2 * bit)) as usize) {
-            let gamma = 2 * (usize::BITS - period.leading_zeros()) - 1;
-            let gain = (first + period..end)
-                .map(|q| {
-                    let (predicted, predicted_support) = observed(q - period);
-                    let (call, support) = observed(q);
-                    if predicted_support <= 0 || support <= 0 {
-                        0
-                    } else if call == predicted {
-                        support.min(reward_limit)
-                    } else {
-                        support.min(reward_limit) - self.mapper.policy.substitution_cost as i64
-                    }
-                })
-                .sum::<i64>();
-            best =
-                best.max(gain - i64::from(gamma) * bit - self.mapper.policy.gap_open_cost as i64);
-        }
-        best
-    }
-
-    fn enumerate(
-        &mut self,
-        prefix: &mut Vec<Component>,
-        score: i64,
-        recognition: i64,
-        explained: usize,
-    ) {
+    fn enumerate(&mut self, prefix: &mut Vec<Component>, score: i64, explained: usize) {
         if !prefix.is_empty() {
             let completed = score
                 - query_only(
@@ -318,12 +272,6 @@ impl Cuts<'_> {
                     self.relation.boundary,
                     self.mapper.policy,
                 );
-            let genomic = completed - recognition;
-            let reported = if genomic <= self.mapper.floor {
-                genomic
-            } else {
-                completed
-            };
             let key = (
                 self.relation.identity,
                 prefix.iter().map(Component::identity).collect(),
@@ -331,7 +279,7 @@ impl Cuts<'_> {
             self.placements.insert(
                 key,
                 Ranked {
-                    score: reported,
+                    score: completed,
                     relation: self.relation.identity,
                     components: prefix.clone(),
                 },
@@ -361,16 +309,11 @@ impl Cuts<'_> {
                     self.mapper.policy,
                 )
             } else {
-                self.junction_background(explained, component.first, component.comparison)
+                0
             };
             let next_score = score + component.score - source_cost + intervening;
             prefix.push(*component);
-            self.enumerate(
-                prefix,
-                next_score,
-                recognition + intervening.max(0),
-                component.end,
-            );
+            self.enumerate(prefix, next_score, component.end);
             prefix.pop();
         }
     }
@@ -388,7 +331,7 @@ fn all_placements(
         mapper,
         placements: BTreeMap::new(),
     };
-    cuts.enumerate(&mut Vec::new(), 0, 0, 0);
+    cuts.enumerate(&mut Vec::new(), 0, 0);
     let mut placements: Vec<_> = cuts.placements.into_values().collect();
     placements.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.cmp_identity(b)));
     (placements, multiple_optimal_cigars)
@@ -630,13 +573,6 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
         },
         4 << 32,
     );
-    let shadowed = (
-        WholeFragmentScorePolicy {
-            segment_open_cost: (11u64 << 32) / 10,
-            ..low.0
-        },
-        (27i64 << 32) / 10,
-    );
     use ComparisonPolicy::{Dna, Meth};
     type Case<'a> = (
         &'a [u8],
@@ -646,7 +582,7 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
         (WholeFragmentScorePolicy, i64),
         Option<u64>,
     );
-    let cases: [Case<'_>; 11] = [
+    let cases: [Case<'_>; 10] = [
         (b"AAAA", b"I++I", None, Dna, regular, Some(3)),
         (b"AAAA", b"IIII", None, Dna, regular, None),
         (b"AAAA", b"II+I", None, Dna, regular, None),
@@ -665,9 +601,6 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
             None,
         ),
         (b"CAAAA", b"IIIII", None, Dna, low, None),
-        // A periodic insert wins a sparse endpoint but fails the genomic
-        // floor. The ordinary genomic witness still clears it.
-        (b"AAAAAA", b"IIIIII", None, Dna, shadowed, Some(1)),
     ];
     for (round, (r1, quality, r2, comparison, (policy, floor), single_end)) in
         cases.into_iter().enumerate()

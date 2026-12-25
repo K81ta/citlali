@@ -1,8 +1,7 @@
-//! Compare a proposed genomic source or junction with a short motif. The
-//! first copy carries no gain over an insert of independent unknown bases.
+//! Compare a proposed genomic source with a short motif. The first copy
+//! carries no gain over a sequence of independent unknown bases.
 use super::*;
 use crate::mapper::alignment_semantics::LN_TWO;
-use std::ops::Range;
 
 // Limit the literal two-bit motif to the cost of specifying an origin.
 // The observation must contain at least two copies.
@@ -69,100 +68,5 @@ impl Mapper<'_> {
             alternative += best;
         }
         alternative > 0 && aligned - alternative <= self.floor
-    }
-}
-
-pub(super) struct JunctionBackground {
-    first: usize,
-    pub(super) periods: Vec<Period>,
-}
-
-pub(super) struct Period {
-    pub(super) length: usize,
-    pub(super) prefix: Vec<i64>,
-    pub(super) open: i64,
-}
-
-impl JunctionBackground {
-    pub(super) fn workspace_bytes(floor: i64, n: usize) -> usize {
-        let periods = max_period(floor, n);
-        n * size_of::<(usize, i64)>() + periods * (size_of::<Period>() + (n + 1) * size_of::<i64>())
-    }
-
-    pub(super) fn new(
-        mapper: &Mapper<'_>,
-        relation: &Relation,
-        range: Range<usize>,
-        comparison: ComparisonPolicy,
-    ) -> Self {
-        let n = range.len();
-        let first = range.start;
-        let max_period = max_period(mapper.floor, n);
-        if max_period == 0 {
-            return Self {
-                first,
-                periods: Vec::new(),
-            };
-        }
-        // A copied observed base earns at most the information of a
-        // collapsed letter in WGBS, independent of the flanks' chemistry.
-        let limit = if comparison == ComparisonPolicy::Dna {
-            2 * LN_TWO
-        } else {
-            LN_TWO
-        };
-        let calls: Vec<_> = range
-            .map(|q| {
-                let (called, reward) = mapper.observed_base(relation, q);
-                (called, reward.min(limit))
-            })
-            .collect();
-        let mut periods = Vec::with_capacity(max_period);
-        let mut prefix = Vec::new();
-        for length in 1..=max_period {
-            let open = mapper.policy.clip_cost(1) + period_cost(length);
-            prefix.clear();
-            prefix.reserve_exact(n + 1);
-            prefix.resize(length + 1, 0);
-            let mut score = 0;
-            for delta in mapper.period_scores(&calls, length) {
-                score += delta;
-                prefix.push(score);
-            }
-            // An uninformative period cannot outrank the uniform insert
-            // at any legal pair of endpoints.
-            let mut minimum = i64::MAX;
-            let can_win = (2 * length..=n).any(|end| {
-                minimum = minimum.min(prefix[end - length]);
-                prefix[end] - minimum > open
-            });
-            if can_win {
-                periods.push(Period {
-                    length,
-                    prefix: std::mem::take(&mut prefix),
-                    open,
-                });
-            }
-        }
-        Self { first, periods }
-    }
-
-    pub(super) fn explained(&self, path: &Ranked, relation: &Relation) -> i64 {
-        path.components
-            .windows(2)
-            .filter(|pair| relation.observed_junction(pair[0].end, pair[1].first))
-            .map(|pair| self.gain(pair[0].end, pair[1].first))
-            .sum()
-    }
-
-    pub(super) fn gain(&self, start: usize, end: usize) -> i64 {
-        self.periods
-            .iter()
-            .take_while(|p| end - start >= 2 * p.length)
-            .fold(0, |best, p| {
-                best.max(
-                    p.prefix[end - self.first] - p.prefix[start - self.first + p.length] - p.open,
-                )
-            })
     }
 }

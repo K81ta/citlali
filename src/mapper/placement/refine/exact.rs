@@ -152,7 +152,6 @@ pub(super) fn refine_path(
     prep: &PreparedRelation,
     windows: &[PreparedWindow<'_>],
     policy: WholeFragmentScorePolicy,
-    background: &JunctionBackground,
 ) {
     for component in &mut path.components {
         let window = covering_window(component, windows)
@@ -203,8 +202,7 @@ pub(super) fn refine_path(
             if !linked(&left, &path.components[i + 1]) {
                 break;
             }
-            separate +=
-                left.score - restart + background.gain(left.end, path.components[i + 1].first);
+            separate += left.score - restart;
             let prefix = if i == 0 { 0 } else { best[i - 1].0 };
             let mut joined = Component {
                 first: left.first,

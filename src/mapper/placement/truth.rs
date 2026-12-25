@@ -1073,19 +1073,19 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
     let read = temp.path().join("r1.fq");
     let mate = temp.path().join("r2.fq");
     for (middle, suffix, paired, expected) in [
-        (b"TCTCTCTC".as_slice(), right.as_slice(), false, None),
+        (b"TCTCTCTC".as_slice(), right.as_slice(), false, &[][..]),
         // Both flanks continue by chance into the other anchor. The
         // collinear path still explains the intervening sequence as one I.
         (
             b"CTCTCCGGATGCGGGGCCCAGCCAAGGGCTCTCTCT",
             right.as_slice(),
             false,
-            None,
+            &[],
         ),
-        (b"AGATTTATTAAA", other, false, Some(ObservedSplit)),
-        // Even an exact genomic copy need not be a third source.
-        (periodic, other, false, Some(ObservedSplit)),
-        (b"AGATTTATTAAA", other, true, Some(UnobservedTransition)),
+        (b"AGATTTATTAAA", other, false, &[ObservedSplit]),
+        // A periodic insert with an exact genomic copy is a third source.
+        (periodic, other, false, &[ObservedSplit, ObservedSplit]),
+        (b"AGATTTATTAAA", other, true, &[UnobservedTransition]),
     ] {
         let end = if paired { &[][..] } else { suffix };
         fastq(&read, &[left.as_slice(), middle, end].concat());
@@ -1132,7 +1132,7 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
         .unwrap();
         let record = captured.into_record();
         let placement = record.representative.unwrap();
-        assert_eq!(placement.transitions, expected.as_slice());
+        assert_eq!(placement.transitions, expected);
         let common = record.all_best.unwrap();
         let mapped = |i: usize| {
             common
@@ -1143,15 +1143,20 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
                 .reference_coordinate
         };
         assert_eq!(mapped(8), Some(8));
-        if expected.is_none() {
+        if expected.is_empty() {
             let (inserted, deleted) = if middle.len() == 8 { (1, 1) } else { (28, 0) };
             assert_eq!(mapped(70 + inserted - deleted), Some(70));
             let columns = &placement.segments[0].columns;
             assert_eq!(columns.iter().filter(|c| c.0.is_none()).count(), deleted);
             assert_eq!(columns.iter().filter(|c| c.1.is_none()).count(), inserted);
         } else {
-            assert_eq!(mapped(left.len() + 5), None);
-            assert_eq!(placement.segments[1].contig_id, 1);
+            let contigs: Vec<_> = placement.segments.iter().map(|s| s.contig_id).collect();
+            if expected.len() == 2 {
+                assert_eq!(contigs, [0, 2, 1]);
+            } else {
+                assert_eq!(mapped(left.len() + 5), None);
+                assert_eq!(contigs, [0, 1]);
+            }
         }
     }
 }
