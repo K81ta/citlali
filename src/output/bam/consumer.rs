@@ -37,6 +37,18 @@ impl BamProjector<'_> {
         &self,
         record: &FragmentRecord,
     ) -> Result<Vec<BamProjectedRecord>, BamOutputError> {
+        let name = record.qname.as_slice();
+        // SAM reserves '*' for an unavailable name, not a template identity.
+        if !(1..=254).contains(&name.len())
+            || name == b"*"
+            || name.iter().any(|&b| !b.is_ascii_graphic() || b == b'@')
+        {
+            return Err(BamOutputError::Projection(format!(
+                r#"invalid BAM read name "{}" at fragment {}: expected 1..=254 graphic ASCII bytes other than '@'; '*' is reserved"#,
+                name.escape_ascii(),
+                record.ordinal.saturating_add(1)
+            )));
+        }
         project_record_fragment(record, self.reference, self.projection)
             .map_err(BamOutputError::Projection)
     }
@@ -62,6 +74,19 @@ impl<'a> BamConsumer<'a> {
     ) -> Result<Self, BamOutputError> {
         validate_config(&config)?;
         validate_reference_identity(catalog, reference)?;
+        let library = catalog.library();
+        for (field, value) in [
+            ("--rg (ID)", library.read_group.as_deref()),
+            ("--sample (SM)", library.sample_label.as_deref()),
+            ("--library (LB)", library.library_label.as_deref()),
+        ] {
+            if value.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| (b' '..=b'~').contains(&b)))
+            {
+                return Err(BamOutputError::Configuration(format!(
+                    "{field} must be nonempty printable ASCII for BAM output"
+                )));
+            }
+        }
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
         let coordinate_sorter = ExternalSorter::new(
@@ -72,7 +97,7 @@ impl<'a> BamConsumer<'a> {
         )?;
         Ok(Self {
             reference,
-            library: catalog.library(),
+            library,
             config,
             coordinate_sorter,
             memory,

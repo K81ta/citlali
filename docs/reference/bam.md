@@ -8,6 +8,8 @@ The `@PG` line records the CITLALI version (`VN`) and the command (`CL`) that wr
 
 The `@RG` line includes `SM` only if you supplied `--sample`, and `LB` only if you supplied `--library`. Each name is preserved when you export the saved fragments. The read group and the record-level `RG` tag are present even when both names are omitted. Tools such as [bcftools mpileup](https://samtools.github.io/bcftools/bcftools.html#mpileup) use `SM` to identify samples, so use the same name across files only when they belong to the same biological sample.
 
+When writing BAM, `--rg`, `--sample`, and `--library` must use printable ASCII. Spaces are allowed. A read name is taken from the first FASTQ header token, without the initial `@` or a trailing `/1` or `/2`. For BAM it must contain 1 to 254 graphic ASCII characters, with no `@`; a bare `*` is reserved for a missing name. These BAM restrictions do not change which saved fragments can be exported to methylation files.
+
 `--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. For [Picard ValidateSamFile](https://broadinstitute.github.io/picard/command-line-overview.html#ValidateSamFile), supply the actual sample and platform when mapping, for example `--sample NAME --platform ILLUMINA`. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
 
 Single-end records have no paired, proper-pair, mate or read-number flags, no mate position or `MC` tag, and a template length of zero. Supplementary alignments of split reads retain these single-end conventions.
