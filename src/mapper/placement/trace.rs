@@ -86,7 +86,6 @@ impl Mapper<'_> {
         groups: &[std::ops::Range<usize>],
     ) {
         let (anchors, discovery_length) = self.confidence_anchors(relation);
-        let compacted = self.confirmed_overlap(relation.identity).is_some();
         let components = confidence
             .iter()
             .zip(groups)
@@ -103,7 +102,7 @@ impl Mapper<'_> {
                 ComponentTrace {
                     unresolved_competitor: c.evidence.placement.unresolved_competitor,
                     marked_anchor_reasons: marked.reasons(),
-                    unmarked_anchor_support: (!compacted).then_some(unmarked),
+                    unmarked_anchor_support: unmarked,
                     // Evaluate independently even if an anchor already set the cap.
                     periodic_competitor: self.periodic_competitor(relation, source),
                 }

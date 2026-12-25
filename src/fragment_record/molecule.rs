@@ -482,7 +482,7 @@ mod tests {
             physical: Default::default(),
             state: MappingState::Mapped,
             equal_best_distinct_identity: false,
-            search: Default::default(),
+            search_limited: false,
             representative: Some(RepresentativeAlignment {
                 relation: if paired {
                     FragmentRelation::Separated

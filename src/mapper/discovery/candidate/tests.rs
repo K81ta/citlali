@@ -81,7 +81,7 @@ fn pair(r1: &[u8], r2: &[u8]) -> [SearchRoute; 2] {
     [route(ReadRole::R1, r1), route(ReadRole::R2, r2)]
 }
 
-fn search(genome: &Genome, queries: &[SearchRoute]) -> (Vec<CandidateWindow>, SearchDiagnostics) {
+fn search(genome: &Genome, queries: &[SearchRoute]) -> (Vec<CandidateWindow>, bool) {
     discover(
         &genome.reference,
         std::slice::from_ref(&genome.index),
@@ -136,7 +136,7 @@ fn work_ranking_uses_evidence_not_raw_window_length() {
     let ranks = chain(&g.reference, &q, &seeds).unwrap();
     assert_eq!((ranks[0].score, ranks[1].score), (19, 19));
     assert!(truncate(&mut seeds, 1));
-    // Equal score; the original reference-order tiebreak decides.
+    // Equal score; the lower contig ID wins.
     assert_eq!(seeds, [short]);
 }
 
@@ -263,36 +263,44 @@ fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
 }
 
 #[test]
-fn seeds_beside_contig_ends_do_not_change_what_is_dropped() {
-    let contigs: Vec<_> = (0..40).map(|i| random(300 + i, 60)).collect();
-    let genome = genome(&contigs);
-    let queries = [route(ReadRole::R1, &[b'A'; 60])];
-    // At each place, seeds of the same length differ only in their diagonal.
-    let mut seeds = Vec::new();
-    for contig in 0..40 {
-        for place in [0, 15, 30, 45] {
-            for query_start in (0..45).step_by(3) {
-                let mut seed = exact(0, contig, place, 12);
-                (seed.query_start, seed.query_end) = (query_start, query_start + 12);
-                seeds.push(seed);
-            }
-        }
+fn truncate_keeps_the_same_hits_in_any_input_order() {
+    // Equal score, query, contig and reference start: the cutoff falls
+    // inside the tie, so the query start must decide which hits survive.
+    let seeds: Vec<_> = (0..19)
+        .map(|i| {
+            let mut seed = exact(0, 0, 70, 12);
+            (seed.query_start, seed.query_end) = (i, i + 12);
+            seed
+        })
+        .collect();
+    for step in [1, 7, 18] {
+        let mut reordered: Vec<_> = (0..19).map(|i| seeds[i * step % 19]).collect();
+        assert!(truncate(&mut reordered, 10));
+        reordered.sort_by_key(|s| s.query_start);
+        assert_eq!(reordered, seeds[..10]);
     }
-    let key = |s: &CandidateWindow| (s.contig_id, s.diagonal(), s.query_start);
-    let mut expected = seeds.clone();
-    expected.sort_by_key(key);
-    let mut kept = seeds;
-    merge(&genome.reference, &queries, &mut kept).unwrap();
-    assert_eq!(kept.len(), expected.len());
-    assert_ne!(
-        kept.iter().map(key).collect::<Vec<_>>(),
-        expected.iter().map(key).collect::<Vec<_>>()
-    );
-    assert!(truncate(&mut expected, 1000) && truncate(&mut kept, 1000));
-    assert_eq!(
-        kept.iter().map(key).collect::<Vec<_>>(),
-        expected.iter().map(key).collect::<Vec<_>>()
-    );
+}
+
+#[test]
+fn full_sequence_support_ranks_even_two_chains() {
+    let read = random(203, 56);
+    let mut partial = read.clone();
+    mutate(&mut partial, 20..56, 1);
+    let g = genome(&[partial, read.clone()]);
+    let q = [route(ReadRole::R1, &read)];
+    // The longer seed is on the worse copy. Only bases outside the seeds
+    // distinguish it from the full-length match at the other locus.
+    let seeds = [exact(0, 0, 0, 20), exact(0, 1, 0, 12)];
+    let ranking = Ranking::new(
+        &g.reference,
+        &q,
+        &seeds,
+        observed_lengths(&q),
+        SearchPolicy::DEFAULT_MAX_MATE_GAP,
+        Selection::default(),
+    )
+    .unwrap();
+    assert_eq!(ranking.order, [1, 0]);
 }
 
 /// What the search beside these anchors adds to them.
@@ -448,7 +456,7 @@ fn bases_between_seeds_decide_among_more_copies_than_anchors() {
     let origin = copies - 1;
     let mut read = contigs[origin][..104].to_vec();
     mutate(&mut read, 43..64, 5);
-    let (anchors, diagnostics) = search(&genome, &pair(&read, &mate));
+    let (anchors, limited) = search(&genome, &pair(&read, &mate));
     assert!(on(&anchors, 0, origin as u64, 0).is_some());
     assert!(on(&anchors, 1, origin as u64, 104).is_some());
     // The other copies lack too much there. A few remain as competitors, and
@@ -457,7 +465,7 @@ fn bases_between_seeds_decide_among_more_copies_than_anchors() {
         .filter(|&c| on(&anchors, 0, c as u64, 0).is_some())
         .count();
     assert_eq!(others, Selection::default().ungated);
-    assert!(!diagnostics.anchor_budget_reached);
+    assert!(!limited);
 }
 
 /// This many contigs that hold `shared` between unrelated bases.
@@ -489,13 +497,13 @@ fn every_competitor_within_the_gate_is_retained() {
         let mut contigs = vec![[random(111, 20), read.clone(), random(112, 20)].concat()];
         contigs.extend(copies(3 * ungated as u64, 1000, &copy, 20));
         let genome = genome(&contigs);
-        let (anchors, diagnostics) = search(&genome, &[route(ReadRole::R1, &read)]);
+        let (anchors, limited) = search(&genome, &[route(ReadRole::R1, &read)]);
         assert!(on(&anchors, 0, 0, 20).is_some());
         let found = (1..contigs.len() as u64)
             .filter(|&c| on(&anchors, 0, c, 20).is_some())
             .count();
         assert_eq!(found, retained, "{substitutions} substitutions");
-        assert!(!diagnostics.anchor_budget_reached);
+        assert!(!limited);
     }
 }
 
@@ -517,19 +525,9 @@ fn chains_beyond_the_compared_ones_limit_the_search() {
         let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
         let reference = &genome.reference;
         let mut ranking = Ranking::new(reference, &queries, &seeds, lengths, gap, limits).unwrap();
-        let mut diagnostics = SearchDiagnostics::default();
-        let selected = select(
-            &seeds,
-            &queries,
-            &mut ranking,
-            lengths,
-            limits,
-            &mut diagnostics,
-        )
-        .unwrap();
+        let (selected, limited) = select(&seeds, &queries, &mut ranking, lengths, limits).unwrap();
         assert_eq!(on(&selected, 0, last, 0).is_some(), retained);
-        assert_eq!(diagnostics.anchor_budget_reached, !retained);
-        assert_eq!(diagnostics.limited(), !retained);
+        assert_eq!(limited, !retained);
     }
 }
 
@@ -555,11 +553,11 @@ fn equally_extended_copies_are_all_retained() {
         [random(77, 50), shared.clone(), random(78, 50)].concat(),
     ];
     let genome = genome(&contigs);
-    let (anchors, diagnostics) = search(&genome, &[route(ReadRole::R1, &shared)]);
+    let (anchors, limited) = search(&genome, &[route(ReadRole::R1, &shared)]);
     for contig in 0..2 {
         assert!(on(&anchors, 0, contig, 50).is_some());
     }
-    assert!(!diagnostics.limited());
+    assert!(!limited);
 }
 
 #[test]

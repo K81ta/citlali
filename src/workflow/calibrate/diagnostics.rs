@@ -552,7 +552,7 @@ mod tests {
             physical: Default::default(),
             state: MappingState::Mapped,
             equal_best_distinct_identity: false,
-            search: Default::default(),
+            search_limited: false,
             representative: None,
             all_best: None,
             mapq_evidence: None,
