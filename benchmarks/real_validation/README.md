@@ -266,11 +266,11 @@ evaluate.py dna --panel short_read_dna --citlali alignments.bam --baseline bowti
 - **Recovery:** a read with an `SA` tag or a supplementary record is split; any other read with clipped ends is soft-clipped. `Bismark --local` can only give the second.
 - **Bases** are counted on the original read, over the primary and its supplementary records. A base aligned by any of them counts once as aligned, one in an insertion as inserted, and the rest as clipped. If `SA` lists a piece without a record in the file, its bases count as clipped and the report says how many reads are affected.
 - **Several files:** the first file with a mapped primary is adopted for each read and mate, with the supplementary records of that file only.
-- **Gains:** `ZT:i:1` or MAPQ 0 is ambiguous, MAPQ above 20 is clear, and MAPQ 1–20 is `search_limited_proxy`. The BAM does not flag a limited search, so this class also holds low score margins. `mapping_summary.counts.search_limited` in `citlali.json` counts fragments with a limited search, regardless of MAPQ.
+- **Gains:** the MAPQ is that of the primary record's own source. MAPQ 0 is ambiguous, MAPQ above 20 is clear, and MAPQ 1–20 is `search_limited_proxy`. The BAM does not flag a limited search, so this class also holds low score margins. `mapping_summary.counts.search_limited` in `citlali.json` counts fragments with a limited search, regardless of MAPQ.
 - **Bismark PBAT pairs** flag R1 as the second mate. Give them as `swap=FILE`, and single-end files as `1=FILE` or `2=FILE`.
 - **Bismark `--non_directional` pairs** mix both kinds, so give them as `nondir=FILE`. The file must be the unsorted output of Bismark, which writes R1 and then R2 of every pair. The mates come from this order, because the mate flags are exchanged in some of the pairs. Files sorted by coordinate or name are refused, and so are records without their mate next to them.
 - **Bismark single-end strand:** with `--pbat` or `--non_directional`, the strand flag of a G>A converted read (`XR:Z:GA`) is the opposite of the strand the read aligns to. `endpoints` and `hairpin_proxy.py` correct the strand and the read offsets from `XR` and `XG`. CITLALI writes the same tags with the right flag, so its records do not change.
-- **Poly-G:** with `--sam`, `mapped_fraction` counts every mapped read and `confident_mapped_fraction` only those with MAPQ at least 20 and not `ZT:i:1`. Read them together: reads with a tail often map at MAPQ 0 only. In the first 500,000 pairs of SRR19268564 (GSE203292), 3.38% of the R2 reads (16,900) have a tail. CITLALI maps 99.40% of them, but only 0.67% confidently, against 67.69% of the reads without a tail.
+- **Poly-G:** with `--sam`, `mapped_fraction` counts every mapped read and `confident_mapped_fraction` only those whose primary record has MAPQ at least 20. Read them together: reads with a tail often map at MAPQ 0 only. In the first 500,000 pairs of SRR19268564 (GSE203292), 3.38% of the R2 reads (16,900) have a tail. CITLALI maps 99.40% of them, but only 0.67% confidently, against 67.69% of the reads without a tail.
 
 ### True 3′ ends
 
@@ -377,7 +377,7 @@ Every aligned base of the selected place is in the denominator. The primary and 
 | `any_wrong` | any | at least 1 | any |
 | `unplaced` | 0 | 0 | all |
 
-One wrong base is enough for `any_wrong`, so a gap placed differently in a repeat also counts. Read the base counts together with the read counts. `confident` uses the MAPQ and `ZT` of the primary record only, and then counts all records of the read.
+One wrong base is enough for `any_wrong`, so a gap placed differently in a repeat also counts. Read the base counts together with the read counts. `confident` counts only the records with a sufficient MAPQ, of the reads that have one. `ZT:i:1` does not exclude a record, because it also marks a placed source whose fragment ties elsewhere.
 
 This tests one strand of single-end reads. The selected reads are easier than the library, so do not pool the result with PE or PBAT, or quote it as a library-wide error rate.
 

@@ -53,7 +53,7 @@ Physical counts describe the original observations and inferred geometry of each
 
 Every mapped single-end read or read pair contributes exactly once, before duplicate grouping. The sum of `ot`, `ctot`, `ctob`, `ob`, and `unclassified` equals `mapping_summary.mapped`. Unmapped fragments do not contribute. Two mates on the same source count once, even when they do not overlap. A fragment with only R2 aligned is still classified in the orientation of R1.
 
-The four named strands require a single source and a fragment MAPQ of at least 20. Split or tied placements, and fragments with a lower or missing MAPQ, are unclassified. A strand's percentage is its share of the sum of the four named strands, not of all mapped fragments. Unclassified fragments can still yield methylation observations at a resolved source.
+The four named strands require a single source with a [MAPQ](bam.md#estimated-mapq) of at least 20. Split or tied placements, and fragments with a lower MAPQ, are unclassified. A strand's percentage is its share of the sum of the four named strands, not of all mapped fragments. Unclassified fragments can still yield methylation observations at a resolved source.
 
 | Strand | R1 orientation against the reference | Reference conversion |
 | --- | --- | --- |

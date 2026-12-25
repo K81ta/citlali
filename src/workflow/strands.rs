@@ -31,9 +31,7 @@ impl BisulfiteStrand {
         let vote = match (segments, record.component_confidence.as_slice()) {
             (Some([segment]), [source])
                 if !record.equal_best_distinct_identity
-                    && record
-                        .projected_mapq(None)
-                        .is_some_and(|q| q >= MIN_CORRESPONDENCE_QUALITY) =>
+                    && record.source_mapq(0) >= MIN_CORRESPONDENCE_QUALITY =>
             {
                 // Saved orientation is in the R1 frame, even when only R2 maps.
                 match (segment.orientation, source.assignment.chemistry) {
@@ -123,25 +121,26 @@ mod tests {
                 transitions: vec![],
             }),
             all_best: None,
-            mapq_evidence: Some(source(C2T).evidence.placement),
+            mapq_evidence: None,
             component_confidence: vec![source(C2T)],
         };
 
         assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
         record.search_limited = true;
-        assert_eq!(record.projected_mapq(None), Some(30));
+        assert_eq!(record.source_mapq(0), 30);
         assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
-        record.mapq_evidence.as_mut().unwrap().unresolved_competitor = true;
-        assert_eq!(record.projected_mapq(None), Some(19));
+        let unresolved = |record: &mut FragmentRecord, value| {
+            let evidence = &mut record.component_confidence[0].evidence;
+            evidence.placement.unresolved_competitor = value;
+        };
+        unresolved(&mut record, true);
+        assert_eq!(record.source_mapq(0), 19);
         assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
-        record.mapq_evidence.as_mut().unwrap().unresolved_competitor = false;
+        unresolved(&mut record, false);
         record.search_limited = false;
         record.equal_best_distinct_identity = true;
         assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
         record.equal_best_distinct_identity = false;
-        let mapq = record.mapq_evidence.take();
-        assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
-        record.mapq_evidence = mapq;
 
         record
             .representative

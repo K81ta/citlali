@@ -459,7 +459,6 @@ struct ReportTrace {
     read_lengths: [usize; 2],
     equal_best_distinct_identity: bool,
     search_limited: bool,
-    mapq: Option<u8>,
     mapq_evidence: Option<MapqEvidence>,
     segments: Vec<SegmentTrace>,
     transitions: Vec<&'static str>,
@@ -472,8 +471,8 @@ struct SegmentTrace {
     end: u64,
     orientation: char,
     comparison: &'static str,
-    mapq: Option<u8>,
-    evidence: Option<MapqEvidence>,
+    mapq: u8,
+    evidence: MapqEvidence,
 }
 
 fn chemistry_name(chemistry: ChemistryComparison) -> &'static str {
@@ -507,23 +506,21 @@ pub(crate) fn record(record: &FragmentRecord) {
         ],
         equal_best_distinct_identity: record.equal_best_distinct_identity,
         search_limited: record.search_limited,
-        mapq: record.projected_mapq(None),
         mapq_evidence: record.mapq_evidence,
         segments: representative.map_or_else(Vec::new, |r| {
             r.segments
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    let component = record.component_confidence.get(i);
+                    let component = &record.component_confidence[i];
                     SegmentTrace {
                         contig: contig_name(s.contig_id),
                         start: s.reference_range.start,
                         end: s.reference_range.end,
                         orientation: strand(s.orientation),
-                        comparison: component
-                            .map_or("", |c| chemistry_name(c.assignment.chemistry)),
-                        mapq: record.projected_mapq(Some(i)),
-                        evidence: component.map(|c| c.evidence.placement),
+                        comparison: chemistry_name(component.assignment.chemistry),
+                        mapq: record.source_mapq(i),
+                        evidence: component.evidence.placement,
                     }
                 })
                 .collect()

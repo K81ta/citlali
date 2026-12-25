@@ -375,16 +375,22 @@ impl FragmentRecord {
             + confidence
     }
 
-    pub(crate) fn projected_mapq(&self, component: Option<usize>) -> Option<u8> {
-        let evidence = if let Some(index) = component
-            && self.component_confidence.len() > 1
+    /// The MAPQ of one genomic source. Only competitors that change its span,
+    /// chemistry or raw assignment count, so a tie elsewhere in the fragment
+    /// does not lower it.
+    pub(crate) fn source_mapq(&self, source: usize) -> u8 {
+        let component = &self.component_confidence[source];
+        let quality =
+            (component.evidence.placement).mapq(self.search_limited, self.source_tied(source));
+        // With truncated search, a short piece of a tied fragment may only
+        // look fixed because the other copies of its seed were never located.
+        if self.equal_best_distinct_identity
+            && self.search_limited
+            && !self.covers_template_read(&component.assignment)
         {
-            Some(self.component_confidence.get(index)?.evidence.placement)
-        } else {
-            self.mapq_evidence
-        };
-        evidence
-            .map(|evidence| evidence.mapq(self.search_limited, self.equal_best_distinct_identity))
+            return quality.min(MIN_CORRESPONDENCE_QUALITY - 1);
+        }
+        quality
     }
 
     fn covers_template_read(&self, assignment: &ComponentAssignment) -> bool {
@@ -421,24 +427,14 @@ impl FragmentRecord {
     }
 
     fn source_acceptance(&self, index: usize) -> Option<CorrespondenceAcceptance> {
-        let component = &self.component_confidence[index];
-        let evidence = component.evidence.placement;
+        let confident = self.source_mapq(index) >= MIN_CORRESPONDENCE_QUALITY;
         if self.equal_best_distinct_identity {
-            // BAM still reports a fragment tie. Here only competitors that
-            // change this source's span, chemistry or raw assignment compete.
-            let quality = evidence.mapq(self.search_limited, evidence.equal_best_candidates > 1);
-            // With truncated search, a short piece alone may look fixed
-            // because the other copies of its seed were never located.
-            return (quality >= MIN_CORRESPONDENCE_QUALITY
-                && (!self.search_limited || self.covers_template_read(&component.assignment)))
-            .then_some(CorrespondenceAcceptance::TiedSingleSource);
+            return confident.then_some(CorrespondenceAcceptance::TiedSingleSource);
         }
-        if self
-            .projected_mapq(Some(index))
-            .is_some_and(|q| q >= MIN_CORRESPONDENCE_QUALITY)
-        {
+        if confident {
             return Some(CorrespondenceAcceptance::Mapq);
         }
+        let evidence = self.component_confidence[index].evidence.placement;
         (!evidence.unresolved_competitor
             && evidence.aligned_atoms.min(evidence.seed_supported_atoms)
                 >= u64::from(MIN_CORRESPONDENCE_QUALITY))

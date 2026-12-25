@@ -985,7 +985,7 @@ mod tests {
             let segment = &placement.segments[0];
             assert_eq!(segment.reference_range.start, filler.len() as u64);
             assert!(segment.reference_range.end >= start + 30);
-            let mapq = record.projected_mapq(None).unwrap();
+            let mapq = record.source_mapq(0);
             if copies == 1 {
                 assert!(mapq >= 20);
             } else {

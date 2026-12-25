@@ -173,17 +173,17 @@ Each length applies to one read. If only one mate leaves out a position, the bas
 
 ### Confidence of the placement
 
-A base counts only when its position in the reference is certain enough. Normally this needs a MAPQ of at least 20: that of the fragment, or that of the relevant source in a split fragment. Shared intervals and [tied placements](#tied-placements) use the rules below.
+A base counts only when its position in the reference is certain enough. Normally this needs a MAPQ of at least 20 for its genomic source, which is the [MAPQ of the BAM record](bam.md#estimated-mapq). Shared intervals and [tied placements](#tied-placements) use the rules below.
 
 **Nearby competitors.** If the close competing placements share an interval, that interval can count at a lower MAPQ. A competitor is close when its margin is below 20, or below 30 after a [limited search](placement.md#limits-of-the-search). All close competitors must share the interval. The source must have enough aligned, seed-supported positions and no unresolved competitor. The rule does not apply if close competitors may have been left out because the [list of competitors](placement.md#limits-of-the-search) was full.
 
 ### Tied placements
 
-Fragments with equally good placements have MAPQ 0 in the BAM. A source of a tied fragment can still contribute to cytosine counts and M-bias when all of these hold:
+A genomic source that ties has MAPQ 0 in the BAM. Another source of the same fragment can still contribute to cytosine counts and M-bias when all of these hold:
 
 - The source has the same span, strand, chemistry and read bases in every best placement.
-- Its quality against competitors that change this source reaches 20.
-- If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read.
+- Its MAPQ reaches 20. Only competitors that change this source count.
+- If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read. Otherwise its MAPQ is at most 19.
 
 A source that is itself tied between genomic copies does not contribute. These rules are the same with coordinate grouping and with `--no-dedup`. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 

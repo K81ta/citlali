@@ -798,7 +798,14 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
     let header = bam.read_header().unwrap();
     let mut supplementary = 0;
     for record in bam.record_bufs(&header).map(Result::unwrap) {
-        assert_eq!(record.mapping_quality().unwrap().get(), 0);
+        // Only the repeat has MAPQ 0, but the tie is flagged on every record.
+        let fixed = record.reference_sequence_id() == Some(0);
+        assert_eq!(record.mapping_quality().unwrap().get() >= 20, fixed);
+        assert_eq!(record.mapping_quality().unwrap().get() == 0, !fixed);
+        assert_eq!(
+            record.data().get(b"ZT"),
+            Some(&noodles_sam::alignment::record_buf::data::field::Value::from(1u8))
+        );
         // The fixed source identifies the copies, although the repeat ties.
         assert_eq!(
             record.flags().is_duplicate(),
@@ -1421,4 +1428,85 @@ fn iupac_read_bases_supply_partial_placement_evidence() {
         seen += 1;
     }
     assert_eq!(seen, cases.len());
+}
+
+#[test]
+fn a_clipped_tail_that_matches_elsewhere_does_not_lower_the_mapq_of_the_main_body() {
+    use citlali::fragment_record::artifact::ArtifactReader;
+    use citlali::runtime::memory::MemoryBudget;
+    use std::io::Read;
+
+    let body = "TTTCCTCATGCAATTCAAAACCATGTCCGTAATGTAGGCGAAATAGTAAACCATTTTACGGAGGATACCAAATTCCTCCTTATTCAGGACCTAACCTGAGGTAAACCAGGTCTCTCCGCCCCCTTATAAA";
+    // Two differences keep the tail from being placed as a second source, but
+    // the placement that includes it is still close to the clipped one.
+    let (tail, elsewhere) = ("AGCGGTTGCACATAGCCAA", "AGCTGTTGCACCTAGCCAA");
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fasta = root.join("genome.fa");
+    let [left, right] = [
+        "GTTCAACGGCAGCTGCAATGGAAATAGGCAATGACGGATATATATTAAAAAGTGTTTTAA",
+        "GATACATTGAGGCCCGTTCGTGCTCCTCGCCCTGAAGCATTGCTTTGTGAAGAGGGACTT",
+    ];
+    let [before, after] = [
+        "CAGCCAATAGACCTGCATACCGGCTCATTCTTCATGTGCAACCTAGGGAGAATGTGTACA",
+        "TACGCTCTTACTGCGGTCGCGTCTAATAATATACATTTGCTTCGTTGACTAGCAACCCAG",
+    ];
+    fs::write(
+        &fasta,
+        format!(">body\n{left}{body}{right}\n>tail\n{before}{elsewhere}{after}\n"),
+    )
+    .unwrap();
+    let reference = root.join("ref");
+    prepare(&fasta, &reference);
+    let reads = root.join("reads.fq");
+    let read = format!("{body}{tail}");
+    fs::write(
+        &reads,
+        format!("@read\n{read}\n+\n{}\n", "I".repeat(read.len())),
+    )
+    .unwrap();
+    let output = root.join("run");
+    cli::assert_success(&run(&[
+        "run",
+        "meth",
+        "-d",
+        "directional",
+        "-r",
+        reference.to_str().unwrap(),
+        "-1",
+        reads.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "-t",
+        "1",
+        "-m",
+        "512MiB",
+    ]));
+
+    let reference = CanonicalReference::open(&reference).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let artifact = output.join("mapping.citlali-fragments");
+    let mut artifact = ArtifactReader::open(&artifact, &reference, &memory).unwrap();
+    let record = artifact.next_record().unwrap().unwrap();
+    assert_eq!(record.component_confidence.len(), 1);
+    // One nat is 4.343 Phred, and scores have 32 fractional bits.
+    let evidence = record.mapq_evidence.unwrap();
+    let margin = evidence.best_score - evidence.best_competitor_score.unwrap();
+    assert!((margin as f64 / 2f64.powi(32)) * 4.343 < 20.0);
+
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let alignment = bam.records().next().unwrap().unwrap();
+    assert_eq!(
+        usize::from(alignment.alignment_start().unwrap().unwrap()),
+        left.len() + 1
+    );
+    assert_eq!(alignment.mapping_quality().unwrap().get(), 60);
+    let mut coverage = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut coverage)
+        .unwrap();
+    assert_eq!(coverage.lines().count(), body.matches("CG").count());
 }

@@ -77,10 +77,7 @@ fn project_fragment(
     assign_primary(&mut r2_records, geometry[1].primary);
     for piece in r1_records.iter_mut().chain(&mut r2_records) {
         if let Some(index) = piece.segment_index {
-            let source = (!piece.primary).then_some(index);
-            piece.mapq = record.projected_mapq(source).ok_or(
-                "mapped alignment lacks stored placement confidence or evidence for BAM export",
-            )?;
+            piece.mapq = record.source_mapq(index);
         }
     }
 

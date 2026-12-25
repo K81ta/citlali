@@ -104,7 +104,7 @@ impl FragmentRecord {
     }
 
     /// Whether a competitor of equal score changes this genomic source.
-    fn source_tied(&self, source: usize) -> bool {
+    pub(super) fn source_tied(&self, source: usize) -> bool {
         let evidence = self.component_confidence[source].evidence.placement;
         self.equal_best_distinct_identity
             && (evidence.equal_best_candidates > 1

@@ -582,7 +582,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             assert_eq!(
                 mapq,
                 if contig == 0 {
-                    7
+                    60
                 } else if ordinal % 2 == 0 {
                     1
                 } else {
@@ -628,7 +628,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             assert_eq!(
                 fields[4].parse::<u8>().unwrap(),
                 if contig == 1 {
-                    7
+                    60
                 } else if ordinal % 2 == 0 {
                     1
                 } else {
@@ -1312,6 +1312,21 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
             .execution_summary
             .methylation_confidence_rejected_fragments,
         Some(1)
+    );
+}
+
+#[test]
+fn a_competitor_that_keeps_the_only_source_does_not_withhold_its_calls() {
+    // The competitor adds a source for a clipped tail, for example.
+    let mut record = coordinate_record(0);
+    record.mapq_evidence = Some(mapq_evidence(7));
+    let (coverage, _, summary) = export_fixture(&[record], MoleculeGroupingPolicy::None, true);
+    assert_eq!(coverage.lines().count(), 6);
+    assert_eq!(
+        summary
+            .execution_summary
+            .methylation_confidence_rejected_fragments,
+        Some(0)
     );
 }
 

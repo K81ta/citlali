@@ -191,10 +191,10 @@ def alignment_class(record, supplementaries=(), min_clip=1):
 
 
 def evidence_class(record):
-    """Reading of ZT and MAPQ. A limited search without a known competitor cannot exceed MAPQ 20, nor can an
-    unresolved competitor exceed 19. The BAM has no flag for a limited search, so that class is a proxy: it also
-    holds low score margins, and a limited search with a wide margin counts as clear."""
-    if record.tags.get('ZT') == '1' or record.mapq == 0:
+    """Reading of the MAPQ, which describes the genomic source of this record. ZT:i:1 says only that some source of
+    the fragment ties. The BAM has no flag for a limited search, so that class is a proxy: it also holds low score
+    margins, and a limited search with a wide margin counts as clear."""
+    if record.mapq == 0:
         return 'ambiguous'
     return 'clear' if record.mapq > 20 else 'search_limited_proxy'
 
@@ -676,7 +676,7 @@ def polyg_report(paths, sam=(), min_run=10, min_length=20, min_mapq=20):
     Reads with a tail often map at MAPQ 0 only, so confident placements are counted apart from mapped reads.
     """
     def confident(primary, supplementaries):
-        return primary.mapq >= min_mapq and primary.tags.get('ZT') != '1'
+        return primary.mapq >= min_mapq
 
     mapped = load_reads(sam, confident) if sam else None
     outside = {key for key in mapped or () if key[1] <= len(paths)}
@@ -719,7 +719,7 @@ def polyg_report(paths, sam=(), min_run=10, min_length=20, min_mapq=20):
     if outside:
         raise unmatched_names(outside, 'the FASTQ')
     if mapped is not None:
-        report['confident_rule'] = f'primary record has MAPQ >= {min_mapq} and not ZT:i:1'
+        report['confident_rule'] = f'primary record has MAPQ >= {min_mapq}'
     return report
 
 
