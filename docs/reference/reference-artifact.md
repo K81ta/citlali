@@ -1,6 +1,6 @@
 # Reference Artifact
 
-See the [current prepared-reference format number](cli.md#format-versions).
+Run `citlali --version` to see the prepared-reference format supported by your executable.
 
 ```text
 REF_DIR/

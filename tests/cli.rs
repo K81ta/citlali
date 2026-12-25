@@ -1757,6 +1757,127 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
 }
 
 #[test]
+fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() {
+    use std::fmt::Write as _;
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("reference.fa");
+    let reference = dir.path().join("reference");
+    let genome = include_str!("fixtures/tied-mate-methylation.fa");
+    fs::write(&fasta, genome).unwrap();
+    cli::assert_success(&prepare_command(&fasta, &reference, &["--indexes", "meth"]));
+    let core = |name: &str| {
+        &genome
+            .lines()
+            .skip_while(|line| *line != name)
+            .nth(1)
+            .unwrap()
+            .as_bytes()[50..175]
+    };
+    let mut fastq = [String::new(), String::new()];
+    for label in ["both-tied", "state-resolves"] {
+        for (state, restore) in [("u", false), ("m", true)] {
+            let [mut first, mut second] = ["fixed", "left"].map(|role| {
+                core(&format!(">{label}-{role}"))
+                    .iter()
+                    .map(|&base| if base == b'C' { b'T' } else { base })
+                    .collect::<Vec<_>>()
+            });
+            if restore {
+                first[35] = b'C';
+                first[80] = b'C';
+                second[49] = b'C';
+            }
+            for (mate, read) in [first, reverse_complement(&second)].iter().enumerate() {
+                writeln!(
+                    fastq[mate],
+                    "@{label}-{state}/{}\n{}\n+\n{}",
+                    mate + 1,
+                    std::str::from_utf8(read).unwrap(),
+                    "I".repeat(read.len())
+                )
+                .unwrap();
+            }
+        }
+    }
+    let reads = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
+    for (path, text) in reads.iter().zip(fastq) {
+        fs::write(path, text).unwrap();
+    }
+    let out = dir.path().join("run");
+    let emit = ["--emit", "bam,coverage,cx-report,pat"];
+    cli::assert_success(&run_read(
+        "meth",
+        &reference,
+        reads.each_ref().map(|path| path.as_path()),
+        &out,
+        &[&["--direction", "directional", "--no-dedup"][..], &emit].concat(),
+    ));
+    let report = read_report(&out, "run");
+    assert_eq!(report["mapping_summary"]["mapped"], 4);
+    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 3);
+    let execution = &report["execution_summary"];
+    assert_eq!(execution["pat"]["patterns"], 0);
+    let mut coverage = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut coverage)
+        .unwrap();
+    for label in ["both-tied-fixed", "state-resolves-fixed"] {
+        for coordinate in [86, 131] {
+            let row = format!("{label}\t{coordinate}\t{coordinate}\t50.000000\t1\t1");
+            assert!(coverage.lines().any(|line| line == row), "missing {row}");
+        }
+    }
+    assert!(coverage.lines().all(|line| {
+        line.starts_with("both-tied-fixed\t") || line.starts_with("state-resolves-fixed\t")
+    }));
+
+    let contigs = execution["per_contig"]["contigs"].as_array().unwrap();
+    for contig in contigs {
+        let name = contig["name"].as_str().unwrap();
+        let contexts = &contig["context_calls"];
+        if name == "both-tied-fixed" {
+            for context in ["chg", "chh"] {
+                assert!(contexts[context]["unmethylated"].as_u64().unwrap() > 0);
+            }
+        }
+        if name == "both-tied-left" || name == "both-tied-right" {
+            for context in ["cg", "chg", "chh", "unresolved"] {
+                assert_eq!(contexts[context]["methylated"], 0, "{name} {context}");
+                assert_eq!(contexts[context]["unmethylated"], 0, "{name} {context}");
+            }
+        }
+    }
+    for stage in ["pre_exclusion", "final_support"] {
+        let counts = &execution["mbias"][stage]["36"]["r1"][0];
+        assert_eq!(counts["c2t_m"], 2, "{stage}");
+        assert_eq!(counts["c2t_u"], 2, "{stage}");
+    }
+    let replay = dir.path().join("export");
+    cli::assert_success(&export(
+        &reference,
+        &out.join("mapping.citlali-fragments"),
+        &replay,
+        &emit,
+    ));
+    for name in [
+        "alignments.bam",
+        "methylation.cov.gz",
+        "methylation.CX_report.txt.gz",
+        "methylation.pat.gz",
+        "methylation.pat.gz.csi",
+    ] {
+        assert_same_file(name, &out, &replay);
+    }
+    let replay_report = read_report(&replay, "export");
+    assert_eq!(replay_report["mapping_summary"], report["mapping_summary"]);
+    for key in ["methylation_details", "mbias", "per_contig"] {
+        assert_eq!(replay_report["execution_summary"][key], execution[key]);
+    }
+}
+
+#[test]
 fn a_conversion_change_at_a_junction_does_not_create_a_false_cpg() {
     use std::io::Read;
 
@@ -2061,6 +2182,129 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
 }
 
 #[test]
+fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = sample_reference(root);
+    let paths = [root.join("R1.fq"), root.join("R2.fq")];
+    let reads = paths.each_ref().map(|path| path.as_path());
+    let reverse = reverse_complement(PAIRED_REFERENCE);
+    for (case, name, label, message) in [
+        (
+            "at",
+            &b"a@b"[..],
+            None,
+            "invalid BAM read name \"a@b\" at fragment 1",
+        ),
+        (
+            "star",
+            &b"*"[..],
+            None,
+            "invalid BAM read name \"*\" at fragment 1",
+        ),
+        (
+            "del",
+            &b"a\x7f"[..],
+            None,
+            "invalid BAM read name \"a\\x7f\" at fragment 1",
+        ),
+        (
+            "non-ascii",
+            &b"a\xff"[..],
+            None,
+            "invalid BAM read name \"a\\xff\" at fragment 1",
+        ),
+        (
+            "group",
+            &b"read"[..],
+            Some(("--rg", "ID")),
+            "--rg (ID) must be nonempty printable ASCII",
+        ),
+        (
+            "sample",
+            &b"read"[..],
+            Some(("--sample", "SM")),
+            "--sample (SM) must be nonempty printable ASCII",
+        ),
+        (
+            "library",
+            &b"read"[..],
+            Some(("--library", "LB")),
+            "--library (LB) must be nonempty printable ASCII",
+        ),
+    ] {
+        for (index, (path, sequence)) in reads
+            .into_iter()
+            .zip([PAIRED_REFERENCE, &reverse])
+            .enumerate()
+        {
+            let mut record = vec![b'@'];
+            record.extend_from_slice(name);
+            record.extend_from_slice(if index == 0 { b"/1\n" } else { b"/2\n" });
+            record.extend_from_slice(sequence);
+            record.extend_from_slice(b"\n+\n");
+            record.extend(std::iter::repeat_n(b'I', sequence.len()));
+            record.push(b'\n');
+            fs::write(path, record).unwrap();
+        }
+        let mut options = vec!["--direction", "directional", "--emit", "coverage"];
+        if let Some((flag, _)) = label {
+            options.extend([flag, "試料"]);
+        }
+        let native = root.join(case);
+        cli::assert_success(&run_read("meth", &reference, reads, &native, &options));
+        let archive = native.join("mapping.citlali-fragments");
+        let replay = root.join(format!("{case}-coverage"));
+        cli::assert_success(&export(
+            &reference,
+            &archive,
+            &replay,
+            &["--emit", "coverage"],
+        ));
+        assert_same_file("methylation.cov.gz", &native, &replay);
+
+        options[3] = "bam";
+        let bam_run = root.join(format!("{case}-bam-run"));
+        let run = run_read("meth", &reference, reads, &bam_run, &options);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains("The run stopped before publishing a fragment archive."));
+        assert!(stderr.contains("use --emit coverage"));
+        failure(run, 1, message);
+        assert!(!bam_run.exists());
+        assert!(!root
+            .join(format!("{case}-bam-run.recovered.citlali-fragments"))
+            .exists());
+
+        let bytes = fs::read(&archive).unwrap();
+        let bam_export = root.join(format!("{case}-bam-export"));
+        let result = export(&reference, &archive, &bam_export, &["--emit", "bam"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("The saved fragment archive is unchanged."));
+        assert!(stderr.contains("use --emit coverage"));
+        let expected = if let Some((flag, tag)) = label {
+            assert!(stderr.contains(&format!(
+                "Map the FASTQs with a printable ASCII value for {flag} to get BAM."
+            )));
+            assert!(!stderr.contains(message));
+            format!("saved @RG {tag} must be nonempty printable ASCII")
+        } else {
+            assert!(stderr.contains("Correct the FASTQ read names and map again to get BAM."));
+            message.to_owned()
+        };
+        failure(result, 1, &expected);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert!(!bam_export.exists());
+
+        if case == "star" {
+            let out = root.join("dna-bam-run");
+            let result = run_read("dna", &reference, reads, &out, &[]);
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("--emit coverage"));
+            failure(result, 1, message);
+        }
+    }
+}
+
+#[test]
 fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
     use noodles_sam::alignment::record_buf::data::field::Value;
     use noodles_sam::header::record::value::map::read_group::tag::{LIBRARY, SAMPLE};
@@ -2084,7 +2328,7 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
         ("none", None, None, None),
         ("sample", Some("specimen-A"), None, None),
         ("library", None, Some("library-B"), None),
-        ("both", Some("specimen-A"), Some("library-B"), Some("run-C")),
+        ("both", Some("specimen A"), Some("library B"), Some("run C")),
     ] {
         let mut args = vec!["--direction", "directional"];
         for (flag, value) in [
