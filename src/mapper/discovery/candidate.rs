@@ -33,14 +33,111 @@ pub(super) struct CandidateWindow {
     pub support_reference_start: u64,
     pub support_reference_end: u64,
     pub sampling: Sampling,
+    mismatches: Mismatches,
     // An extended word is at most 31 bases. Merged words overlap, so a
     // sum would count the same incompatible observation repeatedly.
     max_word_conflicts: u8,
 }
 
+/// Bit zero is the last base in the window. Exact windows need no positions,
+/// and a long merged window can still have all of its errors near the end.
+/// Only when a mismatch moves past the 31 stored positions is its position
+/// dropped. The total remains exact, and a partial count can still be read
+/// from the query and reference as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Mismatches(u32);
+
+impl Mismatches {
+    const COUNT_ONLY: u32 = 1 << 31;
+
+    fn total(self) -> u32 {
+        if self.0 < Self::COUNT_ONLY {
+            self.0.count_ones()
+        } else {
+            self.0 ^ Self::COUNT_ONLY
+        }
+    }
+
+    fn mask(self) -> Option<u32> {
+        (self.0 < Self::COUNT_ONLY).then_some(self.0)
+    }
+
+    fn suffix(mask: u32, n: usize) -> u32 {
+        mask & ((1 << n.min(31)) - 1)
+    }
+
+    fn append(
+        self,
+        other: Self,
+        length: usize,
+        count_added: impl FnOnce() -> crate::search::Result<u32>,
+    ) -> crate::search::Result<Self> {
+        // A shift must not move an error into the count-only marker.
+        if length < self.0.leading_zeros() as usize {
+            if let Some(mask) = other.mask() {
+                return Ok(Self((self.0 << length) | Self::suffix(mask, length)));
+            }
+        }
+        Ok(Self(Self::COUNT_ONLY | (self.total() + count_added()?)))
+    }
+}
+
 impl CandidateWindow {
     fn diagonal(&self) -> i128 {
         i128::from(self.support_reference_start) - self.query_start as i128
+    }
+
+    fn score(&self) -> i64 {
+        (self.query_end - self.query_start) as i64 - 3 * i64::from(self.mismatches.total())
+    }
+
+    /// Mismatches in the newly covered end of a seed. Only a partial
+    /// count in a merged window that has lost its mask needs a comparison.
+    fn suffix_mismatches(
+        &self,
+        n: usize,
+        reference: &CanonicalReference,
+        queries: &[SearchRoute],
+    ) -> crate::search::Result<u32> {
+        let len = self.query_end - self.query_start;
+        if let Some(mask) = self.mismatches.mask() {
+            return Ok(if mask == 0 {
+                0
+            } else {
+                Mismatches::suffix(mask, n).count_ones()
+            });
+        }
+        let mismatches = self.mismatches.total();
+        if n == 0 || n == len {
+            return Ok(if n == 0 { 0 } else { mismatches });
+        }
+        // Compare whichever is shorter: the new suffix or its complement.
+        let split = self.query_end - n;
+        let prefix = len - n < n;
+        let range = if prefix {
+            self.query_start..split
+        } else {
+            split..self.query_end
+        };
+        let query = &queries[self.query];
+        let space = query.space();
+        let global =
+            reference.contigs()[self.contig_id as usize].base_offset + self.support_reference_start;
+        let mut count = 0;
+        for q in range {
+            let r = global + (q - self.query_start) as u64;
+            let y = reference
+                .base_at(r)
+                .map_err(|e| crate::search::SearchError::Invalid(e.to_string()))?;
+            let x = space.digit(query.bases[q]);
+            if x.is_none() || x != space.digit(y) {
+                count += 1;
+                if count == mismatches {
+                    break;
+                }
+            }
+        }
+        Ok(if prefix { mismatches - count } else { count })
     }
 
     /// An anchor on a true diagonal that discovery did not retain.
@@ -59,6 +156,7 @@ impl CandidateWindow {
             support_reference_start: reference_start,
             support_reference_end: reference_start + query_range.len() as u64,
             sampling: Sampling::NONE,
+            mismatches: Mismatches::default(),
             max_word_conflicts: 0,
         };
         let known = retained
@@ -175,7 +273,6 @@ fn collect(
     mut consume: impl FnMut(CandidateWindow) -> crate::search::Result<()>,
 ) -> Result<(), MapperError> {
     let k = index.key_len();
-    let min_flank = (index.stride() - 1).min(3);
     let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
@@ -190,11 +287,7 @@ fn collect(
     index
         .matching_words(
             reference,
-            crate::search::batch::WordQuery {
-                bases: &query.bases,
-                limit,
-                min_flank,
-            },
+            index.word_query(&query.bases, limit),
             &mut state.scratch,
             |word| {
                 state.diagnostics.seed_occurrences += word.occurrences as u64;
@@ -202,8 +295,7 @@ fn collect(
                 let Some(sample) = word.hits.first() else {
                     return Ok(());
                 };
-                let length = k + usize::from(sample.left) + usize::from(sample.right);
-                let mut keep = if length < k + 3 { 2 } else { PER_WORD };
+                let mut keep = if sample.score < 3 { 2 } else { PER_WORD };
                 if word.hits.len() > keep {
                     if word.start < next_probe {
                         #[cfg(feature = "diagnostics")]
@@ -236,6 +328,7 @@ fn collect(
                         sampling: Sampling::WORD_UNEXAMINED
                             .when(word.unexamined() > 0)
                             .union(Sampling::WORD_TIES_DROPPED.when(tied_omissions)),
+                        mismatches: Mismatches(hit.mismatch_mask(k)),
                         max_word_conflicts: conflicts,
                     })
                 };
@@ -253,20 +346,21 @@ fn collect(
                 } else {
                     // C and G that survived conversion distinguish some copies
                     // of the same transformed word. Inspect them before thinning.
-                    // Equally long flanks can divide differently on both sides.
-                    let mut left = sample.left;
-                    let conserved = |left: u8| {
+                    // A tied score can come from different extents on either side.
+                    let mut span = (sample.left, sample.right);
+                    let conserved = |(left, right): (u8, u8)| {
                         let start = word.start - usize::from(left);
-                        Conserved::new(&query.bases[start..start + length], base)
+                        let end = word.start + k + usize::from(right);
+                        Conserved::new(&query.bases[start..end], base)
                     };
-                    let mut bases = conserved(left);
+                    let mut bases = conserved(span);
                     for (i, hit) in word.hits.iter().enumerate() {
                         if let Some(later) = word.hits.get(i + PREFETCH_LEAD) {
                             reference.prefetch(later.global - u64::from(later.left));
                         }
-                        if hit.left != left {
-                            left = hit.left;
-                            bases = conserved(left);
+                        if (hit.left, hit.right) != span {
+                            span = (hit.left, hit.right);
+                            bases = conserved(span);
                         }
                         let first = hit.global - u64::from(hit.left);
                         ranked.push((bases.conflicts(reference, first)?, i));
@@ -311,7 +405,11 @@ fn ordered(
     keys.into_iter().map(|key| seeds[key as u32 as usize])
 }
 
-fn merge(reference: &CanonicalReference, seeds: &mut Vec<CandidateWindow>) {
+fn merge(
+    reference: &CanonicalReference,
+    queries: &[SearchRoute],
+    seeds: &mut Vec<CandidateWindow>,
+) -> crate::search::Result<()> {
     let capacity = Vec::with_capacity(seeds.capacity());
     let unmerged = std::mem::replace(seeds, capacity);
     for seed in ordered(reference, &unmerged, |s| (s.diagonal(), s.query_start)) {
@@ -320,7 +418,20 @@ fn merge(reference: &CanonicalReference, seeds: &mut Vec<CandidateWindow>) {
                 && last.diagonal() == seed.diagonal()
                 && last.query_end >= seed.query_start
             {
-                last.query_end = last.query_end.max(seed.query_end);
+                if seed.query_end > last.query_end {
+                    let extension = seed.query_end - last.query_end;
+                    if last.mismatches.0 == 0 {
+                        // On the same diagonal, the shared part cannot have
+                        // errors if the earlier window is exact.
+                        last.mismatches = seed.mismatches;
+                    } else {
+                        last.mismatches =
+                            last.mismatches.append(seed.mismatches, extension, || {
+                                seed.suffix_mismatches(extension, reference, queries)
+                            })?;
+                    }
+                    last.query_end = seed.query_end;
+                }
                 last.support_reference_end =
                     last.support_reference_end.max(seed.support_reference_end);
                 last.sampling = last.sampling.coalesced(seed.sampling);
@@ -330,6 +441,7 @@ fn merge(reference: &CanonicalReference, seeds: &mut Vec<CandidateWindow>) {
         }
         seeds.push(seed);
     }
+    Ok(())
 }
 
 /// Keep the best merged seeds, and return whether any were dropped.
@@ -342,7 +454,7 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
     seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal() as i64, s.query_start));
     seeds.select_nth_unstable_by_key(limit, |s| {
         (
-            Reverse(s.query_end - s.query_start),
+            Reverse(s.score()),
             s.max_word_conflicts,
             s.query,
             s.contig_id,
@@ -355,14 +467,18 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
 
 /// Chain compatible words using newly covered bases, never scoring their
 /// overlap twice. This rank allocates candidate work, not mapping scores.
-fn chain(seeds: &[CandidateWindow]) -> Vec<Chain> {
+fn chain(
+    reference: &CanonicalReference,
+    queries: &[SearchRoute],
+    seeds: &[CandidateWindow],
+) -> crate::search::Result<Vec<Chain>> {
     let mut chains: Vec<Chain> = Vec::with_capacity(seeds.len());
     for (i, seed) in seeds.iter().enumerate() {
         let length = seed.query_end - seed.query_start;
         let mut best = Chain {
             first: seed.query_start,
             parent: i,
-            score: length as i64,
+            score: seed.score(),
             partner: None,
         };
         for j in (i.saturating_sub(48)..i).rev() {
@@ -385,7 +501,12 @@ fn chain(seeds: &[CandidateWindow]) -> Vec<Chain> {
                 continue;
             }
             let gain = dr.min(dq).min(length as u64) as i64;
-            let score = chains[j].score + gain - if gap > 0 { 3 + gap as i64 } else { 0 };
+            let upper = chains[j].score + gain - if gap > 0 { 3 + gap as i64 } else { 0 };
+            if upper <= best.score {
+                continue;
+            }
+            let score =
+                upper - 3 * i64::from(seed.suffix_mismatches(gain as usize, reference, queries)?);
             if score > best.score {
                 best.score = score;
                 best.parent = j;
@@ -394,7 +515,7 @@ fn chain(seeds: &[CandidateWindow]) -> Vec<Chain> {
         }
         chains.push(best);
     }
-    chains
+    Ok(chains)
 }
 
 /// Reference position of the outermost base of a mate, as its seed implies.
@@ -510,7 +631,7 @@ impl<'a> Ranking<'a> {
         max_mate_gap: u64,
         limits: Selection,
     ) -> Result<Self, MapperError> {
-        let mut chains = chain(seeds);
+        let mut chains = chain(reference, queries, seeds).map_err(MapperError::Search)?;
         if lengths[0] != 0 && lengths[1] != 0 {
             pair_support(
                 seeds,
@@ -754,7 +875,7 @@ pub(super) fn discover(
             &mut state,
             |seed| {
                 if seeds.len() == capacity {
-                    merge(reference, &mut seeds);
+                    merge(reference, queries, &mut seeds)?;
                     truncated |= truncate(&mut seeds, limit);
                 }
                 seeds.push(seed);
@@ -762,7 +883,7 @@ pub(super) fn discover(
             },
         )?;
     }
-    merge(reference, &mut seeds);
+    merge(reference, queries, &mut seeds).map_err(MapperError::Search)?;
     if truncated {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::seed_limit_reached();

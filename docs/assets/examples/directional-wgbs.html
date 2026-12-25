@@ -48,310 +48,310 @@ a{color:inherit;text-decoration-color:var(--blue);text-underline-offset:3px}
 p code{white-space:nowrap}
 .cut{fill:var(--mute);fill-opacity:.3}
 .after{margin-top:1rem}
-</style></head><body><main><p class="eyebrow">CITLALI 0.4.0</p><h1>Mapping report</h1><p class="soft">Methylation library, directional</p><dl class="stats"><div><dt>Read pairs</dt><dd class="n">8,000</dd><dd class="of"></dd></div><div><dt>Mapped</dt><dd class="n">100.0%</dd><dd class="of">8,000 pairs</dd></div><div><dt>Duplicates</dt><dd class="n">14.4%</dd><dd class="of">1,142 of 7,941 pairs</dd></div><div><dt>CpG methylation</dt><dd class="n">67.9%</dd><dd class="of">8,547 calls</dd></div><div><dt>CHH methylation</dt><dd class="n">0.55%</dd><dd class="of">134,034 calls</dd></div></dl><h2>Mapping and duplicates</h2><div class="two"><section class="card"><h3>Where the read pairs went</h3><div class="bar" aria-hidden="true"><i style="flex:7941;background:var(--blue)"></i><i style="flex:59;background:var(--orange)"></i></div><div class="scroll"><table class="num"><thead><tr><th scope="col"></th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row"><i class="key" style="background:var(--blue)"></i>One best position</th><td>7,941</td><td>99.3%</td></tr><tr><th scope="row"><i class="key" style="background:var(--orange)"></i>Several equally good positions</th><td>59</td><td>0.7%</td></tr><tr><th scope="row"><i class="key" style="background:var(--mute)"></i>Not mapped</th><td>0</td><td>0.0%</td></tr></tbody></table></div><p class="soft note">Pairs not checked for duplicates: 59 with several equally good positions.</p></section><section class="card"><h3>Copies per molecule</h3><p class="soft">7,941 pairs come from 6,799 molecules.</p><svg viewBox="0 0 460 190" role="img" aria-label="Molecules by number of read pairs"><line class="axis" x1="46" x2="460" y1="156.0" y2="156.0"/><text x="39" y="160.0" text-anchor="end">0</text><line class="grid" x1="46" x2="460" y1="86.0" y2="86.0"/><text x="39" y="90.0" text-anchor="end">5,000</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">10,000</text><text x="253" y="188" text-anchor="middle">Read pairs per molecule</text><path class="col" fill="var(--blue)" d="M75.4 156V78.5q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>1: 5,823 molecules</title></path><text x="87.4" y="70.5" text-anchor="middle">5,823</text><text x="87.4" y="171" text-anchor="middle">1</text><path class="col" fill="var(--blue)" d="M158.2 156V148.4q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>2: 832 molecules</title></path><text x="170.2" y="140.4" text-anchor="middle">832</text><text x="170.2" y="171" text-anchor="middle">2</text><path class="col" fill="var(--blue)" d="M241.0 156V156.0q0 -1.8 1.8 -1.8h20.4q1.8 0 1.8 1.8V156z"><title>3: 127 molecules</title></path><text x="253.0" y="150.2" text-anchor="middle">127</text><text x="253.0" y="171" text-anchor="middle">3</text><path class="col" fill="var(--blue)" d="M323.8 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>4: 12 molecules</title></path><text x="335.8" y="150.5" text-anchor="middle">12</text><text x="335.8" y="171" text-anchor="middle">4</text><path class="col" fill="var(--blue)" d="M406.6 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>5: 5 molecules</title></path><text x="418.6" y="150.5" text-anchor="middle">5</text><text x="418.6" y="171" text-anchor="middle">5</text></svg></section></div><h2>Physical fragment length</h2><section class="card"><p>7,950 of 8,000 mapped fragments have a resolved physical length. Median: 124 bp.</p><svg viewBox="0 0 460 190" role="img" aria-label="Mapped fragments by physical length"><line class="axis" x1="46" x2="460" y1="156.0" y2="156.0"/><text x="39" y="160.0" text-anchor="end">0</text><line class="grid" x1="46" x2="460" y1="86.0" y2="86.0"/><text x="39" y="90.0" text-anchor="end">250</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">500</text><text x="253" y="188" text-anchor="middle">Physical fragment length (bp)</text><text x="51.2" y="171" text-anchor="middle">0</text><text x="92.6" y="171" text-anchor="middle">20</text><text x="144.3" y="171" text-anchor="middle">45</text><path class="col" fill="var(--blue)" d="M150.5 156V84.1q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>50–54: 271 fragments</title></path><path class="col" fill="var(--blue)" d="M160.8 156V72.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>55–59: 312 fragments</title></path><path class="col" fill="var(--blue)" d="M171.2 156V82.4q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>60–64: 277 fragments</title></path><path class="col" fill="var(--blue)" d="M181.5 156V90.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>65–69: 250 fragments</title></path><path class="col" fill="var(--blue)" d="M191.9 156V87.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>70–74: 258 fragments</title></path><text x="196.1" y="171" text-anchor="middle">70</text><path class="col" fill="var(--blue)" d="M202.2 156V76.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>75–79: 297 fragments</title></path><path class="col" fill="var(--blue)" d="M212.6 156V94.5q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>80–84: 234 fragments</title></path><path class="col" fill="var(--blue)" d="M222.9 156V89.2q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>85–89: 253 fragments</title></path><path class="col" fill="var(--blue)" d="M233.3 156V81.3q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>90–94: 281 fragments</title></path><path class="col" fill="var(--blue)" d="M243.6 156V88.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>95–99: 255 fragments</title></path><text x="247.8" y="171" text-anchor="middle">95</text><path class="col" fill="var(--blue)" d="M254.0 156V97.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>100–104: 223 fragments</title></path><path class="col" fill="var(--blue)" d="M264.3 156V83.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>105–109: 273 fragments</title></path><path class="col" fill="var(--blue)" d="M274.7 156V81.9q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>110–114: 279 fragments</title></path><path class="col" fill="var(--blue)" d="M285.1 156V81.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>115–119: 282 fragments</title></path><path class="col" fill="var(--blue)" d="M295.4 156V87.5q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>120–124: 259 fragments</title></path><text x="299.6" y="171" text-anchor="middle">120</text><path class="col" fill="var(--blue)" d="M305.8 156V86.1q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>125–129: 264 fragments</title></path><path class="col" fill="var(--blue)" d="M316.1 156V83.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>130–134: 275 fragments</title></path><path class="col" fill="var(--blue)" d="M326.4 156V82.7q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>135–139: 276 fragments</title></path><path class="col" fill="var(--blue)" d="M336.8 156V89.2q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>140–144: 253 fragments</title></path><path class="col" fill="var(--blue)" d="M347.1 156V85.5q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>145–149: 266 fragments</title></path><text x="351.3" y="171" text-anchor="middle">145</text><path class="col" fill="var(--blue)" d="M357.5 156V92.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>150–154: 240 fragments</title></path><path class="col" fill="var(--blue)" d="M367.8 156V78.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>155–159: 290 fragments</title></path><path class="col" fill="var(--blue)" d="M378.2 156V83.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>160–164: 272 fragments</title></path><path class="col" fill="var(--blue)" d="M388.5 156V88.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>165–169: 257 fragments</title></path><path class="col" fill="var(--blue)" d="M398.9 156V86.1q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>170–174: 264 fragments</title></path><text x="403.1" y="171" text-anchor="middle">170</text><path class="col" fill="var(--blue)" d="M409.2 156V86.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>175–179: 262 fragments</title></path><path class="col" fill="var(--blue)" d="M419.6 156V90.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>180–184: 247 fragments</title></path><path class="col" fill="var(--blue)" d="M429.9 156V85.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>185–189: 265 fragments</title></path><path class="col" fill="var(--blue)" d="M440.3 156V86.9q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>190–194: 261 fragments</title></path><path class="col" fill="var(--blue)" d="M450.6 156V88.9q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>195–199: 254 fragments</title></path><text x="454.8" y="171" text-anchor="middle">195</text></svg></section><h2>Methylation</h2><div class="two"><section class="card"><h3>By context</h3><p class="soft">Each molecule counts once at a cytosine.</p><div class="scroll"><table class="num"><thead><tr><th scope="col"></th><th scope="col">Level</th><th scope="col">Methylated</th><th scope="col">Unmethylated</th><th scope="col">Cytosines</th></tr></thead><tbody><tr><th scope="row">CpG</th><td><strong>67.91%</strong></td><td>5,804</td><td>2,743</td><td>2,007</td></tr><tr><th scope="row">CHG</th><td><strong>0.48%</strong></td><td>204</td><td>41,896</td><td>9,737</td></tr><tr><th scope="row">CHH</th><td><strong>0.55%</strong></td><td>737</td><td>133,297</td><td>31,157</td></tr></tbody></table></div><p class="soft note">Where CHG and CHH are not methylated, as in most mammalian tissues, their level shows how much conversion was missed.</p></section><section class="card"><h3>Depth</h3><p class="soft">Molecules per covered cytosine, all contexts. Median 4.</p><svg viewBox="0 0 460 190" role="img" aria-label="Cytosines by depth"><line class="axis" x1="46" x2="460" y1="156.0" y2="156.0"/><text x="39" y="160.0" text-anchor="end">0</text><line class="grid" x1="46" x2="460" y1="86.0" y2="86.0"/><text x="39" y="90.0" text-anchor="end">5,000</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">10,000</text><text x="253" y="188" text-anchor="middle">Molecules</text><path class="col" fill="var(--blue)" d="M49.9 156V121.2q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>1: 2,771 cytosines</title></path><text x="61.9" y="171" text-anchor="middle">1</text><path class="col" fill="var(--blue)" d="M81.8 156V80.0q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>2: 5,713 cytosines</title></path><path class="col" fill="var(--blue)" d="M113.6 156V49.5q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>3: 7,891 cytosines</title></path><text x="125.6" y="171" text-anchor="middle">3</text><path class="col" fill="var(--blue)" d="M145.5 156V42.3q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>4: 8,405 cytosines</title></path><path class="col" fill="var(--blue)" d="M177.3 156V59.6q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>5: 7,170 cytosines</title></path><text x="189.3" y="171" text-anchor="middle">5</text><path class="col" fill="var(--blue)" d="M209.2 156V94.1q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>6: 4,710 cytosines</title></path><path class="col" fill="var(--blue)" d="M241.0 156V117.6q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>7: 3,026 cytosines</title></path><text x="253.0" y="171" text-anchor="middle">7</text><path class="col" fill="var(--blue)" d="M272.8 156V133.5q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>8: 1,890 cytosines</title></path><path class="col" fill="var(--blue)" d="M304.7 156V149.1q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>9: 782 cytosines</title></path><text x="316.7" y="171" text-anchor="middle">9</text><path class="col" fill="var(--blue)" d="M336.5 156V155.4q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>10: 330 cytosines</title></path><path class="col" fill="var(--blue)" d="M368.4 156V156.0q0 -1.8 1.8 -1.8h20.3q1.8 0 1.8 1.8V156z"><title>11: 132 cytosines</title></path><text x="380.4" y="171" text-anchor="middle">11</text><path class="col" fill="var(--blue)" d="M400.2 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>12: 64 cytosines</title></path><path class="col" fill="var(--blue)" d="M432.1 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>13: 17 cytosines</title></path><text x="444.1" y="171" text-anchor="middle">13</text></svg></section></div><h2 id="mbias">M-bias</h2><p class="soft">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there. The other mate starts there, but its 5′ chart counts all of its reads, so the two charts can differ. The lines should be flat. Compare each end with the level further inside the read, and check the number of calls in the table. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 but keeps the bases that R1 reads at the same place. <code>--ignore 0,10 --ignore-3p 10,0 --end-3p fragment</code> leaves out both.</p><div class="legend"><span><i class="key" style="background:var(--blue)"></i>CpG</span><span><i class="key" style="background:var(--orange)"></i>CHG</span><span><i class="key" style="background:var(--aqua)"></i>CHH</span></div><div class="two"><section class="card"><h3>R1, 5′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the 5′ end of R1"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the 5′ end (bp)</text><text x="48.1" y="201" text-anchor="middle">1</text><text x="126.7" y="201" text-anchor="middle">20</text><text x="209.5" y="201" text-anchor="middle">40</text><text x="292.3" y="201" text-anchor="middle">60</text><text x="375.1" y="201" text-anchor="middle">80</text><text x="457.9" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M48.1 184.9L52.2 184.6L56.4 184.9L60.5 184.8L64.6 184.7L68.8 185.3L72.9 185.3L77.0 185.6L81.2 184.8L85.3 185.9L89.5 184.9L93.6 185.6L97.8 184.8L101.9 183.6L106.0 184.9L110.2 184.8L114.3 185.6L118.4 184.7L122.6 185.6L126.7 184.9L130.9 185.3L135.0 184.6L139.1 184.8L143.3 185.4L147.4 184.8L151.6 185.1L155.7 185.4L159.8 185.7L164.0 184.9L168.1 184.4L172.3 185.0L176.4 184.9L180.5 185.7L184.7 184.9L188.8 184.7L193.0 184.9L197.1 184.9L201.2 184.3L205.4 185.4L209.5 184.1L213.7 184.6L217.8 185.2L221.9 185.7L226.1 185.5L230.2 185.5L234.4 185.4L238.5 184.8L242.6 184.8L246.8 185.4L250.9 184.1L255.1 185.9L259.2 185.2L263.4 184.9L267.5 184.6L271.6 184.3L275.8 185.7L279.9 185.4L284.0 184.8L288.2 185.1L292.3 184.7L296.5 184.5L300.6 185.4L304.8 184.9L308.9 184.5L313.0 185.1L317.2 184.9L321.3 184.6L325.4 184.7L329.6 185.4L333.7 185.8L337.9 185.0L342.0 185.1L346.1 185.3L350.3 185.0L354.4 184.5L358.6 184.9L362.7 185.2L366.8 185.0L371.0 185.0L375.1 185.5L379.3 184.6L383.4 185.5L387.5 185.1L391.7 183.3L395.8 184.2L400.0 185.3L404.1 185.6L408.2 185.5L412.4 184.9L416.5 184.9L420.7 185.5L424.8 185.5L428.9 185.6L433.1 184.5L437.2 184.9L441.4 184.6L445.5 186.0L449.6 183.8L453.8 184.9L457.9 185.2"/><path class="ln" stroke="var(--orange)" d="M48.1 185.6L52.2 185.6L56.4 184.3L60.5 185.6L64.6 186.0L68.8 185.1L72.9 185.2L77.0 185.1L81.2 185.3L85.3 185.6L89.5 185.1L93.6 186.0L97.8 185.5L101.9 185.1L106.0 184.2L110.2 184.7L114.3 185.6L118.4 185.1L122.6 185.6L126.7 186.0L130.9 185.6L135.0 185.0L139.1 184.7L143.3 184.2L147.4 185.6L151.6 184.6L155.7 185.6L159.8 184.7L164.0 185.6L168.1 185.6L172.3 185.1L176.4 183.9L180.5 186.0L184.7 185.2L188.8 183.9L193.0 185.2L197.1 185.1L201.2 183.0L205.4 185.6L209.5 184.8L213.7 184.7L217.8 184.7L221.9 184.2L226.1 185.6L230.2 184.8L234.4 184.8L238.5 186.0L242.6 186.0L246.8 184.7L250.9 184.7L255.1 184.7L259.2 186.0L263.4 183.5L267.5 184.6L271.6 185.1L275.8 185.5L279.9 185.0L284.0 185.6L288.2 184.0L292.3 185.0L296.5 186.0L300.6 185.6L304.8 185.1L308.9 186.0L313.0 186.0L317.2 185.0L321.3 185.5L325.4 183.5L329.6 185.5L333.7 185.1L337.9 185.0L342.0 186.0L346.1 185.5L350.3 185.5L354.4 185.0L358.6 185.5L362.7 184.4L366.8 184.4L371.0 185.4L375.1 186.0L379.3 184.8L383.4 185.4L387.5 185.4L391.7 186.0L395.8 184.4L400.0 185.4L404.1 184.9L408.2 183.9L412.4 185.4L416.5 185.4L420.7 181.9L424.8 186.0L428.9 186.0L433.1 186.0L437.2 186.0L441.4 184.7L445.5 186.0L449.6 186.0L453.8 186.0L457.9 185.4"/><path class="ln" stroke="var(--blue)" d="M48.1 68.8L52.2 61.6L56.4 62.9L60.5 64.9L64.6 71.3L68.8 62.0L72.9 74.2L77.0 71.1L81.2 54.3L85.3 67.9L89.5 51.3L93.6 88.2L97.8 57.3L101.9 93.3L106.0 75.7L110.2 70.2L114.3 71.4L118.4 52.2L122.6 54.1L126.7 61.8L130.9 62.8L135.0 71.4L139.1 65.9L143.3 60.1L147.4 53.2L151.6 95.1L155.7 53.8L159.8 61.2L164.0 72.1L168.1 61.7L172.3 52.3L176.4 61.3L180.5 87.0L184.7 63.1L188.8 82.5L193.0 70.9L197.1 61.5L201.2 75.7L205.4 53.0L209.5 75.2L213.7 72.1L217.8 60.8L221.9 52.9L226.1 71.9L230.2 71.9L234.4 62.4L238.5 63.0L242.6 67.6L246.8 55.4L250.9 53.5L255.1 59.7L259.2 84.4L263.4 63.8L267.5 82.1L271.6 88.6L275.8 55.6L279.9 86.2L284.0 76.5L288.2 77.2L292.3 64.6L296.5 72.7L300.6 58.5L304.8 77.2L308.9 68.8L313.0 75.0L317.2 72.7L321.3 63.6L325.4 66.8L329.6 53.0L333.7 66.4L337.9 49.0L342.0 53.3L346.1 62.4L350.3 63.2L354.4 57.6L358.6 77.0L362.7 66.5L366.8 64.6L371.0 87.9L375.1 85.6L379.3 57.4L383.4 82.1L387.5 63.6L391.7 76.2L395.8 62.0L400.0 65.8L404.1 65.1L408.2 65.5L412.4 81.2L416.5 66.7L420.7 58.5L424.8 91.6L428.9 62.8L433.1 63.7L437.2 99.6L441.4 75.5L445.5 54.1L449.6 66.4L453.8 69.9L457.9 61.6"/><rect class="hit" x="46.0" y="16" width="4.1" height="170"><title>Base 1 from the 5′ end of R1
+</style></head><body><main><p class="eyebrow">CITLALI 0.4.0</p><h1>Mapping report</h1><p class="soft">Methylation library, directional</p><dl class="stats"><div><dt>Read pairs</dt><dd class="n">8,000</dd><dd class="of"></dd></div><div><dt>Mapped</dt><dd class="n">100.0%</dd><dd class="of">8,000 pairs</dd></div><div><dt>Duplicates</dt><dd class="n">14.4%</dd><dd class="of">1,142 of 7,941 pairs</dd></div><div><dt>CpG methylation</dt><dd class="n">67.9%</dd><dd class="of">8,544 calls</dd></div><div><dt>CHH methylation</dt><dd class="n">0.55%</dd><dd class="of">133,752 calls</dd></div></dl><h2>Mapping and duplicates</h2><div class="two"><section class="card"><h3>Where the read pairs went</h3><div class="bar" aria-hidden="true"><i style="flex:7941;background:var(--blue)"></i><i style="flex:59;background:var(--orange)"></i></div><div class="scroll"><table class="num"><thead><tr><th scope="col"></th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row"><i class="key" style="background:var(--blue)"></i>One best position</th><td>7,941</td><td>99.3%</td></tr><tr><th scope="row"><i class="key" style="background:var(--orange)"></i>Several equally good positions</th><td>59</td><td>0.7%</td></tr><tr><th scope="row"><i class="key" style="background:var(--mute)"></i>Not mapped</th><td>0</td><td>0.0%</td></tr></tbody></table></div><p class="soft note">Pairs not checked for duplicates: 59 with several equally good positions.</p></section><section class="card"><h3>Copies per molecule</h3><p class="soft">7,941 pairs come from 6,799 molecules.</p><svg viewBox="0 0 460 190" role="img" aria-label="Molecules by number of read pairs"><line class="axis" x1="46" x2="460" y1="156.0" y2="156.0"/><text x="39" y="160.0" text-anchor="end">0</text><line class="grid" x1="46" x2="460" y1="86.0" y2="86.0"/><text x="39" y="90.0" text-anchor="end">5,000</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">10,000</text><text x="253" y="188" text-anchor="middle">Read pairs per molecule</text><path class="col" fill="var(--blue)" d="M75.4 156V78.5q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>1: 5,823 molecules</title></path><text x="87.4" y="70.5" text-anchor="middle">5,823</text><text x="87.4" y="171" text-anchor="middle">1</text><path class="col" fill="var(--blue)" d="M158.2 156V148.4q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>2: 832 molecules</title></path><text x="170.2" y="140.4" text-anchor="middle">832</text><text x="170.2" y="171" text-anchor="middle">2</text><path class="col" fill="var(--blue)" d="M241.0 156V156.0q0 -1.8 1.8 -1.8h20.4q1.8 0 1.8 1.8V156z"><title>3: 127 molecules</title></path><text x="253.0" y="150.2" text-anchor="middle">127</text><text x="253.0" y="171" text-anchor="middle">3</text><path class="col" fill="var(--blue)" d="M323.8 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>4: 12 molecules</title></path><text x="335.8" y="150.5" text-anchor="middle">12</text><text x="335.8" y="171" text-anchor="middle">4</text><path class="col" fill="var(--blue)" d="M406.6 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>5: 5 molecules</title></path><text x="418.6" y="150.5" text-anchor="middle">5</text><text x="418.6" y="171" text-anchor="middle">5</text></svg></section></div><h2>Physical fragment length</h2><section class="card"><p>7,950 of 8,000 mapped fragments have a resolved physical length. Median: 124 bp.</p><svg viewBox="0 0 460 190" role="img" aria-label="Mapped fragments by physical length"><line class="axis" x1="46" x2="460" y1="156.0" y2="156.0"/><text x="39" y="160.0" text-anchor="end">0</text><line class="grid" x1="46" x2="460" y1="86.0" y2="86.0"/><text x="39" y="90.0" text-anchor="end">250</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">500</text><text x="253" y="188" text-anchor="middle">Physical fragment length (bp)</text><text x="51.2" y="171" text-anchor="middle">0</text><text x="92.6" y="171" text-anchor="middle">20</text><text x="144.3" y="171" text-anchor="middle">45</text><path class="col" fill="var(--blue)" d="M150.5 156V84.1q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>50–54: 271 fragments</title></path><path class="col" fill="var(--blue)" d="M160.8 156V72.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>55–59: 312 fragments</title></path><path class="col" fill="var(--blue)" d="M171.2 156V82.4q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>60–64: 277 fragments</title></path><path class="col" fill="var(--blue)" d="M181.5 156V90.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>65–69: 250 fragments</title></path><path class="col" fill="var(--blue)" d="M191.9 156V87.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>70–74: 258 fragments</title></path><text x="196.1" y="171" text-anchor="middle">70</text><path class="col" fill="var(--blue)" d="M202.2 156V76.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>75–79: 297 fragments</title></path><path class="col" fill="var(--blue)" d="M212.6 156V94.5q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>80–84: 234 fragments</title></path><path class="col" fill="var(--blue)" d="M222.9 156V89.2q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>85–89: 253 fragments</title></path><path class="col" fill="var(--blue)" d="M233.3 156V81.3q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>90–94: 281 fragments</title></path><path class="col" fill="var(--blue)" d="M243.6 156V88.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>95–99: 255 fragments</title></path><text x="247.8" y="171" text-anchor="middle">95</text><path class="col" fill="var(--blue)" d="M254.0 156V97.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>100–104: 223 fragments</title></path><path class="col" fill="var(--blue)" d="M264.3 156V83.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>105–109: 273 fragments</title></path><path class="col" fill="var(--blue)" d="M274.7 156V81.9q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>110–114: 279 fragments</title></path><path class="col" fill="var(--blue)" d="M285.1 156V81.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>115–119: 282 fragments</title></path><path class="col" fill="var(--blue)" d="M295.4 156V87.5q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>120–124: 259 fragments</title></path><text x="299.6" y="171" text-anchor="middle">120</text><path class="col" fill="var(--blue)" d="M305.8 156V86.1q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>125–129: 264 fragments</title></path><path class="col" fill="var(--blue)" d="M316.1 156V83.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>130–134: 275 fragments</title></path><path class="col" fill="var(--blue)" d="M326.4 156V82.7q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>135–139: 276 fragments</title></path><path class="col" fill="var(--blue)" d="M336.8 156V89.2q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>140–144: 253 fragments</title></path><path class="col" fill="var(--blue)" d="M347.1 156V85.5q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>145–149: 266 fragments</title></path><text x="351.3" y="171" text-anchor="middle">145</text><path class="col" fill="var(--blue)" d="M357.5 156V92.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>150–154: 240 fragments</title></path><path class="col" fill="var(--blue)" d="M367.8 156V78.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>155–159: 290 fragments</title></path><path class="col" fill="var(--blue)" d="M378.2 156V83.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>160–164: 272 fragments</title></path><path class="col" fill="var(--blue)" d="M388.5 156V88.0q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>165–169: 257 fragments</title></path><path class="col" fill="var(--blue)" d="M398.9 156V86.1q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>170–174: 264 fragments</title></path><text x="403.1" y="171" text-anchor="middle">170</text><path class="col" fill="var(--blue)" d="M409.2 156V86.6q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>175–179: 262 fragments</title></path><path class="col" fill="var(--blue)" d="M419.6 156V90.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>180–184: 247 fragments</title></path><path class="col" fill="var(--blue)" d="M429.9 156V85.8q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>185–189: 265 fragments</title></path><path class="col" fill="var(--blue)" d="M440.3 156V86.9q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>190–194: 261 fragments</title></path><path class="col" fill="var(--blue)" d="M450.6 156V88.9q0 -4.0 4.0 -4.0h0.3q4.0 0 4.0 4.0V156z"><title>195–199: 254 fragments</title></path><text x="454.8" y="171" text-anchor="middle">195</text></svg></section><h2>Methylation</h2><div class="two"><section class="card"><h3>By context</h3><p class="soft">Each molecule counts once at a cytosine.</p><div class="scroll"><table class="num"><thead><tr><th scope="col"></th><th scope="col">Level</th><th scope="col">Methylated</th><th scope="col">Unmethylated</th><th scope="col">Cytosines</th></tr></thead><tbody><tr><th scope="row">CpG</th><td><strong>67.91%</strong></td><td>5,802</td><td>2,742</td><td>2,007</td></tr><tr><th scope="row">CHG</th><td><strong>0.49%</strong></td><td>204</td><td>41,822</td><td>9,724</td></tr><tr><th scope="row">CHH</th><td><strong>0.55%</strong></td><td>735</td><td>133,017</td><td>31,108</td></tr></tbody></table></div><p class="soft note">Where CHG and CHH are not methylated, as in most mammalian tissues, their level shows how much conversion was missed.</p></section><section class="card"><h3>Depth</h3><p class="soft">Molecules per covered cytosine, all contexts. Median 4.</p><svg viewBox="0 0 460 190" role="img" aria-label="Cytosines by depth"><line class="axis" x1="46" x2="460" y1="156.0" y2="156.0"/><text x="39" y="160.0" text-anchor="end">0</text><line class="grid" x1="46" x2="460" y1="86.0" y2="86.0"/><text x="39" y="90.0" text-anchor="end">5,000</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">10,000</text><text x="253" y="188" text-anchor="middle">Molecules</text><path class="col" fill="var(--blue)" d="M49.9 156V121.4q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>1: 2,758 cytosines</title></path><text x="61.9" y="171" text-anchor="middle">1</text><path class="col" fill="var(--blue)" d="M81.8 156V79.8q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>2: 5,726 cytosines</title></path><path class="col" fill="var(--blue)" d="M113.6 156V49.4q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>3: 7,897 cytosines</title></path><text x="125.6" y="171" text-anchor="middle">3</text><path class="col" fill="var(--blue)" d="M145.5 156V42.7q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>4: 8,376 cytosines</title></path><path class="col" fill="var(--blue)" d="M177.3 156V59.7q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>5: 7,162 cytosines</title></path><text x="189.3" y="171" text-anchor="middle">5</text><path class="col" fill="var(--blue)" d="M209.2 156V94.1q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>6: 4,708 cytosines</title></path><path class="col" fill="var(--blue)" d="M241.0 156V117.9q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>7: 3,005 cytosines</title></path><text x="253.0" y="171" text-anchor="middle">7</text><path class="col" fill="var(--blue)" d="M272.8 156V133.5q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>8: 1,893 cytosines</title></path><path class="col" fill="var(--blue)" d="M304.7 156V149.2q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>9: 771 cytosines</title></path><text x="316.7" y="171" text-anchor="middle">9</text><path class="col" fill="var(--blue)" d="M336.5 156V155.4q0 -4.0 4.0 -4.0h16.0q4.0 0 4.0 4.0V156z"><title>10: 330 cytosines</title></path><path class="col" fill="var(--blue)" d="M368.4 156V156.0q0 -1.8 1.8 -1.8h20.3q1.8 0 1.8 1.8V156z"><title>11: 132 cytosines</title></path><text x="380.4" y="171" text-anchor="middle">11</text><path class="col" fill="var(--blue)" d="M400.2 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>12: 64 cytosines</title></path><path class="col" fill="var(--blue)" d="M432.1 156V156.0q0 -1.5 1.5 -1.5h21.0q1.5 0 1.5 1.5V156z"><title>13: 17 cytosines</title></path><text x="444.1" y="171" text-anchor="middle">13</text></svg></section></div><h2 id="mbias">M-bias</h2><p class="soft">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there. The other mate starts there, but its 5′ chart counts all of its reads, so the two charts can differ. The lines should be flat. Compare each end with the level further inside the read, and check the number of calls in the table. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 but keeps the bases that R1 reads at the same place. <code>--ignore 0,10 --ignore-3p 10,0 --end-3p fragment</code> leaves out both.</p><div class="legend"><span><i class="key" style="background:var(--blue)"></i>CpG</span><span><i class="key" style="background:var(--orange)"></i>CHG</span><span><i class="key" style="background:var(--aqua)"></i>CHH</span></div><div class="two"><section class="card"><h3>R1, 5′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the 5′ end of R1"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the 5′ end (bp)</text><text x="48.1" y="201" text-anchor="middle">1</text><text x="126.7" y="201" text-anchor="middle">20</text><text x="209.5" y="201" text-anchor="middle">40</text><text x="292.3" y="201" text-anchor="middle">60</text><text x="375.1" y="201" text-anchor="middle">80</text><text x="457.9" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M48.1 184.9L52.2 184.6L56.4 184.9L60.5 184.8L64.6 184.7L68.8 185.3L72.9 185.3L77.0 185.6L81.2 184.8L85.3 185.9L89.5 184.9L93.6 185.6L97.8 184.8L101.9 183.6L106.0 184.9L110.2 184.8L114.3 185.6L118.4 184.7L122.6 185.6L126.7 184.9L130.9 185.3L135.0 184.6L139.1 184.8L143.3 185.4L147.4 184.8L151.6 185.1L155.7 185.4L159.8 185.7L164.0 184.9L168.1 184.4L172.3 185.0L176.4 184.9L180.5 185.7L184.7 184.9L188.8 184.7L193.0 184.9L197.1 184.9L201.2 184.3L205.4 185.4L209.5 184.1L213.7 184.6L217.8 185.2L221.9 185.7L226.1 185.5L230.2 185.5L234.4 185.4L238.5 184.8L242.6 184.8L246.8 185.4L250.9 184.1L255.1 185.9L259.2 185.2L263.4 184.9L267.5 184.6L271.6 184.3L275.8 185.7L279.9 185.4L284.0 184.8L288.2 185.1L292.3 184.7L296.5 184.5L300.6 185.4L304.8 184.9L308.9 184.5L313.0 185.1L317.2 185.1L321.3 184.6L325.4 184.7L329.6 185.4L333.7 185.8L337.9 185.0L342.0 185.1L346.1 185.3L350.3 185.0L354.4 184.5L358.6 184.9L362.7 185.2L366.8 185.0L371.0 184.9L375.1 185.5L379.3 184.5L383.4 185.5L387.5 185.1L391.7 183.3L395.8 184.2L400.0 185.3L404.1 185.6L408.2 185.5L412.4 184.9L416.5 184.9L420.7 185.5L424.8 185.5L428.9 185.6L433.1 184.5L437.2 184.9L441.4 184.6L445.5 186.0L449.6 183.8L453.8 184.9L457.9 185.2"/><path class="ln" stroke="var(--orange)" d="M48.1 185.6L52.2 185.6L56.4 184.3L60.5 185.6L64.6 186.0L68.8 185.1L72.9 185.2L77.0 185.1L81.2 185.3L85.3 185.6L89.5 185.1L93.6 186.0L97.8 185.5L101.9 185.1L106.0 184.2L110.2 184.7L114.3 185.6L118.4 185.1L122.6 185.6L126.7 186.0L130.9 185.6L135.0 185.0L139.1 184.7L143.3 184.2L147.4 185.6L151.6 184.6L155.7 185.6L159.8 184.7L164.0 185.5L168.1 185.6L172.3 185.1L176.4 183.9L180.5 186.0L184.7 185.2L188.8 183.9L193.0 185.2L197.1 185.1L201.2 183.0L205.4 185.6L209.5 184.8L213.7 184.7L217.8 184.7L221.9 184.2L226.1 185.6L230.2 184.8L234.4 184.8L238.5 186.0L242.6 186.0L246.8 184.7L250.9 184.7L255.1 184.7L259.2 186.0L263.4 183.5L267.5 184.6L271.6 185.1L275.8 185.5L279.9 185.0L284.0 185.6L288.2 184.0L292.3 185.0L296.5 186.0L300.6 185.6L304.8 185.1L308.9 186.0L313.0 186.0L317.2 185.0L321.3 185.5L325.4 183.5L329.6 185.5L333.7 185.1L337.9 185.0L342.0 186.0L346.1 185.5L350.3 185.5L354.4 185.0L358.6 185.5L362.7 184.3L366.8 184.4L371.0 185.4L375.1 186.0L379.3 184.8L383.4 185.4L387.5 185.4L391.7 186.0L395.8 184.4L400.0 185.4L404.1 184.9L408.2 183.9L412.4 185.4L416.5 185.4L420.7 181.8L424.8 186.0L428.9 186.0L433.1 186.0L437.2 186.0L441.4 184.7L445.5 186.0L449.6 186.0L453.8 186.0L457.9 185.4"/><path class="ln" stroke="var(--blue)" d="M48.1 68.8L52.2 61.6L56.4 62.9L60.5 64.9L64.6 71.3L68.8 62.0L72.9 74.2L77.0 71.1L81.2 54.3L85.3 67.9L89.5 51.3L93.6 88.2L97.8 57.3L101.9 93.3L106.0 75.7L110.2 70.2L114.3 71.4L118.4 52.2L122.6 54.1L126.7 61.8L130.9 62.8L135.0 71.4L139.1 65.9L143.3 60.1L147.4 53.2L151.6 95.1L155.7 53.8L159.8 61.2L164.0 72.1L168.1 61.7L172.3 52.3L176.4 61.3L180.5 87.0L184.7 63.1L188.8 82.5L193.0 70.9L197.1 61.5L201.2 75.7L205.4 53.0L209.5 75.2L213.7 72.1L217.8 60.8L221.9 52.9L226.1 71.9L230.2 71.9L234.4 62.4L238.5 63.0L242.6 67.6L246.8 55.4L250.9 53.5L255.1 59.7L259.2 84.0L263.4 63.8L267.5 82.1L271.6 88.6L275.8 55.6L279.9 86.2L284.0 76.5L288.2 77.2L292.3 64.6L296.5 72.7L300.6 58.5L304.8 77.2L308.9 68.8L313.0 75.9L317.2 72.7L321.3 63.6L325.4 66.8L329.6 53.0L333.7 66.4L337.9 49.0L342.0 53.3L346.1 62.4L350.3 63.2L354.4 57.6L358.6 77.0L362.7 66.5L366.8 64.6L371.0 87.9L375.1 85.6L379.3 57.4L383.4 82.1L387.5 63.6L391.7 76.2L395.8 62.0L400.0 65.8L404.1 65.1L408.2 65.5L412.4 81.2L416.5 66.7L420.7 58.5L424.8 91.6L428.9 62.8L433.1 63.7L437.2 99.6L441.4 75.5L445.5 54.1L449.6 66.4L453.8 69.9L457.9 61.6"/><rect class="hit" x="46.0" y="16" width="4.1" height="170"><title>Base 1 from the 5′ end of R1
 CpG: 68.9% (51 of 74)
 CHG: 0.3% (1 of 396)
-CHH: 0.6% (8 of 1,239)</title></rect><rect class="hit" x="50.1" y="16" width="4.1" height="170"><title>Base 2 from the 5′ end of R1
+CHH: 0.6% (8 of 1,238)</title></rect><rect class="hit" x="50.1" y="16" width="4.1" height="170"><title>Base 2 from the 5′ end of R1
 CpG: 73.2% (71 of 97)
-CHG: 0.3% (1 of 383)
-CHH: 0.8% (10 of 1,209)</title></rect><rect class="hit" x="54.3" y="16" width="4.1" height="170"><title>Base 3 from the 5′ end of R1
+CHG: 0.3% (1 of 382)
+CHH: 0.8% (10 of 1,207)</title></rect><rect class="hit" x="54.3" y="16" width="4.1" height="170"><title>Base 3 from the 5′ end of R1
 CpG: 72.4% (63 of 87)
 CHG: 1.0% (4 of 405)
-CHH: 0.6% (8 of 1,262)</title></rect><rect class="hit" x="58.4" y="16" width="4.1" height="170"><title>Base 4 from the 5′ end of R1
+CHH: 0.6% (8 of 1,261)</title></rect><rect class="hit" x="58.4" y="16" width="4.1" height="170"><title>Base 4 from the 5′ end of R1
 CpG: 71.2% (47 of 66)
 CHG: 0.2% (1 of 414)
-CHH: 0.7% (9 of 1,238)</title></rect><rect class="hit" x="62.6" y="16" width="4.1" height="170"><title>Base 5 from the 5′ end of R1
+CHH: 0.7% (9 of 1,236)</title></rect><rect class="hit" x="62.6" y="16" width="4.1" height="170"><title>Base 5 from the 5′ end of R1
 CpG: 67.4% (58 of 86)
-CHG: 0.0% (0 of 419)
-CHH: 0.8% (9 of 1,191)</title></rect><rect class="hit" x="66.7" y="16" width="4.1" height="170"><title>Base 6 from the 5′ end of R1
+CHG: 0.0% (0 of 418)
+CHH: 0.8% (9 of 1,189)</title></rect><rect class="hit" x="66.7" y="16" width="4.1" height="170"><title>Base 6 from the 5′ end of R1
 CpG: 72.9% (62 of 85)
-CHG: 0.5% (2 of 393)
-CHH: 0.4% (5 of 1,214)</title></rect><rect class="hit" x="70.8" y="16" width="4.1" height="170"><title>Base 7 from the 5′ end of R1
+CHG: 0.5% (2 of 392)
+CHH: 0.4% (5 of 1,212)</title></rect><rect class="hit" x="70.8" y="16" width="4.1" height="170"><title>Base 7 from the 5′ end of R1
 CpG: 65.8% (48 of 73)
-CHG: 0.5% (2 of 415)
-CHH: 0.4% (5 of 1,264)</title></rect><rect class="hit" x="75.0" y="16" width="4.1" height="170"><title>Base 8 from the 5′ end of R1
+CHG: 0.5% (2 of 414)
+CHH: 0.4% (5 of 1,263)</title></rect><rect class="hit" x="75.0" y="16" width="4.1" height="170"><title>Base 8 from the 5′ end of R1
 CpG: 67.6% (50 of 74)
 CHG: 0.5% (2 of 375)
-CHH: 0.2% (3 of 1,207)</title></rect><rect class="hit" x="79.1" y="16" width="4.1" height="170"><title>Base 9 from the 5′ end of R1
+CHH: 0.2% (3 of 1,205)</title></rect><rect class="hit" x="79.1" y="16" width="4.1" height="170"><title>Base 9 from the 5′ end of R1
 CpG: 77.5% (55 of 71)
 CHG: 0.4% (2 of 461)
-CHH: 0.7% (9 of 1,316)</title></rect><rect class="hit" x="83.3" y="16" width="4.1" height="170"><title>Base 10 from the 5′ end of R1
+CHH: 0.7% (9 of 1,314)</title></rect><rect class="hit" x="83.3" y="16" width="4.1" height="170"><title>Base 10 from the 5′ end of R1
 CpG: 69.4% (50 of 72)
 CHG: 0.2% (1 of 411)
-CHH: 0.1% (1 of 1,203)</title></rect><rect class="hit" x="87.4" y="16" width="4.1" height="170"><title>Base 11 from the 5′ end of R1
+CHH: 0.1% (1 of 1,202)</title></rect><rect class="hit" x="87.4" y="16" width="4.1" height="170"><title>Base 11 from the 5′ end of R1
 CpG: 79.2% (61 of 77)
-CHG: 0.5% (2 of 384)
-CHH: 0.6% (8 of 1,236)</title></rect><rect class="hit" x="91.5" y="16" width="4.1" height="170"><title>Base 12 from the 5′ end of R1
+CHG: 0.5% (2 of 383)
+CHH: 0.6% (8 of 1,233)</title></rect><rect class="hit" x="91.5" y="16" width="4.1" height="170"><title>Base 12 from the 5′ end of R1
 CpG: 57.5% (42 of 73)
 CHG: 0.0% (0 of 364)
-CHH: 0.2% (3 of 1,269)</title></rect><rect class="hit" x="95.7" y="16" width="4.1" height="170"><title>Base 13 from the 5′ end of R1
+CHH: 0.2% (3 of 1,267)</title></rect><rect class="hit" x="95.7" y="16" width="4.1" height="170"><title>Base 13 from the 5′ end of R1
 CpG: 75.7% (53 of 70)
 CHG: 0.3% (1 of 365)
-CHH: 0.7% (9 of 1,275)</title></rect><rect class="hit" x="99.8" y="16" width="4.1" height="170"><title>Base 14 from the 5′ end of R1
+CHH: 0.7% (9 of 1,271)</title></rect><rect class="hit" x="99.8" y="16" width="4.1" height="170"><title>Base 14 from the 5′ end of R1
 CpG: 54.5% (36 of 66)
-CHG: 0.5% (2 of 389)
-CHH: 1.4% (18 of 1,281)</title></rect><rect class="hit" x="104.0" y="16" width="4.1" height="170"><title>Base 15 from the 5′ end of R1
+CHG: 0.5% (2 of 388)
+CHH: 1.4% (18 of 1,279)</title></rect><rect class="hit" x="104.0" y="16" width="4.1" height="170"><title>Base 15 from the 5′ end of R1
 CpG: 64.9% (48 of 74)
-CHG: 1.0% (4 of 382)
-CHH: 0.6% (8 of 1,248)</title></rect><rect class="hit" x="108.1" y="16" width="4.1" height="170"><title>Base 16 from the 5′ end of R1
+CHG: 1.0% (4 of 381)
+CHH: 0.6% (8 of 1,247)</title></rect><rect class="hit" x="108.1" y="16" width="4.1" height="170"><title>Base 16 from the 5′ end of R1
 CpG: 68.1% (62 of 91)
-CHG: 0.8% (3 of 397)
+CHG: 0.8% (3 of 396)
 CHH: 0.7% (9 of 1,261)</title></rect><rect class="hit" x="112.2" y="16" width="4.1" height="170"><title>Base 17 from the 5′ end of R1
 CpG: 67.4% (60 of 89)
-CHG: 0.2% (1 of 411)
+CHG: 0.2% (1 of 410)
 CHH: 0.2% (3 of 1,259)</title></rect><rect class="hit" x="116.4" y="16" width="4.1" height="170"><title>Base 18 from the 5′ end of R1
 CpG: 78.7% (74 of 94)
-CHG: 0.5% (2 of 387)
-CHH: 0.7% (9 of 1,202)</title></rect><rect class="hit" x="120.5" y="16" width="4.1" height="170"><title>Base 19 from the 5′ end of R1
+CHG: 0.5% (2 of 386)
+CHH: 0.8% (9 of 1,197)</title></rect><rect class="hit" x="120.5" y="16" width="4.1" height="170"><title>Base 19 from the 5′ end of R1
 CpG: 77.6% (52 of 67)
 CHG: 0.3% (1 of 387)
-CHH: 0.3% (3 of 1,185)</title></rect><rect class="hit" x="124.7" y="16" width="4.1" height="170"><title>Base 20 from the 5′ end of R1
+CHH: 0.3% (3 of 1,183)</title></rect><rect class="hit" x="124.7" y="16" width="4.1" height="170"><title>Base 20 from the 5′ end of R1
 CpG: 73.1% (57 of 78)
 CHG: 0.0% (0 of 379)
-CHH: 0.6% (8 of 1,262)</title></rect><rect class="hit" x="128.8" y="16" width="4.1" height="170"><title>Base 21 from the 5′ end of R1
+CHH: 0.6% (8 of 1,260)</title></rect><rect class="hit" x="128.8" y="16" width="4.1" height="170"><title>Base 21 from the 5′ end of R1
 CpG: 72.5% (50 of 69)
-CHG: 0.3% (1 of 392)
-CHH: 0.4% (5 of 1,254)</title></rect><rect class="hit" x="132.9" y="16" width="4.1" height="170"><title>Base 22 from the 5′ end of R1
+CHG: 0.3% (1 of 391)
+CHH: 0.4% (5 of 1,251)</title></rect><rect class="hit" x="132.9" y="16" width="4.1" height="170"><title>Base 22 from the 5′ end of R1
 CpG: 67.4% (60 of 89)
-CHG: 0.6% (2 of 345)
-CHH: 0.8% (11 of 1,300)</title></rect><rect class="hit" x="137.1" y="16" width="4.1" height="170"><title>Base 23 from the 5′ end of R1
+CHG: 0.6% (2 of 344)
+CHH: 0.8% (11 of 1,298)</title></rect><rect class="hit" x="137.1" y="16" width="4.1" height="170"><title>Base 23 from the 5′ end of R1
 CpG: 70.7% (65 of 92)
 CHG: 0.8% (3 of 389)
 CHH: 0.7% (9 of 1,298)</title></rect><rect class="hit" x="141.2" y="16" width="4.1" height="170"><title>Base 24 from the 5′ end of R1
 CpG: 74.1% (60 of 81)
 CHG: 1.1% (4 of 380)
-CHH: 0.3% (4 of 1,211)</title></rect><rect class="hit" x="145.4" y="16" width="4.1" height="170"><title>Base 25 from the 5′ end of R1
+CHH: 0.3% (4 of 1,208)</title></rect><rect class="hit" x="145.4" y="16" width="4.1" height="170"><title>Base 25 from the 5′ end of R1
 CpG: 78.1% (50 of 64)
-CHG: 0.3% (1 of 379)
-CHH: 0.7% (9 of 1,233)</title></rect><rect class="hit" x="149.5" y="16" width="4.1" height="170"><title>Base 26 from the 5′ end of R1
+CHG: 0.3% (1 of 378)
+CHH: 0.7% (9 of 1,232)</title></rect><rect class="hit" x="149.5" y="16" width="4.1" height="170"><title>Base 26 from the 5′ end of R1
 CpG: 53.5% (46 of 86)
-CHG: 0.8% (3 of 357)
-CHH: 0.6% (7 of 1,260)</title></rect><rect class="hit" x="153.6" y="16" width="4.1" height="170"><title>Base 27 from the 5′ end of R1
+CHG: 0.8% (3 of 356)
+CHH: 0.6% (7 of 1,259)</title></rect><rect class="hit" x="153.6" y="16" width="4.1" height="170"><title>Base 27 from the 5′ end of R1
 CpG: 77.8% (63 of 81)
-CHG: 0.3% (1 of 391)
-CHH: 0.3% (4 of 1,229)</title></rect><rect class="hit" x="157.8" y="16" width="4.1" height="170"><title>Base 28 from the 5′ end of R1
+CHG: 0.3% (1 of 390)
+CHH: 0.3% (4 of 1,228)</title></rect><rect class="hit" x="157.8" y="16" width="4.1" height="170"><title>Base 28 from the 5′ end of R1
 CpG: 73.4% (58 of 79)
 CHG: 0.7% (3 of 407)
-CHH: 0.2% (2 of 1,234)</title></rect><rect class="hit" x="161.9" y="16" width="4.1" height="170"><title>Base 29 from the 5′ end of R1
+CHH: 0.2% (2 of 1,233)</title></rect><rect class="hit" x="161.9" y="16" width="4.1" height="170"><title>Base 29 from the 5′ end of R1
 CpG: 67.0% (65 of 97)
-CHG: 0.3% (1 of 378)
-CHH: 0.6% (8 of 1,259)</title></rect><rect class="hit" x="166.1" y="16" width="4.1" height="170"><title>Base 30 from the 5′ end of R1
+CHG: 0.3% (1 of 377)
+CHH: 0.6% (8 of 1,253)</title></rect><rect class="hit" x="166.1" y="16" width="4.1" height="170"><title>Base 30 from the 5′ end of R1
 CpG: 73.1% (49 of 67)
 CHG: 0.2% (1 of 400)
-CHH: 1.0% (12 of 1,249)</title></rect><rect class="hit" x="170.2" y="16" width="4.1" height="170"><title>Base 31 from the 5′ end of R1
+CHH: 1.0% (12 of 1,247)</title></rect><rect class="hit" x="170.2" y="16" width="4.1" height="170"><title>Base 31 from the 5′ end of R1
 CpG: 78.7% (59 of 75)
 CHG: 0.5% (2 of 394)
-CHH: 0.6% (8 of 1,322)</title></rect><rect class="hit" x="174.3" y="16" width="4.1" height="170"><title>Base 32 from the 5′ end of R1
+CHH: 0.6% (8 of 1,321)</title></rect><rect class="hit" x="174.3" y="16" width="4.1" height="170"><title>Base 32 from the 5′ end of R1
 CpG: 73.3% (66 of 90)
 CHG: 1.2% (5 of 411)
 CHH: 0.6% (8 of 1,276)</title></rect><rect class="hit" x="178.5" y="16" width="4.1" height="170"><title>Base 33 from the 5′ end of R1
 CpG: 58.2% (46 of 79)
 CHG: 0.0% (0 of 384)
-CHH: 0.2% (2 of 1,239)</title></rect><rect class="hit" x="182.6" y="16" width="4.1" height="170"><title>Base 34 from the 5′ end of R1
+CHH: 0.2% (2 of 1,235)</title></rect><rect class="hit" x="182.6" y="16" width="4.1" height="170"><title>Base 34 from the 5′ end of R1
 CpG: 72.3% (60 of 83)
 CHG: 0.5% (2 of 410)
-CHH: 0.7% (8 of 1,209)</title></rect><rect class="hit" x="186.8" y="16" width="4.1" height="170"><title>Base 35 from the 5′ end of R1
+CHH: 0.7% (8 of 1,205)</title></rect><rect class="hit" x="186.8" y="16" width="4.1" height="170"><title>Base 35 from the 5′ end of R1
 CpG: 60.9% (42 of 69)
 CHG: 1.2% (5 of 403)
-CHH: 0.8% (10 of 1,289)</title></rect><rect class="hit" x="190.9" y="16" width="4.1" height="170"><title>Base 36 from the 5′ end of R1
+CHH: 0.8% (10 of 1,288)</title></rect><rect class="hit" x="190.9" y="16" width="4.1" height="170"><title>Base 36 from the 5′ end of R1
 CpG: 67.7% (65 of 96)
 CHG: 0.5% (2 of 421)
-CHH: 0.6% (8 of 1,293)</title></rect><rect class="hit" x="195.0" y="16" width="4.1" height="170"><title>Base 37 from the 5′ end of R1
+CHH: 0.6% (8 of 1,292)</title></rect><rect class="hit" x="195.0" y="16" width="4.1" height="170"><title>Base 37 from the 5′ end of R1
 CpG: 73.2% (52 of 71)
 CHG: 0.5% (2 of 364)
-CHH: 0.7% (8 of 1,212)</title></rect><rect class="hit" x="199.2" y="16" width="4.1" height="170"><title>Base 38 from the 5′ end of R1
+CHH: 0.7% (8 of 1,210)</title></rect><rect class="hit" x="199.2" y="16" width="4.1" height="170"><title>Base 38 from the 5′ end of R1
 CpG: 64.9% (61 of 94)
 CHG: 1.8% (7 of 397)
-CHH: 1.0% (12 of 1,231)</title></rect><rect class="hit" x="203.3" y="16" width="4.1" height="170"><title>Base 39 from the 5′ end of R1
+CHH: 1.0% (12 of 1,226)</title></rect><rect class="hit" x="203.3" y="16" width="4.1" height="170"><title>Base 39 from the 5′ end of R1
 CpG: 78.3% (72 of 92)
-CHG: 0.3% (1 of 394)
-CHH: 0.3% (4 of 1,225)</title></rect><rect class="hit" x="207.5" y="16" width="4.1" height="170"><title>Base 40 from the 5′ end of R1
+CHG: 0.3% (1 of 393)
+CHH: 0.3% (4 of 1,223)</title></rect><rect class="hit" x="207.5" y="16" width="4.1" height="170"><title>Base 40 from the 5′ end of R1
 CpG: 65.2% (43 of 66)
-CHG: 0.7% (3 of 410)
-CHH: 1.1% (14 of 1,228)</title></rect><rect class="hit" x="211.6" y="16" width="4.1" height="170"><title>Base 41 from the 5′ end of R1
+CHG: 0.7% (3 of 409)
+CHH: 1.1% (14 of 1,224)</title></rect><rect class="hit" x="211.6" y="16" width="4.1" height="170"><title>Base 41 from the 5′ end of R1
 CpG: 67.0% (65 of 97)
-CHG: 0.8% (3 of 386)
-CHH: 0.8% (10 of 1,231)</title></rect><rect class="hit" x="215.7" y="16" width="4.1" height="170"><title>Base 42 from the 5′ end of R1
+CHG: 0.8% (3 of 384)
+CHH: 0.8% (10 of 1,230)</title></rect><rect class="hit" x="215.7" y="16" width="4.1" height="170"><title>Base 42 from the 5′ end of R1
 CpG: 73.6% (67 of 91)
 CHG: 0.8% (3 of 397)
-CHH: 0.5% (6 of 1,312)</title></rect><rect class="hit" x="219.9" y="16" width="4.1" height="170"><title>Base 43 from the 5′ end of R1
+CHH: 0.5% (6 of 1,311)</title></rect><rect class="hit" x="219.9" y="16" width="4.1" height="170"><title>Base 43 from the 5′ end of R1
 CpG: 78.3% (65 of 83)
-CHG: 1.1% (4 of 370)
-CHH: 0.2% (2 of 1,314)</title></rect><rect class="hit" x="224.0" y="16" width="4.1" height="170"><title>Base 44 from the 5′ end of R1
+CHG: 1.1% (4 of 369)
+CHH: 0.2% (2 of 1,311)</title></rect><rect class="hit" x="224.0" y="16" width="4.1" height="170"><title>Base 44 from the 5′ end of R1
 CpG: 67.1% (53 of 79)
 CHG: 0.2% (1 of 411)
-CHH: 0.3% (4 of 1,290)</title></rect><rect class="hit" x="228.2" y="16" width="4.1" height="170"><title>Base 45 from the 5′ end of R1
+CHH: 0.3% (4 of 1,287)</title></rect><rect class="hit" x="228.2" y="16" width="4.1" height="170"><title>Base 45 from the 5′ end of R1
 CpG: 67.1% (47 of 70)
 CHG: 0.7% (3 of 413)
-CHH: 0.3% (4 of 1,279)</title></rect><rect class="hit" x="232.3" y="16" width="4.1" height="170"><title>Base 46 from the 5′ end of R1
+CHH: 0.3% (4 of 1,276)</title></rect><rect class="hit" x="232.3" y="16" width="4.1" height="170"><title>Base 46 from the 5′ end of R1
 CpG: 72.7% (56 of 77)
 CHG: 0.7% (3 of 439)
-CHH: 0.3% (4 of 1,198)</title></rect><rect class="hit" x="236.4" y="16" width="4.1" height="170"><title>Base 47 from the 5′ end of R1
+CHH: 0.3% (4 of 1,196)</title></rect><rect class="hit" x="236.4" y="16" width="4.1" height="170"><title>Base 47 from the 5′ end of R1
 CpG: 72.4% (76 of 105)
-CHG: 0.0% (0 of 372)
-CHH: 0.7% (9 of 1,313)</title></rect><rect class="hit" x="240.6" y="16" width="4.1" height="170"><title>Base 48 from the 5′ end of R1
+CHG: 0.0% (0 of 370)
+CHH: 0.7% (9 of 1,312)</title></rect><rect class="hit" x="240.6" y="16" width="4.1" height="170"><title>Base 48 from the 5′ end of R1
 CpG: 69.6% (55 of 79)
 CHG: 0.0% (0 of 356)
-CHH: 0.7% (9 of 1,228)</title></rect><rect class="hit" x="244.7" y="16" width="4.1" height="170"><title>Base 49 from the 5′ end of R1
+CHH: 0.7% (9 of 1,225)</title></rect><rect class="hit" x="244.7" y="16" width="4.1" height="170"><title>Base 49 from the 5′ end of R1
 CpG: 76.8% (63 of 82)
 CHG: 0.8% (3 of 389)
-CHH: 0.3% (4 of 1,199)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 50 from the 5′ end of R1
+CHH: 0.3% (4 of 1,197)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 50 from the 5′ end of R1
 CpG: 77.9% (60 of 77)
 CHG: 0.8% (3 of 392)
-CHH: 1.1% (14 of 1,239)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 51 from the 5′ end of R1
+CHH: 1.1% (14 of 1,236)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 51 from the 5′ end of R1
 CpG: 74.3% (52 of 70)
 CHG: 0.8% (3 of 379)
-CHH: 0.1% (1 of 1,195)</title></rect><rect class="hit" x="257.1" y="16" width="4.1" height="170"><title>Base 52 from the 5′ end of R1
-CpG: 59.8% (55 of 92)
+CHH: 0.1% (1 of 1,193)</title></rect><rect class="hit" x="257.1" y="16" width="4.1" height="170"><title>Base 52 from the 5′ end of R1
+CpG: 60.0% (54 of 90)
 CHG: 0.0% (0 of 418)
-CHH: 0.5% (6 of 1,261)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 53 from the 5′ end of R1
+CHH: 0.5% (6 of 1,258)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 53 from the 5′ end of R1
 CpG: 71.9% (69 of 96)
 CHG: 1.5% (5 of 343)
-CHH: 0.6% (8 of 1,242)</title></rect><rect class="hit" x="265.4" y="16" width="4.1" height="170"><title>Base 54 from the 5′ end of R1
+CHH: 0.6% (8 of 1,240)</title></rect><rect class="hit" x="265.4" y="16" width="4.1" height="170"><title>Base 54 from the 5′ end of R1
 CpG: 61.1% (44 of 72)
 CHG: 0.8% (3 of 358)
-CHH: 0.8% (10 of 1,236)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 55 from the 5′ end of R1
+CHH: 0.8% (10 of 1,234)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 55 from the 5′ end of R1
 CpG: 57.3% (51 of 89)
 CHG: 0.5% (2 of 389)
-CHH: 1.0% (12 of 1,170)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 56 from the 5′ end of R1
+CHH: 1.0% (12 of 1,169)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 56 from the 5′ end of R1
 CpG: 76.7% (56 of 73)
 CHG: 0.3% (1 of 335)
-CHH: 0.2% (2 of 1,255)</title></rect><rect class="hit" x="277.8" y="16" width="4.1" height="170"><title>Base 57 from the 5′ end of R1
+CHH: 0.2% (2 of 1,252)</title></rect><rect class="hit" x="277.8" y="16" width="4.1" height="170"><title>Base 57 from the 5′ end of R1
 CpG: 58.7% (37 of 63)
-CHG: 0.6% (2 of 345)
-CHH: 0.3% (4 of 1,182)</title></rect><rect class="hit" x="282.0" y="16" width="4.1" height="170"><title>Base 58 from the 5′ end of R1
+CHG: 0.6% (2 of 344)
+CHH: 0.3% (4 of 1,181)</title></rect><rect class="hit" x="282.0" y="16" width="4.1" height="170"><title>Base 58 from the 5′ end of R1
 CpG: 64.4% (47 of 73)
 CHG: 0.3% (1 of 392)
-CHH: 0.7% (8 of 1,173)</title></rect><rect class="hit" x="286.1" y="16" width="4.1" height="170"><title>Base 59 from the 5′ end of R1
+CHH: 0.7% (8 of 1,171)</title></rect><rect class="hit" x="286.1" y="16" width="4.1" height="170"><title>Base 59 from the 5′ end of R1
 CpG: 64.0% (48 of 75)
-CHG: 1.1% (4 of 348)
-CHH: 0.5% (6 of 1,153)</title></rect><rect class="hit" x="290.3" y="16" width="4.1" height="170"><title>Base 60 from the 5′ end of R1
+CHG: 1.2% (4 of 347)
+CHH: 0.5% (6 of 1,152)</title></rect><rect class="hit" x="290.3" y="16" width="4.1" height="170"><title>Base 60 from the 5′ end of R1
 CpG: 71.4% (45 of 63)
 CHG: 0.6% (2 of 356)
-CHH: 0.8% (9 of 1,174)</title></rect><rect class="hit" x="294.4" y="16" width="4.1" height="170"><title>Base 61 from the 5′ end of R1
+CHH: 0.8% (9 of 1,170)</title></rect><rect class="hit" x="294.4" y="16" width="4.1" height="170"><title>Base 61 from the 5′ end of R1
 CpG: 66.7% (38 of 57)
-CHG: 0.0% (0 of 383)
-CHH: 0.9% (10 of 1,139)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 62 from the 5′ end of R1
+CHG: 0.0% (0 of 381)
+CHH: 0.9% (10 of 1,138)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 62 from the 5′ end of R1
 CpG: 75.0% (57 of 76)
 CHG: 0.3% (1 of 379)
-CHH: 0.3% (4 of 1,167)</title></rect><rect class="hit" x="302.7" y="16" width="4.1" height="170"><title>Base 63 from the 5′ end of R1
+CHH: 0.3% (4 of 1,164)</title></rect><rect class="hit" x="302.7" y="16" width="4.1" height="170"><title>Base 63 from the 5′ end of R1
 CpG: 64.0% (48 of 75)
 CHG: 0.5% (2 of 369)
-CHH: 0.6% (7 of 1,128)</title></rect><rect class="hit" x="306.8" y="16" width="4.1" height="170"><title>Base 64 from the 5′ end of R1
+CHH: 0.6% (7 of 1,127)</title></rect><rect class="hit" x="306.8" y="16" width="4.1" height="170"><title>Base 64 from the 5′ end of R1
 CpG: 68.9% (51 of 74)
-CHG: 0.0% (0 of 358)
-CHH: 0.9% (10 of 1,131)</title></rect><rect class="hit" x="311.0" y="16" width="4.1" height="170"><title>Base 65 from the 5′ end of R1
-CpG: 65.3% (47 of 72)
+CHG: 0.0% (0 of 357)
+CHH: 0.9% (10 of 1,129)</title></rect><rect class="hit" x="311.0" y="16" width="4.1" height="170"><title>Base 65 from the 5′ end of R1
+CpG: 64.8% (46 of 71)
 CHG: 0.0% (0 of 347)
-CHH: 0.5% (6 of 1,144)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 66 from the 5′ end of R1
+CHH: 0.5% (6 of 1,142)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 66 from the 5′ end of R1
 CpG: 66.7% (40 of 60)
-CHG: 0.6% (2 of 331)
-CHH: 0.6% (7 of 1,108)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 67 from the 5′ end of R1
+CHG: 0.6% (2 of 330)
+CHH: 0.5% (6 of 1,106)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 67 from the 5′ end of R1
 CpG: 72.0% (54 of 75)
 CHG: 0.3% (1 of 373)
-CHH: 0.8% (9 of 1,110)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 68 from the 5′ end of R1
+CHH: 0.8% (9 of 1,109)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 68 from the 5′ end of R1
 CpG: 70.1% (54 of 77)
 CHG: 1.5% (5 of 336)
-CHH: 0.8% (8 of 1,066)</title></rect><rect class="hit" x="327.5" y="16" width="4.1" height="170"><title>Base 69 from the 5′ end of R1
+CHH: 0.8% (8 of 1,063)</title></rect><rect class="hit" x="327.5" y="16" width="4.1" height="170"><title>Base 69 from the 5′ end of R1
 CpG: 78.3% (54 of 69)
 CHG: 0.3% (1 of 320)
-CHH: 0.4% (4 of 1,077)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 70 from the 5′ end of R1
+CHH: 0.4% (4 of 1,074)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 70 from the 5′ end of R1
 CpG: 70.4% (38 of 54)
-CHG: 0.5% (2 of 370)
-CHH: 0.1% (1 of 1,063)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 71 from the 5′ end of R1
+CHG: 0.5% (2 of 369)
+CHH: 0.1% (1 of 1,061)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 71 from the 5′ end of R1
 CpG: 80.6% (54 of 67)
 CHG: 0.6% (2 of 341)
 CHH: 0.6% (6 of 1,046)</title></rect><rect class="hit" x="339.9" y="16" width="4.1" height="170"><title>Base 72 from the 5′ end of R1
 CpG: 78.1% (57 of 73)
-CHG: 0.0% (0 of 353)
-CHH: 0.5% (5 of 962)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 73 from the 5′ end of R1
+CHG: 0.0% (0 of 351)
+CHH: 0.5% (5 of 961)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 73 from the 5′ end of R1
 CpG: 72.7% (40 of 55)
 CHG: 0.3% (1 of 342)
 CHH: 0.4% (4 of 1,017)</title></rect><rect class="hit" x="348.2" y="16" width="4.1" height="170"><title>Base 74 from the 5′ end of R1
 CpG: 72.2% (39 of 54)
 CHG: 0.3% (1 of 314)
-CHH: 0.6% (6 of 1,068)</title></rect><rect class="hit" x="352.4" y="16" width="4.1" height="170"><title>Base 75 from the 5′ end of R1
+CHH: 0.6% (6 of 1,066)</title></rect><rect class="hit" x="352.4" y="16" width="4.1" height="170"><title>Base 75 from the 5′ end of R1
 CpG: 75.5% (37 of 49)
 CHG: 0.6% (2 of 340)
-CHH: 0.9% (9 of 1,013)</title></rect><rect class="hit" x="356.5" y="16" width="4.1" height="170"><title>Base 76 from the 5′ end of R1
+CHH: 0.9% (9 of 1,010)</title></rect><rect class="hit" x="356.5" y="16" width="4.1" height="170"><title>Base 76 from the 5′ end of R1
 CpG: 64.1% (50 of 78)
 CHG: 0.3% (1 of 340)
-CHH: 0.6% (6 of 934)</title></rect><rect class="hit" x="360.6" y="16" width="4.1" height="170"><title>Base 77 from the 5′ end of R1
+CHH: 0.6% (6 of 933)</title></rect><rect class="hit" x="360.6" y="16" width="4.1" height="170"><title>Base 77 from the 5′ end of R1
 CpG: 70.3% (45 of 64)
-CHG: 1.0% (3 of 310)
+CHG: 1.0% (3 of 309)
 CHH: 0.5% (5 of 1,035)</title></rect><rect class="hit" x="364.8" y="16" width="4.1" height="170"><title>Base 78 from the 5′ end of R1
 CpG: 71.4% (55 of 77)
 CHG: 1.0% (3 of 312)
-CHH: 0.6% (6 of 975)</title></rect><rect class="hit" x="368.9" y="16" width="4.1" height="170"><title>Base 79 from the 5′ end of R1
+CHH: 0.6% (6 of 974)</title></rect><rect class="hit" x="368.9" y="16" width="4.1" height="170"><title>Base 79 from the 5′ end of R1
 CpG: 57.7% (45 of 78)
 CHG: 0.3% (1 of 293)
-CHH: 0.6% (6 of 973)</title></rect><rect class="hit" x="373.1" y="16" width="4.1" height="170"><title>Base 80 from the 5′ end of R1
+CHH: 0.6% (6 of 971)</title></rect><rect class="hit" x="373.1" y="16" width="4.1" height="170"><title>Base 80 from the 5′ end of R1
 CpG: 59.0% (49 of 83)
 CHG: 0.0% (0 of 348)
-CHH: 0.3% (3 of 967)</title></rect><rect class="hit" x="377.2" y="16" width="4.1" height="170"><title>Base 81 from the 5′ end of R1
+CHH: 0.3% (3 of 963)</title></rect><rect class="hit" x="377.2" y="16" width="4.1" height="170"><title>Base 81 from the 5′ end of R1
 CpG: 75.7% (28 of 37)
-CHG: 0.7% (2 of 294)
-CHH: 0.9% (8 of 938)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 82 from the 5′ end of R1
+CHG: 0.7% (2 of 293)
+CHH: 0.9% (8 of 937)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 82 from the 5′ end of R1
 CpG: 61.1% (33 of 54)
-CHG: 0.4% (1 of 269)
-CHH: 0.3% (3 of 1,015)</title></rect><rect class="hit" x="385.5" y="16" width="4.1" height="170"><title>Base 83 from the 5′ end of R1
+CHG: 0.4% (1 of 268)
+CHH: 0.3% (3 of 1,013)</title></rect><rect class="hit" x="385.5" y="16" width="4.1" height="170"><title>Base 83 from the 5′ end of R1
 CpG: 72.0% (36 of 50)
 CHG: 0.4% (1 of 269)
-CHH: 0.5% (5 of 989)</title></rect><rect class="hit" x="389.6" y="16" width="4.1" height="170"><title>Base 84 from the 5′ end of R1
+CHH: 0.5% (5 of 987)</title></rect><rect class="hit" x="389.6" y="16" width="4.1" height="170"><title>Base 84 from the 5′ end of R1
 CpG: 64.6% (42 of 65)
 CHG: 0.0% (0 of 309)
-CHH: 1.6% (15 of 959)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 85 from the 5′ end of R1
+CHH: 1.6% (15 of 957)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 85 from the 5′ end of R1
 CpG: 72.9% (35 of 48)
-CHG: 0.9% (3 of 321)
-CHH: 1.0% (10 of 954)</title></rect><rect class="hit" x="397.9" y="16" width="4.1" height="170"><title>Base 86 from the 5′ end of R1
+CHG: 0.9% (3 of 320)
+CHH: 1.0% (10 of 953)</title></rect><rect class="hit" x="397.9" y="16" width="4.1" height="170"><title>Base 86 from the 5′ end of R1
 CpG: 70.7% (41 of 58)
 CHG: 0.3% (1 of 296)
-CHH: 0.4% (4 of 968)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 87 from the 5′ end of R1
+CHH: 0.4% (4 of 966)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 87 from the 5′ end of R1
 CpG: 71.1% (32 of 45)
-CHG: 0.6% (2 of 308)
-CHH: 0.2% (2 of 941)</title></rect><rect class="hit" x="406.2" y="16" width="4.1" height="170"><title>Base 88 from the 5′ end of R1
+CHG: 0.7% (2 of 306)
+CHH: 0.2% (2 of 939)</title></rect><rect class="hit" x="406.2" y="16" width="4.1" height="170"><title>Base 88 from the 5′ end of R1
 CpG: 70.9% (39 of 55)
 CHG: 1.2% (4 of 320)
 CHH: 0.3% (3 of 952)</title></rect><rect class="hit" x="410.3" y="16" width="4.1" height="170"><title>Base 89 from the 5′ end of R1
 CpG: 61.7% (37 of 60)
 CHG: 0.3% (1 of 295)
-CHH: 0.7% (6 of 917)</title></rect><rect class="hit" x="414.5" y="16" width="4.1" height="170"><title>Base 90 from the 5′ end of R1
+CHH: 0.7% (6 of 916)</title></rect><rect class="hit" x="414.5" y="16" width="4.1" height="170"><title>Base 90 from the 5′ end of R1
 CpG: 70.2% (40 of 57)
 CHG: 0.4% (1 of 265)
-CHH: 0.7% (6 of 912)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 91 from the 5′ end of R1
+CHH: 0.7% (6 of 909)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 91 from the 5′ end of R1
 CpG: 75.0% (33 of 44)
-CHG: 2.4% (7 of 287)
-CHH: 0.3% (3 of 949)</title></rect><rect class="hit" x="422.7" y="16" width="4.1" height="170"><title>Base 92 from the 5′ end of R1
+CHG: 2.5% (7 of 285)
+CHH: 0.3% (3 of 947)</title></rect><rect class="hit" x="422.7" y="16" width="4.1" height="170"><title>Base 92 from the 5′ end of R1
 CpG: 55.6% (30 of 54)
 CHG: 0.0% (0 of 267)
-CHH: 0.3% (3 of 956)</title></rect><rect class="hit" x="426.9" y="16" width="4.1" height="170"><title>Base 93 from the 5′ end of R1
+CHH: 0.3% (3 of 955)</title></rect><rect class="hit" x="426.9" y="16" width="4.1" height="170"><title>Base 93 from the 5′ end of R1
 CpG: 72.5% (50 of 69)
 CHG: 0.0% (0 of 270)
-CHH: 0.2% (2 of 911)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 94 from the 5′ end of R1
+CHH: 0.2% (2 of 910)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 94 from the 5′ end of R1
 CpG: 71.9% (41 of 57)
 CHG: 0.0% (0 of 289)
-CHH: 0.9% (8 of 896)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 95 from the 5′ end of R1
+CHH: 0.9% (8 of 892)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 95 from the 5′ end of R1
 CpG: 50.8% (30 of 59)
 CHG: 0.0% (0 of 276)
-CHH: 0.7% (6 of 917)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 96 from the 5′ end of R1
+CHH: 0.7% (6 of 916)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 96 from the 5′ end of R1
 CpG: 65.0% (39 of 60)
-CHG: 0.7% (2 of 270)
+CHG: 0.7% (2 of 268)
 CHH: 0.8% (7 of 855)</title></rect><rect class="hit" x="443.4" y="16" width="4.1" height="170"><title>Base 97 from the 5′ end of R1
 CpG: 77.6% (45 of 58)
 CHG: 0.0% (0 of 257)
 CHH: 0.0% (0 of 849)</title></rect><rect class="hit" x="447.6" y="16" width="4.1" height="170"><title>Base 98 from the 5′ end of R1
 CpG: 70.4% (38 of 54)
 CHG: 0.0% (0 of 250)
-CHH: 1.3% (11 of 862)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 99 from the 5′ end of R1
+CHH: 1.3% (11 of 859)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 99 from the 5′ end of R1
 CpG: 68.3% (28 of 41)
 CHG: 0.0% (0 of 269)
-CHH: 0.7% (6 of 890)</title></rect><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 100 from the 5′ end of R1
+CHH: 0.7% (6 of 887)</title></rect><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 100 from the 5′ end of R1
 CpG: 73.2% (30 of 41)
-CHG: 0.4% (1 of 265)
-CHH: 0.5% (4 of 825)</title></rect></svg></section><section class="card"><h3>R1, actual 3′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the actual 3′ end of R1"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the actual 3′ end (bp)</text><text x="457.9" y="201" text-anchor="middle">1</text><text x="379.3" y="201" text-anchor="middle">20</text><text x="296.5" y="201" text-anchor="middle">40</text><text x="213.7" y="201" text-anchor="middle">60</text><text x="130.9" y="201" text-anchor="middle">80</text><text x="48.1" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M457.9 185.2L453.8 185.6L449.6 185.6L445.5 184.5L441.4 185.2L437.2 186.0L433.1 184.7L428.9 185.3L424.8 185.6L420.7 185.2L416.5 184.4L412.4 185.6L408.2 184.4L404.1 185.6L400.0 185.2L395.8 184.8L391.7 185.2L387.6 184.5L383.4 185.6L379.3 186.0L375.1 185.2L371.0 184.7L366.9 184.8L362.7 185.3L358.6 185.6L354.4 184.8L350.3 185.2L346.1 184.8L342.0 186.0L337.9 185.6L333.7 185.2L329.6 184.8L325.5 184.8L321.3 184.8L317.2 184.9L313.0 185.3L308.9 185.1L304.8 184.3L300.6 186.0L296.5 184.3L292.3 186.0L288.2 185.6L284.1 186.0L279.9 185.2L275.8 185.2L271.6 186.0L267.5 184.1L263.4 184.5L259.2 184.7L255.1 184.3L250.9 185.2L246.8 184.7L242.7 184.3L238.5 185.1L234.4 184.7L230.2 186.0L226.1 186.0L222.0 185.0L217.8 184.4L213.7 186.0L209.5 185.5L205.4 185.5L201.2 184.9L197.1 184.1L193.0 184.9L188.8 186.0L184.7 186.0L180.6 185.4L176.4 186.0L172.3 185.3L168.1 184.0L164.0 186.0L159.9 186.0L155.7 183.8L151.6 184.5L147.4 186.0L143.3 185.1L139.2 185.1L135.0 186.0L130.9 186.0L126.7 186.0L122.6 184.7L118.5 186.0L114.3 186.0L110.2 182.1L106.0 184.7L101.9 186.0"/><path class="ln" stroke="var(--orange)" d="M457.9 186.0L453.8 186.0L449.6 186.0L445.5 183.1L441.4 186.0L437.2 183.8L433.1 186.0L428.9 186.0L424.8 186.0L420.7 184.9L416.5 183.7L412.4 186.0L408.2 184.6L404.1 186.0L400.0 183.0L395.8 186.0L391.7 184.9L387.6 186.0L383.4 184.8L379.3 184.7L375.1 186.0L371.0 179.4L366.9 184.9L362.7 184.4L358.6 186.0L354.4 186.0L350.3 186.0L346.1 184.6L342.0 184.3L337.9 184.7L333.7 183.6L329.6 186.0L325.5 184.7L321.3 183.8L317.2 184.7L313.0 184.6L308.9 184.8L304.8 186.0L300.6 186.0L296.5 186.0L292.3 186.0L288.2 184.5L284.1 186.0L279.9 182.9L275.8 186.0L271.6 184.7L267.5 184.8L263.4 186.0L259.2 186.0L255.1 186.0L250.9 186.0L246.8 186.0L242.7 186.0L238.5 186.0L234.4 184.5L230.2 184.8L226.1 186.0L222.0 186.0L217.8 186.0L213.7 186.0L209.5 184.0L205.4 184.4L201.2 186.0L197.1 182.6L193.0 186.0L188.8 186.0L184.7 184.0L180.6 183.9L176.4 186.0L172.3 186.0L168.1 186.0L164.0 186.0L159.9 186.0L155.7 186.0L151.6 186.0L147.4 186.0L143.3 186.0L139.2 186.0L135.0 186.0L130.9 186.0M122.6 182.5L118.5 186.0L114.3 186.0M101.9 186.0"/><path class="ln" stroke="var(--blue)" d="M457.9 186.0L453.8 156.4L449.6 164.8L445.5 136.0L441.4 120.6L437.2 96.5L433.1 97.0L428.9 94.5L424.8 82.5L420.7 79.0L416.5 58.5L412.4 68.3L408.2 51.2L404.1 48.4L400.0 66.5L395.8 31.5L391.7 93.7L387.6 32.5L383.4 86.3L379.3 51.2L375.1 61.8L371.0 70.6L366.9 55.7L362.7 60.3L358.6 60.1L354.4 23.1L350.3 85.3L346.1 59.7L342.0 101.0L337.9 89.5L333.7 50.0L329.6 76.0L325.5 101.0L321.3 59.9L317.2 103.6L313.0 92.5L308.9 64.6L304.8 54.4L300.6 93.7L296.5 51.4L292.3 54.9L288.2 53.8L284.1 78.6L279.9 79.0L275.8 54.6L271.6 75.5L267.5 70.1L263.4 64.6L259.2 65.4L255.1 52.4L250.9 60.3L246.8 42.2L242.7 58.5L238.5 90.8L234.4 51.4L230.2 64.6L226.1 62.4L222.0 75.1L217.8 88.9L213.7 65.6L209.5 72.7L205.4 63.2L201.2 79.8L197.1 34.2L193.0 93.3L188.8 84.0L184.7 46.0L180.6 79.8M172.3 95.3L168.1 46.0L164.0 46.9L159.9 72.7L155.7 68.3L151.6 86.8L147.4 58.5L143.3 42.2L139.2 42.2M130.9 60.7M122.6 107.5"/><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 1 from the actual 3′ end of R1
-CpG: 0.0% (0 of 37)
+CHG: 0.4% (1 of 263)
+CHH: 0.5% (4 of 825)</title></rect></svg></section><section class="card"><h3>R1, actual 3′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the actual 3′ end of R1"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the actual 3′ end (bp)</text><text x="457.9" y="201" text-anchor="middle">1</text><text x="379.3" y="201" text-anchor="middle">20</text><text x="296.5" y="201" text-anchor="middle">40</text><text x="213.7" y="201" text-anchor="middle">60</text><text x="130.9" y="201" text-anchor="middle">80</text><text x="48.1" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M457.9 185.2L453.8 185.6L449.6 185.6L445.5 184.5L441.4 185.2L437.2 186.0L433.1 184.7L428.9 185.3L424.8 185.6L420.7 185.2L416.5 184.4L412.4 185.6L408.2 184.4L404.1 185.6L400.0 185.2L395.8 184.8L391.7 185.2L387.6 184.5L383.4 185.6L379.3 186.0L375.1 185.2L371.0 184.7L366.9 184.8L362.7 185.3L358.6 185.6L354.4 184.8L350.3 185.2L346.1 184.8L342.0 186.0L337.9 185.6L333.7 185.2L329.6 184.7L325.5 184.8L321.3 184.8L317.2 184.9L313.0 185.3L308.9 185.1L304.8 184.3L300.6 186.0L296.5 184.3L292.3 186.0L288.2 185.6L284.1 186.0L279.9 185.2L275.8 185.2L271.6 186.0L267.5 184.1L263.4 184.5L259.2 184.7L255.1 184.3L250.9 185.2L246.8 184.7L242.7 184.3L238.5 185.1L234.4 184.7L230.2 186.0L226.1 186.0L222.0 185.0L217.8 184.4L213.7 186.0L209.5 185.5L205.4 185.5L201.2 184.9L197.1 184.1L193.0 184.9L188.8 186.0L184.7 186.0L180.6 185.4L176.4 186.0L172.3 185.3L168.1 184.0L164.0 186.0L159.9 186.0L155.7 183.8L151.6 184.5L147.4 186.0L143.3 185.1L139.2 185.1L135.0 186.0L130.9 186.0L126.7 186.0L122.6 184.7L118.5 186.0L114.3 186.0L110.2 182.1L106.0 184.7L101.9 186.0"/><path class="ln" stroke="var(--orange)" d="M457.9 186.0L453.8 186.0L449.6 186.0L445.5 183.0L441.4 186.0L437.2 183.8L433.1 186.0L428.9 186.0L424.8 186.0L420.7 184.8L416.5 183.7L412.4 186.0L408.2 184.6L404.1 186.0L400.0 183.0L395.8 186.0L391.7 184.9L387.6 186.0L383.4 184.8L379.3 184.7L375.1 186.0L371.0 179.4L366.9 184.9L362.7 184.4L358.6 186.0L354.4 186.0L350.3 186.0L346.1 184.6L342.0 184.3L337.9 184.7L333.7 183.6L329.6 186.0L325.5 184.7L321.3 183.8L317.2 184.7L313.0 184.5L308.9 184.8L304.8 186.0L300.6 186.0L296.5 186.0L292.3 186.0L288.2 184.5L284.1 186.0L279.9 182.9L275.8 186.0L271.6 184.7L267.5 184.8L263.4 186.0L259.2 186.0L255.1 186.0L250.9 186.0L246.8 186.0L242.7 186.0L238.5 186.0L234.4 184.5L230.2 184.8L226.1 186.0L222.0 186.0L217.8 186.0L213.7 186.0L209.5 184.0L205.4 184.4L201.2 186.0L197.1 182.6L193.0 186.0L188.8 186.0L184.7 184.0L180.6 183.9L176.4 186.0L172.3 186.0L168.1 186.0L164.0 186.0L159.9 186.0L155.7 186.0L151.6 186.0L147.4 186.0L143.3 186.0L139.2 186.0L135.0 186.0L130.9 186.0M122.6 182.5L118.5 186.0L114.3 186.0M101.9 186.0"/><path class="ln" stroke="var(--blue)" d="M457.9 186.0L453.8 156.4L449.6 164.8L445.5 136.0L441.4 120.6L437.2 96.5L433.1 97.0L428.9 94.5L424.8 82.5L420.7 79.0L416.5 58.5L412.4 68.3L408.2 52.4L404.1 48.4L400.0 66.5L395.8 31.5L391.7 93.7L387.6 32.5L383.4 86.3L379.3 51.2L375.1 61.8L371.0 70.6L366.9 55.7L362.7 60.3L358.6 60.1L354.4 23.1L350.3 85.3L346.1 59.7L342.0 101.0L337.9 89.5L333.7 50.0L329.6 76.0L325.5 101.0L321.3 59.9L317.2 103.6L313.0 92.5L308.9 64.6L304.8 54.4L300.6 93.7L296.5 51.4L292.3 54.9L288.2 53.8L284.1 78.6L279.9 79.0L275.8 54.6L271.6 75.5L267.5 70.1L263.4 64.6L259.2 65.4L255.1 52.4L250.9 60.3L246.8 42.2L242.7 58.5L238.5 90.8L234.4 51.4L230.2 64.6L226.1 62.4L222.0 75.1L217.8 88.9L213.7 65.6L209.5 72.7L205.4 63.2L201.2 79.8L197.1 34.2L193.0 93.3L188.8 84.0L184.7 46.0L180.6 79.8M172.3 95.3L168.1 46.0L164.0 46.9L159.9 72.7L155.7 68.3L151.6 86.8L147.4 58.5L143.3 42.2L139.2 42.2M130.9 60.7M122.6 107.5"/><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 1 from the actual 3′ end of R1
+CpG: 0.0% (0 of 36)
 CHG: 0.0% (0 of 130)
-CHH: 0.5% (2 of 422)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 2 from the actual 3′ end of R1
+CHH: 0.5% (2 of 421)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 2 from the actual 3′ end of R1
 CpG: 17.4% (4 of 23)
 CHG: 0.0% (0 of 143)
 CHH: 0.2% (1 of 413)</title></rect><rect class="hit" x="447.6" y="16" width="4.1" height="170"><title>Base 3 from the actual 3′ end of R1
@@ -359,17 +359,17 @@ CpG: 12.5% (5 of 40)
 CHG: 0.0% (0 of 148)
 CHH: 0.3% (1 of 381)</title></rect><rect class="hit" x="443.4" y="16" width="4.1" height="170"><title>Base 4 from the actual 3′ end of R1
 CpG: 29.4% (5 of 17)
-CHG: 1.7% (2 of 116)
+CHG: 1.7% (2 of 115)
 CHH: 0.9% (4 of 443)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 5 from the actual 3′ end of R1
 CpG: 38.5% (10 of 26)
 CHG: 0.0% (0 of 123)
 CHH: 0.5% (2 of 431)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 6 from the actual 3′ end of R1
 CpG: 52.6% (10 of 19)
-CHG: 1.3% (2 of 155)
-CHH: 0.0% (0 of 413)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 7 from the actual 3′ end of R1
+CHG: 1.3% (2 of 154)
+CHH: 0.0% (0 of 412)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 7 from the actual 3′ end of R1
 CpG: 52.4% (11 of 21)
 CHG: 0.0% (0 of 131)
-CHH: 0.7% (3 of 404)</title></rect><rect class="hit" x="426.9" y="16" width="4.1" height="170"><title>Base 8 from the actual 3′ end of R1
+CHH: 0.7% (3 of 403)</title></rect><rect class="hit" x="426.9" y="16" width="4.1" height="170"><title>Base 8 from the actual 3′ end of R1
 CpG: 53.8% (14 of 26)
 CHG: 0.0% (0 of 116)
 CHH: 0.4% (2 of 464)</title></rect><rect class="hit" x="422.7" y="16" width="4.1" height="170"><title>Base 9 from the actual 3′ end of R1
@@ -377,32 +377,32 @@ CpG: 60.9% (14 of 23)
 CHG: 0.0% (0 of 131)
 CHH: 0.2% (1 of 438)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 10 from the actual 3′ end of R1
 CpG: 63.0% (17 of 27)
-CHG: 0.7% (1 of 148)
+CHG: 0.7% (1 of 147)
 CHH: 0.5% (2 of 442)</title></rect><rect class="hit" x="414.5" y="16" width="4.1" height="170"><title>Base 11 from the actual 3′ end of R1
 CpG: 75.0% (12 of 16)
 CHG: 1.3% (2 of 150)
-CHH: 1.0% (4 of 414)</title></rect><rect class="hit" x="410.3" y="16" width="4.1" height="170"><title>Base 12 from the actual 3′ end of R1
+CHH: 1.0% (4 of 413)</title></rect><rect class="hit" x="410.3" y="16" width="4.1" height="170"><title>Base 12 from the actual 3′ end of R1
 CpG: 69.2% (18 of 26)
 CHG: 0.0% (0 of 146)
 CHH: 0.3% (1 of 396)</title></rect><rect class="hit" x="406.2" y="16" width="4.1" height="170"><title>Base 13 from the actual 3′ end of R1
-CpG: 79.3% (23 of 29)
+CpG: 78.6% (22 of 28)
 CHG: 0.8% (1 of 123)
-CHH: 1.0% (4 of 421)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 14 from the actual 3′ end of R1
+CHH: 1.0% (4 of 420)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 14 from the actual 3′ end of R1
 CpG: 81.0% (34 of 42)
 CHG: 0.0% (0 of 138)
 CHH: 0.2% (1 of 408)</title></rect><rect class="hit" x="397.9" y="16" width="4.1" height="170"><title>Base 15 from the actual 3′ end of R1
 CpG: 70.3% (26 of 37)
 CHG: 1.7% (2 of 115)
-CHH: 0.5% (2 of 418)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 16 from the actual 3′ end of R1
+CHH: 0.5% (2 of 417)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 16 from the actual 3′ end of R1
 CpG: 90.9% (30 of 33)
 CHG: 0.0% (0 of 126)
 CHH: 0.7% (3 of 413)</title></rect><rect class="hit" x="389.6" y="16" width="4.1" height="170"><title>Base 17 from the actual 3′ end of R1
 CpG: 54.3% (19 of 35)
 CHG: 0.6% (1 of 155)
-CHH: 0.5% (2 of 402)</title></rect><rect class="hit" x="385.5" y="16" width="4.1" height="170"><title>Base 18 from the actual 3′ end of R1
+CHH: 0.5% (2 of 401)</title></rect><rect class="hit" x="385.5" y="16" width="4.1" height="170"><title>Base 18 from the actual 3′ end of R1
 CpG: 90.3% (28 of 31)
 CHG: 0.0% (0 of 129)
-CHH: 0.9% (4 of 440)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 19 from the actual 3′ end of R1
+CHH: 0.9% (4 of 439)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 19 from the actual 3′ end of R1
 CpG: 58.6% (17 of 29)
 CHG: 0.7% (1 of 144)
 CHH: 0.2% (1 of 448)</title></rect><rect class="hit" x="377.2" y="16" width="4.1" height="170"><title>Base 20 from the actual 3′ end of R1
@@ -414,12 +414,12 @@ CHG: 0.0% (0 of 151)
 CHH: 0.5% (2 of 431)</title></rect><rect class="hit" x="368.9" y="16" width="4.1" height="170"><title>Base 22 from the actual 3′ end of R1
 CpG: 67.9% (19 of 28)
 CHG: 3.9% (5 of 129)
-CHH: 0.7% (3 of 406)</title></rect><rect class="hit" x="364.8" y="16" width="4.1" height="170"><title>Base 23 from the actual 3′ end of R1
+CHH: 0.7% (3 of 405)</title></rect><rect class="hit" x="364.8" y="16" width="4.1" height="170"><title>Base 23 from the actual 3′ end of R1
 CpG: 76.7% (23 of 30)
 CHG: 0.7% (1 of 150)
 CHH: 0.7% (3 of 438)</title></rect><rect class="hit" x="360.6" y="16" width="4.1" height="170"><title>Base 24 from the actual 3′ end of R1
 CpG: 73.9% (17 of 23)
-CHG: 0.9% (1 of 108)
+CHG: 0.9% (1 of 107)
 CHH: 0.4% (2 of 463)</title></rect><rect class="hit" x="356.5" y="16" width="4.1" height="170"><title>Base 25 from the actual 3′ end of R1
 CpG: 74.1% (20 of 27)
 CHG: 0.0% (0 of 127)
@@ -429,40 +429,40 @@ CHG: 0.0% (0 of 129)
 CHH: 0.7% (3 of 409)</title></rect><rect class="hit" x="348.2" y="16" width="4.1" height="170"><title>Base 27 from the actual 3′ end of R1
 CpG: 59.3% (16 of 27)
 CHG: 0.0% (0 of 139)
-CHH: 0.5% (2 of 409)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 28 from the actual 3′ end of R1
+CHH: 0.5% (2 of 408)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 28 from the actual 3′ end of R1
 CpG: 74.3% (26 of 35)
 CHG: 0.8% (1 of 121)
 CHH: 0.7% (3 of 433)</title></rect><rect class="hit" x="339.9" y="16" width="4.1" height="170"><title>Base 29 from the actual 3′ end of R1
 CpG: 50.0% (13 of 26)
-CHG: 1.0% (1 of 102)
-CHH: 0.0% (0 of 394)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 30 from the actual 3′ end of R1
+CHG: 1.0% (1 of 101)
+CHH: 0.0% (0 of 393)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 30 from the actual 3′ end of R1
 CpG: 56.8% (21 of 37)
 CHG: 0.8% (1 of 129)
-CHH: 0.2% (1 of 425)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 31 from the actual 3′ end of R1
+CHH: 0.2% (1 of 424)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 31 from the actual 3′ end of R1
 CpG: 80.0% (16 of 20)
 CHG: 1.4% (2 of 142)
 CHH: 0.5% (2 of 414)</title></rect><rect class="hit" x="327.5" y="16" width="4.1" height="170"><title>Base 32 from the actual 3′ end of R1
 CpG: 64.7% (11 of 17)
 CHG: 0.0% (0 of 136)
-CHH: 0.7% (3 of 408)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 33 from the actual 3′ end of R1
+CHH: 0.7% (3 of 406)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 33 from the actual 3′ end of R1
 CpG: 50.0% (18 of 36)
 CHG: 0.7% (1 of 134)
-CHH: 0.7% (3 of 434)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 34 from the actual 3′ end of R1
+CHH: 0.7% (3 of 432)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 34 from the actual 3′ end of R1
 CpG: 74.2% (23 of 31)
 CHG: 1.3% (2 of 152)
-CHH: 0.7% (3 of 413)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 35 from the actual 3′ end of R1
+CHH: 0.7% (3 of 412)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 35 from the actual 3′ end of R1
 CpG: 48.5% (16 of 33)
 CHG: 0.8% (1 of 133)
-CHH: 0.7% (3 of 457)</title></rect><rect class="hit" x="311.0" y="16" width="4.1" height="170"><title>Base 36 from the actual 3′ end of R1
+CHH: 0.7% (3 of 456)</title></rect><rect class="hit" x="311.0" y="16" width="4.1" height="170"><title>Base 36 from the actual 3′ end of R1
 CpG: 55.0% (11 of 20)
-CHG: 0.8% (1 of 118)
+CHG: 0.9% (1 of 117)
 CHH: 0.4% (2 of 464)</title></rect><rect class="hit" x="306.8" y="16" width="4.1" height="170"><title>Base 37 from the actual 3′ end of R1
 CpG: 71.4% (20 of 28)
 CHG: 0.7% (1 of 143)
 CHH: 0.5% (2 of 383)</title></rect><rect class="hit" x="302.7" y="16" width="4.1" height="170"><title>Base 38 from the actual 3′ end of R1
 CpG: 77.4% (24 of 31)
 CHG: 0.0% (0 of 127)
-CHH: 1.0% (4 of 411)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 39 from the actual 3′ end of R1
+CHH: 1.0% (4 of 410)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 39 from the actual 3′ end of R1
 CpG: 54.3% (19 of 35)
 CHG: 0.0% (0 of 132)
 CHH: 0.0% (0 of 411)</title></rect><rect class="hit" x="294.4" y="16" width="4.1" height="170"><title>Base 40 from the actual 3′ end of R1
@@ -474,7 +474,7 @@ CHG: 0.0% (0 of 140)
 CHH: 0.0% (0 of 409)</title></rect><rect class="hit" x="286.1" y="16" width="4.1" height="170"><title>Base 42 from the actual 3′ end of R1
 CpG: 77.8% (14 of 18)
 CHG: 0.9% (1 of 115)
-CHH: 0.2% (1 of 413)</title></rect><rect class="hit" x="282.0" y="16" width="4.1" height="170"><title>Base 43 from the actual 3′ end of R1
+CHH: 0.2% (1 of 412)</title></rect><rect class="hit" x="282.0" y="16" width="4.1" height="170"><title>Base 43 from the actual 3′ end of R1
 CpG: 63.2% (12 of 19)
 CHG: 0.0% (0 of 130)
 CHH: 0.0% (0 of 413)</title></rect><rect class="hit" x="277.8" y="16" width="4.1" height="170"><title>Base 44 from the actual 3′ end of R1
@@ -482,20 +482,20 @@ CpG: 63.0% (17 of 27)
 CHG: 1.8% (2 of 111)
 CHH: 0.5% (2 of 424)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 45 from the actual 3′ end of R1
 CpG: 77.3% (17 of 22)
-CHG: 0.0% (0 of 152)
-CHH: 0.4% (2 of 450)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 46 from the actual 3′ end of R1
+CHG: 0.0% (0 of 151)
+CHH: 0.4% (2 of 449)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 46 from the actual 3′ end of R1
 CpG: 65.0% (13 of 20)
 CHG: 0.8% (1 of 130)
 CHH: 0.0% (0 of 401)</title></rect><rect class="hit" x="265.4" y="16" width="4.1" height="170"><title>Base 47 from the actual 3′ end of R1
 CpG: 68.2% (15 of 22)
 CHG: 0.7% (1 of 138)
-CHH: 1.1% (5 of 454)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 48 from the actual 3′ end of R1
+CHH: 1.1% (5 of 453)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 48 from the actual 3′ end of R1
 CpG: 71.4% (20 of 28)
 CHG: 0.0% (0 of 127)
-CHH: 0.9% (4 of 453)</title></rect><rect class="hit" x="257.1" y="16" width="4.1" height="170"><title>Base 49 from the actual 3′ end of R1
+CHH: 0.9% (4 of 452)</title></rect><rect class="hit" x="257.1" y="16" width="4.1" height="170"><title>Base 49 from the actual 3′ end of R1
 CpG: 71.0% (22 of 31)
 CHG: 0.0% (0 of 138)
-CHH: 0.7% (3 of 402)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 50 from the actual 3′ end of R1
+CHH: 0.8% (3 of 400)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 50 from the actual 3′ end of R1
 CpG: 78.6% (22 of 28)
 CHG: 0.0% (0 of 128)
 CHH: 1.0% (5 of 487)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 51 from the actual 3′ end of R1
@@ -647,226 +647,226 @@ CpG: 100.0% (1 of 1)
 CHG: 0.0% (0 of 1)
 CHH: 0.0% (0 of 11)</title></rect><rect class="hit" x="46.0" y="16" width="4.1" height="170"><title>Base 100 from the actual 3′ end of R1
 CHG: 0.0% (0 of 1)
-CHH: 0.0% (0 of 5)</title></rect></svg></section><section class="card"><h3>R2, 5′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the 5′ end of R2"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the 5′ end (bp)</text><text x="48.1" y="201" text-anchor="middle">1</text><text x="126.7" y="201" text-anchor="middle">20</text><text x="209.5" y="201" text-anchor="middle">40</text><text x="292.3" y="201" text-anchor="middle">60</text><text x="375.1" y="201" text-anchor="middle">80</text><text x="457.9" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M48.1 185.9L52.2 185.7L56.4 184.8L60.5 185.0L64.6 185.1L68.8 185.6L72.9 184.4L77.0 184.4L81.2 185.6L85.3 184.2L89.5 185.3L93.6 185.3L97.8 185.3L101.9 185.2L106.0 185.0L110.2 185.0L114.3 185.2L118.4 185.1L122.6 184.9L126.7 184.1L130.9 185.3L135.0 184.9L139.1 185.3L143.3 185.0L147.4 185.3L151.6 184.9L155.7 185.9L159.8 184.7L164.0 185.6L168.1 185.2L172.3 184.0L176.4 184.8L180.5 184.4L184.7 184.9L188.8 185.5L193.0 184.3L197.1 184.3L201.2 184.8L205.4 185.5L209.5 184.4L213.7 185.4L217.8 184.9L221.9 184.9L226.1 184.8L230.2 185.0L234.4 185.0L238.5 184.2L242.6 185.5L246.8 184.6L250.9 184.8L255.1 185.2L259.2 185.2L263.4 185.0L267.5 184.9L271.6 185.3L275.8 185.6L279.9 185.7L284.0 184.4L288.2 185.1L292.3 185.9L296.5 184.9L300.6 185.2L304.8 184.5L308.9 184.2L313.0 184.9L317.2 185.4L321.3 184.5L325.4 185.5L329.6 185.2L333.7 185.4L337.9 184.8L342.0 185.3L346.1 185.4L350.3 185.4L354.4 185.5L358.6 185.8L362.7 185.5L366.8 185.0L371.0 185.5L375.1 185.3L379.3 184.8L383.4 185.1L387.5 184.7L391.7 185.3L395.8 183.1L400.0 184.9L404.1 184.8L408.2 185.8L412.4 184.9L416.5 185.1L420.7 185.8L424.8 184.9L428.9 184.4L433.1 185.5L437.2 185.0L441.4 185.1L445.5 185.6L449.6 185.4L453.8 185.4L457.9 185.0"/><path class="ln" stroke="var(--orange)" d="M48.1 186.0L52.2 186.0L56.4 185.6L60.5 185.1L64.6 186.0L68.8 185.6L72.9 185.6L77.0 186.0L81.2 185.6L85.3 185.2L89.5 185.2L93.6 184.3L97.8 183.0L101.9 184.8L106.0 184.1L110.2 185.5L114.3 185.2L118.4 186.0L122.6 185.6L126.7 185.6L130.9 185.2L135.0 182.0L139.1 186.0L143.3 184.5L147.4 186.0L151.6 185.5L155.7 185.2L159.8 185.5L164.0 185.1L168.1 182.5L172.3 184.3L176.4 186.0L180.5 185.1L184.7 182.9L188.8 185.1L193.0 185.1L197.1 184.7L201.2 186.0L205.4 185.1L209.5 184.7L213.7 186.0L217.8 185.6L221.9 185.2L226.1 184.7L230.2 186.0L234.4 184.7L238.5 185.6L242.6 184.7L246.8 185.6L250.9 186.0L255.1 186.0L259.2 184.3L263.4 184.8L267.5 185.6L271.6 185.0L275.8 185.6L279.9 185.5L284.0 183.2L288.2 185.6L292.3 186.0L296.5 184.6L300.6 185.0L304.8 186.0L308.9 185.1L313.0 185.0L317.2 184.6L321.3 185.0L325.4 184.5L329.6 186.0L333.7 184.0L337.9 185.5L342.0 185.4L346.1 184.4L350.3 185.0L354.4 185.0L358.6 185.5L362.7 185.5L366.8 183.3L371.0 185.4L375.1 183.8L379.3 184.1L383.4 184.9L387.5 186.0L391.7 184.8L395.8 186.0L400.0 185.4L404.1 186.0L408.2 183.6L412.4 185.4L416.5 185.3L420.7 184.8L424.8 185.4L428.9 184.9L433.1 184.7L437.2 185.4L441.4 185.3L445.5 186.0L449.6 184.7L453.8 184.1L457.9 185.3"/><path class="ln" stroke="var(--blue)" d="M48.1 178.4L52.2 152.6L56.4 156.2L60.5 148.4L64.6 127.9L68.8 110.2L72.9 88.9L77.0 91.3L81.2 88.2L85.3 68.5L89.5 74.2L93.6 84.0L97.8 52.8L101.9 52.6L106.0 70.6L110.2 58.0L114.3 77.4L118.4 56.3L122.6 71.4L126.7 67.2L130.9 69.9L135.0 76.3L139.1 73.3L143.3 59.1L147.4 50.4L151.6 61.6L155.7 95.9L159.8 54.9L164.0 88.3L168.1 72.0L172.3 56.0L176.4 88.5L180.5 78.3L184.7 51.6L188.8 64.0L193.0 58.5L197.1 56.3L201.2 63.8L205.4 76.8L209.5 70.0L213.7 62.4L217.8 47.9L221.9 74.3L226.1 69.1L230.2 84.9L234.4 73.4L238.5 75.5L242.6 60.2L246.8 54.9L250.9 61.2L255.1 64.9L259.2 57.8L263.4 70.5L267.5 72.7L271.6 62.1L275.8 71.8L279.9 63.1L284.0 59.1L288.2 75.2L292.3 64.6L296.5 60.8L300.6 76.0L304.8 55.2L308.9 53.8L313.0 52.1L317.2 69.8L321.3 60.5L325.4 74.4L329.6 59.2L333.7 61.0L337.9 84.5L342.0 70.5L346.1 82.6L350.3 66.5L354.4 53.8L358.6 71.7L362.7 64.2L366.8 64.6L371.0 47.7L375.1 87.8L379.3 76.5L383.4 66.2L387.5 73.6L391.7 60.6L395.8 55.0L400.0 67.3L404.1 60.7L408.2 72.7L412.4 73.9L416.5 73.6L420.7 58.5L424.8 76.7L428.9 42.2L433.1 49.4L437.2 59.5L441.4 65.0L445.5 80.4L449.6 77.2L453.8 74.0L457.9 69.1"/><rect class="hit" x="46.0" y="16" width="4.1" height="170"><title>Base 1 from the 5′ end of R2
-CpG: 4.5% (4 of 89)
+CHH: 0.0% (0 of 5)</title></rect></svg></section><section class="card"><h3>R2, 5′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the 5′ end of R2"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the 5′ end (bp)</text><text x="48.1" y="201" text-anchor="middle">1</text><text x="126.7" y="201" text-anchor="middle">20</text><text x="209.5" y="201" text-anchor="middle">40</text><text x="292.3" y="201" text-anchor="middle">60</text><text x="375.1" y="201" text-anchor="middle">80</text><text x="457.9" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M48.1 185.9L52.2 185.7L56.4 184.8L60.5 185.0L64.6 185.1L68.8 185.6L72.9 184.3L77.0 184.4L81.2 185.6L85.3 184.2L89.5 185.3L93.6 185.3L97.8 185.3L101.9 185.2L106.0 185.0L110.2 185.0L114.3 185.2L118.4 185.1L122.6 184.9L126.7 184.1L130.9 185.3L135.0 184.9L139.1 185.3L143.3 185.0L147.4 185.3L151.6 184.9L155.7 185.9L159.8 184.7L164.0 185.6L168.1 185.2L172.3 184.0L176.4 184.8L180.5 184.4L184.7 184.9L188.8 185.5L193.0 184.3L197.1 184.3L201.2 184.8L205.4 185.5L209.5 184.4L213.7 185.4L217.8 184.9L221.9 184.9L226.1 184.8L230.2 185.0L234.4 185.0L238.5 184.2L242.6 185.5L246.8 184.6L250.9 184.8L255.1 185.2L259.2 185.3L263.4 185.0L267.5 184.9L271.6 185.3L275.8 185.6L279.9 185.7L284.0 184.4L288.2 185.1L292.3 185.9L296.5 184.9L300.6 185.2L304.8 184.4L308.9 184.2L313.0 184.9L317.2 185.4L321.3 184.5L325.4 185.5L329.6 185.2L333.7 185.4L337.9 184.8L342.0 185.3L346.1 185.4L350.3 185.4L354.4 185.5L358.6 185.8L362.7 185.5L366.8 185.0L371.0 185.5L375.1 185.3L379.3 184.8L383.4 185.1L387.5 184.7L391.7 185.3L395.8 183.1L400.0 184.9L404.1 184.8L408.2 185.8L412.4 184.9L416.5 185.1L420.7 185.8L424.8 184.9L428.9 184.4L433.1 185.5L437.2 185.0L441.4 185.1L445.5 185.6L449.6 185.4L453.8 185.4L457.9 185.0"/><path class="ln" stroke="var(--orange)" d="M48.1 186.0L52.2 186.0L56.4 185.6L60.5 185.1L64.6 186.0L68.8 185.6L72.9 185.6L77.0 186.0L81.2 185.6L85.3 185.2L89.5 185.2L93.6 184.3L97.8 183.0L101.9 184.8L106.0 184.1L110.2 185.5L114.3 185.2L118.4 186.0L122.6 185.6L126.7 185.6L130.9 185.2L135.0 182.0L139.1 186.0L143.3 184.5L147.4 186.0L151.6 185.5L155.7 185.2L159.8 185.5L164.0 185.1L168.1 182.5L172.3 184.3L176.4 186.0L180.5 185.1L184.7 182.9L188.8 185.1L193.0 185.1L197.1 184.7L201.2 186.0L205.4 185.1L209.5 184.7L213.7 186.0L217.8 185.6L221.9 185.2L226.1 184.7L230.2 186.0L234.4 184.7L238.5 185.6L242.6 184.7L246.8 185.6L250.9 186.0L255.1 186.0L259.2 184.3L263.4 184.8L267.5 185.6L271.6 185.0L275.8 185.6L279.9 185.5L284.0 183.2L288.2 185.6L292.3 186.0L296.5 184.6L300.6 185.0L304.8 186.0L308.9 185.1L313.0 185.0L317.2 184.6L321.3 185.0L325.4 184.5L329.6 186.0L333.7 184.0L337.9 185.5L342.0 185.4L346.1 184.4L350.3 185.0L354.4 185.0L358.6 185.5L362.7 185.5L366.8 183.3L371.0 185.4L375.1 183.7L379.3 184.1L383.4 184.9L387.5 186.0L391.7 184.8L395.8 186.0L400.0 185.4L404.1 186.0L408.2 183.5L412.4 185.4L416.5 185.3L420.7 184.8L424.8 185.4L428.9 184.9L433.1 184.7L437.2 185.4L441.4 185.3L445.5 186.0L449.6 184.7L453.8 184.1L457.9 185.3"/><path class="ln" stroke="var(--blue)" d="M48.1 178.3L52.2 152.6L56.4 156.2L60.5 148.4L64.6 127.9L68.8 110.2L72.9 88.9L77.0 91.3L81.2 88.2L85.3 68.5L89.5 74.2L93.6 84.0L97.8 53.3L101.9 52.6L106.0 70.6L110.2 58.0L114.3 77.4L118.4 56.3L122.6 71.4L126.7 67.2L130.9 69.9L135.0 76.3L139.1 73.3L143.3 59.1L147.4 50.4L151.6 61.6L155.7 95.9L159.8 54.9L164.0 88.3L168.1 72.0L172.3 56.0L176.4 88.5L180.5 78.3L184.7 51.6L188.8 64.0L193.0 58.5L197.1 56.3L201.2 63.8L205.4 76.8L209.5 70.0L213.7 62.4L217.8 47.9L221.9 74.3L226.1 69.1L230.2 84.9L234.4 73.4L238.5 75.5L242.6 60.2L246.8 54.9L250.9 61.2L255.1 64.9L259.2 57.8L263.4 70.5L267.5 72.7L271.6 62.1L275.8 71.8L279.9 63.1L284.0 59.1L288.2 75.2L292.3 64.6L296.5 60.8L300.6 76.0L304.8 55.2L308.9 53.8L313.0 52.1L317.2 69.8L321.3 60.5L325.4 74.4L329.6 59.2L333.7 61.0L337.9 84.5L342.0 70.5L346.1 82.6L350.3 66.5L354.4 53.8L358.6 71.7L362.7 64.2L366.8 64.6L371.0 47.7L375.1 87.8L379.3 76.5L383.4 66.2L387.5 73.6L391.7 60.6L395.8 55.0L400.0 67.3L404.1 60.7L408.2 72.7L412.4 73.9L416.5 73.6L420.7 58.5L424.8 76.7L428.9 42.2L433.1 49.4L437.2 59.5L441.4 65.0L445.5 80.4L449.6 77.2L453.8 74.0L457.9 69.1"/><rect class="hit" x="46.0" y="16" width="4.1" height="170"><title>Base 1 from the 5′ end of R2
+CpG: 4.5% (4 of 88)
 CHG: 0.0% (0 of 400)
-CHH: 0.1% (1 of 1,234)</title></rect><rect class="hit" x="50.1" y="16" width="4.1" height="170"><title>Base 2 from the 5′ end of R2
+CHH: 0.1% (1 of 1,233)</title></rect><rect class="hit" x="50.1" y="16" width="4.1" height="170"><title>Base 2 from the 5′ end of R2
 CpG: 19.7% (12 of 61)
 CHG: 0.0% (0 of 397)
-CHH: 0.2% (2 of 1,237)</title></rect><rect class="hit" x="54.3" y="16" width="4.1" height="170"><title>Base 3 from the 5′ end of R2
+CHH: 0.2% (2 of 1,235)</title></rect><rect class="hit" x="54.3" y="16" width="4.1" height="170"><title>Base 3 from the 5′ end of R2
 CpG: 17.5% (17 of 97)
 CHG: 0.2% (1 of 403)
-CHH: 0.7% (8 of 1,182)</title></rect><rect class="hit" x="58.4" y="16" width="4.1" height="170"><title>Base 4 from the 5′ end of R2
+CHH: 0.7% (8 of 1,181)</title></rect><rect class="hit" x="58.4" y="16" width="4.1" height="170"><title>Base 4 from the 5′ end of R2
 CpG: 22.1% (19 of 86)
-CHG: 0.5% (2 of 367)
-CHH: 0.6% (7 of 1,250)</title></rect><rect class="hit" x="62.6" y="16" width="4.1" height="170"><title>Base 5 from the 5′ end of R2
+CHG: 0.5% (2 of 365)
+CHH: 0.6% (7 of 1,249)</title></rect><rect class="hit" x="62.6" y="16" width="4.1" height="170"><title>Base 5 from the 5′ end of R2
 CpG: 34.2% (27 of 79)
 CHG: 0.0% (0 of 383)
-CHH: 0.6% (7 of 1,256)</title></rect><rect class="hit" x="66.7" y="16" width="4.1" height="170"><title>Base 6 from the 5′ end of R2
+CHH: 0.6% (7 of 1,254)</title></rect><rect class="hit" x="66.7" y="16" width="4.1" height="170"><title>Base 6 from the 5′ end of R2
 CpG: 44.6% (33 of 74)
-CHG: 0.2% (1 of 426)
-CHH: 0.3% (3 of 1,185)</title></rect><rect class="hit" x="70.8" y="16" width="4.1" height="170"><title>Base 7 from the 5′ end of R2
+CHG: 0.2% (1 of 425)
+CHH: 0.3% (3 of 1,182)</title></rect><rect class="hit" x="70.8" y="16" width="4.1" height="170"><title>Base 7 from the 5′ end of R2
 CpG: 57.1% (40 of 70)
-CHG: 0.3% (1 of 394)
-CHH: 1.0% (12 of 1,238)</title></rect><rect class="hit" x="75.0" y="16" width="4.1" height="170"><title>Base 8 from the 5′ end of R2
+CHG: 0.3% (1 of 393)
+CHH: 1.0% (12 of 1,233)</title></rect><rect class="hit" x="75.0" y="16" width="4.1" height="170"><title>Base 8 from the 5′ end of R2
 CpG: 55.7% (49 of 88)
 CHG: 0.0% (0 of 360)
-CHH: 0.9% (12 of 1,295)</title></rect><rect class="hit" x="79.1" y="16" width="4.1" height="170"><title>Base 9 from the 5′ end of R2
+CHH: 0.9% (12 of 1,293)</title></rect><rect class="hit" x="79.1" y="16" width="4.1" height="170"><title>Base 9 from the 5′ end of R2
 CpG: 57.5% (42 of 73)
 CHG: 0.3% (1 of 383)
-CHH: 0.2% (3 of 1,303)</title></rect><rect class="hit" x="83.3" y="16" width="4.1" height="170"><title>Base 10 from the 5′ end of R2
+CHH: 0.2% (3 of 1,302)</title></rect><rect class="hit" x="83.3" y="16" width="4.1" height="170"><title>Base 10 from the 5′ end of R2
 CpG: 69.1% (56 of 81)
-CHG: 0.5% (2 of 418)
+CHG: 0.5% (2 of 416)
 CHH: 1.0% (13 of 1,254)</title></rect><rect class="hit" x="87.4" y="16" width="4.1" height="170"><title>Base 11 from the 5′ end of R2
 CpG: 65.8% (50 of 76)
 CHG: 0.5% (2 of 440)
-CHH: 0.4% (5 of 1,185)</title></rect><rect class="hit" x="91.5" y="16" width="4.1" height="170"><title>Base 12 from the 5′ end of R2
+CHH: 0.4% (5 of 1,183)</title></rect><rect class="hit" x="91.5" y="16" width="4.1" height="170"><title>Base 12 from the 5′ end of R2
 CpG: 60.0% (48 of 80)
 CHG: 1.0% (4 of 401)
-CHH: 0.4% (5 of 1,253)</title></rect><rect class="hit" x="95.7" y="16" width="4.1" height="170"><title>Base 13 from the 5′ end of R2
-CpG: 78.4% (58 of 74)
-CHG: 1.7% (7 of 401)
-CHH: 0.4% (5 of 1,225)</title></rect><rect class="hit" x="99.8" y="16" width="4.1" height="170"><title>Base 14 from the 5′ end of R2
+CHH: 0.4% (5 of 1,252)</title></rect><rect class="hit" x="95.7" y="16" width="4.1" height="170"><title>Base 13 from the 5′ end of R2
+CpG: 78.1% (57 of 73)
+CHG: 1.8% (7 of 400)
+CHH: 0.4% (5 of 1,223)</title></rect><rect class="hit" x="99.8" y="16" width="4.1" height="170"><title>Base 14 from the 5′ end of R2
 CpG: 78.5% (62 of 79)
 CHG: 0.7% (3 of 417)
-CHH: 0.5% (6 of 1,259)</title></rect><rect class="hit" x="104.0" y="16" width="4.1" height="170"><title>Base 15 from the 5′ end of R2
+CHH: 0.5% (6 of 1,257)</title></rect><rect class="hit" x="104.0" y="16" width="4.1" height="170"><title>Base 15 from the 5′ end of R2
 CpG: 67.9% (55 of 81)
 CHG: 1.1% (4 of 357)
-CHH: 0.6% (7 of 1,238)</title></rect><rect class="hit" x="108.1" y="16" width="4.1" height="170"><title>Base 16 from the 5′ end of R2
+CHH: 0.6% (7 of 1,237)</title></rect><rect class="hit" x="108.1" y="16" width="4.1" height="170"><title>Base 16 from the 5′ end of R2
 CpG: 75.3% (61 of 81)
 CHG: 0.3% (1 of 341)
-CHH: 0.6% (7 of 1,250)</title></rect><rect class="hit" x="112.2" y="16" width="4.1" height="170"><title>Base 17 from the 5′ end of R2
+CHH: 0.6% (7 of 1,249)</title></rect><rect class="hit" x="112.2" y="16" width="4.1" height="170"><title>Base 17 from the 5′ end of R2
 CpG: 63.9% (53 of 83)
-CHG: 0.4% (2 of 452)
-CHH: 0.5% (6 of 1,258)</title></rect><rect class="hit" x="116.4" y="16" width="4.1" height="170"><title>Base 18 from the 5′ end of R2
+CHG: 0.4% (2 of 451)
+CHH: 0.5% (6 of 1,256)</title></rect><rect class="hit" x="116.4" y="16" width="4.1" height="170"><title>Base 18 from the 5′ end of R2
 CpG: 76.3% (74 of 97)
 CHG: 0.0% (0 of 404)
-CHH: 0.6% (7 of 1,260)</title></rect><rect class="hit" x="120.5" y="16" width="4.1" height="170"><title>Base 19 from the 5′ end of R2
+CHH: 0.6% (7 of 1,258)</title></rect><rect class="hit" x="120.5" y="16" width="4.1" height="170"><title>Base 19 from the 5′ end of R2
 CpG: 67.4% (60 of 89)
 CHG: 0.3% (1 of 388)
-CHH: 0.6% (8 of 1,251)</title></rect><rect class="hit" x="124.7" y="16" width="4.1" height="170"><title>Base 20 from the 5′ end of R2
+CHH: 0.6% (8 of 1,249)</title></rect><rect class="hit" x="124.7" y="16" width="4.1" height="170"><title>Base 20 from the 5′ end of R2
 CpG: 69.9% (51 of 73)
-CHG: 0.3% (1 of 399)
+CHG: 0.3% (1 of 398)
 CHH: 1.1% (14 of 1,246)</title></rect><rect class="hit" x="128.8" y="16" width="4.1" height="170"><title>Base 21 from the 5′ end of R2
 CpG: 68.3% (56 of 82)
-CHG: 0.5% (2 of 405)
-CHH: 0.4% (5 of 1,232)</title></rect><rect class="hit" x="132.9" y="16" width="4.1" height="170"><title>Base 22 from the 5′ end of R2
+CHG: 0.5% (2 of 404)
+CHH: 0.4% (5 of 1,231)</title></rect><rect class="hit" x="132.9" y="16" width="4.1" height="170"><title>Base 22 from the 5′ end of R2
 CpG: 64.6% (51 of 79)
-CHG: 2.3% (9 of 387)
-CHH: 0.7% (8 of 1,216)</title></rect><rect class="hit" x="137.1" y="16" width="4.1" height="170"><title>Base 23 from the 5′ end of R2
+CHG: 2.3% (9 of 386)
+CHH: 0.7% (8 of 1,212)</title></rect><rect class="hit" x="137.1" y="16" width="4.1" height="170"><title>Base 23 from the 5′ end of R2
 CpG: 66.3% (57 of 86)
 CHG: 0.0% (0 of 413)
-CHH: 0.4% (5 of 1,265)</title></rect><rect class="hit" x="141.2" y="16" width="4.1" height="170"><title>Base 24 from the 5′ end of R2
+CHH: 0.4% (5 of 1,263)</title></rect><rect class="hit" x="141.2" y="16" width="4.1" height="170"><title>Base 24 from the 5′ end of R2
 CpG: 74.7% (56 of 75)
-CHG: 0.9% (3 of 343)
-CHH: 0.6% (8 of 1,305)</title></rect><rect class="hit" x="145.4" y="16" width="4.1" height="170"><title>Base 25 from the 5′ end of R2
+CHG: 0.9% (3 of 341)
+CHH: 0.6% (8 of 1,304)</title></rect><rect class="hit" x="145.4" y="16" width="4.1" height="170"><title>Base 25 from the 5′ end of R2
 CpG: 79.8% (67 of 84)
-CHG: 0.0% (0 of 402)
-CHH: 0.4% (5 of 1,166)</title></rect><rect class="hit" x="149.5" y="16" width="4.1" height="170"><title>Base 26 from the 5′ end of R2
+CHG: 0.0% (0 of 401)
+CHH: 0.4% (5 of 1,165)</title></rect><rect class="hit" x="149.5" y="16" width="4.1" height="170"><title>Base 26 from the 5′ end of R2
 CpG: 73.2% (71 of 97)
 CHG: 0.3% (1 of 372)
-CHH: 0.7% (8 of 1,192)</title></rect><rect class="hit" x="153.6" y="16" width="4.1" height="170"><title>Base 27 from the 5′ end of R2
+CHH: 0.7% (8 of 1,191)</title></rect><rect class="hit" x="153.6" y="16" width="4.1" height="170"><title>Base 27 from the 5′ end of R2
 CpG: 53.0% (44 of 83)
-CHG: 0.5% (2 of 402)
-CHH: 0.1% (1 of 1,211)</title></rect><rect class="hit" x="157.8" y="16" width="4.1" height="170"><title>Base 28 from the 5′ end of R2
+CHG: 0.5% (2 of 400)
+CHH: 0.1% (1 of 1,208)</title></rect><rect class="hit" x="157.8" y="16" width="4.1" height="170"><title>Base 28 from the 5′ end of R2
 CpG: 77.1% (64 of 83)
 CHG: 0.3% (1 of 373)
 CHH: 0.8% (10 of 1,292)</title></rect><rect class="hit" x="161.9" y="16" width="4.1" height="170"><title>Base 29 from the 5′ end of R2
 CpG: 57.5% (50 of 87)
-CHG: 0.6% (2 of 361)
-CHH: 0.2% (3 of 1,240)</title></rect><rect class="hit" x="166.1" y="16" width="4.1" height="170"><title>Base 30 from the 5′ end of R2
+CHG: 0.6% (2 of 360)
+CHH: 0.2% (3 of 1,237)</title></rect><rect class="hit" x="166.1" y="16" width="4.1" height="170"><title>Base 30 from the 5′ end of R2
 CpG: 67.0% (61 of 91)
 CHG: 2.1% (8 of 388)
-CHH: 0.5% (6 of 1,205)</title></rect><rect class="hit" x="170.2" y="16" width="4.1" height="170"><title>Base 31 from the 5′ end of R2
+CHH: 0.5% (6 of 1,203)</title></rect><rect class="hit" x="170.2" y="16" width="4.1" height="170"><title>Base 31 from the 5′ end of R2
 CpG: 76.5% (65 of 85)
 CHG: 1.0% (4 of 390)
-CHH: 1.2% (14 of 1,209)</title></rect><rect class="hit" x="174.3" y="16" width="4.1" height="170"><title>Base 32 from the 5′ end of R2
+CHH: 1.2% (14 of 1,207)</title></rect><rect class="hit" x="174.3" y="16" width="4.1" height="170"><title>Base 32 from the 5′ end of R2
 CpG: 57.4% (39 of 68)
 CHG: 0.0% (0 of 390)
-CHH: 0.7% (9 of 1,266)</title></rect><rect class="hit" x="178.5" y="16" width="4.1" height="170"><title>Base 33 from the 5′ end of R2
+CHH: 0.7% (9 of 1,262)</title></rect><rect class="hit" x="178.5" y="16" width="4.1" height="170"><title>Base 33 from the 5′ end of R2
 CpG: 63.3% (57 of 90)
 CHG: 0.5% (2 of 383)
-CHH: 0.9% (12 of 1,306)</title></rect><rect class="hit" x="182.6" y="16" width="4.1" height="170"><title>Base 34 from the 5′ end of R2
+CHH: 0.9% (12 of 1,302)</title></rect><rect class="hit" x="182.6" y="16" width="4.1" height="170"><title>Base 34 from the 5′ end of R2
 CpG: 79.1% (68 of 86)
 CHG: 1.9% (7 of 378)
-CHH: 0.6% (8 of 1,252)</title></rect><rect class="hit" x="186.8" y="16" width="4.1" height="170"><title>Base 35 from the 5′ end of R2
+CHH: 0.6% (8 of 1,248)</title></rect><rect class="hit" x="186.8" y="16" width="4.1" height="170"><title>Base 35 from the 5′ end of R2
 CpG: 71.7% (66 of 92)
 CHG: 0.5% (2 of 384)
-CHH: 0.3% (4 of 1,256)</title></rect><rect class="hit" x="190.9" y="16" width="4.1" height="170"><title>Base 36 from the 5′ end of R2
+CHH: 0.3% (4 of 1,254)</title></rect><rect class="hit" x="190.9" y="16" width="4.1" height="170"><title>Base 36 from the 5′ end of R2
 CpG: 75.0% (51 of 68)
-CHG: 0.5% (2 of 379)
+CHG: 0.5% (2 of 378)
 CHH: 1.0% (13 of 1,297)</title></rect><rect class="hit" x="195.0" y="16" width="4.1" height="170"><title>Base 37 from the 5′ end of R2
 CpG: 76.3% (58 of 76)
 CHG: 0.8% (3 of 397)
-CHH: 1.0% (12 of 1,224)</title></rect><rect class="hit" x="199.2" y="16" width="4.1" height="170"><title>Base 38 from the 5′ end of R2
+CHH: 1.0% (12 of 1,221)</title></rect><rect class="hit" x="199.2" y="16" width="4.1" height="170"><title>Base 38 from the 5′ end of R2
 CpG: 71.9% (64 of 89)
 CHG: 0.0% (0 of 383)
-CHH: 0.7% (9 of 1,290)</title></rect><rect class="hit" x="203.3" y="16" width="4.1" height="170"><title>Base 39 from the 5′ end of R2
+CHH: 0.7% (9 of 1,286)</title></rect><rect class="hit" x="203.3" y="16" width="4.1" height="170"><title>Base 39 from the 5′ end of R2
 CpG: 64.2% (61 of 95)
 CHG: 0.5% (2 of 382)
-CHH: 0.3% (4 of 1,296)</title></rect><rect class="hit" x="207.5" y="16" width="4.1" height="170"><title>Base 40 from the 5′ end of R2
+CHH: 0.3% (4 of 1,295)</title></rect><rect class="hit" x="207.5" y="16" width="4.1" height="170"><title>Base 40 from the 5′ end of R2
 CpG: 68.2% (58 of 85)
-CHG: 0.8% (3 of 390)
-CHH: 1.0% (12 of 1,252)</title></rect><rect class="hit" x="211.6" y="16" width="4.1" height="170"><title>Base 41 from the 5′ end of R2
+CHG: 0.8% (3 of 389)
+CHH: 1.0% (12 of 1,251)</title></rect><rect class="hit" x="211.6" y="16" width="4.1" height="170"><title>Base 41 from the 5′ end of R2
 CpG: 72.7% (64 of 88)
 CHG: 0.0% (0 of 398)
-CHH: 0.3% (4 of 1,228)</title></rect><rect class="hit" x="215.7" y="16" width="4.1" height="170"><title>Base 42 from the 5′ end of R2
+CHH: 0.3% (4 of 1,225)</title></rect><rect class="hit" x="215.7" y="16" width="4.1" height="170"><title>Base 42 from the 5′ end of R2
 CpG: 81.2% (52 of 64)
-CHG: 0.2% (1 of 401)
-CHH: 0.7% (8 of 1,228)</title></rect><rect class="hit" x="219.9" y="16" width="4.1" height="170"><title>Base 43 from the 5′ end of R2
+CHG: 0.2% (1 of 400)
+CHH: 0.7% (8 of 1,226)</title></rect><rect class="hit" x="219.9" y="16" width="4.1" height="170"><title>Base 43 from the 5′ end of R2
 CpG: 65.7% (46 of 70)
 CHG: 0.5% (2 of 405)
-CHH: 0.6% (8 of 1,245)</title></rect><rect class="hit" x="224.0" y="16" width="4.1" height="170"><title>Base 44 from the 5′ end of R2
+CHH: 0.6% (8 of 1,244)</title></rect><rect class="hit" x="224.0" y="16" width="4.1" height="170"><title>Base 44 from the 5′ end of R2
 CpG: 68.8% (55 of 80)
-CHG: 0.8% (3 of 384)
-CHH: 0.7% (9 of 1,291)</title></rect><rect class="hit" x="228.2" y="16" width="4.1" height="170"><title>Base 45 from the 5′ end of R2
-CpG: 59.5% (47 of 79)
-CHG: 0.0% (0 of 404)
-CHH: 0.6% (7 of 1,250)</title></rect><rect class="hit" x="232.3" y="16" width="4.1" height="170"><title>Base 46 from the 5′ end of R2
-CpG: 66.2% (49 of 74)
 CHG: 0.8% (3 of 383)
-CHH: 0.6% (7 of 1,235)</title></rect><rect class="hit" x="236.4" y="16" width="4.1" height="170"><title>Base 47 from the 5′ end of R2
+CHH: 0.7% (9 of 1,290)</title></rect><rect class="hit" x="228.2" y="16" width="4.1" height="170"><title>Base 45 from the 5′ end of R2
+CpG: 59.5% (47 of 79)
+CHG: 0.0% (0 of 402)
+CHH: 0.6% (7 of 1,249)</title></rect><rect class="hit" x="232.3" y="16" width="4.1" height="170"><title>Base 46 from the 5′ end of R2
+CpG: 66.2% (49 of 74)
+CHG: 0.8% (3 of 382)
+CHH: 0.6% (7 of 1,234)</title></rect><rect class="hit" x="236.4" y="16" width="4.1" height="170"><title>Base 47 from the 5′ end of R2
 CpG: 65.0% (39 of 60)
-CHG: 0.2% (1 of 424)
-CHH: 1.0% (13 of 1,243)</title></rect><rect class="hit" x="240.6" y="16" width="4.1" height="170"><title>Base 48 from the 5′ end of R2
+CHG: 0.2% (1 of 423)
+CHH: 1.0% (13 of 1,241)</title></rect><rect class="hit" x="240.6" y="16" width="4.1" height="170"><title>Base 48 from the 5′ end of R2
 CpG: 74.0% (57 of 77)
 CHG: 0.8% (3 of 381)
-CHH: 0.3% (4 of 1,240)</title></rect><rect class="hit" x="244.7" y="16" width="4.1" height="170"><title>Base 49 from the 5′ end of R2
+CHH: 0.3% (4 of 1,237)</title></rect><rect class="hit" x="244.7" y="16" width="4.1" height="170"><title>Base 49 from the 5′ end of R2
 CpG: 77.1% (54 of 70)
-CHG: 0.3% (1 of 399)
-CHH: 0.8% (10 of 1,232)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 50 from the 5′ end of R2
+CHG: 0.3% (1 of 398)
+CHH: 0.8% (10 of 1,228)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 50 from the 5′ end of R2
 CpG: 73.4% (69 of 94)
 CHG: 0.0% (0 of 388)
-CHH: 0.7% (9 of 1,326)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 51 from the 5′ end of R2
+CHH: 0.7% (9 of 1,323)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 51 from the 5′ end of R2
 CpG: 71.2% (52 of 73)
 CHG: 0.0% (0 of 389)
-CHH: 0.5% (6 of 1,222)</title></rect><rect class="hit" x="257.1" y="16" width="4.1" height="170"><title>Base 52 from the 5′ end of R2
+CHH: 0.5% (6 of 1,220)</title></rect><rect class="hit" x="257.1" y="16" width="4.1" height="170"><title>Base 52 from the 5′ end of R2
 CpG: 75.4% (46 of 61)
 CHG: 1.0% (4 of 407)
-CHH: 0.5% (6 of 1,287)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 53 from the 5′ end of R2
+CHH: 0.4% (5 of 1,285)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 53 from the 5′ end of R2
 CpG: 67.9% (53 of 78)
 CHG: 0.7% (3 of 413)
-CHH: 0.6% (7 of 1,237)</title></rect><rect class="hit" x="265.4" y="16" width="4.1" height="170"><title>Base 54 from the 5′ end of R2
+CHH: 0.6% (7 of 1,235)</title></rect><rect class="hit" x="265.4" y="16" width="4.1" height="170"><title>Base 54 from the 5′ end of R2
 CpG: 66.7% (62 of 93)
-CHG: 0.2% (1 of 404)
-CHH: 0.7% (8 of 1,225)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 55 from the 5′ end of R2
+CHG: 0.2% (1 of 403)
+CHH: 0.7% (8 of 1,223)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 55 from the 5′ end of R2
 CpG: 72.9% (43 of 59)
-CHG: 0.6% (2 of 354)
-CHH: 0.4% (5 of 1,234)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 56 from the 5′ end of R2
+CHG: 0.6% (2 of 353)
+CHH: 0.4% (5 of 1,233)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 56 from the 5′ end of R2
 CpG: 67.2% (45 of 67)
 CHG: 0.3% (1 of 391)
-CHH: 0.3% (3 of 1,176)</title></rect><rect class="hit" x="277.8" y="16" width="4.1" height="170"><title>Base 57 from the 5′ end of R2
+CHH: 0.3% (3 of 1,174)</title></rect><rect class="hit" x="277.8" y="16" width="4.1" height="170"><title>Base 57 from the 5′ end of R2
 CpG: 72.3% (47 of 65)
-CHG: 0.3% (1 of 364)
-CHH: 0.2% (2 of 1,175)</title></rect><rect class="hit" x="282.0" y="16" width="4.1" height="170"><title>Base 58 from the 5′ end of R2
+CHG: 0.3% (1 of 363)
+CHH: 0.2% (2 of 1,174)</title></rect><rect class="hit" x="282.0" y="16" width="4.1" height="170"><title>Base 58 from the 5′ end of R2
 CpG: 74.7% (56 of 75)
-CHG: 1.6% (6 of 369)
-CHH: 1.0% (11 of 1,140)</title></rect><rect class="hit" x="286.1" y="16" width="4.1" height="170"><title>Base 59 from the 5′ end of R2
+CHG: 1.6% (6 of 367)
+CHH: 1.0% (11 of 1,137)</title></rect><rect class="hit" x="286.1" y="16" width="4.1" height="170"><title>Base 59 from the 5′ end of R2
 CpG: 65.2% (43 of 66)
 CHG: 0.2% (1 of 424)
-CHH: 0.5% (6 of 1,106)</title></rect><rect class="hit" x="290.3" y="16" width="4.1" height="170"><title>Base 60 from the 5′ end of R2
+CHH: 0.5% (6 of 1,105)</title></rect><rect class="hit" x="290.3" y="16" width="4.1" height="170"><title>Base 60 from the 5′ end of R2
 CpG: 71.4% (45 of 63)
-CHG: 0.0% (0 of 375)
-CHH: 0.1% (1 of 1,230)</title></rect><rect class="hit" x="294.4" y="16" width="4.1" height="170"><title>Base 61 from the 5′ end of R2
+CHG: 0.0% (0 of 374)
+CHH: 0.1% (1 of 1,227)</title></rect><rect class="hit" x="294.4" y="16" width="4.1" height="170"><title>Base 61 from the 5′ end of R2
 CpG: 73.6% (67 of 91)
 CHG: 0.9% (3 of 352)
-CHH: 0.6% (7 of 1,130)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 62 from the 5′ end of R2
+CHH: 0.6% (7 of 1,129)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 62 from the 5′ end of R2
 CpG: 64.7% (44 of 68)
 CHG: 0.6% (2 of 356)
-CHH: 0.4% (5 of 1,133)</title></rect><rect class="hit" x="302.7" y="16" width="4.1" height="170"><title>Base 63 from the 5′ end of R2
+CHH: 0.4% (5 of 1,132)</title></rect><rect class="hit" x="302.7" y="16" width="4.1" height="170"><title>Base 63 from the 5′ end of R2
 CpG: 76.9% (50 of 65)
-CHG: 0.0% (0 of 336)
-CHH: 0.9% (11 of 1,207)</title></rect><rect class="hit" x="306.8" y="16" width="4.1" height="170"><title>Base 64 from the 5′ end of R2
+CHG: 0.0% (0 of 335)
+CHH: 0.9% (11 of 1,205)</title></rect><rect class="hit" x="306.8" y="16" width="4.1" height="170"><title>Base 64 from the 5′ end of R2
 CpG: 77.8% (63 of 81)
 CHG: 0.5% (2 of 375)
 CHH: 1.0% (11 of 1,061)</title></rect><rect class="hit" x="311.0" y="16" width="4.1" height="170"><title>Base 65 from the 5′ end of R2
 CpG: 78.8% (52 of 66)
 CHG: 0.6% (2 of 352)
-CHH: 0.6% (7 of 1,104)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 66 from the 5′ end of R2
+CHH: 0.6% (7 of 1,103)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 66 from the 5′ end of R2
 CpG: 68.4% (54 of 79)
-CHG: 0.8% (3 of 361)
+CHG: 0.8% (3 of 359)
 CHH: 0.4% (4 of 1,054)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 67 from the 5′ end of R2
 CpG: 73.8% (48 of 65)
 CHG: 0.6% (2 of 352)
-CHH: 0.9% (10 of 1,112)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 68 from the 5′ end of R2
+CHH: 0.9% (10 of 1,111)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 68 from the 5′ end of R2
 CpG: 65.6% (42 of 64)
-CHG: 0.9% (3 of 349)
-CHH: 0.3% (3 of 1,105)</title></rect><rect class="hit" x="327.5" y="16" width="4.1" height="170"><title>Base 69 from the 5′ end of R2
+CHG: 0.9% (3 of 348)
+CHH: 0.3% (3 of 1,104)</title></rect><rect class="hit" x="327.5" y="16" width="4.1" height="170"><title>Base 69 from the 5′ end of R2
 CpG: 74.6% (47 of 63)
-CHG: 0.0% (0 of 317)
-CHH: 0.5% (5 of 1,076)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 70 from the 5′ end of R2
+CHG: 0.0% (0 of 316)
+CHH: 0.5% (5 of 1,075)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 70 from the 5′ end of R2
 CpG: 73.5% (50 of 68)
 CHG: 1.2% (4 of 344)
-CHH: 0.4% (4 of 1,110)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 71 from the 5′ end of R2
+CHH: 0.4% (4 of 1,108)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 71 from the 5′ end of R2
 CpG: 59.7% (43 of 72)
 CHG: 0.3% (1 of 310)
-CHH: 0.7% (8 of 1,113)</title></rect><rect class="hit" x="339.9" y="16" width="4.1" height="170"><title>Base 72 from the 5′ end of R2
+CHH: 0.7% (8 of 1,111)</title></rect><rect class="hit" x="339.9" y="16" width="4.1" height="170"><title>Base 72 from the 5′ end of R2
 CpG: 67.9% (36 of 53)
 CHG: 0.3% (1 of 288)
-CHH: 0.4% (4 of 1,031)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 73 from the 5′ end of R2
+CHH: 0.4% (4 of 1,030)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 73 from the 5′ end of R2
 CpG: 60.8% (45 of 74)
 CHG: 0.9% (3 of 329)
-CHH: 0.4% (4 of 1,083)</title></rect><rect class="hit" x="348.2" y="16" width="4.1" height="170"><title>Base 74 from the 5′ end of R2
+CHH: 0.4% (4 of 1,080)</title></rect><rect class="hit" x="348.2" y="16" width="4.1" height="170"><title>Base 74 from the 5′ end of R2
 CpG: 70.3% (45 of 64)
 CHG: 0.6% (2 of 343)
 CHH: 0.4% (4 of 1,079)</title></rect><rect class="hit" x="352.4" y="16" width="4.1" height="170"><title>Base 75 from the 5′ end of R2
@@ -875,106 +875,106 @@ CHG: 0.6% (2 of 325)
 CHH: 0.3% (3 of 1,056)</title></rect><rect class="hit" x="356.5" y="16" width="4.1" height="170"><title>Base 76 from the 5′ end of R2
 CpG: 67.2% (41 of 61)
 CHG: 0.3% (1 of 316)
-CHH: 0.1% (1 of 1,065)</title></rect><rect class="hit" x="360.6" y="16" width="4.1" height="170"><title>Base 77 from the 5′ end of R2
+CHH: 0.1% (1 of 1,063)</title></rect><rect class="hit" x="360.6" y="16" width="4.1" height="170"><title>Base 77 from the 5′ end of R2
 CpG: 71.6% (53 of 74)
-CHG: 0.3% (1 of 327)
-CHH: 0.3% (3 of 978)</title></rect><rect class="hit" x="364.8" y="16" width="4.1" height="170"><title>Base 78 from the 5′ end of R2
+CHG: 0.3% (1 of 326)
+CHH: 0.3% (3 of 977)</title></rect><rect class="hit" x="364.8" y="16" width="4.1" height="170"><title>Base 78 from the 5′ end of R2
 CpG: 71.4% (50 of 70)
-CHG: 1.6% (5 of 317)
+CHG: 1.6% (5 of 316)
 CHH: 0.6% (6 of 1,006)</title></rect><rect class="hit" x="368.9" y="16" width="4.1" height="170"><title>Base 79 from the 5′ end of R2
 CpG: 81.4% (48 of 59)
-CHG: 0.3% (1 of 286)
+CHG: 0.4% (1 of 285)
 CHH: 0.3% (3 of 938)</title></rect><rect class="hit" x="373.1" y="16" width="4.1" height="170"><title>Base 80 from the 5′ end of R2
 CpG: 57.7% (41 of 71)
-CHG: 1.3% (4 of 303)
+CHG: 1.3% (4 of 302)
 CHH: 0.4% (4 of 996)</title></rect><rect class="hit" x="377.2" y="16" width="4.1" height="170"><title>Base 81 from the 5′ end of R2
 CpG: 64.4% (47 of 73)
 CHG: 1.1% (3 of 266)
-CHH: 0.7% (7 of 992)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 82 from the 5′ end of R2
+CHH: 0.7% (7 of 991)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 82 from the 5′ end of R2
 CpG: 70.5% (43 of 61)
 CHG: 0.6% (2 of 319)
 CHH: 0.5% (5 of 964)</title></rect><rect class="hit" x="385.5" y="16" width="4.1" height="170"><title>Base 83 from the 5′ end of R2
 CpG: 66.1% (41 of 62)
-CHG: 0.0% (0 of 317)
-CHH: 0.8% (7 of 912)</title></rect><rect class="hit" x="389.6" y="16" width="4.1" height="170"><title>Base 84 from the 5′ end of R2
+CHG: 0.0% (0 of 316)
+CHH: 0.8% (7 of 911)</title></rect><rect class="hit" x="389.6" y="16" width="4.1" height="170"><title>Base 84 from the 5′ end of R2
 CpG: 73.8% (45 of 61)
 CHG: 0.7% (2 of 275)
-CHH: 0.4% (4 of 945)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 85 from the 5′ end of R2
+CHH: 0.4% (4 of 943)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 85 from the 5′ end of R2
 CpG: 77.0% (47 of 61)
-CHG: 0.0% (0 of 316)
-CHH: 1.7% (16 of 950)</title></rect><rect class="hit" x="397.9" y="16" width="4.1" height="170"><title>Base 86 from the 5′ end of R2
+CHG: 0.0% (0 of 315)
+CHH: 1.7% (16 of 949)</title></rect><rect class="hit" x="397.9" y="16" width="4.1" height="170"><title>Base 86 from the 5′ end of R2
 CpG: 69.8% (37 of 53)
 CHG: 0.4% (1 of 280)
 CHH: 0.6% (6 of 965)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 87 from the 5′ end of R2
 CpG: 73.7% (56 of 76)
-CHG: 0.0% (0 of 299)
-CHH: 0.7% (7 of 965)</title></rect><rect class="hit" x="406.2" y="16" width="4.1" height="170"><title>Base 88 from the 5′ end of R2
+CHG: 0.0% (0 of 298)
+CHH: 0.7% (7 of 964)</title></rect><rect class="hit" x="406.2" y="16" width="4.1" height="170"><title>Base 88 from the 5′ end of R2
 CpG: 66.7% (38 of 57)
-CHG: 1.4% (4 of 280)
+CHG: 1.4% (4 of 277)
 CHH: 0.1% (1 of 935)</title></rect><rect class="hit" x="410.3" y="16" width="4.1" height="170"><title>Base 89 from the 5′ end of R2
 CpG: 66.0% (31 of 47)
 CHG: 0.4% (1 of 273)
-CHH: 0.7% (6 of 897)</title></rect><rect class="hit" x="414.5" y="16" width="4.1" height="170"><title>Base 90 from the 5′ end of R2
+CHH: 0.7% (6 of 895)</title></rect><rect class="hit" x="414.5" y="16" width="4.1" height="170"><title>Base 90 from the 5′ end of R2
 CpG: 66.1% (39 of 59)
 CHG: 0.4% (1 of 237)
-CHH: 0.5% (5 of 912)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 91 from the 5′ end of R2
+CHH: 0.5% (5 of 910)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 91 from the 5′ end of R2
 CpG: 75.0% (36 of 48)
 CHG: 0.7% (2 of 291)
 CHH: 0.1% (1 of 849)</title></rect><rect class="hit" x="422.7" y="16" width="4.1" height="170"><title>Base 92 from the 5′ end of R2
 CpG: 64.3% (36 of 56)
-CHG: 0.4% (1 of 283)
+CHG: 0.4% (1 of 282)
 CHH: 0.7% (6 of 905)</title></rect><rect class="hit" x="426.9" y="16" width="4.1" height="170"><title>Base 93 from the 5′ end of R2
 CpG: 84.6% (44 of 52)
 CHG: 0.7% (2 of 296)
-CHH: 0.9% (8 of 843)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 94 from the 5′ end of R2
+CHH: 1.0% (8 of 841)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 94 from the 5′ end of R2
 CpG: 80.4% (45 of 56)
-CHG: 0.7% (2 of 269)
-CHH: 0.3% (3 of 940)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 95 from the 5′ end of R2
+CHG: 0.7% (2 of 268)
+CHH: 0.3% (3 of 939)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 95 from the 5′ end of R2
 CpG: 74.4% (32 of 43)
 CHG: 0.3% (1 of 303)
-CHH: 0.6% (5 of 881)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 96 from the 5′ end of R2
+CHH: 0.6% (5 of 879)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 96 from the 5′ end of R2
 CpG: 71.2% (37 of 52)
 CHG: 0.4% (1 of 247)
-CHH: 0.6% (5 of 905)</title></rect><rect class="hit" x="443.4" y="16" width="4.1" height="170"><title>Base 97 from the 5′ end of R2
+CHH: 0.6% (5 of 904)</title></rect><rect class="hit" x="443.4" y="16" width="4.1" height="170"><title>Base 97 from the 5′ end of R2
 CpG: 62.1% (41 of 66)
-CHG: 0.0% (0 of 273)
-CHH: 0.2% (2 of 879)</title></rect><rect class="hit" x="447.6" y="16" width="4.1" height="170"><title>Base 98 from the 5′ end of R2
+CHG: 0.0% (0 of 272)
+CHH: 0.2% (2 of 878)</title></rect><rect class="hit" x="447.6" y="16" width="4.1" height="170"><title>Base 98 from the 5′ end of R2
 CpG: 64.0% (32 of 50)
-CHG: 0.8% (2 of 260)
-CHH: 0.4% (3 of 825)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 99 from the 5′ end of R2
+CHG: 0.8% (2 of 259)
+CHH: 0.4% (3 of 824)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 99 from the 5′ end of R2
 CpG: 65.9% (29 of 44)
 CHG: 1.1% (3 of 264)
-CHH: 0.3% (3 of 893)</title></rect><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 100 from the 5′ end of R2
+CHH: 0.3% (3 of 890)</title></rect><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 100 from the 5′ end of R2
 CpG: 68.8% (33 of 48)
 CHG: 0.4% (1 of 236)
-CHH: 0.6% (5 of 853)</title></rect></svg></section><section class="card"><h3>R2, actual 3′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the actual 3′ end of R2"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the actual 3′ end (bp)</text><text x="457.9" y="201" text-anchor="middle">1</text><text x="379.3" y="201" text-anchor="middle">20</text><text x="296.5" y="201" text-anchor="middle">40</text><text x="213.7" y="201" text-anchor="middle">60</text><text x="130.9" y="201" text-anchor="middle">80</text><text x="48.1" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M457.9 186.0L453.8 185.6L449.6 185.6L445.5 185.6L441.4 185.6L437.2 185.6L433.1 186.0L428.9 186.0L424.8 185.6L420.7 185.6L416.5 183.1L412.4 185.2L408.2 184.4L404.1 185.2L400.0 186.0L395.8 184.5L391.7 186.0L387.6 184.3L383.4 185.6L379.3 184.8L375.1 185.2L371.0 184.9L366.9 185.2L362.7 185.2L358.6 183.4L354.4 186.0L350.3 185.2L346.1 185.6L342.0 185.1L337.9 186.0L333.7 185.3L329.6 184.4L325.5 186.0L321.3 184.4L317.2 184.3L313.0 184.9L308.9 185.6L304.8 184.0L300.6 185.6L296.5 184.8L292.3 184.0L288.2 186.0L284.1 185.6L279.9 185.2L275.8 185.2L271.6 185.6L267.5 184.1L263.4 185.1L259.2 185.6L255.1 184.1L250.9 185.6L246.8 184.4L242.7 184.7L238.5 186.0L234.4 185.0L230.2 185.6L226.1 186.0L222.0 186.0L217.8 184.6L213.7 184.1L209.5 184.4L205.4 185.5L201.2 185.4L197.1 184.9L193.0 184.9L188.8 186.0L184.7 186.0L180.6 184.1L176.4 185.3L172.3 185.4L168.1 186.0L164.0 185.3L159.9 185.2L155.7 185.2L151.6 184.3L147.4 183.2L143.3 186.0L139.2 186.0L135.0 183.2L130.9 183.9L126.7 183.8L122.6 185.0L118.5 186.0L114.3 184.7L110.2 186.0"/><path class="ln" stroke="var(--orange)" d="M457.9 186.0L453.8 186.0L449.6 186.0L445.5 184.9L441.4 186.0L437.2 186.0L433.1 186.0L428.9 183.4L424.8 186.0L420.7 184.6L416.5 186.0L412.4 186.0L408.2 184.5L404.1 184.4L400.0 183.5L395.8 186.0L391.7 186.0L387.6 186.0L383.4 184.7L379.3 186.0L375.1 184.7L371.0 186.0L366.9 184.7L362.7 186.0L358.6 186.0L354.4 184.6L350.3 184.8L346.1 186.0L342.0 186.0L337.9 184.7L333.7 184.8L329.6 184.7L325.5 186.0L321.3 186.0L317.2 184.0L313.0 185.0L308.9 184.6L304.8 186.0L300.6 186.0L296.5 186.0L292.3 186.0L288.2 182.1L284.1 186.0L279.9 186.0L275.8 182.2L271.6 182.9L267.5 186.0L263.4 186.0L259.2 183.1L255.1 184.7L250.9 186.0L246.8 184.8L242.7 179.4L238.5 184.5L234.4 186.0L230.2 186.0L226.1 184.2L222.0 186.0L217.8 186.0L213.7 184.7L209.5 186.0L205.4 186.0L201.2 184.2L197.1 186.0L193.0 186.0L188.8 184.4L184.7 186.0L180.6 186.0L176.4 186.0L172.3 186.0L168.1 184.3L164.0 186.0L159.9 186.0L155.7 186.0L151.6 186.0L147.4 183.2L143.3 186.0L139.2 186.0L135.0 186.0L130.9 186.0L126.7 186.0L122.6 186.0M114.3 186.0M101.9 186.0M93.6 186.0"/><path class="ln" stroke="var(--blue)" d="M457.9 58.5L453.8 43.4L449.6 84.0L445.5 44.3L441.4 96.0L437.2 37.2L433.1 63.2L428.9 74.8L424.8 75.1L420.7 67.0L416.5 61.3L412.4 89.7L408.2 34.9L404.1 82.8L400.0 67.0L395.8 62.8L391.7 79.8L387.6 63.8L383.4 43.2L379.3 53.0L375.1 70.1L371.0 66.0L366.9 45.3L362.7 86.8L358.6 84.0L354.4 72.7L350.3 39.2L346.1 64.6L342.0 72.7L337.9 58.5L333.7 46.4L329.6 82.1L325.5 86.0L321.3 64.6L317.2 101.0L313.0 78.2L308.9 51.4L304.8 72.7L300.6 21.7L296.5 56.5L292.3 74.0L288.2 74.2L284.1 42.2L279.9 87.6L275.8 84.0L271.6 50.0L267.5 58.5L263.4 87.9L259.2 82.1L255.1 53.8L250.9 94.5L246.8 115.2L242.7 74.3L238.5 88.9L234.4 113.1L230.2 76.7L226.1 132.9L222.0 114.4L217.8 70.6L213.7 86.8L209.5 76.0L205.4 42.2L201.2 66.0L197.1 97.0L193.0 72.7L188.8 64.6L184.7 90.8L180.6 50.0L176.4 72.7M164.0 53.8L159.9 120.6L155.7 72.7L151.6 84.0L147.4 108.7M135.0 91.6L130.9 106.0M122.6 86.8M114.3 86.8"/><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 1 from the actual 3′ end of R2
+CHH: 0.6% (5 of 851)</title></rect></svg></section><section class="card"><h3>R2, actual 3′ end</h3><svg viewBox="0 0 460 220" role="img" aria-label="Methylation from the actual 3′ end of R2"><line class="axis" x1="46" x2="460" y1="186.0" y2="186.0"/><text x="39" y="190.0" text-anchor="end">0%</text><line class="grid" x1="46" x2="460" y1="143.5" y2="143.5"/><text x="39" y="147.5" text-anchor="end">25%</text><line class="grid" x1="46" x2="460" y1="101.0" y2="101.0"/><text x="39" y="105.0" text-anchor="end">50%</text><line class="grid" x1="46" x2="460" y1="58.5" y2="58.5"/><text x="39" y="62.5" text-anchor="end">75%</text><line class="grid" x1="46" x2="460" y1="16.0" y2="16.0"/><text x="39" y="20.0" text-anchor="end">100%</text><text x="253" y="218" text-anchor="middle">Position from the actual 3′ end (bp)</text><text x="457.9" y="201" text-anchor="middle">1</text><text x="379.3" y="201" text-anchor="middle">20</text><text x="296.5" y="201" text-anchor="middle">40</text><text x="213.7" y="201" text-anchor="middle">60</text><text x="130.9" y="201" text-anchor="middle">80</text><text x="48.1" y="201" text-anchor="middle">100</text><path class="ln" stroke="var(--aqua)" d="M457.9 186.0L453.8 185.6L449.6 185.6L445.5 185.6L441.4 185.6L437.2 185.6L433.1 186.0L428.9 186.0L424.8 185.6L420.7 185.6L416.5 183.1L412.4 185.2L408.2 184.4L404.1 185.2L400.0 186.0L395.8 184.5L391.7 186.0L387.6 184.3L383.4 185.6L379.3 184.8L375.1 185.2L371.0 184.9L366.9 185.2L362.7 185.2L358.6 183.4L354.4 186.0L350.3 185.2L346.1 185.6L342.0 185.1L337.9 186.0L333.7 185.3L329.6 184.4L325.5 186.0L321.3 184.4L317.2 184.3L313.0 184.9L308.9 185.6L304.8 184.0L300.6 185.6L296.5 184.8L292.3 184.0L288.2 186.0L284.1 185.6L279.9 185.2L275.8 185.2L271.6 185.6L267.5 184.1L263.4 185.1L259.2 185.6L255.1 184.1L250.9 185.6L246.8 184.4L242.7 184.7L238.5 186.0L234.4 185.0L230.2 185.6L226.1 186.0L222.0 186.0L217.8 184.6L213.7 184.1L209.5 184.4L205.4 185.5L201.2 185.4L197.1 184.9L193.0 184.9L188.8 186.0L184.7 186.0L180.6 184.1L176.4 185.3L172.3 185.4L168.1 186.0L164.0 185.3L159.9 185.2L155.7 185.2L151.6 184.3L147.4 183.2L143.3 186.0L139.2 186.0L135.0 183.2L130.9 183.9L126.7 183.8L122.6 185.0L118.5 186.0L114.3 184.7L110.2 186.0"/><path class="ln" stroke="var(--orange)" d="M457.9 186.0L453.8 186.0L449.6 186.0L445.5 184.9L441.4 186.0L437.2 186.0L433.1 186.0L428.9 183.4L424.8 186.0L420.7 184.6L416.5 186.0L412.4 186.0L408.2 184.5L404.1 184.4L400.0 183.5L395.8 186.0L391.7 186.0L387.6 186.0L383.4 184.7L379.3 186.0L375.1 184.7L371.0 186.0L366.9 184.7L362.7 186.0L358.6 186.0L354.4 184.6L350.3 184.8L346.1 186.0L342.0 186.0L337.9 184.7L333.7 184.8L329.6 184.7L325.5 186.0L321.3 186.0L317.2 184.0L313.0 185.0L308.9 184.6L304.8 186.0L300.6 186.0L296.5 186.0L292.3 186.0L288.2 182.1L284.1 186.0L279.9 186.0L275.8 182.2L271.6 182.9L267.5 186.0L263.4 186.0L259.2 183.1L255.1 184.7L250.9 186.0L246.8 184.8L242.7 179.4L238.5 184.5L234.4 186.0L230.2 186.0L226.1 184.2L222.0 186.0L217.8 186.0L213.7 184.7L209.5 186.0L205.4 186.0L201.2 184.2L197.1 186.0L193.0 186.0L188.8 184.4L184.7 186.0L180.6 186.0L176.4 186.0L172.3 186.0L168.1 184.3L164.0 186.0L159.9 186.0L155.7 186.0L151.6 186.0L147.4 183.2L143.3 186.0L139.2 186.0L135.0 186.0L130.9 186.0L126.7 186.0L122.6 186.0M114.3 186.0M101.9 186.0M93.6 186.0"/><path class="ln" stroke="var(--blue)" d="M457.9 58.5L453.8 43.4L449.6 84.0L445.5 44.3L441.4 96.0L437.2 37.2L433.1 63.2L428.9 74.8L424.8 75.1L420.7 67.0L416.5 61.3L412.4 89.7L408.2 34.9L404.1 82.8L400.0 67.0L395.8 62.8L391.7 79.8L387.6 63.8L383.4 43.2L379.3 53.0L375.1 70.1L371.0 66.0L366.9 45.3L362.7 86.8L358.6 84.0L354.4 72.7L350.3 39.2L346.1 64.6L342.0 72.7L337.9 58.5L333.7 46.4L329.6 82.1L325.5 86.0L321.3 64.6L317.2 101.0L313.0 78.2L308.9 51.4L304.8 72.7L300.6 21.7L296.5 56.5L292.3 74.0L288.2 74.2L284.1 42.2L279.9 87.6L275.8 84.0L271.6 50.0L267.5 58.5L263.4 87.9L259.2 82.1L255.1 53.8L250.9 94.5L246.8 116.0L242.7 74.3L238.5 88.9L234.4 113.1L230.2 76.7L226.1 132.9L222.0 114.4L217.8 70.6L213.7 86.8L209.5 76.0L205.4 42.2L201.2 66.0L197.1 97.0L193.0 72.7L188.8 64.6L184.7 90.8L180.6 50.0L176.4 72.7M164.0 53.8L159.9 120.6L155.7 72.7L151.6 84.0L147.4 108.7M135.0 91.6L130.9 106.0M122.6 86.8M114.3 86.8"/><rect class="hit" x="455.9" y="16" width="4.1" height="170"><title>Base 1 from the actual 3′ end of R2
 CpG: 75.0% (24 of 32)
 CHG: 0.0% (0 of 129)
 CHH: 0.0% (0 of 413)</title></rect><rect class="hit" x="451.7" y="16" width="4.1" height="170"><title>Base 2 from the actual 3′ end of R2
 CpG: 83.9% (26 of 31)
 CHG: 0.0% (0 of 119)
-CHH: 0.2% (1 of 420)</title></rect><rect class="hit" x="447.6" y="16" width="4.1" height="170"><title>Base 3 from the actual 3′ end of R2
+CHH: 0.2% (1 of 419)</title></rect><rect class="hit" x="447.6" y="16" width="4.1" height="170"><title>Base 3 from the actual 3′ end of R2
 CpG: 60.0% (12 of 20)
 CHG: 0.0% (0 of 127)
 CHH: 0.2% (1 of 462)</title></rect><rect class="hit" x="443.4" y="16" width="4.1" height="170"><title>Base 4 from the actual 3′ end of R2
 CpG: 83.3% (15 of 18)
 CHG: 0.7% (1 of 151)
-CHH: 0.2% (1 of 414)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 5 from the actual 3′ end of R2
+CHH: 0.2% (1 of 412)</title></rect><rect class="hit" x="439.3" y="16" width="4.1" height="170"><title>Base 5 from the actual 3′ end of R2
 CpG: 52.9% (18 of 34)
 CHG: 0.0% (0 of 146)
-CHH: 0.2% (1 of 400)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 6 from the actual 3′ end of R2
+CHH: 0.3% (1 of 399)</title></rect><rect class="hit" x="435.2" y="16" width="4.1" height="170"><title>Base 6 from the actual 3′ end of R2
 CpG: 87.5% (28 of 32)
-CHG: 0.0% (0 of 148)
+CHG: 0.0% (0 of 147)
 CHH: 0.3% (1 of 382)</title></rect><rect class="hit" x="431.0" y="16" width="4.1" height="170"><title>Base 7 from the actual 3′ end of R2
 CpG: 72.2% (13 of 18)
 CHG: 0.0% (0 of 155)
 CHH: 0.0% (0 of 419)</title></rect><rect class="hit" x="426.9" y="16" width="4.1" height="170"><title>Base 8 from the actual 3′ end of R2
 CpG: 65.4% (17 of 26)
 CHG: 1.5% (2 of 131)
-CHH: 0.0% (0 of 389)</title></rect><rect class="hit" x="422.7" y="16" width="4.1" height="170"><title>Base 9 from the actual 3′ end of R2
+CHH: 0.0% (0 of 388)</title></rect><rect class="hit" x="422.7" y="16" width="4.1" height="170"><title>Base 9 from the actual 3′ end of R2
 CpG: 65.2% (15 of 23)
 CHG: 0.0% (0 of 144)
-CHH: 0.2% (1 of 428)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 10 from the actual 3′ end of R2
+CHH: 0.2% (1 of 427)</title></rect><rect class="hit" x="418.6" y="16" width="4.1" height="170"><title>Base 10 from the actual 3′ end of R2
 CpG: 70.0% (14 of 20)
 CHG: 0.8% (1 of 122)
 CHH: 0.2% (1 of 407)</title></rect><rect class="hit" x="414.5" y="16" width="4.1" height="170"><title>Base 11 from the actual 3′ end of R2
@@ -986,12 +986,12 @@ CHG: 0.0% (0 of 115)
 CHH: 0.5% (2 of 420)</title></rect><rect class="hit" x="406.2" y="16" width="4.1" height="170"><title>Base 13 from the actual 3′ end of R2
 CpG: 88.9% (16 of 18)
 CHG: 0.9% (1 of 112)
-CHH: 0.9% (4 of 425)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 14 from the actual 3′ end of R2
+CHH: 0.9% (4 of 424)</title></rect><rect class="hit" x="402.0" y="16" width="4.1" height="170"><title>Base 14 from the actual 3′ end of R2
 CpG: 60.7% (17 of 28)
 CHG: 0.9% (1 of 107)
 CHH: 0.5% (2 of 440)</title></rect><rect class="hit" x="397.9" y="16" width="4.1" height="170"><title>Base 15 from the actual 3′ end of R2
 CpG: 70.0% (14 of 20)
-CHG: 1.5% (2 of 136)
+CHG: 1.5% (2 of 135)
 CHH: 0.0% (0 of 411)</title></rect><rect class="hit" x="393.8" y="16" width="4.1" height="170"><title>Base 16 from the actual 3′ end of R2
 CpG: 72.5% (29 of 40)
 CHG: 0.0% (0 of 133)
@@ -1001,31 +1001,31 @@ CHG: 0.0% (0 of 152)
 CHH: 0.0% (0 of 419)</title></rect><rect class="hit" x="385.5" y="16" width="4.1" height="170"><title>Base 18 from the actual 3′ end of R2
 CpG: 71.9% (23 of 32)
 CHG: 0.0% (0 of 135)
-CHH: 1.0% (4 of 412)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 19 from the actual 3′ end of R2
+CHH: 1.0% (4 of 410)</title></rect><rect class="hit" x="381.3" y="16" width="4.1" height="170"><title>Base 19 from the actual 3′ end of R2
 CpG: 84.0% (21 of 25)
 CHG: 0.8% (1 of 128)
-CHH: 0.3% (1 of 395)</title></rect><rect class="hit" x="377.2" y="16" width="4.1" height="170"><title>Base 20 from the actual 3′ end of R2
+CHH: 0.3% (1 of 393)</title></rect><rect class="hit" x="377.2" y="16" width="4.1" height="170"><title>Base 20 from the actual 3′ end of R2
 CpG: 78.3% (18 of 23)
 CHG: 0.0% (0 of 112)
-CHH: 0.7% (3 of 438)</title></rect><rect class="hit" x="373.1" y="16" width="4.1" height="170"><title>Base 21 from the actual 3′ end of R2
+CHH: 0.7% (3 of 437)</title></rect><rect class="hit" x="373.1" y="16" width="4.1" height="170"><title>Base 21 from the actual 3′ end of R2
 CpG: 68.2% (15 of 22)
 CHG: 0.8% (1 of 128)
-CHH: 0.5% (2 of 434)</title></rect><rect class="hit" x="368.9" y="16" width="4.1" height="170"><title>Base 22 from the actual 3′ end of R2
+CHH: 0.5% (2 of 432)</title></rect><rect class="hit" x="368.9" y="16" width="4.1" height="170"><title>Base 22 from the actual 3′ end of R2
 CpG: 70.6% (24 of 34)
-CHG: 0.0% (0 of 121)
+CHG: 0.0% (0 of 120)
 CHH: 0.7% (3 of 444)</title></rect><rect class="hit" x="364.8" y="16" width="4.1" height="170"><title>Base 23 from the actual 3′ end of R2
 CpG: 82.8% (24 of 29)
 CHG: 0.8% (1 of 131)
 CHH: 0.5% (2 of 430)</title></rect><rect class="hit" x="360.6" y="16" width="4.1" height="170"><title>Base 24 from the actual 3′ end of R2
 CpG: 58.3% (14 of 24)
 CHG: 0.0% (0 of 129)
-CHH: 0.5% (2 of 431)</title></rect><rect class="hit" x="356.5" y="16" width="4.1" height="170"><title>Base 25 from the actual 3′ end of R2
+CHH: 0.5% (2 of 430)</title></rect><rect class="hit" x="356.5" y="16" width="4.1" height="170"><title>Base 25 from the actual 3′ end of R2
 CpG: 60.0% (9 of 15)
 CHG: 0.0% (0 of 138)
 CHH: 1.5% (6 of 395)</title></rect><rect class="hit" x="352.4" y="16" width="4.1" height="170"><title>Base 26 from the actual 3′ end of R2
 CpG: 66.7% (18 of 27)
 CHG: 0.8% (1 of 122)
-CHH: 0.0% (0 of 440)</title></rect><rect class="hit" x="348.2" y="16" width="4.1" height="170"><title>Base 27 from the actual 3′ end of R2
+CHH: 0.0% (0 of 439)</title></rect><rect class="hit" x="348.2" y="16" width="4.1" height="170"><title>Base 27 from the actual 3′ end of R2
 CpG: 86.4% (19 of 22)
 CHG: 0.7% (1 of 136)
 CHH: 0.5% (2 of 428)</title></rect><rect class="hit" x="344.1" y="16" width="4.1" height="170"><title>Base 28 from the actual 3′ end of R2
@@ -1033,8 +1033,8 @@ CpG: 71.4% (15 of 21)
 CHG: 0.0% (0 of 133)
 CHH: 0.2% (1 of 428)</title></rect><rect class="hit" x="339.9" y="16" width="4.1" height="170"><title>Base 29 from the actual 3′ end of R2
 CpG: 66.7% (20 of 30)
-CHG: 0.0% (0 of 127)
-CHH: 0.5% (2 of 385)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 30 from the actual 3′ end of R2
+CHG: 0.0% (0 of 126)
+CHH: 0.5% (2 of 384)</title></rect><rect class="hit" x="335.8" y="16" width="4.1" height="170"><title>Base 30 from the actual 3′ end of R2
 CpG: 75.0% (12 of 16)
 CHG: 0.8% (1 of 130)
 CHH: 0.0% (0 of 415)</title></rect><rect class="hit" x="331.7" y="16" width="4.1" height="170"><title>Base 31 from the actual 3′ end of R2
@@ -1046,10 +1046,10 @@ CHG: 0.8% (1 of 130)
 CHH: 1.0% (4 of 421)</title></rect><rect class="hit" x="323.4" y="16" width="4.1" height="170"><title>Base 33 from the actual 3′ end of R2
 CpG: 58.8% (20 of 34)
 CHG: 0.0% (0 of 144)
-CHH: 0.0% (0 of 418)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 34 from the actual 3′ end of R2
+CHH: 0.0% (0 of 417)</title></rect><rect class="hit" x="319.2" y="16" width="4.1" height="170"><title>Base 34 from the actual 3′ end of R2
 CpG: 71.4% (20 of 28)
 CHG: 0.0% (0 of 121)
-CHH: 1.0% (4 of 418)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 35 from the actual 3′ end of R2
+CHH: 1.0% (4 of 417)</title></rect><rect class="hit" x="315.1" y="16" width="4.1" height="170"><title>Base 35 from the actual 3′ end of R2
 CpG: 50.0% (9 of 18)
 CHG: 1.2% (2 of 169)
 CHH: 1.0% (4 of 407)</title></rect><rect class="hit" x="311.0" y="16" width="4.1" height="170"><title>Base 36 from the actual 3′ end of R2
@@ -1061,15 +1061,15 @@ CHG: 0.8% (1 of 123)
 CHH: 0.2% (1 of 414)</title></rect><rect class="hit" x="302.7" y="16" width="4.1" height="170"><title>Base 38 from the actual 3′ end of R2
 CpG: 66.7% (14 of 21)
 CHG: 0.0% (0 of 135)
-CHH: 1.2% (5 of 423)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 39 from the actual 3′ end of R2
+CHH: 1.2% (5 of 421)</title></rect><rect class="hit" x="298.5" y="16" width="4.1" height="170"><title>Base 39 from the actual 3′ end of R2
 CpG: 96.7% (29 of 30)
 CHG: 0.0% (0 of 143)
 CHH: 0.3% (1 of 385)</title></rect><rect class="hit" x="294.4" y="16" width="4.1" height="170"><title>Base 40 from the actual 3′ end of R2
 CpG: 76.2% (16 of 21)
 CHG: 0.0% (0 of 135)
-CHH: 0.7% (3 of 419)</title></rect><rect class="hit" x="290.3" y="16" width="4.1" height="170"><title>Base 41 from the actual 3′ end of R2
+CHH: 0.7% (3 of 418)</title></rect><rect class="hit" x="290.3" y="16" width="4.1" height="170"><title>Base 41 from the actual 3′ end of R2
 CpG: 65.9% (29 of 44)
-CHG: 0.0% (0 of 140)
+CHG: 0.0% (0 of 139)
 CHH: 1.2% (5 of 423)</title></rect><rect class="hit" x="286.1" y="16" width="4.1" height="170"><title>Base 42 from the actual 3′ end of R2
 CpG: 65.8% (25 of 38)
 CHG: 2.3% (3 of 130)
@@ -1079,15 +1079,15 @@ CHG: 0.0% (0 of 129)
 CHH: 0.2% (1 of 415)</title></rect><rect class="hit" x="277.8" y="16" width="4.1" height="170"><title>Base 44 from the actual 3′ end of R2
 CpG: 57.9% (11 of 19)
 CHG: 0.0% (0 of 126)
-CHH: 0.5% (2 of 416)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 45 from the actual 3′ end of R2
+CHH: 0.5% (2 of 415)</title></rect><rect class="hit" x="273.7" y="16" width="4.1" height="170"><title>Base 45 from the actual 3′ end of R2
 CpG: 60.0% (15 of 25)
 CHG: 2.3% (3 of 133)
-CHH: 0.5% (2 of 436)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 46 from the actual 3′ end of R2
+CHH: 0.5% (2 of 435)</title></rect><rect class="hit" x="269.6" y="16" width="4.1" height="170"><title>Base 46 from the actual 3′ end of R2
 CpG: 80.0% (24 of 30)
 CHG: 1.8% (3 of 166)
 CHH: 0.3% (1 of 390)</title></rect><rect class="hit" x="265.4" y="16" width="4.1" height="170"><title>Base 47 from the actual 3′ end of R2
 CpG: 75.0% (27 of 36)
-CHG: 0.0% (0 of 126)
+CHG: 0.0% (0 of 124)
 CHH: 1.1% (5 of 440)</title></rect><rect class="hit" x="261.3" y="16" width="4.1" height="170"><title>Base 48 from the actual 3′ end of R2
 CpG: 57.7% (15 of 26)
 CHG: 0.0% (0 of 108)
@@ -1097,11 +1097,11 @@ CHG: 1.7% (2 of 116)
 CHH: 0.2% (1 of 426)</title></rect><rect class="hit" x="253.0" y="16" width="4.1" height="170"><title>Base 50 from the actual 3′ end of R2
 CpG: 77.8% (14 of 18)
 CHG: 0.8% (1 of 127)
-CHH: 1.1% (5 of 437)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 51 from the actual 3′ end of R2
+CHH: 1.1% (5 of 436)</title></rect><rect class="hit" x="248.9" y="16" width="4.1" height="170"><title>Base 51 from the actual 3′ end of R2
 CpG: 53.8% (14 of 26)
 CHG: 0.0% (0 of 127)
 CHH: 0.2% (1 of 428)</title></rect><rect class="hit" x="244.7" y="16" width="4.1" height="170"><title>Base 52 from the actual 3′ end of R2
-CpG: 41.7% (15 of 36)
+CpG: 41.2% (14 of 34)
 CHG: 0.7% (1 of 141)
 CHH: 1.0% (4 of 416)</title></rect><rect class="hit" x="240.6" y="16" width="4.1" height="170"><title>Base 53 from the actual 3′ end of R2
 CpG: 65.7% (23 of 35)
@@ -1245,4 +1245,4 @@ CpG: 100.0% (1 of 1)
 CHG: 0.0% (0 of 4)
 CHH: 0.0% (0 of 23)</title></rect><rect class="hit" x="46.0" y="16" width="4.1" height="170"><title>Base 100 from the actual 3′ end of R2
 CHG: 0.0% (0 of 1)
-CHH: 0.0% (0 of 3)</title></rect></svg></section></div><details class="after"><summary>M-bias as a table</summary><div class="scroll"><table class="num"><thead><tr><th scope="col">Base</th><th scope="col">R1 5′<br>CpG</th><th scope="col">R1 5′<br>CHG</th><th scope="col">R1 5′<br>CHH</th><th scope="col">R1 actual 3′<br>CpG</th><th scope="col">R1 actual 3′<br>CHG</th><th scope="col">R1 actual 3′<br>CHH</th><th scope="col">R2 5′<br>CpG</th><th scope="col">R2 5′<br>CHG</th><th scope="col">R2 5′<br>CHH</th><th scope="col">R2 actual 3′<br>CpG</th><th scope="col">R2 actual 3′<br>CHG</th><th scope="col">R2 actual 3′<br>CHH</th></tr></thead><tbody><tr><th scope="row">1</th><td>68.9%</td><td>0.3%</td><td>0.6%</td><td>0.0%</td><td>0.0%</td><td>0.5%</td><td>4.5%</td><td>0.0%</td><td>0.1%</td><td>75.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">2</th><td>73.2%</td><td>0.3%</td><td>0.8%</td><td>17.4%</td><td>0.0%</td><td>0.2%</td><td>19.7%</td><td>0.0%</td><td>0.2%</td><td>83.9%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">3</th><td>72.4%</td><td>1.0%</td><td>0.6%</td><td>12.5%</td><td>0.0%</td><td>0.3%</td><td>17.5%</td><td>0.2%</td><td>0.7%</td><td>60.0%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">4</th><td>71.2%</td><td>0.2%</td><td>0.7%</td><td>29.4%</td><td>1.7%</td><td>0.9%</td><td>22.1%</td><td>0.5%</td><td>0.6%</td><td>83.3%</td><td>0.7%</td><td>0.2%</td></tr><tr><th scope="row">5</th><td>67.4%</td><td>0.0%</td><td>0.8%</td><td>38.5%</td><td>0.0%</td><td>0.5%</td><td>34.2%</td><td>0.0%</td><td>0.6%</td><td>52.9%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">6</th><td>72.9%</td><td>0.5%</td><td>0.4%</td><td>52.6%</td><td>1.3%</td><td>0.0%</td><td>44.6%</td><td>0.2%</td><td>0.3%</td><td>87.5%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">7</th><td>65.8%</td><td>0.5%</td><td>0.4%</td><td>52.4%</td><td>0.0%</td><td>0.7%</td><td>57.1%</td><td>0.3%</td><td>1.0%</td><td>72.2%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">8</th><td>67.6%</td><td>0.5%</td><td>0.2%</td><td>53.8%</td><td>0.0%</td><td>0.4%</td><td>55.7%</td><td>0.0%</td><td>0.9%</td><td>65.4%</td><td>1.5%</td><td>0.0%</td></tr><tr><th scope="row">9</th><td>77.5%</td><td>0.4%</td><td>0.7%</td><td>60.9%</td><td>0.0%</td><td>0.2%</td><td>57.5%</td><td>0.3%</td><td>0.2%</td><td>65.2%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">10</th><td>69.4%</td><td>0.2%</td><td>0.1%</td><td>63.0%</td><td>0.7%</td><td>0.5%</td><td>69.1%</td><td>0.5%</td><td>1.0%</td><td>70.0%</td><td>0.8%</td><td>0.2%</td></tr><tr><th scope="row">11</th><td>79.2%</td><td>0.5%</td><td>0.6%</td><td>75.0%</td><td>1.3%</td><td>1.0%</td><td>65.8%</td><td>0.5%</td><td>0.4%</td><td>73.3%</td><td>0.0%</td><td>1.7%</td></tr><tr><th scope="row">12</th><td>57.5%</td><td>0.0%</td><td>0.2%</td><td>69.2%</td><td>0.0%</td><td>0.3%</td><td>60.0%</td><td>1.0%</td><td>0.4%</td><td>56.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">13</th><td>75.7%</td><td>0.3%</td><td>0.7%</td><td>79.3%</td><td>0.8%</td><td>1.0%</td><td>78.4%</td><td>1.7%</td><td>0.4%</td><td>88.9%</td><td>0.9%</td><td>0.9%</td></tr><tr><th scope="row">14</th><td>54.5%</td><td>0.5%</td><td>1.4%</td><td>81.0%</td><td>0.0%</td><td>0.2%</td><td>78.5%</td><td>0.7%</td><td>0.5%</td><td>60.7%</td><td>0.9%</td><td>0.5%</td></tr><tr><th scope="row">15</th><td>64.9%</td><td>1.0%</td><td>0.6%</td><td>70.3%</td><td>1.7%</td><td>0.5%</td><td>67.9%</td><td>1.1%</td><td>0.6%</td><td>70.0%</td><td>1.5%</td><td>0.0%</td></tr><tr><th scope="row">16</th><td>68.1%</td><td>0.8%</td><td>0.7%</td><td>90.9%</td><td>0.0%</td><td>0.7%</td><td>75.3%</td><td>0.3%</td><td>0.6%</td><td>72.5%</td><td>0.0%</td><td>0.9%</td></tr><tr><th scope="row">17</th><td>67.4%</td><td>0.2%</td><td>0.2%</td><td>54.3%</td><td>0.6%</td><td>0.5%</td><td>63.9%</td><td>0.4%</td><td>0.5%</td><td>62.5%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">18</th><td>78.7%</td><td>0.5%</td><td>0.7%</td><td>90.3%</td><td>0.0%</td><td>0.9%</td><td>76.3%</td><td>0.0%</td><td>0.6%</td><td>71.9%</td><td>0.0%</td><td>1.0%</td></tr><tr><th scope="row">19</th><td>77.6%</td><td>0.3%</td><td>0.3%</td><td>58.6%</td><td>0.7%</td><td>0.2%</td><td>67.4%</td><td>0.3%</td><td>0.6%</td><td>84.0%</td><td>0.8%</td><td>0.3%</td></tr><tr><th scope="row">20</th><td>73.1%</td><td>0.0%</td><td>0.6%</td><td>79.3%</td><td>0.7%</td><td>0.0%</td><td>69.9%</td><td>0.3%</td><td>1.1%</td><td>78.3%</td><td>0.0%</td><td>0.7%</td></tr><tr><th scope="row">21</th><td>72.5%</td><td>0.3%</td><td>0.4%</td><td>73.1%</td><td>0.0%</td><td>0.5%</td><td>68.3%</td><td>0.5%</td><td>0.4%</td><td>68.2%</td><td>0.8%</td><td>0.5%</td></tr><tr><th scope="row">22</th><td>67.4%</td><td>0.6%</td><td>0.8%</td><td>67.9%</td><td>3.9%</td><td>0.7%</td><td>64.6%</td><td>2.3%</td><td>0.7%</td><td>70.6%</td><td>0.0%</td><td>0.7%</td></tr><tr><th scope="row">23</th><td>70.7%</td><td>0.8%</td><td>0.7%</td><td>76.7%</td><td>0.7%</td><td>0.7%</td><td>66.3%</td><td>0.0%</td><td>0.4%</td><td>82.8%</td><td>0.8%</td><td>0.5%</td></tr><tr><th scope="row">24</th><td>74.1%</td><td>1.1%</td><td>0.3%</td><td>73.9%</td><td>0.9%</td><td>0.4%</td><td>74.7%</td><td>0.9%</td><td>0.6%</td><td>58.3%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">25</th><td>78.1%</td><td>0.3%</td><td>0.7%</td><td>74.1%</td><td>0.0%</td><td>0.2%</td><td>79.8%</td><td>0.0%</td><td>0.4%</td><td>60.0%</td><td>0.0%</td><td>1.5%</td></tr><tr><th scope="row">26</th><td>53.5%</td><td>0.8%</td><td>0.6%</td><td>95.8%</td><td>0.0%</td><td>0.7%</td><td>73.2%</td><td>0.3%</td><td>0.7%</td><td>66.7%</td><td>0.8%</td><td>0.0%</td></tr><tr><th scope="row">27</th><td>77.8%</td><td>0.3%</td><td>0.3%</td><td>59.3%</td><td>0.0%</td><td>0.5%</td><td>53.0%</td><td>0.5%</td><td>0.1%</td><td>86.4%</td><td>0.7%</td><td>0.5%</td></tr><tr><th scope="row">28</th><td>73.4%</td><td>0.7%</td><td>0.2%</td><td>74.3%</td><td>0.8%</td><td>0.7%</td><td>77.1%</td><td>0.3%</td><td>0.8%</td><td>71.4%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">29</th><td>67.0%</td><td>0.3%</td><td>0.6%</td><td>50.0%</td><td>1.0%</td><td>0.0%</td><td>57.5%</td><td>0.6%</td><td>0.2%</td><td>66.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">30</th><td>73.1%</td><td>0.2%</td><td>1.0%</td><td>56.8%</td><td>0.8%</td><td>0.2%</td><td>67.0%</td><td>2.1%</td><td>0.5%</td><td>75.0%</td><td>0.8%</td><td>0.0%</td></tr><tr><th scope="row">31</th><td>78.7%</td><td>0.5%</td><td>0.6%</td><td>80.0%</td><td>1.4%</td><td>0.5%</td><td>76.5%</td><td>1.0%</td><td>1.2%</td><td>82.1%</td><td>0.7%</td><td>0.4%</td></tr><tr><th scope="row">32</th><td>73.3%</td><td>1.2%</td><td>0.6%</td><td>64.7%</td><td>0.0%</td><td>0.7%</td><td>57.4%</td><td>0.0%</td><td>0.7%</td><td>61.1%</td><td>0.8%</td><td>1.0%</td></tr><tr><th scope="row">33</th><td>58.2%</td><td>0.0%</td><td>0.2%</td><td>50.0%</td><td>0.7%</td><td>0.7%</td><td>63.3%</td><td>0.5%</td><td>0.9%</td><td>58.8%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">34</th><td>72.3%</td><td>0.5%</td><td>0.7%</td><td>74.2%</td><td>1.3%</td><td>0.7%</td><td>79.1%</td><td>1.9%</td><td>0.6%</td><td>71.4%</td><td>0.0%</td><td>1.0%</td></tr><tr><th scope="row">35</th><td>60.9%</td><td>1.2%</td><td>0.8%</td><td>48.5%</td><td>0.8%</td><td>0.7%</td><td>71.7%</td><td>0.5%</td><td>0.3%</td><td>50.0%</td><td>1.2%</td><td>1.0%</td></tr><tr><th scope="row">36</th><td>67.7%</td><td>0.5%</td><td>0.6%</td><td>55.0%</td><td>0.8%</td><td>0.4%</td><td>75.0%</td><td>0.5%</td><td>1.0%</td><td>63.4%</td><td>0.6%</td><td>0.7%</td></tr><tr><th scope="row">37</th><td>73.2%</td><td>0.5%</td><td>0.7%</td><td>71.4%</td><td>0.7%</td><td>0.5%</td><td>76.3%</td><td>0.8%</td><td>1.0%</td><td>79.2%</td><td>0.8%</td><td>0.2%</td></tr><tr><th scope="row">38</th><td>64.9%</td><td>1.8%</td><td>1.0%</td><td>77.4%</td><td>0.0%</td><td>1.0%</td><td>71.9%</td><td>0.0%</td><td>0.7%</td><td>66.7%</td><td>0.0%</td><td>1.2%</td></tr><tr><th scope="row">39</th><td>78.3%</td><td>0.3%</td><td>0.3%</td><td>54.3%</td><td>0.0%</td><td>0.0%</td><td>64.2%</td><td>0.5%</td><td>0.3%</td><td>96.7%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">40</th><td>65.2%</td><td>0.7%</td><td>1.1%</td><td>79.2%</td><td>0.0%</td><td>1.0%</td><td>68.2%</td><td>0.8%</td><td>1.0%</td><td>76.2%</td><td>0.0%</td><td>0.7%</td></tr><tr><th scope="row">41</th><td>67.0%</td><td>0.8%</td><td>0.8%</td><td>77.1%</td><td>0.0%</td><td>0.0%</td><td>72.7%</td><td>0.0%</td><td>0.3%</td><td>65.9%</td><td>0.0%</td><td>1.2%</td></tr><tr><th scope="row">42</th><td>73.6%</td><td>0.8%</td><td>0.5%</td><td>77.8%</td><td>0.9%</td><td>0.2%</td><td>81.2%</td><td>0.2%</td><td>0.7%</td><td>65.8%</td><td>2.3%</td><td>0.0%</td></tr><tr><th scope="row">43</th><td>78.3%</td><td>1.1%</td><td>0.2%</td><td>63.2%</td><td>0.0%</td><td>0.0%</td><td>65.7%</td><td>0.5%</td><td>0.6%</td><td>84.6%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">44</th><td>67.1%</td><td>0.2%</td><td>0.3%</td><td>63.0%</td><td>1.8%</td><td>0.5%</td><td>68.8%</td><td>0.8%</td><td>0.7%</td><td>57.9%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">45</th><td>67.1%</td><td>0.7%</td><td>0.3%</td><td>77.3%</td><td>0.0%</td><td>0.4%</td><td>59.5%</td><td>0.0%</td><td>0.6%</td><td>60.0%</td><td>2.3%</td><td>0.5%</td></tr><tr><th scope="row">46</th><td>72.7%</td><td>0.7%</td><td>0.3%</td><td>65.0%</td><td>0.8%</td><td>0.0%</td><td>66.2%</td><td>0.8%</td><td>0.6%</td><td>80.0%</td><td>1.8%</td><td>0.3%</td></tr><tr><th scope="row">47</th><td>72.4%</td><td>0.0%</td><td>0.7%</td><td>68.2%</td><td>0.7%</td><td>1.1%</td><td>65.0%</td><td>0.2%</td><td>1.0%</td><td>75.0%</td><td>0.0%</td><td>1.1%</td></tr><tr><th scope="row">48</th><td>69.6%</td><td>0.0%</td><td>0.7%</td><td>71.4%</td><td>0.0%</td><td>0.9%</td><td>74.0%</td><td>0.8%</td><td>0.3%</td><td>57.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">49</th><td>76.8%</td><td>0.8%</td><td>0.3%</td><td>71.0%</td><td>0.0%</td><td>0.7%</td><td>77.1%</td><td>0.3%</td><td>0.8%</td><td>61.1%</td><td>1.7%</td><td>0.2%</td></tr><tr><th scope="row">50</th><td>77.9%</td><td>0.8%</td><td>1.1%</td><td>78.6%</td><td>0.0%</td><td>1.0%</td><td>73.4%</td><td>0.0%</td><td>0.7%</td><td>77.8%</td><td>0.8%</td><td>1.1%</td></tr><tr><th scope="row">51</th><td>74.3%</td><td>0.8%</td><td>0.1%</td><td>73.9%</td><td>0.0%</td><td>0.5%</td><td>71.2%</td><td>0.0%</td><td>0.5%</td><td>53.8%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">52</th><td>59.8%</td><td>0.0%</td><td>0.5%</td><td>84.6%</td><td>0.0%</td><td>0.8%</td><td>75.4%</td><td>1.0%</td><td>0.5%</td><td>41.7%</td><td>0.7%</td><td>1.0%</td></tr><tr><th scope="row">53</th><td>71.9%</td><td>1.5%</td><td>0.6%</td><td>75.0%</td><td>0.0%</td><td>1.0%</td><td>67.9%</td><td>0.7%</td><td>0.6%</td><td>65.7%</td><td>3.9%</td><td>0.8%</td></tr><tr><th scope="row">54</th><td>61.1%</td><td>0.8%</td><td>0.8%</td><td>56.0%</td><td>0.0%</td><td>0.6%</td><td>66.7%</td><td>0.2%</td><td>0.7%</td><td>57.1%</td><td>0.9%</td><td>0.0%</td></tr><tr><th scope="row">55</th><td>57.3%</td><td>0.5%</td><td>1.0%</td><td>79.2%</td><td>0.9%</td><td>0.8%</td><td>72.9%</td><td>0.6%</td><td>0.4%</td><td>42.9%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">56</th><td>76.7%</td><td>0.3%</td><td>0.2%</td><td>71.4%</td><td>0.7%</td><td>0.0%</td><td>67.2%</td><td>0.3%</td><td>0.3%</td><td>64.3%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">57</th><td>58.7%</td><td>0.6%</td><td>0.3%</td><td>72.7%</td><td>0.0%</td><td>0.0%</td><td>72.3%</td><td>0.3%</td><td>0.2%</td><td>31.2%</td><td>1.1%</td><td>0.0%</td></tr><tr><th scope="row">58</th><td>64.4%</td><td>0.3%</td><td>0.7%</td><td>65.2%</td><td>0.0%</td><td>0.6%</td><td>74.7%</td><td>1.6%</td><td>1.0%</td><td>42.1%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">59</th><td>64.0%</td><td>1.1%</td><td>0.5%</td><td>57.1%</td><td>0.0%</td><td>0.9%</td><td>65.2%</td><td>0.2%</td><td>0.5%</td><td>67.9%</td><td>0.0%</td><td>0.8%</td></tr><tr><th scope="row">60</th><td>71.4%</td><td>0.6%</td><td>0.8%</td><td>70.8%</td><td>0.0%</td><td>0.0%</td><td>71.4%</td><td>0.0%</td><td>0.1%</td><td>58.3%</td><td>0.8%</td><td>1.1%</td></tr><tr><th scope="row">61</th><td>66.7%</td><td>0.0%</td><td>0.9%</td><td>66.7%</td><td>1.1%</td><td>0.3%</td><td>73.6%</td><td>0.9%</td><td>0.6%</td><td>64.7%</td><td>0.0%</td><td>0.9%</td></tr><tr><th scope="row">62</th><td>75.0%</td><td>0.3%</td><td>0.3%</td><td>72.2%</td><td>0.9%</td><td>0.3%</td><td>64.7%</td><td>0.6%</td><td>0.4%</td><td>84.6%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">63</th><td>64.0%</td><td>0.5%</td><td>0.6%</td><td>62.5%</td><td>0.0%</td><td>0.6%</td><td>76.9%</td><td>0.0%</td><td>0.9%</td><td>70.6%</td><td>1.1%</td><td>0.4%</td></tr><tr><th scope="row">64</th><td>68.9%</td><td>0.0%</td><td>0.9%</td><td>89.3%</td><td>2.0%</td><td>1.1%</td><td>77.8%</td><td>0.5%</td><td>1.0%</td><td>52.4%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">65</th><td>65.3%</td><td>0.0%</td><td>0.5%</td><td>54.5%</td><td>0.0%</td><td>0.7%</td><td>78.8%</td><td>0.6%</td><td>0.6%</td><td>66.7%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">66</th><td>66.7%</td><td>0.6%</td><td>0.6%</td><td>60.0%</td><td>0.0%</td><td>0.0%</td><td>68.4%</td><td>0.8%</td><td>0.4%</td><td>71.4%</td><td>1.0%</td><td>0.0%</td></tr><tr><th scope="row">67</th><td>72.0%</td><td>0.3%</td><td>0.8%</td><td>82.4%</td><td>1.2%</td><td>0.0%</td><td>73.8%</td><td>0.6%</td><td>0.9%</td><td>56.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">68</th><td>70.1%</td><td>1.5%</td><td>0.8%</td><td>62.5%</td><td>1.2%</td><td>0.3%</td><td>65.6%</td><td>0.9%</td><td>0.3%</td><td>80.0%</td><td>0.0%</td><td>1.1%</td></tr><tr><th scope="row">69</th><td>78.3%</td><td>0.3%</td><td>0.4%</td><td>90.0%</td><td>0.0%</td><td>0.0%</td><td>74.6%</td><td>0.0%</td><td>0.5%</td><td>66.7%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">70</th><td>70.4%</td><td>0.5%</td><td>0.1%</td><td>53.3%</td><td>0.0%</td><td>0.4%</td><td>73.5%</td><td>1.2%</td><td>0.4%</td><td>90.0%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">71</th><td>80.6%</td><td>0.6%</td><td>0.6%</td><td>82.4%</td><td>0.0%</td><td>1.2%</td><td>59.7%</td><td>0.3%</td><td>0.7%</td><td>44.4%</td><td>1.0%</td><td>0.0%</td></tr><tr><th scope="row">72</th><td>78.1%</td><td>0.0%</td><td>0.5%</td><td>81.8%</td><td>0.0%</td><td>0.0%</td><td>67.9%</td><td>0.3%</td><td>0.4%</td><td>77.8%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">73</th><td>72.7%</td><td>0.3%</td><td>0.4%</td><td>66.7%</td><td>0.0%</td><td>0.0%</td><td>60.8%</td><td>0.9%</td><td>0.4%</td><td>38.5%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">74</th><td>72.2%</td><td>0.3%</td><td>0.6%</td><td>69.2%</td><td>0.0%</td><td>1.3%</td><td>70.3%</td><td>0.6%</td><td>0.4%</td><td>66.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">75</th><td>75.5%</td><td>0.6%</td><td>0.9%</td><td>58.3%</td><td>0.0%</td><td>0.9%</td><td>77.8%</td><td>0.6%</td><td>0.3%</td><td>60.0%</td><td>0.0%</td><td>1.0%</td></tr><tr><th scope="row">76</th><td>64.1%</td><td>0.3%</td><td>0.6%</td><td>75.0%</td><td>0.0%</td><td>0.0%</td><td>67.2%</td><td>0.3%</td><td>0.1%</td><td>45.5%</td><td>1.6%</td><td>1.7%</td></tr><tr><th scope="row">77</th><td>70.3%</td><td>1.0%</td><td>0.5%</td><td>84.6%</td><td>0.0%</td><td>0.5%</td><td>71.6%</td><td>0.3%</td><td>0.3%</td><td>75.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">78</th><td>71.4%</td><td>1.0%</td><td>0.6%</td><td>84.6%</td><td>0.0%</td><td>0.5%</td><td>71.4%</td><td>1.6%</td><td>0.6%</td><td>66.7%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">79</th><td>57.7%</td><td>0.3%</td><td>0.6%</td><td>66.7%</td><td>0.0%</td><td>0.0%</td><td>81.4%</td><td>0.3%</td><td>0.3%</td><td>55.6%</td><td>0.0%</td><td>1.6%</td></tr><tr><th scope="row">80</th><td>59.0%</td><td>0.0%</td><td>0.3%</td><td>73.7%</td><td>0.0%</td><td>0.0%</td><td>57.7%</td><td>1.3%</td><td>0.4%</td><td>47.1%</td><td>0.0%</td><td>1.2%</td></tr><tr><th scope="row">81</th><td>75.7%</td><td>0.7%</td><td>0.9%</td><td>50.0%</td><td>0.0%</td><td>0.0%</td><td>64.4%</td><td>1.1%</td><td>0.7%</td><td>66.7%</td><td>0.0%</td><td>1.3%</td></tr><tr><th scope="row">82</th><td>61.1%</td><td>0.4%</td><td>0.3%</td><td>46.2%</td><td>2.1%</td><td>0.7%</td><td>70.5%</td><td>0.6%</td><td>0.5%</td><td>58.3%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">83</th><td>72.0%</td><td>0.4%</td><td>0.5%</td><td>71.4%</td><td>0.0%</td><td>0.0%</td><td>66.1%</td><td>0.0%</td><td>0.8%</td><td>85.7%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">84</th><td>64.6%</td><td>0.0%</td><td>1.6%</td><td>70.0%</td><td>0.0%</td><td>0.0%</td><td>73.8%</td><td>0.7%</td><td>0.4%</td><td>58.3%</td><td>0.0%</td><td>0.8%</td></tr><tr><th scope="row">85</th><td>72.9%</td><td>0.9%</td><td>1.0%</td><td>75.0%</td><td>0.0%</td><td>2.3%</td><td>77.0%</td><td>0.0%</td><td>1.7%</td><td>62.5%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">86</th><td>70.7%</td><td>0.3%</td><td>0.4%</td><td>100.0%</td><td>0.0%</td><td>0.8%</td><td>69.8%</td><td>0.4%</td><td>0.6%</td><td>44.4%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">87</th><td>71.1%</td><td>0.6%</td><td>0.2%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>73.7%</td><td>0.0%</td><td>0.7%</td><td>33.3%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">88</th><td>70.9%</td><td>1.2%</td><td>0.3%</td><td>100.0%</td><td>3.7%</td><td>0.0%</td><td>66.7%</td><td>1.4%</td><td>0.1%</td><td>75.0%</td><td>5.6%</td><td>0.0%</td></tr><tr><th scope="row">89</th><td>61.7%</td><td>0.3%</td><td>0.7%</td><td>25.0%</td><td>0.0%</td><td>0.0%</td><td>66.0%</td><td>0.4%</td><td>0.7%</td><td>37.5%</td><td>0.0%</td><td>4.2%</td></tr><tr><th scope="row">90</th><td>70.2%</td><td>0.4%</td><td>0.7%</td><td>80.0%</td><td>0.0%</td><td>0.0%</td><td>66.1%</td><td>0.4%</td><td>0.5%</td><td>66.7%</td><td>0.0%</td><td>0.9%</td></tr><tr><th scope="row">91</th><td>75.0%</td><td>2.4%</td><td>0.3%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>75.0%</td><td>0.7%</td><td>0.1%</td><td>0.0%</td><td>0.0%</td><td>1.4%</td></tr><tr><th scope="row">92</th><td>55.6%</td><td>0.0%</td><td>0.3%</td><td>28.6%</td><td>0.0%</td><td>0.0%</td><td>64.3%</td><td>0.4%</td><td>0.7%</td><td>60.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">93</th><td>72.5%</td><td>0.0%</td><td>0.2%</td><td>100.0%</td><td>0.0%</td><td>2.1%</td><td>84.6%</td><td>0.7%</td><td>0.9%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">94</th><td>71.9%</td><td>0.0%</td><td>0.9%</td><td>100.0%</td><td>0.0%</td><td>2.2%</td><td>80.4%</td><td>0.7%</td><td>0.3%</td><td>33.3%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">95</th><td>50.8%</td><td>0.0%</td><td>0.7%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>74.4%</td><td>0.3%</td><td>0.6%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">96</th><td>65.0%</td><td>0.7%</td><td>0.8%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>71.2%</td><td>0.4%</td><td>0.6%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">97</th><td>77.6%</td><td>0.0%</td><td>0.0%</td><td>50.0%</td><td>0.0%</td><td>0.0%</td><td>62.1%</td><td>0.0%</td><td>0.2%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">98</th><td>70.4%</td><td>0.0%</td><td>1.3%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td><td>64.0%</td><td>0.8%</td><td>0.4%</td><td>–</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">99</th><td>68.3%</td><td>0.0%</td><td>0.7%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>65.9%</td><td>1.1%</td><td>0.3%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">100</th><td>73.2%</td><td>0.4%</td><td>0.5%</td><td>–</td><td>0.0%</td><td>0.0%</td><td>68.8%</td><td>0.4%</td><td>0.6%</td><td>–</td><td>0.0%</td><td>0.0%</td></tr></tbody></table></div></details><h2>Per-contig summary</h2><section class="card contigs"><p class="soft">Showing 1 of 1 contigs, ranked by mapped fragments. <a href="citlali.json">All counts in JSON</a>.</p><div class="scroll"><table class="num"><thead><tr><th scope="col">Contig</th><th scope="col">Mapped fragments</th><th scope="col">CG</th><th scope="col">CHG</th><th scope="col">CHH</th></tr></thead><tbody><tr><th scope="row">chr22_slice</th><td>8,000</td><td>67.91% (5,804/2,743)</td><td>0.48% (204/41,896)</td><td>0.55% (737/133,297)</td></tr></tbody></table></div><p class="soft note">Cells show the methylated fraction (methylated/unmethylated molecule calls).</p></section><h2>Files</h2><section class="card"><div class="scroll"><table><tbody><tr><th scope="row">Alignments</th><td><a href="alignments.bam"><code>alignments.bam</code></a></td></tr><tr><th scope="row">Alignment index</th><td><a href="alignments.bam.bai"><code>alignments.bam.bai</code></a></td></tr><tr><th scope="row">CpG coverage</th><td><a href="methylation.cov.gz"><code>methylation.cov.gz</code></a></td></tr><tr><th scope="row">Fragments, for <code>citlali export</code></th><td><a href="mapping.citlali-fragments"><code>mapping.citlali-fragments</code></a></td></tr><tr><th scope="row">All counts of this report</th><td><a href="citlali.json"><code>citlali.json</code></a></td></tr></tbody></table></div></section><h2>Details</h2><details><summary>Settings</summary><div class="scroll"><table><tbody><tr><th scope="row">Command</th><td>citlali run meth</td></tr><tr><th scope="row">Maximum unsequenced mate gap</th><td>1000 bp</td></tr><tr><th scope="row">Trimmed at the read start (5′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Trimmed at the read end (3′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Ignored at the read start (5′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Ignored at the read end (3′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Duplicate grouping</th><td>By fragment coordinates</td></tr><tr><th scope="row">Mapping threads</th><td>9</td></tr><tr><th scope="row">Memory budget</th><td>7.3 GiB</td></tr><tr><th scope="row">Run time</th><td>2.3 s</td></tr></tbody></table></div></details><details><summary>Checksums</summary><div class="scroll"><table><tbody><tr><th scope="row">Reference</th><td><code>sha256:eac095869d817d750d41b3213e0cd25a65ed5ac5c2b07cf96a0ee7a4ec97af83</code></td></tr><tr><th scope="row"><code>alignments.bam</code></th><td><code>afb62321b7337a713ed2aecead804e403471a33ab7356e72ab601445c88e97ca</code></td></tr><tr><th scope="row"><code>alignments.bam.bai</code></th><td><code>06a354e52d5e4c3f47569ce5e23787ce85a2bd67d4484953cb58e780823f2393</code></td></tr><tr><th scope="row"><code>methylation.cov.gz</code></th><td><code>31ae2c956fa408433684585a4958dd9b40bf567ed413f7d182c6a0055fa9af88</code></td></tr></tbody></table></div></details></main></body></html>
+CHH: 0.0% (0 of 3)</title></rect></svg></section></div><details class="after"><summary>M-bias as a table</summary><div class="scroll"><table class="num"><thead><tr><th scope="col">Base</th><th scope="col">R1 5′<br>CpG</th><th scope="col">R1 5′<br>CHG</th><th scope="col">R1 5′<br>CHH</th><th scope="col">R1 actual 3′<br>CpG</th><th scope="col">R1 actual 3′<br>CHG</th><th scope="col">R1 actual 3′<br>CHH</th><th scope="col">R2 5′<br>CpG</th><th scope="col">R2 5′<br>CHG</th><th scope="col">R2 5′<br>CHH</th><th scope="col">R2 actual 3′<br>CpG</th><th scope="col">R2 actual 3′<br>CHG</th><th scope="col">R2 actual 3′<br>CHH</th></tr></thead><tbody><tr><th scope="row">1</th><td>68.9%</td><td>0.3%</td><td>0.6%</td><td>0.0%</td><td>0.0%</td><td>0.5%</td><td>4.5%</td><td>0.0%</td><td>0.1%</td><td>75.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">2</th><td>73.2%</td><td>0.3%</td><td>0.8%</td><td>17.4%</td><td>0.0%</td><td>0.2%</td><td>19.7%</td><td>0.0%</td><td>0.2%</td><td>83.9%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">3</th><td>72.4%</td><td>1.0%</td><td>0.6%</td><td>12.5%</td><td>0.0%</td><td>0.3%</td><td>17.5%</td><td>0.2%</td><td>0.7%</td><td>60.0%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">4</th><td>71.2%</td><td>0.2%</td><td>0.7%</td><td>29.4%</td><td>1.7%</td><td>0.9%</td><td>22.1%</td><td>0.5%</td><td>0.6%</td><td>83.3%</td><td>0.7%</td><td>0.2%</td></tr><tr><th scope="row">5</th><td>67.4%</td><td>0.0%</td><td>0.8%</td><td>38.5%</td><td>0.0%</td><td>0.5%</td><td>34.2%</td><td>0.0%</td><td>0.6%</td><td>52.9%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">6</th><td>72.9%</td><td>0.5%</td><td>0.4%</td><td>52.6%</td><td>1.3%</td><td>0.0%</td><td>44.6%</td><td>0.2%</td><td>0.3%</td><td>87.5%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">7</th><td>65.8%</td><td>0.5%</td><td>0.4%</td><td>52.4%</td><td>0.0%</td><td>0.7%</td><td>57.1%</td><td>0.3%</td><td>1.0%</td><td>72.2%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">8</th><td>67.6%</td><td>0.5%</td><td>0.2%</td><td>53.8%</td><td>0.0%</td><td>0.4%</td><td>55.7%</td><td>0.0%</td><td>0.9%</td><td>65.4%</td><td>1.5%</td><td>0.0%</td></tr><tr><th scope="row">9</th><td>77.5%</td><td>0.4%</td><td>0.7%</td><td>60.9%</td><td>0.0%</td><td>0.2%</td><td>57.5%</td><td>0.3%</td><td>0.2%</td><td>65.2%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">10</th><td>69.4%</td><td>0.2%</td><td>0.1%</td><td>63.0%</td><td>0.7%</td><td>0.5%</td><td>69.1%</td><td>0.5%</td><td>1.0%</td><td>70.0%</td><td>0.8%</td><td>0.2%</td></tr><tr><th scope="row">11</th><td>79.2%</td><td>0.5%</td><td>0.6%</td><td>75.0%</td><td>1.3%</td><td>1.0%</td><td>65.8%</td><td>0.5%</td><td>0.4%</td><td>73.3%</td><td>0.0%</td><td>1.7%</td></tr><tr><th scope="row">12</th><td>57.5%</td><td>0.0%</td><td>0.2%</td><td>69.2%</td><td>0.0%</td><td>0.3%</td><td>60.0%</td><td>1.0%</td><td>0.4%</td><td>56.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">13</th><td>75.7%</td><td>0.3%</td><td>0.7%</td><td>78.6%</td><td>0.8%</td><td>1.0%</td><td>78.1%</td><td>1.8%</td><td>0.4%</td><td>88.9%</td><td>0.9%</td><td>0.9%</td></tr><tr><th scope="row">14</th><td>54.5%</td><td>0.5%</td><td>1.4%</td><td>81.0%</td><td>0.0%</td><td>0.2%</td><td>78.5%</td><td>0.7%</td><td>0.5%</td><td>60.7%</td><td>0.9%</td><td>0.5%</td></tr><tr><th scope="row">15</th><td>64.9%</td><td>1.0%</td><td>0.6%</td><td>70.3%</td><td>1.7%</td><td>0.5%</td><td>67.9%</td><td>1.1%</td><td>0.6%</td><td>70.0%</td><td>1.5%</td><td>0.0%</td></tr><tr><th scope="row">16</th><td>68.1%</td><td>0.8%</td><td>0.7%</td><td>90.9%</td><td>0.0%</td><td>0.7%</td><td>75.3%</td><td>0.3%</td><td>0.6%</td><td>72.5%</td><td>0.0%</td><td>0.9%</td></tr><tr><th scope="row">17</th><td>67.4%</td><td>0.2%</td><td>0.2%</td><td>54.3%</td><td>0.6%</td><td>0.5%</td><td>63.9%</td><td>0.4%</td><td>0.5%</td><td>62.5%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">18</th><td>78.7%</td><td>0.5%</td><td>0.8%</td><td>90.3%</td><td>0.0%</td><td>0.9%</td><td>76.3%</td><td>0.0%</td><td>0.6%</td><td>71.9%</td><td>0.0%</td><td>1.0%</td></tr><tr><th scope="row">19</th><td>77.6%</td><td>0.3%</td><td>0.3%</td><td>58.6%</td><td>0.7%</td><td>0.2%</td><td>67.4%</td><td>0.3%</td><td>0.6%</td><td>84.0%</td><td>0.8%</td><td>0.3%</td></tr><tr><th scope="row">20</th><td>73.1%</td><td>0.0%</td><td>0.6%</td><td>79.3%</td><td>0.7%</td><td>0.0%</td><td>69.9%</td><td>0.3%</td><td>1.1%</td><td>78.3%</td><td>0.0%</td><td>0.7%</td></tr><tr><th scope="row">21</th><td>72.5%</td><td>0.3%</td><td>0.4%</td><td>73.1%</td><td>0.0%</td><td>0.5%</td><td>68.3%</td><td>0.5%</td><td>0.4%</td><td>68.2%</td><td>0.8%</td><td>0.5%</td></tr><tr><th scope="row">22</th><td>67.4%</td><td>0.6%</td><td>0.8%</td><td>67.9%</td><td>3.9%</td><td>0.7%</td><td>64.6%</td><td>2.3%</td><td>0.7%</td><td>70.6%</td><td>0.0%</td><td>0.7%</td></tr><tr><th scope="row">23</th><td>70.7%</td><td>0.8%</td><td>0.7%</td><td>76.7%</td><td>0.7%</td><td>0.7%</td><td>66.3%</td><td>0.0%</td><td>0.4%</td><td>82.8%</td><td>0.8%</td><td>0.5%</td></tr><tr><th scope="row">24</th><td>74.1%</td><td>1.1%</td><td>0.3%</td><td>73.9%</td><td>0.9%</td><td>0.4%</td><td>74.7%</td><td>0.9%</td><td>0.6%</td><td>58.3%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">25</th><td>78.1%</td><td>0.3%</td><td>0.7%</td><td>74.1%</td><td>0.0%</td><td>0.2%</td><td>79.8%</td><td>0.0%</td><td>0.4%</td><td>60.0%</td><td>0.0%</td><td>1.5%</td></tr><tr><th scope="row">26</th><td>53.5%</td><td>0.8%</td><td>0.6%</td><td>95.8%</td><td>0.0%</td><td>0.7%</td><td>73.2%</td><td>0.3%</td><td>0.7%</td><td>66.7%</td><td>0.8%</td><td>0.0%</td></tr><tr><th scope="row">27</th><td>77.8%</td><td>0.3%</td><td>0.3%</td><td>59.3%</td><td>0.0%</td><td>0.5%</td><td>53.0%</td><td>0.5%</td><td>0.1%</td><td>86.4%</td><td>0.7%</td><td>0.5%</td></tr><tr><th scope="row">28</th><td>73.4%</td><td>0.7%</td><td>0.2%</td><td>74.3%</td><td>0.8%</td><td>0.7%</td><td>77.1%</td><td>0.3%</td><td>0.8%</td><td>71.4%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">29</th><td>67.0%</td><td>0.3%</td><td>0.6%</td><td>50.0%</td><td>1.0%</td><td>0.0%</td><td>57.5%</td><td>0.6%</td><td>0.2%</td><td>66.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">30</th><td>73.1%</td><td>0.2%</td><td>1.0%</td><td>56.8%</td><td>0.8%</td><td>0.2%</td><td>67.0%</td><td>2.1%</td><td>0.5%</td><td>75.0%</td><td>0.8%</td><td>0.0%</td></tr><tr><th scope="row">31</th><td>78.7%</td><td>0.5%</td><td>0.6%</td><td>80.0%</td><td>1.4%</td><td>0.5%</td><td>76.5%</td><td>1.0%</td><td>1.2%</td><td>82.1%</td><td>0.7%</td><td>0.4%</td></tr><tr><th scope="row">32</th><td>73.3%</td><td>1.2%</td><td>0.6%</td><td>64.7%</td><td>0.0%</td><td>0.7%</td><td>57.4%</td><td>0.0%</td><td>0.7%</td><td>61.1%</td><td>0.8%</td><td>1.0%</td></tr><tr><th scope="row">33</th><td>58.2%</td><td>0.0%</td><td>0.2%</td><td>50.0%</td><td>0.7%</td><td>0.7%</td><td>63.3%</td><td>0.5%</td><td>0.9%</td><td>58.8%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">34</th><td>72.3%</td><td>0.5%</td><td>0.7%</td><td>74.2%</td><td>1.3%</td><td>0.7%</td><td>79.1%</td><td>1.9%</td><td>0.6%</td><td>71.4%</td><td>0.0%</td><td>1.0%</td></tr><tr><th scope="row">35</th><td>60.9%</td><td>1.2%</td><td>0.8%</td><td>48.5%</td><td>0.8%</td><td>0.7%</td><td>71.7%</td><td>0.5%</td><td>0.3%</td><td>50.0%</td><td>1.2%</td><td>1.0%</td></tr><tr><th scope="row">36</th><td>67.7%</td><td>0.5%</td><td>0.6%</td><td>55.0%</td><td>0.9%</td><td>0.4%</td><td>75.0%</td><td>0.5%</td><td>1.0%</td><td>63.4%</td><td>0.6%</td><td>0.7%</td></tr><tr><th scope="row">37</th><td>73.2%</td><td>0.5%</td><td>0.7%</td><td>71.4%</td><td>0.7%</td><td>0.5%</td><td>76.3%</td><td>0.8%</td><td>1.0%</td><td>79.2%</td><td>0.8%</td><td>0.2%</td></tr><tr><th scope="row">38</th><td>64.9%</td><td>1.8%</td><td>1.0%</td><td>77.4%</td><td>0.0%</td><td>1.0%</td><td>71.9%</td><td>0.0%</td><td>0.7%</td><td>66.7%</td><td>0.0%</td><td>1.2%</td></tr><tr><th scope="row">39</th><td>78.3%</td><td>0.3%</td><td>0.3%</td><td>54.3%</td><td>0.0%</td><td>0.0%</td><td>64.2%</td><td>0.5%</td><td>0.3%</td><td>96.7%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">40</th><td>65.2%</td><td>0.7%</td><td>1.1%</td><td>79.2%</td><td>0.0%</td><td>1.0%</td><td>68.2%</td><td>0.8%</td><td>1.0%</td><td>76.2%</td><td>0.0%</td><td>0.7%</td></tr><tr><th scope="row">41</th><td>67.0%</td><td>0.8%</td><td>0.8%</td><td>77.1%</td><td>0.0%</td><td>0.0%</td><td>72.7%</td><td>0.0%</td><td>0.3%</td><td>65.9%</td><td>0.0%</td><td>1.2%</td></tr><tr><th scope="row">42</th><td>73.6%</td><td>0.8%</td><td>0.5%</td><td>77.8%</td><td>0.9%</td><td>0.2%</td><td>81.2%</td><td>0.2%</td><td>0.7%</td><td>65.8%</td><td>2.3%</td><td>0.0%</td></tr><tr><th scope="row">43</th><td>78.3%</td><td>1.1%</td><td>0.2%</td><td>63.2%</td><td>0.0%</td><td>0.0%</td><td>65.7%</td><td>0.5%</td><td>0.6%</td><td>84.6%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">44</th><td>67.1%</td><td>0.2%</td><td>0.3%</td><td>63.0%</td><td>1.8%</td><td>0.5%</td><td>68.8%</td><td>0.8%</td><td>0.7%</td><td>57.9%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">45</th><td>67.1%</td><td>0.7%</td><td>0.3%</td><td>77.3%</td><td>0.0%</td><td>0.4%</td><td>59.5%</td><td>0.0%</td><td>0.6%</td><td>60.0%</td><td>2.3%</td><td>0.5%</td></tr><tr><th scope="row">46</th><td>72.7%</td><td>0.7%</td><td>0.3%</td><td>65.0%</td><td>0.8%</td><td>0.0%</td><td>66.2%</td><td>0.8%</td><td>0.6%</td><td>80.0%</td><td>1.8%</td><td>0.3%</td></tr><tr><th scope="row">47</th><td>72.4%</td><td>0.0%</td><td>0.7%</td><td>68.2%</td><td>0.7%</td><td>1.1%</td><td>65.0%</td><td>0.2%</td><td>1.0%</td><td>75.0%</td><td>0.0%</td><td>1.1%</td></tr><tr><th scope="row">48</th><td>69.6%</td><td>0.0%</td><td>0.7%</td><td>71.4%</td><td>0.0%</td><td>0.9%</td><td>74.0%</td><td>0.8%</td><td>0.3%</td><td>57.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">49</th><td>76.8%</td><td>0.8%</td><td>0.3%</td><td>71.0%</td><td>0.0%</td><td>0.8%</td><td>77.1%</td><td>0.3%</td><td>0.8%</td><td>61.1%</td><td>1.7%</td><td>0.2%</td></tr><tr><th scope="row">50</th><td>77.9%</td><td>0.8%</td><td>1.1%</td><td>78.6%</td><td>0.0%</td><td>1.0%</td><td>73.4%</td><td>0.0%</td><td>0.7%</td><td>77.8%</td><td>0.8%</td><td>1.1%</td></tr><tr><th scope="row">51</th><td>74.3%</td><td>0.8%</td><td>0.1%</td><td>73.9%</td><td>0.0%</td><td>0.5%</td><td>71.2%</td><td>0.0%</td><td>0.5%</td><td>53.8%</td><td>0.0%</td><td>0.2%</td></tr><tr><th scope="row">52</th><td>60.0%</td><td>0.0%</td><td>0.5%</td><td>84.6%</td><td>0.0%</td><td>0.8%</td><td>75.4%</td><td>1.0%</td><td>0.4%</td><td>41.2%</td><td>0.7%</td><td>1.0%</td></tr><tr><th scope="row">53</th><td>71.9%</td><td>1.5%</td><td>0.6%</td><td>75.0%</td><td>0.0%</td><td>1.0%</td><td>67.9%</td><td>0.7%</td><td>0.6%</td><td>65.7%</td><td>3.9%</td><td>0.8%</td></tr><tr><th scope="row">54</th><td>61.1%</td><td>0.8%</td><td>0.8%</td><td>56.0%</td><td>0.0%</td><td>0.6%</td><td>66.7%</td><td>0.2%</td><td>0.7%</td><td>57.1%</td><td>0.9%</td><td>0.0%</td></tr><tr><th scope="row">55</th><td>57.3%</td><td>0.5%</td><td>1.0%</td><td>79.2%</td><td>0.9%</td><td>0.8%</td><td>72.9%</td><td>0.6%</td><td>0.4%</td><td>42.9%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">56</th><td>76.7%</td><td>0.3%</td><td>0.2%</td><td>71.4%</td><td>0.7%</td><td>0.0%</td><td>67.2%</td><td>0.3%</td><td>0.3%</td><td>64.3%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">57</th><td>58.7%</td><td>0.6%</td><td>0.3%</td><td>72.7%</td><td>0.0%</td><td>0.0%</td><td>72.3%</td><td>0.3%</td><td>0.2%</td><td>31.2%</td><td>1.1%</td><td>0.0%</td></tr><tr><th scope="row">58</th><td>64.4%</td><td>0.3%</td><td>0.7%</td><td>65.2%</td><td>0.0%</td><td>0.6%</td><td>74.7%</td><td>1.6%</td><td>1.0%</td><td>42.1%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">59</th><td>64.0%</td><td>1.2%</td><td>0.5%</td><td>57.1%</td><td>0.0%</td><td>0.9%</td><td>65.2%</td><td>0.2%</td><td>0.5%</td><td>67.9%</td><td>0.0%</td><td>0.8%</td></tr><tr><th scope="row">60</th><td>71.4%</td><td>0.6%</td><td>0.8%</td><td>70.8%</td><td>0.0%</td><td>0.0%</td><td>71.4%</td><td>0.0%</td><td>0.1%</td><td>58.3%</td><td>0.8%</td><td>1.1%</td></tr><tr><th scope="row">61</th><td>66.7%</td><td>0.0%</td><td>0.9%</td><td>66.7%</td><td>1.1%</td><td>0.3%</td><td>73.6%</td><td>0.9%</td><td>0.6%</td><td>64.7%</td><td>0.0%</td><td>0.9%</td></tr><tr><th scope="row">62</th><td>75.0%</td><td>0.3%</td><td>0.3%</td><td>72.2%</td><td>0.9%</td><td>0.3%</td><td>64.7%</td><td>0.6%</td><td>0.4%</td><td>84.6%</td><td>0.0%</td><td>0.3%</td></tr><tr><th scope="row">63</th><td>64.0%</td><td>0.5%</td><td>0.6%</td><td>62.5%</td><td>0.0%</td><td>0.6%</td><td>76.9%</td><td>0.0%</td><td>0.9%</td><td>70.6%</td><td>1.1%</td><td>0.4%</td></tr><tr><th scope="row">64</th><td>68.9%</td><td>0.0%</td><td>0.9%</td><td>89.3%</td><td>2.0%</td><td>1.1%</td><td>77.8%</td><td>0.5%</td><td>1.0%</td><td>52.4%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">65</th><td>64.8%</td><td>0.0%</td><td>0.5%</td><td>54.5%</td><td>0.0%</td><td>0.7%</td><td>78.8%</td><td>0.6%</td><td>0.6%</td><td>66.7%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">66</th><td>66.7%</td><td>0.6%</td><td>0.5%</td><td>60.0%</td><td>0.0%</td><td>0.0%</td><td>68.4%</td><td>0.8%</td><td>0.4%</td><td>71.4%</td><td>1.0%</td><td>0.0%</td></tr><tr><th scope="row">67</th><td>72.0%</td><td>0.3%</td><td>0.8%</td><td>82.4%</td><td>1.2%</td><td>0.0%</td><td>73.8%</td><td>0.6%</td><td>0.9%</td><td>56.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">68</th><td>70.1%</td><td>1.5%</td><td>0.8%</td><td>62.5%</td><td>1.2%</td><td>0.3%</td><td>65.6%</td><td>0.9%</td><td>0.3%</td><td>80.0%</td><td>0.0%</td><td>1.1%</td></tr><tr><th scope="row">69</th><td>78.3%</td><td>0.3%</td><td>0.4%</td><td>90.0%</td><td>0.0%</td><td>0.0%</td><td>74.6%</td><td>0.0%</td><td>0.5%</td><td>66.7%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">70</th><td>70.4%</td><td>0.5%</td><td>0.1%</td><td>53.3%</td><td>0.0%</td><td>0.4%</td><td>73.5%</td><td>1.2%</td><td>0.4%</td><td>90.0%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">71</th><td>80.6%</td><td>0.6%</td><td>0.6%</td><td>82.4%</td><td>0.0%</td><td>1.2%</td><td>59.7%</td><td>0.3%</td><td>0.7%</td><td>44.4%</td><td>1.0%</td><td>0.0%</td></tr><tr><th scope="row">72</th><td>78.1%</td><td>0.0%</td><td>0.5%</td><td>81.8%</td><td>0.0%</td><td>0.0%</td><td>67.9%</td><td>0.3%</td><td>0.4%</td><td>77.8%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">73</th><td>72.7%</td><td>0.3%</td><td>0.4%</td><td>66.7%</td><td>0.0%</td><td>0.0%</td><td>60.8%</td><td>0.9%</td><td>0.4%</td><td>38.5%</td><td>0.0%</td><td>0.4%</td></tr><tr><th scope="row">74</th><td>72.2%</td><td>0.3%</td><td>0.6%</td><td>69.2%</td><td>0.0%</td><td>1.3%</td><td>70.3%</td><td>0.6%</td><td>0.4%</td><td>66.7%</td><td>0.0%</td><td>0.5%</td></tr><tr><th scope="row">75</th><td>75.5%</td><td>0.6%</td><td>0.9%</td><td>58.3%</td><td>0.0%</td><td>0.9%</td><td>77.8%</td><td>0.6%</td><td>0.3%</td><td>60.0%</td><td>0.0%</td><td>1.0%</td></tr><tr><th scope="row">76</th><td>64.1%</td><td>0.3%</td><td>0.6%</td><td>75.0%</td><td>0.0%</td><td>0.0%</td><td>67.2%</td><td>0.3%</td><td>0.1%</td><td>45.5%</td><td>1.6%</td><td>1.7%</td></tr><tr><th scope="row">77</th><td>70.3%</td><td>1.0%</td><td>0.5%</td><td>84.6%</td><td>0.0%</td><td>0.5%</td><td>71.6%</td><td>0.3%</td><td>0.3%</td><td>75.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">78</th><td>71.4%</td><td>1.0%</td><td>0.6%</td><td>84.6%</td><td>0.0%</td><td>0.5%</td><td>71.4%</td><td>1.6%</td><td>0.6%</td><td>66.7%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">79</th><td>57.7%</td><td>0.3%</td><td>0.6%</td><td>66.7%</td><td>0.0%</td><td>0.0%</td><td>81.4%</td><td>0.4%</td><td>0.3%</td><td>55.6%</td><td>0.0%</td><td>1.6%</td></tr><tr><th scope="row">80</th><td>59.0%</td><td>0.0%</td><td>0.3%</td><td>73.7%</td><td>0.0%</td><td>0.0%</td><td>57.7%</td><td>1.3%</td><td>0.4%</td><td>47.1%</td><td>0.0%</td><td>1.2%</td></tr><tr><th scope="row">81</th><td>75.7%</td><td>0.7%</td><td>0.9%</td><td>50.0%</td><td>0.0%</td><td>0.0%</td><td>64.4%</td><td>1.1%</td><td>0.7%</td><td>66.7%</td><td>0.0%</td><td>1.3%</td></tr><tr><th scope="row">82</th><td>61.1%</td><td>0.4%</td><td>0.3%</td><td>46.2%</td><td>2.1%</td><td>0.7%</td><td>70.5%</td><td>0.6%</td><td>0.5%</td><td>58.3%</td><td>0.0%</td><td>0.6%</td></tr><tr><th scope="row">83</th><td>72.0%</td><td>0.4%</td><td>0.5%</td><td>71.4%</td><td>0.0%</td><td>0.0%</td><td>66.1%</td><td>0.0%</td><td>0.8%</td><td>85.7%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">84</th><td>64.6%</td><td>0.0%</td><td>1.6%</td><td>70.0%</td><td>0.0%</td><td>0.0%</td><td>73.8%</td><td>0.7%</td><td>0.4%</td><td>58.3%</td><td>0.0%</td><td>0.8%</td></tr><tr><th scope="row">85</th><td>72.9%</td><td>0.9%</td><td>1.0%</td><td>75.0%</td><td>0.0%</td><td>2.3%</td><td>77.0%</td><td>0.0%</td><td>1.7%</td><td>62.5%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">86</th><td>70.7%</td><td>0.3%</td><td>0.4%</td><td>100.0%</td><td>0.0%</td><td>0.8%</td><td>69.8%</td><td>0.4%</td><td>0.6%</td><td>44.4%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">87</th><td>71.1%</td><td>0.7%</td><td>0.2%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>73.7%</td><td>0.0%</td><td>0.7%</td><td>33.3%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">88</th><td>70.9%</td><td>1.2%</td><td>0.3%</td><td>100.0%</td><td>3.7%</td><td>0.0%</td><td>66.7%</td><td>1.4%</td><td>0.1%</td><td>75.0%</td><td>5.6%</td><td>0.0%</td></tr><tr><th scope="row">89</th><td>61.7%</td><td>0.3%</td><td>0.7%</td><td>25.0%</td><td>0.0%</td><td>0.0%</td><td>66.0%</td><td>0.4%</td><td>0.7%</td><td>37.5%</td><td>0.0%</td><td>4.2%</td></tr><tr><th scope="row">90</th><td>70.2%</td><td>0.4%</td><td>0.7%</td><td>80.0%</td><td>0.0%</td><td>0.0%</td><td>66.1%</td><td>0.4%</td><td>0.5%</td><td>66.7%</td><td>0.0%</td><td>0.9%</td></tr><tr><th scope="row">91</th><td>75.0%</td><td>2.5%</td><td>0.3%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>75.0%</td><td>0.7%</td><td>0.1%</td><td>0.0%</td><td>0.0%</td><td>1.4%</td></tr><tr><th scope="row">92</th><td>55.6%</td><td>0.0%</td><td>0.3%</td><td>28.6%</td><td>0.0%</td><td>0.0%</td><td>64.3%</td><td>0.4%</td><td>0.7%</td><td>60.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">93</th><td>72.5%</td><td>0.0%</td><td>0.2%</td><td>100.0%</td><td>0.0%</td><td>2.1%</td><td>84.6%</td><td>0.7%</td><td>1.0%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">94</th><td>71.9%</td><td>0.0%</td><td>0.9%</td><td>100.0%</td><td>0.0%</td><td>2.2%</td><td>80.4%</td><td>0.7%</td><td>0.3%</td><td>33.3%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">95</th><td>50.8%</td><td>0.0%</td><td>0.7%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>74.4%</td><td>0.3%</td><td>0.6%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">96</th><td>65.0%</td><td>0.7%</td><td>0.8%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>71.2%</td><td>0.4%</td><td>0.6%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">97</th><td>77.6%</td><td>0.0%</td><td>0.0%</td><td>50.0%</td><td>0.0%</td><td>0.0%</td><td>62.1%</td><td>0.0%</td><td>0.2%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">98</th><td>70.4%</td><td>0.0%</td><td>1.3%</td><td>0.0%</td><td>0.0%</td><td>0.0%</td><td>64.0%</td><td>0.8%</td><td>0.4%</td><td>–</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">99</th><td>68.3%</td><td>0.0%</td><td>0.7%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td><td>65.9%</td><td>1.1%</td><td>0.3%</td><td>100.0%</td><td>0.0%</td><td>0.0%</td></tr><tr><th scope="row">100</th><td>73.2%</td><td>0.4%</td><td>0.5%</td><td>–</td><td>0.0%</td><td>0.0%</td><td>68.8%</td><td>0.4%</td><td>0.6%</td><td>–</td><td>0.0%</td><td>0.0%</td></tr></tbody></table></div></details><h2>Per-contig summary</h2><section class="card contigs"><p class="soft">Showing 1 of 1 contigs, ranked by mapped fragments. <a href="citlali.json">All counts in JSON</a>.</p><div class="scroll"><table class="num"><thead><tr><th scope="col">Contig</th><th scope="col">Mapped fragments</th><th scope="col">CG</th><th scope="col">CHG</th><th scope="col">CHH</th></tr></thead><tbody><tr><th scope="row">chr22_slice</th><td>8,000</td><td>67.91% (5,802/2,742)</td><td>0.49% (204/41,822)</td><td>0.55% (735/133,017)</td></tr></tbody></table></div><p class="soft note">Cells show the methylated fraction (methylated/unmethylated molecule calls).</p></section><h2>Files</h2><section class="card"><div class="scroll"><table><tbody><tr><th scope="row">Alignments</th><td><a href="alignments.bam"><code>alignments.bam</code></a></td></tr><tr><th scope="row">Alignment index</th><td><a href="alignments.bam.bai"><code>alignments.bam.bai</code></a></td></tr><tr><th scope="row">CpG coverage</th><td><a href="methylation.cov.gz"><code>methylation.cov.gz</code></a></td></tr><tr><th scope="row">Fragments, for <code>citlali export</code></th><td><a href="mapping.citlali-fragments"><code>mapping.citlali-fragments</code></a></td></tr><tr><th scope="row">All counts of this report</th><td><a href="citlali.json"><code>citlali.json</code></a></td></tr></tbody></table></div></section><h2>Details</h2><details><summary>Settings</summary><div class="scroll"><table><tbody><tr><th scope="row">Command</th><td>citlali run meth</td></tr><tr><th scope="row">Maximum unsequenced mate gap</th><td>1000 bp</td></tr><tr><th scope="row">Trimmed at the read start (5′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Trimmed at the read end (3′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Ignored at the read start (5′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Ignored at the read end (3′)</th><td>R1 0, R2 0 bases</td></tr><tr><th scope="row">Duplicate grouping</th><td>By fragment coordinates</td></tr><tr><th scope="row">Mapping threads</th><td>9</td></tr><tr><th scope="row">Memory budget</th><td>7.3 GiB</td></tr><tr><th scope="row">Run time</th><td>11.0 s</td></tr></tbody></table></div></details><details><summary>Checksums</summary><div class="scroll"><table><tbody><tr><th scope="row">Reference</th><td><code>sha256:eac095869d817d750d41b3213e0cd25a65ed5ac5c2b07cf96a0ee7a4ec97af83</code></td></tr><tr><th scope="row"><code>alignments.bam</code></th><td><code>7b3efe7e24935fe046ac527dde8ff5360203545943feac9656f978d2aaca25dd</code></td></tr><tr><th scope="row"><code>alignments.bam.bai</code></th><td><code>6ad427f01332c5bb2d6461914d15b069bf2cd27ae6c10730dc4805df6fea7910</code></td></tr><tr><th scope="row"><code>methylation.cov.gz</code></th><td><code>80e5af2e81208e293947e9c180644967d235cd8937c3008f4524f02f80d6615a</code></td></tr></tbody></table></div></details></main></body></html>

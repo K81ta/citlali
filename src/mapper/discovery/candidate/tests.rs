@@ -40,6 +40,10 @@ struct Genome {
 }
 
 fn genome(contigs: &[Vec<u8>]) -> Genome {
+    genome_in(contigs, DNA)
+}
+
+fn genome_in(contigs: &[Vec<u8>], space: SearchSpace) -> Genome {
     let dir = tempfile::tempdir().unwrap();
     let (fasta, artifact) = (dir.path().join("r.fa"), dir.path().join("ref"));
     let mut text = Vec::new();
@@ -51,7 +55,7 @@ fn genome(contigs: &[Vec<u8>]) -> Genome {
     std::fs::write(&fasta, text).unwrap();
     prepare_reference(&fasta, &artifact).unwrap();
     let reference = CanonicalReference::open(&artifact).unwrap();
-    let index = SearchIndex::open(&artifact, DNA, &reference).unwrap();
+    let index = SearchIndex::open(&artifact, space, &reference).unwrap();
     Genome {
         _dir: dir,
         reference,
@@ -110,13 +114,137 @@ fn exact(query: usize, contig_id: u64, start: usize, length: usize) -> Candidate
         support_reference_start: start as u64,
         support_reference_end: (start + length) as u64,
         sampling: Sampling::NONE,
+        mismatches: Mismatches::default(),
         max_word_conflicts: 0,
     }
 }
 
 #[test]
+fn work_ranking_uses_evidence_not_raw_window_length() {
+    // For a 15-base exact word, both variants have a flank score of four.
+    let mut long_copy = vec![b'A'; 31];
+    for q in [6, 7, 23, 24] {
+        long_copy[q] = b'C';
+    }
+    let g = genome(&[vec![b'A'; 19], long_copy]);
+    let q = [route(ReadRole::R1, &[b'A'; 31])];
+    let mut short = exact(0, 0, 0, 19);
+    short.query_start = 6;
+    short.query_end = 25;
+    let mut long = exact(0, 1, 0, 31);
+    long.mismatches = Mismatches(1 << 24 | 1 << 23 | 1 << 7 | 1 << 6);
+    let mut seeds = vec![short, long];
+    let ranks = chain(&g.reference, &q, &seeds).unwrap();
+    assert_eq!((ranks[0].score, ranks[1].score), (19, 19));
+    assert!(truncate(&mut seeds, 1));
+    // Equal score; the original reference-order tiebreak decides.
+    assert_eq!(seeds, [short]);
+}
+
+#[test]
+fn coalesced_windows_charge_each_transformed_difference_once() {
+    // The seed [0,12) and the seed [8,20) both cover the difference at 10.
+    // The longer merged span should charge it once, plus one new error at 18.
+    let query = [b'A'; 20];
+    let mut genome_bases = query;
+    genome_bases[10] = b'C';
+    genome_bases[18] = b'C';
+    let g = genome(&[vec![b'T'; 5], genome_bases.to_vec()]);
+    let q = [route(ReadRole::R1, &query)];
+    let mut first = exact(0, 1, 0, 12);
+    first.mismatches = Mismatches(1 << 1);
+    let mut second = exact(0, 1, 8, 12);
+    second.query_start = 8;
+    second.query_end = 20;
+    second.mismatches = Mismatches(1 << 9 | 1 << 1);
+    let mut seeds = vec![first, second, second];
+    merge(&g.reference, &q, &mut seeds).unwrap();
+    assert_eq!(seeds.len(), 1);
+    let merged = seeds[0];
+    assert_eq!(
+        (
+            merged.query_start,
+            merged.query_end,
+            merged.mismatches.total(),
+            merged.score()
+        ),
+        (0, 20, 2, 14)
+    );
+    for length in 0..=20 {
+        let expected = [10, 18].iter().filter(|&&q| q >= 20 - length).count();
+        assert_eq!(
+            merged.suffix_mismatches(length, &g.reference, &q).unwrap() as usize,
+            expected
+        );
+    }
+}
+
+#[test]
+fn repeated_compaction_preserves_suffix_counts_when_a_mask_overflows() {
+    let query = [b'A'; 50];
+    let mut sequence = query;
+    for q in [1, 27, 39, 48] {
+        sequence[q] = b'C';
+    }
+    let g = genome(&[vec![b'T'; 9], sequence.to_vec()]);
+    let q = [route(ReadRole::R1, &query)];
+    let seed = |start: usize, end: usize, errors: &[usize]| {
+        let mut s = exact(0, 1, start, end - start);
+        s.query_start = start;
+        s.query_end = end;
+        s.mismatches = Mismatches(
+            errors
+                .iter()
+                .fold(0, |mask, &p| mask | (1 << (end - p - 1))),
+        );
+        s
+    };
+    let mut seeds = vec![seed(0, 31, &[1, 27])];
+    for (start, end, errors, expected_mask) in [
+        (20, 32, &[27][..], Some(1 << 30 | 1 << 4)),
+        (22, 33, &[27][..], None),
+        (24, 43, &[27, 39][..], None),
+        (36, 50, &[39, 48][..], None),
+    ] {
+        seeds.push(seed(start, end, errors));
+        merge(&g.reference, &q, &mut seeds).unwrap();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].mismatches.mask(), expected_mask);
+        assert_eq!(seeds[0].query_end, end);
+        for n in 0..=end {
+            let expected = sequence[end - n..end]
+                .iter()
+                .filter(|&&b| b == b'C')
+                .count();
+            assert_eq!(
+                seeds[0].suffix_mismatches(n, &g.reference, &q).unwrap() as usize,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn chaining_charges_only_discrepancies_in_new_query_and_reference_support() {
+    let mut seq = vec![b'A'; 32];
+    // The second diagonal has one mismatch in its five newly credited bases.
+    seq[18] = b'C';
+    let g = genome(&[seq]);
+    let q = [route(ReadRole::R1, &[b'A'; 32])];
+    let first = exact(0, 0, 0, 16);
+    let mut second = exact(0, 0, 11, 11);
+    second.query_start = 10;
+    second.query_end = 21;
+    second.mismatches = Mismatches(1 << 3);
+    let ranks = chain(&g.reference, &q, &[first, second]).unwrap();
+    // 16 previous, +2 newly covered, -4 for the one-base diagonal shift.
+    assert_eq!((ranks[1].parent, ranks[1].score), (0, 14));
+}
+
+#[test]
 fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
     let genome = genome(&[random(1, 100)]);
+    let queries = [route(ReadRole::R1, &[b'A'; 18])];
     let mut short = exact(0, 0, 44, 12);
     short.sampling = Sampling::WORD_TIES_DROPPED;
     let mut long = exact(0, 0, 44, 18);
@@ -129,7 +257,7 @@ fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
     ] {
         long.sampling = mark;
         let mut seeds = vec![short, long];
-        merge(&genome.reference, &mut seeds);
+        merge(&genome.reference, &queries, &mut seeds).unwrap();
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0].sampling, expected);
     }
@@ -139,6 +267,7 @@ fn coalesced_anchor_keeps_all_marks_unless_a_word_is_clean() {
 fn seeds_beside_contig_ends_do_not_change_what_is_dropped() {
     let contigs: Vec<_> = (0..40).map(|i| random(300 + i, 60)).collect();
     let genome = genome(&contigs);
+    let queries = [route(ReadRole::R1, &[b'A'; 60])];
     // At each place, seeds of the same length differ only in their diagonal.
     let mut seeds = Vec::new();
     for contig in 0..40 {
@@ -154,7 +283,7 @@ fn seeds_beside_contig_ends_do_not_change_what_is_dropped() {
     let mut expected = seeds.clone();
     expected.sort_by_key(key);
     let mut kept = seeds;
-    merge(&genome.reference, &mut kept);
+    merge(&genome.reference, &queries, &mut kept).unwrap();
     assert_eq!(kept.len(), expected.len());
     assert_ne!(
         kept.iter().map(key).collect::<Vec<_>>(),
@@ -467,9 +596,10 @@ fn a_repetitive_mate_leaves_room_for_the_other() {
 #[test]
 fn only_inward_facing_mates_support_each_other() {
     let queries = pair(&[b'A'; 50], &[b'A'; 50]);
+    let reference = genome(&[vec![b'A'; 7000]]);
     let supported = |r2| {
         let seeds = [exact(0, 0, 5000, 50), exact(1, 0, r2, 50)];
-        let mut chains = chain(&seeds);
+        let mut chains = chain(&reference.reference, &queries, &seeds).unwrap();
         pair_support(&seeds, &mut chains, &queries, 100, 1000);
         [chains[0].partner, chains[1].partner] == [Some(1), Some(0)]
     };
@@ -498,6 +628,130 @@ fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     assert!(at(0) >= seeds * (std::mem::size_of::<CandidateWindow>() + remembered) + selection);
 }
 
+#[test]
+fn converted_score_ties_use_each_hits_own_flanks() {
+    let seed = b"CGTTAGCG".as_slice();
+    for (space, conversion) in [
+        (SearchSpace::C2t, MethConversion::C2T),
+        (SearchSpace::G2a, MethConversion::G2A),
+    ] {
+        let with_flank = |flank: &[u8]| {
+            [seed, flank]
+                .concat()
+                .into_iter()
+                .map(|b| {
+                    if space == SearchSpace::G2a && b != b'N' {
+                        complement(b)
+                    } else {
+                        b
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let contigs = [with_flank(b"ACGAGGCC"), with_flank(b"TCGTATGT")];
+        let genome = genome_in(&contigs, space);
+        let mut query = route(ReadRole::R1, &with_flank(b"ACNTACGT"));
+        query.comparison = ComparisonPolicy::Meth(conversion);
+        let queries = [query];
+        let mut found = Vec::new();
+        collect(
+            &genome.reference,
+            &genome.index,
+            0,
+            &queries[0],
+            Probe::Independent,
+            &mut DiscoverState::default(),
+            |window| {
+                if window.query_start == 0 && window.support_reference_start == 0 {
+                    // In the long window, the N and the ordinary mismatch are
+                    // penalized, but the C/T (or G/A) at offset 13 is not.
+                    for start in 0..window.query_end {
+                        let expected = (start..window.query_end)
+                            .filter(|&q| {
+                                let digit = space.digit(queries[0].bases[q]);
+                                digit.is_none()
+                                    || digit != space.digit(contigs[window.contig_id as usize][q])
+                            })
+                            .count();
+                        assert_eq!(
+                            window.suffix_mismatches(
+                                window.query_end - start,
+                                &genome.reference,
+                                &queries
+                            )? as usize,
+                            expected
+                        );
+                    }
+                    found.push((
+                        window.contig_id,
+                        window.query_end,
+                        window.score(),
+                        window.max_word_conflicts,
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        // The lengths differ by six; the same eight-base word plus two points
+        // of flank evidence gives both seeds ten points.
+        assert!(found.contains(&(0, 10, 10, 0)));
+        assert!(found.contains(&(1, 16, 10, 1)));
+    }
+}
+
+#[test]
+fn a_bare_word_is_enough_for_dense_but_not_sparse_queries_on_a_small_reference() {
+    let origin = b"AGTATGAAGAGTTAGTA";
+    for (space, comparison) in [
+        (DNA, ComparisonPolicy::Dna),
+        (
+            SearchSpace::C2t,
+            ComparisonPolicy::Meth(MethConversion::C2T),
+        ),
+        (
+            SearchSpace::G2a,
+            ComparisonPolicy::Meth(MethConversion::G2A),
+        ),
+    ] {
+        // 100 kb selects k=8 for DNA and k=9 in both converted spaces.
+        let genome = genome_in(&[origin.to_vec(), vec![b'N'; 100_000]], space);
+        let k = genome.index.key_len();
+        assert_eq!(
+            (k, genome.index.stride()),
+            (if space == DNA { 8 } else { 9 }, 1)
+        );
+        let boundary = 2 * (k + 1);
+        for (length, matched, expected) in [
+            (boundary - 1, k, true),
+            (boundary, k, false),
+            (boundary, k + 1, true),
+        ] {
+            let mut bases = vec![b'N'; length];
+            bases[..matched].copy_from_slice(&origin[..matched]);
+            let mut query = route(ReadRole::R1, &bases);
+            query.comparison = comparison;
+            let mut found = false;
+            collect(
+                &genome.reference,
+                &genome.index,
+                0,
+                &query,
+                Probe::Independent,
+                &mut DiscoverState::default(),
+                |w| {
+                    if w.contig_id == 0 && w.query_start == 0 && w.support_reference_start == 0 {
+                        found = true;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(found, expected, "{space:?} len={length} matched={matched}");
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 #[test]
 fn thinned_hits_are_counted_without_resolving_them() {
@@ -507,7 +761,6 @@ fn thinned_hits_are_counted_without_resolving_them() {
         .map(|i| [random(700 + i, 20), repeat.clone(), random(900 + i, 20)].concat())
         .collect();
     let genome = genome(&contigs);
-    let k = genome.index.key_len();
     // Every word extends over more than two bases. All copies extend equally.
     let period = genome.index.stride() + 1;
     let (mut thinned, mut next, mut found) = (0, 0, 0);
@@ -516,18 +769,13 @@ fn thinned_hits_are_counted_without_resolving_them() {
         .index
         .matching_words(
             &genome.reference,
-            crate::search::batch::WordQuery {
-                bases: &repeat,
-                limit: max_postings(),
-                min_flank: (genome.index.stride() - 1).min(3),
-            },
+            genome.index.word_query(&repeat, max_postings()),
             &mut state.scratch,
             |word| {
                 let Some(hit) = word.hits.first() else {
                     return Ok(());
                 };
-                let length = k + usize::from(hit.left + hit.right);
-                let keep = if length < k + 3 { 2 } else { PER_WORD };
+                let keep = if hit.score < 3 { 2 } else { PER_WORD };
                 let kept = if word.hits.len() <= keep {
                     word.hits.len()
                 } else if word.start < next {

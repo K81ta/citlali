@@ -348,6 +348,7 @@ pub(super) fn rescue(
                     support_reference_end: first + run.len() as u64,
                     // Unseen copies of the locus have a mate of their own.
                     sampling: Sampling::MATE_CORRIDOR.when(dropped || seed.sampling.marked()),
+                    mismatches: super::Mismatches::default(),
                     max_word_conflicts: 0,
                 },
             });

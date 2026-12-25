@@ -1,6 +1,6 @@
 # Reference Artifact
 
-The current reference artifact is format 3.
+The current reference artifact is format 4.
 
 ```text
 REF_DIR/
@@ -33,7 +33,7 @@ Rebuild older prepared references from the original FASTA in a new directory. To
 
 ## Sampling and coordinates
 
-Sampling begins at position zero of each contig. The word length is the floor of the logarithm of the total reference base count in the search alphabet's radix, minus one, clamped to a minimum of eight and a maximum of twelve bases in DNA or fifteen in C2T and G2A. The sampling stride is the word length minus seven, capped at six. A sampled word must fit inside its contig and contain only definite bases. C2T and G2A transformations preserve canonical coordinates.
+Sampling begins at position zero of each contig. The word length is the floor of the logarithm of the total reference base count in the search alphabet's radix, minus one, clamped to a minimum of eight and a maximum of twelve bases in DNA or fifteen in C2T and G2A. The sampling stride is the largest odd integer no greater than the word length minus seven. Word lengths 8–9, 10–11, 12–13, and 14–15 use strides 1, 3, 5, and 7, respectively. A sampled word must fit inside its contig and contain only definite bases. C2T and G2A transformations preserve canonical coordinates.
 
 ## Components
 
@@ -47,7 +47,7 @@ Sampling begins at position zero of each contig. The word length is the floor of
 | `search/c2t/index.bin` | Coordinate index using the A, C/T, G alphabet in that order |
 | `search/g2a/index.bin` | Coordinate index using the A/G, C, T alphabet in that order |
 
-The manifest contains only `format` (the integer `3`) and `contigs`. Each contig has a `name`, a `length` in bases, and an `m5` field containing the 32 hexadecimal digits of its SAM M5. In array order, each contig begins where its predecessor ends; packing continues across contig boundaries.
+The manifest contains only `format` (the integer `4`) and `contigs`. Each contig has a `name`, a `length` in bases, and an `m5` field containing the 32 hexadecimal digits of its SAM M5. In array order, each contig begins where its predecessor ends; packing continues across contig boundaries.
 
 The binary components do not contain checksums or reference IDs. Checks catch malformed structure and truncation, but cannot detect all altered bytes or distinguish files from different references that have the same layout. Keep the directory together and use an external checksum to verify a transfer.
 
