@@ -242,7 +242,6 @@ pub(super) struct CoverageWriter<'a> {
     cpg_report: Option<CpgReportWriter<'a>>,
     merged_coverage: Option<MergedCoverageWriter<'a>>,
     reference: &'a CanonicalReference,
-    records_written: u64,
 }
 
 impl<'a> CoverageWriter<'a> {
@@ -319,15 +318,11 @@ impl<'a> CoverageWriter<'a> {
             cpg_report,
             merged_coverage,
             reference,
-            records_written: 0,
         })
     }
 
     pub(super) fn finish(self) -> Result<CoverageStats, SiteAggregationError> {
-        let digest = self
-            .coverage
-            .map(|table| table.finish().map(|stats| stats.sha256))
-            .transpose()?;
+        let coverage = self.coverage.map(TableWriter::finish).transpose()?;
         let cx_report = self.cx_report.map(CxReportWriter::finish).transpose()?;
         let cpg_report = self.cpg_report.map(CpgReportWriter::finish).transpose()?;
         let merged_coverage = self
@@ -335,8 +330,8 @@ impl<'a> CoverageWriter<'a> {
             .map(MergedCoverageWriter::finish)
             .transpose()?;
         Ok(CoverageStats {
-            records_written: self.records_written,
-            digest,
+            records_written: coverage.as_ref().map_or(0, |stats| stats.rows),
+            digest: coverage.map(|stats| stats.sha256),
             cx_report,
             cpg_report,
             merged_coverage,
@@ -361,11 +356,10 @@ impl<'a> CoverageWriter<'a> {
         if let Some(merged) = &mut self.merged_coverage {
             merged.write_site(key, methylated, unmethylated)?;
         }
-        let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
+        let Some(coverage) = &mut self.coverage else {
             return Ok(());
         };
-        self.records_written += 1;
-        let Some(coverage) = &mut self.coverage else {
+        let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
             return Ok(());
         };
         let contig = self
