@@ -58,6 +58,8 @@ Further pieces of a split fragment are placed from the same hits or by extending
 
 The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
+Exact words require definite bases. In alignment scoring, an IUPAC read symbol such as `R` supplies evidence for its allowed bases (`A` or `G`), not for one base chosen from that set. `N` supplies no evidence. An ambiguous reference base supplies no genomic score.
+
 ## Split fragments
 
 CITLALI compares contiguous and split placements. The score includes insertions, deletions, unassigned bases and a cost for each additional genomic source.
