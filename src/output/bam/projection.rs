@@ -9,9 +9,7 @@ use crate::fragment_record::{
 use crate::input::ReadRole;
 use crate::reference::CanonicalReference;
 
-use super::sort_record::{
-    BamDuplicateState, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord,
-};
+use super::encode::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
 
 #[derive(Clone, Copy)]
 struct BamRead<'a> {
@@ -33,7 +31,6 @@ impl BamRead<'_> {
 #[derive(Clone)]
 struct DraftRecord {
     segment_index: Option<usize>,
-    piece_index: usize,
     ref_id: i32,
     pos: i32,
     end: i32,
@@ -150,11 +147,10 @@ fn project_mate(
                 read,
                 geometry,
             )?;
-            for (piece_index, piece) in pieces.into_iter().enumerate() {
+            for piece in pieces {
                 let reverse = segment.orientation.reverses(role);
                 records.push(DraftRecord {
                     segment_index: Some(segment_index),
-                    piece_index,
                     ref_id: i32::try_from(segment.contig_id)
                         .map_err(|_| "BAM reference id exceeds i32".to_owned())?,
                     pos: i32::try_from(piece.pos)
@@ -177,7 +173,6 @@ fn project_mate(
     if records.is_empty() {
         records.push(DraftRecord {
             segment_index: None,
-            piece_index: 0,
             ref_id: -1,
             pos: -1,
             end: -1,
@@ -387,15 +382,12 @@ fn finalize_mate_records(
             sa: sa.get(index).cloned().flatten(),
             mate_cigar: mate_primary.map(|mate| mate.cigar.clone()),
             ordinal,
-            mate_rank: role as u8,
             segment_rank: match record.segment_index {
                 Some(value) => {
                     u32::try_from(value).map_err(|_| "BAM segment rank exceeds u32".to_owned())?
                 }
                 None => u32::MAX,
             },
-            piece_rank: u32::try_from(record.piece_index)
-                .map_err(|_| "BAM piece rank exceeds u32".to_owned())?,
         });
     }
     Ok(())
@@ -834,7 +826,6 @@ pub(super) fn project_record_fragment(
             BamProjectedRecord {
                 conversion,
                 record: alignment,
-                duplicate_state: BamDuplicateState::Singleton,
                 multi_source,
                 equal_best: record.equal_best_distinct_identity,
             }

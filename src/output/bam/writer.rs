@@ -1,7 +1,7 @@
-//! SAM projection encoding, BGZF BAM, and synchronized BAI/CSI output.
+//! BAM header, BGZF BAM, and synchronized BAI/CSI output.
 
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 use noodles_bam::{self as bam, bai};
@@ -10,51 +10,39 @@ use noodles_core::Position;
 use noodles_csi::{
     self as csi,
     binning_index::{
-        index::reference_sequence::{
-            bin::Chunk,
-            index::{BinnedIndex, LinearIndex},
+        index::{
+            reference_sequence::{
+                bin::Chunk,
+                index::{BinnedIndex, LinearIndex},
+                Bin,
+            },
+            Index, ReferenceSequence,
         },
-        Indexer,
+        BinningIndex as _, Indexer, ReferenceSequence as _,
     },
 };
-use noodles_sam::{
-    self as sam,
-    alignment::{
-        io::Write as _,
-        record::{
-            cigar::{op::Kind as SamCigarKind, Op as SamCigarOp},
-            data::field::Tag,
-            Flags, MappingQuality,
-        },
-        record_buf::{
-            data::field::Value as SamValue, Cigar as SamCigar, Data as SamData,
-            QualityScores as SamQualityScores, RecordBuf, Sequence as SamSequence,
-        },
-    },
-};
+use noodles_sam::{self as sam, alignment::record::Flags};
 
-use crate::fragment_record::{ChemistryComparison, LibraryMetadata};
+use crate::fragment_record::LibraryMetadata;
 use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::{hex_lower, Sha256Writer};
 
-use super::index::{CSI_DEPTH, CSI_MIN_SHIFT};
-use super::sort_record::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
+use super::duplicate_states::DuplicateState;
+use super::encode::push_text;
+use super::sort_record::BamRecord;
 use super::{io_error, BamIndexKind, BamOutputError, SamPlatform};
-
-const EQUAL_BEST_TAG: Tag = Tag::new(b'Z', b'T');
-const DUPLICATE_STATE_TAG: Tag = Tag::new(b'Z', b'D');
-const COMPONENT_TAG: Tag = Tag::new(b'Z', b'K');
-const READ_GROUP_TAG: Tag = Tag::new(b'R', b'G');
 
 const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const HTS_CODEC_BUFFER_RESERVATION_BYTES: usize = 128 * 1024 + HTS_WRITE_BUFFER_BYTES;
+// The records of one BGZF block that wait for their index entries. A record takes
+// at least 38 bytes, and a growing vector at most three times the slots in use.
+const HTS_BLOCK_RECORDS_RESERVATION_BYTES: usize =
+    3 * (64 * 1024 / 38 + 1) * size_of::<(AlignmentContext, VirtualPosition)>();
+// One bin with its chunks, and its copy in the finished index.
 const HTS_BIN_ENTRY_RESERVATION_BYTES: usize = 256;
-// An alignment in an ancestor bin may add its own chunk and split one leaf
-// chunk. Include spare capacity and the copies noodles makes during optimization.
-pub(super) const HTS_INDEX_CROSSING_RESERVATION_BYTES: usize = 128;
 
-fn read_group_id(library: &LibraryMetadata) -> &str {
+pub(super) fn read_group_id(library: &LibraryMetadata) -> &str {
     library.read_group.as_deref().unwrap_or("citlali")
 }
 
@@ -72,10 +60,7 @@ fn hts_base_bytes_for_lengths(
     lengths: impl IntoIterator<Item = u64>,
     index_kind: BamIndexKind,
 ) -> Result<usize, BamOutputError> {
-    let (min_shift, depth, has_linear_index) = match index_kind {
-        BamIndexKind::Bai => (CSI_MIN_SHIFT, 5_u32, true),
-        BamIndexKind::Csi { .. } => (CSI_MIN_SHIFT, CSI_DEPTH, false),
-    };
+    let (min_shift, depth) = index_kind.geometry();
     let overflow =
         || BamOutputError::Configuration("HTS index memory reservation exceeds usize".to_owned());
     let mut bin_entries = 0_u64;
@@ -88,14 +73,13 @@ fn hts_base_bytes_for_lengths(
                 .checked_add(length.div_ceil(span))
                 .ok_or_else(overflow)?;
         }
-        if has_linear_index {
-            let windows = length.div_ceil(1_u64 << min_shift);
-            // Noodles grows one Vec<VirtualPosition> per contig with resize.
-            // Allow its four-slot minimum and both the old (below windows)
-            // and new (at most twice windows) buffers during growth.
-            let slots = windows.checked_mul(3).ok_or_else(overflow)?.max(4);
-            linear_slots = linear_slots.checked_add(slots).ok_or_else(overflow)?;
-        }
+        let windows = length.div_ceil(1_u64 << min_shift);
+        // Noodles grows one Vec<VirtualPosition> per contig with resize.
+        // Allow its four-slot minimum and both the old (below windows)
+        // and new (at most twice windows) buffers during growth. CSI output
+        // also collects a linear index, from which it takes the bin offsets.
+        let slots = windows.checked_mul(3).ok_or_else(overflow)?.max(4);
+        linear_slots = linear_slots.checked_add(slots).ok_or_else(overflow)?;
     }
     let bin_bytes = usize::try_from(bin_entries)
         .ok()
@@ -107,20 +91,22 @@ fn hts_base_bytes_for_lengths(
         .ok_or_else(overflow)?;
     bin_bytes
         .checked_add(linear_bytes)
-        .and_then(|bytes| bytes.checked_add(HTS_CODEC_BUFFER_RESERVATION_BYTES))
+        .and_then(|bytes| {
+            bytes.checked_add(
+                HTS_CODEC_BUFFER_RESERVATION_BYTES + HTS_BLOCK_RECORDS_RESERVATION_BYTES,
+            )
+        })
         .ok_or_else(overflow)
 }
 
 pub(super) struct BamWriter {
     path: PathBuf,
-    writer: bam::io::Writer<BgzfWriter<BufWriter<Sha256Writer<File>>>>,
-    header: sam::Header,
+    writer: BgzfWriter<BufWriter<Sha256Writer<File>>>,
     index: NoodlesIndexBuilder,
-    pending_index: PendingIndexQueue<Option<(usize, Position, Position, bool)>>,
+    pending_index: PendingIndexQueue<Option<AlignmentContext>>,
     reference_sequence_count: usize,
     records: u64,
     mapped_records: u64,
-    read_group: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,44 +117,82 @@ pub(super) struct BamWriterStats {
     pub(super) index_sha256: [u8; 32],
 }
 
-enum NoodlesIndexBuilder {
-    Bai(Indexer<LinearIndex>),
-    Csi(Indexer<BinnedIndex>),
+/// The contig, the first and last position, and whether the record is mapped.
+type AlignmentContext = (usize, Position, Position, bool);
+
+/// Collects a linear index for BAI and CSI alike.
+///
+/// Records of one BGZF block and contig wait here, so that each of their chunks
+/// can end with the last of them. Later records of the block in the same bin then
+/// join the chunk, and a bin gains at most one chunk per block. Readers skip the
+/// records of other bins. Extending the chunks to the end of the block instead
+/// would let them stop within a record, where some readers fail.
+struct NoodlesIndexBuilder {
+    kind: BamIndexKind,
+    indexer: Indexer<LinearIndex>,
+    block: Vec<(AlignmentContext, VirtualPosition)>,
+    block_end: VirtualPosition,
 }
 
 impl NoodlesIndexBuilder {
     fn new(kind: BamIndexKind) -> Self {
-        match kind {
-            BamIndexKind::Bai => Self::Bai(Indexer::default()),
-            BamIndexKind::Csi { .. } => Self::Csi(
-                Indexer::new(CSI_MIN_SHIFT as u8, CSI_DEPTH as u8)
-                    .expect("fixed CSI geometry is representable"),
-            ),
+        let (min_shift, depth) = kind.geometry();
+        Self {
+            kind,
+            indexer: Indexer::new(min_shift as u8, depth as u8)
+                .expect("fixed index geometry is representable"),
+            block: Vec::new(),
+            block_end: VirtualPosition::default(),
         }
     }
 
+    /// Every record must pass through here, because the indexer also counts them.
     fn add_record(
         &mut self,
-        context: Option<(usize, Position, Position, bool)>,
+        context: Option<AlignmentContext>,
         chunk: Chunk,
     ) -> Result<(), BamOutputError> {
-        let result = match self {
-            Self::Bai(indexer) => indexer.add_record(context, chunk),
-            Self::Csi(indexer) => indexer.add_record(context, chunk),
+        let Some(context) = context else {
+            return self.index(None, chunk);
         };
-        result.map_err(|source| {
+        if let Some(((contig, ..), start)) = self.block.first()
+            && (*contig, start.compressed()) != (context.0, chunk.start().compressed())
+        {
+            self.finish_block()?;
+        }
+        self.block.push((context, chunk.start()));
+        self.block_end = chunk.end();
+        Ok(())
+    }
+
+    fn finish_block(&mut self) -> Result<(), BamOutputError> {
+        let mut block = std::mem::take(&mut self.block);
+        for (context, start) in block.drain(..) {
+            self.index(Some(context), Chunk::new(start, self.block_end))?;
+        }
+        self.block = block;
+        Ok(())
+    }
+
+    fn index(
+        &mut self,
+        context: Option<AlignmentContext>,
+        chunk: Chunk,
+    ) -> Result<(), BamOutputError> {
+        self.indexer.add_record(context, chunk).map_err(|source| {
             BamOutputError::Projection(format!("BAM index update failed: {source}"))
         })
     }
 
     fn write(
-        self,
+        mut self,
         path: &Path,
         reference_sequence_count: usize,
     ) -> Result<[u8; 32], BamOutputError> {
-        let digest = match self {
-            Self::Bai(indexer) => {
-                let index = indexer.build(reference_sequence_count);
+        self.finish_block()?;
+        let index = self.indexer.build(reference_sequence_count);
+        let digest = match self.kind {
+            BamIndexKind::Bai => {
                 let file =
                     File::create(path).map_err(|source| io_error("create BAI", path, source))?;
                 let mut output = buffered_hts_file(file);
@@ -180,8 +204,8 @@ impl NoodlesIndexBuilder {
                 }
                 finish_hts_file(output, "sync BAI", path)?
             }
-            Self::Csi(indexer) => {
-                let index = indexer.build(reference_sequence_count);
+            BamIndexKind::Csi { depth, .. } => {
+                let index = with_bin_offsets(&index, depth);
                 let file =
                     File::create(path).map_err(|source| io_error("create CSI", path, source))?;
                 let mut writer = csi::io::Writer::new(buffered_hts_file(file));
@@ -197,6 +221,48 @@ impl NoodlesIndexBuilder {
         };
         Ok(digest)
     }
+}
+
+/// Replaces the linear index by the offsets of the bins, for CSI.
+///
+/// The offset of a bin is that of the first record overlapping its first window,
+/// as in htslib. That record can lie in an ancestor bin. The offsets that noodles
+/// collects for CSI cover only the records inside each bin, and make readers miss
+/// those that cross into it.
+fn with_bin_offsets(index: &Index<LinearIndex>, depth: u32) -> Index<BinnedIndex> {
+    let reference_sequences = index
+        .reference_sequences()
+        .iter()
+        .map(|sequence| {
+            let offsets = sequence
+                .bins()
+                .keys()
+                .map(|&id| {
+                    let offset = sequence.index().get(first_window(id, depth));
+                    (id, offset.copied().unwrap_or_default())
+                })
+                .collect();
+            let metadata = sequence.metadata().cloned();
+            ReferenceSequence::new(sequence.bins().clone(), offsets, metadata)
+        })
+        .collect();
+    let unplaced = index.unplaced_unmapped_record_count().unwrap_or_default();
+    Index::builder()
+        .set_min_shift(index.min_shift())
+        .set_depth(index.depth())
+        .set_reference_sequences(reference_sequences)
+        .set_unplaced_unmapped_record_count(unplaced)
+        .build()
+}
+
+/// The first smallest window that a bin covers.
+fn first_window(mut bin: usize, depth: u32) -> usize {
+    // Descend through the first children to the deepest level.
+    let first_leaf = Bin::max_id(depth as u8 - 1).expect("fixed CSI geometry is representable") + 1;
+    while bin < first_leaf {
+        bin = 8 * bin + 1;
+    }
+    bin - first_leaf
 }
 
 fn buffered_hts_file(file: File) -> BufWriter<Sha256Writer<File>> {
@@ -231,7 +297,6 @@ impl BamWriter {
         Self::create_with_header(
             path,
             build_sam_header(reference, library, platform)?,
-            read_group_id(library),
             compression_level,
             worker_count,
             index_kind,
@@ -241,7 +306,6 @@ impl BamWriter {
     fn create_with_header(
         path: &Path,
         header: sam::Header,
-        read_group: &str,
         compression_level: u32,
         worker_count: usize,
         index_kind: BamIndexKind,
@@ -265,32 +329,37 @@ impl BamWriter {
             .map_err(|source| io_error("write BAM header", path, source))?;
         Ok(Self {
             path: path.to_owned(),
-            writer,
+            writer: writer.into_inner(),
             reference_sequence_count: header.reference_sequences().len(),
-            header,
             index: NoodlesIndexBuilder::new(index_kind),
             pending_index: PendingIndexQueue::new(),
             records: 0,
             mapped_records: 0,
-            read_group: read_group.to_owned(),
         })
     }
 
+    /// Completes a record with its duplicate state and writes it.
     pub(super) fn write_record(
         &mut self,
-        projected: BamProjectedRecord,
+        mut record: BamRecord,
+        state: DuplicateState,
     ) -> Result<(), BamOutputError> {
-        let start = self.writer.get_ref().position();
-        let alignment_context = index_alignment_context(&projected.record)?;
-        let read_group = &self.read_group;
-        let sam_record = projected_to_sam_record(projected, read_group)?;
+        let start = self.writer.position();
+        let alignment_context = index_alignment_context(&record)?;
+        if state == DuplicateState::Duplicate {
+            record.set_flag(record.flag() | Flags::DUPLICATE.bits());
+        }
+        push_text(&mut record.bytes, b"ZD", state.tag());
+        let length = u32::try_from(record.bytes.len())
+            .map_err(|_| BamOutputError::Projection("BAM record exceeds u32 bytes".to_owned()))?;
         self.writer
-            .write_alignment_record(&self.header, &sam_record)
+            .write_all(&length.to_le_bytes())
+            .and_then(|()| self.writer.write_all(&record.bytes))
             .map_err(|source| io_error("write BAM record", &self.path, source))?;
-        let end = self.writer.get_ref().position();
+        let end = self.writer.position();
         let index = &mut self.index;
         self.pending_index.push(
-            self.writer.get_mut(),
+            &mut self.writer,
             alignment_context,
             start,
             end,
@@ -300,7 +369,7 @@ impl BamWriter {
             .records
             .checked_add(1)
             .ok_or_else(|| BamOutputError::Projection("BAM record counter overflow".to_owned()))?;
-        if !sam_record.flags().is_unmapped() {
+        if record.flag() & Flags::UNMAPPED.bits() == 0 {
             self.mapped_records = self.mapped_records.checked_add(1).ok_or_else(|| {
                 BamOutputError::Projection("BAM mapped-record counter overflow".to_owned())
             })?;
@@ -309,7 +378,7 @@ impl BamWriter {
     }
 
     pub(super) fn finish(mut self, index_path: &Path) -> Result<BamWriterStats, BamOutputError> {
-        let mut bgzf = self.writer.into_inner();
+        let mut bgzf = self.writer;
         bgzf.try_finish()
             .map_err(|source| io_error("finish BAM BGZF", &self.path, source))?;
         let mut index = self.index;
@@ -385,153 +454,75 @@ fn command_line() -> String {
         .join(" ")
 }
 
-fn projected_to_sam_record(
-    projected: BamProjectedRecord,
-    read_group: &str,
-) -> Result<RecordBuf, BamOutputError> {
-    let data = projected_data(&projected, read_group)?;
-    let record = projected.record;
-    let mut builder = RecordBuf::builder()
-        .set_name(record.qname)
-        .set_flags(Flags::from(record.flag))
-        .set_cigar(projected_cigar(&record.cigar))
-        .set_template_length(record.tlen)
-        .set_sequence(SamSequence::from(record.seq))
-        .set_quality_scores(record.qual.into_iter().collect::<SamQualityScores>())
-        .set_data(data);
-    if record.ref_id >= 0 {
-        builder =
-            builder.set_reference_sequence_id(usize::try_from(record.ref_id).map_err(|_| {
-                BamOutputError::Projection("BAM reference id conversion failed".to_owned())
-            })?);
-    }
-    if record.pos >= 0 {
-        builder = builder.set_alignment_start(position_from_zero_based(record.pos, "POS")?);
-    }
-    let mapq = MappingQuality::new(record.mapq).ok_or_else(|| {
-        BamOutputError::Projection(format!("invalid BAM mapping quality {}", record.mapq))
-    })?;
-    builder = builder.set_mapping_quality(mapq);
-    if record.next_ref_id >= 0 {
-        builder = builder.set_mate_reference_sequence_id(
-            usize::try_from(record.next_ref_id).map_err(|_| {
-                BamOutputError::Projection("BAM mate reference id conversion failed".to_owned())
-            })?,
-        );
-    }
-    if record.next_pos >= 0 {
-        builder =
-            builder.set_mate_alignment_start(position_from_zero_based(record.next_pos, "PNEXT")?);
-    }
-    Ok(builder.build())
-}
-
-fn projected_cigar(cigar: &[CigarOp]) -> SamCigar {
-    cigar
-        .iter()
-        .map(|op| {
-            let kind = match op.code {
-                CigarCode::M => SamCigarKind::Match,
-                CigarCode::I => SamCigarKind::Insertion,
-                CigarCode::D => SamCigarKind::Deletion,
-                CigarCode::S => SamCigarKind::SoftClip,
-            };
-            SamCigarOp::new(kind, op.len as usize)
-        })
-        .collect()
-}
-
-fn projected_data(
-    projected: &BamProjectedRecord,
-    read_group: &str,
-) -> Result<SamData, BamOutputError> {
-    let record = &projected.record;
-    let mut fields = Vec::with_capacity(11);
-    if let Some(nm) = record.nm {
-        fields.push((
-            Tag::EDIT_DISTANCE,
-            SamValue::Int32(
-                i32::try_from(nm)
-                    .map_err(|_| BamOutputError::Projection("NM exceeds BAM i32".to_owned()))?,
-            ),
-        ));
-    }
-    if let Some(md) = &record.md {
-        fields.push((Tag::MISMATCHED_POSITIONS, SamValue::from(md.clone())));
-    }
-    if let Some(sa) = &record.sa {
-        fields.push((Tag::OTHER_ALIGNMENTS, SamValue::from(sa.clone())));
-    }
-    if let Some(mate_cigar) = &record.mate_cigar {
-        fields.push((Tag::MATE_CIGAR, SamValue::from(mate_cigar.clone())));
-    }
-    if let Some(chemistry) = projected.conversion {
-        let ct = chemistry == ChemistryComparison::C2T;
-        let reverse = record.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0;
-        fields.push((
-            Tag::new(b'X', b'G'),
-            SamValue::from(if ct { "CT" } else { "GA" }),
-        ));
-        fields.push((
-            Tag::new(b'Y', b'D'),
-            SamValue::from(if ct { "f" } else { "r" }),
-        ));
-        fields.push((
-            Tag::new(b'X', b'R'),
-            SamValue::from(if ct != reverse { "CT" } else { "GA" }),
-        ));
-    }
-    fields.push((READ_GROUP_TAG, SamValue::from(read_group)));
-    fields.push((
-        DUPLICATE_STATE_TAG,
-        SamValue::from(projected.duplicate_state.tag()),
-    ));
-    fields.push((
-        EQUAL_BEST_TAG,
-        SamValue::from(i32::from(projected.equal_best)),
-    ));
-    if projected.multi_source {
-        fields.push((
-            COMPONENT_TAG,
-            SamValue::from(format!("component={}", record.segment_rank)),
-        ));
-    }
-    Ok(fields.into_iter().collect())
-}
-
-fn position_from_zero_based(value: i32, field: &str) -> Result<Position, BamOutputError> {
-    let zero_based = usize::try_from(value)
-        .map_err(|_| BamOutputError::Projection(format!("mapped BAM {field} is negative")))?;
-    let one_based = zero_based
-        .checked_add(1)
-        .ok_or_else(|| BamOutputError::Projection(format!("BAM {field} overflow")))?;
-    Position::try_from(one_based)
-        .map_err(|error| BamOutputError::Projection(format!("invalid BAM {field}: {error}")))
-}
-
-fn index_alignment_context(
-    record: &ProjectedRecord,
-) -> Result<Option<(usize, Position, Position, bool)>, BamOutputError> {
-    if !record.placed() {
+/// None for a record without a position. An unmapped mate has that of its mapped mate.
+fn index_alignment_context(record: &BamRecord) -> Result<Option<AlignmentContext>, BamOutputError> {
+    let Ok(contig) = usize::try_from(record.ref_id()) else {
         return Ok(None);
-    }
-    let reference_sequence_id = usize::try_from(record.ref_id).map_err(|_| {
-        BamOutputError::Projection("placed BAM record has negative reference id".to_owned())
-    })?;
-    let start = position_from_zero_based(record.pos, "POS")?;
-    let end = usize::try_from(record.index_end()?)
+    };
+    let first = usize::try_from(record.pos())
         .ok()
-        .and_then(|value| Position::try_from(value).ok())
-        .ok_or_else(|| BamOutputError::Projection("invalid BAM alignment end".to_owned()))?;
-    Ok(Some((reference_sequence_id, start, end, record.mapped())))
+        .and_then(|pos| Position::new(pos + 1))
+        .ok_or_else(|| BamOutputError::Projection("placed BAM record has no position".into()))?;
+    let last = Position::new(record.end as usize)
+        .ok_or_else(|| BamOutputError::Projection("invalid BAM alignment end".into()))?;
+    let mapped = record.flag() & Flags::UNMAPPED.bits() == 0;
+    Ok(Some((contig, first, last, mapped)))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::index::{CSI_DEPTH, CSI_MIN_SHIFT};
     use super::*;
+    use crate::output::bam::encode::{
+        encode, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord,
+    };
+
+    const CSI: BamIndexKind = BamIndexKind::Csi {
+        min_shift: CSI_MIN_SHIFT,
+        depth: CSI_DEPTH,
+    };
+
+    fn position(value: usize) -> Position {
+        Position::new(value).unwrap()
+    }
+
+    fn row(qname: String, contig: i32, pos: i32, cigar: &[(CigarCode, u32)]) -> BamProjectedRecord {
+        let cigar: Vec<_> = cigar
+            .iter()
+            .map(|&(code, len)| CigarOp { code, len })
+            .collect();
+        BamProjectedRecord {
+            conversion: None,
+            equal_best: false,
+            multi_source: false,
+            record: ProjectedRecord {
+                qname: qname.into_bytes(),
+                flag: if cigar.is_empty() {
+                    Flags::UNMAPPED.bits()
+                } else {
+                    0
+                },
+                ref_id: contig,
+                pos,
+                mapq: 60,
+                cigar,
+                next_ref_id: -1,
+                next_pos: -1,
+                tlen: 0,
+                seq: vec![b'A'; 60],
+                qual: vec![30; 60],
+                nm: Some(0),
+                md: Some("60".to_owned()),
+                sa: None,
+                mate_cigar: None,
+                segment_rank: 0,
+                ordinal: 0,
+            },
+        }
+    }
 
     #[test]
-    fn bai_linear_index_reservation_covers_vector_growth() {
+    fn linear_index_reservation_covers_vector_growth() {
         use noodles_csi::binning_index::index::reference_sequence::index::Index as _;
 
         // Grow through every window of the largest BAI contig. Check both
@@ -551,44 +542,153 @@ mod tests {
     }
 
     #[test]
-    fn bai_reserves_linear_slots_separately_from_bins() {
+    fn both_index_kinds_reserve_linear_slots() {
         let window = 1_u64 << CSI_MIN_SHIFT;
-        let csi = BamIndexKind::Csi {
-            min_shift: CSI_MIN_SHIFT,
-            depth: CSI_DEPTH,
-        };
-        for (length, slots) in [(1, 4), (window, 4), (window + 1, 6), (1 << 29, 3 << 15)] {
-            // One extra CSI root bin, but no BAI linear offsets.
-            let bai_bytes = hts_base_bytes_for_lengths([length], BamIndexKind::Bai).unwrap();
-            let csi_bytes = hts_base_bytes_for_lengths([length], csi).unwrap();
+        let fixed = |kind| hts_base_bytes_for_lengths([], kind).unwrap();
+        for (length, bins, slots) in [
+            (1, 6, 4),
+            (window, 6, 4),
+            (window + 1, 7, 6),
+            (1 << 29, 37_449, 3 << 15),
+        ] {
+            for (kind, levels) in [(BamIndexKind::Bai, 0), (CSI, 1)] {
+                assert_eq!(
+                    hts_base_bytes_for_lengths([length], kind).unwrap() - fixed(kind),
+                    (bins + levels) * HTS_BIN_ENTRY_RESERVATION_BYTES
+                        + slots * size_of::<VirtualPosition>(),
+                );
+            }
+        }
+        for kind in [BamIndexKind::Bai, CSI] {
+            let one = |length| hts_base_bytes_for_lengths([length], kind).unwrap() - fixed(kind);
             assert_eq!(
-                bai_bytes + HTS_BIN_ENTRY_RESERVATION_BYTES,
-                csi_bytes + slots * size_of::<VirtualPosition>(),
+                hts_base_bytes_for_lengths([1, window + 1], kind).unwrap() - fixed(kind),
+                one(1) + one(window + 1)
+            );
+            assert!(hts_base_bytes_for_lengths(std::iter::repeat_n(u64::MAX, 64), kind).is_err());
+        }
+    }
+
+    #[test]
+    fn records_alternating_between_bins_add_one_chunk_per_block() {
+        // Each record that crosses the boundary lies in the parent bin and
+        // splits the chunk of the leaf bin.
+        const BLOCKS: u64 = 5;
+        const RECORDS: u16 = 1000;
+        let boundary = 1 << CSI_MIN_SHIFT;
+        for kind in [BamIndexKind::Bai, CSI] {
+            let mut index = NoodlesIndexBuilder::new(kind);
+            for block in 0..BLOCKS {
+                for i in 0..RECORDS {
+                    let at = |i: u16| VirtualPosition::try_from((block * 9000, i * 60)).unwrap();
+                    let end = position(boundary + usize::from(i % 2));
+                    index
+                        .add_record(
+                            Some((0, position(boundary - 50), end, true)),
+                            Chunk::new(at(i), at(i + 1)),
+                        )
+                        .unwrap();
+                }
+            }
+            // The indexer offers no view of its chunks before it merges them.
+            let live = |index: &NoodlesIndexBuilder| {
+                format!("{:?}", index.indexer).matches("Chunk {").count() as u64
+            };
+            assert_eq!(live(&index), 2 * (BLOCKS - 1));
+            index.finish_block().unwrap();
+            assert_eq!(live(&index), 2 * BLOCKS);
+            let index = index.indexer.build(1);
+            let metadata = index.reference_sequences()[0].metadata().unwrap();
+            assert_eq!(metadata.mapped_record_count(), BLOCKS * u64::from(RECORDS));
+            assert_eq!(
+                metadata.end_position(),
+                VirtualPosition::try_from(((BLOCKS - 1) * 9000, RECORDS * 60)).unwrap()
             );
         }
-        let lengths = [1, window + 1];
-        let bai_bytes = hts_base_bytes_for_lengths(lengths, BamIndexKind::Bai).unwrap();
-        let csi_bytes = hts_base_bytes_for_lengths(lengths, csi).unwrap();
-        assert_eq!(
-            bai_bytes + 2 * HTS_BIN_ENTRY_RESERVATION_BYTES,
-            csi_bytes + (4 + 6) * size_of::<VirtualPosition>(),
-        );
-        assert!(
-            hts_base_bytes_for_lengths(std::iter::repeat_n(u64::MAX, 64), BamIndexKind::Bai)
-                .is_err()
-        );
+    }
+
+    #[test]
+    fn chunks_end_with_the_last_record_of_their_block_and_contig() {
+        let at = |block: u64, offset: u16| VirtualPosition::try_from((block, offset)).unwrap();
+        let boundary = 1 << CSI_MIN_SHIFT;
+        let mut index = NoodlesIndexBuilder::new(BamIndexKind::Bai);
+        // Contig, first position, start and end in the file. The third record
+        // spans two blocks, and the next contig starts in the second one.
+        for (contig, first, start, end) in [
+            (0, 1, at(7, 0), at(7, 100)),
+            (0, boundary - 10, at(7, 100), at(7, 200)),
+            (0, boundary + 1, at(7, 200), at(9, 50)),
+            (0, boundary + 2, at(9, 50), at(9, 150)),
+            (1, 1, at(9, 150), at(9, 250)),
+        ] {
+            let context = (contig, position(first), position(first + 40), true);
+            index
+                .add_record(Some(context), Chunk::new(start, end))
+                .unwrap();
+        }
+        index.finish_block().unwrap();
+        let live = format!("{:?}", index.indexer);
+        for (start, end) in [
+            (at(7, 0), at(9, 50)),
+            (at(7, 100), at(9, 50)),
+            (at(7, 200), at(9, 150)),
+            (at(9, 150), at(9, 250)),
+        ] {
+            assert!(
+                live.contains(&format!("{:?}", Chunk::new(start, end))),
+                "{live}"
+            );
+        }
+        assert_eq!(live.matches("Chunk {").count(), 4);
+    }
+
+    #[test]
+    fn csi_bin_offset_covers_a_record_crossing_into_the_bin() {
+        assert_eq!(first_window(0, CSI_DEPTH), 0);
+        assert_eq!(first_window(2, CSI_DEPTH), 1 << 15);
+        assert_eq!(first_window(37_449 + 5, CSI_DEPTH), 5);
+
+        let boundary = 1 << CSI_MIN_SHIFT;
+        let chunk = |block: u64| {
+            Chunk::new(
+                VirtualPosition::try_from((block, 0)).unwrap(),
+                VirtualPosition::try_from((block, 50)).unwrap(),
+            )
+        };
+        for kind in [BamIndexKind::Bai, CSI] {
+            let mut index = NoodlesIndexBuilder::new(kind);
+            // The first record lies in the parent bin. The others fill enough
+            // of the file to keep their leaf bin apart from it.
+            for (block, start) in [
+                (1000, boundary - 10),
+                (200_000, boundary + 5),
+                (400_000, boundary + 5),
+            ] {
+                index
+                    .add_record(
+                        Some((0, position(start), position(start + 40), true)),
+                        chunk(block),
+                    )
+                    .unwrap();
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("index");
+            index.write(&path, 1).unwrap();
+            let region = (position(boundary + 6)..=position(boundary + 7)).into();
+            let chunks = match kind {
+                BamIndexKind::Bai => bai::fs::read(path).unwrap().query(0, region),
+                BamIndexKind::Csi { .. } => csi::fs::read(path).unwrap().query(0, region),
+            };
+            let expected: Vec<_> = [1000, 200_000, 400_000].map(chunk).into();
+            assert_eq!(chunks.unwrap(), expected);
+        }
     }
 
     #[test]
     fn csi_index_retains_a_hit_past_the_bai_coordinate_limit() {
-        use noodles_csi::BinningIndex as _;
-        let kind = BamIndexKind::Csi {
-            min_shift: 14,
-            depth: 6,
-        };
-        let loc = Position::new((1 << 29) + 1).unwrap();
+        let loc = position((1 << 29) + 1);
         let chunk = Chunk::new(10_u64.into(), 100_u64.into());
-        let mut index = NoodlesIndexBuilder::new(kind);
+        let mut index = NoodlesIndexBuilder::new(CSI);
         index.add_record(Some((0, loc, loc, true)), chunk).unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
@@ -598,10 +698,239 @@ mod tests {
         assert_eq!(reopened.query(0, (loc..=loc).into()).unwrap(), [chunk]);
     }
 
+    /// Records on two contigs, with many at the bin boundaries of every level,
+    /// an empty contig between them, unmapped mates and unplaced reads.
+    fn indexed_fixture() -> Vec<BamProjectedRecord> {
+        use CigarCode::{D, M};
+        let mut state = 1_u32;
+        let mut random = move |n: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % n
+        };
+        let mut rows = Vec::new();
+        for contig in [0, 2] {
+            let mut placed: Vec<_> = (0..6000)
+                .map(|_| {
+                    let window = random(FIXTURE_LENGTH >> CSI_MIN_SHIFT) << CSI_MIN_SHIFT;
+                    // Leave windows without records.
+                    let window = if window >> 19 == 1 { 0 } else { window };
+                    let near = 150 - random(300) as i32;
+                    let pos = (window as i32 + near).clamp(0, FIXTURE_LENGTH as i32 - 40_000);
+                    let cigar = match random(20) {
+                        0 => vec![],
+                        1 => vec![(M, 30), (D, 1 + random(35_000)), (M, 30)],
+                        _ => vec![(M, 60)],
+                    };
+                    (pos, cigar)
+                })
+                .collect();
+            placed.sort_by_key(|(pos, _)| *pos);
+            for (pos, cigar) in placed {
+                let kind = if cigar.is_empty() { "unmapped" } else { "read" };
+                let name = format!("{kind}-{contig}-{}", rows.len());
+                rows.push(row(name, contig, pos, &cigar));
+            }
+        }
+        rows.extend((0..UNPLACED).map(|i| row(format!("unplaced-{i}"), -1, -1, &[])));
+        rows
+    }
+    const FIXTURE_LENGTH: u32 = 5 << 18;
+    const UNPLACED: usize = 300;
+
+    fn samtools(args: &[&std::ffi::OsStr]) -> String {
+        let output = std::process::Command::new("samtools")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn check_with_samtools(
+        bam_path: &Path,
+        spans: &[(String, i32, i64, i64)],
+        regions: &[(i32, i64, i64)],
+        expected: &[Vec<&str>],
+    ) {
+        let names = |regions: Vec<String>| -> Vec<String> {
+            let mut args = vec!["view".as_ref(), bam_path.as_os_str()];
+            args.extend(regions.iter().map(std::ffi::OsStr::new));
+            samtools(&args)
+                .lines()
+                .map(|line| line.split('\t').next().unwrap().to_owned())
+                .collect()
+        };
+        let regions = regions
+            .iter()
+            .map(|(contig, from, to)| format!("c{contig}:{from}-{to}"))
+            .collect();
+        assert_eq!(names(regions), expected.concat());
+        assert_eq!(names(vec!["*".to_owned()]).len(), UNPLACED);
+
+        let count = |contig: i32, kind: &str| {
+            let of_kind = |s: &&(String, i32, i64, i64)| s.1 == contig && s.0.starts_with(kind);
+            spans.iter().filter(of_kind).count()
+        };
+        let mut counts: String = (0..4)
+            .map(|contig| {
+                let (mapped, unmapped) = (count(contig, "read"), count(contig, "unmapped"));
+                format!("c{contig}\t{FIXTURE_LENGTH}\t{mapped}\t{unmapped}\n")
+            })
+            .collect();
+        counts += &format!("*\t0\t0\t{UNPLACED}\n");
+        assert_eq!(
+            samtools(&["idxstats".as_ref(), bam_path.as_os_str()]),
+            counts
+        );
+    }
+
+    #[test]
+    fn duplicate_state_completes_an_encoded_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("out.bam");
+        let header =
+            sam::Header::builder()
+                .add_reference_sequence(
+                    "chr1",
+                    sam::header::record::value::Map::<
+                        sam::header::record::value::map::ReferenceSequence,
+                    >::new(1000.try_into().unwrap()),
+                )
+                .build();
+        let mut writer =
+            BamWriter::create_with_header(&path, header, 1, 1, BamIndexKind::Bai).unwrap();
+        let states = [
+            DuplicateState::Unresolved,
+            DuplicateState::Singleton,
+            DuplicateState::Representative,
+            DuplicateState::Duplicate,
+        ];
+        for state in states {
+            let record = row("read".into(), 0, 5, &[(CigarCode::M, 60)]);
+            let record = encode(&record, "rg1").unwrap();
+            writer.write_record(record, state).unwrap();
+        }
+        writer
+            .finish(&directory.path().join("out.bam.bai"))
+            .unwrap();
+
+        let mut reader = bam::io::reader::Builder.build_from_path(&path).unwrap();
+        let header = reader.read_header().unwrap();
+        let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+        assert_eq!(records.len(), states.len());
+        for (record, state) in records.iter().zip(states) {
+            let duplicate = state == DuplicateState::Duplicate;
+            assert_eq!(record.flags().is_duplicate(), duplicate);
+            let (tag, value) = record.data().iter().last().unwrap();
+            assert_eq!(tag.as_ref(), b"ZD");
+            assert_eq!(
+                value,
+                &sam::alignment::record_buf::data::field::Value::from(state.tag())
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_queries_match_a_sequential_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut text = "@HD\tVN:1.6\tSO:coordinate\n".to_owned();
+        for contig in 0..4 {
+            text += &format!("@SQ\tSN:c{contig}\tLN:{FIXTURE_LENGTH}\n");
+        }
+        let header: sam::Header = text.parse().unwrap();
+        // Zero-based half-open spans, as the index has to see them.
+        let spans: Vec<_> = indexed_fixture()
+            .iter()
+            .map(|r| {
+                let name = String::from_utf8(r.record.qname.clone()).unwrap();
+                let end = r.record.index_end().unwrap();
+                (name, r.record.ref_id, i64::from(r.record.pos), end)
+            })
+            .collect();
+        let mut regions = Vec::new();
+        for contig in 0..4 {
+            for shift in [CSI_MIN_SHIFT, 17, 20] {
+                for boundary in (0..=FIXTURE_LENGTH >> shift).map(|i| i64::from(i << shift)) {
+                    for (from, to) in [(-20, -1), (1, 1), (60, 90), (-200, 200)] {
+                        let (from, to) = (boundary + from, boundary + to);
+                        if from > 0 && to <= i64::from(FIXTURE_LENGTH) {
+                            regions.push((contig, from, to));
+                        }
+                    }
+                }
+            }
+        }
+        regions.push((0, 1, i64::from(FIXTURE_LENGTH)));
+        let expected: Vec<Vec<&str>> = regions
+            .iter()
+            .map(|&(contig, from, to)| {
+                spans
+                    .iter()
+                    .filter(|(_, c, pos, end)| *c == contig && *pos < to && *end >= from)
+                    .map(|(name, ..)| name.as_str())
+                    .collect()
+            })
+            .collect();
+        assert!(expected.iter().any(Vec::is_empty));
+
+        for (kind, workers) in [
+            (BamIndexKind::Bai, 0),
+            (BamIndexKind::Bai, 3),
+            (CSI, 0),
+            (CSI, 3),
+        ] {
+            let bam_path = tmp
+                .path()
+                .join(format!("{}{workers}.bam", kind.extension()));
+            let index_path = bam_path.with_added_extension(kind.extension());
+            // Without compression the bins are too large to be merged into their parents.
+            let mut writer =
+                BamWriter::create_with_header(&bam_path, header.clone(), 0, workers, kind).unwrap();
+            for record in indexed_fixture() {
+                writer
+                    .write_record(encode(&record, "rg1").unwrap(), DuplicateState::Singleton)
+                    .unwrap();
+            }
+            writer.finish(&index_path).unwrap();
+            assert!(std::fs::metadata(&bam_path).unwrap().len() > 1 << 20);
+
+            let builder = bam::io::indexed_reader::Builder::default();
+            let mut reader = match kind {
+                BamIndexKind::Bai => builder.set_index(bai::fs::read(&index_path).unwrap()),
+                BamIndexKind::Csi { .. } => builder.set_index(csi::fs::read(&index_path).unwrap()),
+            }
+            .build_from_path(&bam_path)
+            .unwrap();
+            let header = reader.read_header().unwrap();
+            for (&(contig, from, to), expected) in regions.iter().zip(&expected) {
+                let interval = position(from as usize)..=position(to as usize);
+                let region = noodles_core::Region::new(format!("c{contig}"), interval);
+                let names: Vec<_> = reader
+                    .query(&header, &region)
+                    .unwrap()
+                    .records()
+                    .map(|record| record.unwrap().name().unwrap().to_string())
+                    .collect();
+                assert_eq!(&names, expected, "{kind:?} {region}");
+            }
+            // This starts at the last window and also returns placed unmapped records.
+            let unplaced = reader.query_unmapped().unwrap().filter(|record| {
+                let name = record.as_ref().unwrap().name().unwrap();
+                name.starts_with(b"unplaced")
+            });
+            assert_eq!(unplaced.count(), UNPLACED);
+
+            if std::env::var_os("CITLALI_TEST_PICARD_JAR").is_some() {
+                check_with_samtools(&bam_path, &spans, &regions, &expected);
+            }
+        }
+    }
     #[test]
     fn multithreaded_csi_bam_matches_single_threaded_and_supports_region_queries() {
-        use crate::output::bam::sort_record::BamDuplicateState;
-
         let tmp = tempfile::tempdir().unwrap();
         // A real long-contig BAM dictionary needs no equally large FASTA or
         // search index. Every record below lies within the declared bounds.
@@ -616,52 +945,23 @@ mod tests {
         let make_records = || -> Vec<BamProjectedRecord> {
             // Write 2,500 records so the BGZF stream spans multiple 64 KiB blocks.
             (0..2500_i32)
-                .map(|i| BamProjectedRecord {
-                    conversion: None,
-                    duplicate_state: BamDuplicateState::Singleton,
-                    equal_best: false,
-                    multi_source: false,
-                    record: ProjectedRecord {
-                        qname: format!("read-{i:05}").into_bytes(),
-                        flag: 0,
-                        ref_id: 0,
-                        pos: high_pos + i * 10,
-                        mapq: 60,
-                        cigar: vec![CigarOp {
-                            code: CigarCode::M,
-                            len: 60,
-                        }],
-                        next_ref_id: -1,
-                        next_pos: -1,
-                        tlen: 0,
-                        seq: vec![b'A'; 60],
-                        qual: vec![30; 60],
-                        nm: Some(0),
-                        md: Some("60".to_owned()),
-                        sa: None,
-                        mate_cigar: None,
-                        segment_rank: 0,
-                        ordinal: i as u64,
-                        mate_rank: 0,
-                        piece_rank: 0,
-                    },
+                .map(|i| {
+                    let pos = high_pos + i * 10;
+                    row(format!("read-{i:05}"), 0, pos, &[(CigarCode::M, 60)])
                 })
                 .collect()
         };
 
-        let kind = BamIndexKind::Csi {
-            min_shift: CSI_MIN_SHIFT,
-            depth: CSI_DEPTH,
-        };
         let mut outputs = Vec::new();
         for workers in [0_usize, 4] {
             let bam_path = tmp.path().join(format!("w{workers}.bam"));
             let csi_path = tmp.path().join(format!("w{workers}.bam.csi"));
             let mut writer =
-                BamWriter::create_with_header(&bam_path, header.clone(), "rg1", 6, workers, kind)
-                    .unwrap();
+                BamWriter::create_with_header(&bam_path, header.clone(), 6, workers, CSI).unwrap();
             for rec in make_records() {
-                writer.write_record(rec).unwrap();
+                writer
+                    .write_record(encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
+                    .unwrap();
             }
             let stats = writer.finish(&csi_path).unwrap();
             assert_eq!(stats.records, 2500);

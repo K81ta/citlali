@@ -52,6 +52,7 @@ sha2 = "0.11"
 tempfile = "3.27"
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
 signal-hook = { version = "0.4.6", default-features = false }
 
 # Together these save about 1% of mapping time. Fat LTO alone is slower.

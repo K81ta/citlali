@@ -2,18 +2,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noodles_sam::alignment::record::Flags;
-
 use crate::fragment_record::{AnalysisMode, FragmentRecord, LibraryMetadata, RunSemanticCatalog};
 use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
-use super::index::CSI_MIN_SHIFT;
+use super::duplicate_states::DuplicateStates;
+use super::encode::encode;
 use super::projection::project_record_fragment;
-use super::sort_record::{BamDuplicateState, BamProjectedRecord, BamProjectedRecordCodec};
-use super::writer::{hts_base_bytes, BamWriter, HTS_INDEX_CROSSING_RESERVATION_BYTES};
+use super::sort_record::{BamRecord, BamRecordCodec};
+use super::writer::{hts_base_bytes, read_group_id, BamWriter};
 use super::{choose_index_kind, BamIndexKind, BamOutputConfig, BamOutputError};
 #[derive(Debug, Clone)]
 pub struct BamOutputStats {
@@ -52,10 +51,11 @@ impl ValidationContext {
     }
 }
 
-/// Projects records without the state of the ordered consumer.
+/// Projects and encodes records without the state of the ordered consumer.
 #[derive(Clone, Copy)]
 pub(crate) struct BamProjector<'a> {
     reference: &'a CanonicalReference,
+    read_group: &'a str,
     validation: ValidationContext,
 }
 
@@ -63,7 +63,7 @@ impl BamProjector<'_> {
     pub(crate) fn project(
         &self,
         record: &FragmentRecord,
-    ) -> Result<Vec<BamProjectedRecord>, BamOutputError> {
+    ) -> Result<Vec<BamRecord>, BamOutputError> {
         let name = record.qname.as_slice();
         // SAM reserves '*' for an unavailable name, not a template identity.
         if !(1..=254).contains(&name.len())
@@ -78,7 +78,11 @@ impl BamProjector<'_> {
                     .advice("Correct the FASTQ read names and map again to get BAM.")
             )));
         }
-        project_record_fragment(record, self.reference).map_err(BamOutputError::Projection)
+        project_record_fragment(record, self.reference)
+            .map_err(BamOutputError::Projection)?
+            .iter()
+            .map(|projected| encode(projected, self.read_group))
+            .collect()
     }
 }
 
@@ -86,8 +90,10 @@ pub struct BamConsumer<'a> {
     reference: &'a CanonicalReference,
     library: &'a LibraryMetadata,
     config: BamOutputConfig,
-    coordinate_sorter: ExternalSorter<'a, BamProjectedRecord, BamProjectedRecordCodec>,
+    coordinate_sorter: ExternalSorter<'a, BamRecord, BamRecordCodec>,
     memory: &'a MemoryBudget,
+    /// The number of fragments that have arrived.
+    fragments: u64,
     index_kind: BamIndexKind,
     hts_bytes: usize,
     validation: ValidationContext,
@@ -130,18 +136,15 @@ impl<'a> BamConsumer<'a> {
         }
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
-        let coordinate_sorter = ExternalSorter::new(
-            BamProjectedRecordCodec,
-            &config.external_sort,
-            memory,
-            spill_tracker,
-        )?;
+        let coordinate_sorter =
+            ExternalSorter::new(BamRecordCodec, &config.external_sort, memory, spill_tracker)?;
         Ok(Self {
             reference,
             library,
             config,
             coordinate_sorter,
             memory,
+            fragments: 0,
             index_kind,
             hts_bytes: hts_base_bytes(reference, index_kind)?,
             validation,
@@ -151,39 +154,27 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn projector(&self) -> BamProjector<'a> {
         BamProjector {
             reference: self.reference,
+            read_group: read_group_id(self.library),
             validation: self.validation,
         }
     }
 
-    pub(crate) fn push_projected(
-        &mut self,
-        projected: Vec<BamProjectedRecord>,
-        duplicate: bool,
-        state: BamDuplicateState,
-    ) -> Result<(), BamOutputError> {
-        for mut projected in projected {
-            if duplicate {
-                projected.record.flag |= Flags::DUPLICATE.bits();
-            }
-            projected.duplicate_state = state;
-            let record = &projected.record;
-            if record.mapped() {
-                let start = i64::from(record.pos);
-                let end = record.index_end()?;
-                if start >> CSI_MIN_SHIFT != (end - 1) >> CSI_MIN_SHIFT {
-                    self.hts_bytes = self
-                        .hts_bytes
-                        .checked_add(HTS_INDEX_CROSSING_RESERVATION_BYTES)
-                        .ok_or_else(|| {
-                            BamOutputError::Configuration(
-                                "HTS memory reservation overflow".to_owned(),
-                            )
-                        })?;
-                }
-            }
-            self.coordinate_sorter.push(projected)?;
+    /// Takes the records of each fragment, in the order of the input.
+    pub(crate) fn push(&mut self, records: Vec<BamRecord>) -> Result<(), BamOutputError> {
+        for record in records {
+            self.fragments = record.ordinal + 1;
+            self.coordinate_sorter.push(record)?;
         }
         Ok(())
+    }
+
+    /// A table for the states of all fragments that have arrived.
+    pub(crate) fn duplicate_states(&mut self) -> Result<DuplicateStates, BamOutputError> {
+        let bytes = usize::try_from(DuplicateStates::bytes(self.fragments)).map_err(|_| {
+            BamOutputError::Configuration("duplicate state table exceeds usize".to_owned())
+        })?;
+        let credit = self.coordinate_sorter.reserve_for_sink(bytes)?;
+        Ok(DuplicateStates::new(bytes, credit))
     }
 
     pub(crate) fn in_memory_finish_bytes(&self) -> Option<usize> {
@@ -195,6 +186,7 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn finish_with_threads(
         mut self,
         output_threads: usize,
+        states: DuplicateStates,
     ) -> Result<BamOutputStats, BamOutputError> {
         let output_threads = output_threads.min(self.config.output_threads.max(1)).max(1);
         let bam_path = &self.config.bam_path;
@@ -221,8 +213,9 @@ impl<'a> BamConsumer<'a> {
             }
         };
         if let Err(error) = self.coordinate_sorter.finish(|record| {
+            let state = states.get(record.ordinal);
             writer
-                .write_record(record)
+                .write_record(record, state)
                 .map_err(|error| error.to_string())
         }) {
             drop(writer);

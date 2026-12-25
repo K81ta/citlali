@@ -243,13 +243,13 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     );
     interrupted.validate().unwrap();
     let standard = project_fragment(&interrupted, &reference).unwrap();
-    let has_left_deletion = |mate| {
+    let has_left_deletion = |mate: Flags| {
         standard.iter().any(|alignment| {
             alignment.ref_id == 0
-                && alignment.mate_rank == mate
+                && alignment.flag & mate.bits() != 0
                 && alignment.cigar.iter().any(|op| op.code == CigarCode::D)
         })
     };
-    assert!(!has_left_deletion(0));
-    assert!(has_left_deletion(1));
+    assert!(!has_left_deletion(Flags::FIRST_SEGMENT));
+    assert!(has_left_deletion(Flags::LAST_SEGMENT));
 }

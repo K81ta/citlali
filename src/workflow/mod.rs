@@ -25,7 +25,7 @@ use crate::methylation::aggregation::{
 pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::{BamInput, BamOptions};
-use crate::output::{BamConsumer, BamDuplicateState, BamOutputConfig, BamProjector};
+use crate::output::{BamConsumer, BamOutputConfig, BamProjector, DuplicateStates};
 use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::digest::hex_lower;
@@ -182,8 +182,7 @@ impl<'a> DownstreamConsumers<'a> {
         }
         let mut rows = prepared.rows;
         if let Some(bam) = &mut self.bam {
-            let unresolved = std::mem::take(&mut rows.unresolved);
-            bam.push_projected(unresolved, false, BamDuplicateState::Unresolved)
+            bam.push(std::mem::take(&mut rows.bam))
                 .map_err(|error| error.to_string())?;
         }
         match &mut self.molecule {
@@ -302,10 +301,11 @@ fn finalize(
     } = consumers;
     mapping_summary.fragment_lengths = fragment_lengths.into();
     mapping_summary.bisulfite_strands = strands;
-    let molecule_summary = if let Some(molecule) = molecule {
-        Some(molecule.finish(bam.as_mut(), meth.as_mut())?)
+    let (molecule_summary, duplicates) = if let Some(molecule) = molecule {
+        let (summary, duplicates) = molecule.finish(bam.as_mut(), meth.as_mut())?;
+        (Some(summary), duplicates)
     } else {
-        None
+        (None, DuplicateStates::default())
     };
     let grouped_ms = elapsed_ms();
     let methylation_settings = meth.as_ref().map(MolecularMethylationConsumer::settings);
@@ -352,7 +352,7 @@ fn finalize(
         .transpose()
     };
     let finish_bam = || {
-        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads)))
+        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads, duplicates)))
             .transpose()
             .map_err(|error| error.to_string())
     };

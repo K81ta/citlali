@@ -159,6 +159,7 @@ dependencies = [
  "noodles-sam",
  "postcard",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
