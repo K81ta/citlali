@@ -1,5 +1,14 @@
-use super::{bam, binary, cli, failure, prepare, reverse_complement};
+//! FASTQ files, streams, FIFOs and lane boundaries at the CLI.
+#[path = "support/bam.rs"]
+mod bam;
+#[path = "support/cli.rs"]
+mod cli;
+#[path = "support/sequence.rs"]
+mod sequence;
+
+use cli::{binary, failure, prepare};
 use flate2::{write::GzEncoder, Compression};
+use sequence::reverse_complement;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

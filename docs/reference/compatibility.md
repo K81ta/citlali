@@ -1,6 +1,6 @@
 # Compatibility
 
-CITLALI is at version 0.x. A 0.x release can change commands, output files, and results. The [release notes](https://github.com/K81ta/citlali/releases) describe changes that require action. Pin one release or development build for all samples in a study.
+CITLALI is at version 0.x. A 0.x release can change commands, output files, and results. Pin one release or development build for all samples in a study.
 
 `citlali --version` reports the software version and the two format numbers supported by the executable. `citlali -V` prints the software version only; a development build can share the software version of a published release while supporting different formats.
 

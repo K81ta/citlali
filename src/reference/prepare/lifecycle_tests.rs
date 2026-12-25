@@ -89,8 +89,8 @@ fn existing_file_and_directory_targets_are_preserved() {
 
     let empty_dir_target = temp.path().join("empty-directory.ref");
     fs::create_dir(&empty_dir_target).unwrap();
-    assert!(prepare_reference(&fasta, &empty_dir_target).is_err());
-    assert_eq!(fs::read_dir(&empty_dir_target).unwrap().count(), 0);
+    prepare_reference(&fasta, &empty_dir_target).unwrap();
+    assert!(CanonicalReference::open(&empty_dir_target).is_ok());
 
     let dir_target = temp.path().join("directory.ref");
     fs::create_dir(&dir_target).unwrap();
@@ -119,6 +119,17 @@ fn symlink_and_broken_symlink_targets_are_preserved() {
     assert!(prepare_reference(&fasta, &link).is_err());
     assert_eq!(fs::read(real.join("sentinel")).unwrap(), b"real");
     assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let real_empty = temp.path().join("real-empty");
+    fs::create_dir(&real_empty).unwrap();
+    let empty_link = temp.path().join("empty-link.ref");
+    symlink(&real_empty, &empty_link).unwrap();
+    assert!(prepare_reference(&fasta, &empty_link).is_err());
+    assert_eq!(fs::read_dir(&real_empty).unwrap().count(), 0);
+    assert!(fs::symlink_metadata(&empty_link)
         .unwrap()
         .file_type()
         .is_symlink());

@@ -19,3 +19,11 @@ pub(crate) fn input_file_error(
         format!("cannot read {kind} {}: {error}", path.display()),
     )
 }
+
+/// Status lines are informational; a closed or unwritable stderr stream must
+/// not abort a workflow or turn a published result into a failed exit code.
+pub(crate) fn status(message: impl std::fmt::Display) {
+    use std::io::{self, Write};
+
+    let _ = writeln!(io::stderr().lock(), "citlali: {message}");
+}

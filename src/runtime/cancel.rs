@@ -1,11 +1,11 @@
 //! Cooperative CLI cancellation. Library entry points do not install handlers.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn install() -> std::io::Result<()> {
     use signal_hook::{
         consts::{SIGINT, SIGTERM},
@@ -19,7 +19,7 @@ pub(crate) fn install() -> std::io::Result<()> {
 
 #[inline]
 pub(crate) fn check() -> Result<(), &'static str> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if REQUESTED.load(Ordering::Relaxed) != 0 {
         return Err("workflow cancelled");
     }
@@ -29,7 +29,7 @@ pub(crate) fn check() -> Result<(), &'static str> {
 // Called only on CLI failure, after workflow-owned values and workers are gone.
 // Preserve the wait status of an interrupted process, not just a nonzero exit
 // code. In particular, Bash checks whether its foreground command got SIGINT.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn terminate_if_requested() {
     let signal = REQUESTED.load(Ordering::Relaxed);
     if signal != 0 {
