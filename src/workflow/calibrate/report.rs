@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::calls::CallDifference;
 use super::diagnostics::{DiagnosticCounts, PlacementDelta};
-use super::plan::Condition;
+use super::plan::{Condition, TrimPoint};
 use super::Counts;
 use crate::fragment_record::{End3p, MoleculeGroupingPolicy};
 use crate::report::escape_html as escape;
@@ -26,7 +26,7 @@ pub(super) struct Report {
     pub prefix_id: [u8; 32],
     pub argv: Vec<String>,
     pub conditions: Vec<ConditionRow>,
-    pub sweep: Vec<SweepPoint>,
+    pub sweep: Vec<TrimPoint>,
     pub placements: Vec<PlacementRow>,
     pub comparisons: Vec<Comparison>,
 }
@@ -70,18 +70,10 @@ pub(super) struct PlacementRow {
     pub trim: [u32; 4],
     pub diagnostics: DiagnosticCounts,
 }
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SweepPoint {
-    pub axis: usize,
-    pub trim: u32,
-    pub ignore: u32,
-    pub condition: usize,
-}
 pub(super) struct Comparison {
     pub from: usize,
     pub to: usize,
     pub axis: Option<usize>,
-    pub along: &'static str,
     pub kind: &'static str,
     pub placement: Option<PlacementDelta>,
     pub molecular: CallDifference,
@@ -161,21 +153,19 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         }
         Ok(())
     })?;
-    table(
-        root,
-        "calibrate-sweep.tsv",
-        "axis\ttrim_bp\tignore_bp\tcondition",
-        |w| {
-            for s in &r.sweep {
-                writeln!(
-                    w,
-                    "{}\t{}\t{}\t{}",
-                    AXIS_KEYS[s.axis], s.trim, s.ignore, s.condition
-                )?
-            }
-            Ok(())
-        },
-    )?;
+    if !r.sweep.is_empty() {
+        table(
+            root,
+            "calibrate-sweep.tsv",
+            "axis\ttrim_bp\tcondition",
+            |w| {
+                for s in &r.sweep {
+                    writeln!(w, "{}\t{}\t{}", AXIS_KEYS[s.axis], s.trim, s.condition)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
     table(root,"calibrate-placements.tsv",&r.unit_header("placement\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tpairs\tmapped\tunmapped\tno_template_reads"),|w|{
         for (i,p) in r.placements.iter().enumerate(){let d=&p.diagnostics;writeln!(w,"{i}\t{}\t{}\t{}\t{}\t{}",end_values(p.trim),d.pairs,d.mapped,d.unmapped,d.no_template_reads)?;}
         Ok(())
@@ -207,89 +197,90 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             Ok(())
         },
     )?;
-    let core="from_condition\tto_condition\taxis\talong\tkind\tdelta_m\tdelta_u\tdelta_no_call\tdelta_sites\tgained_pairs\tlost_pairs\tmoved_pairs\tsame_anchor\tmixed_anchor\tunresolved\ttopology_changed\tboundary_changed_r1\tboundary_changed_r2\tmatched_groups\tleft_unmatched_groups\tright_unmatched_groups";
-    let mut header = r.unit_header(core);
-    for a in ["m", "u", "n"] {
-        for b in ["m", "u", "n"] {
-            write!(header, "\t{a}_to_{b}").unwrap();
-        }
-    }
-    for field in [
-        "lost",
-        "gained",
-        "left_unmatched",
-        "right_unmatched",
-        "left_partial",
-        "right_partial",
-    ] {
-        for call in ["m", "u", "n"] {
-            write!(header, "\t{field}_{call}").unwrap();
-        }
-    }
-    table(root, "calibrate-changes.tsv", &header, |w| {
-        for c in &r.comparisons {
-            let a = &r.conditions[c.from].counts;
-            let b = &r.conditions[c.to].counts;
-            let d = &c.molecular;
-            write!(
-                w,
-                "{}\t{}\t{}\t{}\t{}",
-                c.from,
-                c.to,
-                c.axis.map_or("case", |i| AXIS_KEYS[i]),
-                c.along,
-                c.kind
-            )?;
-            for delta in [
-                i128::from(b.methylated) - i128::from(a.methylated),
-                i128::from(b.unmethylated) - i128::from(a.unmethylated),
-                i128::from(b.no_calls) - i128::from(a.no_calls),
-                i128::from(b.sites) - i128::from(a.sites),
-            ] {
-                write!(w, "\t{delta}")?;
+    if !r.comparisons.is_empty() {
+        let core="from_condition\tto_condition\taxis\tkind\tdelta_m\tdelta_u\tdelta_no_call\tdelta_sites\tgained_pairs\tlost_pairs\tmoved_pairs\tsame_anchor\tmixed_anchor\tunresolved\ttopology_changed\tboundary_changed_r1\tboundary_changed_r2\tmatched_groups\tleft_unmatched_groups\tright_unmatched_groups";
+        let mut header = r.unit_header(core);
+        for a in ["m", "u", "n"] {
+            for b in ["m", "u", "n"] {
+                write!(header, "\t{a}_to_{b}").unwrap();
             }
-            if let Some(p) = &c.placement {
+        }
+        for field in [
+            "lost",
+            "gained",
+            "left_unmatched",
+            "right_unmatched",
+            "left_partial",
+            "right_partial",
+        ] {
+            for call in ["m", "u", "n"] {
+                write!(header, "\t{field}_{call}").unwrap();
+            }
+        }
+        table(root, "calibrate-changes.tsv", &header, |w| {
+            for c in &r.comparisons {
+                let a = &r.conditions[c.from].counts;
+                let b = &r.conditions[c.to].counts;
+                let d = &c.molecular;
+                write!(
+                    w,
+                    "{}\t{}\t{}\t{}",
+                    c.from,
+                    c.to,
+                    c.axis.map_or("case", |i| AXIS_KEYS[i]),
+                    c.kind
+                )?;
+                for delta in [
+                    i128::from(b.methylated) - i128::from(a.methylated),
+                    i128::from(b.unmethylated) - i128::from(a.unmethylated),
+                    i128::from(b.no_calls) - i128::from(a.no_calls),
+                    i128::from(b.sites) - i128::from(a.sites),
+                ] {
+                    write!(w, "\t{delta}")?;
+                }
+                if let Some(p) = &c.placement {
+                    for n in [
+                        p.gained,
+                        p.lost,
+                        p.moved,
+                        p.same_anchor,
+                        p.mixed_anchor,
+                        p.unresolved,
+                        p.topology_changed,
+                        p.boundary_changed[0],
+                        p.boundary_changed[1],
+                    ] {
+                        write!(w, "\t{n}")?;
+                    }
+                } else {
+                    // Same placement reused: change counts are exactly zero. No
+                    // pair-anchor classification was rerun against itself.
+                    write!(w, "\t0\t0\t0\t\t\t\t0\t0\t0")?;
+                }
                 for n in [
-                    p.gained,
-                    p.lost,
-                    p.moved,
-                    p.same_anchor,
-                    p.mixed_anchor,
-                    p.unresolved,
-                    p.topology_changed,
-                    p.boundary_changed[0],
-                    p.boundary_changed[1],
+                    d.matched_groups,
+                    d.left_unmatched_groups,
+                    d.right_unmatched_groups,
                 ] {
                     write!(w, "\t{n}")?;
                 }
-            } else {
-                // Same placement reused: change counts are exactly zero. No
-                // pair-anchor classification was rerun against itself.
-                write!(w, "\t0\t0\t0\t\t\t\t0\t0\t0")?;
-            }
-            for n in [
-                d.matched_groups,
-                d.left_unmatched_groups,
-                d.right_unmatched_groups,
-            ] {
-                write!(w, "\t{n}")?;
-            }
-            for values in d.transitions.iter().chain([
-                &d.lost_sites,
-                &d.gained_sites,
-                &d.left_unmatched_sites,
-                &d.right_unmatched_sites,
-                &d.left_partial_sites,
-                &d.right_partial_sites,
-            ]) {
-                for count in values {
-                    write!(w, "\t{count}")?;
+                for values in d.transitions.iter().chain([
+                    &d.lost_sites,
+                    &d.gained_sites,
+                    &d.left_unmatched_sites,
+                    &d.right_unmatched_sites,
+                    &d.left_partial_sites,
+                    &d.right_partial_sites,
+                ]) {
+                    for count in values {
+                        write!(w, "\t{count}")?;
+                    }
                 }
+                writeln!(w)?;
             }
-            writeln!(w)?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
     let default = r
         .placements
         .iter()
@@ -298,8 +289,16 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
     let diag = figures::diagnostic(&r.placements[default], r.paired);
     let compare = figures::comparison(r);
     fs::write(root.join("calibrate-diagnostic.svg"), &diag)?;
-    fs::write(root.join("calibrate-comparison.svg"), &compare)?;
-    write_html(root, r, default, &diag, &compare)
+    if let Some(svg) = &compare {
+        fs::write(root.join("calibrate-comparison.svg"), svg)?;
+    }
+    write_html(
+        root,
+        r,
+        default,
+        &diag,
+        compare.as_deref().unwrap_or_default(),
+    )
 }
 
 fn percent(n: u64, d: u64) -> String {
@@ -339,43 +338,50 @@ fn write_html(
         if r.paired { "Paired" } else { "Single-end" },
         crate::runtime::digest::hex_lower(&r.prefix_id)
     )?;
-    write!(w,"<h2>End profiles before additional ignore</h2><p>Choose two placements to compare. Values come from the same input {units}. The two profiles can include different mapped fragments.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;
-    for (i, p) in r.placements.iter().enumerate() {
-        write!(
-            w,
-            "<option value=\"{i}\" {}>P{i}: {}</option>",
-            if i == default { "selected" } else { "" },
-            r.placement_label(p.trim)
-        )?;
-    }
-    write!(
-        w,
-        "</select></label><label>Compare with <select id=\"b\"><option value=\"\">None</option>"
-    )?;
-    for (i, p) in r.placements.iter().enumerate() {
-        write!(
-            w,
-            "<option value=\"{i}\">P{i}: {}</option>",
-            r.placement_label(p.trim)
-        )?;
-    }
-    writeln!(w,"</select></label><button type=\"button\" id=\"save\">Save A as SVG</button></div><div id=\"charts\"><div id=\"chart-a\">{diag}</div><div id=\"chart-b\" hidden></div></div>")?;
-    for (i, p) in r.placements.iter().enumerate() {
-        if i == default {
-            writeln!(w, "<template id=\"plot-{i}\">{diag}</template>")?;
-        } else {
-            writeln!(
+    write!(w, "<h2>End profiles before additional ignore</h2>")?;
+    if r.placements.len() > 1 {
+        write!(w,"<p>Choose two placements to compare. Values come from the same input {units}. The two profiles can include different mapped fragments.</p><div class=\"controls\"><label>Placement A <select id=\"a\">")?;
+        for (i, p) in r.placements.iter().enumerate() {
+            write!(
                 w,
-                "<template id=\"plot-{i}\">{}</template>",
-                figures::diagnostic(p, r.paired)
+                "<option value=\"{i}\" {}>P{i}: {}</option>",
+                if i == default { "selected" } else { "" },
+                r.placement_label(p.trim)
             )?;
         }
+        write!(w, "</select></label><label>Compare with <select id=\"b\"><option value=\"\">None</option>")?;
+        for (i, p) in r.placements.iter().enumerate() {
+            write!(
+                w,
+                "<option value=\"{i}\">P{i}: {}</option>",
+                r.placement_label(p.trim)
+            )?;
+        }
+        writeln!(w,"</select></label><button type=\"button\" id=\"save\">Save A as SVG</button></div><div id=\"charts\"><div id=\"chart-a\">{diag}</div><div id=\"chart-b\" hidden></div></div>")?;
+        for (i, p) in r.placements.iter().enumerate() {
+            if i == default {
+                writeln!(w, "<template id=\"plot-{i}\">{diag}</template>")?;
+            } else {
+                writeln!(
+                    w,
+                    "<template id=\"plot-{i}\">{}</template>",
+                    figures::diagnostic(p, r.paired)
+                )?;
+            }
+        }
+    } else {
+        writeln!(w, "<div id=\"chart-a\">{diag}</div>")?;
     }
     let settings_note = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => "Counts are molecule–CpG calls after grouping. Sites count distinct callable CpGs. A blank percentage means M+U = 0.",
         MoleculeGroupingPolicy::None => "Counts are fragment–CpG calls without duplicate grouping (overlapping mates still contribute one call per fragment). Sites count distinct callable CpGs. A blank percentage means M+U = 0.",
     };
-    writeln!(w,"<h2>Placement and quantification</h2>{comparison}<h3>Measured settings</h3><p>{settings_note}</p><label>Filter by case, ID or setting <input id=\"filter\" type=\"search\"></label><div class=\"scroll\"><table id=\"settings\"><thead><tr><th>Setting</th><th>Names</th><th>Placement</th><th>Trim 5′/3′</th><th>Ignore 5′/3′</th><th>Mapped {units}</th><th>M</th><th>U</th><th>NoCall</th><th>CpG sites</th><th>M (%)</th><th>Production arguments (JSON argv)</th></tr></thead><tbody>")?;
+    let settings_filter = if r.conditions.len() > 1 {
+        r#"<label>Filter by case, ID or setting <input id="filter" type="search"></label>"#
+    } else {
+        ""
+    };
+    writeln!(w,"<h2>Placement and quantification</h2>{comparison}<h3>Measured settings</h3><p>{settings_note}</p>{settings_filter}<div class=\"scroll\"><table id=\"settings\"><thead><tr><th>Setting</th><th>Names</th><th>Placement</th><th>Trim 5′/3′</th><th>Ignore 5′/3′</th><th>Mapped {units}</th><th>M</th><th>U</th><th>NoCall</th><th>CpG sites</th><th>M (%)</th><th>Production arguments (JSON argv)</th></tr></thead><tbody>")?;
     for (i, c) in r.conditions.iter().enumerate() {
         let n = &c.counts;
         writeln!(
@@ -403,10 +409,6 @@ fn write_html(
             .replace(
                 "<!-- R2 option -->",
                 if r.paired { "<option>R2</option>" } else { "" },
-            )
-            .replace(
-                "<!-- sweep visibility -->",
-                if r.sweep.is_empty() { " hidden" } else { "" },
             )
             .as_bytes(),
     )?;
@@ -451,7 +453,8 @@ fn write_html(
         }
         writeln!(w, "</tbody></table></template>")?;
     }
-    let comparisons_note = match r.molecule_grouping {
+    if !r.comparisons.is_empty() {
+        let comparisons_note = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => format!(
             "For each measured comparison: {unit} placement changes; molecule calls at matching group/locus identities; unmatched and partial groups separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
         ),
@@ -459,57 +462,39 @@ fn write_html(
             "For each measured comparison: {unit} placement changes; fragment calls at matching fragment/locus identities without duplicate grouping (overlapping mates still contribute one call per fragment); unmatched fragments separately. N = NoCall. Complete counts are available in <code>calibrate-changes.tsv</code>."
         ),
     };
-    let comparison_visibility = if r.comparisons.is_empty() {
-        " hidden"
-    } else {
-        ""
-    };
-    write!(w,"<section id=\"comparison-controls\"{comparison_visibility}><h3>Matched-input comparisons</h3><p>{comparisons_note}</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>Axis</th><th>Along</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
-    for c in &r.comparisons {
-        let p = c.placement.as_ref();
-        let d = &c.molecular;
-        let trans = &d.transitions;
-        writeln!(
-            w,
-            "{}",
-            cells([
-                format!("C{}", c.from),
-                format!("C{}", c.to),
-                c.axis.map_or("case", |i| AXES[i]).to_owned(),
-                c.along.to_owned(),
-                c.kind.to_owned(),
-                p.map_or(0, |p| p.gained).to_string(),
-                p.map_or(0, |p| p.lost).to_string(),
-                p.map_or(0, |p| p.moved).to_string(),
-                format!("{} / {}", trans[0][1], trans[1][0]),
-                format!(
-                    "{} / {}",
-                    trans[0][2] + trans[1][2],
-                    trans[2][0] + trans[2][1]
-                ),
-                format!(
-                    "{} / {}",
-                    d.gained_sites.iter().sum::<u64>(),
-                    d.lost_sites.iter().sum::<u64>()
-                ),
-                format!("{} / {}", d.left_unmatched_groups, d.right_unmatched_groups)
-            ])
-        )?;
-    }
-    w.write_all(b"</tbody></table></div></section>")?;
-    write!(w, "<script type=\"application/json\" id=\"sweep-data\">[")?;
-    for (i, s) in r.sweep.iter().enumerate() {
-        if i > 0 {
-            w.write_all(b",")?;
+        write!(w,"<section id=\"comparison-controls\"><h3>Matched-input comparisons</h3><p>{comparisons_note}</p><div class=\"controls\"><label>Ending setting <input id=\"to-id\" type=\"number\" min=\"0\" value=\"0\"></label></div><div class=\"scroll\"><table id=\"diffs\"><thead><tr><th>From</th><th>To</th><th>End or case</th><th>Comparison</th><th>Gained {units}</th><th>Lost {units}</th><th>Moved {units}</th><th>M→U / U→M</th><th>M/U→N / N→M/U</th><th>Sites gained / lost in matched groups</th><th>Unmatched groups (from/to)</th></tr></thead><tbody>")?;
+        for c in &r.comparisons {
+            let p = c.placement.as_ref();
+            let d = &c.molecular;
+            let trans = &d.transitions;
+            writeln!(
+                w,
+                "{}",
+                cells([
+                    format!("C{}", c.from),
+                    format!("C{}", c.to),
+                    c.axis.map_or("case", |i| AXES[i]).to_owned(),
+                    c.kind.to_owned(),
+                    p.map_or(0, |p| p.gained).to_string(),
+                    p.map_or(0, |p| p.lost).to_string(),
+                    p.map_or(0, |p| p.moved).to_string(),
+                    format!("{} / {}", trans[0][1], trans[1][0]),
+                    format!(
+                        "{} / {}",
+                        trans[0][2] + trans[1][2],
+                        trans[2][0] + trans[2][1]
+                    ),
+                    format!(
+                        "{} / {}",
+                        d.gained_sites.iter().sum::<u64>(),
+                        d.lost_sites.iter().sum::<u64>()
+                    ),
+                    format!("{} / {}", d.left_unmatched_groups, d.right_unmatched_groups)
+                ])
+            )?;
         }
-        let c = &r.conditions[s.condition].counts;
-        write!(
-            w,
-            "[{},{},{},{},{},{},{}]",
-            s.axis, s.trim, s.ignore, s.condition, c.methylated, c.unmethylated, c.sites
-        )?;
+        w.write_all(b"</tbody></table></div></section>")?;
     }
-    w.write_all(b"]</script>")?;
     w.write_all(include_bytes!("report/interact.html"))?;
     w.flush()
 }
@@ -573,16 +558,14 @@ mod tests {
             conditions: vec![mk(0, 1, 3, cases), mk(2, 3, 1, vec![])],
             placements: vec![placement(0, 1, 3), placement(2, 3, 1)],
             sweep: vec![
-                SweepPoint {
+                TrimPoint {
                     axis: 0,
                     trim: 0,
-                    ignore: 0,
                     condition: 0,
                 },
-                SweepPoint {
+                TrimPoint {
                     axis: 0,
                     trim: 2,
-                    ignore: 0,
                     condition: 1,
                 },
             ],
@@ -590,7 +573,6 @@ mod tests {
                 from: 0,
                 to: 1,
                 axis: Some(0),
-                along: "trim",
                 kind: "from_zero",
                 placement: Some(PlacementDelta {
                     gained: 1,
@@ -637,8 +619,9 @@ mod tests {
         let comparison = read("calibrate-comparison.svg");
         assert!(html.contains(&comparison));
         assert!(!comparison.contains("Duplicate grouping off."));
-        assert!(comparison.contains("ignore 0: 25.00%"));
-        assert!(comparison.contains("ignore 0: 75.00%"));
+        assert!(comparison.contains("Fixed ignore: 5′ 0,0; 3′ 0,0 bp (R1,R2)"));
+        assert!(comparison.contains("Molecule CpG methylated (%)"));
+        assert!(comparison.contains(r#"d="M909.00 179.50M1099.00 134.50""#));
         assert!(!html.contains("NaN"));
         assert_eq!(percent(0, 0), "");
 

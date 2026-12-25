@@ -535,14 +535,7 @@ pub(crate) struct MolecularEvidence {
     complete_rows: u64,
     #[serde(skip)]
     length_bin: Option<LengthBin>,
-    pat_window: Option<PatWindow>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct PatWindow {
-    contig: u64,
-    first: u64,
-    last: u64,
+    pat_contig: Option<u64>,
 }
 
 fn canonical_cpg(pos: u64, orientation: GenomicOrientation) -> u64 {
@@ -616,39 +609,37 @@ impl MolecularEvidence {
             tiles,
             complete_rows: weights.len() as u64,
             length_bin: None,
-            pat_window: None,
+            pat_contig: None,
         }
     }
 
-    fn pat_calls(&self, window: PatWindow) -> Vec<(u64, u8)> {
+    fn pat_calls(&self, contig: u64) -> Vec<(u64, u8)> {
         let mut canonical = BTreeMap::<u64, u8>::new();
-        for tile in &self.tiles {
-            for &(site, call) in &tile.calls {
+        for batch in self
+            .tiles
+            .iter()
+            .filter(|batch| batch.tile.contig == contig)
+        {
+            for &(site, call) in &batch.calls {
                 if site.context != CytosineContext::Cg {
                     continue;
                 }
-                let pos = canonical_cpg(tile.tile.start + u64::from(site.offset), site.orientation);
                 let mask = match call {
                     MolecularState::Methylated => 1,
                     MolecularState::Unmethylated => 2,
-                    MolecularState::NoCall => 0,
+                    MolecularState::NoCall => continue,
                 };
+                let pos =
+                    canonical_cpg(batch.tile.start + u64::from(site.offset), site.orientation);
                 *canonical.entry(pos).or_default() |= mask;
             }
         }
-        canonical.entry(window.first).or_default();
-        canonical.entry(window.last).or_default();
         canonical
             .into_iter()
-            .map(|(pos, mask)| {
-                (
-                    pos,
-                    match mask {
-                        1 => b'C',
-                        2 => b'T',
-                        _ => b'.',
-                    },
-                )
+            .filter_map(|(pos, mask)| match mask {
+                1 => Some((pos, b'C')),
+                2 => Some((pos, b'T')),
+                _ => None, // The two strands disagree.
             })
             .collect()
     }
@@ -904,7 +895,7 @@ impl EvidenceBuilder<'_> {
 
         // A whole pattern represents one independent source. Partial-end
         // evidence can be valid for site totals without establishing that.
-        let pat_candidate = if self.pat
+        let pat_contig = if self.pat
             && partial_end.is_none()
             && !record.equal_best_distinct_identity
             && let Some(placement) = &record.representative
@@ -914,7 +905,6 @@ impl EvidenceBuilder<'_> {
         } else {
             None
         };
-        let mut pat_window: Option<PatWindow> = None;
         for invariant in &common.raw_reference {
             let accepted = confidence.acceptance(invariant);
             #[cfg(feature = "diagnostics")]
@@ -935,7 +925,7 @@ impl EvidenceBuilder<'_> {
             };
             // Each mate has its own exclusions. The other one still counts.
             let terminal_excluded = excludes(invariant.raw) && partner.is_none_or(excludes);
-            if terminal_excluded && pat_candidate.is_none() && mbias.is_none() {
+            if terminal_excluded && mbias.is_none() {
                 continue;
             }
             let (Some(contig_id), Some(reference_coordinate), Some(orientation), Some(chemistry)) = (
@@ -968,24 +958,6 @@ impl EvidenceBuilder<'_> {
                 continue;
             }
 
-            if context == CytosineContext::Cg && pat_candidate == Some(contig_id) {
-                let cytosine_orientation = if chemistry == Conversion::G2A {
-                    GenomicOrientation::Reverse
-                } else {
-                    GenomicOrientation::Forward
-                };
-                let pos = canonical_cpg(reference_coordinate, cytosine_orientation);
-                let window = pat_window.get_or_insert(PatWindow {
-                    contig: contig_id,
-                    first: pos,
-                    last: pos,
-                });
-                window.first = window.first.min(pos);
-                window.last = window.last.max(pos);
-            }
-            if terminal_excluded && mbias.is_none() {
-                continue;
-            }
             let Some(first) = record.raw_observation(invariant.raw) else {
                 continue;
             };
@@ -1111,7 +1083,7 @@ impl EvidenceBuilder<'_> {
             })
         } else {
             let mut molecular = MolecularEvidence::new(weights, supporters);
-            molecular.pat_window = pat_window;
+            molecular.pat_contig = pat_contig;
             if self.length_bins {
                 molecular.length_bin = Some(LengthBin::of(record.physical.fragment_length));
             }
@@ -1171,9 +1143,9 @@ impl<'a> MolecularMethylationConsumer<'a> {
         group_ordinal: u64,
     ) -> Result<(), String> {
         if let Some(pat) = &mut self.pat
-            && let Some(window) = evidence.pat_window
+            && let Some(contig) = evidence.pat_contig
         {
-            pat.push_molecule(window.contig, &evidence.pat_calls(window))?;
+            pat.push_molecule(contig, &evidence.pat_calls(contig))?;
         }
         // Complete calls are already reduced once per CpG after mate overlap and
         // representative selection. The site reducer only adds their finalized states.

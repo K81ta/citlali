@@ -100,8 +100,6 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
             "r1-3p",
             "--trim-range",
             "0:1:1",
-            "--ignore-range",
-            "0:0:1",
             "-t",
             "1",
             "-m",

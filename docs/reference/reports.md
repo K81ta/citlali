@@ -75,8 +75,8 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `per_contig` | Mapped fragments and methylation calls by reference contig |
-| `methylation_details` | Molecule/site and raw-cycle methylation information |
-| `mbias` | Optional cycle summaries; present when quantifying methylation unless `--no-mbias` is given |
+| `methylation_details` | Molecule-site counts, site depth, and confidence rejection counts |
+| `mbias` | Cycle summaries; omitted for BAM-only output or with `--no-mbias` |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file. Zero when methylation was quantified without selecting `coverage`; null when methylation was not quantified. |
 | `unavailable_molecule_keys` | Fragments considered unavailable by the WGBS grouping policy, including partial-endpoint candidates |
 | `methylation_confidence_rejected_fragments` | Eligible fragments rejected by the methylation correspondence confidence checks |
@@ -139,13 +139,13 @@ When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fie
 
 The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps from a 1-based position to counts of raw observations. Each entry has `r1` and `r2` arrays of CG, CHG, and CHH counts, in this order, with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` fields.
 
-- `pre_exclusion` counts each compatible physical observation with a confident saved correspondence before applying methylation end lengths and molecule-site reduction. Both overlapping mates can count, including across duplicate reads. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
+- `pre_exclusion` counts compatible physical observations with a confident saved correspondence from fragments passed to methylation processing. It counts before methylation end exclusions and molecule-site reduction, so both overlapping mates and duplicate reads can contribute. Some mapped fragments never enter methylation processing under the selected grouping policy. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
 - `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
 
 The combined exclusion lengths are in [`methylation_settings`](#methylation_settings). Each applies to the bases of its own read. Both values of `--end-3p` leave out the same bases in `far_end`, which has only reads that reach the fragment end.
 
-The percentages use different denominators and should not be read as estimates from the same set of observations. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
+The maps use different denominators. `final_support` assigns each existing call to one observation; it does not say how many calls would be lost if that cycle were excluded. An overlapping mate can still support the same call. To measure the effect of an exclusion without remapping, compare outputs from `citlali export --ignore` or `--ignore-3p`. Export uses only the evidence saved in the fragment artifact; positions without a saved correspondence cannot be reconstructed.
 
 ## HTML
 
