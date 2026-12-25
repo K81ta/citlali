@@ -101,6 +101,14 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     assert!(execution["mapper_memory_budget_high_water_bytes"].is_null());
     assert!(execution["streaming_wall_time_ms"].is_u64());
     assert_eq!(execution["citlali_version"], citlali::version());
+    assert_eq!(
+        execution["reference_format_version"],
+        citlali::reference::ARTIFACT_FORMAT_VERSION
+    );
+    assert_eq!(
+        execution["fragment_format_version"],
+        citlali::fragment_record::artifact::FORMAT_VERSION
+    );
     for (name, field) in [
         ("alignments.bam", "bam_sha256"),
         ("alignments.bam.bai", "bam_index_sha256"),

@@ -117,6 +117,8 @@ pub struct ContigReport {
 pub struct ExecutionReport {
     pub invocation: &'static str,
     pub citlali_version: &'static str,
+    pub reference_format_version: u32,
+    pub fragment_format_version: Option<u32>,
     pub methylation_settings: Option<MethylationSettings>,
     pub bam_records: Option<u64>,
     pub mapped_bam_records: Option<u64>,
@@ -243,6 +245,8 @@ mod tests {
             execution_summary: ExecutionReport {
                 invocation: "export",
                 citlali_version: "test",
+                reference_format_version: crate::reference::ARTIFACT_FORMAT_VERSION,
+                fragment_format_version: None,
                 methylation_settings: None,
                 bam_records: None,
                 mapped_bam_records: None,

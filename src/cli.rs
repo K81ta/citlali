@@ -4,7 +4,9 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
+use crate::fragment_record::artifact::FORMAT_VERSION;
 use crate::fragment_record::{
     AnalysisMode, End3p, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
 };
@@ -12,6 +14,7 @@ use crate::input::FastqInput;
 use crate::output::bam::{BamOptions, BamProjection, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
+    ARTIFACT_FORMAT_VERSION,
 };
 use crate::runtime::budget::parse_memory_size;
 use crate::workflow::command::{
@@ -62,10 +65,21 @@ const MAPPING_THREADS_HELP: &str =
 const MEMORY_HELP: &str = "Memory budget, e.g. 12GiB (default: most of the detected memory)";
 const TEMP_HELP: &str = "Existing directory for temporary files (default: beside --out)";
 
+fn long_version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "{}\nPrepared reference format: {ARTIFACT_FORMAT_VERSION}\nFragment artifact format: {FORMAT_VERSION}",
+            crate::version()
+        )
+    });
+    VERSION.as_str()
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "citlali",
     version,
+    long_version = long_version(),
     about = env!("CARGO_PKG_DESCRIPTION"),
     disable_help_subcommand = true,
     propagate_version = true,

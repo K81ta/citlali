@@ -61,7 +61,7 @@ The Rust `AllBestInvariant` now exposes `endpoint_boundaries` in R1/R2 order ins
 
 Downstream processing derives molecule keys and group identifiers from the saved correspondence and template boundaries. MAPQ plays no role.
 
-The header starts with a format number. `citlali export` reads only the current format; see [Compatibility](compatibility.md).
+The header starts with a format number. `citlali export` reads only the current fragment format. Run `citlali --version` to see the format supported by your executable. See [Compatibility](compatibility.md).
 
 ## Placement and confidence
 
