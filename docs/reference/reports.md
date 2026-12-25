@@ -23,7 +23,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `single_end` | True for single-end input; omitted for paired-end libraries. R2 lengths in the fixed-width end arrays are zero for single-end input. |
 | `sample_library` | Sample and library names (`sample_label` and `library_label`) when supplied |
 
-Both reports include the labels supplied by `--sample` and `--library` verbatim as text. Leave those options unset if the reports will be shared without those labels. Unset labels are null in JSON.
+Both reports include the labels supplied by `--sample` and `--library` verbatim as text. To share reports under public labels, give those labels to `export` with `--sample` and `--library`. Export can replace a saved label but not clear it. For reports without a label (null in JSON), leave the option unset on `run` and on `export`.
 
 ### `counts.physical`
 

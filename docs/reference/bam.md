@@ -77,7 +77,7 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 The last row covers a short piece of a tied fragment. It can look unique only because its other copies were not examined.
 
-The MAPQ is calculated at export. Exporting an older format 8 fragment file again therefore also applies this table, without the former cap of 30 or 20 for placements with no competitor seen.
+The MAPQ is calculated during mapping and [stored in the fragment file](fragment-artifact.md#placement-and-confidence). `export` writes the saved values unchanged and reads only the current format. To apply newer MAPQ rules, map the FASTQs again.
 
 ## Duplicate marking
 

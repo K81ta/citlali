@@ -451,18 +451,34 @@ impl ArtifactWriter {
         tally.push(record);
         let written = encoded
             .push(record, &mut self.account, other)
-            .and_then(|()| self.push_chunk(record.ordinal, &encoded, tally));
+            .and_then(|()| {
+                let extra_bytes = encoded.capacity();
+                self.push_chunk_with_extra(record.ordinal, &encoded, tally, extra_bytes)
+            });
         self.record_buffer = encoded;
         written
     }
 
     /// Append records with consecutive ordinals. Where a block ends depends only
-    /// on the records, not on how they are divided into calls.
+    /// on the records, not on how they are divided into calls. The caller
+    /// accounts for the memory of the records.
     pub(crate) fn push_chunk(
         &mut self,
         first: u64,
         encoded: &EncodedRecords,
         tally: MappingSummary,
+    ) -> Result<()> {
+        self.push_chunk_with_extra(first, encoded, tally, 0)
+    }
+
+    /// `extra_bytes` is what this writer accounts for besides its metadata and
+    /// its block.
+    fn push_chunk_with_extra(
+        &mut self,
+        first: u64,
+        encoded: &EncodedRecords,
+        tally: MappingSummary,
+        extra_bytes: usize,
     ) -> Result<()> {
         if first != self.tally.fragments {
             return Err(err("FragmentRecord ordinals must be contiguous"));
@@ -486,7 +502,7 @@ impl ArtifactWriter {
             let count = fit.max(1);
             done += count;
             let to = encoded.ends[done - 1];
-            let other = self.metadata_bytes.saturating_add(encoded.capacity());
+            let other = self.metadata_bytes.saturating_add(extra_bytes);
             self.block
                 .append(&encoded.columns, from, to, &mut self.account, other)?;
             self.block_count += count as u32;
@@ -1375,6 +1391,36 @@ mod tests {
         let bytes = |name| std::fs::read(fixture.path(name)).unwrap();
         assert_eq!(bytes("direct"), bytes("chunked"));
         assert_eq!(bytes("direct"), bytes("tight"));
+    }
+
+    #[test]
+    fn the_caller_alone_accounts_for_a_chunk() {
+        let fixture = Fixture::new();
+        let mut record = unmapped(0);
+        record.r1 = read(&vec![b'A'; 256 * 1024], 0);
+        let encoded = encode(std::slice::from_ref(&record));
+        let chunk_bytes = encoded.capacity();
+        // Room for the chunk, for its copy in the block and for the metadata,
+        // but not for the chunk a second time.
+        let memory = MemoryBudget::new(2 * chunk_bytes + chunk_bytes / 2).unwrap();
+        let mut caller = MemoryAccount::new(&memory, 0);
+        caller.ensure(chunk_bytes).unwrap();
+        let metadata = fixture.metadata(true, &memory);
+        let path = fixture.path("chunk");
+        let mut writer = ArtifactWriter::create(&path, &metadata, 1 << 20, &memory).unwrap();
+        let mut tally = MappingSummary::default();
+        tally.push(&record);
+        writer.push_chunk(0, &encoded, tally).unwrap();
+        let own = writer.metadata_bytes + writer.block.capacity();
+        assert!((own..own + chunk_bytes).contains(&writer.account.accounted_bytes));
+
+        // A record that the writer encodes itself is in its own account.
+        let memory = MemoryBudget::new(8 << 20).unwrap();
+        let path = fixture.path("record");
+        let mut writer = ArtifactWriter::create(&path, &metadata, 1 << 20, &memory).unwrap();
+        writer.push(&record).unwrap();
+        let own = writer.metadata_bytes + writer.block.capacity() + writer.record_buffer.capacity();
+        assert!(writer.account.accounted_bytes >= own);
     }
 
     #[test]

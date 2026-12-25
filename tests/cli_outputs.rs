@@ -773,13 +773,16 @@ fn export_inherits_saved_read_group_fields_and_overrides_each_alone() {
         let mut changed = expected.clone();
         changed.insert(tag.to_owned(), value.to_owned());
         assert_eq!(read_group(&out), changed, "{flag}");
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();
+        let names = &json["mapping_summary"]["sample_library"];
+        assert_eq!(names["sample_label"], changed["SM"], "{flag}");
+        assert_eq!(names["library_label"], changed["LB"], "{flag}");
         assert_same_file("methylation.cov.gz", &out, &inherited);
     }
 
-    // Only the options are wrong, so the archive must not be read to find out.
-    let truncated = root.join("truncated.citlali-fragments");
-    let bytes = fs::read(&archive).unwrap();
-    fs::write(&truncated, &bytes[..bytes.len() - 1]).unwrap();
+    // The options are checked before the reference and the archive are opened.
+    let missing = root.join("missing");
     for (flag, tag, _) in saved {
         let message = if flag == "--platform" {
             "unknown SAM platform".to_owned()
@@ -788,7 +791,7 @@ fn export_inherits_saved_read_group_fields_and_overrides_each_alone() {
         };
         for value in ["\u{8a66}\u{6599}", "a\tb", "a\u{1b}b", ""] {
             let out = root.join("rejected");
-            let result = export(&reference, &truncated, &out, &[flag, value]);
+            let result = export(&missing, &missing, &out, &[flag, value]);
             failure(result, if flag == "--platform" { 2 } else { 1 }, &message);
             assert!(!out.exists());
         }

@@ -561,6 +561,7 @@ pub fn export(
     read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
+    read_group.validate()?;
     let output = &config.root;
     let mut staged = command::stage_output(output)?;
     let mut config = config.clone();
@@ -596,7 +597,7 @@ fn export_staged(
         .metadata()
         .catalog
         .clone()
-        .with_read_group(read_group)?;
+        .with_read_group(read_group);
     let _catalog_credit = memory
         .reserve_now(catalog.owned_bytes())
         .map_err(|error| error.to_string())?;

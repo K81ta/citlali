@@ -531,6 +531,7 @@ pub fn execute_export(
     outputs: OutputRequest,
     read_group: ReadGroupOverrides,
 ) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
+    read_group.validate().map_err(AnalysisRunError::new)?;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let output_threads = threads.unwrap_or(available).min(available);
     if output_threads == 0 {

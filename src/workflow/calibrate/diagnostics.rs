@@ -379,10 +379,12 @@ impl PlacementDiagnostics {
         });
         if mapped {
             let lengths = &mut self.counts.lengths;
-            match (record.physical.fragment_length, &record.r2) {
-                (Some(bp), _) => *lengths.known.entry(bp).or_default() += 1,
-                (None, Some(_)) => lengths.separated += 1,
-                (None, None) => lengths.unresolved += 1,
+            // Mates are only apart if both hold bases of the fragment.
+            let both_mates = template_end.iter().all(|&end| end > 0);
+            match record.physical.fragment_length {
+                Some(bp) => *lengths.known.entry(bp).or_default() += 1,
+                None if both_mates => lengths.separated += 1,
+                None => lengths.unresolved += 1,
             }
             let contigs: BTreeSet<_> = record.sources.iter().map(|s| s.contig_id).collect();
             for id in contigs {
@@ -566,12 +568,8 @@ mod tests {
     /// The raw bases of one aligned interval.
     type Raw<'a> = &'a [(ReadRole, Range<u64>)];
 
-    /// Raw offsets eligible for clipping and actually clipped, in two
-    /// 12-base mates with the specified intervals of each source.
-    fn clipping(
-        sources: &[&[Raw<'_>]],
-        ends: FragmentEndIntervals,
-    ) -> [(Vec<usize>, Vec<usize>); 2] {
+    /// A pair of 12-base mates with the specified intervals of each source.
+    fn pair(sources: &[&[Raw<'_>]]) -> FragmentRecord {
         let read = || RawTemplateRead {
             sequence: vec![b'A'; 12],
             quality: vec![b'I'; 12],
@@ -603,7 +601,7 @@ mod tests {
             acceptance: None,
             intervals: intervals.iter().map(interval).collect(),
         };
-        let record = FragmentRecord {
+        FragmentRecord {
             ordinal: 0,
             qname: b"r".to_vec(),
             r1: read(),
@@ -613,7 +611,10 @@ mod tests {
             search_limited: false,
             mapq: 0,
             sources: sources.iter().map(source).collect(),
-        };
+        }
+    }
+
+    fn observe(record: &FragmentRecord, ends: FragmentEndIntervals) -> PlacementDiagnostics {
         let temp = tempfile::tempdir().unwrap();
         let fasta = temp.path().join("reference.fa");
         let artifact = temp.path().join("reference");
@@ -621,8 +622,16 @@ mod tests {
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let mut diagnostics = PlacementDiagnostics::new(temp.path(), ends, false).unwrap();
-        diagnostics.observe(&record, &reference).unwrap();
-        diagnostics.bins.map(|ends| {
+        diagnostics.observe(record, &reference).unwrap();
+        diagnostics
+    }
+
+    /// Raw offsets eligible for clipping and actually clipped.
+    fn clipping(
+        sources: &[&[Raw<'_>]],
+        ends: FragmentEndIntervals,
+    ) -> [(Vec<usize>, Vec<usize>); 2] {
+        observe(&pair(sources), ends).bins.map(|ends| {
             let offsets = |field: fn(&DiagnosticCycle) -> u64| {
                 ends[0]
                     .iter()
@@ -636,6 +645,27 @@ mod tests {
 
     fn clipped(sources: &[&[Raw<'_>]]) -> [Vec<usize>; 2] {
         clipping(sources, Default::default()).map(|(_, clipped)| clipped)
+    }
+
+    #[test]
+    fn mates_are_separated_only_if_both_hold_template_bases() {
+        let mut record = pair(&[&[&[(ReadRole::R1, 0..12)]]]);
+        let count = |record: &FragmentRecord| {
+            let lengths = observe(record, Default::default()).counts.lengths;
+            assert!(lengths.known.is_empty());
+            (lengths.separated, lengths.unresolved)
+        };
+        assert_eq!(count(&record), (1, 0));
+        // R2 is all adapter, and then empty.
+        let mate = record.r2.as_mut().unwrap();
+        mate.template_end = 0;
+        assert_eq!(count(&record), (0, 1));
+        let mate = record.r2.as_mut().unwrap();
+        mate.sequence.clear();
+        mate.quality.clear();
+        assert_eq!(count(&record), (0, 1));
+        record.r2 = None;
+        assert_eq!(count(&record), (0, 1));
     }
 
     #[test]

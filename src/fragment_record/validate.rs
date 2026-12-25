@@ -1,5 +1,14 @@
-//! Checks of FragmentRecords from an untrusted file. Everything downstream
-//! relies on them for its arithmetic.
+//! Checks of FragmentRecords, from a file and before they are written.
+//!
+//! On reading, `validate` checks the lengths and that every interval lies inside
+//! the template bases, and `validate_reference_bounds` that it lies inside its
+//! contig. The column decoder has already refused invalid bases and qualities.
+//! Neither the order of the intervals nor a base that is aligned twice is
+//! looked for. For these a reader relies on the writer and the checksums.
+//!
+//! On writing, `validate_catalog` checks every record. `ArtifactWriter::push`
+//! adds `validate` and `validate_bases`, which also finds a base that is aligned
+//! twice. Records of the mapper get these two only in debug builds and tests.
 
 use super::artifact::ArtifactContig;
 use super::{
@@ -78,7 +87,7 @@ impl FragmentRecord {
     }
 
     /// The bytes of the reads, and that no base is aligned twice. The mapper
-    /// guarantees both, so only debug builds and tests ask for this.
+    /// guarantees both, so its records are checked only in debug builds and tests.
     pub(crate) fn validate_bases(&self) -> Result<(), String> {
         for role in ReadRole::ALL {
             let Some(read) = self.raw_read(role) else {

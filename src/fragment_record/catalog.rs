@@ -98,6 +98,20 @@ pub struct ReadGroupOverrides {
     pub platform: Option<SamPlatform>,
 }
 
+impl ReadGroupOverrides {
+    /// Refuse a value that BAM cannot hold.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let mut only = LibraryMetadata::new(false, FragmentEndIntervals::default());
+        only.override_read_group(self.clone());
+        match only.invalid_read_group_field() {
+            Some((tag, option)) => {
+                Err(format!("{option} ({tag}) must be nonempty printable ASCII"))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryMetadata {
@@ -201,10 +215,7 @@ impl RunSemanticCatalog {
             ("library", library.library_label.as_deref()),
         ] {
             if label.is_some_and(|value| {
-                value.is_empty()
-                    || value
-                        .bytes()
-                        .any(|byte| byte < 0x20 || byte == 0x7f || byte == b'\t')
+                value.is_empty() || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
             }) {
                 return Err(invalid(format!(
                     "{kind} label must be printable text without tabs"
@@ -226,15 +237,10 @@ impl RunSemanticCatalog {
         Ok(Self { data })
     }
 
-    /// Replace the saved `@RG` values that an export gives.
-    pub(crate) fn with_read_group(mut self, given: ReadGroupOverrides) -> Result<Self, String> {
-        let mut only = LibraryMetadata::new(false, FragmentEndIntervals::default());
-        only.override_read_group(given.clone());
-        if let Some((tag, option)) = only.invalid_read_group_field() {
-            return Err(format!("{option} ({tag}) must be nonempty printable ASCII"));
-        }
+    /// Replace the saved `@RG` values that an export gives, once they are checked.
+    pub(crate) fn with_read_group(mut self, given: ReadGroupOverrides) -> Self {
         self.data.library.override_read_group(given);
-        Ok(self)
+        self
     }
 
     pub(crate) fn with_max_mate_gap(mut self, gap: u64) -> Self {
