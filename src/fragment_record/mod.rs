@@ -1,11 +1,16 @@
 //! Owned mapping result passed to durable and downstream consumers.
 //!
-//! The durable record keeps raw FASTQ observations, selected representative alignment,
-//! all-optimal raw/reference invariants, confidence and molecule-eligibility facts.
+//! The durable record keeps the raw FASTQ observations and, for each source of
+//! the selected placement, its aligned intervals and final confidence. Everything
+//! per base is derived from the intervals.
 
 use std::ops::Range;
 
 use crate::input::ReadRole;
+use crate::mapper::align::MethConversion;
+use crate::mapper::placement::is_cpg;
+use crate::reference::CanonicalReference;
+use crate::runtime::memory::vec_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,13 +35,7 @@ impl GenomicOrientation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum SegmentTransitionKind {
-    ObservedSplit,
-    UnobservedTransition,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MappingState {
     Mapped,
     Unmapped,
@@ -51,32 +50,16 @@ impl MappingState {
     }
 }
 
-/// Semantic event emitted by final alignment.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub enum BaseEvent {
-    Exact,
-    ChemistryConsistent,
-    OtherSubstitution,
-    Insertion,
-    Deletion,
-    Unresolved,
-}
+/// The lowest MAPQ, and the lowest number of supporting bases, that methylation
+/// calls and common BAM filters accept.
+pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub struct RawInterval {
-    pub start: u64,
-    pub end: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawTemplateRead {
     pub sequence: Vec<u8>,
     pub quality: Vec<u8>,
-    pub template_intervals: Vec<RawInterval>,
+    /// The number of bases before the technical suffix, such as an adapter.
+    pub template_end: u64,
 }
 
 #[derive(
@@ -87,96 +70,11 @@ pub struct RawObservationKey {
     pub raw_offset: u64,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub struct RawAtom {
-    pub first: RawObservationKey,
-    pub second: Option<RawObservationKey>,
-}
-
-impl RawAtom {
-    pub(crate) fn normalized(first: RawObservationKey, second: Option<RawObservationKey>) -> Self {
-        match second {
-            Some(second) if second < first => Self {
-                first: second,
-                second: Some(first),
-            },
-            second => Self { first, second },
-        }
-    }
-
-    pub fn observations(self) -> impl Iterator<Item = RawObservationKey> {
-        [Some(self.first), self.second].into_iter().flatten()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RepresentativeSegment {
-    pub contig_id: u64,
-    pub orientation: GenomicOrientation,
-    pub reference_range: Range<u64>,
-    pub columns: Vec<(Option<RawAtom>, Option<u64>)>,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub enum FragmentRelation {
-    SingleEnd,
-    Overlap { r2_start_r1_index: usize },
-    Separated,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RepresentativeAlignment {
-    pub relation: FragmentRelation,
-    pub objective_score: i64,
-    pub query_only_insertions: Vec<RawAtom>,
-    pub segments: Vec<RepresentativeSegment>,
-    pub transitions: Vec<SegmentTransitionKind>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ChemistryComparison {
     Dna,
     C2T,
     G2A,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum SamePhysicalInvariant {
-    Single,
-    Paired(RawObservationKey),
-    Unresolved,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RawReferenceInvariant {
-    pub raw: RawObservationKey,
-    pub contig_id: Option<u64>,
-    pub reference_coordinate: Option<u64>,
-    pub orientation: Option<GenomicOrientation>,
-    pub chemistry: Option<ChemistryComparison>,
-    pub same_physical: SamePhysicalInvariant,
-    pub primer: bool,
-    pub technical: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AllBestInvariant {
-    pub raw_reference: Vec<RawReferenceInvariant>,
-    /// Genomic 5′ base-between coordinate of each mate's first nontechnical
-    /// template observation, in R1/R2 order. An unresolved edge is absent.
-    pub endpoint_boundaries: [Option<u64>; 2],
-}
-
-/// Technical bases past the physical end of the fragment (adapter read-through).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ObservationAnnotation {
-    pub role: ReadRole,
-    pub raw_start: u64,
-    pub raw_end: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,54 +84,9 @@ pub struct RawObservation {
     pub base: u8,
     pub quality: u8,
     pub complement_to_fragment: bool,
-    pub technical: bool,
 }
 
-/// Exact first/last aligned endpoints and assigned query evidence of a source.
-/// Internal affine tracebacks do not change this assignment.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ComponentAssignmentPiece {
-    pub reference_range: Range<u64>,
-    /// The part in which every close competitor places each base at the same
-    /// coordinate. Absent if there is no such part, if one of them may have
-    /// been left out, or if the fragment has no close competitor at all.
-    pub shared_reference_range: Option<Range<u64>>,
-    pub raw_intervals: Vec<ComponentRawInterval>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ComponentRawInterval {
-    pub role: ReadRole,
-    pub interval: RawInterval,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ComponentAssignment {
-    pub chemistry: ChemistryComparison,
-    pub pieces: Vec<ComponentAssignmentPiece>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ComponentMapqEvidence {
-    /// Whole objective score bound for known or possibly changing assignments.
-    /// Hidden graph ties supply a conservative competitor-count floor, not a
-    /// confirmed source change. Absence censoring means no score was retained;
-    /// it never establishes complete search/composition. Atom/alignment/seed
-    /// counts describe only this source; the classified counts below describe
-    /// retained representatives only.
-    pub placement: MapqEvidence,
-    pub preserved_competitors: u64,
-    pub changed_alone_competitors: u64,
-    pub changed_with_others_competitors: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ComponentConfidence {
-    pub assignment: ComponentAssignment,
-    pub evidence: ComponentMapqEvidence,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PhysicalResolution {
     #[default]
     Unresolved,
@@ -243,11 +96,131 @@ pub enum PhysicalResolution {
     ReferenceSupported,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PhysicalFragmentFacts {
     pub resolution: PhysicalResolution,
     pub fragment_length: Option<u64>,
-    pub same_physical_observations: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignedOp {
+    /// `certain` tells whether the bases can only belong at these coordinates.
+    /// DNA mode has no use for it and always sets it.
+    Match {
+        certain: bool,
+    },
+    Insertion,
+    Deletion,
+}
+
+/// A run of alignment columns, along the ascending reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlignedInterval {
+    pub op: AlignedOp,
+    pub length: u32,
+    /// The raw offset of the first column in R1 and in R2. A column with both
+    /// is one base of the fragment that both mates read. The offsets of a mate
+    /// that is reversed on the reference descend. A deletion has neither.
+    pub read_start: [Option<u32>; 2],
+    /// The coordinate of the first column, or the next one for an insertion.
+    pub reference_start: u64,
+}
+
+impl AlignedInterval {
+    pub fn is_match(&self) -> bool {
+        matches!(self.op, AlignedOp::Match { .. })
+    }
+
+    pub fn is_certain(&self) -> bool {
+        self.op == AlignedOp::Match { certain: true }
+    }
+
+    /// The coordinate after the last column.
+    pub fn reference_end(&self) -> u64 {
+        match self.op {
+            AlignedOp::Insertion => self.reference_start,
+            _ => self.reference_start + u64::from(self.length),
+        }
+    }
+
+    /// The raw bases of a mate, given its direction on the reference.
+    pub(crate) fn read_range(&self, role: ReadRole, reversed: bool) -> Option<Range<u64>> {
+        let start = u64::from(self.read_start[role.index()]?);
+        let length = u64::from(self.length);
+        Some(if reversed {
+            start + 1 - length..start + 1
+        } else {
+            start..start + length
+        })
+    }
+}
+
+/// The rule that admits the certain bases of a source to quantification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseAcceptance {
+    /// The fragment has no close competitor.
+    Unrivaled,
+    /// Every close competitor places the bases in these reference ranges at
+    /// the same coordinates.
+    Shared(Vec<Range<u64>>),
+}
+
+/// The part of a fragment that one genomic locus explains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignedSource {
+    pub contig_id: u64,
+    /// The direction of the fragment, which is that of R1.
+    pub orientation: GenomicOrientation,
+    pub chemistry: ChemistryComparison,
+    pub mapq: u8,
+    /// Whether a competitor of equal score changes this source.
+    pub tied: bool,
+    /// Whether the confidence rests on methylated reads, so that its CpGs
+    /// cannot count.
+    pub state_dependent: bool,
+    /// Whether every close competitor places some base at the same coordinate.
+    pub has_shared_coordinates: bool,
+    /// Absent if no base is admitted.
+    pub acceptance: Option<BaseAcceptance>,
+    /// Clipped bases are in no interval.
+    pub intervals: Vec<AlignedInterval>,
+}
+
+impl AlignedSource {
+    /// Whether the source is confident enough at this coordinate.
+    pub(crate) fn accepts(&self, coordinate: u64) -> bool {
+        match &self.acceptance {
+            None => false,
+            Some(BaseAcceptance::Unrivaled) => true,
+            Some(BaseAcceptance::Shared(ranges)) => ranges.iter().any(|r| r.contains(&coordinate)),
+        }
+    }
+
+    /// Whether this coordinate is a CpG of a source that holds only for
+    /// methylated reads.
+    pub(crate) fn withholds(
+        &self,
+        reference: &CanonicalReference,
+        coordinate: u64,
+    ) -> crate::reference::Result<bool> {
+        let conversion = match self.chemistry {
+            _ if !self.state_dependent => return Ok(false),
+            ChemistryComparison::Dna => return Ok(false),
+            ChemistryComparison::C2T => MethConversion::C2T,
+            ChemistryComparison::G2A => MethConversion::G2A,
+        };
+        is_cpg(reference, self.contig_id, coordinate, conversion)
+    }
+
+    /// The raw bases of a mate in each interval that holds some.
+    pub(crate) fn read_ranges(
+        &self,
+        role: ReadRole,
+    ) -> impl Iterator<Item = (&AlignedInterval, Range<u64>)> {
+        let reversed = self.orientation.reverses(role);
+        (self.intervals.iter())
+            .filter_map(move |interval| Some((interval, interval.read_range(role, reversed)?)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,268 +229,92 @@ pub struct FragmentRecord {
     pub qname: Vec<u8>,
     pub r1: RawTemplateRead,
     pub r2: Option<RawTemplateRead>,
-    pub annotations: Vec<ObservationAnnotation>,
     pub physical: PhysicalFragmentFacts,
-    pub state: MappingState,
+    /// Whether another placement has the same score as the selected one.
     pub equal_best_distinct_identity: bool,
     /// Whether discovery left a limit that applies to this fragment’s placement confidence.
     pub search_limited: bool,
-    pub representative: Option<RepresentativeAlignment>,
-    pub all_best: Option<AllBestInvariant>,
-    pub mapq_evidence: Option<MapqEvidence>,
-    pub component_confidence: Vec<ComponentConfidence>,
-}
-
-/// The rule that admits a correspondence to quantification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CorrespondenceAcceptance {
-    /// The fragment has no close competitor.
-    Unrivaled,
-    /// Every close competitor places this base at the same coordinate.
-    Shared,
-}
-
-enum SourceAcceptance {
-    Single(Option<CorrespondenceAcceptance>),
-    Multiple(Vec<Option<CorrespondenceAcceptance>>),
-}
-
-/// The source-wide confidence rules for one pass over a fragment.
-pub(crate) struct CorrespondenceConfidence<'a> {
-    record: &'a FragmentRecord,
-    sources: SourceAcceptance,
-}
-
-impl CorrespondenceConfidence<'_> {
-    pub(crate) fn acceptance(
-        &self,
-        correspondence: &RawReferenceInvariant,
-    ) -> Option<CorrespondenceAcceptance> {
-        let rules = match &self.sources {
-            SourceAcceptance::Single(rule) => (0, *rule),
-            SourceAcceptance::Multiple(rules) => {
-                let index = self.record.correspondence_component(correspondence)?;
-                (index, rules[index])
-            }
-        };
-        self.record
-            .apply_source_acceptance(rules.0, rules.1?, correspondence)
-    }
+    /// The confidence in the placement as a whole. BAM records have that of their source.
+    pub mapq: u8,
+    /// In fragment order. An unmapped fragment has none.
+    pub sources: Vec<AlignedSource>,
 }
 
 /// An owned record constructed by the mapper and not mutated in delivery.
-pub(crate) struct CapturedFragmentRecord(FragmentRecord);
+pub(crate) struct CapturedFragmentRecord {
+    record: FragmentRecord,
+    #[cfg(any(test, feature = "diagnostics"))]
+    evidence: crate::mapper::finalizer::PlacementEvidence,
+}
 
 impl CapturedFragmentRecord {
-    pub(crate) fn from_mapper(record: FragmentRecord) -> Self {
+    pub(crate) fn from_mapper(
+        record: FragmentRecord,
+        #[cfg(any(test, feature = "diagnostics"))]
+        evidence: crate::mapper::finalizer::PlacementEvidence,
+    ) -> Self {
         debug_assert!(
-            record.validate().is_ok(),
+            record.validate().and(record.validate_bases()).is_ok(),
             "mapper produced invalid FragmentRecord: {:?}",
-            record.validate().err()
+            record.validate().and(record.validate_bases())
         );
-        Self(record)
+        Self {
+            record,
+            #[cfg(any(test, feature = "diagnostics"))]
+            evidence,
+        }
     }
 
     pub(crate) fn as_record(&self) -> &FragmentRecord {
-        &self.0
+        &self.record
+    }
+
+    /// What led to the saved confidence.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn evidence(&self) -> &crate::mapper::finalizer::PlacementEvidence {
+        &self.evidence
     }
 
     #[cfg(test)]
     pub(crate) fn into_record(self) -> FragmentRecord {
-        self.0
+        self.record
     }
 }
 
 impl FragmentRecord {
-    /// Heap capacity still owned once capture finishes.
-    pub(crate) fn owned_heap_bytes(&self) -> usize {
-        fn vec_bytes<T>(values: &Vec<T>) -> usize {
-            values.capacity() * std::mem::size_of::<T>()
+    pub fn state(&self) -> MappingState {
+        if self.sources.is_empty() {
+            MappingState::Unmapped
+        } else {
+            MappingState::Mapped
         }
-
-        let read_bytes = |read: &RawTemplateRead| {
-            vec_bytes(&read.sequence)
-                + vec_bytes(&read.quality)
-                + vec_bytes(&read.template_intervals)
-        };
-        let representative = self.representative.as_ref().map_or(0, |r| {
-            vec_bytes(&r.query_only_insertions)
-                + vec_bytes(&r.segments)
-                + vec_bytes(&r.transitions)
-                + r.segments
-                    .iter()
-                    .map(|s| vec_bytes(&s.columns))
-                    .sum::<usize>()
-        });
-        let common = self
-            .all_best
-            .as_ref()
-            .map_or(0, |a| vec_bytes(&a.raw_reference));
-        let confidence = vec_bytes(&self.component_confidence)
-            + self
-                .component_confidence
-                .iter()
-                .map(|c| {
-                    vec_bytes(&c.assignment.pieces)
-                        + c.assignment
-                            .pieces
-                            .iter()
-                            .map(|p| vec_bytes(&p.raw_intervals))
-                            .sum::<usize>()
-                })
-                .sum::<usize>();
-        vec_bytes(&self.qname)
-            + read_bytes(&self.r1)
-            + self.r2.as_ref().map_or(0, read_bytes)
-            + vec_bytes(&self.annotations)
-            + representative
-            + common
-            + confidence
     }
 
-    /// The MAPQ of one genomic source. Competitors that keep at least half of
-    /// the bases of each of its mates in place do not count, so a tie elsewhere
-    /// in the fragment or a shifted junction does not lower it.
-    pub(crate) fn source_mapq(&self, source: usize) -> u8 {
-        let component = &self.component_confidence[source];
-        let quality =
-            (component.evidence.placement).mapq(self.search_limited, self.source_tied(source));
-        if self.other_copies_may_be_unseen(&component.assignment) {
-            return quality.min(MIN_CORRESPONDENCE_QUALITY - 1);
-        }
-        quality
+    /// Heap capacity still owned once capture finishes.
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        let read_bytes =
+            |read: &RawTemplateRead| read.sequence.capacity() + read.quality.capacity();
+        let source_bytes = |source: &AlignedSource| {
+            let shared = match &source.acceptance {
+                Some(BaseAcceptance::Shared(ranges)) => vec_bytes(ranges),
+                _ => 0,
+            };
+            vec_bytes(&source.intervals) + shared
+        };
+        self.qname.capacity()
+            + read_bytes(&self.r1)
+            + self.r2.as_ref().map_or(0, read_bytes)
+            + vec_bytes(&self.sources)
+            + self.sources.iter().map(source_bytes).sum::<usize>()
     }
 
     /// Whether a genomic source reaches the MAPQ that methylation calls and
     /// common BAM filters require.
     pub(crate) fn has_confident_source(&self) -> bool {
-        (0..self.component_confidence.len())
-            .any(|source| self.source_mapq(source) >= MIN_CORRESPONDENCE_QUALITY)
+        (self.sources.iter()).any(|source| source.mapq >= MIN_CORRESPONDENCE_QUALITY)
     }
 
-    /// With truncated search, a short piece of a tied fragment may only look
-    /// fixed because the other copies of its seed were never located.
-    fn other_copies_may_be_unseen(&self, assignment: &ComponentAssignment) -> bool {
-        self.equal_best_distinct_identity
-            && self.search_limited
-            && !self.covers_template_read(assignment)
-    }
-
-    fn covers_template_read(&self, assignment: &ComponentAssignment) -> bool {
-        assignment.pieces.iter().any(|piece| {
-            piece.raw_intervals.iter().any(|raw| {
-                self.raw_read(raw.role)
-                    .is_some_and(|read| read.template_intervals.as_slice() == [raw.interval])
-            })
-        })
-    }
-
-    pub(crate) fn correspondence_confidence(&self) -> CorrespondenceConfidence<'_> {
-        let sources = if self
-            .representative
-            .as_ref()
-            .is_none_or(|p| p.segments.len() == 1)
-        {
-            SourceAcceptance::Single(
-                self.representative
-                    .as_ref()
-                    .and_then(|_| self.source_acceptance(0)),
-            )
-        } else {
-            SourceAcceptance::Multiple(
-                (0..self.component_confidence.len())
-                    .map(|index| self.source_acceptance(index))
-                    .collect(),
-            )
-        };
-        CorrespondenceConfidence {
-            record: self,
-            sources,
-        }
-    }
-
-    /// Whether another placement of the fragment is too close to be excluded.
-    fn has_close_competitor(&self) -> bool {
-        self.equal_best_distinct_identity
-            || self.mapq_evidence.is_some_and(|evidence| {
-                evidence.best_competitor_score.is_some_and(|score| {
-                    !sufficient(
-                        margin_phred(evidence.best_score, score),
-                        self.search_limited,
-                    )
-                })
-            })
-    }
-
-    /// The rule for the bases of a source that has enough support. A high
-    /// MAPQ is not enough: it admits competitors at the same locus that move
-    /// some of the bases.
-    fn source_acceptance(&self, index: usize) -> Option<CorrespondenceAcceptance> {
-        let component = &self.component_confidence[index];
-        let evidence = component.evidence.placement;
-        if evidence.unresolved_competitor
-            || evidence.aligned_atoms.min(evidence.seed_supported_atoms)
-                < u64::from(MIN_CORRESPONDENCE_QUALITY)
-            || self.other_copies_may_be_unseen(&component.assignment)
-        {
-            return None;
-        }
-        Some(if self.has_close_competitor() {
-            CorrespondenceAcceptance::Shared
-        } else {
-            CorrespondenceAcceptance::Unrivaled
-        })
-    }
-
-    fn apply_source_acceptance(
-        &self,
-        index: usize,
-        rule: CorrespondenceAcceptance,
-        correspondence: &RawReferenceInvariant,
-    ) -> Option<CorrespondenceAcceptance> {
-        if rule == CorrespondenceAcceptance::Shared {
-            let coordinate = correspondence.reference_coordinate?;
-            let pieces = &self.component_confidence[index].assignment.pieces;
-            if !(pieces
-                .iter()
-                .filter_map(|p| p.shared_reference_range.as_ref()))
-            .any(|shared| shared.contains(&coordinate))
-            {
-                return None;
-            }
-        }
-        Some(rule)
-    }
-
-    fn correspondence_component(&self, correspondence: &RawReferenceInvariant) -> Option<usize> {
-        let segments = &self.representative.as_ref()?.segments;
-        if segments.len() == 1 {
-            return Some(0);
-        }
-        self.component_confidence
-            .iter()
-            .enumerate()
-            .find_map(|(index, component)| {
-                let assignment = &component.assignment;
-                let segment = &segments[index];
-                (correspondence.contig_id == Some(segment.contig_id)
-                    && correspondence.orientation == Some(segment.orientation)
-                    && correspondence.chemistry == Some(assignment.chemistry)
-                    && assignment.pieces.iter().any(|piece| {
-                        correspondence
-                            .reference_coordinate
-                            .is_some_and(|coordinate| piece.reference_range.contains(&coordinate))
-                            && piece.raw_intervals.iter().any(|raw| {
-                                raw.role == correspondence.raw.role
-                                    && (raw.interval.start..raw.interval.end)
-                                        .contains(&correspondence.raw.raw_offset)
-                            })
-                    }))
-                .then_some(index)
-            })
-    }
-
-    pub(super) fn raw_read(&self, role: ReadRole) -> Option<&RawTemplateRead> {
+    pub(crate) fn raw_read(&self, role: ReadRole) -> Option<&RawTemplateRead> {
         match role {
             ReadRole::R1 => Some(&self.r1),
             ReadRole::R2 => self.r2.as_ref(),
@@ -525,9 +322,7 @@ impl FragmentRecord {
     }
 
     pub(crate) fn raw_template_end(&self, role: ReadRole) -> u64 {
-        self.raw_read(role)
-            .and_then(|read| read.template_intervals.last())
-            .map_or(0, |interval| interval.end)
+        self.raw_read(role).map_or(0, |read| read.template_end)
     }
 
     pub(crate) fn end_mask(
@@ -543,19 +338,13 @@ impl FragmentRecord {
         )
     }
 
+    /// A base of the template.
     pub fn raw_observation(&self, key: RawObservationKey) -> Option<RawObservation> {
-        let read = match key.role {
-            ReadRole::R1 => &self.r1,
-            ReadRole::R2 => self.r2.as_ref()?,
-        };
-        let offset = usize::try_from(key.raw_offset).ok()?;
-        if !read
-            .template_intervals
-            .iter()
-            .any(|range| range.start <= key.raw_offset && key.raw_offset < range.end)
-        {
+        let read = self.raw_read(key.role)?;
+        if key.raw_offset >= read.template_end {
             return None;
         }
+        let offset = usize::try_from(key.raw_offset).ok()?;
         let (&base, &quality) = read.sequence.get(offset).zip(read.quality.get(offset))?;
         Some(RawObservation {
             role: key.role,
@@ -563,16 +352,7 @@ impl FragmentRecord {
             base,
             quality,
             complement_to_fragment: key.role == ReadRole::R2,
-            technical: self.annotations.iter().any(|annotation| {
-                annotation.role == key.role
-                    && annotation.raw_start <= key.raw_offset
-                    && key.raw_offset < annotation.raw_end
-            }),
         })
-    }
-
-    pub(crate) fn mapping_observation(&self, key: RawObservationKey) -> Option<RawObservation> {
-        self.raw_observation(key).filter(|raw| !raw.technical)
     }
 
     /// Total Phred quality of the template evidence in the mates with an
@@ -581,62 +361,110 @@ impl FragmentRecord {
         ReadRole::ALL
             .into_iter()
             .filter(|&role| self.mate_is_placed(role))
-            .map(|role| self.mapping_quality_total(role))
+            .filter_map(|role| self.raw_read(role))
+            .flat_map(|read| &read.quality[..read.template_end as usize])
+            .map(|quality| u64::from(quality - 33))
             .sum()
     }
 
     fn mate_is_placed(&self, role: ReadRole) -> bool {
-        let segments = self.representative.iter().flat_map(|r| &r.segments);
-        segments
-            .flat_map(|segment| &segment.columns)
-            .any(|&(atom, coordinate)| {
-                coordinate.is_some()
-                    && atom.is_some_and(|atom| atom.observations().any(|raw| raw.role == role))
+        (self.sources.iter().flat_map(|source| &source.intervals))
+            .any(|interval| interval.is_match() && interval.read_start[role.index()].is_some())
+    }
+}
+
+/// A base of R1, of R2 or of both, and its reference coordinate.
+#[cfg(test)]
+pub(crate) type AlignedColumn = ([Option<u64>; 2], Option<u64>);
+
+#[cfg(test)]
+impl AlignedSource {
+    /// The columns of the intervals one by one, with whether they are certain.
+    fn all_columns(&self) -> impl Iterator<Item = (AlignedColumn, bool)> {
+        let steps = ReadRole::ALL.map(|role| {
+            if self.orientation.reverses(role) {
+                -1
+            } else {
+                1
+            }
+        });
+        self.intervals.iter().flat_map(move |interval| {
+            (0..interval.length).map(move |index| {
+                let raw = [0, 1].map(|mate| {
+                    let start = i64::from(interval.read_start[mate]?);
+                    Some((start + steps[mate] * i64::from(index)) as u64)
+                });
+                let coordinate = (interval.op != AlignedOp::Insertion)
+                    .then_some(interval.reference_start + u64::from(index));
+                ((raw, coordinate), interval.is_certain())
             })
+        })
     }
 
-    fn mapping_quality_total(&self, role: ReadRole) -> u64 {
-        let Some(read) = self.raw_read(role) else {
-            return 0;
-        };
-        if self.annotations.is_empty() {
-            let length = read.sequence.len().min(read.quality.len()) as u64;
-            let total = |interval: &RawInterval| {
-                let end = interval.end.min(length);
-                let start = interval.start.min(end);
-                let qualities = &read.quality[start as usize..end as usize];
-                qualities.iter().map(|q| u64::from(q - 33)).sum::<u64>()
-            };
-            return read.template_intervals.iter().map(total).sum();
+    pub(crate) fn columns(&self) -> Vec<AlignedColumn> {
+        self.all_columns().map(|(column, _)| column).collect()
+    }
+
+    /// Replaces the intervals by one per base and per deletion, all certain.
+    pub(crate) fn set_columns(&mut self, columns: &[AlignedColumn]) {
+        self.intervals.clear();
+        for (index, &(raw, coordinate)) in columns.iter().enumerate() {
+            if let ([None, None], Some(last)) = (raw, self.intervals.last_mut())
+                && last.op == AlignedOp::Deletion
+            {
+                last.length += 1;
+                continue;
+            }
+            let next = columns[index..].iter().find_map(|column| column.1);
+            self.intervals.push(AlignedInterval {
+                op: match (raw, coordinate) {
+                    ([None, None], _) => AlignedOp::Deletion,
+                    (_, None) => AlignedOp::Insertion,
+                    _ => AlignedOp::Match { certain: true },
+                },
+                length: 1,
+                read_start: raw.map(|raw| raw.map(|raw| raw as u32)),
+                reference_start: next.unwrap_or_else(|| {
+                    columns.iter().filter_map(|column| column.1).max().unwrap() + 1
+                }),
+            });
         }
-        read.template_intervals
-            .iter()
-            .flat_map(|interval| interval.start..interval.end)
-            .filter_map(|raw_offset| {
-                self.mapping_observation(RawObservationKey { role, raw_offset })
-            })
-            .map(|raw| u64::from(raw.quality - 33))
-            .sum()
+    }
+
+    /// The first and the last coordinate of the source.
+    pub(crate) fn reference_range(&self) -> Range<u64> {
+        let coordinates = || self.all_columns().filter_map(|(column, _)| column.1);
+        coordinates().min().unwrap()..coordinates().max().unwrap() + 1
+    }
+}
+
+#[cfg(test)]
+impl FragmentRecord {
+    /// The coordinate of a raw base, if it is certain.
+    pub(crate) fn certain_coordinate(&self, role: ReadRole, raw_offset: u64) -> Option<u64> {
+        (self.sources.iter().flat_map(AlignedSource::all_columns))
+            .find(|((raw, _), certain)| *certain && raw[role.index()] == Some(raw_offset))
+            .and_then(|((_, coordinate), _)| coordinate)
     }
 }
 
 pub mod artifact;
 pub mod catalog;
-mod confidence;
 mod ends;
 mod molecule;
 mod summary;
 mod validate;
 
 pub use crate::fragment::End3p;
-pub use catalog::{AdapterCandidateSummary, EvidenceRole, LibraryMetadata, RunSemanticCatalog};
-pub use confidence::MapqEvidence;
-pub(crate) use confidence::{margin_phred, negligible, sufficient, MIN_CORRESPONDENCE_QUALITY};
+pub use catalog::{
+    AdapterCandidateSummary, EvidenceRole, LibraryMetadata, ReadGroupOverrides, RunSemanticCatalog,
+    SamPlatform,
+};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};
 pub use molecule::{
     KeyUnavailableReason, MoleculeEndpoint, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability,
 };
 pub use summary::{
-    ComponentCounts, MappingCounts, MappingSummary, MoleculeKeyCounts, PhysicalCounts, ReadCounts,
+    ComponentCounts, MappingCounts, MappingSummary, MoleculeKeyCounts, PhysicalCounts,
 };

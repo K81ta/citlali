@@ -4,14 +4,13 @@ Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands 
 
 ## `mapping_summary`
 
-Every run reports the mapping summary. A run without `--no-fragments` stores the mapping data, producer version, and sample and library metadata in `mapping.citlali-fragments`. Export reproduces `mapping_summary` from the stored data independently of the export's selected outputs, output directory, memory budget, and sorting strategy.
+Every run reports the mapping summary. A run without `--no-fragments` stores the mapping data, producer version, and sample and library metadata in `mapping.citlali-fragments`. Export reproduces `mapping_summary` from the stored data independently of the export's selected outputs, output directory, memory budget, and sorting strategy. Only `sample_library` changes if you [replace the names](bam.md#header) on export.
 
 | Field | Meaning |
 | --- | --- |
 | `citlali_version` | CITLALI software version that mapped the fragments |
 | `methylation_directionality` | Original WGBS library setting (`directional`, `non-directional`, or `pbat`), or null for DNA |
 | `reference_identity` | Canonical reference identity |
-| `artifact_integrity` | Completed artifact digest, or null for a run with `--no-fragments` |
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
 | `counts` | Physical, search, component, and identity counts |
@@ -24,7 +23,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `single_end` | True for single-end input; omitted for paired-end libraries. R2 lengths in the fixed-width end arrays are zero for single-end input. |
 | `sample_library` | Sample and library names (`sample_label` and `library_label`) when supplied |
 
-Both reports include the labels supplied by `--sample` and `--library` verbatim as text. Leave those options unset if the reports will be shared without those labels. Unset labels are null in JSON.
+Both reports include the labels supplied by `--sample` and `--library` verbatim as text. To share reports under public labels, give those labels to `export` with `--sample` and `--library`. Export can replace a saved label but not clear it. For reports without a label (null in JSON), leave the option unset on `run` and on `export`.
 
 ### `counts.physical`
 
@@ -32,16 +31,12 @@ Physical counts describe the original observations and inferred geometry of each
 
 | Field | Meaning |
 | --- | --- |
-| `paired_fragments` | Fragments with R1 and R2 |
 | `direct_overlap_resolved` | R1/R2 physical length resolved directly from raw overlap |
 | `adapter_resolved` | Fragments with an adapter-supported boundary, including single-end reads with an adapter-determined length. A pair with one mate entirely adapter can have a boundary for that mate without a shared length. |
 | `reference_resolved` | Length established with reference-supported placement, after reference-free interpretation |
 | `unresolved_pairs` | Pairs with no resolved fragment length or adapter-supported mate boundary |
 | `short_insert` | Physical fragment shorter than both original read lengths |
 | `technical_observations` | Read bases past the end of the fragment, such as adapter |
-| `same_physical_observations` | R1/R2 pairs sampling the same physical nucleotide under a resolved fragment length |
-
-`counts.reads_by_role` reports raw read counts for `r1` and `r2`.
 
 ### `fragment_lengths`
 
@@ -73,11 +68,9 @@ Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A z
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 
-`counts.molecule_keys` reports structural key derivability using `complete`, `no_placement`, `equal_best`, `assay_not_enabled`, `endpoint_unresolved`, and `source_unresolved`. The last is always zero for fragments mapped by the current version. These counts record the producer's key rules and grouping policy, even when the current version or export policy differs. They do not measure duplicate selection or final methylation eligibility. See [`execution_summary`](#execution_summary) for the grouping results applied to the current outputs.
-
 ## `execution_summary`
 
-Execution data describes the invocation that wrote the report. Re-exporting the same artifact keeps the mapping summary identical and records the new invocation's paths and resource measurements.
+Execution data describes the invocation that wrote the report. Re-exporting the same artifact with the same names keeps the mapping summary identical and records the new invocation's paths and resource measurements.
 
 Execution wall time begins after opening the prepared reference and, for `run`, the required search indexes. It covers FASTQ input, mapping, optional artifact writing, and downstream output generation for `run`. For `export` it covers artifact reading, verification, and downstream output generation. It ends after output finalization and before report serialization and publication.
 

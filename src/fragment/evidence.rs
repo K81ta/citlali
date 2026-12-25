@@ -57,13 +57,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         self.interpretation.extent
     }
 
-    /// Raw adapter/overlap evidence, not a terminal bound inferred by mapping.
-    pub(crate) fn input_technical(self, role: ReadRole, offset: usize) -> bool {
-        let extent = self.extent();
-        !matches!(extent, FragmentExtent::Reference(_))
-            && extent.end(role).is_some_and(|end| offset >= end)
-    }
-
     pub(crate) fn physical_overlap(self) -> Option<usize> {
         // An adapter match can establish the length of a single-end fragment,
         // but there is no mate overlap to search or project.
@@ -75,11 +68,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     pub(crate) fn has_end_trim(self) -> bool {
         self.interpretation.primer_lengths != [0; 2]
             || self.interpretation.trim_lengths_3p != [0; 2]
-    }
-
-    /// Whether `--trim` leaves out this base at the start of its own read.
-    pub(crate) fn primer_position(self, role: ReadRole, raw_offset: usize) -> bool {
-        raw_offset < self.interpretation.primer_lengths[role.index()]
     }
 
     /// Selecting the same input length preserves its evidence source. Only an

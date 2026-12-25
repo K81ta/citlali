@@ -1,16 +1,14 @@
 //! Detailed alignment for selected exact placement identities.
 //!
 //! Expand only the selected canonical identity into a representative traceback and
-//! all-optimal common evidence, constructing `FragmentRecord` directly.
+//! the bases that all optimal ones share, constructing `FragmentRecord` directly.
 
 use std::io;
 
 use crate::fragment::{FragmentEvidenceView, FragmentExtent};
 use crate::fragment_record::{
-    BaseEvent, CapturedFragmentRecord, ChemistryComparison, FragmentRecord, FragmentRelation,
-    GenomicOrientation, MappingState, ObservationAnnotation, PhysicalFragmentFacts,
-    PhysicalResolution, RawAtom, RawInterval, RawObservationKey, RawTemplateRead,
-    RepresentativeAlignment, RepresentativeSegment, SegmentTransitionKind,
+    AlignedInterval, AlignedOp, AlignedSource, CapturedFragmentRecord, ChemistryComparison,
+    FragmentRecord, GenomicOrientation, PhysicalFragmentFacts, PhysicalResolution, RawTemplateRead,
 };
 use crate::input::{ReadRole, ReadView};
 use crate::mapper::align::{
@@ -21,13 +19,18 @@ use crate::mapper::alignment_semantics::{
     prepare_reference_base, PreparedReferenceBase,
 };
 use crate::mapper::error::MapperError;
-use crate::mapper::evidence::{raw_observation, EvidenceAtom, RawObservationId};
+use crate::mapper::evidence::{raw_observation, EvidenceAtom};
+use crate::mapper::mapq::FragmentConfidence;
+#[cfg(any(test, feature = "diagnostics"))]
+use crate::mapper::mapq::{ComponentConfidence, MapqEvidence};
+use crate::mapper::model::{BaseEvent, FragmentRelation, SegmentTransitionKind};
 use crate::mapper::placement::{CanonicalSpan, MappingResult, PiecePlacement, Placement};
 use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 
 mod common;
+use common::Certainty;
 mod detail;
 mod terminal;
 
@@ -64,9 +67,7 @@ impl DetailedPiece {
 
 #[derive(Debug)]
 pub(super) struct DetailedPlacement {
-    pub score: i64,
     pub relation: FragmentRelation,
-    pub query_only_insertions: Vec<EvidenceAtom>,
     pub segments: Vec<Vec<DetailedPiece>>,
     pub transitions: Vec<SegmentTransitionKind>,
 }
@@ -216,8 +217,8 @@ impl<'a> FinalizerScratch<'a> {
                 grown(self.observations.capacity(), 2)
                     .saturating_mul(std::mem::size_of::<RawBaseObservation>()),
             )
-            // Detailed legal-chemistry alternatives, representative/common
-            // evidence and the accumulator coexist during one placement.
+            // Detailed legal-chemistry alternatives, the certainty of the bases
+            // and the accumulator coexist during one placement.
             .saturating_add(placement_units.saturating_mul(512))
             .saturating_add(4096);
         self.memory
@@ -294,17 +295,6 @@ struct ExactDetail {
     common_correspondence: Vec<(EvidenceAtom, Option<u64>)>,
 }
 
-pub(super) fn raw_key(raw: RawObservationId) -> RawObservationKey {
-    RawObservationKey {
-        role: raw.mate(),
-        raw_offset: raw.raw_offset() as u64,
-    }
-}
-
-pub(super) fn raw_atom(atom: EvidenceAtom) -> RawAtom {
-    RawAtom::normalized(raw_key(atom.first), atom.second().map(raw_key))
-}
-
 pub(super) fn chemistry_comparison(value: ComparisonPolicy) -> ChemistryComparison {
     match value {
         ComparisonPolicy::Dna => ChemistryComparison::Dna,
@@ -313,19 +303,20 @@ pub(super) fn chemistry_comparison(value: ComparisonPolicy) -> ChemistryComparis
     }
 }
 
-fn build_record_shell(
-    evidence: FragmentEvidenceView<'_, '_>,
-) -> (
-    Vec<u8>,
-    RawTemplateRead,
-    Option<RawTemplateRead>,
-    Vec<ObservationAnnotation>,
-    PhysicalFragmentFacts,
-) {
+/// What led to the confidence of a record. Only the outcome is saved.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Debug, Clone)]
+pub(crate) struct PlacementEvidence {
+    /// Absent for an unmapped fragment.
+    pub fragment: Option<MapqEvidence>,
+    /// In the order of the sources of the record.
+    pub sources: Vec<ComponentConfidence>,
+    pub transitions: Vec<SegmentTransitionKind>,
+}
+
+fn build_record_shell(evidence: FragmentEvidenceView<'_, '_>) -> FragmentRecord {
     let raw = evidence.raw();
-    let r1 = raw.r1();
     let extent = evidence.extent();
-    let physical_length = extent.length();
     let resolution = if raw.read(ReadRole::R2).is_none() {
         PhysicalResolution::SingleEnd
     } else {
@@ -338,49 +329,25 @@ fn build_record_shell(
             FragmentExtent::Open => PhysicalResolution::Unresolved,
         }
     };
-    let same_physical_observations = physical_length.map_or(0, |length| {
-        let first = r1.sequence().len().min(length);
-        let second = raw
-            .read(ReadRole::R2)
-            .map_or(0, |r| r.sequence().len().min(length));
-        first.saturating_add(second).saturating_sub(length) as u64
-    });
-    let physical = PhysicalFragmentFacts {
-        resolution,
-        fragment_length: physical_length.map(|x| x as u64),
-        same_physical_observations,
+    let copy_read = |read: ReadView<'_>, role| RawTemplateRead {
+        sequence: read.sequence().to_vec(),
+        quality: read.quality().to_vec(),
+        template_end: evidence.template_offsets(role).end as u64,
     };
-    let mut annotations = Vec::new();
-    let mut copy_read = |read: ReadView<'_>, role: ReadRole| {
-        let end = evidence.template_offsets(role).end;
-        if end < read.sequence().len() {
-            // At most one suffix per mate, charged in record_memory_upper_bound.
-            annotations.reserve_exact(1);
-            annotations.push(ObservationAnnotation {
-                role,
-                raw_start: end as u64,
-                raw_end: read.sequence().len() as u64,
-            });
-        }
-        RawTemplateRead {
-            sequence: read.sequence().to_vec(),
-            quality: read.quality().to_vec(),
-            template_intervals: if end > 0 {
-                vec![RawInterval {
-                    start: 0,
-                    end: end as u64,
-                }]
-            } else {
-                Vec::new()
-            },
-        }
-    };
-    let qname = r1.identity().to_vec();
-    let r1_copy = copy_read(r1, ReadRole::R1);
-    let r2_copy = evidence
-        .read(ReadRole::R2)
-        .map(|r| copy_read(r, ReadRole::R2));
-    (qname, r1_copy, r2_copy, annotations, physical)
+    FragmentRecord {
+        ordinal: evidence.ordinal(),
+        qname: raw.r1().identity().to_vec(),
+        r1: copy_read(raw.r1(), ReadRole::R1),
+        r2: (evidence.read(ReadRole::R2)).map(|read| copy_read(read, ReadRole::R2)),
+        physical: PhysicalFragmentFacts {
+            resolution,
+            fragment_length: extent.length().map(|length| length as u64),
+        },
+        equal_best_distinct_identity: false,
+        search_limited: false,
+        mapq: 0,
+        sources: Vec::new(),
+    }
 }
 
 pub(crate) fn finalize_fragment(
@@ -389,7 +356,7 @@ pub(crate) fn finalize_fragment(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     scratch: &mut FinalizerScratch,
-) -> Result<(CapturedFragmentRecord, Option<MemoryAccount>), MapperError> {
+) -> Result<CapturedFragmentRecord, MapperError> {
     let MappingResult {
         best,
         equal_best_distinct_identity,
@@ -400,23 +367,20 @@ pub(crate) fn finalize_fragment(
         ..
     } = proof;
     let Some(first) = best else {
-        let (qname, r1, r2, annotations, physical) = build_record_shell(evidence);
         let record = FragmentRecord {
-            ordinal: evidence.ordinal(),
-            qname,
-            r1,
-            r2,
-            annotations,
-            physical,
-            state: MappingState::Unmapped,
             equal_best_distinct_identity,
             search_limited,
-            representative: None,
-            all_best: None,
-            mapq_evidence,
-            component_confidence: Vec::new(),
+            ..build_record_shell(evidence)
         };
-        return Ok((CapturedFragmentRecord::from_mapper(record), None));
+        return Ok(CapturedFragmentRecord::from_mapper(
+            record,
+            #[cfg(any(test, feature = "diagnostics"))]
+            PlacementEvidence {
+                fragment: mapq_evidence,
+                sources: Vec::new(),
+                transitions: Vec::new(),
+            },
+        ));
     };
 
     let resolved = first
@@ -425,154 +389,161 @@ pub(crate) fn finalize_fragment(
     let evidence = resolved.as_ref().map_or(evidence, |interpretation| {
         FragmentEvidenceView::new(evidence.raw(), interpretation)
     });
-    let (qname, r1, r2, annotations, physical) = build_record_shell(evidence);
-    let targets = [
-        r1.first_molecule_observation(ReadRole::R1, &annotations),
-        r2.as_ref()
-            .and_then(|read| read.first_molecule_observation(ReadRole::R2, &annotations)),
-    ];
+    let mut record = FragmentRecord {
+        equal_best_distinct_identity,
+        search_limited,
+        ..build_record_shell(evidence)
+    };
     let detailed = detail_placement(evidence, &first, reference, policy, scratch)?;
-    let (mut all_best, memory) = common::collect(evidence, &detailed, scratch.memory.as_ref())?;
-    // The masks serve methylation evidence alone. BAM records and duplicate
-    // keys come from the representative alignment, so DNA mode skips them.
-    if first
-        .segments
-        .iter()
+    // Only methylation evidence asks which bases are certain. BAM records and
+    // duplicate keys come from the alignment itself, so DNA mode skips this.
+    let certain = if (first.segments.iter())
         .any(|segment| matches!(segment.comparison, ComparisonPolicy::Meth(_)))
     {
+        let mut certain = Certainty::new(evidence, &detailed);
+        let observations = &mut scratch.observations;
         common::mask_ambiguous_junctions(
             evidence,
             &detailed,
             reference,
             policy,
-            &mut scratch.observations,
-            &mut all_best,
+            observations,
+            &mut certain,
         )
+        .and_then(|()| {
+            common::mask_uncertain_extensions(
+                evidence,
+                &detailed,
+                reference,
+                policy,
+                observations,
+                &mut certain,
+            )
+        })
+        .and_then(|()| {
+            terminal::mask_unanchored_tails(
+                evidence,
+                &detailed,
+                reference,
+                policy,
+                observations,
+                &mut certain,
+            )
+        })
         .map_err(|error| MapperError::Invalid(error.to_string()))?;
-        common::mask_uncertain_extensions(
-            evidence,
-            &detailed,
-            reference,
-            policy,
-            &mut scratch.observations,
-            &mut all_best,
-        )
-        .map_err(|error| MapperError::Invalid(error.to_string()))?;
-        terminal::mask_unanchored_tails(
-            evidence,
-            &detailed,
-            reference,
-            policy,
-            &mut scratch.observations,
-            &mut all_best,
-        )
-        .map_err(|error| MapperError::Invalid(error.to_string()))?;
-        common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
+        #[cfg(feature = "diagnostics")]
+        common::trace_state_dependent_cpgs(&detailed, reference, &state_dependent, &certain)
             .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    }
-
-    // The record shell keeps a raw prefix and annotates only the suffix,
-    // so each present target is raw offset zero, even at a primer. In a
-    // separated pair or an overlap, R1's target is the first physical atom
-    // and R2's is the last. If a contiguous aligned piece contains either
-    // atom, it is a fixed match at the piece edge (reversed on the other
-    // strand). Use that coordinate only if it survived the masks.
-    all_best.endpoint_boundaries = targets.map(|target| {
-        let target = target?;
-        debug_assert_eq!(target.raw_offset, 0);
-        let i = all_best
-            .raw_reference
-            .binary_search_by_key(&target, |raw| raw.raw)
-            .ok()?;
-        let raw = &all_best.raw_reference[i];
-        Some(raw.reference_coordinate? + u64::from(raw.orientation?.reverses(target.role)))
-    });
-
-    let (representative, total_aligned_atoms) =
-        build_representative(detailed, &mut component_confidence);
-    let mapq_evidence = mapq_evidence.map(|mut features| {
-        features.best_score = representative.objective_score;
-        features.aligned_atoms = total_aligned_atoms;
-        features
-    });
-    let record = FragmentRecord {
-        ordinal: evidence.ordinal(),
-        qname,
-        r1,
-        r2,
-        annotations,
-        physical,
-        state: MappingState::Mapped,
-        equal_best_distinct_identity,
-        search_limited,
-        representative: Some(representative),
-        all_best: Some(all_best),
-        mapq_evidence,
-        component_confidence,
+        Some(certain)
+    } else {
+        None
     };
-    Ok((CapturedFragmentRecord::from_mapper(record), memory))
-}
 
-fn build_representative(
-    detailed: DetailedPlacement,
-    component_confidence: &mut [crate::fragment_record::ComponentConfidence],
-) -> (RepresentativeAlignment, u64) {
-    let mut segments = Vec::with_capacity(detailed.segments.len());
-    let mut total_aligned_atoms = 0_u64;
-    for (index, segment_pieces) in detailed.segments.into_iter().enumerate() {
-        let first = segment_pieces
+    let mut fragment = mapq_evidence.expect("a placement has evidence");
+    for (segment, component) in detailed.segments.iter().zip(&mut component_confidence) {
+        let aligned = segment
             .iter()
-            .find_map(|piece| piece.span)
-            .expect("finalized genomic segment has an anchor");
-        let mut start = first.start;
-        let mut end = first.end;
-        let column_count: usize = segment_pieces.iter().map(|piece| piece.columns.len()).sum();
-        let mut columns = Vec::with_capacity(column_count);
-        let mut segment_aligned_atoms = 0_u64;
-        for piece in segment_pieces {
-            if let Some(span) = piece.span {
-                start = start.min(span.start);
-                end = end.max(span.end);
-            }
-            for column in piece.columns {
-                let atom = column.atom.map(raw_atom);
-                debug_assert!(match column.event {
-                    BaseEvent::Insertion => atom.is_some() && column.reference_coordinate.is_none(),
-                    BaseEvent::Deletion => atom.is_none() && column.reference_coordinate.is_some(),
-                    _ => atom.is_some() && column.reference_coordinate.is_some(),
-                });
-                if atom.is_some() && column.reference_coordinate.is_some() {
-                    segment_aligned_atoms += 1;
-                }
-                columns.push((atom, column.reference_coordinate));
-            }
-        }
-        if let Some(component) = component_confidence.get_mut(index) {
-            component.evidence.placement.aligned_atoms = segment_aligned_atoms;
-        }
-        total_aligned_atoms += segment_aligned_atoms;
-        segments.push(RepresentativeSegment {
-            contig_id: first.contig,
-            orientation: first.orientation,
-            reference_range: start..end,
-            columns,
-        });
+            .flat_map(|piece| &piece.columns)
+            .filter(|column| column.atom.is_some() && column.reference_coordinate.is_some())
+            .count() as u64;
+        component.evidence.aligned_atoms = aligned;
+        fragment.aligned_atoms += aligned;
     }
-    let query_only_insertions = detailed
-        .query_only_insertions
-        .into_iter()
-        .map(raw_atom)
+    let confidence = FragmentConfidence {
+        tied: equal_best_distinct_identity,
+        search_limited,
+        evidence: fragment,
+        reads: [Some(&record.r1), record.r2.as_ref()],
+    };
+    let mapq = confidence.mapq();
+    let sources = (detailed.segments.iter())
+        .zip(&component_confidence)
+        .zip(state_dependent)
+        .map(|((segment, component), state_dependent)| {
+            let span = (segment.iter())
+                .find_map(|piece| piece.span)
+                .expect("finalized genomic segment has an anchor");
+            AlignedSource {
+                contig_id: span.contig,
+                orientation: span.orientation,
+                chemistry: component.assignment.chemistry,
+                mapq: confidence.source_mapq(component),
+                tied: confidence.source_tied(component),
+                state_dependent,
+                has_shared_coordinates: component.assignment.has_shared_coordinates(),
+                acceptance: confidence.acceptance(component),
+                intervals: aligned_intervals(segment, certain.as_ref()),
+            }
+        })
         .collect();
-    (
-        RepresentativeAlignment {
-            relation: detailed.relation,
-            objective_score: detailed.score,
-            query_only_insertions,
-            segments,
+    record.mapq = mapq;
+    record.sources = sources;
+    Ok(CapturedFragmentRecord::from_mapper(
+        record,
+        #[cfg(any(test, feature = "diagnostics"))]
+        PlacementEvidence {
+            fragment: Some(fragment),
+            sources: component_confidence,
             transitions: detailed.transitions,
         },
-        total_aligned_atoms,
-    )
+    ))
+}
+
+/// The runs of columns of the aligned pieces. Unaligned bases are left out.
+fn aligned_intervals(
+    segment: &[DetailedPiece],
+    certain: Option<&Certainty>,
+) -> Vec<AlignedInterval> {
+    let mut intervals = Vec::<AlignedInterval>::new();
+    for piece in segment {
+        let Some(span) = piece.span else {
+            continue;
+        };
+        let steps = ReadRole::ALL.map(|role| {
+            if span.orientation.reverses(role) {
+                -1
+            } else {
+                1
+            }
+        });
+        let mut next_coordinate = span.start;
+        for column in &piece.columns {
+            let mut read_start = [None; 2];
+            for raw in column.atom.into_iter().flat_map(EvidenceAtom::observations) {
+                read_start[raw.mate().index()] = Some(raw.raw_offset() as u32);
+            }
+            let op = match (column.atom, column.reference_coordinate) {
+                (Some(atom), Some(_)) => AlignedOp::Match {
+                    certain: certain.is_none_or(|certain| certain.contains(atom)),
+                },
+                (Some(_), None) => AlignedOp::Insertion,
+                (None, _) => AlignedOp::Deletion,
+            };
+            let reference_start = column.reference_coordinate.unwrap_or(next_coordinate);
+            next_coordinate = reference_start + u64::from(op != AlignedOp::Insertion);
+            let continues = |last: &AlignedInterval| {
+                last.op == op
+                    && last.reference_end() == reference_start
+                    && (last.read_start.iter().zip(read_start).zip(steps)).all(
+                        |((&first, now), step)| {
+                            first.map(|first| i64::from(first) + step * i64::from(last.length))
+                                == now.map(i64::from)
+                        },
+                    )
+            };
+            match intervals.last_mut() {
+                Some(last) if continues(last) => last.length += 1,
+                _ => intervals.push(AlignedInterval {
+                    op,
+                    length: 1,
+                    read_start,
+                    reference_start,
+                }),
+            }
+        }
+    }
+    intervals.shrink_to_fit();
+    intervals
 }
 
 fn detail_placement(
@@ -583,18 +554,11 @@ fn detail_placement(
     scratch: &mut FinalizerScratch,
 ) -> Result<DetailedPlacement, MapperError> {
     let mut segments = Vec::with_capacity(placement.segments.len());
-    let mut query_only_insertions = Vec::new();
     let mut transitions = Vec::with_capacity(placement.segments.len().saturating_sub(1));
     let mut previous_mate = None;
     for segment in &placement.segments {
         let mut placed = segment.pieces.iter().filter(|piece| piece.span.is_some());
         let Some(first) = placed.next() else {
-            query_only_insertions.extend(
-                segment
-                    .pieces
-                    .iter()
-                    .flat_map(|p| p.assigned_atoms.iter().copied()),
-            );
             continue;
         };
         // Unassigned runs can contain clipped bases from the other mate.
@@ -664,9 +628,7 @@ fn detail_placement(
         );
     }
     Ok(DetailedPlacement {
-        score: placement.score,
         relation: placement.relation,
-        query_only_insertions,
         segments,
         transitions,
     })

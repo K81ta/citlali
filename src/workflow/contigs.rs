@@ -58,28 +58,9 @@ impl<'a> ContigTally<'a> {
     }
 }
 
-/// `None` without a placement, `Some(None)` with segments on several contigs.
+/// `None` without a placement, `Some(None)` with sources on several contigs.
 pub(super) fn contig_of(record: &FragmentRecord) -> Option<Option<u64>> {
-    let segments = &record.representative.as_ref()?.segments;
-    Some(single_contig(
-        segments.iter().map(|segment| segment.contig_id),
-    ))
-}
-
-/// A validated representative has at least one segment.
-fn single_contig(mut contigs: impl Iterator<Item = u64>) -> Option<u64> {
-    let first = contigs.next().expect("mapped fragment has a segment");
-    contigs.all(|contig| contig == first).then_some(first)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::single_contig;
-
-    #[test]
-    fn assign_fragments_only_when_all_segments_are_on_one_contig() {
-        assert_eq!(single_contig([3].into_iter()), Some(3));
-        assert_eq!(single_contig([3, 3].into_iter()), Some(3));
-        assert_eq!(single_contig([3, 4, 3].into_iter()), None);
-    }
+    let mut contigs = record.sources.iter().map(|source| source.contig_id);
+    let first = contigs.next()?;
+    Some(contigs.all(|contig| contig == first).then_some(first))
 }

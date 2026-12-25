@@ -160,7 +160,6 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
 
 #[test]
 fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
-    use crate::fragment_record::SamePhysicalInvariant;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
     let temp = tempfile::tempdir().unwrap();
     let mut rng = 575u64;
@@ -298,39 +297,31 @@ fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
             assert!(result.best.is_some(), "case {case}, meth={meth}");
             let relation = result.best.as_ref().unwrap().relation;
             let mut scratch = FinalizerScratch::new();
-            let (captured, _) =
+            let captured =
                 finalize_fragment(evidence, result, &reference, p.score, &mut scratch).unwrap();
             let record = captured.into_record();
-            let common = record.all_best.unwrap();
             let mut known = 0;
-            for raw in &common.raw_reference {
-                let offset = raw.raw.raw_offset as usize;
-                let expected = if raw.raw.role == ReadRole::R1 {
-                    left[offset].1
-                } else {
-                    let right = right.as_ref().unwrap();
-                    right[right.len() - 1 - offset].1
-                };
-                if let Some(coordinate) = raw.reference_coordinate {
+            for role in ReadRole::ALL {
+                for offset in 0..record.raw_template_end(role) {
+                    let expected = if role == ReadRole::R1 {
+                        left[offset as usize].1
+                    } else {
+                        let right = right.as_ref().unwrap();
+                        right[right.len() - 1 - offset as usize].1
+                    };
+                    let Some(coordinate) = record.certain_coordinate(role, offset) else {
+                        continue;
+                    };
                     // Insertions in a homopolymer can choose different physical
-                    // labels; invariant coordinates outside that ambiguity must be true.
-                    if case < 3 || raw.raw.role == ReadRole::R1 {
+                    // labels; certain coordinates outside that ambiguity must be true.
+                    if case < 3 || role == ReadRole::R1 {
                         assert_eq!(
                             Some(coordinate),
                             expected,
-                            "case {case}, meth={meth}, raw={:?}",
-                            raw.raw
+                            "case {case}, meth={meth}, {role:?} {offset}"
                         );
                         known += 1;
                     }
-                }
-                if let SamePhysicalInvariant::Paired(partner) = raw.same_physical {
-                    let other = common
-                        .raw_reference
-                        .iter()
-                        .find(|r| r.raw == partner)
-                        .unwrap();
-                    assert_eq!(other.reference_coordinate, raw.reference_coordinate);
                 }
             }
             assert!(
@@ -349,20 +340,13 @@ fn indels_and_unanchored_mates_preserve_truth_and_unplaced_observations() {
                         r2_start_r1_index: 29
                     }
                 );
-                assert!(common
-                    .raw_reference
-                    .iter()
-                    .any(|r| matches!(r.same_physical, SamePhysicalInvariant::Paired(_))));
+                let joint = (record.sources.iter())
+                    .flat_map(|source| &source.intervals)
+                    .any(|interval| interval.read_start.iter().all(Option::is_some));
+                assert!(joint);
             }
             if let Some(right) = &right {
-                assert_eq!(
-                    common
-                        .raw_reference
-                        .iter()
-                        .filter(|r| r.raw.role == ReadRole::R2)
-                        .count(),
-                    right.len()
-                );
+                assert_eq!(record.raw_template_end(ReadRole::R2), right.len() as u64);
             }
         }
     }
@@ -467,27 +451,21 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 span.start..span.end
             );
             assert_eq!(
-                component.evidence.placement.physical_atoms,
+                component.evidence.physical_atoms,
                 selected.assigned_atoms.len() as u64
             );
-            assert!(component.evidence.placement.seed_supported_atoms > 0);
+            assert!(component.evidence.seed_supported_atoms > 0);
             // The sparse decision records observed competing assignments.
             // Other source assignments can be preserved by every retained
             // competitor and must remain censored rather than fabricated.
-            let changes = component.evidence.changed_alone_competitors
-                + component.evidence.changed_with_others_competitors;
-            if changes > 0 {
-                let witnessed = component.evidence.placement.best_competitor_score.unwrap();
+            if component.evidence.observed_competitors > 0 {
+                let witnessed = component.evidence.best_competitor_score.unwrap();
                 assert!(witnessed <= result.best.as_ref().unwrap().score);
-                assert_eq!(
-                    component.evidence.placement.equal_best_candidates >= 2,
-                    witnessed == result.best.as_ref().unwrap().score
-                );
             } else {
                 // One that was not solved is too far behind to matter.
-                let placement = component.evidence.placement;
-                assert!(placement.best_competitor_score.is_none_or(|score| {
-                    let margin = crate::mapper::mapq::margin_phred(placement.best_score, score);
+                let evidence = component.evidence;
+                assert!(evidence.best_competitor_score.is_none_or(|score| {
+                    let margin = crate::mapper::mapq::margin_phred(evidence.best_score, score);
                     crate::mapper::mapq::negligible(margin, result.search_limited)
                 }));
             }
@@ -497,16 +475,13 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 .iter()
                 .flat_map(|atom| atom.observations())
                 .filter(|raw| raw.mate() == ReadRole::R1)
-                .map(|raw| raw.raw_offset() as u64)
+                .map(|raw| raw.raw_offset())
                 .collect();
             assert_eq!(
-                assigned[0].interval,
-                crate::fragment_record::RawInterval {
-                    start: *offsets.iter().min().unwrap(),
-                    end: offsets.iter().max().unwrap() + 1,
-                }
+                assigned[0],
+                Some(*offsets.iter().min().unwrap()..offsets.iter().max().unwrap() + 1)
             );
-            assert_eq!(assigned.len(), if paired { 2 } else { 1 });
+            assert_eq!(assigned[1].is_some(), paired);
         }
         let policy = ProductionMappingPolicy::for_reference(
             mode,
@@ -514,7 +489,7 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         );
         let expected_components = result.component_confidence.len();
         let placement = result.best.clone().unwrap();
-        let (captured, _) = crate::mapper::finalizer::finalize_fragment(
+        let captured = crate::mapper::finalizer::finalize_fragment(
             evidence,
             result,
             &reference,
@@ -522,12 +497,13 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             &mut crate::mapper::finalizer::FinalizerScratch::new(),
         )
         .unwrap();
-        let record = captured.into_record();
-        assert_eq!(record.component_confidence.len(), expected_components);
+        let evidence = captured.evidence();
+        let sources = &evidence.sources;
+        assert_eq!(sources.len(), expected_components);
         // The finite shortlisted mapper may leave some raw bases unexplained.
-        assert!(record.component_confidence.iter().all(|component| {
-            let placement = &component.evidence.placement;
-            placement.aligned_atoms > 0 && placement.aligned_atoms <= placement.physical_atoms
+        assert!(sources.iter().all(|component| {
+            let evidence = &component.evidence;
+            evidence.aligned_atoms > 0 && evidence.aligned_atoms <= evidence.physical_atoms
         }));
         if mode == AnalysisMode::Dna && !paired {
             // Independent finite competitor truth: one source changes, then
@@ -537,13 +513,13 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 .segments
                 .iter()
                 .enumerate()
-                .map(|(index, segment)| Component {
-                    first: record.component_confidence[index].assignment.pieces[0].raw_intervals[0]
-                        .interval
-                        .start as usize,
-                    end: record.component_confidence[index].assignment.pieces[0].raw_intervals[0]
-                        .interval
-                        .end as usize,
+                .map(|(index, segment)| {
+                    let raw = sources[index].assignment.pieces[0].raw_intervals[0].clone();
+                    (raw.unwrap(), segment)
+                })
+                .map(|(raw, segment)| Component {
+                    first: raw.start,
+                    end: raw.end,
                     span: segment.pieces[0].span.unwrap(),
                     comparison: segment.comparison,
                     score: segment.pieces[0].score,
@@ -567,21 +543,11 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                 &mapper.source_groups(&selected.components, &relation),
                 Default::default(),
             );
-            assert_eq!(summary[0].evidence.preserved_competitors, 1);
-            assert_eq!(summary[0].evidence.changed_alone_competitors, 0);
-            assert_eq!(summary[0].evidence.changed_with_others_competitors, 1);
-            assert_eq!(
-                summary[0].evidence.placement.best_competitor_score,
-                Some(800)
-            );
-            assert_eq!(summary[1].evidence.preserved_competitors, 2);
-            assert_eq!(summary[1].evidence.placement.best_competitor_score, None);
-            assert_eq!(summary[3].evidence.changed_alone_competitors, 1);
-            assert_eq!(summary[3].evidence.changed_with_others_competitors, 1);
-            assert_eq!(
-                summary[3].evidence.placement.best_competitor_score,
-                Some(900)
-            );
+            assert_eq!(summary[0].evidence.observed_competitors, 1);
+            assert_eq!(summary[0].evidence.best_competitor_score, Some(800));
+            assert_eq!(summary[1].evidence.best_competitor_score, None);
+            assert_eq!(summary[3].evidence.observed_competitors, 2);
+            assert_eq!(summary[3].evidence.best_competitor_score, Some(900));
             let suffix = Ranked {
                 components: original[1..].to_vec(),
                 ..selected.clone()
@@ -595,8 +561,8 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             );
             assert!(summary
                 .iter()
-                .all(|component| component.evidence.preserved_competitors == 1
-                    && component.evidence.placement.best_competitor_score.is_none()));
+                .all(|component| component.evidence.observed_competitors == 0
+                    && component.evidence.best_competitor_score.is_none()));
             let primary = Ranked {
                 components: original[3..].to_vec(),
                 score: selected.score + (1 << 32),
@@ -695,10 +661,10 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
         );
         assert_eq!(
             placement.segments.len(),
-            record.component_confidence.len(),
+            captured.as_record().sources.len(),
             "{mode:?}"
         );
-        assert_eq!(record.mapq_evidence.unwrap().physical_atoms, 128);
+        assert_eq!(evidence.fragment.unwrap().physical_atoms, 128);
         let mut observations = BTreeSet::new();
         for segment in &placement.segments {
             for piece in &segment.pieces {
@@ -801,7 +767,7 @@ fn complete_overlaps_score_every_informative_observation() {
         .unwrap();
         let result = mapper.map().unwrap();
         assert_eq!(result.mapq_evidence.unwrap().seed_supported_atoms, 64);
-        let (captured, _) = finalize_fragment(
+        let captured = finalize_fragment(
             evidence,
             result,
             &reference,
@@ -809,36 +775,20 @@ fn complete_overlaps_score_every_informative_observation() {
             &mut FinalizerScratch::new(),
         )
         .unwrap();
-        let record = captured.into_record();
-        let placement = record.representative.unwrap();
-        assert_eq!(
-            placement.relation,
-            FragmentRelation::Overlap {
-                r2_start_r1_index: 0
-            }
-        );
-        assert_eq!(placement.segments.len(), 1);
-        let segment = &placement.segments[0];
-        assert_eq!(
-            (
-                segment.reference_range.start,
-                segment.reference_range.end,
-                segment.orientation
-            ),
-            (32, 96, GenomicOrientation::Forward)
-        );
-        assert_eq!(segment.columns.len(), 64);
-        assert!(segment
-            .columns
-            .iter()
-            .zip(32..96)
-            .all(
-                |((atom, coordinate), position)| atom.is_some_and(|a| a.second.is_some())
-                    && *coordinate == Some(position)
-            ));
         let informative_observations = if unresolved { 74 } else { 128 };
         let one = ((1u64 << 32) as f64 * ((1.0f64 - 1e-4) / 0.25).ln()).round() as i64;
-        assert_eq!(placement.objective_score, one * informative_observations);
+        assert_eq!(
+            captured.evidence().fragment.unwrap().best_score,
+            one * informative_observations
+        );
+        let record = captured.into_record();
+        assert_eq!(record.physical.fragment_length, Some(64));
+        assert_eq!(record.sources.len(), 1);
+        assert_eq!(record.sources[0].orientation, GenomicOrientation::Forward);
+        let expected: Vec<_> = (0..64)
+            .map(|i| ([Some(i), Some(63 - i)], Some(32 + i)))
+            .collect();
+        assert_eq!(record.sources[0].columns(), expected);
         assert!(!record.equal_best_distinct_identity);
         assert_eq!(raw.r1().sequence(), reads[0]);
         assert_eq!(raw.r1().quality(), qualities[0]);
@@ -851,7 +801,6 @@ fn complete_overlaps_score_every_informative_observation() {
 
 #[test]
 fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
-    use crate::fragment_record::RawObservationKey;
     use crate::input::ReadRole;
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
 
@@ -955,7 +904,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         .unwrap()
         .map()
         .unwrap();
-        let (captured, _) = finalize_fragment(
+        let captured = finalize_fragment(
             evidence,
             result,
             &reference,
@@ -966,40 +915,26 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         let record = captured.into_record();
 
         assert_eq!(record.equal_best_distinct_identity, tied);
-        let mapq = record.source_mapq(0);
-        assert_eq!(mapq == 0, tied);
-        let segment = &record.representative.as_ref().unwrap().segments[0];
-        assert_eq!(segment.contig_id, expected_id);
-        assert_eq!(segment.reference_range, 8..8 + source.len() as u64);
+        let source = &record.sources[0];
+        assert_eq!(source.mapq == 0, tied);
+        assert_eq!(source.contig_id, expected_id);
+        assert_eq!(source.reference_range(), 8..8 + first.len() as u64);
         let reverse = expected_id == 3;
         assert_eq!(
-            segment.orientation,
+            source.orientation,
             if reverse {
                 GenomicOrientation::Reverse
             } else {
                 GenomicOrientation::Forward
             }
         );
-        for (role, coordinate) in [(ReadRole::R1, 8), (ReadRole::R2, 7 + source.len() as u64)] {
-            let raw = RawObservationKey {
-                role,
-                raw_offset: 0,
-            };
-            let invariant = record
-                .all_best
-                .as_ref()
-                .unwrap()
-                .raw_reference
-                .iter()
-                .find(|value| value.raw == raw)
-                .unwrap();
+        for (role, coordinate) in [(ReadRole::R1, 8), (ReadRole::R2, 7 + first.len() as u64)] {
             let coordinate = if reverse {
-                15 + source.len() as u64 - coordinate
+                15 + first.len() as u64 - coordinate
             } else {
                 coordinate
             };
-            assert_eq!(invariant.reference_coordinate, Some(coordinate));
-            assert!(invariant.primer);
+            assert_eq!(record.certain_coordinate(role, 0), Some(coordinate));
         }
     }
 }
@@ -1065,8 +1000,8 @@ fn periodic_sequence_needs_independent_flanking_support() {
 
 #[test]
 fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
-    use crate::fragment_record::SegmentTransitionKind::{ObservedSplit, UnobservedTransition};
     use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
+    use crate::mapper::model::SegmentTransitionKind::{ObservedSplit, UnobservedTransition};
 
     let temp = tempfile::tempdir().unwrap();
     let left = b"CGTAGAATGGTATATTACGACATCGCTACTTATGACGAAG";
@@ -1143,7 +1078,7 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
         )
         .unwrap();
         let result = mapper.map().unwrap();
-        let (captured, _) = finalize_fragment(
+        let captured = finalize_fragment(
             evidence,
             result,
             &reference,
@@ -1151,27 +1086,18 @@ fn local_edits_untemplated_insert_and_unread_middle_compete_on_the_fragment() {
             &mut FinalizerScratch::new(),
         )
         .unwrap();
+        assert_eq!(captured.evidence().transitions, expected);
         let record = captured.into_record();
-        let placement = record.representative.unwrap();
-        assert_eq!(placement.transitions, expected);
-        let common = record.all_best.unwrap();
-        let mapped = |i: usize| {
-            common
-                .raw_reference
-                .iter()
-                .find(|r| r.raw.role == ReadRole::R1 && r.raw.raw_offset == i as u64)
-                .unwrap()
-                .reference_coordinate
-        };
+        let mapped = |i: usize| record.certain_coordinate(ReadRole::R1, i as u64);
         assert_eq!(mapped(8), Some(8));
         if expected.is_empty() {
             let (inserted, deleted) = if middle.len() == 8 { (1, 1) } else { (28, 0) };
             assert_eq!(mapped(70 + inserted - deleted), Some(70));
-            let columns = &placement.segments[0].columns;
-            assert_eq!(columns.iter().filter(|c| c.0.is_none()).count(), deleted);
+            let columns = record.sources[0].columns();
+            assert_eq!(columns.iter().filter(|c| c.0 == [None; 2]).count(), deleted);
             assert_eq!(columns.iter().filter(|c| c.1.is_none()).count(), inserted);
         } else {
-            let contigs: Vec<_> = placement.segments.iter().map(|s| s.contig_id).collect();
+            let contigs: Vec<_> = record.sources.iter().map(|s| s.contig_id).collect();
             if expected.len() == 2 {
                 assert_eq!(contigs, [0, 2, 1]);
             } else {

@@ -315,7 +315,7 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
         .iter()
         .zip(&pruned.component_confidence)
     {
-        let (x, y) = (a.evidence.placement, b.evidence.placement);
+        let (x, y) = (a.evidence, b.evidence);
         assert_eq!(a.assignment, b.assignment, "case {case}");
         assert_eq!(close(x), close(y), "case {case}");
         assert_eq!(mapq(full, x), mapq(pruned, y), "case {case}");
@@ -408,10 +408,7 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
             let evidence = result.mapq_evidence.unwrap();
             assert!(evidence.best_competitor_score.is_some());
             assert_eq!(mapq(result, evidence), 60);
-            assert_eq!(
-                mapq(result, result.component_confidence[0].evidence.placement),
-                60
-            );
+            assert_eq!(mapq(result, result.component_confidence[0].evidence), 60);
         }
         // Only the pruned search has no solved competitor.
         assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
@@ -442,7 +439,7 @@ fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
         assert_eq!(full.best, pruned.best);
         let first = [&full, &pruned].map(|result| {
             assert_eq!(result.component_confidence.len(), 2);
-            let evidence = result.component_confidence[0].evidence.placement;
+            let evidence = result.component_confidence[0].evidence;
             margin_phred(evidence.best_score, evidence.best_competitor_score.unwrap())
         });
         assert_eq!(first, [65, 65]);
@@ -785,18 +782,22 @@ fn check_pair(
     });
 }
 
+fn is_tied(evidence: &crate::mapper::mapq::MapqEvidence) -> bool {
+    evidence.best_competitor_score == Some(evidence.best_score)
+}
+
 fn source_mapq(result: &MappingResult) -> [u8; 2] {
     [0, 1].map(|i| {
-        let mut evidence = result.component_confidence[i].evidence.placement;
+        let mut evidence = result.component_confidence[i].evidence;
         evidence.aligned_atoms = evidence.physical_atoms;
-        evidence.mapq(false, evidence.equal_best_candidates > 1)
+        evidence.mapq(false, is_tied(&evidence))
     })
 }
 
 /// How many bases of each mate count although the placements tie.
 fn accepted(mapper: &Mapper<'_>, result: MappingResult) -> [usize; 2] {
     assert!(result.equal_best_distinct_identity);
-    let (record, _) = crate::mapper::finalizer::finalize_fragment(
+    let record = crate::mapper::finalizer::finalize_fragment(
         mapper.profiles.evidence,
         result,
         mapper.reference,
@@ -805,11 +806,12 @@ fn accepted(mapper: &Mapper<'_>, result: MappingResult) -> [usize; 2] {
     )
     .unwrap();
     let record = record.into_record();
-    let confidence = record.correspondence_confidence();
-    let known = &record.all_best.as_ref().unwrap().raw_reference;
     ReadRole::ALL.map(|role| {
-        (known.iter())
-            .filter(|raw| raw.raw.role == role && confidence.acceptance(raw).is_some())
+        (0..record.raw_template_end(role))
+            .filter(|&raw| {
+                (record.certain_coordinate(role, raw))
+                    .is_some_and(|c| record.sources.iter().any(|source| source.accepts(c)))
+            })
             .count()
     })
 }
@@ -828,7 +830,7 @@ fn copies_of_one_source_do_not_hide_the_competitor_of_another() {
             }
             assert_eq!(source_mapq(&result), [60, 21]);
             margins.set([0, 1].map(|i| {
-                let evidence = result.component_confidence[i].evidence.placement;
+                let evidence = result.component_confidence[i].evidence;
                 (evidence.best_competitor_score).map(|score| evidence.best_score - score)
             }));
         });
@@ -1024,14 +1026,11 @@ fn confidence(
     (mapper.component_confidence(ranked, overflow, &relation, &groups, false))
         .into_iter()
         .map(|source| {
-            let mut evidence = source.evidence.placement;
+            let mut evidence = source.evidence;
             evidence.aligned_atoms = evidence.physical_atoms;
             evidence.seed_supported_atoms = evidence.physical_atoms;
             let shared = source.assignment.pieces[0].shared_reference_range.clone();
-            (
-                evidence.mapq(false, evidence.equal_best_candidates > 1),
-                shared,
-            )
+            (evidence.mapq(false, is_tied(&evidence)), shared)
         })
         .collect()
 }

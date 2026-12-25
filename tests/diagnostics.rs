@@ -216,7 +216,6 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     .map(|key| physical[key].as_u64().unwrap())
     .iter()
     .sum();
-    assert_eq!(classified, physical["paired_fragments"].as_u64().unwrap());
     assert_eq!(classified, 75);
 
     let calls = call_totals(&one);
@@ -248,6 +247,21 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         }
         let sources = fragment["report"]["segments"].as_array().unwrap();
         assert!(sources.iter().all(|source| source["mapq"].is_u64()));
+        // The trace keeps the evidence that the fragment file leaves out.
+        let report = &fragment["report"];
+        let fields = ["observed_competitors", "physical_atoms", "aligned_atoms"];
+        let complete = |evidence: &Value| {
+            evidence["best_score"].is_i64() && fields.iter().all(|&key| evidence[key].is_u64())
+        };
+        assert!(sources.iter().all(|source| complete(&source["evidence"])));
+        if report["mapped"] == true {
+            assert!(complete(&report["mapq_evidence"]));
+            assert!(report["mapq_evidence"]["physical_atoms"].as_u64().unwrap() > 0);
+            let transitions = report["transitions"].as_array().unwrap();
+            assert_eq!(transitions.len(), sources.len() - 1);
+        } else {
+            assert!(report["mapq_evidence"].is_null() && sources.is_empty());
+        }
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);

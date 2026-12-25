@@ -12,10 +12,10 @@ mod parallel_export;
 mod prepared_run;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactSummary, ArtifactWriter, EXTENSION, FORMAT_VERSION,
+    ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION, FORMAT_VERSION,
 };
 use crate::fragment_record::{
-    AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+    AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, ReadGroupOverrides,
     RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
@@ -24,7 +24,7 @@ use crate::methylation::aggregation::{
 };
 pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
-use crate::output::bam::{BamInput, BamOptions};
+use crate::output::bam::BamInput;
 use crate::output::{BamConsumer, BamOutputConfig, BamProjector, DuplicateStates};
 use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
 pub use crate::runtime::budget::MemoryPlan;
@@ -47,9 +47,8 @@ pub struct WorkflowOutputConfig {
 
 pub use crate::report::{ExecutionReport, MappingReport, SampleLibraryReport, WorkflowSummary};
 
-fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputConfig {
+fn bam_config(config: &WorkflowOutputConfig) -> BamOutputConfig {
     BamOutputConfig {
-        options,
         bam_path: config.root.join("alignments.bam"),
         external_sort: config.bam_sort.clone(),
         compression_level: config.compression_level,
@@ -111,25 +110,20 @@ impl Preparer<'_> {
     fn prepare(
         &self,
         record: &FragmentRecord,
-        derivability: MoleculeKeyDerivability,
         meth: Option<&mut EvidenceBuilder<'_>>,
     ) -> Result<PreparedRecord, String> {
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::record(record);
         Ok(PreparedRecord {
             fragment_length: record
                 .physical
                 .fragment_length
-                .filter(|_| record.state == crate::fragment_record::MappingState::Mapped),
+                .filter(|_| record.state() == crate::fragment_record::MappingState::Mapped),
             contig: contigs::contig_of(record),
             strand: if self.count_strands {
                 strands::BisulfiteStrand::vote(record)
             } else {
                 None
             },
-            rows: self
-                .grouping
-                .prepare(record, derivability, self.bam, meth)?,
+            rows: self.grouping.prepare(record, self.bam, meth)?,
         })
     }
 }
@@ -147,14 +141,10 @@ impl<'a> DownstreamConsumers<'a> {
         }
     }
 
-    fn push(
-        &mut self,
-        record: &FragmentRecord,
-        derivability: MoleculeKeyDerivability,
-    ) -> Result<(), String> {
+    fn push(&mut self, record: &FragmentRecord) -> Result<(), String> {
         let preparer = self.preparer();
         let meth = self.meth.as_mut().map(|meth| meth.builder());
-        let prepared = preparer.prepare(record, derivability, meth)?;
+        let prepared = preparer.prepare(record, meth)?;
         self.push_prepared(prepared)
     }
 
@@ -196,7 +186,7 @@ fn make_consumers<'a>(
     reference: &'a CanonicalReference,
     catalog: &'a RunSemanticCatalog,
     config: &WorkflowOutputConfig,
-    (options, products): (BamOptions, Outputs),
+    products: Outputs,
     bam_input: BamInput,
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
@@ -225,7 +215,7 @@ fn make_consumers<'a>(
                 reference,
                 catalog,
                 bam_input,
-                bam_config(config, options),
+                bam_config(config),
                 memory,
                 spill_tracker,
             )
@@ -467,15 +457,7 @@ fn finalize(
 }
 
 impl MappingReport {
-    fn from_artifact(catalog: &RunSemanticCatalog, summary: ArtifactSummary) -> Self {
-        Self::new(catalog, summary.mapping, Some(summary.artifact_integrity))
-    }
-
-    fn new(
-        catalog: &RunSemanticCatalog,
-        summary: MappingSummary,
-        integrity: Option<[u8; 32]>,
-    ) -> Self {
+    fn new(catalog: &RunSemanticCatalog, summary: MappingSummary) -> Self {
         let source = catalog.library();
         let single_end = !source.paired;
         Self {
@@ -488,7 +470,6 @@ impl MappingReport {
                 AnalysisMode::MethPbat => Some("pbat"),
             },
             reference_identity: catalog.reference_identity().to_owned(),
-            artifact_integrity: integrity.map(|digest| hex_lower(&digest)),
             fragments: summary.fragments,
             mapped: summary.states[0],
             unmapped: summary.states[1],
@@ -516,7 +497,7 @@ fn run(
     reference: &CanonicalReference,
     catalog: &RunSemanticCatalog,
     config: &WorkflowOutputConfig,
-    output: (BamOptions, Outputs),
+    products: Outputs,
     spill_tracker: &SpillDiskTracker,
     streaming_bytes: usize,
     archive_complete: &mut bool,
@@ -529,7 +510,7 @@ fn run(
         reference,
         catalog,
         config,
-        output,
+        products,
         BamInput::Fastq,
         &memory,
         spill_tracker,
@@ -552,9 +533,9 @@ fn run(
         let summary = writer.complete()?;
         // The trailer and file sync succeeded; later failures may retain it.
         *archive_complete = true;
-        MappingReport::from_artifact(catalog, summary)
+        MappingReport::new(catalog, summary)
     } else {
-        MappingReport::new(catalog, run.tally, None)
+        MappingReport::new(catalog, run.tally)
     };
     // The mapping job owned the search indexes and joined its workers.
     memory.grow_to(config.memory_bytes);
@@ -577,9 +558,10 @@ pub fn export(
     artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
-    options: BamOptions,
+    read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
+    read_group.validate()?;
     let output = &config.root;
     let mut staged = command::stage_output(output)?;
     let mut config = config.clone();
@@ -595,7 +577,7 @@ pub fn export(
         }
     }
     config.root = staged.path().to_owned();
-    let mut summary = export_staged(artifact, reference, &config, options, spill_tracker)?;
+    let mut summary = export_staged(artifact, reference, &config, read_group, spill_tracker)?;
     command::set_published_paths(&mut summary.execution_summary, output, false);
     command::publish_stage(&mut staged, output)?;
     Ok(summary)
@@ -605,43 +587,40 @@ fn export_staged(
     artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
-    options: BamOptions,
+    read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
     let memory = MemoryBudget::new(config.memory_bytes).map_err(|error| error.to_string())?;
     let mut reader = ArtifactReader::open(artifact, reference, &memory)?;
+    let catalog = reader
+        .metadata()
+        .catalog
+        .clone()
+        .with_read_group(read_group);
     let _catalog_credit = memory
-        .reserve_now(reader.metadata().catalog.owned_bytes())
+        .reserve_now(catalog.owned_bytes())
         .map_err(|error| error.to_string())?;
-    let catalog = reader.metadata().catalog.clone();
     let products = config.outputs.resolve(catalog.analysis_mode())?;
     let mut downstream = make_consumers(
         reference,
         &catalog,
         config,
-        (options, products),
+        products,
         BamInput::Archive,
         &memory,
         spill_tracker,
     )?;
-    let policy = config.outputs.grouping(catalog.library().molecule_grouping);
-    parallel_export::blocks(
-        &mut reader,
-        &mut downstream,
-        policy,
-        &memory,
-        config.output_threads,
-    )?;
+    parallel_export::blocks(&mut reader, &mut downstream, &memory, config.output_threads)?;
     // With one thread all records, otherwise only the trailer.
-    while let Some((record, key)) = reader.next_record_with_molecule_key(policy)? {
-        downstream.push(&record, key)?;
+    while let Some(record) = reader.next_record()? {
+        downstream.push(&record)?;
     }
     let summary = reader.into_summary().expect("verified end of artifact");
     finalize(
         None,
         Some(artifact.to_owned()),
-        MappingReport::from_artifact(&catalog, summary),
+        MappingReport::new(&catalog, summary),
         downstream,
         &memory,
         spill_tracker,

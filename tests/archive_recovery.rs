@@ -142,7 +142,7 @@ fn replay_sealed_archive_after_late_errors_only() {
         assert!(stderr.contains("citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE"));
         assert!(
             stderr.contains(
-                "To match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform."
+                "To match the original outputs, repeat any options supported by export, such as --emit or --no-mbias."
             )
         );
         if file.is_some() {
@@ -180,8 +180,6 @@ fn replay_sealed_archive_after_late_errors_only() {
                     "--emit",
                     "bam,coverage,pat",
                     "--no-mbias",
-                    "--platform",
-                    "ILLUMINA",
                     "-t",
                     "1",
                     "-o",

@@ -10,9 +10,9 @@ use std::sync::LazyLock;
 use crate::fragment_record::artifact::FORMAT_VERSION;
 use crate::fragment_record::{
     AnalysisMode, End3p, EndLengthArg, FragmentEndIntervals, MoleculeGroupingPolicy,
+    ReadGroupOverrides, SamPlatform,
 };
 use crate::input::FastqInput;
-use crate::output::bam::{BamOptions, SamPlatform};
 use crate::reference::{
     prepare_reference_with_components, PrepareComponents, PrepareResourceRequest,
     ARTIFACT_FORMAT_VERSION,
@@ -51,7 +51,6 @@ bases near a known end of the fragment";
 const IGNORE_HELP: &str = "\
 Further bases after --trim to leave out of methylation counting only:
 one value or R1,R2. Alignment does not change";
-const PLATFORM_HELP: &str = "Sequencing platform for the BAM read group (SAM PL), e.g. ILLUMINA";
 const NO_MBIAS_HELP: &str = "Leave the M-bias profiles out of the reports";
 pub(super) const NO_DEDUP_HELP: &str =
     "Keep fragments with matching endpoints separate; do not mark PCR duplicates";
@@ -193,7 +192,11 @@ pub struct RunArgs {
         help = "BAM read-group ID (default: citlali)"
     )]
     pub read_group: Option<String>,
-    #[arg(long, value_name = "NAME", help = PLATFORM_HELP)]
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Sequencing platform for the BAM read group (SAM PL), e.g. ILLUMINA"
+    )]
     pub platform: Option<SamPlatform>,
     #[arg(
         long,
@@ -424,6 +427,38 @@ impl MethSettings {
     }
 }
 
+/// Replacements for the saved read-group fields.
+#[derive(Debug, Args)]
+pub struct ReadGroupArgs {
+    #[arg(
+        long = "rg",
+        value_name = "ID",
+        help = "Override the saved BAM read-group ID"
+    )]
+    read_group: Option<String>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Override the saved sequencing platform (SAM PL), e.g. ILLUMINA"
+    )]
+    platform: Option<SamPlatform>,
+    #[arg(long, value_name = "NAME", help = "Override the saved sample name")]
+    sample: Option<String>,
+    #[arg(long, value_name = "NAME", help = "Override the saved library name")]
+    library: Option<String>,
+}
+
+impl From<ReadGroupArgs> for ReadGroupOverrides {
+    fn from(args: ReadGroupArgs) -> Self {
+        Self {
+            read_group: args.read_group,
+            sample: args.sample,
+            library: args.library,
+            platform: args.platform,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
 pub struct ExportArgs {
@@ -456,8 +491,8 @@ pub struct ExportArgs {
     pub emit: OutputSelection,
     #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
-    #[arg(long, value_name = "NAME", help = PLATFORM_HELP)]
-    pub platform: Option<SamPlatform>,
+    #[command(flatten)]
+    pub read_group: ReadGroupArgs,
     #[arg(
         display_order = 0,
         short = 'r',
@@ -624,20 +659,12 @@ impl MethDirectionality {
     }
 }
 
-fn bam_options(writes_bam: bool, platform: Option<SamPlatform>) -> Result<BamOptions, String> {
-    if !writes_bam && platform.is_some() {
-        return Err("--platform requires BAM output".to_owned());
-    }
-    Ok(BamOptions { platform })
-}
-
 fn analysis_request(
     args: RunArgs,
     mode: AnalysisMode,
     ignore: [EndLengths; 2],
     outputs: OutputRequest,
 ) -> Result<AnalysisRunRequest, String> {
-    let bam = bam_options(outputs.wants_bam(), args.platform)?;
     let end_intervals = args.input.end_intervals(ignore)?;
     Ok(AnalysisRunRequest {
         mode,
@@ -649,13 +676,13 @@ fn analysis_request(
         read_group: args.read_group,
         sample: args.sample,
         library: args.library,
+        platform: args.platform,
         threads: args.input.threads,
         memory_bytes: args.input.memory,
         temp_dir: args.input.temp_dir,
         end_intervals,
         max_mate_gap: args.input.max_mate_gap,
         save_fragments: !args.no_fragments,
-        bam,
         outputs,
     })
 }
@@ -670,7 +697,6 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
     if args.dedup {
         outputs.grouping_override = Some(MoleculeGroupingPolicy::Coordinate);
     }
-    let bam = bam_options(outputs.wants_bam(), args.platform)?;
     status(format_args!(
         "exporting {} into {}",
         args.artifact.display(),
@@ -684,7 +710,7 @@ fn run_export(args: ExportArgs) -> Result<(), String> {
         args.memory,
         args.temp_dir.as_deref(),
         outputs,
-        bam,
+        args.read_group.into(),
     )
     .map_err(|error| error.to_string())?;
     workflow_status(&summary, &args.output)

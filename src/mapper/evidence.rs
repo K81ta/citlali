@@ -111,10 +111,6 @@ impl EvidenceAtom {
         }
     }
 
-    pub(crate) const fn second(self) -> Option<RawObservationId> {
-        self.second
-    }
-
     pub(crate) fn observations(self) -> impl Iterator<Item = RawObservationId> {
         [Some(self.first), self.second].into_iter().flatten()
     }

@@ -2,8 +2,7 @@
 //! FragmentRecord codec rather than inventing a second scratch format.
 use crate::fragment_record::{
     artifact::{ArtifactMetadata, ArtifactReader, ArtifactWriter},
-    CapturedFragmentRecord, FragmentRecord, MoleculeGroupingPolicy, MoleculeKeyDerivability,
-    RunSemanticCatalog,
+    CapturedFragmentRecord, FragmentRecord, RunSemanticCatalog,
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::MemoryBudget;
@@ -59,7 +58,6 @@ impl PlacementRecords {
             .as_mut()
             .unwrap()
             .push_captured(&record)
-            .map(drop)
             .map_err(|e| e.to_string())
     }
     pub fn finish(&mut self) -> Result<(), String> {
@@ -74,23 +72,18 @@ impl PlacementRecords {
     pub fn replay(
         &self,
         reference: &CanonicalReference,
-        policy: MoleculeGroupingPolicy,
         memory: &MemoryBudget,
-        mut use_record: impl FnMut(&FragmentRecord, MoleculeKeyDerivability) -> Result<(), String>,
+        mut use_record: impl FnMut(&FragmentRecord) -> Result<(), String>,
     ) -> Result<(), String> {
         if self.spilled {
             let mut r =
                 ArtifactReader::open(&self.path, reference, memory).map_err(|e| e.to_string())?;
-            while let Some((record, key)) = r
-                .next_record_with_molecule_key(policy)
-                .map_err(|e| e.to_string())?
-            {
-                use_record(&record, key)?;
+            while let Some(record) = r.next_record().map_err(|e| e.to_string())? {
+                use_record(&record)?;
             }
         } else {
             for captured in &self.records {
-                let record = captured.as_record();
-                use_record(record, record.molecule_key(policy))?;
+                use_record(captured.as_record())?;
             }
         }
         Ok(())

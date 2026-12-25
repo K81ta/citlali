@@ -21,48 +21,8 @@ pub(crate) use duplicate_states::{DuplicateState, DuplicateStates};
 use index::{choose_index_kind, BamIndexKind};
 pub(crate) use sort_record::BamRecord;
 
-#[derive(Debug, Clone, Copy)]
-pub struct SamPlatform(&'static str);
-
-impl std::str::FromStr for SamPlatform {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        const PLATFORMS: &[&str] = &[
-            "CAPILLARY",
-            "DNBSEQ",
-            "ELEMENT",
-            "HELICOS",
-            "ILLUMINA",
-            "IONTORRENT",
-            "LS454",
-            "ONT",
-            "PACBIO",
-            "SINGULAR",
-            "SOLID",
-            "ULTIMA",
-        ];
-        PLATFORMS
-            .iter()
-            .find(|name| name.eq_ignore_ascii_case(value))
-            .map(|name| Self(name))
-            .ok_or_else(|| {
-                format!(
-                    "unknown SAM platform {value:?}; expected {}",
-                    PLATFORMS.join(", ")
-                )
-            })
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BamOptions {
-    pub platform: Option<SamPlatform>,
-}
-
 #[derive(Debug, Clone)]
 pub struct BamOutputConfig {
-    pub options: BamOptions,
     pub bam_path: PathBuf,
     pub external_sort: ExternalSortConfig,
     pub compression_level: u32,

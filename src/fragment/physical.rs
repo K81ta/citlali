@@ -342,7 +342,6 @@ mod tests {
             (ReadRole::R2, 38, false),
             (ReadRole::R2, 47, false),
         ] {
-            assert_eq!(evidence.primer_position(role, cycle), excluded);
             assert_eq!(evidence.mapping_eligible(role, cycle), !excluded);
         }
     }
@@ -523,7 +522,6 @@ mod tests {
         for offset in 1..8 {
             assert!(evidence.mapping_eligible(ReadRole::R2, offset));
         }
-        assert!(!evidence.primer_position(ReadRole::R1, 7));
     }
 
     #[test]

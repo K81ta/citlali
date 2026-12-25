@@ -1,7 +1,6 @@
 //! Bisulfite strand QC from mapped fragments, before duplicate grouping.
 use crate::fragment_record::{
-    ChemistryComparison, FragmentRecord, GenomicOrientation, MappingState,
-    MIN_CORRESPONDENCE_QUALITY,
+    ChemistryComparison, FragmentRecord, GenomicOrientation, MIN_CORRESPONDENCE_QUALITY,
 };
 use crate::report::BisulfiteStrandCounts;
 
@@ -21,20 +20,14 @@ impl BisulfiteStrand {
     pub(super) fn vote(record: &FragmentRecord) -> Option<Self> {
         use ChemistryComparison::{Dna, C2T, G2A};
         use GenomicOrientation::{Forward, Reverse};
-        if record.state != MappingState::Mapped {
-            return None;
-        }
-        let segments = record
-            .representative
-            .as_ref()
-            .map(|r| r.segments.as_slice());
-        let vote = match (segments, record.component_confidence.as_slice()) {
-            (Some([segment]), [source])
+        let vote = match &record.sources[..] {
+            [] => return None,
+            [source]
                 if !record.equal_best_distinct_identity
-                    && record.source_mapq(0) >= MIN_CORRESPONDENCE_QUALITY =>
+                    && source.mapq >= MIN_CORRESPONDENCE_QUALITY =>
             {
                 // Saved orientation is in the R1 frame, even when only R2 maps.
-                match (segment.orientation, source.assignment.chemistry) {
+                match (source.orientation, source.chemistry) {
                     (Forward, C2T) => Self::Ot,
                     (Reverse, C2T) => Self::Ctot,
                     (Forward, G2A) => Self::Ctob,
@@ -64,10 +57,7 @@ impl BisulfiteStrandCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment_record::{
-        ComponentAssignment, ComponentConfidence, ComponentMapqEvidence, FragmentRelation,
-        MapqEvidence, RawTemplateRead, RepresentativeAlignment, RepresentativeSegment,
-    };
+    use crate::fragment_record::{AlignedInterval, AlignedOp, AlignedSource, RawTemplateRead};
 
     #[test]
     fn one_vote_per_mapped_fragment_including_unclassified_placements() {
@@ -75,83 +65,51 @@ mod tests {
         use BisulfiteStrand::{Ctot, Unclassified};
         use ChemistryComparison::{C2T, G2A};
         use GenomicOrientation::{Forward, Reverse};
-        let source = |chemistry| {
-            let mut placement = MapqEvidence::new(0, None);
-            placement.aligned_atoms = 30;
-            placement.seed_supported_atoms = 30;
-            ComponentConfidence {
-                assignment: ComponentAssignment {
-                    chemistry,
-                    pieces: vec![],
-                },
-                evidence: ComponentMapqEvidence {
-                    placement,
-                    preserved_competitors: 0,
-                    changed_alone_competitors: 0,
-                    changed_with_others_competitors: 0,
-                },
-            }
-        };
-        let segment = |orientation| RepresentativeSegment {
+        let source = |orientation, chemistry| AlignedSource {
             contig_id: 0,
             orientation,
-            reference_range: 0..30,
-            columns: vec![],
+            chemistry,
+            mapq: 30,
+            tied: false,
+            state_dependent: false,
+            has_shared_coordinates: false,
+            acceptance: None,
+            intervals: vec![AlignedInterval {
+                op: AlignedOp::Match { certain: false },
+                length: 30,
+                read_start: [Some(0), None],
+                reference_start: 0,
+            }],
         };
-        // The tally uses the selected sources and confidence, not traceback columns.
+        // The tally uses the selected sources and their confidence alone.
         let mut record = FragmentRecord {
             ordinal: 0,
-            qname: b"pair".to_vec(),
+            qname: b"read".to_vec(),
             r1: RawTemplateRead {
-                sequence: vec![],
-                quality: vec![],
-                template_intervals: vec![],
+                sequence: vec![b'A'; 30],
+                quality: vec![b'I'; 30],
+                template_end: 30,
             },
             r2: None,
-            annotations: vec![],
             physical: Default::default(),
-            state: MappingState::Mapped,
             equal_best_distinct_identity: false,
-            search_limited: false,
-            representative: Some(RepresentativeAlignment {
-                relation: FragmentRelation::SingleEnd,
-                objective_score: 0,
-                query_only_insertions: vec![],
-                segments: vec![segment(Reverse)],
-                transitions: vec![],
-            }),
-            all_best: None,
-            mapq_evidence: None,
-            component_confidence: vec![source(C2T)],
+            search_limited: true,
+            mapq: 30,
+            sources: vec![source(Reverse, C2T)],
         };
 
         assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
-        record.search_limited = true;
-        assert_eq!(record.source_mapq(0), 30);
-        assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
-        let unresolved = |record: &mut FragmentRecord, value| {
-            let evidence = &mut record.component_confidence[0].evidence;
-            evidence.placement.unresolved_competitor = value;
-        };
-        unresolved(&mut record, true);
-        assert_eq!(record.source_mapq(0), 19);
+        record.sources[0].mapq = 19;
         assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
-        unresolved(&mut record, false);
-        record.search_limited = false;
+        record.sources[0].mapq = 20;
+        assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
         record.equal_best_distinct_identity = true;
         assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
         record.equal_best_distinct_identity = false;
 
-        record
-            .representative
-            .as_mut()
-            .unwrap()
-            .segments
-            .push(segment(Forward));
-        record.component_confidence.push(source(G2A));
+        record.sources.push(source(Forward, G2A));
         assert_eq!(BisulfiteStrand::vote(&record), Some(Unclassified));
-        record.state = MappingState::Unmapped;
-        record.representative = None;
+        record.sources.clear();
         assert_eq!(BisulfiteStrand::vote(&record), None);
     }
 }

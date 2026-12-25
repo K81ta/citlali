@@ -701,7 +701,7 @@ mod tests {
         relation: &Relation,
         component: Component,
     ) -> Vec<Option<u64>> {
-        use crate::mapper::finalizer::{finalize_fragment, raw_atom};
+        use crate::mapper::finalizer::finalize_fragment;
         let found = Witnesses {
             ranked: vec![Ranked {
                 score: component.score,
@@ -714,7 +714,7 @@ mod tests {
             _memory: mapper.scratch_account(),
         };
         let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
-        let (captured, _) = finalize_fragment(
+        let captured = finalize_fragment(
             mapper.profiles.evidence,
             result,
             mapper.reference,
@@ -722,20 +722,24 @@ mod tests {
             &mut FinalizerScratch::new(),
         )
         .unwrap();
-        let representative = captured.into_record().representative.unwrap();
-        let mut finalized: Vec<_> = representative.segments[0]
-            .columns
-            .iter()
-            .filter_map(|&(atom, coordinate)| Some((atom?, coordinate)))
+        let record = captured.into_record();
+        let mut finalized: Vec<_> = (record.sources[0].columns().into_iter())
+            .filter(|(raw, _)| *raw != [None; 2])
             .collect();
         if component.span.orientation == Reverse {
             finalized.reverse();
         }
-        let atoms: Vec<_> = (component.first..component.end)
-            .map(|q| raw_atom(mapper.profiles.atom(relation, q)))
+        let raws: Vec<_> = (component.first..component.end)
+            .map(|q| {
+                let atom = mapper.profiles.atom(relation, q);
+                ReadRole::ALL.map(|role| {
+                    (atom.observations().find(|raw| raw.mate() == role))
+                        .map(|raw| raw.raw_offset() as u64)
+                })
+            })
             .collect();
         let (shown, coordinates): (Vec<_>, Vec<_>) = finalized.into_iter().unzip();
-        assert_eq!(shown, atoms);
+        assert_eq!(shown, raws);
         coordinates
     }
 

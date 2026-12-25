@@ -11,7 +11,6 @@ use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 
 use super::{DownstreamConsumers, PreparedRecord, Preparer};
 use crate::fragment_record::artifact::{ArtifactMetadata, ArtifactReader, StoredBlock};
-use crate::fragment_record::MoleculeGroupingPolicy;
 use crate::methylation::aggregation::EvidenceBuilder;
 use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget};
 
@@ -19,12 +18,11 @@ const STACK_BYTES: usize = 1024 * 1024;
 /// Read ahead for each thread besides the caller.
 const BLOCKS_PER_WORKER: usize = 2;
 /// Room for a block of 1 MiB, one decoded record and the rows of all its records.
-/// WGBS pairs need about 6 MiB.
+/// WGBS pairs need 7 to 10 MiB.
 const BLOCK_BYTES: usize = 16 * 1024 * 1024;
 
 struct Context<'a> {
     metadata: Arc<ArtifactMetadata>,
-    policy: MoleculeGroupingPolicy,
     preparer: Preparer<'a>,
     meth: Option<EvidenceBuilder<'a>>,
     /// Apart from the memory of the sorts, so that neither can starve the other.
@@ -58,10 +56,9 @@ impl<'a> Context<'a> {
         let mut meth = self.meth.as_ref().map(|meth| meth.fork(&self.memory));
         let mut decoded = block.decode(&self.memory)?;
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
-        while let Some((record, _scratch)) = decoded.next(&self.metadata, &self.memory)? {
-            record.state.tally(&mut states);
-            let key = record.molecule_key(self.policy);
-            let prepared = self.preparer.prepare(&record, key, meth.as_mut())?;
+        while let Some(record) = decoded.next(&self.metadata, &self.memory)? {
+            record.state().tally(&mut states);
+            let prepared = self.preparer.prepare(&record, meth.as_mut())?;
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
             credit
@@ -81,7 +78,6 @@ impl<'a> Context<'a> {
 pub(super) fn blocks(
     reader: &mut ArtifactReader,
     downstream: &mut DownstreamConsumers<'_>,
-    policy: MoleculeGroupingPolicy,
     memory: &MemoryBudget,
     threads: usize,
 ) -> Result<(), String> {
@@ -101,7 +97,6 @@ pub(super) fn blocks(
     let ahead = workers * BLOCKS_PER_WORKER;
     let context = &Context {
         metadata: reader.metadata().clone(),
-        policy,
         preparer: downstream.preparer(),
         meth: downstream
             .meth
@@ -159,8 +154,8 @@ pub(super) fn blocks(
                 }
                 Err(block) => {
                     reader.start_block(block)?;
-                    while let Some((record, key)) = reader.next_in_block(policy)? {
-                        downstream.push(&record, key)?;
+                    while let Some(record) = reader.next_in_block()? {
+                        downstream.push(&record)?;
                     }
                 }
             }

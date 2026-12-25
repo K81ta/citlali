@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::fragment::FragmentEvidenceView;
-use crate::fragment_record::ObservationAnnotation;
+use crate::fragment_record::{AlignedInterval, AlignedSource};
 use crate::input::FragmentView;
 use crate::mapper::discovery::{
     admit_candidate_discovery, discover_candidate_windows_admitted, CandidateWindows,
@@ -279,14 +279,9 @@ fn map_fragment<'a, 'i>(
     scratch.admit_for(&placement, memory, progress_reserve_bytes)?;
     let finalized = finalize_fragment(evidence, placement, context.reference, policy, scratch);
     scratch.retain_capacity_credit()?;
-    let (record, common_memory) = finalized?;
+    let record = finalized?;
     let mut record_memory_account = MemoryAccount::new(memory, progress_reserve_bytes);
     record_memory_account.absorb(record_memory);
-    if let Some(mut common_memory) = common_memory
-        && let Some(credit) = common_memory.split_off_bytes(common_memory.accounted_bytes)
-    {
-        record_memory_account.absorb(credit);
-    }
     Ok(MappedFragmentWork {
         record,
         record_memory: record_memory_account,
@@ -296,31 +291,22 @@ fn map_fragment<'a, 'i>(
 fn record_memory_upper_bound(
     evidence: FragmentEvidenceView<'_, '_>,
 ) -> Result<usize, RuntimeError> {
-    let mut raw_bytes = 0usize;
-    for read in evidence.raw().reads() {
-        raw_bytes = raw_bytes
-            .checked_add(read.sequence().len())
-            .and_then(|n| n.checked_add(read.quality().len()))
-            .ok_or(RuntimeError::CounterOverflow(
-                "owned raw observation byte estimate",
-            ))?;
-    }
-    raw_bytes
-        .checked_mul(48)
-        // The captured record has at most one terminal suffix per mate.
-        .and_then(|n| n.checked_add(2 * std::mem::size_of::<ObservationAnnotation>()))
+    let read_bytes = |sum: usize, read: crate::input::ReadView<'_>| {
+        sum.checked_add(read.sequence().len())?
+            .checked_add(read.quality().len())
+    };
+    // Two alignment columns at most for each observation: itself and one run
+    // of deleted bases next to it. Each can begin an interval, and vectors can
+    // hold twice their contents while they grow. A source has at least one
+    // observation and one shared range.
+    const PER_OBSERVATION: usize = 6 * size_of::<AlignedInterval>()
+        + size_of::<AlignedSource>()
+        + 4 * size_of::<std::ops::Range<u64>>();
+    (evidence.raw().reads())
+        .try_fold(0, read_bytes)
         .and_then(|n| {
-            // A source has at least one assigned atom. Even one source per
-            // observation needs only its confidence, one endpoint piece and
-            // bounded Vec growth for two raw roles.
-            evidence
-                .template_observation_count()
-                .checked_mul(
-                    std::mem::size_of::<crate::fragment_record::ComponentConfidence>()
-                        + std::mem::size_of::<crate::fragment_record::ComponentAssignmentPiece>()
-                        + 4 * std::mem::size_of::<crate::fragment_record::ComponentRawInterval>(),
-                )
-                .and_then(|components| n.checked_add(components))
+            let observations = evidence.template_observation_count();
+            n.checked_add(observations.checked_mul(PER_OBSERVATION)?)
         })
         .and_then(|n| n.checked_add(evidence.raw().r1().identity().len()))
         .and_then(|n| n.checked_add(64 * 1024))
@@ -503,21 +489,14 @@ mod tests {
         let record = mapped.record.as_record();
         assert_eq!(record.physical.fragment_length.is_none(), separate);
         if separate {
-            let placed = record.representative.as_ref().unwrap();
-            assert_eq!(
-                placed.relation,
-                crate::fragment_record::FragmentRelation::Separated
-            );
-            assert_eq!(placed.segments.first().unwrap().reference_range.start, 1500);
-            assert_eq!(
-                placed.segments.last().unwrap().reference_range.end,
-                1500 + locus.len() as u64
-            );
+            let ranges = || record.sources.iter().map(|source| source.reference_range());
+            assert_eq!(ranges().next().unwrap().start, 1500);
+            assert_eq!(ranges().next_back().unwrap().end, 1500 + locus.len() as u64);
         }
-        let [source] = record.component_confidence.as_slice() else {
+        let [source] = &mapped.record.evidence().sources[..] else {
             panic!("one source expected");
         };
-        let evidence = source.evidence.placement;
+        let evidence = source.evidence;
         let second = evidence.best_competitor_score.unwrap();
         (
             crate::mapper::mapq::margin_phred(evidence.best_score, second),
@@ -574,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_trimmed_overlap_below_the_mapping_floor_only_falls_back_without_adapter_support() {
-        use crate::fragment_record::{FragmentRelation, PhysicalResolution};
+        use crate::fragment_record::PhysicalResolution;
 
         const READ_LENGTH: usize = 80;
         let mut seed = 41;
@@ -651,31 +630,27 @@ mod tests {
                 .unwrap();
             let record = mapped.record.as_record();
             if found {
-                let placement = record.representative.as_ref().unwrap();
-                assert_eq!(placement.relation, FragmentRelation::Separated);
                 let mut retained = [0; 2];
-                for (atom, reference) in placement.segments.iter().flat_map(|s| &s.columns) {
-                    let (Some(atom), Some(reference)) = (atom, reference) else {
+                for (raw, reference) in record.sources.iter().flat_map(|s| s.columns()) {
+                    let Some(reference) = reference else {
                         continue;
                     };
-                    for raw in atom
-                        .observations()
-                        .filter(|raw| raw.raw_offset >= u64::from(trim))
-                    {
-                        let expected = match raw.role {
-                            crate::input::ReadRole::R1 => start as u64 + raw.raw_offset,
-                            crate::input::ReadRole::R2 => {
-                                (start + locus.len() - 1) as u64 - raw.raw_offset
-                            }
+                    for mate in [0, 1] {
+                        let Some(raw) = raw[mate].filter(|&raw| raw >= u64::from(trim)) else {
+                            continue;
                         };
-                        assert_eq!(*reference, expected, "{raw:?}");
-                        retained[raw.role.index()] += 1;
+                        let expected = match mate {
+                            0 => start as u64 + raw,
+                            _ => (start + locus.len() - 1) as u64 - raw,
+                        };
+                        assert_eq!(reference, expected, "mate {mate}, {raw}");
+                        retained[mate] += 1;
                     }
                 }
                 assert_eq!(retained, [READ_LENGTH - trim as usize; 2]);
                 assert_eq!(record.physical.fragment_length, None);
             } else {
-                assert!(record.representative.is_none());
+                assert!(record.sources.is_empty());
                 assert_eq!(record.physical.fragment_length, Some(repeat.len() as u64));
                 assert_eq!(
                     record.physical.resolution,

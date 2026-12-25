@@ -23,7 +23,7 @@ use noodles_csi::{
 };
 use noodles_sam::{self as sam, alignment::record::Flags};
 
-use crate::fragment_record::LibraryMetadata;
+use crate::fragment_record::{LibraryMetadata, SamPlatform};
 use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::{hex_lower, Sha256Writer};
@@ -31,7 +31,7 @@ use crate::runtime::digest::{hex_lower, Sha256Writer};
 use super::duplicate_states::DuplicateState;
 use super::encode::push_text;
 use super::sort_record::BamRecord;
-use super::{io_error, BamIndexKind, BamOutputError, SamPlatform};
+use super::{io_error, BamIndexKind, BamOutputError};
 
 const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const HTS_CODEC_BUFFER_RESERVATION_BYTES: usize = 128 * 1024 + HTS_WRITE_BUFFER_BYTES;
@@ -292,11 +292,10 @@ impl BamWriter {
         compression_level: u32,
         worker_count: usize,
         index_kind: BamIndexKind,
-        platform: Option<SamPlatform>,
     ) -> Result<Self, BamOutputError> {
         Self::create_with_header(
             path,
-            build_sam_header(reference, library, platform)?,
+            build_sam_header(reference, library)?,
             compression_level,
             worker_count,
             index_kind,
@@ -402,7 +401,6 @@ impl BamWriter {
 fn build_sam_header(
     reference: &CanonicalReference,
     library: &LibraryMetadata,
-    platform: Option<SamPlatform>,
 ) -> Result<sam::Header, BamOutputError> {
     let mut text = String::from("@HD\tVN:1.6\tSO:coordinate\n");
     use std::fmt::Write as _;
@@ -422,16 +420,13 @@ fn build_sam_header(
     for (tag, label) in [
         ("SM", library.sample_label.as_deref()),
         ("LB", library.library_label.as_deref()),
+        ("PL", library.platform.map(SamPlatform::as_str)),
     ] {
         if let Some(label) = label {
             write!(&mut text, "\t{tag}:{label}").map_err(|_| {
                 BamOutputError::Projection("SAM header formatting failed".to_owned())
             })?;
         }
-    }
-    if let Some(platform) = platform {
-        text.push_str("\tPL:");
-        text.push_str(platform.0);
     }
     text.push('\n');
     writeln!(

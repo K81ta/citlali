@@ -815,18 +815,18 @@ def score_stages(truths, trace, injected=False):
         # 4. Reporting.
         if report['mapped']:
             mapped += 1
-            evidence = report['mapq_evidence'] or {}
+            evidence = report['mapq_evidence']
             components = (mapping['placement'] or {}).get('components', ())
             reports['equal_best_distinct_identity'] += report['equal_best_distinct_identity']
             reports['periodic_competitor'] += any(c['periodic_competitor'] for c in components)
             reports['unresolved_competitor'] += any(c['unresolved_competitor'] for c in components)
-            reports['competitor_absent'] += bool(evidence) and evidence['best_competitor_score'] is None
+            reports['competitor_absent'] += evidence['best_competitor_score'] is None
             bins = [mapq_bin(source['mapq']) for source in report['segments']]
             mapqs.update(bins)
             if report['search_limited']:
                 limited_mapqs.update(bins)
             masks.update(mapping['masked_atoms'])
-            atoms += evidence.get('physical_atoms', 0)
+            atoms += evidence['physical_atoms']
         # 5. Quantification.
         acceptance.update(fragment['quantification']['acceptance'] or {})
         routes[fragment['quantification']['route'] or 'none'] += 1

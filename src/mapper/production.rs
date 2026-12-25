@@ -4,7 +4,6 @@ use super::policy::{scaled, ProductionMappingPolicy};
 use super::runtime::{
     RuntimeConfig, CHUNKS_PER_WORKER, CHUNK_BYTES, PARALLEL_MEMORY_FLOOR, THREAD_STACK_BYTES,
 };
-use crate::fragment_record::{RawAtom, RawReferenceInvariant};
 
 pub(crate) fn runtime_config(
     policy: ProductionMappingPolicy,
@@ -15,12 +14,12 @@ pub(crate) fn runtime_config(
     const MIB: usize = 1024 * 1024;
     const HEAP_PER_WORKER: usize = 6 * MIB;
     // Plan room for the full window of regular chunks in addition to each worker's
-    // active mapping storage. The FASTQ payload has a base and a quality byte;
-    // a typical placed base can also retain a column and a raw-reference row.
-    // This is headroom for selecting worker count, not an admission limit.
-    const RETAINED_CHUNK_BYTES: usize = CHUNK_BYTES
-        + CHUNK_BYTES / 2
-            * (size_of::<(Option<RawAtom>, Option<u64>)>() + size_of::<RawReferenceInvariant>());
+    // active mapping storage. The FASTQ payload has a base and a quality byte, and
+    // the prepared rows and the columns of the saved records coexist with it. The
+    // allowance for each base also covers short reads, whose rows are mostly fixed
+    // fields. This is headroom for selecting worker count, not an admission limit.
+    const PREPARED_BYTES_PER_BASE: usize = 120;
+    const RETAINED_CHUNK_BYTES: usize = CHUNK_BYTES + CHUNK_BYTES / 2 * PREPARED_BYTES_PER_BASE;
     // Once the scheduling window is full, more memory is useful for sorting.
     // Leave at least a quarter of working memory for output.
     let mapping_target = 64 * MIB + threads.max(1) * scaled(32, 24) * MIB;
