@@ -251,7 +251,9 @@ fn oriented_base(raw: u8, reverse: bool) -> u8 {
         (b'T', true) => b'A',
         (b'G', true) => b'C',
         (b'C', true) => b'G',
-        (base, false) => base,
+        (base @ (b'A' | b'C' | b'G' | b'T'), false) => base,
+        // Candidate comparison uses definite bases. Keep IUPAC likelihoods
+        // for refinement, which reads the original observations.
         _ => b'N',
     }
 }
@@ -591,6 +593,19 @@ mod tests {
     use super::*;
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
+
+    #[test]
+    fn search_orientations_treat_ambiguous_bases_as_unknown() {
+        for &base in b"NRYSWKMBDHVnryswkmbdhv" {
+            for reverse in [false, true] {
+                assert_eq!(oriented_base(base, reverse), b'N');
+            }
+        }
+        for (&raw, &reverse) in b"acgt".iter().zip(b"TGCA") {
+            assert_eq!(oriented_base(raw, false), raw.to_ascii_uppercase());
+            assert_eq!(oriented_base(raw, true), reverse);
+        }
+    }
 
     #[test]
     fn raw_disagreement_uses_one_quality_selected_physical_query() {
