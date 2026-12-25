@@ -7,7 +7,6 @@ use std::{
     str::FromStr,
 };
 
-use super::report::SweepPoint;
 use crate::fragment_record::{End3p, EndLengthArg, EndLengths, FragmentEndIntervals};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -112,14 +111,18 @@ pub(super) struct Edge {
     pub from: usize,
     pub to: usize,
     pub axis: Option<usize>,
-    pub along: &'static str,
     pub kind: &'static str,
+}
+pub(super) struct TrimPoint {
+    pub axis: usize,
+    pub trim: u32,
+    pub condition: usize,
 }
 pub(super) struct Plan {
     pub conditions: Vec<Condition>,
     pub names: Vec<Vec<String>>,
     pub groups: Vec<([u32; 4], Vec<usize>)>,
-    pub sweep: Vec<SweepPoint>,
+    pub sweep: Vec<TrimPoint>,
     pub edges: Vec<Edge>,
 }
 
@@ -128,7 +131,6 @@ impl Plan {
         base: Condition,
         ends: &[Axis],
         trim: Option<SweepRange>,
-        ignore: SweepRange,
         cases: Option<&Path>,
         paired: bool,
         memory: u64,
@@ -137,11 +139,12 @@ impl Plan {
             return Err("--ends repeats an end".into());
         }
         let points = trim
-            .map_or(1, SweepRange::len)
-            .saturating_mul(ignore.len())
+            .map_or(0, SweepRange::len)
             .saturating_mul(ends.len() as u64);
-        if points.saturating_mul(size_of::<SweepPoint>() as u64) > memory {
-            return Err("sweep table exceeds memory budget; narrow the ranges or ends".into());
+        if points.saturating_mul(size_of::<TrimPoint>() as u64) > memory {
+            return Err(
+                "trim sweep exceeds memory budget; narrow the range or select fewer ends".into(),
+            );
         }
         let mut ids = BTreeMap::new();
         let mut conditions = Vec::new();
@@ -155,26 +158,22 @@ impl Plan {
             })
         };
         let mut sweep = Vec::new();
-        for &axis in ends {
-            let axis = axis as usize;
-            let trim = trim.unwrap_or(SweepRange {
-                first: base.trim[axis],
-                last: base.trim[axis],
-                step: 1,
-            });
-            for t in trim.iter() {
-                for i in ignore.iter() {
+        if let Some(trim) = trim {
+            for &axis in ends {
+                let axis = axis as usize;
+                for t in trim.iter() {
                     let mut c = base;
                     c.trim[axis] = t;
-                    c.ignore[axis] = i;
-                    sweep.push(SweepPoint {
+                    sweep.push(TrimPoint {
                         axis,
                         trim: t,
-                        ignore: i,
                         condition: add(c),
                     });
                 }
             }
+        }
+        if sweep.is_empty() {
+            add(base);
         }
         let mut aliases = vec![];
         if let Some(path) = cases {
@@ -229,40 +228,32 @@ impl Plan {
                     from,
                     to: id,
                     axis: None,
-                    along: "case",
                     kind: "case",
                 });
             }
         }
-        let grid: BTreeMap<_, _> = sweep
+        let trim_ids: BTreeMap<_, _> = sweep
             .iter()
-            .map(|s| ((s.axis, s.trim, s.ignore), s.condition))
+            .map(|s| ((s.axis, s.trim), s.condition))
             .collect();
         for s in &sweep {
-            for (along, now) in [("trim", s.trim), ("ignore", s.ignore)] {
-                if now == 0 {
-                    continue;
-                }
-                for (kind, p) in [("from_zero", 0), ("adjacent", now - 1)] {
-                    let k = if along == "trim" {
-                        (s.axis, p, s.ignore)
-                    } else {
-                        (s.axis, s.trim, p)
-                    };
-                    if let Some(&from) = grid.get(&k) {
-                        edges.push(Edge {
-                            from,
-                            to: s.condition,
-                            axis: Some(s.axis),
-                            along,
-                            kind,
-                        });
-                    }
+            if s.trim == 0 {
+                continue;
+            }
+            for (kind, t) in [("from_zero", 0), ("adjacent", s.trim - 1)] {
+                if let Some(&from) = trim_ids.get(&(s.axis, t)) {
+                    edges.push(Edge {
+                        from,
+                        to: s.condition,
+                        axis: Some(s.axis),
+                        kind,
+                    });
                 }
             }
         }
-        // Group in first-use order rather than lexicographic setting order: adjacent
-        // sweep cells can release their comparison files while the next axis runs.
+        // Group in first-use order so adjacent trim settings can release their
+        // comparison files while the next axis runs. Named cases with the same
+        // trim reuse the same placement.
         let mut groups: Vec<([u32; 4], Vec<usize>)> = Vec::new();
         let mut by_trim = BTreeMap::new();
         for (id, c) in conditions.iter().enumerate() {
@@ -292,18 +283,18 @@ mod tests {
         let plan = Plan::new(
             Condition {
                 trim: [0; 4],
-                ignore: [0; 4],
+                ignore: [2, 3, 4, 5],
             },
             &[Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three],
             Some(r),
-            r,
             None,
             true,
             10_000_000,
         )
         .unwrap();
         assert_eq!(plan.groups.len(), 61);
-        assert_eq!(plan.conditions.len(), 1021);
-        assert_eq!(plan.sweep.len(), 1024);
+        assert_eq!(plan.conditions.len(), 61);
+        assert!(plan.conditions.iter().all(|c| c.ignore == [2, 3, 4, 5]));
+        assert_eq!(plan.sweep.len(), 64);
     }
 }

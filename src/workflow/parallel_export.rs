@@ -11,7 +11,7 @@ use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 
 use super::{DownstreamConsumers, PreparedRecord, Preparer};
 use crate::fragment_record::artifact::{ArtifactMetadata, ArtifactReader, StoredBlock};
-use crate::fragment_record::{MappingSummary, MoleculeGroupingPolicy};
+use crate::fragment_record::MoleculeGroupingPolicy;
 use crate::methylation::aggregation::EvidenceBuilder;
 use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget};
 
@@ -33,7 +33,7 @@ struct Context<'a> {
 
 struct PreparedBlock<'a> {
     records: Vec<PreparedRecord>,
-    tally: MappingSummary,
+    states: [u64; 2],
     meth: Option<EvidenceBuilder<'a>>,
     _credit: MemoryAccount,
 }
@@ -54,14 +54,12 @@ impl<'a> Context<'a> {
 
     fn prepare(&self, block: &StoredBlock) -> Result<PreparedBlock<'a>, String> {
         let mut credit = MemoryAccount::new(&self.memory, 0);
-        let mut tally = MappingSummary::default();
+        let mut states = [0; 2];
         let mut meth = self.meth.as_ref().map(|meth| meth.fork(&self.memory));
         let mut decoded = block.decode(&self.memory)?;
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some((record, _scratch)) = decoded.next(&self.metadata, &self.memory)? {
-            tally
-                .push_encoded_facts(&record, self.metadata.catalog.library().paired)
-                .map_err(|error| error.to_string())?;
+            record.state.tally(&mut states);
             let key = record.molecule_key(self.policy);
             let prepared = self.preparer.prepare(&record, key, meth.as_mut())?;
             rows_bytes += prepared.rows.heap_bytes();
@@ -72,7 +70,7 @@ impl<'a> Context<'a> {
         }
         Ok(PreparedBlock {
             records,
-            tally,
+            states,
             meth,
             _credit: credit,
         })
@@ -156,7 +154,7 @@ pub(super) fn blocks(
             waiting.pop_front();
             match prepared {
                 Ok(prepared) => {
-                    reader.tally_block(prepared.tally)?;
+                    reader.tally_block(prepared.states);
                     downstream.push_batch(prepared.records, prepared.meth)?;
                 }
                 Err(block) => {

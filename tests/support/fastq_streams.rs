@@ -360,8 +360,6 @@ fn calibration_uses_the_same_complete_interleaved_prefix() {
                 "r2-3p",
                 "--trim-range",
                 "0:1:1",
-                "--ignore-range",
-                "0:1:1",
                 "-m",
                 "512MiB",
                 "-t",
@@ -646,16 +644,7 @@ fn calibration_prefix_continues_into_the_next_lane_only_when_needed() {
         fs::write(dir.join(format!("all{mate}")), reads.concat()).unwrap();
     }
     for n in ["1", "2"] {
-        let args = [
-            "calibrate",
-            "meth",
-            "-d",
-            "directional",
-            "--pairs",
-            n,
-            "--ignore-range",
-            "0:0:1",
-        ];
+        let args = ["calibrate", "meth", "-d", "directional", "--pairs", n];
         let split = format!("split{n}");
         let joined = format!("joined{n}");
         for (inputs, output) in [
@@ -688,16 +677,7 @@ fn calibration_prefix_continues_into_the_next_lane_only_when_needed() {
             .status()
             .unwrap()
             .success());
-        let args = [
-            "calibrate",
-            "meth",
-            "-d",
-            "directional",
-            "--pairs",
-            "1",
-            "--ignore-range",
-            "0:0:1",
-        ];
+        let args = ["calibrate", "meth", "-d", "directional", "--pairs", "1"];
         let mut cmd = lane_command(
             dir,
             &args,

@@ -51,9 +51,9 @@ A complete decode validates the following properties.
 - Annotation ranges, representative alignments, segment assignments, and confidence evidence
 - Common correspondence and boundary facts used to derive molecule identity
 - Reference identity and contig dictionary
-- Trailer checksum, summary counts, stream digest, and EOF
+- Trailer checksum, fragment total and mapped/unmapped totals, stream digest, and EOF
 
-A consumer must reach the completed trailer for full artifact validation.
+A consumer must reach the completed trailer for full artifact validation. Other summary counts are kept as recorded by the producer for reporting, not recomputed for validation.
 
 Molecule grouping uses the 5′ reference edge of each mate's first nontechnical template observation. An edge must be common to all optimal paths; if that observation has no usable edge or is later masked, no other base replaces it. Contig and orientation come from the saved raw correspondence for the same observation.
 

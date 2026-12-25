@@ -6,25 +6,29 @@ Use `citlali calibrate meth` before mapping a large library when choosing how mu
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional -o results/sample-calibrate
 ```
 
-By default, the screen maps the **first 40,000 fragments** (pairs or single reads) once, using the supplied `--trim` and `--trim-3p` values (zero if omitted). It then tests ignore lengths from 0 to 15 bp, one end at a time, holding the other ends at their supplied settings. At all-zero settings this is one placement and 61 quantified conditions for paired reads. For single-end input, supply `-1` alone: only the two R1 ends are tested, giving 31 conditions. Use one length per option for single-end reads, including in a case file. For paired reads alternating in a single stream, use `--interleaved FILE` instead of `-1 R1 -2 R2`.
+By default, the screen maps the **first 40,000 fragments** (pairs or single reads) once at the supplied trim lengths. It shows terminal profiles and counts CpG methylation once at the supplied ignore lengths. Unspecified lengths are zero. For single-end input, supply `-1` alone and use one length per option, including in a case file. For paired reads alternating in a single stream, use `--interleaved FILE` instead of `-1 R1 -2 R2`.
 
 End lengths work as in [run](run.md#read-ends-and-fragment-intervals): 5′ lengths count from the first base of each read; 3′ lengths count back from its last base before any adapter. With `--end-3p fragment`, the 3′ lengths count from a known fragment end instead. This setting applies to the whole screen and is recorded in `calibrate-metadata.tsv` and `run_argv_json`.
 
 Use `--pairs N` to change the depth. All conditions in a report use the same fragments. When multiple FASTQs are supplied per mate, calibration reads the files in the given order, moving to the next lane only if the prefix is not yet complete. If the prefix is not representative, for example because the input is coordinate-sorted, sample across the library and keep mates paired.
 
-For fixed-end libraries such as RRBS or amplicons where fragments with matching endpoints should not be collapsed as PCR duplicates, pass `--no-dedup`. Fragments with identical genomic coordinates are then counted separately (while overlapping mates within a paired fragment still contribute at most one call per CpG). The grouping policy is recorded in `calibrate-metadata.tsv` (`molecule_grouping`), shown in `calibrate.html` and `calibrate-comparison.svg`, and forwarded as `--no-dedup` in the `run_argv_json` column of `calibrate.tsv`.
+For fixed-end libraries such as RRBS or amplicons where fragments with matching endpoints should not be collapsed as PCR duplicates, pass `--no-dedup`. Fragments with identical genomic coordinates are then counted separately (while overlapping mates within a paired fragment still contribute at most one call per CpG). The grouping policy is recorded in `calibrate-metadata.tsv` (`molecule_grouping`), shown in `calibrate.html`, and forwarded as `--no-dedup` in the `run_argv_json` column of `calibrate.tsv`.
 
 ## Test trim lengths when needed
 
 Trimming changes placement and requires mapping again. The end profiles only count comparable bases, so a flat profile does not rule out losing bases to clipping or poor placement. To test 0, 5 and 10 bp of R2 5′ trim on a smaller prefix, with ignore set to zero:
 
 ```bash
-citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --ignore-range 0:0:1 --pairs 4000 -o results/sample-trim
+citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --pairs 4000 -o results/sample-trim
 ```
 
-With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. Compare trim settings within one report, not by comparing total counts between different prefixes.
+`--trim-range START:END:STEP` measures only lengths reached by the step. The tested end varies; other trim lengths and all ignore lengths stay at their supplied values. `--ends` applies only with `--trim-range` and selects which ends to vary, one at a time. It does not limit the terminal profiles. Compare trim settings within one report, not between different prefixes.
 
-Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
+## Compare specific settings together
+
+The profiles help identify candidate lengths. They do not show exactly which molecule-level calls will change, because the other mate can still support a call. Use a tab-separated case file (`--cases FILE`) to measure named ignore settings or combined trim and ignore settings on the same prefix. Cases with the same trim share a placement. If you already have a saved mapping for the library, `citlali export --ignore` or `--ignore-3p` can re-count without remapping.
+
+Its header and an example joint condition are:
 
 ```text
 name	trim	ignore	trim-3p	ignore-3p
@@ -41,6 +45,6 @@ Open `calibrate.html` in the output directory (for the first command, `results/s
 
 **How much depth is enough?** Compare neighboring positions to the interior of the same mate, end and context. At 50% methylation, 25 independent observations give a sampling standard error of about 10 percentage points, 100 give 5, and 400 give 2.5. These are noise estimates, not cutoffs. Use that position's denominator; more CHH observations do not improve a sparse CpG profile. PCR copies and repeated sites can reduce the effective count.
 
-The two standalone vector figures, `calibrate-diagnostic.svg` and `calibrate-comparison.svg`, can be used in supplementary material. `calibrate.tsv` lists exact settings, native argument vectors (replace the input/output path placeholders, including one FASTQ path per lane), and measured counts. The companion TSVs identify the FASTQ prefix and reference, profile numerators and denominators, physical-length and boundary-support distributions, sweep membership, and changes from zero and between measured adjacent 1 bp settings. The zero of an end-specific curve fixes the other ends at their supplied values. Unmatched molecule groups and partial evidence are reported separately from call changes within a matched molecule and locus. No per-condition BAM or saved fragment file is published.
+`calibrate-diagnostic.svg` shows the terminal profiles. When a trim series has more than one length, `calibrate-comparison.svg` shows placement changes against zero where measured, mapped fragment lengths, CpG counts, and methylated fraction at fixed ignore settings. `calibrate.tsv` lists exact settings, native argument vectors (replace the input/output path placeholders, including one FASTQ path per lane), and measured counts. The companion TSVs identify the FASTQ prefix and reference, profile numerators and denominators, and physical-length and boundary-support distributions. `calibrate-sweep.tsv` lists measured trim-series settings when a range is requested. When comparisons were made, `calibrate-changes.tsv` lists changes from the supplied baseline for named cases and from zero or adjacent measured 1 bp settings for trim series. Unmatched molecule groups and partial evidence are reported separately from call changes within a matched molecule and locus. No per-condition BAM or saved fragment file is published.
 
 To confirm that two screens used the same reads, compare `prefix_id` in `calibrate-metadata.tsv`. It covers the decoded reads that were used, in order, and not file paths or compression.

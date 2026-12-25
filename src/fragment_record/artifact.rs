@@ -719,7 +719,7 @@ pub struct ArtifactReader {
     /// The first ordinal of the next block, or none after the last block.
     next_ordinal: Option<u64>,
     block: Option<BlockRecords>,
-    tally: MappingSummary,
+    states: [u64; 2],
     summary: Option<ArtifactSummary>,
     memory: MemoryBudget,
     _account: MemoryAccount,
@@ -828,7 +828,7 @@ impl ArtifactReader {
             hash,
             next_ordinal: Some(0),
             block: None,
-            tally: MappingSummary::default(),
+            states: [0; 2],
             summary: None,
             memory: memory.clone(),
             _account: account,
@@ -845,7 +845,7 @@ impl ArtifactReader {
     }
     pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
         Ok(self
-            .next_record_with_molecule_key(self.metadata.catalog.library().molecule_grouping)?
+            .next_record_with_molecule_key(MoleculeGroupingPolicy::None)?
             .map(|(record, _)| record))
     }
 
@@ -888,8 +888,7 @@ impl ArtifactReader {
             self.block = None;
             return Ok(None);
         };
-        self.tally
-            .push_encoded_facts(&record, self.metadata.catalog.library().paired)?;
+        record.state.tally(&mut self.states);
         // Derive the output key while the per-record scratch credit is still held.
         let key = record.molecule_key(policy);
         Ok(Some((record, key)))
@@ -914,8 +913,10 @@ impl ArtifactReader {
             return Err(err("artifact trailer checksum mismatch"));
         }
         let summary: ArtifactSummary = postcard::from_bytes(&bytes).map_err(err)?;
+        // Keep the writer's report; only these record totals are part of validation.
         if summary.artifact_integrity != digest(&self.hash)
-            || !summary.mapping.same_encoded_facts(&self.tally)
+            || summary.mapping.fragments != self.states.iter().sum::<u64>()
+            || summary.mapping.states != self.states
         {
             return Err(err("artifact summary mismatch"));
         }
@@ -927,9 +928,11 @@ impl ArtifactReader {
         Ok(())
     }
 
-    /// Adds a block that was prepared elsewhere, in input order.
-    pub(crate) fn tally_block(&mut self, block: MappingSummary) -> Result<()> {
-        Ok(self.tally.append(block)?)
+    /// Adds states from a block that was prepared elsewhere, in input order.
+    pub(crate) fn tally_block(&mut self, states: [u64; 2]) {
+        for (total, count) in self.states.iter_mut().zip(states) {
+            *total += count;
+        }
     }
 
     /// Reads and checks the next block, up to the trailer.
@@ -1331,25 +1334,43 @@ mod tests {
     }
 
     #[test]
-    fn reader_checks_saved_counts_against_decoded_records() {
+    fn reader_checks_structural_totals_without_recomputing_producer_statistics() {
         let temp = tempfile::tempdir().unwrap();
         let reference = fixture_reference(temp.path());
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let metadata =
             ArtifactMetadata::new(&fixture_catalog(&reference), &reference, &memory).unwrap();
-        let path = temp.path().join("counts.citlali-fragments");
-        let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
-        writer.push(&fixture_record(0)).unwrap();
-        // Keep the record, block, and trailer well-formed; only the saved count is wrong.
-        writer.tally.counts.reads_by_role.r1 += 1;
-        writer.complete().unwrap();
 
-        let mut reader = ArtifactReader::open(&path, &reference, &memory).unwrap();
-        assert!(reader.next_record().unwrap().is_some());
-        assert_eq!(
-            reader.next_record().unwrap_err().to_string(),
-            "artifact summary mismatch"
-        );
+        // The writer emits a valid frame, stream digest and trailer checksum in
+        // each case. Only the saved summary fields differ.
+        for (name, accepted) in [("producer", true), ("fragments", false), ("states", false)] {
+            let path = temp.path().join(format!("{name}.citlali-fragments"));
+            let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
+            writer.push(&fixture_record(0)).unwrap();
+            match name {
+                "producer" => {
+                    writer.tally.counts.molecule_keys = crate::fragment_record::MoleculeKeyCounts {
+                        endpoint_unresolved: 1,
+                        ..Default::default()
+                    };
+                    writer.tally.counts.reads_by_role.r1 += 1;
+                }
+                "fragments" => writer.tally.fragments += 1,
+                "states" => writer.tally.states.swap(0, 1),
+                _ => unreachable!(),
+            }
+            let saved = writer.complete().unwrap();
+
+            let mut reader = ArtifactReader::open(&path, &reference, &memory).unwrap();
+            assert!(reader.next_record().unwrap().is_some());
+            let end = reader.next_record();
+            if accepted {
+                assert!(end.unwrap().is_none());
+                assert_eq!(reader.into_summary(), Some(saved));
+            } else {
+                assert_eq!(end.unwrap_err().to_string(), "artifact summary mismatch");
+            }
+        }
     }
 
     #[test]
