@@ -88,7 +88,7 @@ impl FragmentRecord {
         if self.state == MappingState::Unmapped {
             return Unavailable(Reason::NoPlacement);
         }
-        if self.every_source_tied() {
+        if self.is_unplaced_by_ties() {
             return Unavailable(Reason::EqualBest);
         }
         if policy == MoleculeGroupingPolicy::None {
@@ -111,10 +111,20 @@ impl FragmentRecord {
                 || evidence.best_competitor_score == Some(evidence.best_score))
     }
 
-    /// One source without a tie is enough to identify a molecule.
-    fn every_source_tied(&self) -> bool {
+    /// Whether nothing in the fragment has the same place in all of its best
+    /// placements. One source without a tie is enough to identify a molecule,
+    /// and so is a part that they share.
+    fn is_unplaced_by_ties(&self) -> bool {
         self.equal_best_distinct_identity
-            && (0..self.component_confidence.len()).all(|source| self.source_tied(source))
+            && self
+                .component_confidence
+                .iter()
+                .enumerate()
+                .all(|(source, component)| {
+                    let pieces = &component.assignment.pieces;
+                    self.source_tied(source)
+                        && pieces.iter().all(|p| p.shared_reference_range.is_none())
+                })
     }
 
     /// The unclipped 5′ end of a mate in the representative alignment, or
@@ -882,8 +892,8 @@ mod tests {
     }
 
     #[test]
-    fn cached_confidence_keeps_source_membership_and_the_shared_range_exception() {
-        use super::super::CorrespondenceAcceptance::{Mapq, SharedRange, TiedSingleSource};
+    fn close_competitors_admit_only_the_shared_bases_of_each_source() {
+        use super::super::CorrespondenceAcceptance::{Shared, Unrivaled};
 
         let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
         let segments = &mut record.representative.as_mut().unwrap().segments;
@@ -908,14 +918,23 @@ mod tests {
         };
         record.component_confidence.push(right);
 
-        for (tied, expected) in [
-            (false, [Some(SharedRange), None, Some(Mapq), Some(Mapq)]),
-            (
-                true,
-                [None, None, Some(TiedSingleSource), Some(TiedSingleSource)],
-            ),
+        // The right source keeps its MAPQ in all cases.
+        let right_shares = |record: &mut FragmentRecord, shared| {
+            let pieces = &mut record.component_confidence[1].assignment.pieces;
+            pieces[0].shared_reference_range = shared;
+        };
+        let (kept, unrivaled) = (Some(Shared), Some(Unrivaled));
+        for (competitor, tied, shared, expected) in [
+            (None, false, None, [unrivaled; 4]),
+            (Some(0), false, None, [kept, None, None, None]),
+            (Some(0), false, Some(21..22), [kept, None, None, kept]),
+            (Some(1 << 32), true, None, [kept, None, None, None]),
+            (Some(1 << 32), true, Some(20..22), [kept, None, kept, kept]),
         ] {
+            right_shares(&mut record, shared);
+            record.mapq_evidence = Some(MapqEvidence::new(1 << 32, competitor));
             record.equal_best_distinct_identity = tied;
+            assert!(record.source_mapq(1) >= 20);
             let confidence = record.correspondence_confidence();
             let raw = &record.all_best.as_ref().unwrap().raw_reference;
             assert_eq!(
@@ -928,6 +947,50 @@ mod tests {
                 ..raw[2].clone()
             };
             assert_eq!(confidence.acceptance(&wrong_mate), None);
+        }
+
+        // Every base of a source is refused if the source itself is in doubt.
+        record.search_limited = true;
+        for piece in &mut record.component_confidence[1].assignment.pieces {
+            piece.raw_intervals[0].interval.end = 1;
+        }
+        let refused = |record: &FragmentRecord| {
+            let raw = &record.all_best.as_ref().unwrap().raw_reference;
+            (record.correspondence_confidence().acceptance(&raw[2])).is_none()
+        };
+        assert!(refused(&record), "a short source of a tie, limited search");
+        record.search_limited = false;
+        assert!(!refused(&record));
+        record.component_confidence[1]
+            .evidence
+            .placement
+            .unresolved_competitor = true;
+        assert!(refused(&record));
+        let placement = &mut record.component_confidence[1].evidence.placement;
+        placement.unresolved_competitor = false;
+        placement.aligned_atoms = 19;
+        assert!(refused(&record));
+    }
+
+    #[test]
+    fn a_shared_part_of_a_tied_source_completes_the_key() {
+        for paired in [false, true] {
+            let mut record = record(
+                ChemistryComparison::C2T,
+                GenomicOrientation::Forward,
+                paired,
+            );
+            let expected = key(&record);
+            record.equal_best_distinct_identity = true;
+            let source = &mut record.component_confidence[0];
+            source.evidence.placement.equal_best_candidates = 2;
+            assert_eq!(
+                record.molecule_key(MoleculeGroupingPolicy::Coordinate),
+                MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
+            );
+            let pieces = &mut record.component_confidence[0].assignment.pieces;
+            pieces[0].shared_reference_range = Some(10..12);
+            assert_eq!(key(&record), expected);
         }
     }
 

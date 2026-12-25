@@ -1464,3 +1464,71 @@ fn a_clipped_tail_that_matches_elsewhere_does_not_lower_the_mapq_of_the_main_bod
         .unwrap();
     assert_eq!(coverage.lines().count(), body.matches("CG").count());
 }
+
+#[test]
+fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("ref.fa");
+    let reference = dir.path().join("reference");
+    let genome = include_str!("fixtures/shifted-junction.fa");
+    fs::write(&fasta, genome).unwrap();
+    prepare(&fasta, &reference);
+    let contigs: Vec<_> = genome
+        .lines()
+        .filter(|line| !line.starts_with('>'))
+        .collect();
+    // The weak piece ends with the three bases that also precede the unique
+    // one. They hold a CpG in both places.
+    assert_eq!(&contigs[0][125..128], &contigs[1][100..103]);
+    assert_eq!(&contigs[1][101..103], "CG");
+    let fragment = [&contigs[0][100..128], &contigs[1][103..323]].concat();
+    let mut read: Vec<_> = (fragment.bytes().enumerate())
+        .map(|(i, base)| match base {
+            b'C' if fragment.as_bytes().get(i + 1) != Some(&b'G') => b'T',
+            _ => base,
+        })
+        .collect();
+    // Errors bring the weak piece close to the placement without it.
+    for i in [5, 11, 17] {
+        read[i] = if read[i] == b'A' { b'T' } else { b'A' };
+    }
+    let path = dir.path().join("r1.fq");
+    let read = String::from_utf8(read).unwrap();
+    let quality = "I".repeat(read.len());
+    fs::write(&path, format!("@read\n{read}\n+\n{quality}\n")).unwrap();
+    let out = dir.path().join("out");
+    let result = Command::new(binary())
+        .args(["run", "meth", "--direction", "directional", "-r"])
+        .arg(&reference)
+        .arg("-1")
+        .arg(&path)
+        .arg("-o")
+        .arg(&out)
+        .args(["-t", "1", "-m", "256MiB"])
+        .output()
+        .unwrap();
+    cli::assert_success(&result);
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(out.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let mapqs: Vec<_> = (bam.records().map(Result::unwrap))
+        .map(|record| {
+            let contig = record.reference_sequence_id().unwrap().unwrap();
+            (contig, record.mapping_quality().unwrap().get() >= 20)
+        })
+        .collect();
+    assert_eq!(mapqs, [(0, false), (1, true)]);
+    let mut coverage = String::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+        .read_to_string(&mut coverage)
+        .unwrap();
+    let expected: String = (contigs[1].match_indices("CG"))
+        .map(|(i, _)| i + 1)
+        .filter(|position| (104..=323).contains(position))
+        .map(|p| format!("unique\t{p}\t{p}\t100.000000\t1\t0\n"))
+        .collect();
+    assert_eq!(coverage, expected);
+}

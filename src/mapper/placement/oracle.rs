@@ -349,6 +349,9 @@ fn groups(placement: &Ranked, relation: &Relation) -> Vec<std::ops::Range<usize>
     groups
 }
 
+/// Whether another placement puts half of the bases of each mate of a source
+/// at the same coordinates, found base by base. Coordinates are known without
+/// gaps only. The same bases between the same ends always count.
 fn preserves_source(
     mapper: &Mapper<'_>,
     selected: &Ranked,
@@ -357,22 +360,47 @@ fn preserves_source(
     alternative: &Ranked,
     alternative_relation: &Relation,
 ) -> bool {
-    groups(alternative, alternative_relation)
-        .into_iter()
-        .any(|other| {
-            group.len() == other.len()
-                && selected.components[group.clone()]
-                    .iter()
-                    .zip(&alternative.components[other])
-                    .all(|(selected, alternative)| {
-                        selected.span == alternative.span
-                            && selected.comparison == alternative.comparison
-                            && (selected.first..selected.end)
-                                .map(|q| mapper.profiles.atom(selected_relation, q))
-                                .eq((alternative.first..alternative.end)
-                                    .map(|q| mapper.profiles.atom(alternative_relation, q)))
-                    })
-        })
+    let atoms = |piece: &Component, relation: &Relation| -> Vec<_> {
+        (piece.first..piece.end)
+            .map(|q| mapper.profiles.atom(relation, q))
+            .collect()
+    };
+    let places = |piece: &Component, relation: &Relation| {
+        let mut places = BTreeMap::new();
+        if mapper.ungapped(relation, piece) {
+            for (i, atom) in atoms(piece, relation).into_iter().enumerate() {
+                let coordinate = match piece.span.orientation {
+                    GenomicOrientation::Forward => piece.span.start + i as u64,
+                    GenomicOrientation::Reverse => piece.span.end - 1 - i as u64,
+                };
+                for raw in atom.observations() {
+                    let strand = (piece.span.contig, piece.span.orientation);
+                    places.insert(raw, (strand, piece.comparison, coordinate));
+                }
+            }
+        }
+        places
+    };
+    let mut kept = [0; 2];
+    let mut total = [0; 2];
+    for piece in &selected.components[group] {
+        let all = atoms(piece, selected_relation);
+        let here = places(piece, selected_relation);
+        let same = alternative.components.iter().any(|other| {
+            (piece.span, piece.comparison) == (other.span, other.comparison)
+                && all == atoms(other, alternative_relation)
+        });
+        let there: BTreeMap<_, _> = (alternative.components.iter())
+            .flat_map(|other| places(other, alternative_relation))
+            .collect();
+        for raw in all.iter().flat_map(|atom| atom.observations()) {
+            let mate = raw.mate().index();
+            total[mate] += 1;
+            let place = here.get(&raw);
+            kept[mate] += usize::from(same || place.is_some() && place == there.get(&raw));
+        }
+    }
+    (0..2).all(|mate| 2 * kept[mate] >= total[mate])
 }
 
 fn assert_confidence(

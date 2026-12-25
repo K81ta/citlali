@@ -1431,6 +1431,8 @@ fn repeat_start(name: &str, unique: u64) -> FragmentRecord {
             start: raw.start as u64 + 2,
             end: raw.end as u64 + 2,
         };
+        // No placement moves the unique source.
+        piece.shared_reference_range = (start != 0).then_some(start..start + 4);
         record.component_confidence.push(component);
     }
     record
@@ -1615,6 +1617,8 @@ fn a_tied_mate_does_not_prevent_grouping_or_calls_at_the_fixed_mate() {
         record.mapq_evidence = Some(mapq_evidence(0));
         // R1 covers the first three CpGs and R2 the last three, as two sources.
         unlink_mates(&mut record);
+        let fixed = &mut record.component_confidence[0].assignment.pieces[0];
+        fixed.shared_reference_range = Some(fixed.reference_range.clone());
         record.component_confidence[1].evidence.placement = mapq_evidence(0);
         record
     };
@@ -1639,13 +1643,58 @@ fn a_tied_mate_does_not_prevent_grouping_or_calls_at_the_fixed_mate() {
     }
     let mut all_tied = records;
     for record in &mut all_tied {
-        record.component_confidence[0].evidence.placement = mapq_evidence(0);
+        let fixed = &mut record.component_confidence[0];
+        fixed.evidence.placement = mapq_evidence(0);
+        fixed.assignment.pieces[0].shared_reference_range = None;
     }
     let (coverage, membership, summary) =
         export_fixture(&all_tied, MoleculeGroupingPolicy::Coordinate, false);
     assert!(coverage.is_empty());
     assert_eq!(unavailable_keys(&summary), 2);
     assert!(membership.values().all(|&dup| !dup));
+}
+
+#[test]
+fn a_tied_source_gives_the_bases_that_all_placements_share() {
+    // The first site is shared by all placements and the other five are not.
+    let tied = |ordinal| {
+        let mut record = coordinate_record(ordinal);
+        record.equal_best_distinct_identity = true;
+        record.mapq_evidence = Some(mapq_evidence(0));
+        let component = &mut record.component_confidence[0];
+        component.evidence.placement = MapqEvidence {
+            best_competitor_score: Some(0),
+            best_score: 0,
+            ..mapq_evidence(20)
+        };
+        let piece = &mut component.assignment.pieces[0];
+        let start = piece.reference_range.start;
+        piece.shared_reference_range = Some(start..start + 2);
+        record
+    };
+    let single = |mut record: FragmentRecord| {
+        record.r2 = None;
+        record
+    };
+    for paired in [false, true] {
+        let records = [2, 3].map(|ordinal| {
+            let record = tied(ordinal);
+            if paired {
+                record
+            } else {
+                single(record)
+            }
+        });
+        for (policy, depth, duplicates) in [
+            (MoleculeGroupingPolicy::Coordinate, 1, 1),
+            (MoleculeGroupingPolicy::None, 2, 0),
+        ] {
+            let (coverage, membership, summary) = export_fixture(&records, policy, false);
+            assert_eq!(coverage, format!("chr1\t1\t1\t100.000000\t{depth}\t0\n"));
+            assert_eq!(unavailable_keys(&summary), 0);
+            assert_eq!(membership.values().filter(|&&dup| dup).count(), duplicates);
+        }
+    }
 }
 
 /// Splits an overlapping pair into an R1 source and an R2 source.

@@ -408,8 +408,10 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
             let evidence = result.mapq_evidence.unwrap();
             assert!(evidence.best_competitor_score.is_some());
             assert_eq!(mapq(result, evidence), 60);
-            let source = result.component_confidence[0].evidence.placement;
-            assert!(source.best_competitor_score.is_some());
+            assert_eq!(
+                mapq(result, result.component_confidence[0].evidence.placement),
+                60
+            );
         }
         // Only the pruned search has no solved competitor.
         assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
@@ -457,7 +459,7 @@ fn dropped_domains_do_not_displace_a_solved_competitor() {
         assert!(solved > 1);
         let best = found.ranked[0].score;
         found.unsolved.endings = vec![best - 1; 2 * SearchPolicy::witnesses()];
-        found.rank(&mapper(&memory, false));
+        found.merge(&mapper(&memory, false), Solution::default(), 0);
         assert_eq!(found.ranked.len(), solved);
         // They still count when another relation could be searched.
         assert_eq!(found.least(), Some(best - 1));
@@ -818,7 +820,7 @@ fn copies_of_one_source_do_not_hide_the_competitor_of_another() {
     let margins = |copies: usize| {
         let margins = std::cell::Cell::new([None; 2]);
         with_repeats([1, copies], mismatched, |_, ranked, overflow, result| {
-            assert_eq!(overflow.coarse_overflow, copies > limit);
+            assert_eq!(overflow.coarse_overflow(), copies > limit);
             if copies > limit {
                 // The one that changes the first source follows the full list.
                 assert_eq!(ranked.len(), limit + 1);
@@ -853,7 +855,7 @@ fn a_tie_with_competitors_left_out_accepts_only_the_unique_source() {
 fn a_tied_competitor_beyond_the_full_list_still_counts() {
     let limit = SearchPolicy::witnesses();
     with_repeats([2, 40], same, |mapper, ranked, overflow, result| {
-        assert!(overflow.coarse_overflow);
+        assert!(overflow.coarse_overflow());
         // All others in the list have the same copy of the first source.
         let first = ranked[0].components[0].span;
         assert!(ranked[..limit]
@@ -867,19 +869,23 @@ fn a_tied_competitor_beyond_the_full_list_still_counts() {
 }
 
 #[test]
-fn only_close_competitors_left_out_refuse_a_shared_range() {
-    // More copies than places overflow the list before it is refined.
-    for (copies, change, shared) in [
-        (10, unknown as Change, true),
-        (40, unknown, false),
-        (40, one_unknown, true),
-    ] {
+fn close_competitors_left_out_do_not_refuse_a_source_that_none_changes() {
+    // More copies than places overflow the list before it is refined. The
+    // best placement that changes the first source is known all the same.
+    for (copies, change) in [(10, unknown as Change), (40, unknown), (40, one_unknown)] {
         with_repeats([1, copies], change, |_, ranked, overflow, result| {
-            assert_eq!(overflow.coarse_overflow, copies == 40);
+            assert_eq!(overflow.coarse_overflow(), copies == 40);
             let behind = |score| margin_phred(ranked[0].score, score);
             assert!((1..20).contains(&behind(ranked[1].score)));
-            let pieces = &result.component_confidence[0].assignment.pieces;
-            assert_eq!(pieces[0].shared_reference_range.is_some(), shared);
+            let [first, second] = [0, 1].map(|i| {
+                let piece = &result.component_confidence[i].assignment.pieces[0];
+                (
+                    piece.shared_reference_range.clone(),
+                    piece.reference_range.clone(),
+                )
+            });
+            assert_eq!(first.0, Some(first.1));
+            assert_eq!(second.0, None);
         });
     }
 }
@@ -888,7 +894,7 @@ fn only_close_competitors_left_out_refuse_a_shared_range() {
 fn refined_competitors_left_out_have_a_known_score() {
     // Neither source has enough copies to fill the list by itself.
     with_repeats([2, 25], unknown, |_, ranked, overflow, _| {
-        let score = overflow.omitted_score.unwrap();
+        let score = overflow.checked_score.unwrap();
         assert!(score <= ranked[SearchPolicy::witnesses() - 1].score);
         assert!(margin_phred(ranked[0].score, score) < 20);
     });
@@ -903,17 +909,24 @@ fn close_competitors_that_were_kept_do_not_stand_for_distant_ones_left_out() {
         assert!((1..20).contains(&behind(ranked[limit - 1].score)));
         let relation = mapper.profiles.relation(best.relation);
         let groups = mapper.source_groups(&best.components, &relation);
+        // A close one lacks a base of the first source.
+        let mut ranked = ranked.to_vec();
+        let piece = &mut ranked[1].components[0];
+        assert_eq!(piece.span.orientation, GenomicOrientation::Forward);
+        piece.first += 1;
+        piece.span.start += 1;
         // One or two substitutions behind, which is enough for each search.
         for (nats, limited) in [(5_i64, false), (10, true)] {
-            for coarse_overflow in [false, true] {
+            for coarse_all in [false, true] {
                 let overflow = Overflow {
-                    coarse_overflow,
-                    omitted_score: Some(best.score - (nats << 32)),
+                    coarse_all,
+                    checked_score: Some(best.score - (nats << 32)),
+                    ..Overflow::default()
                 };
                 let confidence =
-                    mapper.component_confidence(ranked, overflow, &relation, &groups, limited);
+                    mapper.component_confidence(&ranked, overflow, &relation, &groups, limited);
                 let range = &confidence[0].assignment.pieces[0].shared_reference_range;
-                assert_eq!(range.is_some(), !coarse_overflow, "limited: {limited}");
+                assert_eq!(range.is_some(), !coarse_all, "limited: {limited}");
             }
         }
     });
@@ -946,4 +959,603 @@ fn a_copy_with_tpg_beyond_the_full_list_still_withholds_methylated_cpgs() {
         assert_eq!(source_mapq(&result), [21, 0]);
         assert_eq!(result.state_dependent, [true, false]);
     });
+}
+
+/// Check a mapper for one read, or two mates, at the start of a contig that
+/// has no repeats. Placements are then made by hand.
+fn with_mapper(reads: Vec<Vec<u8>>, check: impl Fn(&Mapper<'_>)) {
+    let reference = [reads.concat(), Random(29).bases(600)].concat();
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads,
+    };
+    each_case(&reference, vec![case], |_, mapper| {
+        check(&mapper(&MemoryBudget::new(256 << 20).unwrap(), false));
+    });
+}
+
+/// A component without mismatches, or with gaps if its span is longer.
+fn component(
+    mapper: &Mapper<'_>,
+    relation: &Relation,
+    atoms: std::ops::Range<usize>,
+    (contig, start, end): (u64, u64, u64),
+    orientation: GenomicOrientation,
+) -> Component {
+    let score = atoms
+        .clone()
+        .map(|q| mapper.profiles.upper(relation, q))
+        .sum();
+    let mut c = Component {
+        first: atoms.start,
+        end: atoms.end,
+        span: CanonicalSpan {
+            contig,
+            start,
+            end,
+            orientation,
+        },
+        comparison: ComparisonPolicy::Dna,
+        score,
+    };
+    if c.end - c.first != (end - start) as usize {
+        c.score -= mapper.policy.gap_open_cost as i64;
+    }
+    c
+}
+
+fn behind(best: &Ranked, nats: i64, components: Vec<Component>) -> Ranked {
+    Ranked {
+        score: best.score - (nats << 32),
+        relation: best.relation,
+        components,
+    }
+}
+
+/// The MAPQ of each source of the first placement if all of its bases were
+/// aligned, and the shared interval of its first piece.
+fn confidence(
+    mapper: &Mapper<'_>,
+    ranked: &[Ranked],
+    overflow: Overflow,
+) -> Vec<(u8, Option<std::ops::Range<u64>>)> {
+    let relation = mapper.profiles.relation(ranked[0].relation);
+    let groups = mapper.source_groups(&ranked[0].components, &relation);
+    (mapper.component_confidence(ranked, overflow, &relation, &groups, false))
+        .into_iter()
+        .map(|source| {
+            let mut evidence = source.evidence.placement;
+            evidence.aligned_atoms = evidence.physical_atoms;
+            evidence.seed_supported_atoms = evidence.physical_atoms;
+            let shared = source.assignment.pieces[0].shared_reference_range.clone();
+            (
+                evidence.mapq(false, evidence.equal_best_candidates > 1),
+                shared,
+            )
+        })
+        .collect()
+}
+
+use GenomicOrientation::{Forward, Reverse};
+
+/// A weak piece of 28 bases and a unique one of 220. The placement without the
+/// weak piece extends the other one by the three bases that fit both.
+fn shifted_junction(mapper: &Mapper<'_>, orientation: GenomicOrientation) -> [Ranked; 2] {
+    let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+    let right = |first: usize| {
+        let more = 28 - first as u64;
+        let span = match orientation {
+            Forward => (0, 5000 - more, 5220),
+            Reverse => (0, 5000, 5220 + more),
+        };
+        component(mapper, &relation, first..248, span, orientation)
+    };
+    let left = component(mapper, &relation, 0..28, (1, 700, 728), Forward);
+    let best = Ranked {
+        score: 100 << 32,
+        relation: RelationKey::SingleEnd,
+        components: vec![left, right(28)],
+    };
+    let extended = behind(&best, 2, vec![right(25)]);
+    [best, extended]
+}
+
+#[test]
+fn a_shifted_junction_keeps_the_mapq_but_not_the_ambiguous_bases() {
+    with_mapper(vec![Random(31).bases(248)], |mapper| {
+        for orientation in [Forward, Reverse] {
+            let [split, extended] = shifted_junction(mapper, orientation);
+            let [weak, unique] = &confidence(
+                mapper,
+                &[split.clone(), extended.clone()],
+                Overflow::default(),
+            )[..] else {
+                panic!("two sources");
+            };
+            assert_eq!(*weak, (8, None));
+            assert_eq!(*unique, (60, Some(5000..5220)));
+
+            // If the extended piece wins, its three first bases are unsafe.
+            let mut best = extended;
+            best.score = split.score + (2 << 32);
+            let found = confidence(mapper, &[best, split], Overflow::default());
+            assert_eq!(found, [(60, Some(5000..5220))]);
+        }
+    });
+}
+
+#[test]
+fn half_of_the_bases_make_the_same_locus() {
+    with_mapper(vec![Random(37).bases(100)], |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+        let piece = |atoms: std::ops::Range<usize>, contig, start: u64| {
+            let end = start + atoms.len() as u64;
+            component(mapper, &relation, atoms, (contig, start, end), Forward)
+        };
+        let best = Ranked {
+            score: 100 << 32,
+            relation: RelationKey::SingleEnd,
+            components: vec![piece(0..100, 0, 5000)],
+        };
+        for (kept, mapq) in [(50, 60), (49, 8)] {
+            let first = piece(0..kept, 0, 5000);
+            let second = piece(kept..100, 1, 800);
+            let other = behind(&best, 2, vec![first, second]);
+            let found = confidence(mapper, &[best.clone(), other], Overflow::default());
+            assert_eq!(found, [(mapq, Some(5000..5000 + kept as u64))]);
+        }
+        // Two placements that keep half each have no base in common.
+        let halves = [0..50, 50..100].map(|atoms| {
+            behind(
+                &best,
+                2,
+                vec![piece(atoms.clone(), 0, 5000 + atoms.start as u64)],
+            )
+        });
+        let all = [&[best.clone()][..], &halves].concat();
+        let found = confidence(mapper, &all, Overflow::default());
+        assert_eq!(found, [(60, None)]);
+        // The same bases on another diagonal, strand or conversion are not.
+        let moved = piece(0..100, 0, 5001);
+        let mut turned = best.components[0];
+        turned.span.orientation = Reverse;
+        let mut converted = best.components[0];
+        converted.comparison = ComparisonPolicy::Meth(crate::mapper::align::MethConversion::C2T);
+        for other in [moved, turned, converted] {
+            let other = behind(&best, 2, vec![other]);
+            let found = confidence(mapper, &[best.clone(), other], Overflow::default());
+            assert_eq!(found, [(8, None)]);
+        }
+    });
+}
+
+#[test]
+fn a_competitor_with_a_gap_shares_only_the_same_alignment_problem() {
+    with_mapper(vec![Random(41).bases(100)], |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+        let piece = |first: usize, start, end| {
+            component(mapper, &relation, first..100, (0, start, end), Forward)
+        };
+        let ranked = |c| Ranked {
+            score: 100 << 32,
+            relation: RelationKey::SingleEnd,
+            components: vec![c],
+        };
+        let [plain, gapped] = [piece(0, 5000, 5100), piece(0, 5000, 5101)];
+        // Other ends of the same locus, without a gap and with one.
+        let [cut, cut_gapped] = [piece(3, 5003, 5100), piece(3, 5003, 5101)];
+        for (best, other, expected) in [
+            (plain, cut, (60, Some(5003..5100))),
+            (plain, cut_gapped, (8, None)),
+            (plain, gapped, (8, None)),
+            (gapped, cut, (8, None)),
+            (gapped, cut_gapped, (8, None)),
+        ] {
+            let best = ranked(best);
+            let other = behind(&best, 2, vec![other]);
+            assert_eq!(
+                confidence(mapper, &[best, other], Overflow::default()),
+                [expected]
+            );
+        }
+        // Enough mismatches could pay for two gaps on the same diagonal.
+        let mut poor = cut;
+        poor.score -= 2 * mapper.policy.gap_open_cost as i64;
+        let best = ranked(plain);
+        let other = behind(&best, 2, vec![poor]);
+        assert_eq!(
+            confidence(mapper, &[best, other], Overflow::default()),
+            [(8, None)]
+        );
+        // A further source elsewhere leaves the same gapped piece.
+        let best = ranked(gapped);
+        let mut other = behind(&best, 2, best.components.clone());
+        let mut tail = cut;
+        tail.span.contig = 1;
+        other.components.push(tail);
+        assert_eq!(
+            confidence(mapper, &[best, other], Overflow::default()),
+            [(60, Some(5000..5101))]
+        );
+    });
+}
+
+#[test]
+fn a_unique_mate_does_not_vouch_for_a_repeated_one() {
+    let mut random = Random(43);
+    let reads = vec![random.bases(150), random.bases(150)];
+    with_mapper(reads, |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::Separated);
+        assert_eq!(relation.boundary, Some(150));
+        for orientation in [Forward, Reverse] {
+            let [first, second, copy] = match orientation {
+                Forward => [5000, 5400, 5700],
+                Reverse => [5400, 5000, 4700],
+            };
+            let mate = |atoms: std::ops::Range<usize>, start| {
+                component(
+                    mapper,
+                    &relation,
+                    atoms,
+                    (0, start, start + 150),
+                    orientation,
+                )
+            };
+            let best = Ranked {
+                score: 100 << 32,
+                relation: RelationKey::Separated,
+                components: vec![mate(0..150, first), mate(150..300, second)],
+            };
+            let other = behind(&best, 0, vec![mate(0..150, first), mate(150..300, copy)]);
+            // One source, half of whose bases stay in place.
+            let groups = mapper.source_groups(&best.components, &relation);
+            assert_eq!(groups.len(), 1);
+            let ranked = [best, other];
+            let found = confidence(mapper, &ranked, Overflow::default());
+            assert_eq!(found, [(0, Some(first..first + 150))]);
+            let all = mapper.component_confidence(
+                &ranked,
+                Overflow::default(),
+                &relation,
+                &groups,
+                false,
+            );
+            assert_eq!(all[0].assignment.pieces[1].shared_reference_range, None);
+        }
+    });
+}
+
+#[test]
+fn another_fragment_length_moves_only_the_second_mate() {
+    let fragment = Random(47).bases(150);
+    let reads = vec![
+        fragment[..100].to_vec(),
+        reverse_complement(&fragment[50..]),
+    ];
+    with_mapper(reads, |mapper| {
+        let relation = |length| {
+            mapper.profiles.relation(RelationKey::Overlap {
+                raw_fragment_length: length,
+            })
+        };
+        let whole = |length: usize, start| {
+            let end = start + length as u64;
+            let relation = relation(length);
+            Ranked {
+                score: 100 << 32,
+                relation: relation.identity,
+                components: vec![Component {
+                    // Whatever the reads say, there is no gap.
+                    score: mapper.profiles.relation_upper(&relation) as i64,
+                    ..component(mapper, &relation, 0..length, (0, start, end), Forward)
+                }],
+            }
+        };
+        let best = whole(150, 5000);
+        // Both start at the same place, or end there.
+        for (start, role) in [(5000, ReadRole::R1), (4990, ReadRole::R2)] {
+            let mut other = whole(160, start);
+            other.score -= 2 << 32;
+            let of = relation(150);
+            assert!(!mapper.keeps_locus(&of, &best.components, &[true], &other));
+            // Only the bases that this mate reads alone have one coordinate.
+            let expected = match role {
+                ReadRole::R1 => 5000..5050,
+                ReadRole::R2 => 5100..5150,
+            };
+            assert_eq!(
+                confidence(mapper, &[best.clone(), other], Overflow::default()),
+                [(8, Some(expected))]
+            );
+        }
+    });
+}
+
+#[test]
+fn a_shifted_junction_does_not_stand_for_the_competitor_of_the_unique_source() {
+    let limit = SearchPolicy::witnesses();
+    with_mapper(vec![Random(31).bases(248)], |mapper| {
+        let [best, extended] = shifted_junction(mapper, Forward);
+        let elsewhere = |nats, index: usize, copy| {
+            let mut components = best.components.clone();
+            components[index].span.contig = copy;
+            behind(&best, nats, components)
+        };
+        // Copies of the weak piece fill the list. The unique piece has a
+        // distant copy, and a close placement that shifts the junction.
+        let mut ranked = vec![best.clone(), extended.clone(), elsewhere(9, 1, 5)];
+        ranked.extend((0..40).map(|copy| elsewhere(3, 0, 10 + copy)));
+        let mut kept = ranked.clone();
+        let overflow = Overflow {
+            checked_score: mapper.rank_witnesses(&mut kept),
+            ..Overflow::default()
+        };
+        assert_eq!(kept.len(), limit + 1);
+        assert_eq!(kept[limit].components[1].span.contig, 5);
+        let relation = mapper.profiles.relation(best.relation);
+        let source = &best.components[1..];
+        assert!(mapper.keeps_locus(&relation, source, &[true], &extended));
+        assert!(!mapper.keeps_assignment(&relation, source, &extended));
+        // Nine nats are 39 Phred. The close placement extends the source, so
+        // that others left out may shorten it.
+        assert_eq!(confidence(mapper, &kept, overflow)[1], (39, None));
+
+        // If the shifted junction itself is beyond the list, it is kept too.
+        ranked[1].score = best.score - (4 << 32);
+        let mut kept = ranked.clone();
+        let overflow = Overflow {
+            checked_score: mapper.rank_witnesses(&mut kept),
+            ..Overflow::default()
+        };
+        assert_eq!(kept.len(), limit + 2);
+        assert_eq!(kept[limit].components.len(), 1);
+        assert_eq!(confidence(mapper, &kept, overflow)[1], (39, None));
+
+        // Far behind, it shows that no close one changes any base.
+        ranked[1].score = best.score - (6 << 32);
+        let mut kept = ranked;
+        let overflow = Overflow {
+            checked_score: mapper.rank_witnesses(&mut kept),
+            ..Overflow::default()
+        };
+        assert_eq!(kept.len(), limit + 2);
+        let shared = Some(5000..5220);
+        assert_eq!(confidence(mapper, &kept, overflow)[1], (39, shared));
+    });
+}
+
+/// The interval of the first piece of a source.
+fn shared(result: &MappingResult, source: usize) -> Option<std::ops::Range<u64>> {
+    result.component_confidence[source].assignment.pieces[0]
+        .shared_reference_range
+        .clone()
+}
+
+#[test]
+fn a_competitor_dropped_before_its_refinement_refuses_the_source_it_changes() {
+    // Copies of the first element are distant, those of the second close.
+    let change: Change = |copy, bases| {
+        if bases[0] == b'A' {
+            mismatched(copy, bases);
+        } else {
+            unknown(copy, bases);
+        }
+    };
+    for (copies, changed) in [(1, 0b10), (4, 0b11)] {
+        let mut random = Random(17);
+        let mut elements = [random.bases(80), random.bases(80)];
+        elements[0][0] = b'A';
+        elements[1][0] = b'C';
+        let pair = repeated_sources(AnalysisMode::Dna, elements, [copies, 40], change);
+        check_pair(pair, |mapper, ranked, overflow, result| {
+            assert!(!overflow.coarse_all);
+            assert_eq!(overflow.coarse_changed, changed);
+            // Whatever is close and was kept has the same first source.
+            let relation = mapper.profiles.relation(ranked[0].relation);
+            let first = &ranked[0].components[..1];
+            let close = |p: &&Ranked| margin_phred(ranked[0].score, p.score) < 20;
+            assert!(ranked.iter().filter(close).count() >= SearchPolicy::witnesses());
+            assert!(
+                (ranked.iter().filter(close)).all(|p| mapper.keeps_assignment(&relation, first, p))
+            );
+            assert_eq!(shared(&result, 0).is_some(), copies == 1);
+            assert_eq!(shared(&result, 1), None);
+        });
+    }
+}
+
+#[test]
+fn dropped_paths_mark_the_sources_that_their_refinement_could_change() {
+    with_mapper(vec![Random(31).bases(248)], |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+        let piece = |atoms: std::ops::Range<usize>, contig, start: u64| {
+            let end = start + atoms.len() as u64;
+            component(mapper, &relation, atoms, (contig, start, end), Forward)
+        };
+        let [left, right] = [piece(0..100, 0, 1000), piece(140..248, 1, 5000)];
+        let best = Ranked {
+            score: 100 << 32,
+            relation: RelationKey::SingleEnd,
+            components: vec![left, right],
+        };
+        let mut full = vec![best.clone()];
+        full.extend((0..40).map(|copy| behind(&best, 1, vec![left, piece(140..248, 9 + copy, 0)])));
+        // The kept path that changes the first source is ahead of the others.
+        full.push(behind(&best, 9, vec![right]));
+        let marked = |components: Vec<Component>| {
+            let mut paths = full.clone();
+            paths.push(behind(&best, 10, components));
+            CoarseDrop::rank(mapper, &mut paths).unwrap()
+        };
+        let elsewhere = piece(140..248, 8, 0);
+        assert_eq!(marked(vec![left, elsewhere]).changed, 0b10);
+        assert_eq!(marked(vec![piece(0..99, 0, 1000), elsewhere]).changed, 0b11);
+        // The first source is the same, but could take in the next piece.
+        let next = piece(110..130, 0, 1115);
+        assert_eq!(marked(vec![left, next, elsewhere]).changed, 0b11);
+        // On another contig it cannot.
+        let next = piece(110..130, 3, 1115);
+        assert_eq!(marked(vec![left, next, elsewhere]).changed, 0b10);
+
+        // This holds only for the path that led before the refinement.
+        let dropped = marked(vec![left, elsewhere]);
+        let refined = |leader: &Ranked| dropped.overflow(std::slice::from_ref(leader));
+        assert!(!refined(&best).coarse_all);
+        assert_eq!(refined(&best).coarse_changed, 0b10);
+        assert!(refined(&full[1]).coarse_all);
+
+        // Beyond the last bit, any source could change.
+        let mut many = full.clone();
+        many[0].components = (0..65).map(|i| piece(i..i + 1, i as u64, 0)).collect();
+        assert!(CoarseDrop::rank(mapper, &mut many).unwrap().all);
+    });
+}
+
+#[test]
+fn another_leader_forgets_which_sources_were_compared() {
+    let limit = SearchPolicy::witnesses();
+    let reads = vec![Random(37).bases(100), Random(41).bases(100)];
+    let reference = [reads.concat(), Random(29).bases(600)].concat();
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads,
+    };
+    each_case(&reference, vec![case], |_, new_mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = new_mapper(&memory, false);
+        let relation = mapper.profiles.relation(RelationKey::Separated);
+        let cut = relation.boundary.unwrap();
+        let mate = |mate, contig, start| {
+            let atoms = mate_range(&relation, mate);
+            let end = start + atoms.len() as u64;
+            component(&mapper, &relation, atoms, (contig, start, end), Forward)
+        };
+        // Both mates are one source, and the second has nearby copies.
+        let first = mate(0, 0, 1000);
+        let grouped = Ranked {
+            score: 100 << 32,
+            relation: RelationKey::Separated,
+            components: vec![first, mate(1, 0, 1200)],
+        };
+        assert_eq!(
+            mapper.source_groups(&grouped.components, &relation).len(),
+            1
+        );
+        let mut ranked = vec![grouped.clone()];
+        ranked.extend(
+            (1..limit as u64).map(|copy| behind(&grouped, 1, vec![first, mate(1, 0, 1200 + copy)])),
+        );
+        // The only one that moves the first mate.
+        let moved = behind(&grouped, 2, vec![mate(0, 7, 0), mate(1, 7, 200)]);
+        let winner = behind(&grouped, -1, vec![first, mate(1, 5, 0)]);
+        assert_eq!(mapper.source_groups(&winner.components, &relation).len(), 2);
+        assert!(first.end <= cut);
+
+        let empty = || Witnesses {
+            ranked: Vec::new(),
+            overflow: Overflow::default(),
+            search_limited: false,
+            unsolved: Unsolved::default(),
+            _memory: MemoryAccount::new(&memory, 0),
+        };
+        let (mut found, mut other) = (empty(), empty());
+        let solution = |paths| Solution {
+            paths,
+            ..Solution::default()
+        };
+        ranked.push(moved.clone());
+        found.merge(&mapper, solution(ranked), 0);
+        assert_eq!(found.ranked.len(), limit);
+        assert_eq!(found.overflow.checked_score, Some(moved.score));
+        assert_eq!(found.overflow.unchecked_score, None);
+        other.merge(&mapper, solution(vec![winner.clone()]), 0);
+        // The order of the searches does not matter.
+        let mut reversed = (other.ranked.clone(), other.overflow);
+        mapper.merge_witnesses(
+            (&mut reversed.0, &mut reversed.1),
+            (found.ranked.clone(), found.overflow),
+            0,
+        );
+
+        let incumbent = Incumbent {
+            relation: RelationKey::Overlap {
+                raw_fragment_length: 150,
+            },
+            windows: new_mapper(&memory, false).windows,
+            found: other,
+        };
+        mapper.compete(&mut found, incumbent).unwrap();
+        for (ranked, overflow) in [reversed, (found.ranked, found.overflow)] {
+            assert!(ranked[0].cmp_identity(&winner).is_eq());
+            assert!(ranked.iter().all(|p| p.components[0] == first));
+            assert_eq!(overflow.unchecked_score, Some(moved.score));
+            assert_eq!(confidence(&mapper, &ranked, overflow)[0].1, None);
+            // As if they had been compared with the new leader.
+            let wrong = Overflow {
+                checked_score: overflow.unchecked_score,
+                ..Overflow::default()
+            };
+            assert_eq!(confidence(&mapper, &ranked, wrong)[0].1, Some(1000..1100));
+        }
+    });
+}
+
+#[test]
+fn drops_of_a_search_without_the_primary_source_count_by_their_score() {
+    // Without the exit of the first source, its other copy leads. Those left
+    // out tie with the primary placement. If there is no such copy, the whole
+    // list is far behind, and says nothing against the unique source.
+    for copies in [1, 2] {
+        with_repeats([copies, 40], same, |_, ranked, overflow, result| {
+            assert!(overflow.coarse_overflow());
+            let behind = margin_phred(ranked[0].score, overflow.unchecked_score.unwrap());
+            if copies == 2 {
+                assert_eq!(behind, 0);
+            } else {
+                assert!(behind > 100);
+            }
+            assert_eq!(shared(&result, 0).is_some(), copies == 1);
+        });
+    }
+}
+
+#[test]
+fn a_relation_that_was_not_searched_may_hold_a_close_competitor() {
+    // Copies of the second mate fill the list, so that the overlap of both
+    // mates is not searched. Its bound falls with each base in which they
+    // differ, and is 15 or 27 Phred behind.
+    for (changed, close) in [(9, true), (10, false)] {
+        let mut random = Random(53);
+        let (first, rest) = (random.bases(190), random.bases(40));
+        let mut second = [&first[100..], rest.as_slice()].concat();
+        for base in second.iter_mut().skip(2).step_by(9).take(changed) {
+            *base = if *base == b'A' { b'C' } else { b'A' };
+        }
+        let mut reference = random.bases(300);
+        reference.extend(&first);
+        reference.extend(&rest);
+        for _ in 0..40 {
+            reference.extend(random.bases(1500));
+            reference.extend(&second);
+        }
+        reference.extend(random.bases(300));
+        let case = Case {
+            mode: AnalysisMode::Dna,
+            reads: vec![first, reverse_complement(&second)],
+        };
+        each_case(&reference, vec![case], |_, mapper| {
+            let memory = MemoryBudget::new(256 << 20).unwrap();
+            let mut mapper = mapper(&memory, true);
+            let found = mapper.search().unwrap();
+            assert!((found.ranked.iter()).all(|p| p.relation == RelationKey::Separated));
+            let best = found.ranked[0].score;
+            assert_eq!(found.least(), Some(best));
+            let behind = margin_phred(best, found.overflow.unchecked_score.unwrap());
+            assert!(if close { 1..20 } else { 20..30 }.contains(&behind));
+            let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
+            assert!(!result.search_limited);
+            assert_eq!(shared(&result, 0).is_none(), close);
+            assert_eq!(shared(&result, 1), None);
+        });
+    }
 }

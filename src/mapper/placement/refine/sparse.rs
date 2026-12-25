@@ -1,7 +1,7 @@
 //! Each line contains matches with a fixed reference minus query offset.
 //! A gap changes that offset. A new source can start after the best
 //! earlier endpoint, including after intervening non-genomic sequence.
-use super::exact::{refine_path, RefinementScratch};
+use super::exact::{linked, refine_path, RefinementScratch};
 use super::*;
 use crate::mapper::align::UNREACHABLE;
 use std::collections::VecDeque;
@@ -292,8 +292,12 @@ impl<'a> Lattice<'a> {
         }
     }
 
-    /// The best paths, and whether others were left out.
-    fn paths(&self, mapper: &Mapper<'_>, excluded: Option<&Component>) -> (Vec<Ranked>, bool) {
+    /// The best paths, and what is known about others that were left out.
+    fn paths(
+        &self,
+        mapper: &Mapper<'_>,
+        excluded: Option<&Component>,
+    ) -> (Vec<Ranked>, Option<CoarseDrop>) {
         let max_mate_gap = mapper.windows.max_mate_gap;
         let r = self.relation;
         let policy = self.policy;
@@ -450,9 +454,69 @@ impl<'a> Lattice<'a> {
                 trace(end, &self.lines, &previous, r.identity, &mut out);
             }
         }
-        let omitted = mapper.rank_witnesses(&mut out);
-        (out, omitted.is_some())
+        let dropped = CoarseDrop::rank(mapper, &mut out);
+        (out, dropped)
     }
+}
+
+/// Paths that were left out before their refinement.
+struct CoarseDrop {
+    /// The best path at that time.
+    leader: Ranked,
+    /// Those of its sources that one of them could change, by index.
+    changed: u64,
+    /// Whether it has more sources than can be told apart.
+    all: bool,
+}
+
+impl CoarseDrop {
+    fn rank(mapper: &Mapper<'_>, paths: &mut Vec<Ranked>) -> Option<Self> {
+        let mut changed = 0_u64;
+        let mut all = false;
+        let omitted = mapper.rank_witnesses_with(paths, |relation, leader, groups, path| {
+            all |= groups.len() > u64::BITS as usize;
+            for (index, group) in groups.iter().enumerate().take(u64::BITS as usize) {
+                let source = &leader.components[group.clone()];
+                if changed & (1 << index) == 0
+                    && (!mapper.keeps_assignment(relation, source, path)
+                        || can_merge_into(relation, source, path))
+                {
+                    changed |= 1 << index;
+                }
+            }
+        });
+        omitted.map(|_| Self {
+            leader: paths[0].clone(),
+            changed,
+            all,
+        })
+    }
+
+    /// What this means for the ranked paths after their refinement, which can
+    /// change the best path or prefer another.
+    fn overflow(&self, refined: &[Ranked]) -> Overflow {
+        let leads = (refined.first()).is_some_and(|p| p.cmp_identity(&self.leader).is_eq());
+        Overflow {
+            coarse_all: self.all || !leads,
+            coarse_changed: self.changed,
+            ..Overflow::default()
+        }
+    }
+}
+
+/// Whether the refinement could join components of a path of this relation
+/// where they could take in a piece of the source.
+fn can_merge_into(relation: &Relation, source: &[Component], path: &Ranked) -> bool {
+    let second = |c: &Component| relation.boundary.is_some_and(|b| b <= c.first);
+    path.components.windows(2).any(|pair| {
+        linked(relation, &pair[0], &pair[1])
+            && source.iter().any(|c| {
+                c.span.contig == pair[0].span.contig
+                    && c.span.orientation == pair[0].span.orientation
+                    && c.comparison == pair[0].comparison
+                    && second(c) == second(&pair[0])
+            })
+    })
 }
 
 /// What the memory for a set of diagonals depends on.
@@ -548,15 +612,15 @@ pub(in crate::mapper::placement) fn solve(
     let mut scores = Vec::with_capacity(2 * count);
     let mut scratch = RefinementScratch::new(width);
     let mut evaluate = |lattice: &Lattice<'_>, excluded: Option<&Component>| {
-        let (mut paths, coarse_overflow) = lattice.paths(mapper, excluded);
-        let mut overflow = Overflow {
-            coarse_overflow,
-            omitted_score: None,
-        };
+        let (mut paths, dropped) = lattice.paths(mapper, excluded);
         for p in &mut paths {
             refine_path(&mut scratch, &mut scores, p, prep, windows, mapper.policy);
         }
-        overflow.drop_refined(mapper.rank_witnesses(&mut paths));
+        let checked_score = mapper.rank_witnesses(&mut paths);
+        let overflow = Overflow {
+            checked_score,
+            ..dropped.map_or_else(Overflow::default, |dropped| dropped.overflow(&paths))
+        };
         (paths, overflow)
     };
     let mut witnesses = |lattice: &Lattice<'_>| {
@@ -566,10 +630,8 @@ pub(in crate::mapper::placement) fn solve(
             // diagonal from the join, leaving cells reachable on the way to
             // other endpoints. Competitors may start on the same diagonal.
             for c in &primary.components[..primary.components.len() - 1] {
-                let (others, omitted) = evaluate(lattice, Some(c));
-                paths.extend(others);
-                overflow.absorb(omitted, 0);
-                overflow.drop_refined(mapper.rank_witnesses(&mut paths));
+                let others = evaluate(lattice, Some(c));
+                mapper.merge_witnesses((&mut paths, &mut overflow), others, 0);
             }
         }
         (paths, overflow)

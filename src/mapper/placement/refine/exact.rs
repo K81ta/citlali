@@ -142,6 +142,25 @@ fn covering_window<'a>(
     })
 }
 
+/// Whether two adjacent components are collinear within one read, so that
+/// their refinement could join them.
+pub(super) fn linked(relation: &Relation, left: &Component, right: &Component) -> bool {
+    left.span.contig == right.span.contig
+        && left.comparison == right.comparison
+        && left.span.orientation == right.span.orientation
+        && !(relation.boundary).is_some_and(|b| left.end <= b && b <= right.first)
+        // Coincidental matches can extend either flank of an insertion
+        // into the other flank. The outer anchors remain collinear.
+        && match left.span.orientation {
+            GenomicOrientation::Forward => {
+                left.span.start < right.span.start && left.span.end < right.span.end
+            }
+            GenomicOrientation::Reverse => {
+                right.span.start < left.span.start && right.span.end < left.span.end
+            }
+        }
+}
+
 /// Even a pair of flanks on the same diagonal can conceal a compensating
 /// insertion and deletion. Compare contiguous alignment against each
 /// partition of a collinear run before interpreting its cuts as junctions.
@@ -169,24 +188,11 @@ pub(super) fn refine_path(
         component.score = exact;
     }
     let restart = policy.segment_open_cost as i64;
-    let linked = |left: &Component, right: &Component| {
-        left.span.contig == right.span.contig
-            && left.comparison == right.comparison
-            && left.span.orientation == right.span.orientation
-            && !prep
-                .relation
-                .boundary
-                .is_some_and(|b| left.end <= b && b <= right.first)
-            // Coincidental matches can extend either flank of an insertion
-            // into the other flank. The outer anchors remain collinear.
-            && match left.span.orientation {
-                GenomicOrientation::Forward => left.span.start < right.span.start
-                    && left.span.end < right.span.end,
-                GenomicOrientation::Reverse => right.span.start < left.span.start
-                    && right.span.end < left.span.end,
-            }
-    };
-    if !path.components.windows(2).any(|v| linked(&v[0], &v[1])) {
+    if !path
+        .components
+        .windows(2)
+        .any(|v| linked(&prep.relation, &v[0], &v[1]))
+    {
         return;
     }
 
@@ -199,7 +205,7 @@ pub(super) fn refine_path(
         let mut separate = right.score;
         for i in (0..j).rev() {
             let left = path.components[i];
-            if !linked(&left, &path.components[i + 1]) {
+            if !linked(&prep.relation, &left, &path.components[i + 1]) {
                 break;
             }
             separate += left.score - restart;

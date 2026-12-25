@@ -112,32 +112,66 @@ pub(crate) struct Witnesses {
     _memory: MemoryAccount,
 }
 
-/// Distinct placements that were left out because the list was full.
+/// Distinct placements that were left out because the list was full, or that
+/// were never searched because it would have been.
+///
+/// A source keeps a shared interval beside them only if none that is close can
+/// change its bases. This is known relative to the sources of one placement:
+/// the leader of the list from which they were dropped.
 #[derive(Clone, Copy, Debug, Default)]
 struct Overflow {
-    /// Whether some were left out before their refinement, which could have
-    /// raised their scores. The last place in the refined list judges them.
-    coarse_overflow: bool,
-    /// Best score among those that were refined.
-    omitted_score: Option<i64>,
+    /// Some were dropped before their refinement, and could change any source.
+    coarse_all: bool,
+    /// The sources of the leader that others dropped before their refinement
+    /// could change, by index.
+    coarse_changed: u64,
+    /// Best score among those that were not compared with the leader.
+    unchecked_score: Option<i64>,
+    /// Best score among those that were. The best placement that changes a
+    /// base of a source of the leader is always kept, so these change a source
+    /// only if one that was kept does so with at least the same score.
+    checked_score: Option<i64>,
 }
 
 impl Overflow {
-    fn drop_refined(&mut self, best: Option<i64>) {
-        self.omitted_score = self.omitted_score.max(best);
+    /// Whether some were dropped before their refinement, which could have
+    /// raised their scores. The last place of their refined list judges them.
+    fn coarse_overflow(&self) -> bool {
+        self.coarse_all || self.coarse_changed != 0
     }
 
-    /// Add that of another relation, whose scores lack `support`.
-    fn absorb(&mut self, other: Self, support: i64) {
-        self.coarse_overflow |= other.coarse_overflow;
-        self.drop_refined(other.omitted_score.map(|score| score + support));
+    fn drop_checked(&mut self, best: Option<i64>) {
+        self.checked_score = self.checked_score.max(best);
     }
 
-    /// Score that those left out can be assumed not to exceed.
-    fn bound(&self, candidates: &[Ranked]) -> Option<i64> {
-        let last = (candidates.get(SearchPolicy::witnesses() - 1)).or_else(|| candidates.last());
-        let coarse_bound = last.filter(|_| self.coarse_overflow).map(|c| c.score);
-        self.omitted_score.max(coarse_bound)
+    fn drop_unchecked(&mut self, score: i64) {
+        self.unchecked_score = self.unchecked_score.max(Some(score));
+    }
+
+    /// Another placement leads now, perhaps with other sources. Of this list,
+    /// only scores still say something about those that were left out.
+    fn change_leader(&mut self, ranked: &[Ranked]) {
+        if self.coarse_overflow() {
+            self.unchecked_score = self.unchecked_score.max(last_place(ranked));
+        }
+        self.unchecked_score = self.unchecked_score.max(self.checked_score);
+        self.checked_score = None;
+        self.coarse_all = false;
+        self.coarse_changed = 0;
+    }
+
+    /// Add that of a list with the same leader.
+    fn absorb(&mut self, other: Self) {
+        self.coarse_all |= other.coarse_all;
+        self.coarse_changed |= other.coarse_changed;
+        self.unchecked_score = self.unchecked_score.max(other.unchecked_score);
+        self.checked_score = self.checked_score.max(other.checked_score);
+    }
+
+    fn add_support(&mut self, support: i64) {
+        for score in [&mut self.unchecked_score, &mut self.checked_score] {
+            *score = score.map(|score| score + support);
+        }
     }
 }
 
@@ -181,12 +215,19 @@ impl Unsolved {
 }
 
 impl Witnesses {
-    /// Dropped competitors never displace a solved one, which can be the only
-    /// competitor of an earlier source.
-    fn rank(&mut self, mapper: &Mapper<'_>) {
-        debug_assert!(witness_bytes(&self.ranked) <= mapper.witness_bytes());
-        self.overflow
-            .drop_refined(mapper.rank_witnesses(&mut self.ranked));
+    /// Add the witnesses of another search of the same reads, whose scores
+    /// lack `support`. Dropped domains never displace a solved competitor,
+    /// which can be the only one of an earlier source.
+    fn merge(&mut self, mapper: &Mapper<'_>, other: refine::Solution, support: i64) {
+        debug_assert!(
+            witness_bytes(&self.ranked) + witness_bytes(&other.paths) <= mapper.witness_bytes()
+        );
+        mapper.merge_witnesses(
+            (&mut self.ranked, &mut self.overflow),
+            (other.paths, other.overflow),
+            support,
+        );
+        self.unsolved.absorb(other.unsolved, support);
         let endings = &mut self.unsolved.endings;
         endings.sort_unstable_by_key(|&score| std::cmp::Reverse(score));
         endings.truncate(SearchPolicy::witnesses());
@@ -371,12 +412,13 @@ impl<'a> Mapper<'a> {
         found: &mut Witnesses,
         mut incumbent: Incumbent,
     ) -> Result<(), MapperError> {
-        let unsolved = std::mem::take(&mut incumbent.found.unsolved);
         found._memory.ensure(self.witness_bytes())?;
-        found.ranked.append(&mut incumbent.found.ranked);
-        found.overflow.absorb(incumbent.found.overflow, 0);
-        found.unsolved.absorb(unsolved, 0);
-        found.rank(self);
+        let solution = refine::Solution {
+            paths: std::mem::take(&mut incumbent.found.ranked),
+            overflow: incumbent.found.overflow,
+            unsolved: std::mem::take(&mut incumbent.found.unsolved),
+        };
+        found.merge(self, solution, 0);
         found.search_limited |= incumbent.found.search_limited;
         self.windows.adopt_seeds(&incumbent.windows);
         self.incumbent = Some(incumbent);
@@ -448,9 +490,13 @@ impl<'a> Mapper<'a> {
             // An overlap has its own raw-to-physical correspondence. Even a
             // relation that cannot win can supply the closest competitor.
             // The schedule is ordered by decreasing raw emission bound.
-            if upper <= Cost::from(self.floor)
-                || found.least().is_some_and(|score| upper < Cost::from(score))
-            {
+            if upper <= Cost::from(self.floor) {
+                break;
+            }
+            if (found.least()).is_some_and(|score| upper < Cost::from(score)) {
+                found
+                    .overflow
+                    .drop_unchecked(upper.min(Cost::from(i64::MAX)) as i64);
                 break;
             }
             let prepared = refine::PreparedRelation::new(self, key, &windows)?;
@@ -463,23 +509,13 @@ impl<'a> Mapper<'a> {
                 &windows.overlap
             };
             let support = prepared.physical_support;
-            let refine::Solution {
-                paths,
-                overflow,
-                unsolved,
-            } = refine::solve_witnesses(self, &prepared, active)?;
+            let solution = refine::solve_witnesses(self, &prepared, active)?;
             // The reporting floor decides whether this physical
             // configuration can win. Keep weaker competing identities
             // in its margin even if they would not be reportable alone.
-            if paths.first().is_some_and(|p| p.score > self.floor) {
-                found.ranked.extend(paths.into_iter().map(|mut p| {
-                    p.score += support;
-                    p
-                }));
-                found.overflow.absorb(overflow, support);
-                found.unsolved.absorb(unsolved, support);
+            if (solution.paths.first()).is_some_and(|p| p.score > self.floor) {
+                found.merge(self, solution, support);
             }
-            found.rank(self);
         }
         drop(windows);
         drop(reference_windows);
@@ -563,8 +599,9 @@ impl<'a> Mapper<'a> {
                         .map(|candidate| candidate.components.len())
                         .max()
                         .unwrap_or(0))
+                    * 2
                     * std::mem::size_of::<std::ops::Range<usize>>()
-                + sources * std::mem::size_of::<bool>(),
+                + (sources + components + atoms) * std::mem::size_of::<bool>(),
         )?;
         let mut segments = Vec::with_capacity(sources);
         let mut cursor = 0;
@@ -693,6 +730,16 @@ impl Ranked {
                 .cmp(other.components.iter().map(Component::identity))
         })
     }
+    /// The better one first.
+    fn cmp_rank(&self, other: &Self) -> std::cmp::Ordering {
+        (other.score.cmp(&self.score)).then_with(|| self.cmp_identity(other))
+    }
+}
+/// The score that paths dropped before their refinement are assumed not to
+/// exceed after it.
+fn last_place(ranked: &[Ranked]) -> Option<i64> {
+    let last = ranked.get(SearchPolicy::witnesses() - 1);
+    last.or_else(|| ranked.last()).map(|p| p.score)
 }
 fn witness_bytes(ranked: &[Ranked]) -> usize {
     let components: usize = ranked.iter().map(|w| w.components.len()).sum();
@@ -702,55 +749,86 @@ fn witness_bytes(ranked: &[Ranked]) -> usize {
 impl Mapper<'_> {
     /// Keep the best distinct candidates. If copies of one source fill the
     /// list, another source of the best placement may have no competitor in
-    /// it, so the best candidate that changes such a source is kept as well.
+    /// it, so the best candidate that moves such a source is kept as well. So
+    /// is the best one that changes any of its bases, which can be at the same
+    /// locus: it tells whether those left out agree on each base.
     /// Returns the best score among those left out.
     fn rank_witnesses(&self, candidates: &mut Vec<Ranked>) -> Option<i64> {
+        self.rank_witnesses_with(candidates, |_, _, _, _| {})
+    }
+
+    /// The same, and show each placement that is left out next to the best
+    /// one, with the relation and the sources of the latter.
+    fn rank_witnesses_with(
+        &self,
+        candidates: &mut Vec<Ranked>,
+        mut dropped: impl FnMut(&Relation, &Ranked, &[std::ops::Range<usize>], &Ranked),
+    ) -> Option<i64> {
         candidates.sort_unstable_by(|a, b| a.cmp_identity(b).then_with(|| b.score.cmp(&a.score)));
         candidates.dedup_by(|a, b| a.cmp_identity(b).is_eq());
-        candidates.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.cmp_identity(b)));
+        candidates.sort_unstable_by(Ranked::cmp_rank);
         let limit = SearchPolicy::witnesses();
         if candidates.len() <= limit {
             return None;
         }
         let best = &candidates[0];
         let relation = self.profiles.relation(best.relation);
-        let changes: Vec<_> = (self.source_groups(&best.components, &relation).into_iter())
-            .filter_map(|group| {
-                let source = &best.components[group];
-                (candidates.iter()).position(|c| !self.keeps_source(&relation, source, c))
+        let groups = self.source_groups(&best.components, &relation);
+        let ungapped = self.ungapped_components(&relation, &best.components);
+        let changes: Vec<_> = (groups.iter())
+            .flat_map(|group| {
+                let source = &best.components[group.clone()];
+                let ungapped = &ungapped[group.clone()];
+                let find = |changes: &dyn Fn(&Ranked) -> bool| candidates.iter().position(changes);
+                [
+                    find(&|c| !self.keeps_locus(&relation, source, ungapped, c)),
+                    find(&|c| !self.keeps_assignment(&relation, source, c)),
+                ]
             })
+            .flatten()
             .collect();
         let mut omitted = None;
-        let mut index = 0;
-        candidates.retain(|c| {
-            let kept = index < limit || changes.contains(&index);
-            if !kept {
+        for (index, c) in candidates.iter().enumerate().skip(limit) {
+            if !changes.contains(&index) {
                 omitted = omitted.max(Some(c.score));
+                dropped(&relation, best, &groups, c);
             }
+        }
+        let mut index = 0;
+        candidates.retain(|_| {
+            let kept = index < limit || changes.contains(&index);
             index += 1;
             kept
         });
         omitted
     }
 
-    /// Whether another placement has the same source with the same bases.
-    fn keeps_source(&self, relation: &Relation, source: &[Component], other: &Ranked) -> bool {
-        // Most changed sources need no grouping.
-        if !other.components.iter().any(|c| c.span == source[0].span) {
-            return false;
+    /// Join two ranked lists. The scores of the other one lack `support`. What
+    /// is known about those that were left out holds for the leader of their
+    /// own list, and is only kept if it still leads.
+    fn merge_witnesses(
+        &self,
+        (ranked, overflow): (&mut Vec<Ranked>, &mut Overflow),
+        (mut others, mut other_overflow): (Vec<Ranked>, Overflow),
+        support: i64,
+    ) {
+        for p in &mut others {
+            p.score += support;
         }
-        let competing = self.profiles.relation(other.relation);
-        self.source_groups(&other.components, &competing)
-            .into_iter()
-            .any(|group| {
-                confidence::same_source_assignment(
-                    &self.profiles,
-                    relation,
-                    source,
-                    &competing,
-                    &other.components[group],
-                )
-            })
+        other_overflow.add_support(support);
+        let (mine, theirs) = (ranked.first(), others.first());
+        // Both lists are ranked, so the better of their leaders leads.
+        if let (Some(mine), Some(theirs)) = (mine, theirs) {
+            if mine.cmp_identity(theirs).is_ne() {
+                match mine.cmp_rank(theirs) {
+                    std::cmp::Ordering::Greater => overflow.change_leader(ranked),
+                    _ => other_overflow.change_leader(&others),
+                }
+            }
+        }
+        overflow.absorb(other_overflow);
+        ranked.extend(others);
+        overflow.drop_checked(self.rank_witnesses(ranked));
     }
 
     fn source_groups(
