@@ -3019,6 +3019,101 @@ fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
 }
 
 #[test]
+fn bam_nm_and_md_report_ambiguous_bases_as_differences() {
+    use noodles_sam::alignment::record::data::field::Tag;
+    use noodles_sam::alignment::record_buf::data::field::Value;
+
+    let mut bases = *b"GCGACTTTTCTCAAATTAAGTTGCTAGCGGAAGTCCTTAATGGCAATCGTGGCAAGTGATCGAATACATGTTGCCAGTATAGGGTTATACATATCGTTGTCGGCAACGTAAGGAATAAGTC";
+    let mut read = bases;
+    // C/T conversion, two equal ambiguous symbols, a compatible ambiguous
+    // read base, and an N on only one side in each direction.
+    for (i, reference, observed) in [
+        (30, b'C', b'T'),
+        (50, b'N', b'N'),
+        (60, b'R', b'R'),
+        (70, b'A', b'R'),
+        (80, b'N', b'A'),
+        (90, b'C', b'N'),
+    ] {
+        bases[i] = reference;
+        read[i] = observed;
+    }
+    bases.make_ascii_lowercase();
+    read.make_ascii_lowercase();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fasta = root.join("genome.fa");
+    let reads = root.join("reads.fq");
+    let reference = root.join("ref");
+    fs::write(
+        &fasta,
+        format!(">chr1\n{}\n", std::str::from_utf8(&bases).unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        &reads,
+        format!(
+            "@read\n{}\n+\n{}\n",
+            std::str::from_utf8(&read).unwrap(),
+            "I".repeat(read.len())
+        ),
+    )
+    .unwrap();
+    prepare(&fasta, &reference);
+
+    for mode in ["dna", "meth"] {
+        let mapped = root.join(mode);
+        let replayed = root.join(format!("{mode}-export"));
+        let mut command = Command::new(binary());
+        command
+            .args(["run", mode, "-t", "1", "-m", "512MiB"])
+            .arg("-r")
+            .arg(&reference)
+            .arg("-1")
+            .arg(&reads)
+            .arg("-o")
+            .arg(&mapped);
+        if mode == "meth" {
+            command.args(["-d", "directional"]);
+        }
+        cli::assert_success(&command.output().unwrap());
+        cli::assert_success(&export(
+            &reference,
+            &mapped.join("mapping.citlali-fragments"),
+            &replayed,
+            &[],
+        ));
+        assert_same_file("alignments.bam", &mapped, &replayed);
+        if mode == "meth" {
+            assert_same_file("methylation.cov.gz", &mapped, &replayed);
+        }
+
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(mapped.join("alignments.bam"))
+            .unwrap();
+        let header = bam.read_header().unwrap();
+        let mut records = bam.record_bufs(&header);
+        let record = records.next().unwrap().unwrap();
+        assert!(records.next().is_none());
+        assert!(!record.flags().is_unmapped() && !record.flags().is_reverse_complemented());
+        assert_eq!(record.alignment_start().unwrap().get(), 1);
+        assert_eq!(
+            record
+                .data()
+                .get(&Tag::EDIT_DISTANCE)
+                .and_then(Value::as_int),
+            Some(6),
+            "{mode}",
+        );
+        assert_eq!(
+            record.data().get(&Tag::MISMATCHED_POSITIONS),
+            Some(&Value::from("30C19N9R9A9N9C30")),
+            "{mode}",
+        );
+    }
+}
+
+#[test]
 fn iupac_read_bases_supply_partial_placement_evidence() {
     // The reference copies differ only at the uncertain read base. R supports
     // A, B supports C, and N does not distinguish the copies.
