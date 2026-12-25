@@ -37,12 +37,30 @@ pub struct MappingReport {
     pub unmapped: u64,
     pub counts: MappingCounts,
     pub fragment_lengths: FragmentLengthReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bisulfite_strands: Option<BisulfiteStrandCounts>,
     pub end_intervals: FragmentEndIntervals,
     pub molecule_grouping: MoleculeGroupingPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mate_gap: Option<u64>,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
     pub sample_library: SampleLibraryReport,
+}
+
+/// Each mapped fragment has one count, before duplicate grouping.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct BisulfiteStrandCounts {
+    pub ot: u64,
+    pub ctot: u64,
+    pub ctob: u64,
+    pub ob: u64,
+    pub unclassified: u64,
+}
+
+impl BisulfiteStrandCounts {
+    pub(super) fn classified(self) -> [u64; 4] {
+        [self.ot, self.ctot, self.ctob, self.ob]
+    }
 }
 
 /// Exact physical lengths of mapped fragments, before molecule grouping.
@@ -241,6 +259,7 @@ mod tests {
                 unmapped: 1,
                 counts: MappingCounts::default(),
                 fragment_lengths: FragmentLengthReport::default(),
+                bisulfite_strands: None,
                 end_intervals: FragmentEndIntervals::default(),
                 molecule_grouping: MoleculeGroupingPolicy::Coordinate,
                 max_mate_gap: Some(1000),

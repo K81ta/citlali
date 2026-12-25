@@ -89,6 +89,7 @@ struct DownstreamConsumers<'a> {
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
     meth: Option<MolecularMethylationConsumer<'a>>,
+    strands: Option<crate::report::BisulfiteStrandCounts>,
 }
 
 /// The parts of the consumers that prepare a record before its ordered push.
@@ -96,12 +97,14 @@ struct DownstreamConsumers<'a> {
 struct Preparer<'a> {
     grouping: Grouping,
     bam: Option<BamProjector<'a>>,
+    count_strands: bool,
 }
 
 struct PreparedRecord {
     /// Only of a mapped fragment.
     fragment_length: Option<u64>,
     contig: Option<Option<u64>>,
+    strand: Option<strands::BisulfiteStrand>,
     rows: Prepared,
 }
 
@@ -120,6 +123,11 @@ impl Preparer<'_> {
                 .fragment_length
                 .filter(|_| record.state == crate::fragment_record::MappingState::Mapped),
             contig: contigs::contig_of(record),
+            strand: if self.count_strands {
+                strands::BisulfiteStrand::vote(record)
+            } else {
+                None
+            },
             rows: self
                 .grouping
                 .prepare(record, derivability, self.bam, meth)?,
@@ -136,6 +144,7 @@ impl<'a> DownstreamConsumers<'a> {
                 .map(MoleculeConsumer::grouping)
                 .unwrap_or_default(),
             bam: self.bam.as_ref().map(BamConsumer::projector),
+            count_strands: self.strands.is_some(),
         }
     }
 
@@ -169,6 +178,9 @@ impl<'a> DownstreamConsumers<'a> {
             *self.fragment_lengths.entry(bp).or_default() += 1;
         }
         self.contigs.add(prepared.contig);
+        if let (Some(strands), Some(vote)) = (&mut self.strands, prepared.strand) {
+            strands.observe(vote);
+        }
         let mut rows = prepared.rows;
         if let Some(bam) = &mut self.bam {
             let unresolved = std::mem::take(&mut rows.unresolved);
@@ -255,6 +267,7 @@ fn make_consumers<'a>(
         molecule,
         bam,
         meth,
+        strands: (catalog.analysis_mode() != AnalysisMode::Dna).then(Default::default),
     })
 }
 
@@ -287,8 +300,10 @@ fn finalize(
         molecule,
         mut bam,
         mut meth,
+        strands,
     } = consumers;
     mapping_summary.fragment_lengths = fragment_lengths.into();
+    mapping_summary.bisulfite_strands = strands;
     let molecule_summary = if let Some(molecule) = molecule {
         Some(molecule.finish(bam.as_mut(), meth.as_mut())?)
     } else {
@@ -494,6 +509,7 @@ impl MappingReport {
             unmapped: summary.states[1],
             counts: summary.counts,
             fragment_lengths: Default::default(),
+            bisulfite_strands: None,
             end_intervals: source.end_intervals,
             molecule_grouping: source.molecule_grouping,
             max_mate_gap: (!single_end).then(|| catalog.max_mate_gap()),
@@ -634,3 +650,4 @@ fn export_inner(
 
 pub(crate) mod calibrate;
 pub mod command;
+mod strands;

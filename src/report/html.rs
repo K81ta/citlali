@@ -77,6 +77,22 @@ fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
     html.push_str("</tbody></table></div>");
 }
 
+fn bisulfite_strands(html: &mut String, counts: super::BisulfiteStrandCounts) {
+    html.push_str("<h2>Bisulfite strands</h2><section class=\"card\"><p class=\"soft\">Each mapped fragment counts once, before duplicate grouping. Percentages are shares of classified fragments.</p>");
+    let strands = counts.classified();
+    let total: u64 = strands.into_iter().sum();
+    let mut row = vec!["Mapped fragments".to_owned()];
+    row.extend(strands.map(|n| format!("{} ({})", count(n), percent(n, total, 1))));
+    row.push(count(total));
+    row.push(count(counts.unclassified));
+    number_table(
+        html,
+        &["", "OT", "CTOT", "CTOB", "OB", "Classified", "Unclassified"],
+        &[row],
+    );
+    html.push_str("<p class=\"soft note\">Classification requires one source and a fragment MAPQ of at least 20. Split, tied and low-confidence placements are unclassified. Unmapped fragments are excluded. Compare the observed strands with your library protocol.</p></section>");
+}
+
 fn per_contig(html: &mut String, report: &PerContigReport) {
     const ROW_LIMIT: usize = 40;
     let Some(first) = report.contigs.first() else {
@@ -668,6 +684,12 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         html.push_str("<p>No mapped fragments have a resolved physical length.</p>");
     }
     html.push_str("</section>");
+
+    if mapping.methylation_directionality == Some("non-directional")
+        && let Some(strands) = mapping.bisulfite_strands
+    {
+        bisulfite_strands(&mut html, strands);
+    }
 
     if let Some(details) = details {
         html.push_str("<h2>Methylation</h2><div class=\"two\"><section class=\"card\"><h3>By context</h3><p class=\"soft\">Each molecule counts once at a cytosine.</p>");

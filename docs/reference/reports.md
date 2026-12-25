@@ -17,6 +17,7 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
 | `counts` | Physical, search, component, and identity counts |
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
+| `bisulfite_strands` | OT, CTOT, CTOB and OB counts before duplicate grouping; omitted in DNA mode |
 | `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order, and `end_3p`, where the 3′ lengths start (`read` or `fragment`) |
 | `molecule_grouping` | Policy used by the original mapping run: `coordinate` or `none` |
 | `adapter_candidates` | Adapter sequences considered for each input read role |
@@ -47,6 +48,21 @@ Physical counts describe the original observations and inferred geometry of each
 `histogram` maps each observed physical length in base pairs to its number of mapped fragments. Each mapped pair with a resolved length contributes once, including duplicate pairs. Fragments with unknown physical length are excluded, not assigned length zero or estimated from genomic span (BAM TLEN). The distribution therefore describes the **resolved subset**, not the entire library.
 
 `resolved` is the sum of the histogram counts; compare it with `mapping_summary.mapped` for the denominator. `p25_bp`, `median_bp`, and `p75_bp` are the observed lengths at the 25th, 50th, and 75th percentiles by nearest rank (the lower middle length for an even-sized median). With no resolved mapped fragments the histogram is empty and all three percentiles are null. The HTML chart groups adjacent lengths into equal-width bins for display; JSON retains the count at each individual length.
+
+### `bisulfite_strands`
+
+Every mapped single-end read or read pair contributes exactly once, before duplicate grouping. The sum of `ot`, `ctot`, `ctob`, `ob`, and `unclassified` equals `mapping_summary.mapped`. Unmapped fragments do not contribute. Two mates on the same source count once, even when they do not overlap. A fragment with only R2 aligned is still classified in the orientation of R1.
+
+The four named strands require a single source and a fragment MAPQ of at least 20. Split or tied placements, and fragments with a lower or missing MAPQ, are unclassified. A strand's percentage is its share of the sum of the four named strands, not of all mapped fragments. Unclassified fragments can still yield methylation observations at a resolved source.
+
+| Strand | R1 orientation against the reference | Reference conversion |
+| --- | --- | --- |
+| OT | Forward | C→T |
+| CTOT | Reverse | C→T |
+| CTOB | Forward | G→A |
+| OB | Reverse | G→A |
+
+Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A zero for a strand that was not searched does not measure its frequency in the library. The HTML table is shown for non-directional mapping, which searches all four. Use the observed distribution to check the library protocol, not to identify a kit, estimate conversion efficiency, or select a direction automatically.
 
 ### Other counts
 
@@ -153,7 +169,7 @@ The maps use different denominators. `final_support` assigns each existing call 
 
 ## HTML
 
-`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, depth, M-bias, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.
+`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, depth, M-bias, bisulfite strands for non-directional runs, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.
 
 The mapping table counts mapped fragments with or without a detected equal-best alternative. Not finding a tie does not imply a unique or high-confidence placement.
 

@@ -176,6 +176,7 @@ mod tests {
             preparer: Preparer {
                 grouping: Default::default(),
                 bam: None,
+                count_strands: false,
             },
             meth: None,
             catalog: &catalog,
