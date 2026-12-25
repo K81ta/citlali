@@ -194,8 +194,9 @@ pub struct RawObservation {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ComponentAssignmentPiece {
     pub reference_range: Range<u64>,
-    /// Part of a weak assignment whose raw-to-reference mapping is
-    /// preserved by every retained close competitor.
+    /// The part in which every close competitor places each base at the same
+    /// coordinate. Absent if there is no such part, if one of them may have
+    /// been left out, or if the fragment has no close competitor at all.
     pub shared_reference_range: Option<Range<u64>>,
     pub raw_intervals: Vec<ComponentRawInterval>,
 }
@@ -270,11 +271,10 @@ pub struct FragmentRecord {
 /// The rule that admits a correspondence to quantification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CorrespondenceAcceptance {
-    Mapq,
-    /// Every close competitor keeps this raw base at the same coordinate.
-    SharedRange,
-    /// The fragment ties, but no competitor changes this source.
-    TiedSingleSource,
+    /// The fragment has no close competitor.
+    Unrivaled,
+    /// Every close competitor places this base at the same coordinate.
+    Shared,
 }
 
 enum SourceAcceptance {
@@ -375,19 +375,14 @@ impl FragmentRecord {
             + confidence
     }
 
-    /// The MAPQ of one genomic source. Only competitors that change its span,
-    /// chemistry or raw assignment count, so a tie elsewhere in the fragment
-    /// does not lower it.
+    /// The MAPQ of one genomic source. Competitors that keep at least half of
+    /// the bases of each of its mates in place do not count, so a tie elsewhere
+    /// in the fragment or a shifted junction does not lower it.
     pub(crate) fn source_mapq(&self, source: usize) -> u8 {
         let component = &self.component_confidence[source];
         let quality =
             (component.evidence.placement).mapq(self.search_limited, self.source_tied(source));
-        // With truncated search, a short piece of a tied fragment may only
-        // look fixed because the other copies of its seed were never located.
-        if self.equal_best_distinct_identity
-            && self.search_limited
-            && !self.covers_template_read(&component.assignment)
-        {
+        if self.other_copies_may_be_unseen(&component.assignment) {
             return quality.min(MIN_CORRESPONDENCE_QUALITY - 1);
         }
         quality
@@ -398,6 +393,14 @@ impl FragmentRecord {
     pub(crate) fn has_confident_source(&self) -> bool {
         (0..self.component_confidence.len())
             .any(|source| self.source_mapq(source) >= MIN_CORRESPONDENCE_QUALITY)
+    }
+
+    /// With truncated search, a short piece of a tied fragment may only look
+    /// fixed because the other copies of its seed were never located.
+    fn other_copies_may_be_unseen(&self, assignment: &ComponentAssignment) -> bool {
+        self.equal_best_distinct_identity
+            && self.search_limited
+            && !self.covers_template_read(assignment)
     }
 
     fn covers_template_read(&self, assignment: &ComponentAssignment) -> bool {
@@ -433,19 +436,37 @@ impl FragmentRecord {
         }
     }
 
+    /// Whether another placement of the fragment is too close to be excluded.
+    fn has_close_competitor(&self) -> bool {
+        self.equal_best_distinct_identity
+            || self.mapq_evidence.is_some_and(|evidence| {
+                evidence.best_competitor_score.is_some_and(|score| {
+                    !sufficient(
+                        margin_phred(evidence.best_score, score),
+                        self.search_limited,
+                    )
+                })
+            })
+    }
+
+    /// The rule for the bases of a source that has enough support. A high
+    /// MAPQ is not enough: it admits competitors at the same locus that move
+    /// some of the bases.
     fn source_acceptance(&self, index: usize) -> Option<CorrespondenceAcceptance> {
-        let confident = self.source_mapq(index) >= MIN_CORRESPONDENCE_QUALITY;
-        if self.equal_best_distinct_identity {
-            return confident.then_some(CorrespondenceAcceptance::TiedSingleSource);
+        let component = &self.component_confidence[index];
+        let evidence = component.evidence.placement;
+        if evidence.unresolved_competitor
+            || evidence.aligned_atoms.min(evidence.seed_supported_atoms)
+                < u64::from(MIN_CORRESPONDENCE_QUALITY)
+            || self.other_copies_may_be_unseen(&component.assignment)
+        {
+            return None;
         }
-        if confident {
-            return Some(CorrespondenceAcceptance::Mapq);
-        }
-        let evidence = self.component_confidence[index].evidence.placement;
-        (!evidence.unresolved_competitor
-            && evidence.aligned_atoms.min(evidence.seed_supported_atoms)
-                >= u64::from(MIN_CORRESPONDENCE_QUALITY))
-        .then_some(CorrespondenceAcceptance::SharedRange)
+        Some(if self.has_close_competitor() {
+            CorrespondenceAcceptance::Shared
+        } else {
+            CorrespondenceAcceptance::Unrivaled
+        })
     }
 
     fn apply_source_acceptance(
@@ -454,20 +475,13 @@ impl FragmentRecord {
         rule: CorrespondenceAcceptance,
         correspondence: &RawReferenceInvariant,
     ) -> Option<CorrespondenceAcceptance> {
-        // Unlike MAPQ and the tie check, membership of the shared range
-        // depends on this particular reference coordinate.
-        if rule == CorrespondenceAcceptance::SharedRange {
+        if rule == CorrespondenceAcceptance::Shared {
             let coordinate = correspondence.reference_coordinate?;
-            if !self.component_confidence[index]
-                .assignment
-                .pieces
+            let pieces = &self.component_confidence[index].assignment.pieces;
+            if !(pieces
                 .iter()
-                .any(|piece| {
-                    piece
-                        .shared_reference_range
-                        .as_ref()
-                        .is_some_and(|r| r.contains(&coordinate))
-                })
+                .filter_map(|p| p.shared_reference_range.as_ref()))
+            .any(|shared| shared.contains(&coordinate))
             {
                 return None;
             }

@@ -556,9 +556,8 @@ struct QuantificationTrace {
 /// Raw observations by the rule that admits their correspondence.
 #[derive(Default, Clone, Copy, Serialize)]
 pub(crate) struct AcceptanceTally {
-    mapq_ge_20: u64,
-    shared_range_exception: u64,
-    tied_single_source_exception: u64,
+    no_close_competitor: u64,
+    shared_by_close_competitors: u64,
     rejected: u64,
     /// Withdrawn by the finalizer or never aligned, whatever the confidence.
     without_coordinate: u64,
@@ -574,11 +573,8 @@ impl AcceptanceTally {
             &mut self.without_coordinate
         } else {
             match acceptance {
-                Some(CorrespondenceAcceptance::Mapq) => &mut self.mapq_ge_20,
-                Some(CorrespondenceAcceptance::SharedRange) => &mut self.shared_range_exception,
-                Some(CorrespondenceAcceptance::TiedSingleSource) => {
-                    &mut self.tied_single_source_exception
-                }
+                Some(CorrespondenceAcceptance::Unrivaled) => &mut self.no_close_competitor,
+                Some(CorrespondenceAcceptance::Shared) => &mut self.shared_by_close_competitors,
                 None => &mut self.rejected,
             }
         } += 1;
@@ -1007,9 +1003,8 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         masks.unanchored_tail += m.masked_atoms.unanchored_tail;
         masks.state_dependent_cpg += m.masked_atoms.state_dependent_cpg;
         let a = &f.quantification.acceptance;
-        acceptance.mapq_ge_20 += a.mapq_ge_20;
-        acceptance.shared_range_exception += a.shared_range_exception;
-        acceptance.tied_single_source_exception += a.tied_single_source_exception;
+        acceptance.no_close_competitor += a.no_close_competitor;
+        acceptance.shared_by_close_competitors += a.shared_by_close_competitors;
         acceptance.rejected += a.rejected;
         acceptance.without_coordinate += a.without_coordinate;
     }

@@ -856,8 +856,7 @@ def score_stages(truths, trace, injected=False):
         'routes': table(routes, ('complete', 'partial', 'unavailable', 'none'), total),
     }
     if acceptance:
-        result['acceptance'] = table(acceptance, ('mapq_ge_20', 'shared_range_exception',
-                                                  'tied_single_source_exception',
+        result['acceptance'] = table(acceptance, ('no_close_competitor', 'shared_by_close_competitors',
                                                   'rejected', 'without_coordinate'), acceptance.total())
     return result
 

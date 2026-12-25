@@ -484,7 +484,12 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                     witnessed == result.best.as_ref().unwrap().score
                 );
             } else {
-                assert_eq!(component.evidence.placement.best_competitor_score, None);
+                // One that was not solved is too far behind to matter.
+                let placement = component.evidence.placement;
+                assert!(placement.best_competitor_score.is_none_or(|score| {
+                    let margin = crate::mapper::mapq::margin_phred(placement.best_score, score);
+                    crate::mapper::mapq::negligible(margin, result.search_limited)
+                }));
             }
             let assigned = &component.assignment.pieces[0].raw_intervals;
             let offsets: Vec<_> = selected
@@ -626,40 +631,53 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
             let others = [selected, alternative];
             assert_eq!(common(&others, complete), range);
             assert_eq!(common(&others, limited), None);
-            // Placements left out of a full list may lie elsewhere. They
+            // A close placement that lacks the first base leaves the others.
+            // Those left out of a full list may move more of them. They
             // matter within the same margins.
+            let mut shorter = others[0].clone();
+            let piece = &mut shorter.components[3];
+            assert_eq!(piece.span.orientation, GenomicOrientation::Forward);
+            piece.first += 1;
+            piece.span.start += 1;
+            let part = Some(retained.start + 1..retained.end);
             let limit = SearchPolicy::witnesses();
             let behind = |nats: i64| primary.score - (nats << 32);
-            for (nats, search, expected) in [
-                (4, complete, None),
-                (5, complete, range.clone()),
-                (5, limited, None),
-                (7, limited, range.clone()),
+            for (nats, search, distant) in [
+                (4, complete, false),
+                (5, complete, true),
+                (5, limited, false),
+                (7, limited, true),
             ] {
-                // Of those that were refined, the best score is known.
-                let refined = Overflow {
-                    coarse_overflow: false,
-                    omitted_score: Some(behind(nats)),
-                };
-                let mut far = vec![others[0].clone(); limit];
-                far[1..].fill(Ranked {
-                    score: behind(9),
-                    ..others[0].clone()
-                });
-                assert_eq!(common_with(&far, refined, search), expected);
-                // The others count with the last place of the refined list,
-                // not with a competitor that was kept beyond it.
-                let coarse = Overflow {
-                    coarse_overflow: true,
-                    omitted_score: None,
-                };
-                let mut full = far;
-                full[1..limit - 1].fill(Ranked {
-                    score: behind(nats),
-                    ..others[0].clone()
-                });
-                assert_eq!(common_with(&full, coarse, search), expected);
-                assert_eq!(common(&full, search), range);
+                for (other, all, expected) in [
+                    (&shorter, &part, if distant { &part } else { &None }),
+                    // Those left out keep a source that no close one changes.
+                    (&others[0], &range, &range),
+                ] {
+                    // Of those that were refined, the best score is known.
+                    let refined = Overflow {
+                        coarse_overflow: false,
+                        omitted_score: Some(behind(nats)),
+                    };
+                    let mut far = vec![other.clone(); limit];
+                    far[1..].fill(Ranked {
+                        score: behind(9),
+                        ..other.clone()
+                    });
+                    assert_eq!(&common_with(&far, refined, search), expected);
+                    // The others count with the last place of the refined
+                    // list, not with a competitor that was kept beyond it.
+                    let coarse = Overflow {
+                        coarse_overflow: true,
+                        omitted_score: None,
+                    };
+                    let mut full = far;
+                    full[1..limit - 1].fill(Ranked {
+                        score: behind(nats),
+                        ..other.clone()
+                    });
+                    assert_eq!(&common_with(&full, coarse, search), expected);
+                    assert_eq!(&common(&full, search), all);
+                }
             }
         }
         assert_eq!(

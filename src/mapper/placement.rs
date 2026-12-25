@@ -563,8 +563,9 @@ impl<'a> Mapper<'a> {
                         .map(|candidate| candidate.components.len())
                         .max()
                         .unwrap_or(0))
+                    * 2
                     * std::mem::size_of::<std::ops::Range<usize>>()
-                + sources * std::mem::size_of::<bool>(),
+                + (sources + atoms) * std::mem::size_of::<bool>(),
         )?;
         let mut segments = Vec::with_capacity(sources);
         let mut cursor = 0;
@@ -702,7 +703,9 @@ fn witness_bytes(ranked: &[Ranked]) -> usize {
 impl Mapper<'_> {
     /// Keep the best distinct candidates. If copies of one source fill the
     /// list, another source of the best placement may have no competitor in
-    /// it, so the best candidate that changes such a source is kept as well.
+    /// it, so the best candidate that moves such a source is kept as well. So
+    /// is the best one that changes any of its bases, which can be at the same
+    /// locus: it tells whether those left out agree on each base.
     /// Returns the best score among those left out.
     fn rank_witnesses(&self, candidates: &mut Vec<Ranked>) -> Option<i64> {
         candidates.sort_unstable_by(|a, b| a.cmp_identity(b).then_with(|| b.score.cmp(&a.score)));
@@ -715,10 +718,15 @@ impl Mapper<'_> {
         let best = &candidates[0];
         let relation = self.profiles.relation(best.relation);
         let changes: Vec<_> = (self.source_groups(&best.components, &relation).into_iter())
-            .filter_map(|group| {
+            .flat_map(|group| {
                 let source = &best.components[group];
-                (candidates.iter()).position(|c| !self.keeps_source(&relation, source, c))
+                let find = |changes: &dyn Fn(&Ranked) -> bool| candidates.iter().position(changes);
+                [
+                    find(&|c| !self.keeps_locus(&relation, source, c)),
+                    find(&|c| !self.keeps_assignment(&relation, source, c)),
+                ]
             })
+            .flatten()
             .collect();
         let mut omitted = None;
         let mut index = 0;
@@ -731,26 +739,6 @@ impl Mapper<'_> {
             kept
         });
         omitted
-    }
-
-    /// Whether another placement has the same source with the same bases.
-    fn keeps_source(&self, relation: &Relation, source: &[Component], other: &Ranked) -> bool {
-        // Most changed sources need no grouping.
-        if !other.components.iter().any(|c| c.span == source[0].span) {
-            return false;
-        }
-        let competing = self.profiles.relation(other.relation);
-        self.source_groups(&other.components, &competing)
-            .into_iter()
-            .any(|group| {
-                confidence::same_source_assignment(
-                    &self.profiles,
-                    relation,
-                    source,
-                    &competing,
-                    &other.components[group],
-                )
-            })
     }
 
     fn source_groups(

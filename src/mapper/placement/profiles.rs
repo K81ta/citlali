@@ -147,6 +147,15 @@ impl<'a> Profiles<'a> {
         }
     }
 
+    /// The atoms that hold a base of this mate.
+    pub(super) fn mate_atoms(&self, r: &Relation, role: ReadRole) -> std::ops::Range<usize> {
+        let bases = self.raw[role.index()].len().min(r.length);
+        match role {
+            ReadRole::R1 => 0..bases,
+            ReadRole::R2 => r.length - bases..r.length,
+        }
+    }
+
     fn indices(&self, r: &Relation, q: usize) -> [Option<usize>; 2] {
         crate::fragment::observation_offsets(q, r.length, [self.raw[0].len(), self.raw[1].len()])
     }
