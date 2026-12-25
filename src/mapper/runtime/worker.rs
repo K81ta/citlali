@@ -689,6 +689,162 @@ mod tests {
         }
     }
 
+    /// Whether an overlap of two mates needs no second search, after the first
+    /// bases of R1 were trimmed.
+    fn is_settled(reference: &[u8], reads: [&[u8]; 2], trim: u32) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("ref.fa"), [b">chr1\n", reference, b"\n"].concat()).unwrap();
+        for (name, read) in ["1.fq", "2.fq"].into_iter().zip(reads) {
+            let record = [
+                b"@fragment\n",
+                read,
+                b"\n+\n",
+                &vec![b'I'; read.len()],
+                b"\n",
+            ];
+            std::fs::write(path(name), record.concat()).unwrap();
+        }
+        prepare_reference(&path("ref.fa"), &path("ref")).unwrap();
+        let reference = CanonicalReference::open(&path("ref")).unwrap();
+        let index = SearchIndex::open(&path("ref"), SearchSpace::Dna, &reference).unwrap();
+        let batch = InputReader::new(vec![FastqInput::paired(path("1.fq"), path("2.fq"))], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
+            .with_primer_lengths([trim, 0])
+            .interpret(raw)
+            .unwrap();
+        assert!(interpretation.without_direct_overlap().is_some());
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let memory = MemoryBudget::new(64 << 20).unwrap();
+        let mode = AnalysisMode::Dna;
+        let bases = reference.contigs().iter().map(|c| c.base_length).sum();
+        let policy = ProductionMappingPolicy::for_reference(mode, bases);
+        let windows = discover_candidate_windows(
+            evidence,
+            &reference,
+            std::slice::from_ref(&index),
+            mode,
+            &memory,
+            0,
+        )
+        .unwrap();
+        let mut mapper = Mapper::new(
+            windows,
+            evidence,
+            &reference,
+            policy.score,
+            policy.validity_floor.score(),
+            &memory,
+            0,
+        )
+        .unwrap();
+        let found = mapper.search().unwrap();
+        mapper.settled(&found)
+    }
+
+    /// A fragment of 180 bases in a longer reference.
+    fn embedded_fragment() -> (Vec<u8>, Vec<u8>) {
+        let mut state = 23;
+        let [before, fragment, after] = [600, 180, 600].map(|n| random_bases(&mut state, n));
+        ([&before[..], &fragment, &after].concat(), fragment)
+    }
+
+    /// The mates of a fragment, with these numbers of bases.
+    fn mates(fragment: &[u8], [r1, r2]: [usize; 2]) -> [Vec<u8>; 2] {
+        let r2 = &fragment[fragment.len() - r2..];
+        [fragment[..r1].to_vec(), reverse_complement(r2)]
+    }
+
+    fn settled_pair(reference: &[u8], fragment: &[u8], lengths: [usize; 2], trim: u32) -> bool {
+        let [r1, r2] = mates(fragment, lengths);
+        is_settled(reference, [&r1, &r2], trim)
+    }
+
+    fn unalign(bases: &mut [u8]) {
+        for base in bases {
+            *base = complement(*base);
+        }
+    }
+
+    #[test]
+    fn an_unaligned_end_needs_enough_aligned_bases_of_its_own_mate() {
+        // The mates share 60 bases, and each has read another 60 alone.
+        let (reference, fragment) = embedded_fragment();
+        for (aligned, settled) in [(60, true), (12, true), (11, false), (0, false)] {
+            let unaligned = 60 - aligned;
+            let mut start = fragment.clone();
+            unalign(&mut start[..unaligned]);
+            let mut end = fragment.clone();
+            unalign(&mut end[180 - unaligned..]);
+            for changed in [start, end] {
+                let found = settled_pair(&reference, &changed, [120; 2], 0);
+                assert_eq!(found, settled, "{aligned} aligned bases");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unaligned_end_of_a_mate_without_own_bases_is_no_reason() {
+        let (reference, mut fragment) = embedded_fragment();
+        unalign(&mut fragment[..20]);
+        assert!(settled_pair(&reference, &fragment, [180; 2], 0));
+        assert!(settled_pair(&reference, &fragment, [120, 180], 0));
+        // Here R1 alone has read the unaligned bases.
+        unalign(&mut fragment[20..55]);
+        assert!(!settled_pair(&reference, &fragment, [180, 120], 0));
+    }
+
+    #[test]
+    fn trimmed_bases_do_not_question_or_support_an_overlap() {
+        let (reference, mut fragment) = embedded_fragment();
+        unalign(&mut fragment[..50]);
+        assert!(!settled_pair(&reference, &fragment, [120; 2], 0));
+        assert!(!settled_pair(&reference, &fragment, [120; 2], 49));
+        assert!(settled_pair(&reference, &fragment, [120; 2], 50));
+        // R1 keeps no base that R2 has not read.
+        unalign(&mut fragment[50..65]);
+        assert!(!settled_pair(&reference, &fragment, [120; 2], 59));
+        assert!(settled_pair(&reference, &fragment, [120; 2], 60));
+    }
+
+    #[test]
+    fn own_bases_do_not_outweigh_the_other_reasons_for_a_second_search() {
+        let (reference, mut fragment) = embedded_fragment();
+        unalign(&mut fragment[..5]);
+        let settled =
+            |reference: &[u8], fragment: &[u8]| settled_pair(reference, fragment, [120; 2], 0);
+        assert!(settled(&reference, &fragment));
+
+        let mut mismatch = fragment.clone();
+        unalign(&mut mismatch[90..91]);
+        assert!(!settled(&reference, &mismatch));
+
+        let gap = [&fragment[..88], &fragment[91..]].concat();
+        assert!(!settled(&reference, &gap));
+
+        assert!(!settled(&reference.repeat(2), &fragment));
+
+        // 40 bases from elsewhere leave R1 20 aligned bases of its own.
+        let split = [&reference[100..140], &fragment[40..]].concat();
+        assert!(!settled(&reference, &split));
+    }
+
+    #[test]
+    fn a_short_mate_at_a_false_overlap_is_recovered_by_separate_search() {
+        // R2 has read only five bases beyond the repeat that looks shared.
+        let mut state = 7;
+        let [left, repeat, middle, right] = [70, 60, 60, 5].map(|n| random_bases(&mut state, n));
+        let locus = [&left[..], &repeat, &middle, &repeat, &right].concat();
+        let r2 = reverse_complement(&locus[locus.len() - 65..]);
+        let r1 = &locus[..130];
+        map_near_copy([&locus, r1, &r2], &MARGINS[0].1, [false; 2], true);
+    }
+
     #[test]
     fn an_overlap_allows_for_the_limits_of_a_later_search() {
         let mut state = 7;

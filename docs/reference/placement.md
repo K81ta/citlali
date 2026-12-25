@@ -12,9 +12,12 @@ A clear overlap identifies the fragment end even if the adapter is unknown. If a
 
 An overlap accepted without adapter evidence is still checked after placement. CITLALI searches the mates again as separated reads if the placement of the overlap
 
-- is missing, split, gapped or clipped, not counting trimmed bases;
+- is missing, split or gapped;
+- leaves an end of the fragment unaligned, and fewer than 12 of the bases that only the mate at this end has read are aligned;
 - is less than 20 Phred ahead of a competitor; or
 - scores at least one substitution below a perfect match.
+
+Trimmed bases do not count, neither as unaligned nor as aligned. If the other mate has read all bases of the mate at the unaligned end, that end is no reason to search again. Aligned bases include mismatches, which the score reflects.
 
 The placements from both searches then compete under the same score. If the overlap wins, only the limits reached by its own search affect its confidence.
 
