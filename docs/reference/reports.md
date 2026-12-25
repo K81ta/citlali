@@ -78,8 +78,8 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `methylation_details` | Molecule-site counts, site depth, and confidence rejection counts |
 | `mbias` | Cycle summaries; omitted for BAM-only output or with `--no-mbias` |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file. Zero when methylation was quantified without selecting `coverage`; null when methylation was not quantified. |
-| `unavailable_molecule_keys` | Fragments considered unavailable by the WGBS grouping policy, including partial-endpoint candidates |
-| `methylation_confidence_rejected_fragments` | Eligible fragments rejected by the methylation correspondence confidence checks |
+| `unavailable_molecule_keys` | With coordinate grouping, fragments without a complete key, including partial-endpoint candidates. With `--no-dedup`, unmapped fragments. |
+| `methylation_confidence_rejected_fragments` | Fragments processed without partial-endpoint handling for which no saved observation passes the correspondence confidence checks |
 | `methylation_evidence_rows` | Cytosine-site rows sent to molecule/site aggregation |
 | `molecule_site_calls` | Molecule/site outcomes, including NoCall |
 | `methylation_no_calls` | Inconclusive molecule/site calls |
@@ -101,7 +101,7 @@ The output stages also perform work during streaming and molecule grouping. The 
 
 ### `molecule_summary`
 
-With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. `key_counts` records the current invocation's complete keys and reasons a complete key was unavailable, before partial-end handling. An incomplete key may still permit methylation calls from a partial fragment. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each eligible fragment forms its own group, duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
+With `policy: coordinate`, `eligible_fragments` counts fragments with complete keys, `groups` counts distinct families, and `duplicates` counts additional members beyond the selected family representatives. `class_size_histogram` maps family size to family count. `key_counts` records the current invocation's complete keys and reasons a complete key was unavailable, before partial-end handling. An incomplete key may still permit methylation calls from a partial fragment. These are also the counts used for the HTML duplicate-check note. With `policy: none`, `key_counts` is absent and each mapped fragment forms its own group when quantification runs, even if it contributes no usable cytosine observations. Duplicate count is zero, and no family-size histogram is calculated. When grouping is off and only BAM is requested, the whole summary is null; `execution_summary.molecule_grouping` still records the policy.
 
 ### `methylation_settings`
 
@@ -139,7 +139,7 @@ When `cpg-report` is selected, `execution_summary.cpg_report` gives the same fie
 
 The report includes M-bias when quantifying methylation unless `--no-mbias` is given. The optional object contains three maps from a 1-based position to counts of raw observations. Each entry has `r1` and `r2` arrays of CG, CHG, and CHH counts, in this order, with `c2t_m`, `c2t_u`, `g2a_m`, and `g2a_u` fields.
 
-- `pre_exclusion` counts compatible physical observations with a confident saved correspondence from fragments passed to methylation processing. It counts before methylation end exclusions and molecule-site reduction, so both overlapping mates and duplicate reads can contribute. Some mapped fragments never enter methylation processing under the selected grouping policy. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
+- `pre_exclusion` counts compatible physical observations with a confident saved correspondence from fragments passed to methylation processing. It counts before methylation end exclusions and molecule-site reduction, so both overlapping mates and duplicate reads can contribute. Grouping may exclude some mapped fragments before confidence checks. The [tied-placement rules](methylation.md#tied-placements) also apply to these observations. Bases removed from template evidence, missing or ambiguous correspondences, technical bases, and unresolved sequence contexts do not count.
 - `final_support` counts one observation for each final M or U molecule-site call in an identified context. The highest-Phred observation agreeing with the final call is chosen; ties prefer R1 and then the smaller raw cycle. NoCall and unresolved contexts do not count. Summed over mates, cycles, and chemistries, its M and U totals match the corresponding rows of `context_calls`.
 - `far_end` counts the `pre_exclusion` observations of the reads that reach the far end of their fragment, by distance from that end. Key 1 is the last base before the adapter, where the other mate starts. The other two maps use the sequencing cycle as their key.
 
