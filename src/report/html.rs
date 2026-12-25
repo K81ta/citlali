@@ -423,7 +423,20 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
     let ends = &ends[..if single_end { 1 } else { 2 }];
     html.push_str("<h2 id=\"mbias\">M-bias</h2><p class=\"soft\">Methylation by distance from the ends of each read. The actual 3′ end is the last base of the fragment, before the adapter. Only reads that reach it count there.");
     if !single_end {
-        html.push_str(" The other mate starts there, but its 5′ chart counts all of its reads, so the two charts can differ. The lines should be flat. Compare each end with the level further inside the read, and check the number of calls in the table. A rise or fall near an end usually comes from library preparation. <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 but keeps the bases that R1 reads at the same place. <code>--ignore 0,10 --ignore-3p 10,0 --end-3p fragment</code> leaves out both.");
+        html.push_str(" The other mate starts there, but its 5′ chart can include observations from reads whose mates stop inside the fragment.");
+    }
+    html.push_str(" The charts count only cytosine observations with a confident saved placement.");
+    if single_end {
+        html.push_str(
+            " When grouping duplicates by position, a single-end read needs a usable 5′ placement.",
+        );
+    } else {
+        html.push_str(" When grouping duplicates by position, a pair can sometimes contribute with just one usable 5′ placement if its origin is clear enough to count that end separately. If neither 5′ end has a usable placement, the pair does not contribute.");
+    }
+    html.push_str(" With <code>--no-dedup</code>, a fragment does not contribute if it is unmapped or has distinct whole-fragment placements tied for best.");
+    html.push_str(" Look for a stretch with a fairly steady methylation level further inside the same curve and compare the end with it. A sustained rise or fall near an end often points to library preparation bias. Before excluding bases, hover over the affected positions to check their methylated and total observation counts. The table shows percentages, including positions omitted from the plotted lines at low depth.");
+    if !single_end {
+        html.push_str(" <code>--ignore 0,10</code>, for example, leaves out the first 10 bases of R2 but keeps the bases that R1 reads at the same place. <code>--ignore 0,10 --ignore-3p 10,0 --end-3p fragment</code> leaves out both.");
     }
     if [five, three] != [[0; 2]; 2] {
         html.push_str(" Shaded bases were left out of the calls.");
@@ -450,9 +463,8 @@ fn mbias(html: &mut String, data: &MbiasData, five: [u64; 2], three: [u64; 2], s
             .values()
             .all(|evidence| (0..3).all(|i| calls(evidence, end.mate, i).1 == 0))
         {
-            put!(
-                html,
-                "<p class=\"soft\">No {mate} read reaches the end of its fragment.</p></section>"
+            html.push_str(
+                "<p class=\"soft\">No qualifying observations at this end.</p></section>",
             );
             continue;
         }
