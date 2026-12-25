@@ -799,7 +799,11 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
     let mut supplementary = 0;
     for record in bam.record_bufs(&header).map(Result::unwrap) {
         assert_eq!(record.mapping_quality().unwrap().get(), 0);
-        assert!(!record.flags().is_duplicate());
+        // The fixed source identifies the copies, although the repeat ties.
+        assert_eq!(
+            record.flags().is_duplicate(),
+            record.name().unwrap() == "second"
+        );
         supplementary += usize::from(record.flags().is_supplementary());
         assert_eq!(
             record.data().get(b"YD"),

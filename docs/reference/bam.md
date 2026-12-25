@@ -61,24 +61,21 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 ## Duplicate marking
 
-Fragments are grouped as duplicates if they have the same mapped template 5′ ends and orientations and, for WGBS, the same conversion strand. [Chimeric fragments](#chimeric-fragments) must also agree on their sources and junctions. Paired-end input requires both reads’ 5′ ends. Single-end input uses only the read’s own 5′ end, even if an adapter reveals the fragment length. MAPQ plays no role. A tie between distinct placement identities makes duplicate status unresolved before the endpoints are checked. For other mapped fragments, each required endpoint must be supported by all optimal alignments.
+Fragments are grouped as duplicates if their mates have the same **unclipped 5′ ends** and orientations and, for WGBS, the same conversion strands. The unclipped end is where the first base of the read would lie if every base before the first aligned one were aligned as well: `position - offset` for a read on the forward strand, and `position + 1 + offset` for a read on the reverse strand. Copies whose 5′ ends are soft-clipped by different lengths, for example at a tail, a primer or a sequencing error, therefore stay together. The end can lie outside the contig.
+
+Paired-end input requires both reads’ 5′ ends. Single-end input uses only the read’s own 5′ end, even if an adapter reveals the fragment length. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role.
+
+[Split fragments](placement.md) follow the same rule. Only the two outer ends are compared, each with its own contig, orientation and conversion strand. The sources and junctions between them are not, because copies can differ in how much of the junction their reads cover.
+
+If placements tie, the fragment can still be grouped when at least one of its genomic sources is the same in every best placement. The displayed placement then supplies the end of a tied mate. It is chosen in the same way for identical copies, and other molecules must still match at the other end. If every source is tied, the duplicate status is unresolved.
 
 One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
-If the identity of a fragment is incomplete, for example because one mate’s required 5′ end is unresolved, the duplicate flag is not set and `ZD` is `unresolved`. A fragment with a complete key and no matching copy has `ZD:Z:singleton`. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
+If the identity of a fragment is incomplete, for example because one mate has no aligned base, the duplicate flag is not set and `ZD` is `unresolved`. A fragment with a complete key and no matching copy has `ZD:Z:singleton`. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
 
 For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
 
 `export` uses the grouping policy saved by the run. To change it without remapping, use `export --dedup` to enable coordinate grouping or `export --no-dedup` to disable it. The saved artifact is unchanged.
-
-### Chimeric fragments
-
-The genomic sources must agree, in fragment order. Each junction is then compared.
-
-- **A mate spans the junction:** the cut can lie anywhere between the nearest aligned bases. All members of a group must share at least one possible cut at each such junction. A shift that keeps the same base-to-reference matches can therefore leave the group unchanged.
-- **No mate spans the junction:** both reference boundaries that face the junction must agree exactly.
-
-Fragments with matching sources are ordered by the upper bounds of their cuts, then by the lower bounds, in fragment order. Compatible fragments are grouped in that order. With several observed junctions, all remaining candidates are checked before a group closes, even if a fragment in between belongs to another group.
 
 ## CITLALI-specific fields
 

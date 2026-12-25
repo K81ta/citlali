@@ -660,7 +660,7 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
         assert_eq!(
             key.endpoints
                 .iter()
-                .map(|end| end.base_between)
+                .map(|end| end.unclipped_5p)
                 .collect::<Vec<_>>(),
             expected
         );
@@ -852,8 +852,6 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
 
 #[test]
 fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
-    use crate::fragment_record::KeyUnavailableReason;
-
     let sequence = b"CGATAA";
     let (_temp, reference, batch) = fixture(sequence, sequence, None);
     let interpretation = interpretation(&batch);
@@ -900,10 +898,6 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
         before.all_best.as_ref().unwrap().endpoint_boundaries,
         [Some(0), None]
     );
-    assert!(matches!(
-        before.molecule_key(MoleculeGroupingPolicy::Coordinate),
-        MoleculeKeyDerivability::Complete(_)
-    ));
 
     let after = capture(true);
     let common = after.all_best.as_ref().unwrap();
@@ -911,10 +905,9 @@ fn masked_five_prime_endpoint_is_not_replaced_by_an_interior_base() {
     assert_eq!(common.raw_reference[0].reference_coordinate, None);
     assert_eq!(common.raw_reference[1].reference_coordinate, Some(1));
     assert_eq!(before.representative, after.representative);
-    assert_eq!(
-        after.molecule_key(MoleculeGroupingPolicy::Coordinate),
-        MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)
-    );
+    let key = before.molecule_key(MoleculeGroupingPolicy::Coordinate);
+    assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
+    assert_eq!(after.molecule_key(MoleculeGroupingPolicy::Coordinate), key);
 }
 
 #[test]

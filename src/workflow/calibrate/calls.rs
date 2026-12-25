@@ -58,7 +58,7 @@ pub(super) fn compare(before: &Path, after: &Path) -> Result<CallDifference, Str
                 same &= duplicate(&l).is_none() && duplicate(&r).is_none();
                 let left = end_group(&mut l)?;
                 let right = end_group(&mut r)?;
-                if same && left.representative == right.representative && left.cuts == right.cuts {
+                if same && left.representative == right.representative {
                     diff.matched_groups += 1;
                     compare_sites(&left, &right, &mut diff);
                 } else {
@@ -120,7 +120,7 @@ fn compare_sites(l: &GroupCalls, r: &GroupCalls, diff: &mut CallDifference) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment_record::{GenomicOrientation, JunctionCut};
+    use crate::fragment_record::GenomicOrientation;
     use crate::methylation::aggregation::call_records::{Locus, Row};
     use std::{fs::File, io::Write};
     fn write(path: &Path, family: &[u64], selected: u64, sites: &[(u64, u8)], partial: [u64; 3]) {
@@ -134,7 +134,6 @@ mod tests {
             .map(Item::Duplicate)
             .chain([Item::Calls(GroupCalls {
                 representative: selected,
-                cuts: vec![JunctionCut { low: 2, high: 4 }],
                 sites: sites
                     .iter()
                     .map(|(pos, state)| (Locus(0, *pos, GenomicOrientation::Forward), *state))

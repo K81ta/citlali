@@ -608,7 +608,6 @@ pub use catalog::{AdapterCandidateSummary, EvidenceRole, LibraryMetadata, RunSem
 pub use confidence::MapqEvidence;
 pub(crate) use confidence::{margin_phred, negligible, sufficient, MIN_CORRESPONDENCE_QUALITY};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};
-pub(crate) use molecule::JunctionCut;
 pub use molecule::{
     KeyUnavailableReason, MoleculeEndpoint, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability,

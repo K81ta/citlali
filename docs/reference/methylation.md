@@ -185,7 +185,7 @@ Fragments with equally good placements have MAPQ 0 in the BAM. A source of a tie
 - Its quality against competitors that change this source reaches 20.
 - If the [search was limited](placement.md#limits-of-the-search), the source covers the whole template part of at least one read.
 
-A source that is itself tied between genomic copies does not contribute. With coordinate grouping, counting a source in a tied fragment also requires a [pair with exactly one usable 5′ end](#fragments-with-one-known-end). With `--no-dedup`, each mapped fragment is considered without a 5′ endpoint requirement, but it contributes nothing if none of its observations passes the confidence rules. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
+A source that is itself tied between genomic copies does not contribute. These rules are the same with coordinate grouping and with `--no-dedup`. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 
 ### CpGs that count only when methylated
 
@@ -195,11 +195,11 @@ CITLALI estimates whether reading the source’s methylated CpGs as unmethylated
 
 All methylated CpGs of a genomic source are changed together. The source and the alternatives that the search retained are then scored again under the same alignment model, with their insertions and deletions. An alternative can overlap the source on the same contig, as in a tandem repeat. If an alternative gains more than the source and comes within the margin that MAPQ 20 requires (20, or 30 after a [limited search](placement.md#limits-of-the-search)), all CpG calls of that source are withheld.
 
-The BAM alignment, its MAPQ and the other bases of the source stay the same. If a withheld base is the first usable base at a fragment end, that end is unknown for [duplicate marking](bam.md#duplicate-marking). The fragment file stores the decision, so `export` uses the one made during mapping.
+The BAM alignment, its MAPQ and the other bases of the source stay the same. [Duplicate marking](bam.md#duplicate-marking) is not affected. The fragment file stores the decision, so `export` uses the one made during mapping.
 
 ### Fragments with one known end
 
-For paired-end input, a fragment with one resolved and one unresolved 5′ end can add evidence, even when it is split over several genomic sources. Its duplicate status in the BAM stays unresolved. With coordinate grouping enabled, a single-end read whose 5′ end is unresolved does not contribute methylation calls.
+For paired-end input, a fragment with only one placed mate can add evidence, even when that mate is split over several genomic sources. Its known end is the [unclipped 5′ end](bam.md#duplicate-marking) of that mate. Its duplicate status in the BAM stays unresolved.
 
 - If a complete group shares the known end, the fragment is not used.
 - Otherwise, fragments that share the known end are compared as possible copies. Only positions shared by all of them can count, and the highest-ranked copy supplies the bases.
@@ -207,13 +207,10 @@ For paired-end input, a fragment with one resolved and one unresolved 5′ end c
 
 Positions are matched between possible copies as follows.
 
-- **The mates overlap:** a position is defined by the fragment length, offset and orientation. Either mate can supply it.
-- **The mates are separated:** the read with the known end defines positions by read, offset and orientation.
-- **The other read of a separated pair** can add calls if both reads have confident alignments to the same source that do not overlap. CITLALI takes the shortest fragment these alignments allow. Even at that length, the base must lie in the half nearest its own end. R1 takes the middle base of an odd length. Such a base is defined by its nearer end and the distance to it, so two copies read to different lengths do not count it twice.
+- **The fragment length is known:** a position is defined by the length, offset and orientation.
+- **The fragment length is unknown:** the placed read defines positions by read, offset and orientation.
 
-Evidence from a known end or an overlapping fragment takes precedence if the lengths could match. Positions near an uncertain midpoint can be lost.
-
-At a shared site, the reference cytosine, the strand and the direction of the methylation support must agree. A conflict removes that site only, and a mismatch elsewhere has no effect. If fragments that lost opposite ends describe the same position in overlapping mates, only the strongest one counts.
+At a shared site, the reference cytosine, the strand and the direction of the methylation support must agree. A conflict removes that site only, and a mismatch elsewhere has no effect. If fragments that lost different mates describe the same position of a known-length fragment, only the strongest one counts.
 
 These rules are conservative. Different molecules that look the same can be undercounted.
 

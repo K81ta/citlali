@@ -8,6 +8,10 @@ CITLALI identifies PCR copies by their fragment ends, orientation and conversion
 
 Single-end reads have only one sequenced 5′ end for coordinate deduplication. Without read-through into a recognizable adapter, the opposite physical end and insert length are unknown.
 
+## Copies in a repeat can stay separate
+
+When one mate lies in a repeat, duplicate marking uses the displayed one of its equally good placements. Identical copies get the same one. A sequencing error or a [search limit](placement.md#limits-of-the-search) can occasionally change the set of placements for one copy, so that it is displayed at another place and counted as a separate molecule. If every genomic source of a fragment is tied, its duplicate status stays [unresolved](bam.md#duplicate-marking).
+
 ## Mates far apart are not placed as one pair
 
 When the unsequenced gap between two mates exceeds `--max-mate-gap` (default: 1,000 bp) on the reference, CITLALI does not place them as one contiguous fragment. It can still map each mate, but as separate genomic sources of a split fragment and without the proper-pair flag. Raise the limit for a long-insert library; this also allows more distant, same-contig hits to compete as one source. Mates on different contigs cannot form a proper pair regardless of the limit.

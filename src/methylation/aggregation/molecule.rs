@@ -995,7 +995,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
         &mut self,
         key: &[u8],
         ordinal: u64,
-        cuts: &[crate::fragment_record::JunctionCut],
         representative: Option<&MolecularEvidence>,
     ) -> Result<(), String> {
         let Some(journal) = self.calibration.as_mut() else {
@@ -1025,7 +1024,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     .collect();
                 Item::Calls(GroupCalls {
                     representative: ordinal,
-                    cuts: cuts.to_vec(),
                     sites,
                 })
             }

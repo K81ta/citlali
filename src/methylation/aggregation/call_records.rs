@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::molecule::ContextCallCounts;
-use crate::fragment_record::{GenomicOrientation, JunctionCut};
+use crate::fragment_record::GenomicOrientation;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
@@ -20,7 +20,6 @@ pub(crate) struct Locus(pub u64, pub u64, pub GenomicOrientation);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct GroupCalls {
     pub representative: u64,
-    pub cuts: Vec<JunctionCut>,
     pub sites: Vec<(Locus, u8)>, // Native reducer order: M, U, NoCall.
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,7 +183,6 @@ mod tests {
                 key,
                 Item::Calls(GroupCalls {
                     representative: 500,
-                    cuts: Vec::new(),
                     sites: vec![
                         (Locus(0, 4, GenomicOrientation::Forward), 1),
                         (Locus(0, 5, GenomicOrientation::Reverse), 2),
