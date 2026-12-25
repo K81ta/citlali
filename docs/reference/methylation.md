@@ -197,6 +197,13 @@ All methylated CpGs of a genomic source are changed together. The source and the
 
 The BAM alignment, its MAPQ and the other bases of the source stay the same. [Duplicate marking](bam.md#duplicate-marking) is not affected. The fragment file stores the decision, so `export` uses the one made during mapping.
 
+### Bases without a certain coordinate
+
+A read base counts only if its reference coordinate is certain. CITLALI withholds bases, but still shows them in the BAM, in these cases among others:
+
+- **Next to an insertion in a repeat:** the base would get another coordinate if the insertion moved to another [plausible position](placement.md#position-of-an-insertion). In a CG repeat, this can apply to all CpGs of the repeat.
+- **Next to unassigned bases:** the end of the alignment could be left unassigned as well, because the evidence for aligning it is below 19 to 1. An insertion or deletion within that end counts against it with its gap cost. For example, seven high-quality matches between a one-base deletion and a soft clip are withheld. The same holds if the gap lies in a repeat next to these matches. Whether the end is certain is judged on the best alignment, not on the displayed position of an insertion.
+
 ### Bases next to a junction
 
 In a chimeric WGBS fragment, bases inserted at the junction can match the neighboring reference by chance. They were not converted, so they look methylated. CITLALI checks each side of the junction for a run of unconverted **non-CpG** cytosines. The check:
