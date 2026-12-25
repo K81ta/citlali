@@ -27,7 +27,7 @@ use std::{
     time::Instant,
 };
 
-pub(crate) mod calls;
+mod calls;
 mod diagnostics;
 mod plan;
 mod records;
@@ -52,7 +52,7 @@ pub(crate) struct Request {
     pub molecule_grouping: MoleculeGroupingPolicy,
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Counts {
     pub methylated: u64,
     pub unmethylated: u64,
@@ -352,7 +352,11 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         comparisons,
     };
     report::write(staged.path(), &report)?;
-    eprintln!("citlali: {actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s; sort spill high-water {} bytes",map_elapsed.as_secs_f64(),quant_elapsed.as_secs_f64(),spill.high_water_bytes());
+    eprintln!(
+        "citlali: {actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s",
+        map_elapsed.as_secs_f64(),
+        quant_elapsed.as_secs_f64()
+    );
     temp.close().map_err(|e| e.to_string())?;
     staged.publish().map_err(|e| e.to_string())
 }

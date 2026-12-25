@@ -53,7 +53,7 @@ impl SweepRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
 pub(super) struct Condition {
     pub trim: [u32; 4],
     pub ignore: [u32; 4],

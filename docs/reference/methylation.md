@@ -140,14 +140,14 @@ The first version uses four fixed physical-length bins: below 100 bp, 100–149 
 
 ## M-bias
 
-The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots and the corresponding JSON data. This does not change methylation calls. Paired-end data have four charts; single-end data show only R1:
+The HTML report plots the methylation of CpG, CHG and CHH by position in the read. Use `--no-mbias` to omit the plots and the corresponding JSON data. This does not change methylation calls. Paired-end data have four charts; single-end data have the two R1 charts:
 
 - **R1 and R2, 5′ end** count from the first base of the read.
 - **R1 and R2, actual 3′ end** count back from the last base of the fragment, before the adapter. Only reads that reach this base are included.
 
 The other mate starts at the actual 3′ end, but the two charts need not count the same reads. R2's 5′ chart can include observations even when R1 stops inside the fragment. R1's actual 3′ chart uses only R1 reads that reach the fragment end. Look for a stretch with a fairly steady methylation level further inside the same curve and compare the end with it. A sustained rise or fall near an end often points to library preparation bias. Before excluding bases, hover over the affected positions to check their methylated and total observation counts. The table below the charts shows percentages, including for positions omitted from the plotted lines because they have less than one quarter of the observations at the deepest position for that context and read end.
 
-The charts count compatible cytosine observations with a confident saved correspondence, including [observations from tied placements that qualify](#tied-placements). With coordinate grouping, fragments without a usable 5′ end do not contribute. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting.
+The charts count compatible cytosine observations with a confident saved correspondence, including [observations from tied placements that qualify](#tied-placements). With coordinate grouping, fragments without a usable 5′ end do not contribute. Among observations that qualify, overlapping mates and PCR copies can both contribute before end exclusions and molecule-site counting. The charts include observations whose own quality can support a call (currently Phred 9 or above). This applies only to the profiles: observations with lower quality can still support a molecule call when two mates agree.
 
 Shading shows the end positions excluded from methylation counting. A base left out by `--trim` can appear in a chart only if it still has a usable saved correspondence. The report does not suggest trim lengths. See the [JSON fields](reports.md#mbias).
 

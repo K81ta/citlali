@@ -13,6 +13,7 @@ use crate::fragment_record::{
     GenomicOrientation, MappingState, PhysicalResolution, RawObservationKey, SamePhysicalInvariant,
 };
 use crate::input::ReadRole;
+use crate::methylation::aggregation::observation_can_call;
 use crate::methylation::context::{reference_context, reference_strand_base, Conversion};
 use crate::methylation::CytosineContext;
 use crate::reference::CanonicalReference;
@@ -20,12 +21,12 @@ use crate::reference::CanonicalReference;
 const ENDS: [&str; 4] = ["5p", "ordinary-3p", "read-through-3p", "raw-3p"];
 const MATES: [&str; 2] = ["R1", "R2"];
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default)]
 pub(super) struct DiagnosticCycle {
     pub mate: &'static str,
     pub end: &'static str,
     pub bp: u64,
-    /// Rows: CpG, CHG, CHH. Columns: raw methylated and unmethylated observations.
+    /// Rows: CpG, CHG, CHH. Columns: individually callable raw methylated and unmethylated observations.
     pub methylation: [[u64; 2]; 3],
     pub mismatches: u64,
     pub compared: u64,
@@ -73,7 +74,7 @@ impl FragmentLengths {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct PlacementDelta {
     pub gained: u64,
     pub lost: u64,
@@ -472,7 +473,11 @@ impl PlacementDiagnostics {
                 let convertible = expected == unconverted;
                 let converted = convertible && base == converted_base;
                 let mismatch = expected != base && !converted;
-                let context = if !mismatch && physical_known && convertible {
+                let context = if !mismatch
+                    && physical_known
+                    && convertible
+                    && observation_can_call(raw.quality - 33)
+                {
                     match reference_context(reference, ctg, coord, conv)
                         .map_err(|e| e.to_string())?
                     {

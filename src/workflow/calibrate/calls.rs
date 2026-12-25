@@ -4,7 +4,7 @@ use crate::methylation::aggregation::call_records::{Cursor, GroupCalls, Item};
 use std::cmp::Ordering;
 use std::path::Path;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CallDifference {
     pub matched_groups: u64,
     pub left_unmatched_groups: u64,

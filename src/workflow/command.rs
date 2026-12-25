@@ -415,7 +415,8 @@ fn publish(
             scratch.close().map_err(|e| e.to_string())?;
             summary.execution_summary.memory = Some(memory);
             set_published_paths(&mut summary.execution_summary, output, save_fragments);
-            crate::report::write_reports(staged.path(), &summary)?;
+            crate::report::write_reports(staged.path(), &summary)
+                .map_err(|error| error.to_string())?;
             publish_stage(&mut staged, output)?;
             Ok(summary)
         },

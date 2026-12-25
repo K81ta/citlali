@@ -12,7 +12,7 @@ use crate::runtime::budget::MemoryPlan;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,8 +32,6 @@ pub struct MappingReport {
     pub artifact_integrity: Option<String>,
     pub fragments: u64,
     pub mapped: u64,
-    pub equal_best_distinct_identity: u64,
-
     pub unmapped: u64,
     pub counts: MappingCounts,
     pub fragment_lengths: FragmentLengthReport,
@@ -147,11 +145,7 @@ pub struct ExecutionReport {
     pub bam_records: Option<u64>,
     pub mapped_bam_records: Option<u64>,
     pub methylation_sites: Option<u64>,
-    pub unavailable_molecule_keys: Option<u64>,
     pub methylation_confidence_rejected_fragments: Option<u64>,
-    pub methylation_evidence_rows: Option<u64>,
-    pub molecule_site_calls: Option<u64>,
-    pub methylation_no_calls: Option<u64>,
     pub molecule_summary: Option<MoleculeSummary>,
     pub molecule_grouping: MoleculeGroupingPolicy,
     pub per_contig: PerContigReport,
@@ -192,17 +186,15 @@ pub struct ExecutionReport {
     pub wall_time_ms: u64,
 }
 
-pub(crate) fn write_reports(root: &Path, summary: &WorkflowSummary) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(summary).map_err(|error| error.to_string())?;
-    let html = html::render(summary);
-    for (name, bytes) in [
-        ("citlali.json", json.as_slice()),
-        ("citlali.html", html.as_bytes()),
-    ] {
-        let mut file = File::create_new(root.join(name)).map_err(|error| error.to_string())?;
-        file.write_all(bytes).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-    }
+pub(crate) fn write_reports(root: &Path, summary: &WorkflowSummary) -> std::io::Result<()> {
+    let mut json = BufWriter::new(File::create_new(root.join("citlali.json"))?);
+    serde_json::to_writer_pretty(&mut json, summary)?;
+    json.flush()?;
+    json.get_ref().sync_all()?;
+
+    let mut html = File::create_new(root.join("citlali.html"))?;
+    html.write_all(html::render(summary).as_bytes())?;
+    html.sync_all()?;
     Ok(())
 }
 
@@ -243,9 +235,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn html_renders_typed_values_and_escapes_untrusted_metadata() {
-        let report = WorkflowSummary {
+    fn test_report() -> WorkflowSummary {
+        WorkflowSummary {
             mode: "dna",
             mapping_summary: MappingReport {
                 single_end: false,
@@ -255,9 +246,11 @@ mod tests {
                 artifact_integrity: Some("def".into()),
                 fragments: 4,
                 mapped: 3,
-                equal_best_distinct_identity: 1,
                 unmapped: 1,
-                counts: MappingCounts::default(),
+                counts: MappingCounts {
+                    equal_best_distinct_identity: 1,
+                    ..Default::default()
+                },
                 fragment_lengths: FragmentLengthReport::default(),
                 bisulfite_strands: None,
                 end_intervals: FragmentEndIntervals::default(),
@@ -278,11 +271,7 @@ mod tests {
                 bam_records: None,
                 mapped_bam_records: None,
                 methylation_sites: None,
-                unavailable_molecule_keys: None,
                 methylation_confidence_rejected_fragments: None,
-                methylation_evidence_rows: None,
-                molecule_site_calls: None,
-                methylation_no_calls: None,
                 molecule_summary: None,
                 molecule_grouping: MoleculeGroupingPolicy::None,
                 per_contig: PerContigReport::default(),
@@ -313,7 +302,54 @@ mod tests {
                 bam_finish_wall_time_ms: None,
                 wall_time_ms: 26,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn json_preserves_pretty_serialization_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut report = test_report();
+        let mut details = MethylationDetails::default();
+        details.context_calls.cg.methylated = 3;
+        details.context_calls.cg.unmethylated = 6;
+        details.context_calls.cg.no_call = 4;
+        report.execution_summary.methylation_details = Some(details);
+        write_reports(temp.path(), &report).unwrap();
+        let path = temp.path().join("citlali.json");
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(original, serde_json::to_vec_pretty(&report).unwrap());
+        let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        assert_eq!(
+            value["mapping_summary"]["counts"]["equal_best_distinct_identity"],
+            1
+        );
+        assert!(value["mapping_summary"]
+            .get("equal_best_distinct_identity")
+            .is_none());
+        let execution = &value["execution_summary"];
+        for key in [
+            "unavailable_molecule_keys",
+            "methylation_evidence_rows",
+            "molecule_site_calls",
+            "methylation_no_calls",
+        ] {
+            assert!(execution.get(key).is_none(), "{key} is duplicated");
+        }
+        let details = &execution["methylation_details"];
+        assert_eq!(details["context_calls"]["cg"]["no_call"], 4);
+        for key in [
+            "whole_confidence_rejected_fragments",
+            "component_confidence_rejected_fragments",
+        ] {
+            assert!(details.get(key).is_none(), "{key} is not a report metric");
+        }
+        assert!(write_reports(temp.path(), &report).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn html_renders_typed_values_and_escapes_untrusted_metadata() {
+        let report = test_report();
         let html = html::render(&report);
         assert!(html.contains("Read pairs</dt><dd class=\"n\">4<"));
         assert!(html.contains("Mapped</dt><dd class=\"n\">75.0%<"));
@@ -324,5 +360,12 @@ mod tests {
         assert!(html.contains("<h1>A &amp; B</h1>"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
+        assert!(html.contains("R1 0, R2 0 bases"));
+        let mut single = report;
+        single.mapping_summary.single_end = true;
+        let html = html::render(&single);
+        assert!(html.contains("Reads</dt>"));
+        assert!(html.contains("Trimmed at the read start (5′)</th><td>0 bases"));
+        assert!(!html.contains("R2 0 bases"));
     }
 }

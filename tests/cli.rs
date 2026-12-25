@@ -1759,7 +1759,10 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
         &["--direction", "pbat", "--trim", "6"],
     ));
     let report = read_report(&out, "run");
-    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 2);
+    assert_eq!(
+        report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
+        2
+    );
     let per_contig = &report["execution_summary"]["per_contig"];
     assert_eq!(per_contig["multi_contig_fragments"], 2);
     let rows = per_contig["contigs"].as_array().unwrap();
@@ -1858,7 +1861,10 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
     ));
     let report = read_report(&out, "run");
     assert_eq!(report["mapping_summary"]["mapped"], 4);
-    assert_eq!(report["mapping_summary"]["equal_best_distinct_identity"], 3);
+    assert_eq!(
+        report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
+        3
+    );
     let execution = &report["execution_summary"];
     assert_eq!(execution["pat"]["patterns"], 0);
     let mut coverage = String::new();
@@ -1891,11 +1897,9 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
             }
         }
     }
-    for stage in ["pre_exclusion", "final_support"] {
-        let counts = &execution["mbias"][stage]["36"]["r1"][0];
-        assert_eq!(counts["c2t_m"], 2, "{stage}");
-        assert_eq!(counts["c2t_u"], 2, "{stage}");
-    }
+    let counts = &execution["mbias"]["pre_exclusion"]["36"]["r1"][0];
+    assert_eq!(counts["c2t_m"], 2);
+    assert_eq!(counts["c2t_u"], 2);
     let replay = dir.path().join("export");
     cli::assert_success(&export(
         &reference,
@@ -2189,34 +2193,20 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
         execution["methylation_settings"]["end_excluded_bases"],
         serde_json::json!([10, 10])
     );
-    let by_stage = |name: &str| data[name].as_object().unwrap();
-    let counts = |stage: &str, context, state: char| -> u64 {
-        by_stage(stage)
-            .values()
-            .flat_map(|e| ["r1", "r2"].map(|mate| &e[mate][context]))
-            .flat_map(|e| {
-                [format!("c2t_{state}"), format!("g2a_{state}")]
-                    .map(|key| e[&key].as_u64().unwrap())
-            })
-            .sum()
-    };
-    for (i, label) in ["cg", "chg", "chh"].into_iter().enumerate() {
-        for (state, detail) in [('m', "methylated"), ('u', "unmethylated")] {
-            assert_eq!(
-                counts("final_support", i, state),
-                execution["methylation_details"]["context_calls"][label][detail]
-                    .as_u64()
-                    .unwrap()
-            );
-        }
-    }
-    assert!(counts("pre_exclusion", 0, 'u') > counts("final_support", 0, 'u'));
-    assert!(by_stage("pre_exclusion")
-        .keys()
-        .any(|c| c.parse::<u64>().unwrap() <= 10));
-    assert!(by_stage("final_support")
-        .keys()
-        .all(|c| c.parse::<u64>().unwrap() > 10));
+    assert!(data.get("final_support").is_none());
+    let cycles = data["pre_exclusion"].as_object().unwrap();
+    assert!(cycles.keys().any(|c| c.parse::<u64>().unwrap() <= 10));
+    let unmethylated: u64 = cycles
+        .values()
+        .flat_map(|e| ["r1", "r2"].map(|mate| &e[mate][0]))
+        .flat_map(|e| ["c2t_u", "g2a_u"].map(|key| e[key].as_u64().unwrap()))
+        .sum();
+    assert!(
+        unmethylated
+            > execution["methylation_details"]["context_calls"]["cg"]["unmethylated"]
+                .as_u64()
+                .unwrap()
+    );
 
     let html = fs::read_to_string(run.join("citlali.html")).unwrap();
     assert!(html.contains("<h2 id=\"mbias\">"));
