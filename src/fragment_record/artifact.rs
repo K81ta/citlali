@@ -11,7 +11,7 @@ use crate::fragment_record::{
     AllBestInvariant, CapturedFragmentRecord, ComponentConfidence, FragmentRecord, MappingState,
     MappingSummary, MapqEvidence, MoleculeGroupingPolicy, MoleculeKeyDerivability,
     ObservationAnnotation, PhysicalFragmentFacts, RawTemplateRead, RepresentativeAlignment,
-    RunSemanticCatalog, SearchDiagnostics,
+    RunSemanticCatalog,
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
@@ -57,7 +57,7 @@ fn grow_buffer(
 
 pub const EXTENSION: &str = "citlali-fragments";
 /// Increase this whenever the layout below changes. Older files are refused.
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
 const MAGIC: &[u8; 8] = b"CITLFRGZ";
 const BLOCK: &[u8; 4] = b"BLK1";
 const END: &[u8; 4] = b"END1";
@@ -247,7 +247,7 @@ struct WireRecord {
     physical: PhysicalFragmentFacts,
     state: MappingState,
     equal_best_distinct_identity: bool,
-    search: SearchDiagnostics,
+    search_limited: bool,
     #[serde(with = "compact::representative")]
     representative: Option<RepresentativeAlignment>,
     #[serde(with = "compact::common")]
@@ -266,7 +266,7 @@ struct WireRecordRef<'a> {
     physical: PhysicalFragmentFacts,
     state: MappingState,
     equal_best_distinct_identity: bool,
-    search: SearchDiagnostics,
+    search_limited: bool,
     #[serde(with = "compact::representative")]
     representative: &'a Option<RepresentativeAlignment>,
     #[serde(with = "compact::common")]
@@ -285,7 +285,7 @@ impl<'a> From<&'a FragmentRecord> for WireRecordRef<'a> {
             physical: r.physical,
             state: r.state,
             equal_best_distinct_identity: r.equal_best_distinct_identity,
-            search: r.search,
+            search_limited: r.search_limited,
             representative: &r.representative,
             all_best: &r.all_best,
             mapq_evidence: &r.mapq_evidence,
@@ -304,7 +304,7 @@ impl From<WireRecord> for FragmentRecord {
             physical: r.physical,
             state: r.state,
             equal_best_distinct_identity: r.equal_best_distinct_identity,
-            search: r.search,
+            search_limited: r.search_limited,
             representative: r.representative,
             all_best: r.all_best,
             mapq_evidence: r.mapq_evidence,
@@ -1129,7 +1129,7 @@ mod tests {
             physical: PhysicalFragmentFacts::default(),
             state: MappingState::Unmapped,
             equal_best_distinct_identity: false,
-            search: Default::default(),
+            search_limited: false,
             representative: None,
             all_best: None,
             mapq_evidence: None,
@@ -1559,7 +1559,7 @@ mod tests {
             physical: record.physical,
             state: record.state,
             equal_best_distinct_identity: record.equal_best_distinct_identity,
-            search: record.search,
+            search_limited: record.search_limited,
             representative: record.representative.clone(),
             all_best: record.all_best.clone(),
             mapq_evidence: record.mapq_evidence,
@@ -1882,7 +1882,10 @@ mod tests {
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
-        writer.push(&fixture_record(0)).unwrap();
+        // A single short record may be stored verbatim. Exercise the compressed path.
+        for ordinal in 0..4 {
+            writer.push(&fixture_record(ordinal)).unwrap();
+        }
         writer.complete().unwrap();
 
         let mut bytes = std::fs::read(&path).unwrap();

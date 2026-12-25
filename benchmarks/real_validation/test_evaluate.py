@@ -1006,7 +1006,7 @@ class Manifest(unittest.TestCase):
             self.assertIn(text, documented)
         self.assertIn('zlib', tools['environments'])
         self.assertIn('2.2.1', tools['environments'])
-        self.assertIn('mapping_summary.counts.search', self.manifest['evaluation']['search_limited'])
+        self.assertIn('mapping_summary.counts.search_limited', self.manifest['evaluation']['search_limited'])
         for text in self.strings(self.manifest):
             self.assertNotRegex(text, r'(?<!mapping_summary\.)counts\.search')
 

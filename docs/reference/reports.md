@@ -50,16 +50,9 @@ Physical counts describe the original observations and inferred geometry of each
 
 ### Other counts
 
-| Field in `counts.search` | Meaning |
+| Field in `counts` | Meaning |
 | --- | --- |
-| `seed_occurrences` | Pooled occurrence counts from the probed words |
-| `retained_anchors` | Anchors kept for placement |
-| `genomic_candidates` | Merged reference windows across the considered physical relations |
-| `unlocated_occurrences` | Occurrences left unexamined at the limit per word, or because [rarer words suffice](placement.md#searching-for-candidates). Those already ruled out because the bases that follow match worse are not counted. |
-| `anchor_budget_reached` | Fragments that reached the anchor allowance |
-| `route_anchors` | Retained anchors indexed in R1/R2/shared, forward/reverse, and DNA/C2T/G2A order |
-
-These counts describe the finite search. For example, `genomic_candidates` counts the windows scheduled for the selected physical relations, which can include windows skipped by later score bounds. An observed equal-best placement contributes to `equal_best_distinct_identity`. Search limits can affect confidence even when the mapper observes no tie.
+| `search_limited` | Number of fragments for which the [search was limited](placement.md#limits-of-the-search). Each fragment counts once, even if more than one limit applied. |
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 

@@ -2241,7 +2241,7 @@
       "Mapping rate, agreement between tools and replicate concordance are not per-read truth.",
       "Report null and unfavourable results."
     ],
-    "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). Compare it with the search totals under mapping_summary.counts.search in citlali.json, which has no count of limited searches either.",
+    "search_limited": "CITLALI writes no BAM flag for a limited search. evaluate.py gains uses a proxy (ZT 0 and MAPQ 1-20). mapping_summary.counts.search_limited in citlali.json counts fragments with a limited search, regardless of MAPQ.",
     "poly_g": "With --sam, read confident_mapped_fraction (MAPQ >= 20, not ZT:i:1) next to mapped_fraction. In the first 500,000 pairs of SRR19268564 (GSE203292) on full GRCm38.p3, 3.38% of the R2 reads (16,900) have a poly-G tail. CITLALI maps 99.40% of them, but only 0.67% confidently, against 67.69% of the R2 reads without a tail.",
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
     "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",

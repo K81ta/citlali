@@ -826,7 +826,7 @@ mod tests {
             assert_eq!(records[0].r1.sequence, b"ACGTACGT");
             assert_eq!(records[0].r1.quality, b"!!!!!!!!");
             assert_eq!(records[0].state, MappingState::Unmapped);
-            assert_eq!(records[0].search, Default::default());
+            assert!(!records[0].search_limited);
             assert!(records[0].mapq_evidence.is_none());
             assert_eq!(records[1].qname, b"informative");
             assert_eq!(records[1].state, MappingState::Mapped);
@@ -942,7 +942,7 @@ mod tests {
         );
         assert_eq!(placement.segments[0].reference_range, 700..820);
         assert_eq!(record.physical.fragment_length, Some(120));
-        assert!(!record.search.limited());
+        assert!(!record.search_limited);
     }
 
     #[test]

@@ -115,7 +115,7 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
         physical: Default::default(),
         state: MappingState::Mapped,
         equal_best_distinct_identity: false,
-        search: Default::default(),
+        search_limited: false,
         representative: Some(RepresentativeAlignment {
             relation: FragmentRelation::Overlap {
                 r2_start_r1_index: 0,

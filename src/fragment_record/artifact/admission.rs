@@ -171,7 +171,7 @@ layout!(ComponentAssignmentLayout { chemistry: ChemistryComparison,
 layout!(ComponentConfidenceLayout { assignment: ComponentAssignmentLayout, evidence: ComponentMapqEvidence } => assignment);
 layout!(RecordLayout { ordinal: u64, qname: Seq<u8>, r1: ReadLayout,
     r2: Option<ReadLayout>, annotations: Seq<ObservationAnnotation>, physical: PhysicalFragmentFacts, state: MappingState,
-    equal_best_distinct_identity: bool, search: SearchDiagnostics, representative: Option<RepresentativeLayout>, all_best: Option<CommonLayout>,
+    equal_best_distinct_identity: bool, search_limited: bool, representative: Option<RepresentativeLayout>, all_best: Option<CommonLayout>,
     mapq_evidence: Option<MapqEvidence>, component_confidence: Seq<ComponentConfidenceLayout, ComponentConfidence> }
     => qname, r1, r2, annotations, representative, all_best, component_confidence);
 

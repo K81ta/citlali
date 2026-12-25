@@ -309,12 +309,12 @@ fn compare(
 
 fn mapq(result: &MappingResult, mut evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
     evidence.aligned_atoms = evidence.physical_atoms;
-    evidence.mapq(result.search, result.equal_best_distinct_identity)
+    evidence.mapq(result.search_limited, result.equal_best_distinct_identity)
 }
 
 /// The same placement, and the same confidence in it and in its sources.
 fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingResult) {
-    let search = full.search;
+    let limited = full.search_limited;
     assert_eq!(full.best, pruned.best, "case {case}");
     let Some(evidence) = full.mapq_evidence else {
         return;
@@ -323,7 +323,7 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
     // A competitor that decides anything has its exact score.
     let close = |e: crate::mapper::mapq::MapqEvidence| {
         e.best_competitor_score
-            .filter(|&score| !negligible(margin_phred(e.best_score, score), search.limited()))
+            .filter(|&score| !negligible(margin_phred(e.best_score, score), limited))
     };
     assert_eq!(close(evidence), close(other), "case {case}");
     assert_eq!(mapq(full, evidence), mapq(pruned, other), "case {case}");
@@ -658,8 +658,6 @@ fn retained_bytes(found: &Witnesses) -> usize {
 
 #[test]
 fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
-    // The anchors that are no longer needed leave enough room for the dropped
-    // domains of the shorter reads, but not for those of the longer reads.
     for (length, read) in [(120, 80), (400, 250)] {
         let (reference, mut case) = distant_copies(3, length, 4);
         let fragment = &case.reads[0];
@@ -674,11 +672,9 @@ fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
                 let mut mapper = mapper(&memory, false);
                 let found = mapper.search().unwrap();
                 assert_eq!(found.unsolved.bytes() > 0, !disabled);
-                let mut incumbent = mapper.question(found).unwrap();
-                let spare = incumbent.windows.keep_subsampled();
-                let found = incumbent.found;
+                let found = mapper.question(found).unwrap().found;
                 assert_eq!(found.unsolved.bytes() > 0, !disabled);
-                assert!(found._memory.accounted_bytes + spare >= retained_bytes(&found));
+                assert!(found._memory.accounted_bytes >= retained_bytes(&found));
                 (found.ranked.len(), found._memory.accounted_bytes)
             };
             let full = question(true);

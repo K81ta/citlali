@@ -120,13 +120,15 @@ SECTIONS = {
         'true one of the two was found.'),
     'limits': (
         'Stage 2: search limits',
-        'Of all fragments. `limited_*` splits `search_limited` by cause. `maximal_flank_drop` is not flagged as '
+        'Of all fragments. `search_limited` is the limit flag used for the reported placement. The cause counts '
+        'cover both searches if an overlap was checked against the separated mates, including the losing search. '
+        '`limited_anchor_budget` counts a seed or anchor budget reached in either search. `maximal_flank_drop` is not flagged as '
         'limited by the mapper. `rescue_added_anchors`: a mate was searched beside the other one, and anchors '
         'were added. Causes can overlap.'),
     'words': (
         'Stage 2: occurrences of the searched words',
         'Of all occurrences of the searched words. `true_truncation`: never examined. `flank_rejected`: '
-        'outside the exact right-flank range. `maximal_flank_dropped`: examined but below the best or minimum '
+        'ruled out by the right flank, not a search limit. `maximal_flank_dropped`: examined but below the best or minimum '
         'flank score. `below_minimum_flank`: the part of these below the minimum flank score.'),
     'ranking': (
         'Stage 3: refinement and ranking',
@@ -791,11 +793,10 @@ def score_stages(truths, trace, injected=False):
             found['truth_without_rival'] += complete and not rival
         words = mapping['primary_words']
         searched.update(words)
-        truncated, rejected = words['true_truncation_occurrences'] > 0, words['flank_rejected_occurrences'] > 0
+        truncated = words['true_truncation_occurrences'] > 0
         limits['search_limited'] += report['search_limited']
         limits['limited_true_truncation'] += truncated
-        limits['limited_flank_rejection_only'] += rejected and not truncated
-        limits['limited_anchor_budget'] += report['anchor_budget_reached'] or mapping['seed_limit_reached']
+        limits['limited_anchor_budget'] += mapping['anchor_budget_reached'] or mapping['seed_limit_reached']
         limits['maximal_flank_drop'] += words['maximal_flank_dropped_hits'] > 0
         limits['rescue_added_anchors'] += any(a['origin'] == 'rescue' for a in anchors)
         # 3. Ranking.
@@ -834,7 +835,7 @@ def score_stages(truths, trace, injected=False):
                                    'post_injection_missing'), found_of['segments'])
         | ({} if injected else {'post_injection_missing': None})
         | table(found, ('rival_anchor', 'truth_without_rival'), found_of['rivals']),
-        'limits': table(limits, ('search_limited', 'limited_true_truncation', 'limited_flank_rejection_only',
+        'limits': table(limits, ('search_limited', 'limited_true_truncation',
                                  'limited_anchor_budget', 'maximal_flank_drop', 'rescue_added_anchors'), total),
         'words': {name: [searched[key], searched['occurrences']] for name, key in (
             ('true_truncation', 'true_truncation_occurrences'), ('flank_rejected', 'flank_rejected_occurrences'),
@@ -976,7 +977,7 @@ def relocate(a, reads):
 
 
 # The fields of `mapping` in the stage trace, as `src/diagnostics.rs` writes them.
-MAPPING_FIELDS = {'primary_words', 'thinned_hits', 'seed_limit_reached', 'rescued_anchors', 'separated_fallback',
+MAPPING_FIELDS = {'primary_words', 'thinned_hits', 'seed_limit_reached', 'anchor_budget_reached', 'rescued_anchors', 'separated_fallback',
                   'anchors', 'placement', 'masked_atoms'}
 
 
