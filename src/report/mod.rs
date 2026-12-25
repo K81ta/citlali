@@ -294,10 +294,8 @@ mod tests {
         let html = html::render(&report);
         assert!(html.contains("Read pairs</dt><dd class=\"n\">4<"));
         assert!(html.contains("Mapped</dt><dd class=\"n\">75.0%<"));
-        assert!(
-            html.contains("Mapped without a detected equal-best tie</th><td>2</td><td>50.0%</td>")
-        );
-        assert!(html.contains("Mapped with an equal-best tie</th><td>1</td><td>25.0%</td>"));
+        assert!(html.contains("Mapped without a detected tie</th><td>2</td><td>50.0%</td>"));
+        assert!(html.contains("Mapped with placements tied for best</th><td>1</td><td>25.0%</td>"));
         assert!(html.contains("Run time</th><td>0.0 s"));
         assert!(!html.contains("Mapping threads") && !html.contains("Methylation"));
         assert!(html.contains("<h1>A &amp; B</h1>"));

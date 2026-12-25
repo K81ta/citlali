@@ -334,7 +334,6 @@ fn build_sam_header(
         .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
     }
     let read_group = read_group_id(library);
-    validate_header_field(read_group)?;
     write!(&mut text, "@RG\tID:{read_group}")
         .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
     for (tag, label) in [
@@ -342,7 +341,6 @@ fn build_sam_header(
         ("LB", library.library_label.as_deref()),
     ] {
         if let Some(label) = label {
-            validate_header_field(label)?;
             write!(&mut text, "\t{tag}:{label}").map_err(|_| {
                 BamOutputError::Projection("SAM header formatting failed".to_owned())
             })?;
@@ -371,20 +369,6 @@ fn command_line() -> String {
         .map(|argument| argument.to_string_lossy().replace(char::is_control, " "))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn validate_header_field(value: &str) -> Result<(), BamOutputError> {
-    if value.is_empty()
-        || value
-            .as_bytes()
-            .iter()
-            .any(|byte| *byte == 0 || *byte == b'\t' || *byte == b'\n' || *byte == b'\r')
-    {
-        return Err(BamOutputError::Projection(format!(
-            "SAM header field {value:?} is not representable"
-        )));
-    }
-    Ok(())
 }
 
 fn projected_to_sam_record(

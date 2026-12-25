@@ -91,6 +91,7 @@ impl LengthCpg {
                     writeln!(file, ".")?;
                 }
             }
+            file.get_ref().sync_all()?;
             Ok(file.digest())
         };
         write().map_err(|error| {

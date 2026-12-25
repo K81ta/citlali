@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use noodles_sam::alignment::record::Flags;
 
-use crate::fragment_record::{FragmentRecord, LibraryMetadata, RunSemanticCatalog};
+use crate::fragment_record::{AnalysisMode, FragmentRecord, LibraryMetadata, RunSemanticCatalog};
 use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
@@ -25,11 +25,39 @@ pub struct BamOutputStats {
     pub index_sha256: [u8; 32],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BamInput {
+    Fastq,
+    Archive,
+}
+
+#[derive(Clone, Copy)]
+struct ValidationContext {
+    input: BamInput,
+    methylation: bool,
+}
+
+impl ValidationContext {
+    fn advice(self, repair: &str) -> String {
+        let status = match self.input {
+            BamInput::Fastq => "The run stopped before publishing a fragment archive.",
+            BamInput::Archive => "The saved fragment archive is unchanged.",
+        };
+        let coverage = if self.methylation {
+            " To write coverage without BAM, use --emit coverage."
+        } else {
+            ""
+        };
+        format!("{status} {repair}{coverage}")
+    }
+}
+
 /// Projects records without the state of the ordered consumer.
 #[derive(Clone, Copy)]
 pub(crate) struct BamProjector<'a> {
     reference: &'a CanonicalReference,
     projection: super::BamProjection,
+    validation: ValidationContext,
 }
 
 impl BamProjector<'_> {
@@ -37,6 +65,20 @@ impl BamProjector<'_> {
         &self,
         record: &FragmentRecord,
     ) -> Result<Vec<BamProjectedRecord>, BamOutputError> {
+        let name = record.qname.as_slice();
+        // SAM reserves '*' for an unavailable name, not a template identity.
+        if !(1..=254).contains(&name.len())
+            || name == b"*"
+            || name.iter().any(|&b| !b.is_ascii_graphic() || b == b'@')
+        {
+            return Err(BamOutputError::Projection(format!(
+                r#"invalid BAM read name "{}" at fragment {}: expected 1..=254 graphic ASCII bytes other than '@'; '*' is reserved. {}"#,
+                name.escape_ascii(),
+                record.ordinal.saturating_add(1),
+                self.validation
+                    .advice("Correct the FASTQ read names and map again to get BAM.")
+            )));
+        }
         project_record_fragment(record, self.reference, self.projection)
             .map_err(BamOutputError::Projection)
     }
@@ -50,18 +92,44 @@ pub struct BamConsumer<'a> {
     memory: &'a MemoryBudget,
     index_kind: BamIndexKind,
     hts_bytes: usize,
+    validation: ValidationContext,
 }
 
 impl<'a> BamConsumer<'a> {
     pub fn new(
         reference: &'a CanonicalReference,
         catalog: &'a RunSemanticCatalog,
+        input: BamInput,
         config: BamOutputConfig,
         memory: &'a MemoryBudget,
         spill_tracker: &'a SpillDiskTracker,
     ) -> Result<Self, BamOutputError> {
         validate_config(&config)?;
         validate_reference_identity(catalog, reference)?;
+        let validation = ValidationContext {
+            input,
+            methylation: catalog.analysis_mode() != AnalysisMode::Dna,
+        };
+        let library = catalog.library();
+        for (tag, option, value) in [
+            ("ID", "--rg", library.read_group.as_deref()),
+            ("SM", "--sample", library.sample_label.as_deref()),
+            ("LB", "--library", library.library_label.as_deref()),
+        ] {
+            if value.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| (b' '..=b'~').contains(&b)))
+            {
+                let field = match input {
+                    BamInput::Fastq => format!("{option} ({tag})"),
+                    BamInput::Archive => format!("saved @RG {tag}"),
+                };
+                let advice = validation.advice(&format!(
+                    "Map the FASTQs with a printable ASCII value for {option} to get BAM."
+                ));
+                return Err(BamOutputError::Configuration(format!(
+                    "{field} must be nonempty printable ASCII for BAM output. {advice}"
+                )));
+            }
+        }
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
         let coordinate_sorter = ExternalSorter::new(
@@ -72,12 +140,13 @@ impl<'a> BamConsumer<'a> {
         )?;
         Ok(Self {
             reference,
-            library: catalog.library(),
+            library,
             config,
             coordinate_sorter,
             memory,
             index_kind,
             hts_bytes: hts_base_bytes(reference, index_kind)?,
+            validation,
         })
     }
 
@@ -85,6 +154,7 @@ impl<'a> BamConsumer<'a> {
         BamProjector {
             reference: self.reference,
             projection: self.config.options.projection,
+            validation: self.validation,
         }
     }
 

@@ -837,7 +837,7 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
 }
 
 #[test]
-fn none_uses_resolved_site_facts_without_grouping_endpoints_and_rejects_equal_best() {
+fn none_uses_resolved_sites_without_endpoints_and_rejects_fully_tied_sources() {
     let mut unresolved = coordinate_record(2);
     unresolved.all_best.as_mut().unwrap().endpoint_boundaries[0] = None;
     let mut source_unresolved = coordinate_record(4);
@@ -857,6 +857,12 @@ fn none_uses_resolved_site_facts_without_grouping_endpoints_and_rejects_equal_be
     );
     assert!(coverage.is_empty());
     assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(3));
+    assert_eq!(
+        summary
+            .execution_summary
+            .methylation_confidence_rejected_fragments,
+        Some(0)
+    );
     let (coverage, membership, summary) = export_fixture(
         &[unresolved, source_unresolved, equal_best],
         MoleculeGroupingPolicy::None,
@@ -869,7 +875,21 @@ fn none_uses_resolved_site_facts_without_grouping_endpoints_and_rejects_equal_be
         .skip(1)
         .all(|row| row.split('\t').nth(4) == Some("2")));
     assert!(membership.values().all(|&duplicate| !duplicate));
-    assert_eq!(summary.execution_summary.unavailable_molecule_keys, Some(1));
+    // The fully tied fragment still supplies no calls. It is processed as an
+    // individual group, not discarded for lack of a grouping key.
+    let execution = summary.execution_summary;
+    assert_eq!(execution.unavailable_molecule_keys, Some(0));
+    assert_eq!(execution.methylation_confidence_rejected_fragments, Some(1));
+    assert_eq!(
+        execution
+            .methylation_details
+            .unwrap()
+            .whole_confidence_rejected_fragments,
+        1
+    );
+    let grouping = execution.molecule_summary.unwrap();
+    assert_eq!(grouping.eligible_fragments, 3);
+    assert_eq!(grouping.groups, 3);
 }
 
 #[test]

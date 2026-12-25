@@ -25,7 +25,7 @@ use crate::methylation::aggregation::{
 };
 pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
-use crate::output::bam::BamOptions;
+use crate::output::bam::{BamInput, BamOptions};
 use crate::output::{BamConsumer, BamDuplicateState, BamOutputConfig, BamProjector};
 use crate::reference::CanonicalReference;
 pub use crate::runtime::budget::MemoryPlan;
@@ -187,6 +187,7 @@ fn make_consumers<'a>(
     catalog: &'a RunSemanticCatalog,
     config: &WorkflowOutputConfig,
     (options, products): (BamOptions, Outputs),
+    bam_input: BamInput,
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
 ) -> Result<DownstreamConsumers<'a>, String> {
@@ -213,6 +214,7 @@ fn make_consumers<'a>(
             BamConsumer::new(
                 reference,
                 catalog,
+                bam_input,
                 bam_config(config, options),
                 memory,
                 spill_tracker,
@@ -520,7 +522,15 @@ fn run(
     let started = Instant::now();
     let memory = MemoryBudget::new(streaming_bytes).map_err(|error| error.to_string())?;
     let path = config.save_fragments.then(|| archive_path(&config.root));
-    let downstream = make_consumers(reference, catalog, config, output, &memory, spill_tracker)?;
+    let downstream = make_consumers(
+        reference,
+        catalog,
+        config,
+        output,
+        BamInput::Fastq,
+        &memory,
+        spill_tracker,
+    )?;
     let archive = path
         .as_ref()
         .map(|path| {
@@ -590,6 +600,7 @@ fn export_inner(
         &catalog,
         config,
         (options, products),
+        BamInput::Archive,
         &memory,
         spill_tracker,
     )?;
