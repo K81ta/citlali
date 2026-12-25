@@ -603,18 +603,14 @@ fn build_aligned_piece(
     let Some(raw_range) = raw_span(columns) else {
         return Ok(None);
     };
-    let ref_positions = columns
-        .iter()
-        .filter_map(|column| column.ref_pos)
-        .collect::<Vec<_>>();
-    if ref_positions.is_empty() {
+    let mut ref_positions = columns.iter().filter_map(|column| column.ref_pos);
+    let Some(pos) = ref_positions.next() else {
         return Ok(None);
-    }
-
-    let pos = *ref_positions.first().expect("nonempty reference positions");
+    };
     let end = ref_positions
-        .last()
-        .and_then(|last| last.checked_add(1))
+        .next_back()
+        .unwrap_or(pos)
+        .checked_add(1)
         .ok_or_else(|| "BAM reference end overflow".to_owned())?;
     let span = end
         .checked_sub(pos)
