@@ -285,39 +285,66 @@ fn threads_blocks_and_memory_do_not_change_the_outputs() {
         }
     }
 
-    // The rows of this single block exceed the memory of the extra thread, so that
-    // the caller has to take it over.
-    let large = fixture.archive("large", 16_000, 40 << 20);
+    // The rows of each of these two blocks exceed the memory of the extra thread,
+    // so that the caller has to take them over, one after the other.
+    let large = fixture.archive("large", 33_000, 4_800_000);
     let expected = fixture.export(&large, 1, AMPLE, None).unwrap();
     let actual = fixture.export(&large, 2, AMPLE, None).unwrap();
-    assert_same("large block", &actual, &expected);
+    assert_same("large blocks", &actual, &expected);
 }
 
-/// Edits the first column of block `n`, the qualities, and gives the block valid checksums.
-fn edit_qualities(archive: &Path, n: usize, edit: impl FnOnce(&mut Vec<u8>)) {
+#[test]
+fn a_block_whose_rows_exceed_the_memory_is_exported_in_parts() {
+    let fixture = Fixture::new();
+    // Nearly all of the memory holds the decoded columns: 1.0 of 1.1 MiB and
+    // 4.4 of 4.6 MiB. The rows of the blocks need several times as much.
+    for (name, count, enough, too_little) in [
+        ("usual", 3_000, 1100 << 10, 700 << 10),
+        ("large", 16_000, 4700 << 10, 4 << 20),
+    ] {
+        let archive = fixture.archive(name, count, 40 << 20);
+        let expected = fixture.export(&archive, 1, AMPLE, None).unwrap();
+        for threads in [1, 4] {
+            let label = format!("{name}, {threads} threads");
+            let actual = fixture.export(&archive, threads, enough, None).unwrap();
+            assert_same(&label, &actual, &expected);
+            let error = fixture.export(&archive, threads, too_little, None);
+            assert!(error.unwrap_err().contains("memory request"), "{label}");
+        }
+    }
+}
+
+const QUALITIES: usize = 0;
+const RECORD_FLAGS: usize = 5;
+
+/// Edits a column of block `n` and gives the block valid checksums.
+fn edit_column(archive: &Path, n: usize, column: usize, edit: impl FnOnce(&mut Vec<u8>)) {
     const COLUMNS: usize = 15;
     const HEADER: usize = 16 + 8 * COLUMNS + 8;
     let mut bytes = fs::read(archive).unwrap();
     let field = |bytes: &[u8], at: usize| {
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
     };
-    let payload = |bytes: &[u8], block: usize| -> usize {
-        (0..COLUMNS).map(|i| field(bytes, block + 16 + 8 * i)).sum()
+    let stored = |bytes: &[u8], block: usize, columns: usize| -> usize {
+        (0..columns).map(|i| field(bytes, block + 16 + 8 * i)).sum()
     };
+    let payload = |bytes: &[u8], block| stored(bytes, block, COLUMNS);
     let mut block = 16 + field(&bytes, 8);
     for _ in 0..n {
         block += HEADER + payload(&bytes, block);
     }
     assert_eq!(&bytes[block..block + 4], b"BLK2");
     let start = block + HEADER;
-    let column = start..start + field(&bytes, block + 16);
-    let mut decoded = vec![0; field(&bytes, block + 20)];
+    let lengths = block + 16 + 8 * column;
+    let column = start + stored(&bytes, block, column);
+    let column = column..column + field(&bytes, lengths);
+    let mut decoded = vec![0; field(&bytes, lengths + 4)];
     let length = zstd_safe::decompress(&mut decoded[..], &bytes[column.clone()]).unwrap();
     assert_eq!(length, decoded.len());
     edit(&mut decoded);
     // Equal lengths mark a column that is not compressed.
     let length = (decoded.len() as u32).to_le_bytes();
-    bytes[block + 16..block + 20].copy_from_slice(&length);
+    bytes[lengths..lengths + 4].copy_from_slice(&length);
     bytes.splice(column, decoded);
     let end = start + payload(&bytes, block);
     let checksum = crc32fast::hash(&bytes[start..end]).to_le_bytes();
@@ -339,10 +366,20 @@ fn a_bad_block_ends_the_export_as_with_one_thread() {
     let truncated = export(1);
     assert_eq!(export(4), truncated);
 
-    edit_qualities(&archive, 5, |qualities| qualities[20] = 1);
+    edit_column(&archive, 5, QUALITIES, |qualities| qualities[20] = 1);
     let invalid = export(1);
     assert!(invalid.contains("QUAL"), "{invalid}");
     assert_ne!(invalid, truncated);
+    for threads in [2, 4, 8] {
+        assert_eq!(export(threads), invalid);
+    }
+
+    // The records before this one are intact.
+    edit_column(&archive, 3, RECORD_FLAGS, |flags| {
+        *flags.last_mut().unwrap() |= 7
+    });
+    let invalid = export(1);
+    assert!(invalid.contains("physical resolution"), "{invalid}");
     for threads in [2, 4, 8] {
         assert_eq!(export(threads), invalid);
     }

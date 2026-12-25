@@ -686,44 +686,29 @@ impl ArtifactReader {
     pub fn summary(&self) -> Option<&MappingSummary> {
         self.summary.as_ref()
     }
-    pub(crate) fn into_summary(self) -> Option<MappingSummary> {
-        self.summary
+    /// Checks the trailer after the last block.
+    pub(crate) fn finish(mut self) -> Result<MappingSummary> {
+        self.read_trailer()?;
+        Ok(self.summary.expect("the trailer has a summary"))
     }
     pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
         if self.summary.is_some() {
             return Ok(None);
         }
-        while self.block.is_some() || self.start_next_block()? {
-            if let Some(record) = self.next_in_block()? {
-                return Ok(Some(record));
+        loop {
+            if let Some(block) = &mut self.block {
+                if let Some(record) = block.next(&self.metadata, &self.memory)? {
+                    record.state().tally(&mut self.states);
+                    return Ok(Some(record));
+                }
+                self.block = None;
             }
+            let Some(block) = self.next_block()? else {
+                self.read_trailer()?;
+                return Ok(None);
+            };
+            self.block = Some(block.decode(&self.memory)?);
         }
-        self.read_trailer()?;
-        Ok(None)
-    }
-
-    fn start_next_block(&mut self) -> Result<bool> {
-        let block = self.next_block()?;
-        block.map(|block| self.start_block(block)).transpose()?;
-        Ok(self.block.is_some())
-    }
-
-    /// Lets `next_in_block` return the records of this block, the next one in input order.
-    pub(crate) fn start_block(&mut self, block: StoredBlock) -> Result<()> {
-        self.block = Some(block.decode(&self.memory)?);
-        Ok(())
-    }
-
-    pub(crate) fn next_in_block(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
-        let Some(block) = &mut self.block else {
-            return Ok(None);
-        };
-        let Some(record) = block.next(&self.metadata, &self.memory)? else {
-            self.block = None;
-            return Ok(None);
-        };
-        record.state().tally(&mut self.states);
-        Ok(Some(record))
     }
 
     fn read_trailer(&mut self) -> Result<()> {
@@ -757,7 +742,7 @@ impl ArtifactReader {
         Ok(())
     }
 
-    /// Adds states from a block that was prepared elsewhere, in input order.
+    /// Adds the states of records from `next_block`.
     pub(crate) fn tally_block(&mut self, states: [u64; 2]) {
         for (total, count) in self.states.iter_mut().zip(states) {
             *total += count;
@@ -1357,7 +1342,7 @@ mod tests {
             let end = reader.next_record();
             if accepted {
                 assert!(end.unwrap().is_none());
-                assert_eq!(reader.into_summary(), Some(saved));
+                assert_eq!(reader.summary(), Some(&saved));
             } else {
                 assert_eq!(end.unwrap_err().to_string(), "artifact summary mismatch");
             }

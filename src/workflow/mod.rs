@@ -612,11 +612,7 @@ fn export_staged(
         spill_tracker,
     )?;
     parallel_export::blocks(&mut reader, &mut downstream, &memory, config.output_threads)?;
-    // With one thread all records, otherwise only the trailer.
-    while let Some(record) = reader.next_record()? {
-        downstream.push(&record)?;
-    }
-    let summary = reader.into_summary().expect("verified end of artifact");
+    let summary = reader.finish()?;
     finalize(
         None,
         Some(artifact.to_owned()),
