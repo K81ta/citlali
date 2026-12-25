@@ -22,7 +22,7 @@ Trimming changes placement and requires mapping again. The end profiles only cou
 citlali calibrate meth -r refs/meth -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz -d directional --ends r2-5p --trim-range 0:10:5 --ignore-range 0:0:1 --pairs 4000 -o results/sample-trim
 ```
 
-With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. If you want the previous full sweep, use `--pairs 1024 --trim-range 0:15:1`. Compare trim settings within one report, not by comparing total counts between different prefixes.
+With `--trim-range`, the trim lengths replace the supplied trim on the end being tested. Compare trim settings within one report, not by comparing total counts between different prefixes.
 
 Ranges are inclusive `START:END:STEP`; values are measured only when reached by the step. A larger step omits intermediate measurements. To measure several ends together, supply an **additional** tab-separated case file via `--cases FILE`. Its header and an example joint condition are:
 
