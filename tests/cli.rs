@@ -1882,19 +1882,39 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
                     report["mapping_summary"],
                     read_report(original, "run")["mapping_summary"]
                 );
+                let expected_report = read_report(expected, "run");
+                let execution = &report["execution_summary"];
                 assert_eq!(
-                    report["execution_summary"]["molecule_grouping"],
-                    read_report(expected, "run")["execution_summary"]["molecule_grouping"]
+                    execution["molecule_grouping"],
+                    expected_report["execution_summary"]["molecule_grouping"]
                 );
+                assert_eq!(
+                    execution["molecule_summary"]["key_counts"],
+                    expected_report["execution_summary"]["molecule_summary"]["key_counts"]
+                );
+                if original == &separate && expected == &baseline {
+                    let producer_keys = &report["mapping_summary"]["counts"]["molecule_keys"];
+                    assert_eq!(producer_keys["complete"], 0);
+                    assert_eq!(producer_keys["assay_not_enabled"], 2);
+                }
+                if expected == &baseline {
+                    assert_eq!(execution["molecule_summary"]["key_counts"]["complete"], 2);
+                    assert_eq!(
+                        execution["molecule_summary"]["key_counts"]["no_placement"],
+                        1
+                    );
+                } else {
+                    assert!(execution["molecule_summary"]["key_counts"].is_null());
+                }
                 let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
                 assert_eq!(
                     html.contains("Original duplicate grouping"),
                     original != expected
                 );
-                // The per-reason counts belong to the saved policy, not an override.
+                // Explain the keys the current output actually used.
                 assert_eq!(
-                    html.contains("not checked for duplicates:"),
-                    original == &baseline && expected == &baseline
+                    html.contains("not checked for duplicates: 1 not mapped."),
+                    expected == &baseline
                 );
                 assert_same_file("alignments.bam", &replay, expected);
                 if mode == "meth" {
