@@ -42,6 +42,8 @@ python3 -m unittest discover -s .
 
 For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces `--make-small-ref`, and `--exhaustive` is left out.
 
+The placement runner fingerprints the generated FASTQ and truth files and the diagnostic outputs in `manifest.json`. `run_baseline.py --rescore` checks those files before scoring, keeps the mapper revision and executable digests, and records the scorer revision separately. Keep the original file bytes and run settings. Older manifests without these fingerprints need a new mapping run; rescoring does not make their original input or output files verifiable.
+
 - **Splits.** `dev` uses odd autosomes and `eval` uses even ones, with other error, variant, length and adapter settings. Develop on `dev` only.
 - **`paralog_mu`.** Two copies of a stretch differ in one base: a CpG in the first is TpG (or CpA) in the second. Each locus gets matched methylated and unmethylated molecules that cover the CpG, some molecules of the second copy, and one from an exact repeat. The small reference is built with such pairs. In a real genome they are mined, never inserted, so the word frequencies stay real.
 - **`false_overlap_short`.** Select this optional DNA panel with `--panels false_overlap_short`. A repeated sequence occurs at both outer ends of a long fragment, which can suggest an overlap shorter than either read. The two reads are actually disjoint and entirely genomic. This panel needs eligible direct repeats and leaves the default panel set unchanged.
