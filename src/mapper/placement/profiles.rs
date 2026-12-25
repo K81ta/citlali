@@ -307,56 +307,35 @@ impl<'a> Profiles<'a> {
             .raw_read_length(ReadRole::R1)
             .saturating_add(self.raw_read_length(ReadRole::R2));
         let mut bounds = vec![OverlapSupport::default(); limit];
-        if self.evidence.has_end_trim() {
-            // A candidate fragment length can move a 3′ mask inward; removing
-            // conflicting mate evidence can increase the joint bound.
-            // Evaluate the same mask used in candidate scoring.
-            for length in lengths {
-                let relation = self.relation(RelationKey::Overlap {
-                    raw_fragment_length: length,
-                });
-                for q in 0..length {
-                    let scores = self.likelihood(&relation, q, GenomicOrientation::Forward);
-                    let joint = scores.into_iter().max().unwrap();
-                    let individual = self
-                        .indices(&relation, q)
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(mate, index)| {
-                            index.map(|index| {
-                                self.placement_likelihood(&relation, mate, index)
-                                    .into_iter()
-                                    .max()
-                                    .unwrap()
-                            })
-                        })
-                        .max()
-                        .unwrap();
-                    bounds[length].upper += Cost::from(joint.max(0));
-                    bounds[length].agreement += Cost::from(joint - individual);
-                }
+        let prefixes = self.raw.each_ref().map(|observations| {
+            let mut prefix = Vec::with_capacity(observations.len() + 1);
+            prefix.push(0);
+            for observation in observations {
+                prefix.push(prefix.last().unwrap() + observation.upper());
             }
-            return bounds;
-        }
-        for mate in &self.raw {
-            for observation in mate {
-                let next = observation.id.raw_offset() + 1;
-                if next < limit {
-                    bounds[next].upper += observation.upper();
-                }
-            }
-        }
-        let mut prefix = 0;
-        for bound in bounds.iter_mut().skip(1) {
-            prefix += bound.upper;
-            bound.upper = prefix;
-        }
-        // Template observations retain a contiguous prefix of each raw
-        // read. For F, the same pairs are visited in increasing R1 order.
+            prefix
+        });
         let [left, right] = self.raw.each_ref().map(Vec::as_slice);
         for length in lengths {
-            let pairs = length.saturating_sub(right.len())..length.min(left.len());
-            for i in pairs {
+            let trim = self
+                .evidence
+                .has_end_trim()
+                .then(|| self.evidence.trim_mask(Some(length)));
+            // Start with both mates scored independently. A change in length
+            // can move a trim boundary, but retains one interval of each mate.
+            let [a, b] = ReadRole::ALL.map(|role| {
+                let m = role.index();
+                let end = length.min(self.raw[m].len());
+                let kept = trim.map_or(0..end, |mask| {
+                    let r = mask.range(role);
+                    (r.start as usize).min(end)..(r.end as usize).min(end)
+                });
+                bounds[length].upper += prefixes[m][kept.end] - prefixes[m][kept.start];
+                kept
+            });
+            // Replace the two individual bounds by their joint score only
+            // where both retained intervals cover the same physical position.
+            for i in a.start.max(length - b.end)..a.end.min(length - b.start) {
                 let first = &left[i];
                 let second = &right[length - 1 - i];
                 let first_upper = first.upper();
@@ -450,6 +429,65 @@ mod tests {
                 profiles.likelihood(&overlap, q, GenomicOrientation::Forward),
                 finalized.likelihood(&fixed, q, GenomicOrientation::Forward),
             );
+        }
+    }
+
+    #[test]
+    fn overlap_bounds_match_direct_scoring_for_each_candidate_mask() {
+        use crate::fragment::End3p;
+
+        let dir = tempfile::tempdir().unwrap();
+        let r1 = dir.path().join("r1.fq");
+        let r2 = dir.path().join("r2.fq");
+        std::fs::write(&r1, b"@p/1\nAATGCRACTGCA\n+\nII$II!IIIIII\n").unwrap();
+        std::fs::write(&r2, b"@p/2\nGGAATNCGT\n+\nIIIIII$II\n").unwrap();
+        let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
+        let batch = reader.next_batch().unwrap().unwrap();
+        let raw = batch.fragment(0).unwrap();
+        for (five, three) in [([0, 0], [0, 0]), ([2, 1], [4, 3]), ([0, 10], [3, 0])] {
+            for origin in [End3p::Read, End3p::Fragment] {
+                let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
+                    .with_primer_lengths(five)
+                    .with_trim_lengths_3p(three, origin)
+                    .interpret(raw)
+                    .unwrap();
+                let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
+                let support = profiles.overlap_support(1..profiles.len());
+                for (length, bound) in support.iter().enumerate().skip(1) {
+                    let r = profiles.relation(RelationKey::Overlap {
+                        raw_fragment_length: length,
+                    });
+                    let mut agreement = 0;
+                    for q in 0..length {
+                        let joint = profiles
+                            .likelihood(&r, q, GenomicOrientation::Forward)
+                            .into_iter()
+                            .max()
+                            .unwrap();
+                        let single = profiles
+                            .indices(&r, q)
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(m, i)| {
+                                Some(
+                                    profiles
+                                        .placement_likelihood(&r, m, i?)
+                                        .into_iter()
+                                        .max()
+                                        .unwrap(),
+                                )
+                            })
+                            .max()
+                            .unwrap();
+                        agreement += Cost::from(joint - single);
+                    }
+                    assert_eq!(
+                        (bound.upper, bound.agreement),
+                        (profiles.relation_upper(&r), agreement),
+                        "{origin:?}, {five:?}, {three:?}, F={length}"
+                    );
+                }
+            }
         }
     }
 
