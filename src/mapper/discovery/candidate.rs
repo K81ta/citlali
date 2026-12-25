@@ -10,7 +10,6 @@ use super::{Sampling, SearchRoute};
 use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::error::MapperError;
-use crate::mapper::mapq::SearchDiagnostics;
 use crate::mapper::policy::{scaled, SearchPolicy};
 use crate::reference::CanonicalReference;
 use crate::search::{SearchIndex, SearchSpace};
@@ -193,7 +192,7 @@ const COMPARED_CHAINS: usize = 512;
 #[derive(Clone, Copy)]
 struct Selection {
     anchors: usize,
-    /// Leading chains compared base by base when they exceed the anchors.
+    /// Leading chains compared base by base.
     compared: usize,
     /// Bits that a competitor may lack to the best chain on the same bases.
     gate: i32,
@@ -259,7 +258,7 @@ enum Probe {
 
 #[derive(Default)]
 struct DiscoverState {
-    diagnostics: SearchDiagnostics,
+    unexamined: bool,
     scratch: crate::search::batch::SearchScratch,
 }
 
@@ -290,8 +289,7 @@ fn collect(
             index.word_query(&query.bases, limit),
             &mut state.scratch,
             |word| {
-                state.diagnostics.seed_occurrences += word.occurrences as u64;
-                state.diagnostics.unlocated_occurrences += word.unexamined() as u64;
+                state.unexamined |= word.unexamined() > 0;
                 let Some(sample) = word.hits.first() else {
                     return Ok(());
                 };
@@ -449,9 +447,8 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
     if seeds.len() <= limit {
         return false;
     }
-    // The order decides between equal seeds. In the whole reference, a read
-    // that begins before its contig comes before the end of the previous one.
-    seeds.sort_unstable_by_key(|s| (s.query, s.contig_id, s.diagonal() as i64, s.query_start));
+    // Merged seeds on one query and contig have distinct pairs of start
+    // coordinates: overlapping seeds on the same diagonal were coalesced.
     seeds.select_nth_unstable_by_key(limit, |s| {
         (
             Reverse(s.score()),
@@ -459,6 +456,7 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
             s.query,
             s.contig_id,
             s.support_reference_start,
+            s.query_start,
         )
     });
     seeds.truncate(limit);
@@ -670,9 +668,7 @@ impl<'a> Ranking<'a> {
             order,
             bits: vec![None; seeds.len()],
         };
-        if ranking.order.len() > limits.anchors {
-            ranking.compare(limits.compared)?;
-        }
+        ranking.compare(limits.compared)?;
         Ok(ranking)
     }
 
@@ -706,7 +702,7 @@ impl<'a> Ranking<'a> {
         Ok(self.bits(i)? + partner)
     }
 
-    /// More chains than anchors: compare the leading ones over all bases.
+    /// Rank the leading chains by their whole-sequence support.
     fn compare(&mut self, limit: usize) -> Result<(), MapperError> {
         let count = self.order.len().min(limit);
         let mut leading = Vec::with_capacity(count);
@@ -732,8 +728,7 @@ fn select(
     lengths: [usize; 3],
     budget: usize,
     limits: Selection,
-    diagnostics: &mut SearchDiagnostics,
-) -> Result<Vec<CandidateWindow>, MapperError> {
+) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
     let mut selected = Vec::with_capacity(budget);
     let primary_limit = budget.min(limits.anchors);
     let mut chosen = vec![false; seeds.len()];
@@ -766,8 +761,7 @@ fn select(
             }
             if pass == 1 && n >= limits.compared {
                 // Never compared base by base, so a competitor can be missed.
-                diagnostics.anchor_budget_reached = true;
-                break;
+                return Ok((selected, true));
             }
             let chain = ranking.chains[i];
             let (owner, span) = covered(chain, i);
@@ -814,8 +808,7 @@ fn select(
                 }
                 while !chosen[j] {
                     if selected.len() == primary_limit {
-                        diagnostics.anchor_budget_reached = true;
-                        return Ok(selected);
+                        return Ok((selected, true));
                     }
                     chosen[j] = true;
                     selected.push(seeds[j]);
@@ -827,7 +820,7 @@ fn select(
             }
         }
     }
-    Ok(selected)
+    Ok((selected, false))
 }
 
 /// Observed positions of each mate and of a resolved fragment.
@@ -846,7 +839,7 @@ pub(super) fn discover(
     queries: &[SearchRoute],
     budget: usize,
     max_mate_gap: u64,
-) -> Result<(Vec<CandidateWindow>, SearchDiagnostics), MapperError> {
+) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
     let mut state = DiscoverState::default();
     let count = queries.iter().map(|q| q.bases.len()).sum::<usize>();
     let paired = queries.iter().any(|q| q.role() == Some(ReadRole::R1))
@@ -899,15 +892,8 @@ pub(super) fn discover(
     let lengths = observed_lengths(queries);
     let limits = Selection::default();
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
-    let mut selected = select(
-        &seeds,
-        queries,
-        &mut ranking,
-        lengths,
-        budget,
-        limits,
-        &mut state.diagnostics,
-    )?;
+    let (mut selected, anchor_budget_reached) =
+        select(&seeds, queries, &mut ranking, lengths, budget, limits)?;
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
     let local = budget
@@ -918,6 +904,9 @@ pub(super) fn discover(
     }
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::rescued(selected.len() - primary);
-    state.diagnostics.retained_anchors = selected.len() as u64;
-    Ok((selected, state.diagnostics))
+    #[cfg(feature = "diagnostics")]
+    if anchor_budget_reached {
+        crate::diagnostics::anchor_budget_reached();
+    }
+    Ok((selected, state.unexamined || anchor_budget_reached))
 }

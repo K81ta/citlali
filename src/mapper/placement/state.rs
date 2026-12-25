@@ -8,7 +8,7 @@ use crate::mapper::alignment_semantics::{
 };
 use crate::mapper::evidence::RawObservationId;
 use crate::mapper::finalizer::{representative_coordinates, FinalizerScratch};
-use crate::mapper::mapq::{margin_phred, SearchDiagnostics};
+use crate::mapper::mapq::{margin_phred, sufficient};
 
 /// Scores of one atom against A, C, G, T and an unresolved reference base.
 type Row = [i64; 5];
@@ -39,7 +39,7 @@ impl Mapper<'_> {
         candidates: &[Ranked],
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
-        search: SearchDiagnostics,
+        search_limited: bool,
         scratch_dir: &std::path::Path,
     ) -> Result<Vec<bool>, MapperError> {
         let (selected, competitors) = candidates.split_first().expect("a selected placement");
@@ -85,10 +85,10 @@ impl Mapper<'_> {
                     };
                 }
                 if gain > source_gain
-                    && !search.sufficient(margin_phred(
-                        selected.score + source_gain,
-                        competitor.score + gain,
-                    ))
+                    && !sufficient(
+                        margin_phred(selected.score + source_gain, competitor.score + gain),
+                        search_limited,
+                    )
                 {
                     *dependent = true;
                     break;
@@ -723,7 +723,7 @@ mod tests {
                             relation: RelationKey::SingleEnd,
                             components: vec![component],
                         }],
-                        diagnostics: SearchDiagnostics::default(),
+                        search_limited: false,
                         unsolved: Unsolved::default(),
                         _memory: mapper.scratch_account(),
                     };
@@ -1006,7 +1006,7 @@ mod tests {
                 &[ranked(0, selected), ranked(-margin, competitor)],
                 relation,
                 std::slice::from_ref(&group),
-                SearchDiagnostics::default(),
+                false,
                 &std::env::temp_dir(),
             )
             .unwrap()[0]
