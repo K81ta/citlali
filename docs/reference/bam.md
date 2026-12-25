@@ -100,7 +100,7 @@ Use flag `0x4` to check whether a record is unmapped and, for a paired record, f
 
 ### Conversion tags
 
-`XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags. BAM does not summarize the conversion evidence shared across all placements tied for best; that evidence remains in the saved fragment artifact.
+`XG`, `XR` and `YD` describe the displayed alignment, including supplementary alignments. `YD` identifies the genome conversion strand, not the orientation of the read. DNA records and unmapped records omit all three tags.
 
 | Strand | R1 `XG` | R1 `XR` | R2 `XG` | R2 `XR` |
 | --- | --- | --- | --- | --- |

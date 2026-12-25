@@ -14,7 +14,7 @@ use super::index::CSI_MIN_SHIFT;
 use super::projection::project_record_fragment;
 use super::sort_record::{BamDuplicateState, BamProjectedRecord, BamProjectedRecordCodec};
 use super::writer::{hts_base_bytes, BamWriter, HTS_INDEX_CROSSING_RESERVATION_BYTES};
-use super::{choose_index_kind, io_error, BamIndexKind, BamOutputConfig, BamOutputError};
+use super::{choose_index_kind, BamIndexKind, BamOutputConfig, BamOutputError};
 #[derive(Debug, Clone)]
 pub struct BamOutputStats {
     pub records: u64,
@@ -195,31 +195,18 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn finish_with_threads(
         mut self,
         output_threads: usize,
-        staged: bool,
     ) -> Result<BamOutputStats, BamOutputError> {
         let output_threads = output_threads.min(self.config.output_threads.max(1)).max(1);
-        let index_path = index_path_for(&self.config.bam_path, self.index_kind);
-        let partials = (!staged).then(|| {
-            (
-                partial_path(&self.config.bam_path),
-                partial_path(&index_path),
-            )
-        });
-        let (bam_write, index_write) = partials.as_ref().map_or(
-            (self.config.bam_path.as_path(), index_path.as_path()),
-            |(bam, index)| (bam.as_path(), index.as_path()),
-        );
-        reject_existing_outputs(&[&self.config.bam_path, &index_path])?;
-        if !staged {
-            reject_existing_outputs(&[bam_write, index_write])?;
-        }
+        let bam_path = &self.config.bam_path;
+        let index_path = index_path_for(bam_path, self.index_kind);
+        reject_existing_outputs(&[bam_path, &index_path])?;
         let _hts_credit = self.coordinate_sorter.reserve_for_sink(self.hts_bytes)?;
         let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
         let sort_headroom = self.coordinate_sorter.spilled_finish_headroom_bytes();
         let (worker_count, _worker_credit) =
             acquire_worker_memory(self.memory, desired_workers, true, sort_headroom);
         let mut writer = match BamWriter::create(
-            bam_write,
+            bam_path,
             self.reference,
             self.library,
             self.config.compression_level,
@@ -229,7 +216,7 @@ impl<'a> BamConsumer<'a> {
         ) {
             Ok(writer) => writer,
             Err(error) => {
-                cleanup_paths(&[bam_write]);
+                cleanup_paths(&[bam_path]);
                 return Err(error);
             }
         };
@@ -239,26 +226,16 @@ impl<'a> BamConsumer<'a> {
                 .map_err(|error| error.to_string())
         }) {
             drop(writer);
-            cleanup_paths(&[bam_write, index_write]);
+            cleanup_paths(&[bam_path, &index_path]);
             return Err(error.into());
         }
-        let written = match writer.finish(index_write) {
+        let written = match writer.finish(&index_path) {
             Ok(value) => value,
             Err(error) => {
-                cleanup_paths(&[bam_write, index_write]);
+                cleanup_paths(&[bam_path, &index_path]);
                 return Err(error);
             }
         };
-        if !staged {
-            if let Err(source) = fs::rename(bam_write, &self.config.bam_path) {
-                cleanup_paths(&[bam_write, index_write]);
-                return Err(io_error("publish BAM", &self.config.bam_path, source));
-            }
-            if let Err(source) = fs::rename(index_write, &index_path) {
-                cleanup_paths(&[index_write]);
-                return Err(io_error("publish BAM index", &index_path, source));
-            }
-        }
         Ok(BamOutputStats {
             records: written.records,
             mapped_records: written.mapped_records,
@@ -314,12 +291,6 @@ fn cleanup_paths(paths: &[&Path]) {
     for path in paths {
         let _ = fs::remove_file(path);
     }
-}
-
-fn partial_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".partial");
-    path.with_file_name(name)
 }
 
 fn index_path_for(bam_path: &Path, kind: BamIndexKind) -> PathBuf {

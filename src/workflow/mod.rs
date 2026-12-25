@@ -1,6 +1,5 @@
 //! One-pass FragmentRecord workflow shared by normal runs and artifact export.
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
@@ -289,7 +288,6 @@ fn finalize(
     memory: &MemoryBudget,
     spill_tracker: &SpillDiskTracker,
     output_threads: usize,
-    staged: bool,
     started: Instant,
 ) -> Result<WorkflowSummary, String> {
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -354,7 +352,7 @@ fn finalize(
         .transpose()
     };
     let finish_bam = || {
-        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads, staged)))
+        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads)))
             .transpose()
             .map_err(|error| error.to_string())
     };
@@ -581,31 +579,49 @@ fn run(
         &memory,
         spill_tracker,
         config.output_threads,
-        true,
         started,
     )
 }
 
+/// Replay an archive into a new output directory with caller-selected budgets.
+/// Like the CLI, this refuses an existing directory and publishes all
+/// completed files together. The summary is returned without writing reports.
 pub fn export(
-    artifact: &std::path::Path,
+    artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
     options: BamOptions,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
-    export_inner(artifact, reference, config, options, spill_tracker, false)
+    let output = &config.root;
+    let mut staged = command::stage_output(output)?;
+    let mut config = config.clone();
+    // A caller may put its scratch directories under the result directory.
+    // Keep those paths inside the stage rather than creating the target early.
+    for path in [
+        &mut config.temp_root,
+        &mut config.bam_sort.temp_root,
+        &mut config.meth_sort.temp_root,
+    ] {
+        if let Ok(relative) = path.strip_prefix(output) {
+            *path = staged.path().join(relative);
+        }
+    }
+    config.root = staged.path().to_owned();
+    let mut summary = export_staged(artifact, reference, &config, options, spill_tracker)?;
+    command::set_published_paths(&mut summary.execution_summary, output, false);
+    command::publish_stage(&mut staged, output)?;
+    Ok(summary)
 }
 
-fn export_inner(
-    artifact: &std::path::Path,
+fn export_staged(
+    artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
     options: BamOptions,
     spill_tracker: &SpillDiskTracker,
-    staged: bool,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
-    fs::create_dir_all(&config.root).map_err(|error| error.to_string())?;
     let memory = MemoryBudget::new(config.memory_bytes).map_err(|error| error.to_string())?;
     let mut reader = ArtifactReader::open(artifact, reference, &memory)?;
     let _catalog_credit = memory
@@ -643,7 +659,6 @@ fn export_inner(
         &memory,
         spill_tracker,
         config.output_threads,
-        staged,
         started,
     )
 }

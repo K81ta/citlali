@@ -392,13 +392,7 @@ fn publish(
         &mut bool,
     ) -> Result<super::WorkflowSummary, String>,
 ) -> Result<super::WorkflowSummary, String> {
-    let mut staged = StagedDir::create(output, ".citlali-run-").map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            format!("output already exists: {}", output.display())
-        } else {
-            e.to_string()
-        }
-    })?;
+    let mut staged = stage_output(output)?;
     let scratch = tempfile::Builder::new()
         .prefix(".citlali-sort-")
         .tempdir_in(temp_dir.unwrap_or(staged.parent()))
@@ -422,9 +416,7 @@ fn publish(
             summary.execution_summary.memory = Some(memory);
             set_published_paths(&mut summary.execution_summary, output, save_fragments);
             crate::report::write_reports(staged.path(), &summary)?;
-            staged
-                .try_publish()
-                .map_err(|e| format!("publish output {}: {e}", output.display()))?;
+            publish_stage(&mut staged, output)?;
             Ok(summary)
         },
     );
@@ -442,7 +434,23 @@ fn publish(
     })
 }
 
-fn set_published_paths(
+pub(super) fn stage_output(output: &Path) -> Result<StagedDir, String> {
+    StagedDir::create(output, ".citlali-run-").map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!("output already exists: {}", output.display())
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+pub(super) fn publish_stage(staged: &mut StagedDir, output: &Path) -> Result<(), String> {
+    staged
+        .try_publish()
+        .map_err(|e| format!("publish output {}: {e}", output.display()))
+}
+
+pub(super) fn set_published_paths(
     execution: &mut super::ExecutionReport,
     output: &Path,
     save_fragments: bool,
@@ -545,7 +553,7 @@ pub fn execute_export(
         outputs,
         false,
         |config, spill_tracker, _| {
-            super::export_inner(artifact, &reference, config, options, spill_tracker, true)
+            super::export_staged(artifact, &reference, config, options, spill_tracker)
         },
     )
     .map_err(AnalysisRunError::new)

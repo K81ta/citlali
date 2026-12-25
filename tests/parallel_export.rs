@@ -138,14 +138,12 @@ impl Fixture {
         path
     }
 
-    /// The report without times, memory and the output path, then the files.
-    fn export(
+    fn export_config(
         &self,
-        archive: &Path,
         threads: usize,
         memory_bytes: usize,
         grouping: Option<MoleculeGroupingPolicy>,
-    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    ) -> WorkflowOutputConfig {
         let root = self.root.path().join("export");
         let sort = ExternalSortConfig {
             temp_root: self.root.path().join("sort"),
@@ -159,8 +157,8 @@ impl Fixture {
             OutputKind::CxReport,
             OutputKind::FragmentLengthMethylation,
         ];
-        let config = WorkflowOutputConfig {
-            root: root.clone(),
+        WorkflowOutputConfig {
+            root,
             temp_root: sort.temp_root.clone(),
             bam_sort: sort.clone(),
             meth_sort: sort,
@@ -174,7 +172,19 @@ impl Fixture {
                 ..Default::default()
             },
             save_fragments: false,
-        };
+        }
+    }
+
+    /// The report without times, memory measurements, or staging paths, then the files.
+    fn export(
+        &self,
+        archive: &Path,
+        threads: usize,
+        memory_bytes: usize,
+        grouping: Option<MoleculeGroupingPolicy>,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let config = self.export_config(threads, memory_bytes, grouping);
+        let root = &config.root;
         let tracker = SpillDiskTracker::new();
         let summary = export(
             archive,
@@ -182,14 +192,24 @@ impl Fixture {
             &config,
             Default::default(),
             &tracker,
+        )
+        .inspect_err(|_| {
+            assert!(
+                !root.exists(),
+                "failed export published an output directory"
+            )
+        })?;
+        assert_eq!(
+            summary.execution_summary.bam,
+            Some(root.join("alignments.bam"))
         );
-        let mut outputs: Vec<_> = fs::read_dir(&root)
+        assert_eq!(summary.execution_summary.artifact.as_deref(), Some(archive));
+        let mut outputs: Vec<_> = fs::read_dir(root)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .map(|path| (path.display().to_string(), fs::read(path).unwrap()))
             .collect();
         fs::remove_dir_all(root).unwrap();
-        let summary = summary?;
         let mut execution = serde_json::to_value(&summary.execution_summary).unwrap();
         execution.as_object_mut().unwrap().retain(|key, _| {
             !(key.ends_with("_ms") || key.contains("memory") || key.contains("spill"))
@@ -215,6 +235,41 @@ fn assert_same(label: &str, actual: &[(String, Vec<u8>)], expected: &[(String, V
 }
 
 const AMPLE: usize = 2 << 30;
+
+#[test]
+fn rust_export_leaves_an_existing_output_untouched() {
+    let fixture = Fixture::new();
+    let config = fixture.export_config(1, AMPLE, None);
+    let archive = fixture.archive("protected", 1, 16 * 1024);
+    fs::create_dir(&config.root).unwrap();
+    let files = [
+        config.root.join("alignments.bam"),
+        config.root.join("alignments.bam.bai"),
+    ];
+    for file in &files {
+        fs::write(file, b"existing result").unwrap();
+    }
+    let error = export(
+        &archive,
+        &fixture.reference,
+        &config,
+        Default::default(),
+        &SpillDiskTracker::new(),
+    )
+    .unwrap_err();
+    assert!(error.contains("output already exists"), "{error}");
+    assert_eq!(fs::read_dir(&config.root).unwrap().count(), files.len());
+    for file in &files {
+        assert_eq!(fs::read(file).unwrap(), b"existing result");
+    }
+    assert!(!fixture.root.path().read_dir().unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".citlali-run-")
+    }));
+}
 
 #[test]
 fn threads_blocks_and_memory_do_not_change_the_outputs() {
