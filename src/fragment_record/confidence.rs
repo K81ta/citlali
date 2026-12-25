@@ -38,6 +38,7 @@ pub(crate) fn sufficient(margin: i128, limited: bool) -> bool {
 pub struct MapqEvidence {
     pub best_score: i64,
     pub best_competitor_score: Option<i64>,
+    /// Not used, and false in new records. Older ones can have it set.
     pub competitor_absent_censored: bool,
     /// Additional placements may compete with the selected identity.
     pub unresolved_competitor: bool,
@@ -57,7 +58,7 @@ impl MapqEvidence {
         Self {
             best_score,
             best_competitor_score,
-            competitor_absent_censored: best_competitor_score.is_none(),
+            competitor_absent_censored: false,
             unresolved_competitor: false,
             observed_competitors: u64::from(best_competitor_score.is_some()),
             equal_best_candidates: 1,
@@ -71,7 +72,6 @@ impl MapqEvidence {
     /// Include the score of a competitor that was seen but not solved.
     pub(crate) fn bound_competitor(&mut self, score: i64) {
         self.best_competitor_score = self.best_competitor_score.max(Some(score));
-        self.competitor_absent_censored = false;
     }
 
     /// Convert a retained score margin into a conservative estimate, without
@@ -84,13 +84,11 @@ impl MapqEvidence {
         let margin = self.best_competitor_score.map_or(support, |score| {
             margin_phred(self.best_score, score) - allowance(search_limited)
         });
-        let mut cap = i128::from(MAX_MAPQ);
-        if self.competitor_absent_censored {
-            cap = cap.min(if search_limited { 20 } else { 30 });
-        }
-        if self.unresolved_competitor {
-            cap = cap.min(19);
-        }
+        let cap = i128::from(if self.unresolved_competitor {
+            MIN_CORRESPONDENCE_QUALITY - 1
+        } else {
+            MAX_MAPQ
+        });
         margin.clamp(1, support.min(cap)) as u8
     }
 }
@@ -118,7 +116,6 @@ mod tests {
         let limited = |best_competitor_score, support| {
             let evidence = MapqEvidence {
                 best_competitor_score,
-                competitor_absent_censored: best_competitor_score.is_none(),
                 aligned_atoms: support,
                 seed_supported_atoms: support,
                 ..evidence
@@ -133,7 +130,7 @@ mod tests {
         assert_eq!(limited(Some(90 * NAT), 80), 33);
         assert_eq!(limited(Some(60 * NAT), 80), 60);
         assert_eq!(limited(Some(60 * NAT), 40), 40);
-        assert_eq!(limited(None, 80), 20);
+        assert_eq!(limited(None, 80), 60);
         assert_eq!(unresolved.mapq(true, false), 19);
         assert_eq!(unresolved.mapq(true, true), 0);
         for (limited, accepted) in [(false, 20), (true, 30)] {
@@ -166,16 +163,17 @@ mod tests {
     }
 
     #[test]
-    fn the_limited_search_penalty_does_not_reduce_support_without_a_competitor_score() {
-        for (support, complete, limited) in [(50, 30, 20), (18, 18, 18)] {
+    fn without_a_competitor_score_only_support_and_an_unresolved_competitor_limit_mapq() {
+        for (support, expected) in [(70, 60), (50, 50), (18, 18)] {
             let mut evidence = MapqEvidence::new(0, None);
             evidence.aligned_atoms = support;
             evidence.seed_supported_atoms = support;
-            assert_eq!(evidence.mapq(false, false), complete);
-            assert_eq!(evidence.mapq(true, false), limited);
-            evidence.unresolved_competitor = true;
-            assert_eq!(evidence.mapq(false, false), complete.min(19));
-            assert_eq!(evidence.mapq(true, false), limited.min(19));
+            for limited in [false, true] {
+                evidence.unresolved_competitor = false;
+                assert_eq!(evidence.mapq(limited, false), expected);
+                evidence.unresolved_competitor = true;
+                assert_eq!(evidence.mapq(limited, false), expected.min(19));
+            }
         }
     }
 
@@ -185,7 +183,6 @@ mod tests {
             let mut evidence = MapqEvidence::new(100, solved);
             evidence.bound_competitor(unsolved);
             assert_eq!(evidence.best_competitor_score, Some(best));
-            assert!(!evidence.competitor_absent_censored);
         }
     }
 }

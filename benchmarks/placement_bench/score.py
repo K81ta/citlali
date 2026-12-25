@@ -820,7 +820,7 @@ def score_stages(truths, trace, injected=False):
             reports['equal_best_distinct_identity'] += report['equal_best_distinct_identity']
             reports['periodic_competitor'] += any(c['periodic_competitor'] for c in components)
             reports['unresolved_competitor'] += any(c['unresolved_competitor'] for c in components)
-            reports['competitor_absent_censored'] += bool(evidence.get('competitor_absent_censored'))
+            reports['competitor_absent'] += bool(evidence) and evidence['best_competitor_score'] is None
             mapqs[mapq_bin(report['mapq'])] += 1
             if report['search_limited']:
                 limited_mapqs[mapq_bin(report['mapq'])] += 1
@@ -848,7 +848,7 @@ def score_stages(truths, trace, injected=False):
         'ranking': table(ranks, ('top_1', 'tied_with_top_1', 'top_2_to_32', 'below_32', 'lost_after_discovery',
                                  'not_discovered'), ranked),
         'reporting': table(reports, ('equal_best_distinct_identity', 'periodic_competitor', 'unresolved_competitor',
-                                     'competitor_absent_censored'), mapped),
+                                     'competitor_absent'), mapped),
         'mapq': {f'MAPQ {b}': [mapqs[b], mapped] for b in BIN_NAMES},
         'mapq_limited': {f'MAPQ {b}': [limited_mapqs[b], limited_mapqs.total()] for b in BIN_NAMES},
         'masked': table(masks, ('unconverted_edge', 'microhomology_shift', 'uncertain_extension', 'unanchored_tail'),

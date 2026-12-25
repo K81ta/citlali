@@ -517,10 +517,6 @@ fn assert_confidence(
         );
         assert_eq!(summary.placement.observed_competitors, scores.len() as u64);
         assert_eq!(summary.placement.equal_best_candidates, tied);
-        assert_eq!(
-            summary.placement.competitor_absent_censored,
-            scores.is_empty()
-        );
     }
 }
 

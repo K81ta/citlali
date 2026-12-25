@@ -483,10 +483,8 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                     component.evidence.placement.equal_best_candidates >= 2,
                     witnessed == result.best.as_ref().unwrap().score
                 );
-                assert!(!component.evidence.placement.competitor_absent_censored);
             } else {
                 assert_eq!(component.evidence.placement.best_competitor_score, None);
-                assert!(component.evidence.placement.competitor_absent_censored);
             }
             let assigned = &component.assignment.pieces[0].raw_intervals;
             let offsets: Vec<_> = selected

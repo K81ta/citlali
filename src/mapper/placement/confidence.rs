@@ -143,7 +143,6 @@ impl Mapper<'_> {
                         .best_competitor_score
                         .map_or(competitor.score, |score| score.max(competitor.score)),
                 );
-                summary.placement.competitor_absent_censored = false;
                 summary.placement.observed_competitors += 1;
                 if competitor.score == selected.score {
                     summary.placement.equal_best_candidates += 1;

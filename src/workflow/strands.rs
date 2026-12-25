@@ -129,7 +129,7 @@ mod tests {
 
         assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
         record.search_limited = true;
-        assert_eq!(record.projected_mapq(None), Some(20));
+        assert_eq!(record.projected_mapq(None), Some(30));
         assert_eq!(BisulfiteStrand::vote(&record), Some(Ctot));
         record.mapq_evidence.as_mut().unwrap().unresolved_competitor = true;
         assert_eq!(record.projected_mapq(None), Some(19));

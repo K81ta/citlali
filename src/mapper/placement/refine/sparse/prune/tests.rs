@@ -424,11 +424,10 @@ fn a_source_whose_only_competitors_were_dropped_keeps_its_mapq() {
         assert!(dropped > 0);
         for result in [&full, &pruned] {
             let evidence = result.mapq_evidence.unwrap();
-            assert!(!evidence.competitor_absent_censored);
             assert!(evidence.best_competitor_score.is_some());
             assert_eq!(mapq(result, evidence), 60);
             let source = result.component_confidence[0].evidence.placement;
-            assert!(!source.competitor_absent_censored);
+            assert!(source.best_competitor_score.is_some());
         }
         // Only the pruned search has no solved competitor.
         assert!(full.mapq_evidence.unwrap().observed_competitors > 0);
