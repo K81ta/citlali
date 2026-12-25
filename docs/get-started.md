@@ -19,7 +19,7 @@ Both commands together take a few seconds. Open **`results/example/citlali.html`
 | Duplicates | 14.4% | Pairs that are further copies of a molecule. They do not count again at a CpG. About 15% of the simulated pairs are copies. |
 | CpG methylation | 67.9% | Methylated share of the CpG calls. The simulation methylated 70%. |
 | CHH methylation | 0.55% | Cytosines outside CpG that stayed unconverted. The simulation left 0.5% unconverted. |
-| M-bias, CpG at the first base of R2 | 4% | Far below the 67.9% overall: the simulation fills in unmethylated bases at the fragment ends, as end repair does in the laboratory. The bias fades over the first 12 bases of R2. The last 12 bases of R1 before the adapter show it too, because they are the same part of the fragment. |
+| M-bias, CpG at the first base of R2 | 5% | Far below the 67.9% overall: the simulation fills in unmethylated bases at the fragment ends, as end repair does in the laboratory. The bias fades over the first 12 bases of R2. The last 12 bases of R1 before the adapter show it too, because they are the same part of the fragment. |
 
 If your own library shows such a bias, [compare methylation end settings](guide/calibrate.md) to decide how many bases to exclude.
 

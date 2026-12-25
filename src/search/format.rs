@@ -62,7 +62,8 @@ impl Geometry {
             .ilog(u64::from(radix))
             .saturating_sub(1)
             .clamp(8, max_key_len);
-        let stride = (key_len - 7).min(6);
+        // An odd reference stride covers all phases when every other query word is used.
+        let stride = ((key_len - 8) / 2) * 2 + 1;
         // Each contributing contig uses at least one full stride per posting.
         let posting_bound = base_count / u64::from(stride);
         Self {
@@ -161,6 +162,26 @@ impl<'a> PackedDigits<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_word_length_uses_the_largest_allowed_odd_stride() {
+        for (key_len, stride) in [
+            (8, 1),
+            (9, 1),
+            (10, 3),
+            (11, 3),
+            (12, 5),
+            (13, 5),
+            (14, 7),
+            (15, 7),
+        ] {
+            let geometry = Geometry::new(SearchSpace::C2t, 3_u64.pow(key_len + 1));
+            assert_eq!(
+                (geometry.key_len, geometry.stride),
+                (key_len as usize, stride)
+            );
+        }
+    }
 
     #[test]
     fn coordinate_and_directory_widths_widen_independently() {

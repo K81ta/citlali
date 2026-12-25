@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 
-pub const ARTIFACT_FORMAT_VERSION: u32 = 3;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 4;
 pub(super) const BASES_PATH: &str = "reference/bases.bin";
 pub(super) const CPG_RANK_PATH: &str = "reference/cpg-rank.bin";
 

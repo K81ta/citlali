@@ -287,7 +287,7 @@ fn manifest_contains_only_the_format_and_ordered_contig_dictionary() {
     assert_eq!(
         json,
         serde_json::json!({
-            "format": 3,
+            "format": 4,
             "contigs": [
                 {"name": "chr1", "length": 4, "m5": format!("{:x}", md5::compute(b"ACMR"))},
                 {"name": "chr2", "length": 2, "m5": format!("{:x}", md5::compute(b"TN"))}
@@ -302,7 +302,8 @@ fn unsupported_formats_report_how_to_rebuild_before_opening_components() {
     let dir = tempfile::tempdir().unwrap();
     for manifest in [
         r#"{"components":{},"format":{"type":"reference","version":1}}"#,
-        r#"{"format":4,"contigs":[]}"#,
+        r#"{"format":3,"contigs":[{"name":"one","length":1,"m5":"7fc56270e7a70fa81a5935b72eacbe29"}]}"#,
+        r#"{"format":5,"contigs":[]}"#,
     ] {
         fs::write(dir.path().join("manifest.json"), manifest).unwrap();
         let error = load_manifest(dir.path()).unwrap_err().to_string();
@@ -329,7 +330,7 @@ fn invalid_or_ambiguous_manifest_contig_dictionaries_are_rejected() {
     ] {
         fs::write(
             root.path().join("manifest.json"),
-            serde_json::to_vec(&serde_json::json!({"format":3,"contigs":records})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"format":4,"contigs":records})).unwrap(),
         )
         .unwrap();
         assert!(load_manifest(root.path()).is_err());
