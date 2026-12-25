@@ -119,7 +119,7 @@ Use a machine with **at least 16 GB of installed RAM**. The application budget (
 
 It leaves one quarter of that limit, up to 4 GiB, for other use. For example, a 16 GiB limit gives a 12 GiB budget. If no limit is detected, the budget is 12 GiB.
 
-Set `--mem` to a positive size when you share a machine with other jobs. Sizes without a suffix or with `B` are bytes. The suffixes `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, and `T`/`TB`/`TiB` are case-insensitive and use powers of 1024. The budget covers the reference and the working memory, including sorting. The memory measured for the process can be higher, because it also includes program code, allocator overhead and cached pages.
+Set `--mem` to a positive size when you share a machine with other jobs. CITLALI uses the explicit budget as given. Sizes without a suffix or with `B` are bytes. The suffixes `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, and `T`/`TB`/`TiB` are case-insensitive and use powers of 1024. The budget covers the reference and the working memory, including sorting. The memory measured for the process can be higher, because it also includes program code, allocator overhead and cached pages.
 
 During mapping, `-t` is an upper bound. CITLALI can use fewer workers on a tight budget to leave room for completed chunks that are waiting for earlier input to be written. A fragment whose estimated search space exceeds its share of memory runs on its own after earlier chunks are delivered. A library of such long reads can therefore use only one mapping worker at a time.
 

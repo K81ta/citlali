@@ -1,10 +1,11 @@
 use super::contigs::{base_count, ContigRecord};
 use super::error::{resource, Result};
+use crate::runtime::budget::resolve_memory_budget;
 use crate::search::{build_memory_bound, SearchSpace};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
-const MIN_RESERVE_BYTES: u64 = 128 * MIB;
+pub(super) const MIN_RESERVE_BYTES: u64 = 128 * MIB;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrepareResourceRequest {
@@ -42,11 +43,13 @@ pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
 pub(super) fn plan_reference_resources<'a>(
     contigs: &[ContigRecord],
     selected: &'a [SearchSpace],
-    budget: u64,
-    threads: Option<usize>,
+    request: &PrepareResourceRequest,
 ) -> Result<ReferenceBuildPlan<'a>> {
+    let budget = resolve_memory_budget(request.memory_bytes)
+        .map_err(resource)?
+        .budget_bytes;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = threads.unwrap_or(available).min(available);
+    let threads = request.threads.unwrap_or(available).min(available);
     let genome = canonical_memory_bytes(contigs)?;
     let mut groups = Vec::new();
     let mut start = 0;
@@ -101,8 +104,10 @@ mod tests {
         plan_reference_resources(
             &contigs(base_length),
             &SearchSpace::ALL,
-            memory_bytes,
-            Some(threads),
+            &PrepareResourceRequest {
+                memory_bytes: Some(memory_bytes),
+                threads: Some(threads),
+            },
         )
     }
 

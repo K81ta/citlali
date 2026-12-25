@@ -7,6 +7,7 @@ const KIB: u64 = 1024;
 const GIB: u64 = KIB * KIB * KIB;
 const FALLBACK_AUTO_BUDGET_BYTES: u64 = 12 * GIB;
 const AUTO_MAX_RESERVE_BYTES: u64 = 4 * GIB;
+const ZERO_BUDGET: &str = "memory budget must be greater than zero";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +51,9 @@ pub fn parse_memory_size(value: &str) -> Result<u64, String> {
             );
         }
     };
+    if number == 0 {
+        return Err(ZERO_BUDGET.to_owned());
+    }
     number
         .checked_mul(multiplier)
         .ok_or_else(|| "memory size overflows u64".to_owned())
@@ -58,7 +62,7 @@ pub fn parse_memory_size(value: &str) -> Result<u64, String> {
 pub(crate) fn resolve_memory_budget(explicit: Option<u64>) -> Result<MemoryPlan, &'static str> {
     if let Some(bytes) = explicit {
         if bytes == 0 {
-            return Err("--mem must be greater than zero");
+            return Err(ZERO_BUDGET);
         }
         return Ok(MemoryPlan {
             budget_bytes: bytes,
@@ -369,10 +373,9 @@ mod tests {
 
     #[test]
     fn explicit_budget_must_be_positive() {
-        assert_eq!(
-            resolve_memory_budget(Some(0)),
-            Err("--mem must be greater than zero")
-        );
+        assert_eq!(parse_memory_size("0"), Err(ZERO_BUDGET.to_owned()));
+        assert_eq!(parse_memory_size("0MiB"), Err(ZERO_BUDGET.to_owned()));
+        assert_eq!(resolve_memory_budget(Some(0)), Err(ZERO_BUDGET));
         assert_eq!(resolve_memory_budget(Some(1)).unwrap().budget_bytes, 1);
     }
 
