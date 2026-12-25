@@ -6,6 +6,8 @@ Bioconda is not currently available. If there is no native release for your syst
 
 ## Install a native release
 
+This site documents the current source on `main`. If you installed a release, run `citlali --version` and use the `docs/` directory at the matching [release tag](https://github.com/K81ta/citlali/tags).
+
 Visit [GitHub Releases](https://github.com/K81ta/citlali/releases) and choose the archive for your platform. Compare its SHA-256 digest with `SHA256SUMS`, then extract the archive.
 
 | Archive | Platform |
