@@ -331,8 +331,7 @@ pub(crate) struct ComponentTrace {
     pub(crate) unresolved_competitor: bool,
     /// Immediate discovery limits on the retained anchors supporting this source.
     pub(crate) marked_anchor_reasons: Vec<&'static str>,
-    /// Unknown when a questioned overlap won and its unmarked anchors were discarded.
-    pub(crate) unmarked_anchor_support: Option<bool>,
+    pub(crate) unmarked_anchor_support: bool,
     pub(crate) periodic_competitor: bool,
 }
 

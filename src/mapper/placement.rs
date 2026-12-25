@@ -289,21 +289,19 @@ impl<'a> Mapper<'a> {
 
     /// Keep what a questioned overlap needs to compete, and release the
     /// working storage before the separated mates are searched.
-    pub(crate) fn question(mut self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
+    pub(crate) fn question(self, mut found: Witnesses) -> Result<Incumbent, MapperError> {
         for witness in &mut found.ranked {
             witness.components.shrink_to_fit();
         }
         found.ranked.shrink_to_fit();
         found.unsolved.endings.shrink_to_fit();
         let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
-        // The anchors that are no longer needed usually leave enough room for
-        // the competitors that were left out. Room for them is reserved even
-        // if there are none, so that dropping domains needs no more memory.
+        // Retain room for the unsolved competitors even if none remain:
+        // pruning a domain must not require a larger reservation.
         let bytes = found.ranked.len() * size_of::<Ranked>()
             + components * size_of::<Component>()
             + Unsolved::room(self.profiles.raw_length(), SearchPolicy::witnesses());
-        let spare = self.windows.keep_subsampled();
-        found._memory.ensure(bytes.saturating_sub(spare))?;
+        found._memory.ensure(bytes)?;
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
             windows: self.windows,

@@ -629,8 +629,6 @@ fn retained_bytes(found: &Witnesses) -> usize {
 
 #[test]
 fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
-    // The anchors that are no longer needed leave enough room for the dropped
-    // domains of the shorter reads, but not for those of the longer reads.
     for (length, read) in [(120, 80), (400, 250)] {
         let (reference, mut case) = distant_copies(3, length, 4);
         let fragment = &case.reads[0];
@@ -645,11 +643,9 @@ fn a_questioned_overlap_accounts_for_the_domains_it_dropped() {
                 let mut mapper = mapper(&memory, false);
                 let found = mapper.search().unwrap();
                 assert_eq!(found.unsolved.bytes() > 0, !disabled);
-                let mut incumbent = mapper.question(found).unwrap();
-                let spare = incumbent.windows.keep_subsampled();
-                let found = incumbent.found;
+                let found = mapper.question(found).unwrap().found;
                 assert_eq!(found.unsolved.bytes() > 0, !disabled);
-                assert!(found._memory.accounted_bytes + spare >= retained_bytes(&found));
+                assert!(found._memory.accounted_bytes >= retained_bytes(&found));
                 (found.ranked.len(), found._memory.accounted_bytes)
             };
             let full = question(true);
