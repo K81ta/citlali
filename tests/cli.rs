@@ -2926,3 +2926,100 @@ fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
     assert!(!replay.join("methylation.cov.gz").exists());
     assert!(!replay.join("alignments.bam").exists());
 }
+
+#[test]
+fn iupac_read_bases_supply_partial_placement_evidence() {
+    // The reference copies differ only at the uncertain read base. R supports
+    // A, B supports C, and N does not distinguish the copies.
+    const SITE: usize = 50;
+    let a = b"GGCGATCTTCTAGTATCAGCCTTGTGCTTCGTCCAAGGGACGGGGACCTTATGCTGTGGTATGGTACGCTTCTGCGGCAAAATATTTGCGTTCGAGCACG";
+    let mut c = *a;
+    c[SITE] = b'C';
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fasta = root.join("genome.fa");
+    fs::write(
+        &fasta,
+        format!(
+            ">adenine\n{}\n>cytosine\n{}\n",
+            std::str::from_utf8(a).unwrap(),
+            std::str::from_utf8(&c).unwrap()
+        ),
+    )
+    .unwrap();
+    let reference = root.join("ref");
+    prepare(&fasta, &reference);
+
+    let cases = [
+        ("purine", b'R', false, b'R', Some(0)),
+        ("reverse_purine", b'y', true, b'R', Some(0)),
+        ("not_adenine", b'B', false, b'B', Some(1)),
+        ("unknown", b'N', false, b'N', None),
+    ];
+    let mut fastq = String::new();
+    for (name, base, reverse, _, _) in cases {
+        let mut read = if reverse {
+            reverse_complement(a)
+        } else {
+            a.to_vec()
+        };
+        let position = if reverse { a.len() - 1 - SITE } else { SITE };
+        read[position] = base;
+        use std::fmt::Write as _;
+        writeln!(
+            fastq,
+            "@{name}\n{}\n+\n{}",
+            std::str::from_utf8(&read).unwrap(),
+            "I".repeat(read.len())
+        )
+        .unwrap();
+    }
+    let reads = root.join("reads.fq");
+    fs::write(&reads, fastq).unwrap();
+    let output = root.join("run");
+    cli::assert_success(&run(&[
+        "run",
+        "dna",
+        "-r",
+        reference.to_str().unwrap(),
+        "-1",
+        reads.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "-t",
+        "1",
+        "-m",
+        "512MiB",
+        "--no-dedup",
+    ]));
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let mut seen = 0;
+    for record in bam.records().map(Result::unwrap) {
+        let name = record.name().unwrap().to_string();
+        let &(_, _, reverse, reported_base, contig) =
+            cases.iter().find(|case| case.0 == name).unwrap();
+        assert!(!record.flags().is_unmapped(), "{name}");
+        assert_eq!(record.flags().is_reverse_complemented(), reverse, "{name}");
+        assert_eq!(
+            record.sequence().iter().nth(SITE),
+            Some(reported_base),
+            "{name}"
+        );
+        let mapq = record.mapping_quality().unwrap().get();
+        if let Some(contig) = contig {
+            assert_eq!(
+                record.reference_sequence_id().unwrap().unwrap(),
+                contig,
+                "{name}"
+            );
+            assert!(mapq > 0, "{name}");
+        } else {
+            assert_eq!(mapq, 0, "{name}");
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, cases.len());
+}

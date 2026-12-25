@@ -1,7 +1,7 @@
 pub mod align;
 mod alignment_semantics;
 mod discovery;
-mod emission_table_v1;
+mod emission_table;
 mod error;
 pub(crate) mod evidence;
 pub(crate) mod finalizer;

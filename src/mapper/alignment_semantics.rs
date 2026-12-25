@@ -1,7 +1,7 @@
 use crate::mapper::align::{
     AlignmentPolicy, BaseEvent, ComparisonPolicy, MethConversion, ObservationOrientation,
 };
-use crate::mapper::emission_table_v1::{EMISSION_SCORE_TABLE, MAX_PHRED};
+use crate::mapper::emission_table::{EMISSION_SCORE_TABLE, MAX_PHRED};
 use crate::mapper::model::AnalysisMode;
 
 const BASE_A: u8 = 0b0001;
