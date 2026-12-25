@@ -300,7 +300,7 @@ impl PlacementDiagnostics {
         self.counts.unmapped += u64::from(!mapped);
         let resolution = record.physical.resolution;
         let support = match resolution {
-            PhysicalResolution::SingleEnd if record.physical.adapter_read_through => "adapter",
+            PhysicalResolution::SingleEnd if record.physical.fragment_length.is_some() => "adapter",
             PhysicalResolution::AdapterSupported => "adapter",
             PhysicalResolution::DirectOverlap => "direct",
             PhysicalResolution::ReferenceSupported => "reference",

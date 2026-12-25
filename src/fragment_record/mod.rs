@@ -237,8 +237,6 @@ pub enum PhysicalResolution {
 pub struct PhysicalFragmentFacts {
     pub resolution: PhysicalResolution,
     pub fragment_length: Option<u64>,
-    pub adapter_read_through: bool,
-    pub overlap_adapter_conflict: bool,
     pub same_physical_observations: u64,
 }
 

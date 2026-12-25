@@ -64,10 +64,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
             && extent.end(role).is_some_and(|end| offset >= end)
     }
 
-    pub(crate) fn overlap_adapter_conflict(self) -> bool {
-        self.interpretation.overlap_adapter_conflict
-    }
-
     pub(crate) fn physical_overlap(self) -> Option<usize> {
         // An adapter match can establish the length of a single-end fragment,
         // but there is no mate overlap to search or project.

@@ -186,6 +186,9 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
             summary["mapping_summary"]["fragment_lengths"]["resolved"],
             2
         );
+        let physical = &summary["mapping_summary"]["counts"]["physical"];
+        assert_eq!(physical["adapter_resolved"], 2);
+        assert_eq!(physical["paired_fragments"], 0);
         let html = fs::read_to_string(dir.join("citlali.html")).unwrap();
         assert!(html.contains("<dt>Reads</dt>") && !html.contains("<h3>R2,"));
         assert_eq!(
@@ -222,9 +225,14 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
             bam::content(&dir.join("alignments.bam")),
             bam::content(&root.join(&replay).join("alignments.bam"))
         );
+        let replay_report = report(root, &replay);
+        assert_eq!(
+            physical,
+            &replay_report["mapping_summary"]["counts"]["physical"]
+        );
         assert_eq!(
             summary["execution_summary"]["mbias"],
-            report(root, &replay)["execution_summary"]["mbias"]
+            replay_report["execution_summary"]["mbias"]
         );
     }
     // Replay with an override uses the saved layout; the missing mate cannot
@@ -414,6 +422,10 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
             assert_eq!(cg[key].as_u64().unwrap(), cols[col].parse::<u64>().unwrap());
         }
     }
+    let distributions = fs::read_to_string(root.join("cal/calibrate-distributions.tsv")).unwrap();
+    assert!(distributions
+        .lines()
+        .any(|l| l == "0\tboundary_support\t\"R1:read-through-3p:adapter\"\t1"));
     let cycles = fs::read_to_string(root.join("cal/calibrate-cycles.tsv")).unwrap();
     assert!(cycles
         .lines()

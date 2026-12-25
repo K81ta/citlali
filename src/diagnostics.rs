@@ -451,8 +451,6 @@ struct ReportTrace {
     mapped: bool,
     physical_resolution: &'static str,
     fragment_length: Option<u64>,
-    adapter_read_through: bool,
-    overlap_adapter_conflict: bool,
     /// Raw bases of each read before its inferred technical suffix.
     template_ends: [u64; 2],
     read_lengths: [usize; 2],
@@ -500,8 +498,6 @@ pub(crate) fn record(record: &FragmentRecord) {
             PhysicalResolution::ReferenceSupported => "reference_supported",
         },
         fragment_length: physical.fragment_length,
-        adapter_read_through: physical.adapter_read_through,
-        overlap_adapter_conflict: physical.overlap_adapter_conflict,
         template_ends: crate::input::ReadRole::ALL.map(|role| record.raw_template_end(role)),
         read_lengths: [
             record.r1.sequence.len(),
@@ -1050,10 +1046,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
             (
                 "tied",
                 report.is_some_and(|r| r.equal_best_distinct_identity),
-            ),
-            (
-                "overlap_adapter_conflict",
-                report.is_some_and(|r| r.overlap_adapter_conflict),
             ),
             ("search_limited", limited),
             ("limited_with_true_truncation", limited && truncated),

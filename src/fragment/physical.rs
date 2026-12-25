@@ -98,16 +98,12 @@ const fn complement(base: u8) -> u8 {
     }
 }
 
-pub(super) fn infer(
-    fragment: FragmentView<'_>,
-    adapters: [MateAdapter<'_>; 2],
-) -> (FragmentExtent, bool) {
+pub(super) fn infer(fragment: FragmentView<'_>, adapters: [MateAdapter<'_>; 2]) -> FragmentExtent {
     let r1 = MateEvidence::new(fragment.r1(), ReadRole::R1);
     let Some(read) = fragment.read(ReadRole::R2) else {
-        let extent = adapters[0]
+        return adapters[0]
             .first_match(r1.read.sequence(), ReadRole::R1)
             .map_or(FragmentExtent::Open, FragmentExtent::Adapter);
-        return (extent, false);
     };
     let r2 = MateEvidence::new(read, ReadRole::R2);
     let first_bases = r1.overlap_bases();
@@ -142,7 +138,7 @@ pub(super) fn infer(
         let supported = [&r1, &r2].into_iter().any(|mate| {
             adapters[mate.role.index()].matches_at(mate.read.sequence(), mate.role, length)
         });
-        let extent = if supported {
+        return if supported {
             FragmentExtent::Adapter(length)
         } else if r1.length.max(r2.length).saturating_sub(length) < ADAPTER_MIN_ALIGNED_BASES
             && best.informative as i64 * MATCH_SCORE - best.score >= MIN_OVERLAP_SCORE
@@ -153,7 +149,6 @@ pub(super) fn infer(
         } else {
             FragmentExtent::Direct(length)
         };
-        return (extent, false);
     }
 
     let ends = [
@@ -161,17 +156,17 @@ pub(super) fn infer(
         adapters[1].first_match(r2.read.sequence(), ReadRole::R2),
     ];
     let length = match ends {
-        [None, None] => return (FragmentExtent::Open, false),
-        [Some(first), Some(second)] if first != second => return (FragmentExtent::Open, true),
+        [None, None] => return FragmentExtent::Open,
+        [Some(first), Some(second)] if first != second => return FragmentExtent::Open,
         // A wholly adapter mate has no template bases, but its partner can still map.
-        [Some(0), None] => return (FragmentExtent::AdapterOnly(ReadRole::R1), false),
-        [None, Some(0)] => return (FragmentExtent::AdapterOnly(ReadRole::R2), false),
+        [Some(0), None] => return FragmentExtent::AdapterOnly(ReadRole::R1),
+        [None, Some(0)] => return FragmentExtent::AdapterOnly(ReadRole::R2),
         [Some(length), _] | [None, Some(length)] => length,
     };
     if compare(reads, length, i64::MIN).score < 0 {
-        return (FragmentExtent::Open, true);
+        return FragmentExtent::Open;
     }
-    (FragmentExtent::Adapter(length), false)
+    FragmentExtent::Adapter(length)
 }
 
 #[cfg(test)]
@@ -469,7 +464,6 @@ mod tests {
                 .interpret(raw)
                 .unwrap();
             assert_eq!(interpretation.extent, FragmentExtent::Open);
-            assert!(interpretation.overlap_adapter_conflict);
         }
     }
 
