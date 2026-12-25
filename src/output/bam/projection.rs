@@ -9,9 +9,7 @@ use crate::fragment_record::{
 use crate::input::ReadRole;
 use crate::reference::CanonicalReference;
 
-use super::sort_record::{
-    BamDuplicateState, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord,
-};
+use super::sort_record::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
 
 #[derive(Clone, Copy)]
 struct BamRead<'a> {
@@ -834,7 +832,6 @@ pub(super) fn project_record_fragment(
             BamProjectedRecord {
                 conversion,
                 record: alignment,
-                duplicate_state: BamDuplicateState::Singleton,
                 multi_source,
                 equal_best: record.equal_best_distinct_identity,
             }

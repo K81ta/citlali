@@ -1,4 +1,4 @@
-//! Compact projection carried through molecule and coordinate sort runs.
+//! Compact projection carried through coordinate sort runs.
 
 use noodles_sam::alignment::record::Flags;
 use serde::{Deserialize, Serialize};
@@ -8,22 +8,6 @@ use crate::runtime::external_sort::{SortEncoder, SortRecordCodec};
 use crate::runtime::memory::vec_bytes;
 
 use super::BamOutputError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum BamDuplicateState {
-    Singleton,
-    ResolvedGroup,
-    Unresolved,
-}
-impl BamDuplicateState {
-    pub(super) const fn tag(self) -> &'static str {
-        match self {
-            Self::Singleton => "singleton",
-            Self::ResolvedGroup => "resolved_group",
-            Self::Unresolved => "unresolved",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum CigarCode {
@@ -105,7 +89,6 @@ impl ProjectedRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BamProjectedRecord {
     pub(super) record: ProjectedRecord,
-    pub(super) duplicate_state: BamDuplicateState,
     pub(super) conversion: Option<ChemistryComparison>,
     pub(super) multi_source: bool,
     pub(super) equal_best: bool,
@@ -195,7 +178,6 @@ mod tests {
                 segment_rank: 0,
                 piece_rank: 0,
             },
-            duplicate_state: BamDuplicateState::Unresolved,
             multi_source: false,
         };
 

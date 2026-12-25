@@ -9,14 +9,16 @@ use crate::runtime::external_sort::{ExternalSortConfig, ExternalSortError};
 use crate::runtime::memory::MemoryError;
 
 mod consumer;
+mod duplicate_states;
 mod index;
 mod projection;
 mod sort_record;
 mod writer;
 
 pub(crate) use consumer::{BamConsumer, BamInput, BamProjector};
+pub(crate) use duplicate_states::{DuplicateState, DuplicateStates};
 use index::{choose_index_kind, BamIndexKind};
-pub(crate) use sort_record::{BamDuplicateState, BamProjectedRecord};
+pub(crate) use sort_record::BamProjectedRecord;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SamPlatform(&'static str);

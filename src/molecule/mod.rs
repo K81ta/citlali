@@ -1,4 +1,5 @@
-//! One transient physical-template sort shared by BAM and methylation.
+//! One transient physical-template sort. BAM takes its duplicate states from it,
+//! and methylation its molecules.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,7 +11,9 @@ use crate::fragment_record::{
 use crate::methylation::aggregation::{
     EvidenceBuilder, MolecularEvidence, MolecularMethylationConsumer,
 };
-use crate::output::{BamConsumer, BamDuplicateState, BamProjectedRecord, BamProjector};
+use crate::output::{
+    BamConsumer, BamProjectedRecord, BamProjector, DuplicateState, DuplicateStates,
+};
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
@@ -40,7 +43,6 @@ enum CandidatePayload {
     Fragment {
         phred_total: u64,
         ordinal: u64,
-        bam: Vec<BamProjectedRecord>,
         evidence: MolecularEvidence,
     },
     /// The second end of a pair, which stands for every fragment that has
@@ -125,8 +127,8 @@ pub(crate) struct Grouping {
 /// The rows of one record, ready for the ordered consumers.
 #[derive(Default)]
 pub(crate) struct Prepared {
-    /// Projections that bypass grouping.
-    pub(crate) unresolved: Vec<BamProjectedRecord>,
+    /// These bypass grouping, which later supplies the duplicate state of the record.
+    pub(crate) bam: Vec<BamProjectedRecord>,
     /// The second end of a pair, sorted apart from its key.
     blocked: Option<Vec<u8>>,
     candidate: Option<Candidate>,
@@ -138,21 +140,18 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub(crate) fn heap_bytes(&self) -> usize {
         let mut bytes = self.blocked.as_ref().map_or(0, Vec::capacity);
-        let mut bam = &self.unresolved;
         let mut evidence = self.ungrouped.as_ref().map(|(evidence, _)| evidence);
         if let Some(candidate) = &self.candidate {
             bytes += candidate.key.capacity();
             if let CandidatePayload::Fragment {
-                bam: rows,
-                evidence: calls,
-                ..
+                evidence: calls, ..
             } = &candidate.payload
             {
-                (bam, evidence) = (rows, Some(calls));
+                evidence = Some(calls);
             }
         }
-        let rows: usize = bam.iter().map(BamProjectedRecord::heap_bytes).sum();
-        bytes + vec_bytes(bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
+        let rows: usize = self.bam.iter().map(BamProjectedRecord::heap_bytes).sum();
+        bytes + vec_bytes(&self.bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
     }
 }
 
@@ -166,12 +165,10 @@ impl Grouping {
         meth: Option<&mut EvidenceBuilder<'_>>,
     ) -> Result<Prepared, String> {
         let mut prepared = Prepared::default();
-        let projected = match bam {
-            Some(bam) => bam.project(record).map_err(|error| error.to_string())?,
-            None => Vec::new(),
-        };
+        if let Some(bam) = bam {
+            prepared.bam = bam.project(record).map_err(|error| error.to_string())?;
+        }
         if !self.coordinate {
-            prepared.unresolved = projected;
             if let Some(meth) = meth {
                 if record.state == crate::fragment_record::MappingState::Mapped {
                     let evidence = meth.prepare(record)?;
@@ -187,7 +184,6 @@ impl Grouping {
             MoleculeKeyDerivability::Complete(key) => key,
             MoleculeKeyDerivability::Unavailable(reason) => {
                 prepared.unavailable_key = Some(reason);
-                prepared.unresolved = projected;
                 #[cfg(feature = "diagnostics")]
                 if meth.is_some() {
                     crate::diagnostics::quantification_unavailable(record.ordinal);
@@ -201,7 +197,6 @@ impl Grouping {
             payload: CandidatePayload::Fragment {
                 phred_total: record.placed_quality_total(),
                 ordinal: record.ordinal,
-                bam: projected,
                 evidence: meth
                     .map(|meth| meth.prepare(record))
                     .transpose()?
@@ -213,7 +208,7 @@ impl Grouping {
 }
 
 impl<'a> MoleculeConsumer<'a> {
-    /// Takes all but the unresolved projections.
+    /// Takes all but the BAM projections.
     pub(crate) fn push(
         &mut self,
         prepared: Prepared,
@@ -244,19 +239,25 @@ impl<'a> MoleculeConsumer<'a> {
         Ok(())
     }
 
+    /// The duplicate states are those of the fragments that `bam` received.
     pub(crate) fn finish(
         self,
-        mut bam: Option<&mut BamConsumer<'a>>,
+        bam: Option<&mut BamConsumer<'a>>,
         mut meth: Option<&mut MolecularMethylationConsumer<'a>>,
-    ) -> Result<MoleculeSummary, String> {
+    ) -> Result<(MoleculeSummary, DuplicateStates), String> {
         let Some(sorter) = self.sorter else {
-            return Ok(MoleculeSummary {
+            let summary = MoleculeSummary {
                 policy: MoleculeGroupingPolicy::None,
                 eligible_fragments: self.eligible_fragments,
                 groups: self.eligible_fragments,
                 ..Default::default()
-            });
+            };
+            return Ok((summary, DuplicateStates::default()));
         };
+        let mut states = bam
+            .map(BamConsumer::duplicate_states)
+            .transpose()
+            .map_err(|error| error.to_string())?;
         let mut summary = MoleculeSummary {
             policy: MoleculeGroupingPolicy::Coordinate,
             eligible_fragments: self.eligible_fragments,
@@ -282,9 +283,8 @@ impl<'a> MoleculeConsumer<'a> {
                 return emit(
                     copy,
                     group_ordinal,
-                    BamDuplicateState::ResolvedGroup,
-                    true,
-                    bam.as_deref_mut(),
+                    DuplicateState::Duplicate,
+                    states.as_mut(),
                     meth.as_deref_mut(),
                     Some(&group.key),
                 );
@@ -294,12 +294,11 @@ impl<'a> MoleculeConsumer<'a> {
                     group.best,
                     group_ordinal,
                     if group.size > 1 {
-                        BamDuplicateState::ResolvedGroup
+                        DuplicateState::Representative
                     } else {
-                        BamDuplicateState::Singleton
+                        DuplicateState::Singleton
                     },
-                    false,
-                    bam.as_deref_mut(),
+                    states.as_mut(),
                     meth.as_deref_mut(),
                     Some(&group.key),
                 )?;
@@ -324,9 +323,8 @@ impl<'a> MoleculeConsumer<'a> {
                 return emit(
                     payload,
                     group_ordinal,
-                    BamDuplicateState::ResolvedGroup,
-                    true,
-                    bam.as_deref_mut(),
+                    DuplicateState::Duplicate,
+                    states.as_mut(),
                     meth.as_deref_mut(),
                     None,
                 );
@@ -346,7 +344,7 @@ impl<'a> MoleculeConsumer<'a> {
         consume(None)?;
         // Every group contains at least one eligible fragment.
         summary.duplicates = summary.eligible_fragments - summary.groups;
-        Ok(summary)
+        Ok((summary, states.unwrap_or_default()))
     }
 }
 
@@ -356,34 +354,30 @@ struct PendingGroup {
     size: u64,
 }
 
-/// Writes one fragment. `key` is absent for a copy without a group of its own.
+/// Records one fragment. `key` is absent for a copy without a group of its own.
 fn emit(
     candidate: CandidatePayload,
     group_ordinal: u64,
-    state: BamDuplicateState,
-    duplicate: bool,
-    bam: Option<&mut BamConsumer<'_>>,
+    state: DuplicateState,
+    states: Option<&mut DuplicateStates>,
     meth: Option<&mut MolecularMethylationConsumer<'_>>,
     key: Option<&[u8]>,
 ) -> Result<(), String> {
     let CandidatePayload::Fragment {
-        ordinal,
-        bam: records,
-        evidence,
-        ..
+        ordinal, evidence, ..
     } = candidate
     else {
         return Ok(());
     };
+    let duplicate = state == DuplicateState::Duplicate;
     #[cfg(feature = "diagnostics")]
     if key.is_some() {
         crate::diagnostics::grouped(group_ordinal, ordinal, duplicate);
     } else {
         crate::diagnostics::represented_by_pair(ordinal);
     }
-    if let Some(bam) = bam {
-        bam.push_projected(records, duplicate, state)
-            .map_err(|error| error.to_string())?;
+    if let Some(states) = states {
+        states.set(ordinal, state);
     }
     if let Some(meth) = meth {
         if let Some(key) = key {
@@ -407,7 +401,6 @@ mod tests {
             payload: CandidatePayload::Fragment {
                 phred_total: 100,
                 ordinal,
-                bam: Vec::new(),
                 evidence,
             },
         };

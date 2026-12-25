@@ -2,16 +2,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noodles_sam::alignment::record::Flags;
-
 use crate::fragment_record::{AnalysisMode, FragmentRecord, LibraryMetadata, RunSemanticCatalog};
 use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
+use super::duplicate_states::DuplicateStates;
 use super::projection::project_record_fragment;
-use super::sort_record::{BamDuplicateState, BamProjectedRecord, BamProjectedRecordCodec};
+use super::sort_record::{BamProjectedRecord, BamProjectedRecordCodec};
 use super::writer::{hts_base_bytes, BamWriter};
 use super::{choose_index_kind, BamIndexKind, BamOutputConfig, BamOutputError};
 #[derive(Debug, Clone)]
@@ -87,6 +86,8 @@ pub struct BamConsumer<'a> {
     config: BamOutputConfig,
     coordinate_sorter: ExternalSorter<'a, BamProjectedRecord, BamProjectedRecordCodec>,
     memory: &'a MemoryBudget,
+    /// The number of fragments that have arrived.
+    fragments: u64,
     index_kind: BamIndexKind,
     hts_bytes: usize,
     validation: ValidationContext,
@@ -141,6 +142,7 @@ impl<'a> BamConsumer<'a> {
             config,
             coordinate_sorter,
             memory,
+            fragments: 0,
             index_kind,
             hts_bytes: hts_base_bytes(reference, index_kind)?,
             validation,
@@ -157,17 +159,21 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn push_projected(
         &mut self,
         projected: Vec<BamProjectedRecord>,
-        duplicate: bool,
-        state: BamDuplicateState,
     ) -> Result<(), BamOutputError> {
-        for mut projected in projected {
-            if duplicate {
-                projected.record.flag |= Flags::DUPLICATE.bits();
-            }
-            projected.duplicate_state = state;
+        for projected in projected {
+            self.fragments = self.fragments.max(projected.record.ordinal + 1);
             self.coordinate_sorter.push(projected)?;
         }
         Ok(())
+    }
+
+    /// A table for the states of all fragments that have arrived.
+    pub(crate) fn duplicate_states(&mut self) -> Result<DuplicateStates, BamOutputError> {
+        let bytes = usize::try_from(DuplicateStates::bytes(self.fragments)).map_err(|_| {
+            BamOutputError::Configuration("duplicate state table exceeds usize".to_owned())
+        })?;
+        let credit = self.coordinate_sorter.reserve_for_sink(bytes)?;
+        Ok(DuplicateStates::new(bytes, credit))
     }
 
     pub(crate) fn in_memory_finish_bytes(&self) -> Option<usize> {
@@ -179,6 +185,7 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn finish_with_threads(
         mut self,
         output_threads: usize,
+        states: DuplicateStates,
     ) -> Result<BamOutputStats, BamOutputError> {
         let output_threads = output_threads.min(self.config.output_threads.max(1)).max(1);
         let bam_path = &self.config.bam_path;
@@ -205,8 +212,9 @@ impl<'a> BamConsumer<'a> {
             }
         };
         if let Err(error) = self.coordinate_sorter.finish(|record| {
+            let state = states.get(record.record.ordinal);
             writer
-                .write_record(record)
+                .write_record(record, state)
                 .map_err(|error| error.to_string())
         }) {
             drop(writer);

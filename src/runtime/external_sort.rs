@@ -27,6 +27,13 @@ const FRAME_TRAILER_BYTES: usize = 4;
 const COPY_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_IO_BUFFER_BYTES: usize = 64 * 1024;
 const IO_BUFFER_BUDGET_DIVISOR: usize = 64;
+/// A merge of this many runs needs no more than its minimum share of the memory.
+const NARROW_FAN_IN: usize = 8;
+/// A wider merge may use this part of the free memory. Its sink needs the rest.
+const WIDE_MERGE_BUDGET_DIVISOR: usize = 8;
+/// A merge may use this part of the files that the process may open. The rest
+/// is for the reference, the outputs and the merges and spills of other sorts.
+const OPEN_FILES_DIVISOR: u64 = 4;
 
 /// Tracks live and peak bytes held by completed external-sort spill files.
 #[derive(Debug, Default)]
@@ -87,6 +94,7 @@ pub trait SortRecordCodec<R> {
 pub struct ExternalSortConfig {
     pub temp_root: PathBuf,
     pub run_budget_divisor: usize,
+    /// The most runs to merge at once. Memory and the open file limit can lower it.
     pub merge_fan_in: usize,
 }
 
@@ -929,6 +937,15 @@ where
         Ok(())
     }
 
+    fn merge_width(&self, max_head: usize, available: usize) -> usize {
+        merge_width(
+            self.config.merge_fan_in,
+            max_head,
+            available,
+            open_file_limit(),
+        )
+    }
+
     pub(crate) fn is_in_memory(&self) -> bool {
         self.runs.is_empty()
     }
@@ -967,7 +984,8 @@ where
                 .max(max_payload)
                 .saturating_add(MAX_IO_BUFFER_BYTES)
         } else {
-            let fan_in = run_count.min(self.config.merge_fan_in);
+            let available = available_bytes(self.memory_budget);
+            let fan_in = run_count.min(self.merge_width(max_head, available));
             let heads = fan_in.saturating_mul(max_head);
             let io_buffers = fan_in.saturating_add(1).saturating_mul(MAX_IO_BUFFER_BYTES);
             heads.saturating_add(max_payload).saturating_add(io_buffers)
@@ -1018,13 +1036,13 @@ where
         let available = available_bytes(self.memory_budget);
         let io_buf = io_buffer_bytes(available);
         let mut generation = 1_u32;
-        while self.runs.len() > 1
-            && !can_merge_to_sink(&self.runs, self.config.merge_fan_in, available, io_buf)
-        {
+        let max_head = self.runs.iter().map(|run| run.max_head_bytes).max();
+        let fan_in = self.merge_width(max_head.unwrap_or(0), available);
+        while self.runs.len() > 1 && !can_merge_to_sink(&self.runs, fan_in, available, io_buf) {
             let current = std::mem::take(&mut self.runs);
             self.runs = merge_pass(
                 current,
-                self.config.merge_fan_in,
+                fan_in,
                 self.memory_budget,
                 &mut self.workspace,
                 &mut self.next_run_index,
@@ -1071,6 +1089,32 @@ fn validate_config(config: &ExternalSortConfig) -> Result<(), ExternalSortError>
         ));
     }
     Ok(())
+}
+
+/// The number of runs to merge at once.
+fn merge_width(
+    configured: usize,
+    max_head: usize,
+    available: usize,
+    open_files: Option<u64>,
+) -> usize {
+    let run_bytes = max_head.saturating_add(io_buffer_bytes(available)).max(1);
+    let by_memory = available / WIDE_MERGE_BUDGET_DIVISOR / run_bytes;
+    let by_files = open_files.map_or(usize::MAX, |files| {
+        usize::try_from(files / OPEN_FILES_DIVISOR).unwrap_or(usize::MAX)
+    });
+    configured
+        .min(by_memory.max(NARROW_FAN_IN))
+        .min(by_files)
+        .max(2)
+}
+
+/// The number of files that this process may have open, if there is a limit.
+fn open_file_limit() -> Option<u64> {
+    #[cfg(unix)]
+    return rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    #[cfg(not(unix))]
+    None
 }
 
 fn can_merge_to_sink(runs: &[RunMeta], fan_in: usize, memory_limit: usize, io_buf: usize) -> bool {
@@ -1611,6 +1655,77 @@ mod tests {
         assert_eq!(large_tracker.high_water_bytes(), 0);
         assert!(small_budget.snapshot().peak_bytes <= small_budget.snapshot().limit_bytes);
         assert!(large_budget.snapshot().peak_bytes <= large_budget.snapshot().limit_bytes);
+    }
+
+    #[test]
+    fn merge_width_follows_memory_and_open_files() {
+        const MIB: usize = 1024 * 1024;
+        let width = |available, files| merge_width(64, 200, available, files);
+        // Each run of a wide merge has a buffer of 64 KiB and one head.
+        assert_eq!(width(64 * MIB, None), 64);
+        assert_eq!(width(16 * MIB, None), 31);
+        assert_eq!(width(MIB, None), 8);
+        assert_eq!(width(0, None), 8);
+        for available in (1..200).map(|n| n * MIB / 4) {
+            let width = width(available, None);
+            let bytes = width * (200 + io_buffer_bytes(available));
+            assert!(width == 8 || bytes <= available / 8);
+        }
+        // Long keys need more memory.
+        assert_eq!(merge_width(64, MIB, 64 * MIB, None), 8);
+
+        assert_eq!(width(64 * MIB, Some(1024)), 64);
+        assert_eq!(width(64 * MIB, Some(256)), 64);
+        assert_eq!(width(64 * MIB, Some(100)), 25);
+        assert_eq!(width(64 * MIB, Some(20)), 5);
+        assert_eq!(width(64 * MIB, Some(0)), 2);
+        assert_eq!(merge_width(3, 200, 64 * MIB, None), 3);
+    }
+
+    #[test]
+    fn merges_of_any_width_give_the_same_order_within_the_budget() {
+        const RUNS: u32 = 100;
+        let row = |i: u32| TestRecord {
+            key: (i * 37) % 50,
+            tie: i % 3,
+            payload: i.to_le_bytes().to_vec(),
+        };
+        let mut expected: Vec<_> = (0..RUNS * 10).map(row).collect();
+        expected.sort_by_key(|r| (r.key, r.tie));
+        for merge_fan_in in [2, 8, 30, 64, 100] {
+            let root = tempfile::tempdir().unwrap();
+            let config = ExternalSortConfig {
+                temp_root: root.path().to_path_buf(),
+                run_budget_divisor: 4,
+                merge_fan_in,
+            };
+            let budget = MemoryBudget::new(64 * 1024 * 1024).unwrap();
+            let tracker = SpillDiskTracker::new();
+            let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
+            for i in 0..RUNS * 10 {
+                sorter.push(row(i)).unwrap();
+                if i % 10 == 9 {
+                    sorter.spill_buffer().unwrap();
+                }
+            }
+            assert_eq!(sorter.runs.len(), RUNS as usize);
+            let available = available_bytes(&budget);
+            let width = sorter.merge_width(sorter.runs[0].max_head_bytes, available);
+            assert!(width <= merge_fan_in);
+            if open_file_limit().is_none_or(|files| files >= 400) {
+                assert_eq!(width, merge_fan_in);
+            }
+            let mut output = Vec::new();
+            sorter
+                .finish(|record| {
+                    output.push(record);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(output, expected);
+            assert!(budget.snapshot().peak_bytes <= budget.limit_bytes());
+            assert_eq!(budget.snapshot().current_bytes, 0);
+        }
     }
 
     #[test]

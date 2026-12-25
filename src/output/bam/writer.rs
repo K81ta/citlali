@@ -42,6 +42,7 @@ use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::{hex_lower, Sha256Writer};
 
+use super::duplicate_states::DuplicateState;
 use super::sort_record::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
 use super::{io_error, BamIndexKind, BamOutputError, SamPlatform};
 
@@ -364,11 +365,12 @@ impl BamWriter {
     pub(super) fn write_record(
         &mut self,
         projected: BamProjectedRecord,
+        state: DuplicateState,
     ) -> Result<(), BamOutputError> {
         let start = self.writer.get_ref().position();
         let alignment_context = index_alignment_context(&projected.record)?;
         let read_group = &self.read_group;
-        let sam_record = projected_to_sam_record(projected, read_group)?;
+        let sam_record = projected_to_sam_record(projected, state, read_group)?;
         self.writer
             .write_alignment_record(&self.header, &sam_record)
             .map_err(|source| io_error("write BAM record", &self.path, source))?;
@@ -472,13 +474,16 @@ fn command_line() -> String {
 
 fn projected_to_sam_record(
     projected: BamProjectedRecord,
+    state: DuplicateState,
     read_group: &str,
 ) -> Result<RecordBuf, BamOutputError> {
-    let data = projected_data(&projected, read_group)?;
+    let data = projected_data(&projected, state, read_group)?;
     let record = projected.record;
+    let mut flags = Flags::from(record.flag);
+    flags.set(Flags::DUPLICATE, state == DuplicateState::Duplicate);
     let mut builder = RecordBuf::builder()
         .set_name(record.qname)
-        .set_flags(Flags::from(record.flag))
+        .set_flags(flags)
         .set_cigar(projected_cigar(&record.cigar))
         .set_template_length(record.tlen)
         .set_sequence(SamSequence::from(record.seq))
@@ -528,6 +533,7 @@ fn projected_cigar(cigar: &[CigarOp]) -> SamCigar {
 
 fn projected_data(
     projected: &BamProjectedRecord,
+    state: DuplicateState,
     read_group: &str,
 ) -> Result<SamData, BamOutputError> {
     let record = &projected.record;
@@ -567,10 +573,7 @@ fn projected_data(
         ));
     }
     fields.push((READ_GROUP_TAG, SamValue::from(read_group)));
-    fields.push((
-        DUPLICATE_STATE_TAG,
-        SamValue::from(projected.duplicate_state.tag()),
-    ));
+    fields.push((DUPLICATE_STATE_TAG, SamValue::from(state.tag())));
     fields.push((
         EQUAL_BEST_TAG,
         SamValue::from(i32::from(projected.equal_best)),
@@ -615,7 +618,6 @@ fn index_alignment_context(
 mod tests {
     use super::super::index::{CSI_DEPTH, CSI_MIN_SHIFT};
     use super::*;
-    use crate::output::bam::sort_record::BamDuplicateState;
 
     const CSI: BamIndexKind = BamIndexKind::Csi {
         min_shift: CSI_MIN_SHIFT,
@@ -633,7 +635,6 @@ mod tests {
             .collect();
         BamProjectedRecord {
             conversion: None,
-            duplicate_state: BamDuplicateState::Singleton,
             equal_best: false,
             multi_source: false,
             record: ProjectedRecord {
@@ -989,7 +990,9 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), "rg1", 0, workers, kind)
                     .unwrap();
             for record in indexed_fixture() {
-                writer.write_record(record).unwrap();
+                writer
+                    .write_record(record, DuplicateState::Singleton)
+                    .unwrap();
             }
             writer.finish(&index_path).unwrap();
             assert!(std::fs::metadata(&bam_path).unwrap().len() > 1 << 20);
@@ -1056,7 +1059,7 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), "rg1", 6, workers, CSI)
                     .unwrap();
             for rec in make_records() {
-                writer.write_record(rec).unwrap();
+                writer.write_record(rec, DuplicateState::Singleton).unwrap();
             }
             let stats = writer.finish(&csi_path).unwrap();
             assert_eq!(stats.records, 2500);
