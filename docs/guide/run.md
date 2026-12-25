@@ -28,7 +28,7 @@ Choose the direction from the strands retained by the library protocol. `-d` sel
 
 ### Single-end MspI RRBS
 
-For standard single-end MspI RRBS with adapters still present, run [Trim Galore with `--rrbs`](https://www.trimgalore.com/modes/rrbs/) before mapping. In directional libraries it removes two additional 3′ bases from adapter-trimmed reads so the library's fill-in bases are not counted as methylation evidence. Follow the library protocol for other orientations or kits. Pass the processed FASTQ to `run meth -1` with `--no-dedup`. Single-end duplicate marking uses the mapped 5′ end, orientation and conversion strand, not the fragment length. Independent molecules starting at the same restriction site can be collapsed, even if they have different lengths. Disabling duplicate marking keeps these molecules separate, but also retains true PCR copies.
+For standard single-end MspI RRBS with adapters still present, run [Trim Galore with `--rrbs`](https://www.trimgalore.com/modes/rrbs/) before mapping. In directional libraries it removes two additional 3′ bases from adapter-trimmed reads so the library's fill-in bases are not counted as methylation evidence. Follow the library protocol for other orientations or kits. Pass the processed FASTQ to `run meth -1` with `--no-dedup`. Single-end duplicate marking uses the 5′ end, orientation and conversion strand, and the fragment length if the read runs into its adapter. Trimmed reads no longer show that length, so independent molecules starting at the same restriction site can be collapsed, even if they have different lengths. Disabling duplicate marking keeps these molecules separate, but also retains true PCR copies.
 
 ## Read ends and fragment intervals
 

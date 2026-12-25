@@ -945,7 +945,7 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
         let record = captured.into_record();
 
         assert_eq!(record.equal_best_distinct_identity, tied);
-        let mapq = record.projected_mapq(None).unwrap();
+        let mapq = record.source_mapq(0);
         assert_eq!(mapq == 0, tied);
         let segment = &record.representative.as_ref().unwrap().segments[0];
         assert_eq!(segment.contig_id, expected_id);

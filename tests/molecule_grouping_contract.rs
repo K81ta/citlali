@@ -582,7 +582,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             assert_eq!(
                 mapq,
                 if contig == 0 {
-                    7
+                    60
                 } else if ordinal % 2 == 0 {
                     1
                 } else {
@@ -628,7 +628,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
             assert_eq!(
                 fields[4].parse::<u8>().unwrap(),
                 if contig == 1 {
-                    7
+                    60
                 } else if ordinal % 2 == 0 {
                     1
                 } else {
@@ -1316,6 +1316,21 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
 }
 
 #[test]
+fn a_competitor_that_keeps_the_only_source_does_not_withhold_its_calls() {
+    // The competitor adds a source for a clipped tail, for example.
+    let mut record = coordinate_record(0);
+    record.mapq_evidence = Some(mapq_evidence(7));
+    let (coverage, _, summary) = export_fixture(&[record], MoleculeGroupingPolicy::None, true);
+    assert_eq!(coverage.lines().count(), 6);
+    assert_eq!(
+        summary
+            .execution_summary
+            .methylation_confidence_rejected_fragments,
+        Some(0)
+    );
+}
+
+#[test]
 fn only_the_placed_mate_ranks_copies_with_one_placed_mate() {
     let copy = |role, name, placed, unplaced| {
         let mut record = only_mate(role, name);
@@ -1341,6 +1356,49 @@ fn only_the_placed_mate_ranks_copies_with_one_placed_mate() {
             assert_eq!(coverage.lines().count(), 6);
         }
     }
+}
+
+#[test]
+fn a_copy_with_a_confident_source_represents_the_group_before_base_quality() {
+    let copy = |name, mapq, quality| {
+        let mut record = named(coordinate_record(0), name);
+        record.component_confidence[0].evidence.placement = mapq_evidence(mapq);
+        record.r1.quality.fill(quality);
+        record
+    };
+    for (records, representative, calls) in [
+        ([("a", 14, b'I'), ("b", 38, b'5')], "b", 6),
+        ([("a", 19, b'I'), ("b", 20, b'5')], "b", 6),
+        // Only the threshold counts, not the MAPQ itself.
+        ([("a", 38, b'5'), ("b", 21, b'I')], "b", 6),
+        ([("a", 21, b'I'), ("b", 38, b'I')], "a", 6),
+        ([("a", 14, b'5'), ("b", 3, b'I')], "b", 0),
+        ([("a", 3, b'I'), ("b", 14, b'I')], "a", 0),
+    ] {
+        let records = records.map(|(name, mapq, quality)| copy(name, mapq, quality));
+        for in_memory in [true, false] {
+            let (coverage, membership, _) =
+                export_fixture(&records, MoleculeGroupingPolicy::Coordinate, in_memory);
+            assert!(!membership[representative]);
+            assert_eq!(duplicates(&membership).len(), 1);
+            assert_eq!(coverage.lines().count(), calls);
+        }
+    }
+}
+
+#[test]
+fn one_confident_source_of_a_tied_split_copy_is_enough() {
+    let copy = |name, mapq, quality| {
+        let mut record = repeat_start(name, 4);
+        record.component_confidence[1].evidence.placement = mapq_evidence(mapq);
+        record.r1.quality.fill(quality);
+        record
+    };
+    let records = [copy("weak", 19, b'I'), copy("confident", 20, b'5')];
+    let (coverage, membership, _) =
+        export_fixture(&records, MoleculeGroupingPolicy::Coordinate, false);
+    assert_eq!(duplicates(&membership), ["weak"]);
+    assert_eq!(coverage.lines().count(), 2);
 }
 
 /// A read that starts in a tied repeat and continues at `unique`.

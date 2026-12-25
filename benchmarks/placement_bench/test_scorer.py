@@ -102,6 +102,20 @@ class Bench(unittest.TestCase):
         self.assertEqual(limits['limited_anchor_budget'], [1, 1])
         self.assertEqual(limits['search_limited'], [0, 1])
 
+    def test_mapq_of_each_source_of_a_split_fragment(self):
+        truth = self.truth('r', 'one:10-130:+:DNA:120=', bases='A' * 120)
+        mapping = dict(primary_words=Counter(occurrences=1), anchors=[], placement=None, anchor_budget_reached=False,
+                       seed_limit_reached=False, masked_atoms={})
+        fragment = dict(name='r', mapping=mapping,
+                        report=dict(physical_resolution='direct_overlap', fragment_length=120, mapped=True,
+                                    search_limited=True, equal_best_distinct_identity=True, mapq_evidence=None,
+                                    segments=[dict(mapq=60), dict(mapq=0)]),
+                        quantification=dict(route=None, acceptance=None))
+        stages = score.score_stages({'r': truth}, [fragment])
+        for section in ('mapq', 'mapq_limited'):
+            self.assertEqual({k: v for k, v in stages[section].items() if v[0]},
+                             {'MAPQ 0': [1, 2], 'MAPQ 60': [1, 2]})
+
     @staticmethod
     def alignments(truth, records):
         """Records given as (mate, contig, start, reverse, chemistry, first offset, length[, MAPQ])."""
@@ -487,6 +501,10 @@ class CallTest(Bench):
                  for i, (t, of, by_pair) in enumerate(zip(truths, (None, 0, None, None), (False, False, True, False)))]
         discarded = score.discarded_reads(trace)
         self.assertEqual(discarded, {'copy': 'pair', 'one_mate': None})
+        # Older traces have no such field.
+        for fragment in trace:
+            del fragment['quantification']['represented_by_pair']
+        self.assertEqual(score.discarded_reads(trace), {'copy': 'pair'})
         made, sites, _ = self.calls(truths, [self.call('pair', 'M')], discarded)
         self.assertEqual(made, {'correct': 1})
         self.assertEqual(sites, {'correct': 1, 'over_merged': 1, 'discarded_unknown_rep': 1, 'no_call_or_lost': 1})
@@ -834,7 +852,7 @@ class EndToEndTest(unittest.TestCase):
                     self.assertTrue(fragment['mapping']['placement']['witnesses'])
                     for key in ('primary_words', 'masked_atoms'):
                         self.assertTrue(fragment['mapping'][key])
-                    self.assertIsNotNone(fragment['report']['mapq'])
+                    self.assertTrue(all(s['mapq'] is not None for s in fragment['report']['segments']))
                     self.assertIsNotNone(fragment['report']['physical_resolution'])
                     self.assertIsNotNone(fragment['quantification']['route'])
 

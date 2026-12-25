@@ -106,7 +106,7 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     };
 
     use BaseEvent::{Deletion, Exact, Insertion, OtherSubstitution};
-    let record = FragmentRecord {
+    let mut record = FragmentRecord {
         ordinal: 0,
         qname: b"junction".to_vec(),
         r1: read(sequence.clone(), b'I'),
@@ -164,6 +164,8 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
         }),
         component_confidence: vec![component(7, 12, 2..11), component(14, 22, 1..9)],
     };
+    let right = &mut record.component_confidence[1].evidence.placement;
+    (right.aligned_atoms, right.seed_supported_atoms) = (33, 33);
     record.validate().unwrap();
 
     let standard = project_fragment(&record, &reference).unwrap();
@@ -190,11 +192,41 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
         );
         assert_eq!(left.seq, sequence);
         assert_eq!(right.seq, sequence);
-        assert_eq!(left.sa, Some(format!("right,2,{strand},14S8M1S,37,1;")));
+        assert_eq!(left.sa, Some(format!("right,2,{strand},14S8M1S,33,1;")));
         assert_eq!(
             right.sa,
             Some(format!("left,5,{strand},7S2M1I3D2M11S,21,4;"))
         );
+    }
+
+    // Every record has the MAPQ of its own source, and SA that of the other.
+    // After a limited search, a source of a tied fragment must cover a read.
+    for (tied, limited, covers_read, expected) in [
+        (false, false, false, [21, 33]),
+        (false, true, false, [21, 33]),
+        (true, false, false, [0, 33]),
+        (true, true, false, [0, 19]),
+        (true, true, true, [0, 33]),
+    ] {
+        let mut record = record.clone();
+        record.equal_best_distinct_identity = tied;
+        record.search_limited = limited;
+        let [left, right] = &mut record.component_confidence[..] else {
+            panic!("two sources")
+        };
+        left.evidence.placement.equal_best_candidates = 1 + u64::from(tied);
+        if covers_read {
+            right.assignment.pieces[0].raw_intervals[0].interval = RawInterval {
+                start: 0,
+                end: READ_LEN,
+            };
+        }
+        for row in project_fragment(&record, &reference).unwrap() {
+            let source = usize::try_from(row.ref_id).unwrap();
+            assert_eq!(row.mapq, expected[source]);
+            let linked = format!(",{},", expected[1 - source]);
+            assert!(row.sa.unwrap().contains(&linked));
+        }
     }
 
     // An ambiguous raw base in an aligned column still consumes query and

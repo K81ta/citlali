@@ -246,7 +246,8 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
             );
             assert!(source["unmarked_anchor_support"].is_boolean());
         }
-        assert!(fragment["report"]["mapq"].is_u64());
+        let sources = fragment["report"]["segments"].as_array().unwrap();
+        assert!(sources.iter().all(|source| source["mapq"].is_u64()));
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);
@@ -268,7 +269,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         f["mapping"]["separated_fallback"] == true
             && f["report"]["physical_resolution"] == "direct_overlap"
             && f["report"]["equal_best_distinct_identity"] == true
-            && f["report"]["mapq"] == 0
+            && f["report"]["segments"][0]["mapq"] == 0
             && f["mapping"]["placement"]["components"]
                 .as_array()
                 .unwrap()
@@ -394,7 +395,7 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
     assert_eq!(clean["marked_anchor_reasons"], serde_json::json!([]));
     assert_eq!(simple["periodic_competitor"], true);
     assert_eq!(simple["marked_anchor_reasons"], serde_json::json!([]));
-    assert_eq!(fragments[1]["report"]["mapq"], 19);
+    assert_eq!(fragments[1]["report"]["segments"][0]["mapq"], 19);
     // The periodic explanation remains visible even when a retained marked
     // anchor would already short-circuit the production unresolved check.
     assert_eq!(both["unresolved_competitor"], true);

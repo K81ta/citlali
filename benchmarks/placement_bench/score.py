@@ -137,8 +137,8 @@ SECTIONS = {
         'most 32, or 128 with the enlarged budget; repeats with more equal copies end here). `not_discovered`: a '
         'segment had no anchor, not even an injected one.'),
     'reporting': ('Stage 4: reporting', 'Of the mapped fragments.'),
-    'mapq': ('Stage 4: MAPQ', 'Mapped fragments by MAPQ.'),
-    'mapq_limited': ('Stage 4: MAPQ of limited searches', 'Mapped fragments with `search_limited`, by MAPQ.'),
+    'mapq': ('Stage 4: MAPQ', 'Selected genomic sources by their own MAPQ, as in the BAM.'),
+    'mapq_limited': ('Stage 4: MAPQ of limited searches', 'Sources of fragments with `search_limited`, by MAPQ.'),
     'masked': (
         'Stage 4: finalizer masks',
         'Aligned read bases withheld from calling, of all physical bases of the mapped fragments.'),
@@ -821,9 +821,10 @@ def score_stages(truths, trace, injected=False):
             reports['periodic_competitor'] += any(c['periodic_competitor'] for c in components)
             reports['unresolved_competitor'] += any(c['unresolved_competitor'] for c in components)
             reports['competitor_absent'] += bool(evidence) and evidence['best_competitor_score'] is None
-            mapqs[mapq_bin(report['mapq'])] += 1
+            bins = [mapq_bin(source['mapq']) for source in report['segments']]
+            mapqs.update(bins)
             if report['search_limited']:
-                limited_mapqs[mapq_bin(report['mapq'])] += 1
+                limited_mapqs.update(bins)
             masks.update(mapping['masked_atoms'])
             atoms += evidence.get('physical_atoms', 0)
         # 5. Quantification.
@@ -849,7 +850,7 @@ def score_stages(truths, trace, injected=False):
                                  'not_discovered'), ranked),
         'reporting': table(reports, ('equal_best_distinct_identity', 'periodic_competitor', 'unresolved_competitor',
                                      'competitor_absent'), mapped),
-        'mapq': {f'MAPQ {b}': [mapqs[b], mapped] for b in BIN_NAMES},
+        'mapq': {f'MAPQ {b}': [mapqs[b], mapqs.total()] for b in BIN_NAMES},
         'mapq_limited': {f'MAPQ {b}': [limited_mapqs[b], limited_mapqs.total()] for b in BIN_NAMES},
         'masked': table(masks, ('unconverted_edge', 'microhomology_shift', 'uncertain_extension', 'unanchored_tail'),
                         atoms),
@@ -1012,7 +1013,7 @@ def discarded_reads(trace):
         quantification = fragment['quantification']
         if quantification['duplicate_of'] is not None:
             discarded[fragment['name']] = names[quantification['duplicate_of']]
-        elif quantification['represented_by_pair']:
+        elif quantification.get('represented_by_pair', False):
             discarded[fragment['name']] = None
     return discarded
 

@@ -177,14 +177,15 @@ class Reads(Files):
     def test_gains_by_evidence(self):
         citlali = self.write(
             'c.sam', sam('clear', 0, 101, 21, '50M', 'ZT:i:0'), sam('limited', 0, 101, 20, '40M10S', 'ZT:i:0'),
-            sam('tied', 0, 101, 0, '50M', 'ZT:i:1'), sam('shared', 0, 101, 60, '50M', 'ZT:i:0'),
+            sam('tied', 0, 101, 0, '50M', 'ZT:i:1'), sam('other_source_tied', 0, 101, 40, '50M', 'ZT:i:1'),
+            sam('shared', 0, 101, 60, '50M', 'ZT:i:0'),
             sam('lost', **UNMAPPED))
         baseline = self.write('b.sam', sam('shared'), sam('lost'))
         report = evaluate.gains_report([citlali], [baseline])
-        self.assertEqual(report['gained'], {'clear': 1, 'ambiguous': 1, 'search_limited_proxy': 1})
+        self.assertEqual(report['gained'], {'clear': 2, 'ambiguous': 1, 'search_limited_proxy': 1})
         self.assertEqual(report['gained_by_alignment'], {
-            'ambiguous/full_length': 1, 'clear/full_length': 1, 'search_limited_proxy/soft_clipped': 1})
-        self.assertEqual((report['lost'], report['reads']['clear']), (1, 2))
+            'ambiguous/full_length': 1, 'clear/full_length': 2, 'search_limited_proxy/soft_clipped': 1})
+        self.assertEqual((report['lost'], report['reads']['clear']), (1, 3))
 
 
 def revcomp(sequence):
@@ -317,8 +318,8 @@ class PolyG(Files):
                             sam('d', 0, 101, 40, '50M', 'ZT:i:1'))
         report = evaluate.polyg_report([r1], [mapped])
         self.assertEqual(report['R1']['mapped_fraction'], {'with_tail': 1, 'without_tail': None})
-        self.assertEqual(report['R1']['confident_mapped_fraction'], {'with_tail': 0.25, 'without_tail': None})
-        self.assertIn('MAPQ >= 20 and not ZT:i:1', report['confident_rule'])
+        self.assertEqual(report['R1']['confident_mapped_fraction'], {'with_tail': 0.5, 'without_tail': None})
+        self.assertEqual(report['confident_rule'], 'primary record has MAPQ >= 20')
 
     def test_unmatched_names_are_refused(self):
         r1 = self.fastq('r1.fq', [('a', 'ACGT', 'I')])
@@ -463,6 +464,16 @@ class Hairpin(Files):
             self.assertEqual(report['by_alignment']['split']['any_wrong'], 1)
         self.assertEqual(report['wrong_fraction_of_placed'], 1)
         self.assertEqual(report['wrong_base_fraction_of_placed'], 0.9)
+
+    def test_each_record_is_admitted_by_its_own_mapq(self):
+        truth = [sam('x', mapq=60, cigar='100M')]
+        for main, extra in ((0, 2048), (2048, 0)):
+            # The tied piece sets ZT on both records, but only its own MAPQ is 0.
+            report = self.scored(truth, sam('x', main, 101, 40, '80M20S', 'ZT:i:1'),
+                                 sam('x', extra, 9001, 0, '80S20M', 'ZT:i:1', contig='chr2'))
+            self.assertEqual(self.outcome(report), ('any_wrong', 80, 20, 0))
+            self.assertEqual(self.outcome(report['confident'] | {'proxy_selected_reads': 1}),
+                             ('partial_correct', 80, 0, 20))
 
     def test_reverse_strand_pieces_with_hard_clips(self):
         # Reverse strand: the 5' end of the read is at the right, so 90M10H holds offsets 10-99 of the read.

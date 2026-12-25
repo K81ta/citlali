@@ -21,7 +21,7 @@ Single-end records have no paired, proper-pair, mate or read-number flags, no ma
 | Fragment | Records |
 | --- | --- |
 | Mapped, no tie seen | One representative alignment, MAPQ 1–60 |
-| Mapped, several equally good placements | One representative alignment, MAPQ 0 and `ZT:i:1` |
+| Mapped, several equally good placements | One representative alignment and `ZT:i:1`. Its tied genomic sources have MAPQ 0. |
 | Unmapped | Unmapped records, MAPQ 0 |
 
 The choice of the representative is deterministic: the same input gives the same alignment.
@@ -45,9 +45,13 @@ Mate coordinates and flags come from the representative alignment.
 
 ### Estimated MAPQ
 
-A primary alignment carries the MAPQ of the whole fragment. A supplementary alignment carries the MAPQ of its own genomic source. Each `SA` entry gives the MAPQ of the alignment it refers to. If placements tie, every alignment has MAPQ 0.
+Every alignment, primary or supplementary, carries the MAPQ of its own genomic source. Both mates have the same MAPQ when they belong to the same source. Each `SA` entry gives the MAPQ of the alignment it refers to.
 
-The estimate starts from the score margin over the best competing placement, in Phred units. When no competitor score is available, it starts from the number of aligned, seed-supported positions instead. The estimate cannot exceed that support or any applicable cap:
+Only competing placements that change the source count against it: those that give it another span, strand or conversion, or other read bases. A long unique piece therefore keeps a high MAPQ when only a short piece elsewhere in the fragment is uncertain, or when a clipped tail could be placed as a further source.
+
+The MAPQ is 0 only if the source itself ties. The tag `ZT:i:1` marks every record of a fragment with tied placements, including the records of its sources that do not tie. To select well-placed alignments, filter by MAPQ and not by `ZT`.
+
+The estimate starts from the score margin over the best such placement, in Phred units. When no competitor score is available, it starts from the number of aligned, seed-supported positions instead. The estimate cannot exceed that support or any applicable cap:
 
 | Situation | Estimate |
 | --- | --- |
@@ -55,8 +59,11 @@ The estimate starts from the score margin over the best competing placement, in 
 | Search stopped at a limit, with a known competitor | Margin minus 10, at most 60 |
 | No competitor seen | Supported positions, at most 60 |
 | Another placement may compete but was not resolved | As above, and at most 19 |
+| The fragment ties after a limited search, and the source does not cover the whole template part of a read | As above, and at most 19 |
 
 The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It applies to a known margin only. It is a general rule and was not fitted to a data set. It also applies at MAPQ 20, the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement). A single substitution at a high-quality base gives a margin of about 21.7. It can therefore reach MAPQ 20 only after a complete search. After a limited search, the margin must be at least 30.
+
+The last row covers a short piece of a tied fragment. It can look unique only because its other copies were not examined.
 
 The MAPQ is calculated at export. Exporting an older format 8 fragment file again therefore also applies this table, without the former cap of 30 or 20 for placements with no competitor seen.
 
@@ -64,7 +71,7 @@ The MAPQ is calculated at export. Exporting an older format 8 fragment file agai
 
 Fragments are grouped as duplicates if their mates have the same **unclipped 5′ ends** and orientations and, for WGBS, the same conversion strands. The unclipped end is where the first base of the read would lie if every base before the first aligned one were aligned as well: `position - offset` for a read on the forward strand, and `position + 1 + offset` for a read on the reverse strand. Copies whose 5′ ends are soft-clipped by different lengths, for example at a tail, a primer or a sequencing error, therefore stay together. The end can lie outside the contig.
 
-For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role.
+For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role in the comparison.
 
 Single-end input uses the read’s own 5′ end and, if the read runs into an adapter, the resolved fragment length. Molecules that start at the same base but end at different ones, such as 72 bp and 88 bp cell-free DNA fragments, then stay separate. Reads without a resolved length, because they end inside the fragment or were trimmed beforehand, are compared only with each other. A sequencing error in the adapter can hide the length of one copy, which is then counted as a separate molecule.
 
@@ -76,7 +83,17 @@ In DNA mode, it does not matter which mate read which end. PCR copies both stran
 
 If placements tie, the fragment can still be grouped when at least one of its genomic sources is the same in every best placement. Each mate then takes its end from its first base aligned in a source that is not tied, extended outward in the same way. Molecules that start in the same repeat but continue in different unique sequence therefore stay separate. If every source of a mate is tied, the displayed placement supplies its end. It is chosen in the same way for identical copies, and the other mate still has to match. If every source of the fragment is tied, the duplicate status is unresolved.
 
-One fragment represents each group: the one with the greatest sum of base qualities over the eligible template bases of its placed mates. An unplaced mate does not count, because it supports no calls. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
+Copies with a mate in a tied repeat can still be separated. A sequencing error or a search limit occasionally changes the set of tied placements of one copy, and with it the displayed one. See [known limitations](limitations.md#copies-in-a-repeat-can-stay-separate).
+
+One fragment represents each group. It is chosen in this order:
+
+1. A fragment with a confident source, that is, at least one genomic source with a [MAPQ](#estimated-mapq) of 20 or more, comes before one without. Only this yes-or-no property counts, not the MAPQ itself or the methylation calls.
+2. The greatest sum of base qualities over the eligible template bases of the placed mates. An unplaced mate does not count, because it supports no calls.
+3. The first in the input.
+
+Without the first rule, a copy with a sequencing error at a base that separates two similar places could represent the group because its other bases have slightly better qualities. The whole group would then give no calls, and it would disappear if the BAM is filtered by MAPQ.
+
+All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
 If a fragment is unmapped or all its sources are tied, the duplicate flag is not set and `ZD` is `unresolved`. A fragment without a matching copy has `ZD:Z:singleton`. So does a complete pair whose only copies have one placed mate, because several pairs can share that end. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
 
@@ -90,7 +107,7 @@ These tags are strings (`Z`), except the integer (`i`) tag `ZT`. `RG` is a stand
 
 | Tag | Presence | Value |
 | --- | --- | --- |
-| `ZT` | Every record | `1` if different placements tie, otherwise `0` |
+| `ZT` | Every record | `1` if different placements of the fragment tie, otherwise `0`. A record with `1` can have a high [MAPQ](#estimated-mapq). |
 | `ZD` | Every record | `singleton`, `resolved_group` or `unresolved`, for DNA and WGBS |
 | `ZK` | Mapped split fragments | Displayed genomic source, such as `component=0`. Counting starts at zero, in fragment order. |
 | `XG` | Mapped methylation records | Genome conversion, `CT` or `GA` |

@@ -39,6 +39,7 @@ struct Candidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum CandidatePayload {
     Fragment {
+        has_confident_source: bool,
         phred_total: u64,
         ordinal: u64,
         evidence: MolecularEvidence,
@@ -64,11 +65,13 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
         if let CandidatePayload::Fragment {
+            has_confident_source,
             phred_total,
             ordinal,
             ..
         } = &candidate.payload
         {
+            out.extend(&[u8::from(!has_confident_source)])?;
             out.extend(&(u64::MAX - phred_total).to_be_bytes())?;
             out.extend(&ordinal.to_be_bytes())?;
         }
@@ -193,6 +196,7 @@ impl Grouping {
         prepared.candidate = Some(Candidate {
             key: key.encode(),
             payload: CandidatePayload::Fragment {
+                has_confident_source: record.has_confident_source(),
                 phred_total: record.placed_quality_total(),
                 ordinal: record.ordinal,
                 evidence: meth
@@ -271,8 +275,8 @@ impl<'a> MoleculeConsumer<'a> {
         // The end that the last pair or marker occupies.
         let mut paired_end = None::<[u8; MoleculeKey::END_BYTES]>;
         let mut consume = |candidate: Option<Candidate>| {
-            // Copies follow their representative, which has the greatest
-            // quality and then the first ordinal.
+            // Copies follow their representative: a confident source comes
+            // first, then the greatest quality, then the first ordinal.
             if let (Some(group), Some(next)) = (&mut pending, &candidate)
                 && group.key == next.key
             {
@@ -397,6 +401,7 @@ mod tests {
         let candidate = |ordinal, evidence| Candidate {
             key: vec![0],
             payload: CandidatePayload::Fragment {
+                has_confident_source: true,
                 phred_total: 100,
                 ordinal,
                 evidence,

@@ -149,8 +149,8 @@ def score(recovered_sam, converted_sam, min_truth_mapq=30, min_mapq=20):
         everything.append(bases)
         if mapped:
             by_alignment[alignment_class(primary, extra)].append(bases)
-            if primary.mapq >= min_mapq and primary.tags.get('ZT') != '1':
-                confident.append(bases)
+            if admitted := [record for record in records if record.mapq >= min_mapq]:
+                confident.append(compare_bases(template_positions(origin), admitted))
     return {
         'scope': 'single-end, single-strand origin proxy; do not pool with PE or PBAT',
         'proxy_selection_rule': f'BWA-MEM2 places the two-strand sequence full-length with MAPQ >= {min_truth_mapq}. '
@@ -159,7 +159,7 @@ def score(recovered_sam, converted_sam, min_truth_mapq=30, min_mapq=20):
         'proxy_selected_reads': len(truth),
         'absent_from_converted_sam': len(truth) - len(primaries),
         **{key: value for key, value in score_summary(everything).items() if key != 'reads'},
-        'confident': {'rule': f'primary record has MAPQ >= {min_mapq} and not ZT:i:1; all records of the read count',
+        'confident': {'rule': f'records with MAPQ >= {min_mapq}, of the reads with at least one',
                       **score_summary(confident)},
         'by_alignment': {name: score_summary(by_alignment[name]) for name in ('full_length', 'soft_clipped', 'split')},
     }

@@ -90,7 +90,7 @@ fn bisulfite_strands(html: &mut String, counts: super::BisulfiteStrandCounts) {
         &["", "OT", "CTOT", "CTOB", "OB", "Classified", "Unclassified"],
         &[row],
     );
-    html.push_str("<p class=\"soft note\">Classification requires one source and a fragment MAPQ of at least 20. Split, tied and low-confidence placements are unclassified. Unmapped fragments are excluded. Compare the observed strands with your library protocol.</p></section>");
+    html.push_str("<p class=\"soft note\">Classification requires one source with a MAPQ of at least 20. Split, tied and low-confidence placements are unclassified. Unmapped fragments are excluded. Compare the observed strands with your library protocol.</p></section>");
 }
 
 fn per_contig(html: &mut String, report: &PerContigReport, methylation: bool) {
