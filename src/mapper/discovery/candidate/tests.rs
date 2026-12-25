@@ -86,7 +86,6 @@ fn search(genome: &Genome, queries: &[SearchRoute]) -> (Vec<CandidateWindow>, Se
         &genome.reference,
         std::slice::from_ref(&genome.index),
         queries,
-        SearchPolicy::anchors(),
         SearchPolicy::DEFAULT_MAX_MATE_GAP,
     )
     .unwrap()
@@ -302,21 +301,12 @@ fn beside(
     queries: &[SearchRoute; 2],
     seeds: &[CandidateWindow],
 ) -> Vec<CandidateWindow> {
-    beside_within(genome, queries, seeds, SearchPolicy::local_anchors())
-}
-
-fn beside_within(
-    genome: &Genome,
-    queries: &[SearchRoute; 2],
-    seeds: &[CandidateWindow],
-    limit: usize,
-) -> Vec<CandidateWindow> {
     let lengths = [queries[0].bases.len(), queries[1].bases.len(), 0];
     let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
     let limits = Selection::default();
     let mut ranking =
         Ranking::new(&genome.reference, queries, seeds, lengths, gap, limits).unwrap();
-    mate::rescue(&mut ranking, gap, limit).unwrap()
+    mate::rescue(&mut ranking, gap).unwrap()
 }
 
 #[test]
@@ -393,11 +383,6 @@ fn equal_copies_of_a_mate_in_one_corridor_compete() {
     for start in [240, 340] {
         assert!(!on(&found, 1, 0, start).unwrap().sampling.marked());
     }
-    // One slot cannot show the tie.
-    let found = beside_within(&genome, &queries, &seeds, 1);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].sampling, Sampling::MATE_COMPETITORS);
-
     let (genome, queries, seeds) = tandem(SearchPolicy::LOCAL_COPIES + 1);
     let found = beside(&genome, &queries, &seeds);
     assert_eq!(found.len(), SearchPolicy::LOCAL_COPIES);
@@ -413,38 +398,6 @@ fn a_mate_beside_a_sampled_locus_is_uncertain() {
         beside(&genome, &queries, &seeds)[0].sampling,
         Sampling::MATE_CORRIDOR
     );
-}
-
-#[test]
-fn additional_searches_stay_within_the_budget() {
-    let (genome, queries, _) = tandem(4);
-    // Repeats fill the primary anchors.
-    let repeat = random(87, 30);
-    let contigs: Vec<_> = (0..200)
-        .map(|i| [random(600 + i, 20), repeat.clone()].concat())
-        .collect();
-    let crowded = self::genome(&contigs);
-    let copied = pair(&repeat, &random(88, 60));
-    let primary = SearchPolicy::primary_anchors();
-    for budget in [
-        1,
-        primary,
-        primary + 1,
-        primary + 5,
-        SearchPolicy::anchors(),
-    ] {
-        for (genome, queries) in [(&genome, &queries), (&crowded, &copied)] {
-            let (anchors, _) = discover(
-                &genome.reference,
-                std::slice::from_ref(&genome.index),
-                queries,
-                budget,
-                SearchPolicy::DEFAULT_MAX_MATE_GAP,
-            )
-            .unwrap();
-            assert!(anchors.len() <= budget);
-        }
-    }
 }
 
 #[test]
@@ -535,7 +488,6 @@ fn chains_beyond_the_compared_ones_limit_the_search() {
             &queries,
             &mut ranking,
             lengths,
-            seeds.len(),
             limits,
             &mut diagnostics,
         )
