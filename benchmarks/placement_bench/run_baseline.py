@@ -182,10 +182,7 @@ def main():
 
     evidence = fingerprint(out, files)
     if not fresh:
-        # A prior manifest may also list files used only for the parity check.
-        stored = previous['evidence_sha256']
-        expected = {key: stored[key] for key in evidence if key in stored}
-        require_same(expected, evidence, '--rescore evidence differs from the mapping run')
+        require_same(previous['evidence_sha256'], evidence, '--rescore evidence differs from the mapping run')
         manifest = previous
     else:
         manifest = settings | {
