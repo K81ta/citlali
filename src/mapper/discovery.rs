@@ -10,7 +10,6 @@ use super::error::MapperError;
 use crate::fragment::{FragmentEvidenceView, ObservedBlock};
 use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
-use crate::mapper::mapq::SearchDiagnostics;
 use crate::mapper::model::{AnalysisMode, GenomicOrientation};
 use crate::mapper::policy::SearchPolicy;
 use crate::reference::CanonicalReference;
@@ -117,7 +116,7 @@ pub(super) struct SeedAnchor {
 pub(crate) struct CandidateWindows {
     pub(super) max_mate_gap: u64,
     pub(super) mode: AnalysisMode,
-    pub(super) diagnostics: SearchDiagnostics,
+    pub(super) search_limited: bool,
     pub(super) anchors: Vec<SeedAnchor>,
     seed_observations: [Vec<bool>; 2],
     _memory: Option<MemoryCredit>,
@@ -312,7 +311,7 @@ pub(super) fn discover_one(
     let mut result = CandidateWindows {
         max_mate_gap: policy.max_mate_gap,
         mode,
-        diagnostics: Default::default(),
+        search_limited: false,
         anchors: Vec::new(),
         seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
         _memory: memory,
@@ -357,17 +356,15 @@ pub(super) fn discover_one(
             }
         }
     }
-    let (anchors, diagnostics) =
+    let (anchors, search_limited) =
         candidate::discover(reference, indexes, &routes, budget, policy.max_mate_gap)?;
     #[cfg(feature = "diagnostics")]
     let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
-    result.diagnostics = diagnostics;
+    result.search_limited = search_limited;
     result.anchors.reserve_exact(anchors.len());
     let template = ReadRole::ALL.map(|role| evidence.template_offsets(role).len());
     for seed in anchors {
         let route = &routes[seed.query];
-        let slot = diagnostic_route(route.owner(), route.orientation, route.comparison);
-        result.diagnostics.route_anchors[slot] += 1;
         let range = route.observed_range(seed.query_start, seed.query_end);
         match &route.evidence {
             RouteEvidence::Raw(block) => {
@@ -494,19 +491,6 @@ struct PhysicalBlock {
     comparison: ComparisonPolicy,
 }
 
-fn diagnostic_route(
-    owner: usize,
-    orientation: GenomicOrientation,
-    comparison: ComparisonPolicy,
-) -> usize {
-    let chemistry = match comparison {
-        ComparisonPolicy::Dna => 0,
-        ComparisonPolicy::Meth(crate::mapper::align::MethConversion::C2T) => 1,
-        ComparisonPolicy::Meth(crate::mapper::align::MethConversion::G2A) => 2,
-    };
-    (owner * 2 + usize::from(orientation == GenomicOrientation::Reverse)) * 3 + chemistry
-}
-
 fn physical_search_blocks(
     evidence: FragmentEvidenceView<'_, '_>,
     mode: AnalysisMode,
@@ -603,7 +587,7 @@ impl CandidateWindows {
         Self {
             max_mate_gap: SearchPolicy::DEFAULT_MAX_MATE_GAP,
             mode,
-            diagnostics: Default::default(),
+            search_limited: false,
             anchors: Vec::new(),
             seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
             _memory: None,

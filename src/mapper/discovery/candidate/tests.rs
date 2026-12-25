@@ -81,7 +81,7 @@ fn pair(r1: &[u8], r2: &[u8]) -> [SearchRoute; 2] {
     [route(ReadRole::R1, r1), route(ReadRole::R2, r2)]
 }
 
-fn search(genome: &Genome, queries: &[SearchRoute]) -> (Vec<CandidateWindow>, SearchDiagnostics) {
+fn search(genome: &Genome, queries: &[SearchRoute]) -> (Vec<CandidateWindow>, bool) {
     discover(
         &genome.reference,
         std::slice::from_ref(&genome.index),
@@ -468,7 +468,7 @@ fn bases_between_seeds_decide_among_more_copies_than_anchors() {
     let origin = copies - 1;
     let mut read = contigs[origin][..104].to_vec();
     mutate(&mut read, 43..64, 5);
-    let (anchors, diagnostics) = search(&genome, &pair(&read, &mate));
+    let (anchors, limited) = search(&genome, &pair(&read, &mate));
     assert!(on(&anchors, 0, origin as u64, 0).is_some());
     assert!(on(&anchors, 1, origin as u64, 104).is_some());
     // The other copies lack too much there. A few remain as competitors, and
@@ -477,7 +477,7 @@ fn bases_between_seeds_decide_among_more_copies_than_anchors() {
         .filter(|&c| on(&anchors, 0, c as u64, 0).is_some())
         .count();
     assert_eq!(others, Selection::default().ungated);
-    assert!(!diagnostics.anchor_budget_reached);
+    assert!(!limited);
 }
 
 /// This many contigs that hold `shared` between unrelated bases.
@@ -509,13 +509,13 @@ fn every_competitor_within_the_gate_is_retained() {
         let mut contigs = vec![[random(111, 20), read.clone(), random(112, 20)].concat()];
         contigs.extend(copies(3 * ungated as u64, 1000, &copy, 20));
         let genome = genome(&contigs);
-        let (anchors, diagnostics) = search(&genome, &[route(ReadRole::R1, &read)]);
+        let (anchors, limited) = search(&genome, &[route(ReadRole::R1, &read)]);
         assert!(on(&anchors, 0, 0, 20).is_some());
         let found = (1..contigs.len() as u64)
             .filter(|&c| on(&anchors, 0, c, 20).is_some())
             .count();
         assert_eq!(found, retained, "{substitutions} substitutions");
-        assert!(!diagnostics.anchor_budget_reached);
+        assert!(!limited);
     }
 }
 
@@ -537,20 +537,10 @@ fn chains_beyond_the_compared_ones_limit_the_search() {
         let gap = SearchPolicy::DEFAULT_MAX_MATE_GAP;
         let reference = &genome.reference;
         let mut ranking = Ranking::new(reference, &queries, &seeds, lengths, gap, limits).unwrap();
-        let mut diagnostics = SearchDiagnostics::default();
-        let selected = select(
-            &seeds,
-            &queries,
-            &mut ranking,
-            lengths,
-            seeds.len(),
-            limits,
-            &mut diagnostics,
-        )
-        .unwrap();
+        let (selected, limited) =
+            select(&seeds, &queries, &mut ranking, lengths, seeds.len(), limits).unwrap();
         assert_eq!(on(&selected, 0, last, 0).is_some(), retained);
-        assert_eq!(diagnostics.anchor_budget_reached, !retained);
-        assert_eq!(diagnostics.limited(), !retained);
+        assert_eq!(limited, !retained);
     }
 }
 
@@ -576,11 +566,11 @@ fn equally_extended_copies_are_all_retained() {
         [random(77, 50), shared.clone(), random(78, 50)].concat(),
     ];
     let genome = genome(&contigs);
-    let (anchors, diagnostics) = search(&genome, &[route(ReadRole::R1, &shared)]);
+    let (anchors, limited) = search(&genome, &[route(ReadRole::R1, &shared)]);
     for contig in 0..2 {
         assert!(on(&anchors, 0, contig, 50).is_some());
     }
-    assert!(!diagnostics.limited());
+    assert!(!limited);
 }
 
 #[test]

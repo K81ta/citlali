@@ -250,7 +250,8 @@ pub struct FragmentRecord {
     pub physical: PhysicalFragmentFacts,
     pub state: MappingState,
     pub equal_best_distinct_identity: bool,
-    pub search: SearchDiagnostics,
+    /// Whether discovery left a limit that applies to this fragment’s placement confidence.
+    pub search_limited: bool,
     pub representative: Option<RepresentativeAlignment>,
     pub all_best: Option<AllBestInvariant>,
     pub mapq_evidence: Option<MapqEvidence>,
@@ -345,7 +346,8 @@ impl FragmentRecord {
         } else {
             self.mapq_evidence
         };
-        evidence.map(|evidence| evidence.mapq(self.search, self.equal_best_distinct_identity))
+        evidence
+            .map(|evidence| evidence.mapq(self.search_limited, self.equal_best_distinct_identity))
     }
 
     fn covers_template_read(&self, assignment: &ComponentAssignment) -> bool {
@@ -371,11 +373,11 @@ impl FragmentRecord {
         if self.equal_best_distinct_identity {
             // BAM still reports a fragment tie. Here only competitors that
             // change this source's span, chemistry or raw assignment compete.
-            let quality = evidence.mapq(self.search, evidence.equal_best_candidates > 1);
+            let quality = evidence.mapq(self.search_limited, evidence.equal_best_candidates > 1);
             // With truncated search, a short piece alone may look fixed
             // because the other copies of its seed were never located.
             return (quality >= MIN_CORRESPONDENCE_QUALITY
-                && (!self.search.limited() || self.covers_template_read(&component.assignment)))
+                && (!self.search_limited || self.covers_template_read(&component.assignment)))
             .then_some(CorrespondenceAcceptance::TiedSingleSource);
         }
         if self
@@ -530,8 +532,8 @@ mod validate;
 
 pub use crate::fragment::End3p;
 pub use catalog::{AdapterCandidateSummary, EvidenceRole, LibraryMetadata, RunSemanticCatalog};
-pub(crate) use confidence::{margin_phred, negligible, MIN_CORRESPONDENCE_QUALITY};
-pub use confidence::{MapqEvidence, SearchDiagnostics};
+pub use confidence::MapqEvidence;
+pub(crate) use confidence::{margin_phred, negligible, sufficient, MIN_CORRESPONDENCE_QUALITY};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};
 pub(crate) use molecule::JunctionCut;
 pub use molecule::{
@@ -540,5 +542,4 @@ pub use molecule::{
 };
 pub use summary::{
     ComponentCounts, MappingCounts, MappingSummary, MoleculeKeyCounts, PhysicalCounts, ReadCounts,
-    SearchCounts,
 };

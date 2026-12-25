@@ -64,7 +64,7 @@ pub(crate) struct Placement {
 pub(crate) struct MappingResult {
     pub best: Option<Placement>,
     pub equal_best_distinct_identity: bool,
-    pub search: crate::mapper::mapq::SearchDiagnostics,
+    pub search_limited: bool,
     pub mapq_evidence: Option<crate::mapper::mapq::MapqEvidence>,
     pub component_confidence: Vec<crate::fragment_record::ComponentConfidence>,
     /// Sources of the best placement that hold only for methylated CpGs.
@@ -72,11 +72,11 @@ pub(crate) struct MappingResult {
     pub(crate) _memory: Option<MemoryCredit>,
 }
 impl MappingResult {
-    pub(super) fn unmapped(search: crate::mapper::mapq::SearchDiagnostics) -> Self {
+    pub(super) fn unmapped(search_limited: bool) -> Self {
         Self {
             best: None,
             equal_best_distinct_identity: false,
-            search,
+            search_limited,
             mapq_evidence: None,
             component_confidence: Vec::new(),
             state_dependent: Vec::new(),
@@ -107,7 +107,7 @@ impl Component {
 /// search that found them.
 pub(crate) struct Witnesses {
     ranked: Vec<Ranked>,
-    diagnostics: crate::mapper::mapq::SearchDiagnostics,
+    search_limited: bool,
     unsolved: Unsolved,
     _memory: MemoryAccount,
 }
@@ -194,7 +194,7 @@ pub(crate) struct Mapper<'a> {
 }
 impl Incumbent {
     pub(crate) fn limited(&self) -> bool {
-        self.found.diagnostics.limited()
+        self.found.search_limited
     }
 }
 
@@ -213,7 +213,7 @@ impl<'a> Mapper<'a> {
             evidence.template_observation_count(),
         ))?;
         Ok(Self {
-            limited: windows.diagnostics.limited(),
+            limited: windows.search_limited,
             reference,
             policy,
             floor,
@@ -321,7 +321,7 @@ impl<'a> Mapper<'a> {
         found.ranked.append(&mut incumbent.found.ranked);
         found.unsolved.absorb(unsolved, 0);
         found.rank();
-        found.diagnostics.absorb(incumbent.found.diagnostics);
+        found.search_limited |= incumbent.found.search_limited;
         self.windows.adopt_seeds(&incumbent.windows);
         self.incumbent = Some(incumbent);
         Ok(())
@@ -354,7 +354,7 @@ impl<'a> Mapper<'a> {
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
         let mut found = Witnesses {
             ranked: Vec::new(),
-            diagnostics: self.windows.diagnostics,
+            search_limited: self.windows.search_limited,
             unsolved: Unsolved::default(),
             _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
         };
@@ -376,8 +376,6 @@ impl<'a> Mapper<'a> {
         } else {
             Vec::new()
         };
-        found.diagnostics.genomic_candidates = domains.len() as u64
-            + (schedule.len().saturating_sub(1) as u64) * (overlap_domains.len() as u64);
         #[cfg(feature = "diagnostics")]
         let (overlaps, relations) = (overlap_domains.len(), schedule.len());
         let reference_windows = refine::ReferenceWindows::new(self, &domains, &overlap_domains)?;
@@ -434,18 +432,18 @@ impl<'a> Mapper<'a> {
     ) -> Result<MappingResult, MapperError> {
         let Witnesses {
             ranked: candidates,
-            diagnostics,
+            search_limited,
             unsolved,
             _memory: mut witness_memory,
         } = found;
-        let mut result = MappingResult::unmapped(diagnostics);
+        let mut result = MappingResult::unmapped(search_limited);
         #[cfg(feature = "diagnostics")]
         self.trace_candidates(&candidates);
         let Some(selected) = candidates.first() else {
             return Ok(result);
         };
         if let Some(overlap) = self.confirmed_overlap(selected.relation) {
-            result.search.limit_as(&overlap.found.diagnostics);
+            result.search_limited = overlap.found.search_limited;
         }
         let second = candidates
             .get(1)
@@ -550,7 +548,7 @@ impl<'a> Mapper<'a> {
             .filter(|&q| self.profiles.seed_supported(&self.windows, &relation, q))
             .count() as u64;
         result.component_confidence =
-            self.component_confidence(&candidates, &relation, &groups, result.search);
+            self.component_confidence(&candidates, &relation, &groups, result.search_limited);
         for (group, source) in groups.iter().zip(&mut result.component_confidence) {
             let competitor = (selected.components[group.clone()].iter())
                 .flat_map(|c| c.first..c.end)
@@ -562,8 +560,13 @@ impl<'a> Mapper<'a> {
                 source.evidence.placement.bound_competitor(score);
             }
         }
-        result.state_dependent =
-            self.state_dependent(&candidates, &relation, &groups, result.search, scratch_dir)?;
+        result.state_dependent = self.state_dependent(
+            &candidates,
+            &relation,
+            &groups,
+            result.search_limited,
+            scratch_dir,
+        )?;
         #[cfg(feature = "diagnostics")]
         self.trace_components(
             &result.component_confidence,

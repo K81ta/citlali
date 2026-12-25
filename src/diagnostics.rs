@@ -123,6 +123,7 @@ struct MappingTrace {
     /// Hits of repeated words left out by per-word thinning, without a limit flag.
     thinned_hits: u64,
     seed_limit_reached: bool,
+    anchor_budget_reached: bool,
     rescued_anchors: usize,
     /// A raw overlap was questioned and the separated mates were searched too.
     separated_fallback: bool,
@@ -193,6 +194,10 @@ pub(crate) fn thinned(hits: usize) {
 
 pub(crate) fn seed_limit_reached() {
     mapping(|trace| trace.seed_limit_reached = true);
+}
+
+pub(crate) fn anchor_budget_reached() {
+    mapping(|trace| trace.anchor_budget_reached = true);
 }
 
 /// Anchors of mates found beside the other mate.
@@ -455,7 +460,6 @@ struct ReportTrace {
     read_lengths: [usize; 2],
     equal_best_distinct_identity: bool,
     search_limited: bool,
-    anchor_budget_reached: bool,
     mapq: Option<u8>,
     mapq_evidence: Option<MapqEvidence>,
     segments: Vec<SegmentTrace>,
@@ -503,8 +507,7 @@ pub(crate) fn record(record: &FragmentRecord) {
             record.r2.as_ref().map_or(0, |r| r.sequence.len()),
         ],
         equal_best_distinct_identity: record.equal_best_distinct_identity,
-        search_limited: record.search.limited(),
-        anchor_budget_reached: record.search.anchor_budget_reached,
+        search_limited: record.search_limited,
         mapq: record.projected_mapq(None),
         mapq_evidence: record.mapq_evidence,
         segments: representative.map_or_else(Vec::new, |r| {
@@ -1035,7 +1038,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         let m = &f.mapping;
         words.add(&m.primary_words);
         let truncated = m.primary_words.true_truncation_occurrences > 0;
-        let rejected = m.primary_words.flank_rejected_occurrences > 0;
         let dropped = m.primary_words.maximal_flank_dropped_hits > 0;
         let report = f.report.as_ref();
         let limited = report.is_some_and(|r| r.search_limited);
@@ -1048,17 +1050,7 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
             ),
             ("search_limited", limited),
             ("limited_with_true_truncation", limited && truncated),
-            (
-                "limited_only_by_flank_rejection",
-                limited
-                    && rejected
-                    && !truncated
-                    && report.is_some_and(|r| !r.anchor_budget_reached),
-            ),
-            (
-                "limited_by_anchor_budget",
-                report.is_some_and(|r| r.anchor_budget_reached),
-            ),
+            ("limited_by_anchor_budget", m.anchor_budget_reached),
             ("unflagged_maximal_flank_drop", !limited && dropped),
             ("seed_limit_reached", m.seed_limit_reached),
             ("rescue_added_anchors", m.rescued_anchors > 0),

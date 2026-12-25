@@ -10,7 +10,6 @@ use super::{Sampling, SearchRoute};
 use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::error::MapperError;
-use crate::mapper::mapq::SearchDiagnostics;
 use crate::mapper::policy::{scaled, SearchPolicy};
 use crate::reference::CanonicalReference;
 use crate::search::{SearchIndex, SearchSpace};
@@ -259,7 +258,7 @@ enum Probe {
 
 #[derive(Default)]
 struct DiscoverState {
-    diagnostics: SearchDiagnostics,
+    unexamined: bool,
     scratch: crate::search::batch::SearchScratch,
 }
 
@@ -290,8 +289,7 @@ fn collect(
             index.word_query(&query.bases, limit),
             &mut state.scratch,
             |word| {
-                state.diagnostics.seed_occurrences += word.occurrences as u64;
-                state.diagnostics.unlocated_occurrences += word.unexamined() as u64;
+                state.unexamined |= word.unexamined() > 0;
                 let Some(sample) = word.hits.first() else {
                     return Ok(());
                 };
@@ -730,8 +728,7 @@ fn select(
     lengths: [usize; 3],
     budget: usize,
     limits: Selection,
-    diagnostics: &mut SearchDiagnostics,
-) -> Result<Vec<CandidateWindow>, MapperError> {
+) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
     let mut selected = Vec::with_capacity(budget);
     let primary_limit = budget.min(limits.anchors);
     let mut chosen = vec![false; seeds.len()];
@@ -764,8 +761,7 @@ fn select(
             }
             if pass == 1 && n >= limits.compared {
                 // Never compared base by base, so a competitor can be missed.
-                diagnostics.anchor_budget_reached = true;
-                break;
+                return Ok((selected, true));
             }
             let chain = ranking.chains[i];
             let (owner, span) = covered(chain, i);
@@ -812,8 +808,7 @@ fn select(
                 }
                 while !chosen[j] {
                     if selected.len() == primary_limit {
-                        diagnostics.anchor_budget_reached = true;
-                        return Ok(selected);
+                        return Ok((selected, true));
                     }
                     chosen[j] = true;
                     selected.push(seeds[j]);
@@ -825,7 +820,7 @@ fn select(
             }
         }
     }
-    Ok(selected)
+    Ok((selected, false))
 }
 
 /// Observed positions of each mate and of a resolved fragment.
@@ -844,7 +839,7 @@ pub(super) fn discover(
     queries: &[SearchRoute],
     budget: usize,
     max_mate_gap: u64,
-) -> Result<(Vec<CandidateWindow>, SearchDiagnostics), MapperError> {
+) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
     let mut state = DiscoverState::default();
     let count = queries.iter().map(|q| q.bases.len()).sum::<usize>();
     let paired = queries.iter().any(|q| q.role() == Some(ReadRole::R1))
@@ -897,15 +892,8 @@ pub(super) fn discover(
     let lengths = observed_lengths(queries);
     let limits = Selection::default();
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
-    let mut selected = select(
-        &seeds,
-        queries,
-        &mut ranking,
-        lengths,
-        budget,
-        limits,
-        &mut state.diagnostics,
-    )?;
+    let (mut selected, anchor_budget_reached) =
+        select(&seeds, queries, &mut ranking, lengths, budget, limits)?;
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
     let local = budget
@@ -916,6 +904,9 @@ pub(super) fn discover(
     }
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::rescued(selected.len() - primary);
-    state.diagnostics.retained_anchors = selected.len() as u64;
-    Ok((selected, state.diagnostics))
+    #[cfg(feature = "diagnostics")]
+    if anchor_budget_reached {
+        crate::diagnostics::anchor_budget_reached();
+    }
+    Ok((selected, state.unexamined || anchor_budget_reached))
 }
