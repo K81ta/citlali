@@ -1006,7 +1006,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         &reference,
         &asymmetric.join("mapping.citlali-fragments"),
         &replay,
-        &["--platform", "ILLUMINA"],
+        &[],
     ));
     let bam = asymmetric.join("alignments.bam");
     let mut reader = noodles_bam::io::reader::Builder
@@ -1179,17 +1179,6 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         }
     }
     let invalid = dir.path().join("invalid");
-    failure(
-        export(
-            &reference,
-            &output.join("mapping.citlali-fragments"),
-            &invalid,
-            &["--emit", "coverage", "--platform", "ILLUMINA"],
-        ),
-        1,
-        "--platform requires BAM",
-    );
-    assert!(!invalid.exists());
     failure(
         run_read(
             "meth",

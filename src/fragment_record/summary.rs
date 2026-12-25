@@ -318,6 +318,7 @@ mod tests {
                 read_group: None,
                 sample_label: None,
                 library_label: None,
+                platform: None,
                 paired: false,
                 end_intervals: FragmentEndIntervals::default(),
                 adapter_candidates: Vec::new(),

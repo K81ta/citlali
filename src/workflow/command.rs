@@ -8,13 +8,12 @@ use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::AnalysisMode;
 use crate::fragment_record::{
     AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, LibraryMetadata,
-    MoleculeGroupingPolicy, RunSemanticCatalog,
+    MoleculeGroupingPolicy, ReadGroupOverrides, RunSemanticCatalog, SamPlatform,
 };
 use crate::input::{FastqInput, ReadRole};
 use crate::mapper::policy::ProductionMappingPolicy;
 use crate::mapper::production::runtime_config;
 use crate::mapper::runtime::MapperRunContext;
-use crate::output::bam::BamOptions;
 use crate::reference::CanonicalReference;
 use crate::runtime::budget::{resolve_memory_budget, MemoryPlan};
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
@@ -78,11 +77,6 @@ impl OutputRequest {
         self.grouping_override.unwrap_or(original)
     }
 
-    pub(crate) fn wants_bam(self) -> bool {
-        self.emit
-            .is_none_or(|outputs| outputs.contains(OutputKind::Bam))
-    }
-
     pub(super) fn resolve(self, mode: AnalysisMode) -> Result<Outputs, String> {
         let dna = mode == AnalysisMode::Dna;
         if dna && (self.ignore.is_some() || self.ignore_3p.is_some() || self.end_3p.is_some()) {
@@ -118,13 +112,13 @@ pub struct AnalysisRunRequest {
     pub read_group: Option<String>,
     pub sample: Option<String>,
     pub library: Option<String>,
+    pub platform: Option<SamPlatform>,
     pub threads: Option<usize>,
     pub memory_bytes: Option<u64>,
     pub temp_dir: Option<PathBuf>,
     pub end_intervals: FragmentEndIntervals,
     pub max_mate_gap: u64,
     pub outputs: OutputRequest,
-    pub bam: BamOptions,
     pub save_fragments: bool,
 }
 
@@ -334,6 +328,7 @@ fn execute_run_inner(
             read_group: request.read_group,
             sample_label: request.sample,
             library_label: request.library,
+            platform: request.platform,
             ..LibraryMetadata::new(paired, end_intervals)
         },
         request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
@@ -355,7 +350,7 @@ fn execute_run_inner(
                 reference,
                 &catalog,
                 config,
-                (request.bam, products),
+                products,
                 spill_tracker,
                 streaming_bytes,
                 archive_complete,
@@ -518,7 +513,7 @@ fn recover_completed_archive(
         }
         let _ = sync_directory(parent);
         return format!(
-            "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit, --no-mbias or --platform.",
+            "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit or --no-mbias.",
             destination.display()
         );
     }
@@ -534,7 +529,7 @@ pub fn execute_export(
     memory: Option<u64>,
     temp_dir: Option<&Path>,
     outputs: OutputRequest,
-    options: BamOptions,
+    read_group: ReadGroupOverrides,
 ) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let output_threads = threads.unwrap_or(available).min(available);
@@ -554,7 +549,7 @@ pub fn execute_export(
         outputs,
         false,
         |config, spill_tracker, _| {
-            super::export_staged(artifact, &reference, config, options, spill_tracker)
+            super::export_staged(artifact, &reference, config, read_group, spill_tracker)
         },
     )
     .map_err(AnalysisRunError::new)
@@ -595,7 +590,7 @@ mod tests {
                     &mapping.reference,
                     &catalog,
                     config,
-                    (BamOptions::default(), Outputs::default()),
+                    Outputs::default(),
                     tracker,
                     mapping.streaming_bytes,
                     complete,

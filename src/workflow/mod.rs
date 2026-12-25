@@ -16,7 +16,7 @@ use crate::fragment_record::artifact::{
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, MoleculeKeyDerivability,
-    RunSemanticCatalog,
+    ReadGroupOverrides, RunSemanticCatalog,
 };
 use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{
@@ -24,7 +24,7 @@ use crate::methylation::aggregation::{
 };
 pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
-use crate::output::bam::{BamInput, BamOptions};
+use crate::output::bam::BamInput;
 use crate::output::{BamConsumer, BamOutputConfig, BamProjector, DuplicateStates};
 use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
 pub use crate::runtime::budget::MemoryPlan;
@@ -47,9 +47,8 @@ pub struct WorkflowOutputConfig {
 
 pub use crate::report::{ExecutionReport, MappingReport, SampleLibraryReport, WorkflowSummary};
 
-fn bam_config(config: &WorkflowOutputConfig, options: BamOptions) -> BamOutputConfig {
+fn bam_config(config: &WorkflowOutputConfig) -> BamOutputConfig {
     BamOutputConfig {
-        options,
         bam_path: config.root.join("alignments.bam"),
         external_sort: config.bam_sort.clone(),
         compression_level: config.compression_level,
@@ -196,7 +195,7 @@ fn make_consumers<'a>(
     reference: &'a CanonicalReference,
     catalog: &'a RunSemanticCatalog,
     config: &WorkflowOutputConfig,
-    (options, products): (BamOptions, Outputs),
+    products: Outputs,
     bam_input: BamInput,
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
@@ -225,7 +224,7 @@ fn make_consumers<'a>(
                 reference,
                 catalog,
                 bam_input,
-                bam_config(config, options),
+                bam_config(config),
                 memory,
                 spill_tracker,
             )
@@ -516,7 +515,7 @@ fn run(
     reference: &CanonicalReference,
     catalog: &RunSemanticCatalog,
     config: &WorkflowOutputConfig,
-    output: (BamOptions, Outputs),
+    products: Outputs,
     spill_tracker: &SpillDiskTracker,
     streaming_bytes: usize,
     archive_complete: &mut bool,
@@ -529,7 +528,7 @@ fn run(
         reference,
         catalog,
         config,
-        output,
+        products,
         BamInput::Fastq,
         &memory,
         spill_tracker,
@@ -577,7 +576,7 @@ pub fn export(
     artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
-    options: BamOptions,
+    read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
     let output = &config.root;
@@ -595,7 +594,7 @@ pub fn export(
         }
     }
     config.root = staged.path().to_owned();
-    let mut summary = export_staged(artifact, reference, &config, options, spill_tracker)?;
+    let mut summary = export_staged(artifact, reference, &config, read_group, spill_tracker)?;
     command::set_published_paths(&mut summary.execution_summary, output, false);
     command::publish_stage(&mut staged, output)?;
     Ok(summary)
@@ -605,22 +604,26 @@ fn export_staged(
     artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
-    options: BamOptions,
+    read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
     let memory = MemoryBudget::new(config.memory_bytes).map_err(|error| error.to_string())?;
     let mut reader = ArtifactReader::open(artifact, reference, &memory)?;
+    let catalog = reader
+        .metadata()
+        .catalog
+        .clone()
+        .with_read_group(read_group)?;
     let _catalog_credit = memory
-        .reserve_now(reader.metadata().catalog.owned_bytes())
+        .reserve_now(catalog.owned_bytes())
         .map_err(|error| error.to_string())?;
-    let catalog = reader.metadata().catalog.clone();
     let products = config.outputs.resolve(catalog.analysis_mode())?;
     let mut downstream = make_consumers(
         reference,
         &catalog,
         config,
-        (options, products),
+        products,
         BamInput::Archive,
         &memory,
         spill_tracker,

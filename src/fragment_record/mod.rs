@@ -629,7 +629,10 @@ mod summary;
 mod validate;
 
 pub use crate::fragment::End3p;
-pub use catalog::{AdapterCandidateSummary, EvidenceRole, LibraryMetadata, RunSemanticCatalog};
+pub use catalog::{
+    AdapterCandidateSummary, EvidenceRole, LibraryMetadata, ReadGroupOverrides, RunSemanticCatalog,
+    SamPlatform,
+};
 pub use confidence::MapqEvidence;
 pub(crate) use confidence::{margin_phred, negligible, sufficient, MIN_CORRESPONDENCE_QUALITY};
 pub use ends::{EndLengthArg, EndLengths, FragmentEndIntervals};

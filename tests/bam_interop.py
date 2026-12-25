@@ -117,9 +117,9 @@ def check(citlali, picard, root, kind, fasta, reads, expected, regions, g2a_frag
     run("samtools", "faidx", fasta, cwd=root)
     run(citlali, "prepare", fasta, "-o", "ref-" + kind, *MEMORY, cwd=root)
     source, replay = f"{kind}-run", f"{kind}-export"
-    common = ("-r", "ref-" + kind, "-e", "bam", *MEMORY, "--platform", READ_GROUP["PL"])
+    common = ("-r", "ref-" + kind, "-e", "bam", *MEMORY)
     run(citlali, "run", kind, *reads, "-o", source, *common, "--rg", READ_GROUP["ID"],
-        "--sample", READ_GROUP["SM"], "--library", READ_GROUP["LB"], cwd=root)
+        "--sample", READ_GROUP["SM"], "--library", READ_GROUP["LB"], "--platform", READ_GROUP["PL"], cwd=root)
     run(citlali, "export", f"{source}/mapping.citlali-fragments", "-o", replay, *common, cwd=root)
     stored = validate(f"{source}/alignments.bam", fasta, picard, expected, regions, root, g2a_fragments)
     exported = validate(f"{replay}/alignments.bam", fasta, picard, expected, regions, root, g2a_fragments)

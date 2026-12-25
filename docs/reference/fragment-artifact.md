@@ -8,8 +8,8 @@ requested output directory (for example, `sample.recovered.citlali-fragments`).
 Use that file with `citlali export` and the same prepared reference to regenerate
 outputs in a new directory without remapping. To match the original outputs,
 repeat any options supported by `export`, such as `--emit bam,coverage,pat`,
-`--no-mbias` or `--platform ILLUMINA`. No partial output directory is
-published. Interrupted runs, incomplete archives and runs with `--no-fragments`
+or `--no-mbias`. The archive already holds the read-group fields, including
+`--platform`. No partial output directory is published. Interrupted runs, incomplete archives and runs with `--no-fragments`
 do not create a recovery file. If the recovery name is occupied, CITLALI tries
 the next numbered name (for example, `sample.recovered-1.citlali-fragments`).
 Use separate output paths for concurrent runs: a competing recovery can replace
@@ -19,7 +19,7 @@ a file created between the name check and the rename.
 
 | Layer | Contents |
 | --- | --- |
-| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, single-end or paired-end layout, trim and ignore lengths, where 3′ lengths start, adapter candidates, run metadata |
+| Run catalog | Producer software version, analysis mode including WGBS directionality, reference identity/contig dictionary, single-end or paired-end layout, trim and ignore lengths, where 3′ lengths start, adapter candidates, read-group ID, sample, library and platform |
 | FragmentRecord stream | Sequential finalized fragment-level semantic records |
 | Final summary | Fragment/placement counts, whole-artifact integrity |
 
@@ -27,7 +27,7 @@ The catalog records `--max-mate-gap` in base pairs, including its default of 1,0
 
 Adapter candidate sequences in the run catalog use canonical uppercase A/C/G/T, for both explicit and built-in candidates.
 
-Export applies the saved trim lengths and the requested ignore lengths (saved values by default), and the start of the 3′ ignore length if `--end-3p` is given, to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads.
+Export applies the saved trim lengths and the requested ignore lengths (saved values by default), and the start of the 3′ ignore length if `--end-3p` is given, to the original fragment intervals using the recorded template ends and physical geometry; it does not remap reads. It can also [replace the saved read-group fields](bam.md#header).
 
 ## Framing
 

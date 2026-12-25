@@ -41,6 +41,63 @@ impl From<ReadRole> for EvidenceRole {
     }
 }
 
+/// A sequencing technology in the `PL` list of the SAM specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SamPlatform(&'static str);
+
+impl SamPlatform {
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for SamPlatform {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        name.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for SamPlatform {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const PLATFORMS: &[&str] = &[
+            "CAPILLARY",
+            "DNBSEQ",
+            "ELEMENT",
+            "HELICOS",
+            "ILLUMINA",
+            "IONTORRENT",
+            "LS454",
+            "ONT",
+            "PACBIO",
+            "SINGULAR",
+            "SOLID",
+            "ULTIMA",
+        ];
+        PLATFORMS
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(value))
+            .map(|name| Self(name))
+            .ok_or_else(|| {
+                format!(
+                    "unknown SAM platform {value:?}; expected {}",
+                    PLATFORMS.join(", ")
+                )
+            })
+    }
+}
+
+/// The `@RG` values of an export. An absent value keeps the saved one.
+#[derive(Debug, Clone, Default)]
+pub struct ReadGroupOverrides {
+    pub read_group: Option<String>,
+    pub sample: Option<String>,
+    pub library: Option<String>,
+    pub platform: Option<SamPlatform>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryMetadata {
@@ -50,6 +107,8 @@ pub struct LibraryMetadata {
     pub sample_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<SamPlatform>,
     pub paired: bool,
     pub molecule_grouping: super::MoleculeGroupingPolicy,
     pub end_intervals: FragmentEndIntervals,
@@ -70,11 +129,37 @@ impl LibraryMetadata {
             read_group: None,
             sample_label: None,
             library_label: None,
+            platform: None,
             paired,
             molecule_grouping: super::MoleculeGroupingPolicy::None,
             end_intervals,
             adapter_candidates: Vec::new(),
         }
+    }
+
+    /// The first given `@RG` value that BAM cannot hold, as its tag and option.
+    pub(crate) fn invalid_read_group_field(&self) -> Option<(&'static str, &'static str)> {
+        [
+            ("ID", "--rg", self.read_group.as_deref()),
+            ("SM", "--sample", self.sample_label.as_deref()),
+            ("LB", "--library", self.library_label.as_deref()),
+            ("PL", "--platform", self.platform.map(SamPlatform::as_str)),
+        ]
+        .into_iter()
+        .find_map(|(tag, option, value)| {
+            let printable =
+                |s: &str| !s.is_empty() && s.bytes().all(|b| (b' '..=b'~').contains(&b));
+            value
+                .is_some_and(|s| !printable(s))
+                .then_some((tag, option))
+        })
+    }
+
+    fn override_read_group(&mut self, given: ReadGroupOverrides) {
+        self.read_group = given.read_group.or(self.read_group.take());
+        self.sample_label = given.sample.or(self.sample_label.take());
+        self.library_label = given.library.or(self.library_label.take());
+        self.platform = given.platform.or(self.platform);
     }
 }
 
@@ -139,6 +224,17 @@ impl RunSemanticCatalog {
             }
         }
         Ok(Self { data })
+    }
+
+    /// Replace the saved `@RG` values that an export gives.
+    pub(crate) fn with_read_group(mut self, given: ReadGroupOverrides) -> Result<Self, String> {
+        let mut only = LibraryMetadata::new(false, FragmentEndIntervals::default());
+        only.override_read_group(given.clone());
+        if let Some((tag, option)) = only.invalid_read_group_field() {
+            return Err(format!("{option} ({tag}) must be nonempty printable ASCII"));
+        }
+        self.data.library.override_read_group(given);
+        Ok(self)
     }
 
     pub(crate) fn with_max_mate_gap(mut self, gap: u64) -> Self {

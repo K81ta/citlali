@@ -96,6 +96,7 @@ impl Fixture {
             read_group: None,
             sample: None,
             library: None,
+            platform: None,
             threads: Some(2),
             memory_bytes: Some(256 << 20),
             temp_dir: None,
@@ -105,7 +106,6 @@ impl Fixture {
                 emit: Some(Outputs::default()),
                 ..Default::default()
             },
-            bam: Default::default(),
             save_fragments: true,
         })
         .unwrap();

@@ -247,6 +247,8 @@ struct CatalogEntryLayout {
     sample_label: Option<Text>,
     #[serde(default)]
     library_label: Option<Text>,
+    #[serde(default)]
+    platform: Option<SamPlatform>,
     paired: bool,
     molecule_grouping: super::super::MoleculeGroupingPolicy,
     end_intervals: FragmentEndIntervals,

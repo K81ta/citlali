@@ -4,7 +4,7 @@ Successful `citlali run dna`, `citlali run meth`, and `citlali export` commands 
 
 ## `mapping_summary`
 
-Every run reports the mapping summary. A run without `--no-fragments` stores the mapping data, producer version, and sample and library metadata in `mapping.citlali-fragments`. Export reproduces `mapping_summary` from the stored data independently of the export's selected outputs, output directory, memory budget, and sorting strategy.
+Every run reports the mapping summary. A run without `--no-fragments` stores the mapping data, producer version, and sample and library metadata in `mapping.citlali-fragments`. Export reproduces `mapping_summary` from the stored data independently of the export's selected outputs, output directory, memory budget, and sorting strategy. Only `sample_library` changes if you [replace the names](bam.md#header) on export.
 
 | Field | Meaning |
 | --- | --- |
@@ -77,7 +77,7 @@ Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A z
 
 ## `execution_summary`
 
-Execution data describes the invocation that wrote the report. Re-exporting the same artifact keeps the mapping summary identical and records the new invocation's paths and resource measurements.
+Execution data describes the invocation that wrote the report. Re-exporting the same artifact with the same names keeps the mapping summary identical and records the new invocation's paths and resource measurements.
 
 Execution wall time begins after opening the prepared reference and, for `run`, the required search indexes. It covers FASTQ input, mapping, optional artifact writing, and downstream output generation for `run`. For `export` it covers artifact reading, verification, and downstream output generation. It ends after output finalization and before report serialization and publication.
 

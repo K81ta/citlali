@@ -115,24 +115,21 @@ impl<'a> BamConsumer<'a> {
             methylation: catalog.analysis_mode() != AnalysisMode::Dna,
         };
         let library = catalog.library();
-        for (tag, option, value) in [
-            ("ID", "--rg", library.read_group.as_deref()),
-            ("SM", "--sample", library.sample_label.as_deref()),
-            ("LB", "--library", library.library_label.as_deref()),
-        ] {
-            if value.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| (b' '..=b'~').contains(&b)))
-            {
-                let field = match input {
-                    BamInput::Fastq => format!("{option} ({tag})"),
-                    BamInput::Archive => format!("saved @RG {tag}"),
-                };
-                let advice = validation.advice(&format!(
-                    "Map the FASTQs with a printable ASCII value for {option} to get BAM."
-                ));
-                return Err(BamOutputError::Configuration(format!(
-                    "{field} must be nonempty printable ASCII for BAM output. {advice}"
-                )));
-            }
+        if let Some((tag, option)) = library.invalid_read_group_field() {
+            let (field, repair) = match input {
+                BamInput::Fastq => (
+                    format!("{option} ({tag})"),
+                    format!("Map the FASTQs with a printable ASCII value for {option} to get BAM."),
+                ),
+                BamInput::Archive => (
+                    format!("saved @RG {tag}"),
+                    format!("Give a printable ASCII value for {option} to get BAM."),
+                ),
+            };
+            return Err(BamOutputError::Configuration(format!(
+                "{field} must be nonempty printable ASCII for BAM output. {}",
+                validation.advice(&repair)
+            )));
         }
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
@@ -204,7 +201,6 @@ impl<'a> BamConsumer<'a> {
             self.config.compression_level,
             worker_count,
             self.index_kind,
-            self.config.options.platform,
         ) {
             Ok(writer) => writer,
             Err(error) => {

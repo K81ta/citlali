@@ -620,7 +620,7 @@ fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
         assert!(stderr.contains("use --emit coverage"));
         let expected = if let Some((flag, tag)) = label {
             assert!(stderr.contains(&format!(
-                "Map the FASTQs with a printable ASCII value for {flag} to get BAM."
+                "Give a printable ASCII value for {flag} to get BAM."
             )));
             assert!(!stderr.contains(message));
             format!("saved @RG {tag} must be nonempty printable ASCII")
@@ -718,6 +718,79 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
                 &records
             );
             assert_same_file("methylation.cov.gz", output, &dir.path().join("none"));
+        }
+    }
+}
+
+#[test]
+fn export_inherits_saved_read_group_fields_and_overrides_each_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let reference = sample_reference(root);
+    let (r1, r2) = (root.join("r1.fq"), root.join("r2.fq"));
+    let reads = [r1.as_path(), r2.as_path()];
+    let reverse = reverse_complement(PAIRED_REFERENCE);
+    write_pair(reads, [PAIRED_REFERENCE, &reverse]);
+    let saved = [
+        ("--rg", "ID", "run-1"),
+        ("--sample", "SM", "specimen"),
+        ("--library", "LB", "prep"),
+        ("--platform", "PL", "ILLUMINA"),
+    ];
+    // The platform is saved even if this run writes no BAM.
+    let mut options = vec!["--direction", "directional", "--emit", "coverage"];
+    options.extend(saved.iter().flat_map(|&(flag, _, value)| [flag, value]));
+    let mapped = root.join("mapped");
+    cli::assert_success(&run_read("meth", &reference, reads, &mapped, &options));
+    let archive = mapped.join("mapping.citlali-fragments");
+
+    let read_group = |out: &Path| {
+        let mut reader = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let (id, fields) = header.read_groups().first().unwrap();
+        let mut found = std::collections::BTreeMap::from([("ID".to_owned(), id.to_string())]);
+        for (tag, value) in fields.other_fields() {
+            let tag = String::from_utf8(tag.as_ref().to_vec()).unwrap();
+            found.insert(tag, value.to_string());
+        }
+        found
+    };
+    let expected: std::collections::BTreeMap<_, _> = saved
+        .iter()
+        .map(|&(_, tag, value)| (tag.to_owned(), value.to_owned()))
+        .collect();
+    let inherited = root.join("inherited");
+    cli::assert_success(&export(&reference, &archive, &inherited, &[]));
+    assert_eq!(read_group(&inherited), expected);
+    for ((flag, tag, _), value) in saved
+        .into_iter()
+        .zip(["run 2", "other", "again", "ELEMENT"])
+    {
+        let out = root.join(tag);
+        cli::assert_success(&export(&reference, &archive, &out, &[flag, value]));
+        let mut changed = expected.clone();
+        changed.insert(tag.to_owned(), value.to_owned());
+        assert_eq!(read_group(&out), changed, "{flag}");
+        assert_same_file("methylation.cov.gz", &out, &inherited);
+    }
+
+    // Only the options are wrong, so the archive must not be read to find out.
+    let truncated = root.join("truncated.citlali-fragments");
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&truncated, &bytes[..bytes.len() - 1]).unwrap();
+    for (flag, tag, _) in saved {
+        let message = if flag == "--platform" {
+            "unknown SAM platform".to_owned()
+        } else {
+            format!("{flag} ({tag}) must be nonempty printable ASCII")
+        };
+        for value in ["\u{8a66}\u{6599}", "a\tb", "a\u{1b}b", ""] {
+            let out = root.join("rejected");
+            let result = export(&reference, &truncated, &out, &[flag, value]);
+            failure(result, if flag == "--platform" { 2 } else { 1 }, &message);
+            assert!(!out.exists());
         }
     }
 }

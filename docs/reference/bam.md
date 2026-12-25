@@ -6,13 +6,21 @@
 
 The `@PG` line records the CITLALI version (`VN`) and the command (`CL`) that wrote the BAM. `CL` contains the paths from the command line, so check it before you share a BAM publicly. It is also the only difference between BAM files written by equivalent commands. The version that mapped the fragments is in the [mapping summary](reports.md#mapping_summary).
 
-The `@RG` line includes `SM` only if you supplied `--sample`, and `LB` only if you supplied `--library`. Each name is preserved when you export the saved fragments. The read group and the record-level `RG` tag are present even when both names are omitted. Tools such as [bcftools mpileup](https://samtools.github.io/bcftools/bcftools.html#mpileup) use `SM` to identify samples, so use the same name across files only when they belong to the same biological sample.
+The `@RG` line includes `SM` only if you supplied `--sample`, and `LB` only if you supplied `--library`. `PL` is included only if you supplied `--platform`, for example `--platform ILLUMINA`. The read-group ID is `citlali` unless you supplied `--rg`. The read group and the record-level `RG` tag are present even when all four options are omitted. Tools such as [bcftools mpileup](https://samtools.github.io/bcftools/bcftools.html#mpileup) use `SM` to identify samples, so use the same name across files only when they belong to the same biological sample.
 
-When writing BAM, `--rg`, `--sample`, and `--library` must use printable ASCII. Spaces are allowed. A read name is taken from the first FASTQ header token, without the initial `@` or a trailing `/1` or `/2`. For BAM it must contain 1 to 254 graphic ASCII characters, with no `@`; a bare `*` is reserved for a missing name. These BAM restrictions do not change which saved fragments can be exported to methylation files.
+The saved fragments keep these four fields, and `export` writes them again. To replace a field, give its option on `export`. Omitted options keep the saved values:
 
-If a BAM-producing run rejects a read name or read-group field, it stops before publishing a fragment archive. Correct the FASTQ names or mapping options and rerun. To write methylation coverage without BAM, use `--emit coverage`. If BAM export rejects a name or field in a saved archive, the archive is unchanged. You can still export methylation coverage from it with `--emit coverage`. To get BAM, map the FASTQs again with valid names and read-group fields. `--rg`, `--sample`, and `--library` are mapping options, not export options.
+```bash
+citlali export results/sample/mapping.citlali-fragments -r refs/meth -e bam --sample NAME --platform ILLUMINA -o results/renamed
+```
 
-`--platform` sets the read group's `PL` field, for example `--platform ILLUMINA`. For [Picard ValidateSamFile](https://broadinstitute.github.io/picard/command-line-overview.html#ValidateSamFile), supply the actual sample and platform when mapping, for example `--sample NAME --platform ILLUMINA`. Leave it unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307). The option requires BAM output. Give it again on `export`, because it applies only to the BAM being written.
+The archive itself does not change. The reports of that export show the new sample and library names.
+
+When writing BAM, `--rg`, `--sample`, and `--library` must use printable ASCII. Spaces are allowed. A read name is taken from the first FASTQ header token, without the initial `@` or a trailing `/1` or `/2`. For BAM it must contain 1 to 254 graphic ASCII characters, with no `@`; a bare `*` is reserved for a missing name. These BAM restrictions do not change which saved fragments can be exported to methylation files. A value given on `export` must always be printable ASCII; otherwise export stops before it reads any fragment.
+
+If a BAM-producing run rejects a read name or read-group field, it stops before publishing a fragment archive. Correct the FASTQ names or mapping options and rerun. To write methylation coverage without BAM, use `--emit coverage`. If BAM export rejects a name or field in a saved archive, the archive is unchanged. You can still export methylation coverage from it with `--emit coverage`. To get BAM, replace a rejected read-group field on `export`. For a rejected read name, map the FASTQs again with valid names.
+
+For [Picard ValidateSamFile](https://broadinstitute.github.io/picard/command-line-overview.html#ValidateSamFile), supply the actual sample and platform, for example `--sample NAME --platform ILLUMINA`. Leave `--platform` unset if the technology is unknown or absent from the [SAM platform list](https://github.com/samtools/hts-specs/blob/master/SAMv1.tex#L303-L307).
 
 Single-end records have no paired, proper-pair, mate or read-number flags, no mate position or `MC` tag, and a template length of zero. Supplementary alignments of split reads retain these single-end conventions.
 

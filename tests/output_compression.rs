@@ -93,6 +93,7 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
         read_group: None,
         sample: None,
         library: None,
+        platform: None,
         threads: Some(2),
         memory_bytes: Some(256 << 20),
         temp_dir: None,
@@ -102,7 +103,6 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
             emit: Some(Outputs::default()),
             ..Default::default()
         },
-        bam: Default::default(),
         save_fragments: true,
     })
     .unwrap();
