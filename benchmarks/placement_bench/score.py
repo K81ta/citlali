@@ -767,7 +767,6 @@ def score_stages(truths, trace, injected=False):
         # 1. Physical ends.
         resolution, length = report['physical_resolution'], report['fragment_length']
         ends[resolution] += 1
-        ends['conflict'] += report['overlap_adapter_conflict']
         sizes = [len(read) for read in truth.reads]
         relation = ('adapter' if truth.length < max(sizes) else
                     'overlap' if len(sizes) == 2 and truth.length < sum(sizes) else 'apart')
@@ -828,7 +827,7 @@ def score_stages(truths, trace, injected=False):
     total = len(truths)
     result = {
         'ends_evidence': table(ends, ('direct_overlap', 'adapter_supported', 'reference_supported', 'single_end',
-                                      'unresolved', 'conflict'), total),
+                                      'unresolved'), total),
         'ends_truth': {f'{r}_{k}': [shown[r, k], shown_of[r]] for r in ('adapter', 'overlap', 'apart')
                        for k in ('right_length', 'wrong_length', 'unresolved')},
         'discovery': table(found, ('truth_primary', 'truth_only_by_rescue', 'natural_missing', 'truth_only_injected',

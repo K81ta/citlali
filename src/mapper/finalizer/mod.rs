@@ -327,8 +327,10 @@ fn build_record_shell(
         match extent {
             FragmentExtent::Direct(_) => PhysicalResolution::DirectOverlap,
             FragmentExtent::Reference(_) => PhysicalResolution::ReferenceSupported,
-            _ if extent.adapter_supported() => PhysicalResolution::AdapterSupported,
-            _ => PhysicalResolution::Unresolved,
+            FragmentExtent::Adapter(_) | FragmentExtent::AdapterOnly(_) => {
+                PhysicalResolution::AdapterSupported
+            }
+            FragmentExtent::Open => PhysicalResolution::Unresolved,
         }
     };
     let same_physical_observations = physical_length.map_or(0, |length| {
@@ -341,8 +343,6 @@ fn build_record_shell(
     let physical = PhysicalFragmentFacts {
         resolution,
         fragment_length: physical_length.map(|x| x as u64),
-        adapter_read_through: extent.adapter_supported(),
-        overlap_adapter_conflict: evidence.overlap_adapter_conflict(),
         same_physical_observations,
     };
     let mut annotations = Vec::new();

@@ -81,7 +81,6 @@ fn a_mate_made_of_adapter_does_not_shorten_its_partner() {
     let evidence = FragmentEvidenceView::new(raw, &input);
     let (_, first, second, annotations, facts) = build_record_shell(evidence);
     assert_eq!(facts.resolution, PhysicalResolution::AdapterSupported);
-    assert!(facts.adapter_read_through);
     assert_eq!(facts.fragment_length, None);
     assert!(first.template_intervals.is_empty());
     assert_eq!(
@@ -120,10 +119,6 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
         let (_, _, _, annotations, facts) = build_record_shell(selected);
         assert_eq!(facts.resolution, expected);
         assert_eq!(facts.fragment_length, Some(4));
-        assert_eq!(
-            facts.adapter_read_through,
-            matches!(profile[0], MateAdapter::Sequence(_))
-        );
         assert_eq!(
             annotations,
             [ObservationAnnotation {

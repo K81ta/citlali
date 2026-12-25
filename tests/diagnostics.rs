@@ -194,6 +194,21 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(expected == fs::read(many.join(name)).unwrap(), "{name}");
     }
 
+    let report: Value =
+        serde_json::from_slice(&fs::read(production.join("citlali.json")).unwrap()).unwrap();
+    let physical = &report["mapping_summary"]["counts"]["physical"];
+    let classified: u64 = [
+        "direct_overlap_resolved",
+        "adapter_resolved",
+        "reference_resolved",
+        "unresolved_pairs",
+    ]
+    .map(|key| physical[key].as_u64().unwrap())
+    .iter()
+    .sum();
+    assert_eq!(classified, physical["paired_fragments"].as_u64().unwrap());
+    assert_eq!(classified, 75);
+
     let calls = call_totals(&one);
     assert!(calls.values().flatten().sum::<u64>() > 100);
     assert_eq!(calls, coverage(&one));

@@ -26,8 +26,6 @@ pub struct PhysicalCounts {
     pub reference_resolved: u64,
     pub unresolved_pairs: u64,
     pub short_insert: u64,
-    pub adapter_read_through: u64,
-    pub overlap_adapter_conflict: u64,
     pub technical_observations: u64,
     pub same_physical_observations: u64,
 }
@@ -165,12 +163,9 @@ fn count_record(
         {
             counts.physical.short_insert += 1;
         }
-    }
-    if record.physical.adapter_read_through {
-        counts.physical.adapter_read_through += 1;
-    }
-    if record.physical.overlap_adapter_conflict {
-        counts.physical.overlap_adapter_conflict += 1;
+    } else if record.physical.fragment_length.is_some() {
+        // An adapter is the only source of a single-end fragment length.
+        counts.physical.adapter_resolved += 1;
     }
     add_unbounded(
         &mut counts.physical.same_physical_observations,
@@ -264,7 +259,7 @@ impl MappingCounts {
         merge! {
             physical: PhysicalCounts {
                 paired_fragments, direct_overlap_resolved, adapter_resolved, reference_resolved,
-                unresolved_pairs, short_insert, adapter_read_through, overlap_adapter_conflict,
+                unresolved_pairs, short_insert,
                 technical_observations, same_physical_observations
             }
             search: SearchCounts {

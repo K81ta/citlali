@@ -229,7 +229,7 @@ fn read_through_ends_are_independent_and_preserve_adapter_evidence() {
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();
         assert_eq!(
-            report["mapping_summary"]["counts"]["physical"]["adapter_read_through"], 1,
+            report["mapping_summary"]["counts"]["physical"]["adapter_resolved"], 1,
             "{out:?}"
         );
     }
@@ -413,7 +413,7 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
     map(&original, "18,9", "9,18");
     let saved = report(&original);
     assert_eq!(
-        saved["mapping_summary"]["counts"]["physical"]["adapter_read_through"],
+        saved["mapping_summary"]["counts"]["physical"]["adapter_resolved"],
         2
     );
     assert_eq!(

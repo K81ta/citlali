@@ -124,16 +124,11 @@ impl FragmentExtent {
             known => known.length(),
         }
     }
-
-    pub(crate) fn adapter_supported(self) -> bool {
-        matches!(self, Self::Adapter(_) | Self::AdapterOnly(_))
-    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct FragmentInterpretation {
     extent: FragmentExtent,
-    overlap_adapter_conflict: bool,
     primer_lengths: [usize; 2],
     trim_lengths_3p: [usize; 2],
     end_3p: End3p,
@@ -197,10 +192,8 @@ impl<'a> FragmentInterpreter<'a> {
         &self,
         fragment: FragmentView<'_>,
     ) -> Result<FragmentInterpretation, String> {
-        let (extent, overlap_adapter_conflict) = physical::infer(fragment, self.adapters);
         Ok(FragmentInterpretation {
-            extent,
-            overlap_adapter_conflict,
+            extent: physical::infer(fragment, self.adapters),
             primer_lengths: self.primer_lengths,
             trim_lengths_3p: self.trim_lengths_3p,
             end_3p: self.end_3p,
@@ -310,7 +303,6 @@ mod tests {
     fn only_an_overlap_without_an_adapter_can_be_withdrawn() {
         let interpretation = |extent| FragmentInterpretation {
             extent,
-            overlap_adapter_conflict: false,
             primer_lengths: [6, 0],
             trim_lengths_3p: [0, 4],
             end_3p: End3p::Fragment,
