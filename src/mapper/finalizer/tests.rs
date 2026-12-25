@@ -178,7 +178,7 @@ fn complete_result(candidate: Placement) -> MappingResult {
         best: Some(candidate),
         equal_best_distinct_identity: false,
         state_dependent: Vec::new(),
-        search: Default::default(),
+        search_limited: false,
         _memory: None,
     }
 }

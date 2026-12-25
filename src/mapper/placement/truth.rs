@@ -610,11 +610,8 @@ fn chimeras_retain_multiple_sources_and_censor_unscored_alternatives() {
                     .clone()
             };
             let retained = original[3].span;
-            let complete = crate::mapper::mapq::SearchDiagnostics::default();
-            let limited = crate::mapper::mapq::SearchDiagnostics {
-                anchor_budget_reached: true,
-                ..complete
-            };
+            let complete = false;
+            let limited = true;
             let range = Some(retained.start..retained.end);
             assert_eq!(common(std::slice::from_ref(&selected), complete), range);
             let mut alternative = selected.clone();
