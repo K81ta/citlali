@@ -207,7 +207,13 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let mut ready = vec![false; n];
     let mut compared = BTreeMap::new();
     let mut neighbors = vec![BTreeSet::new(); n];
+    let mut journal_trims = BTreeSet::new();
     for edge in &plan.edges {
+        let from = plan.conditions[edge.from].trim;
+        let to = plan.conditions[edge.to].trim;
+        if from != to {
+            journal_trims.extend([from, to]);
+        }
         neighbors[edge.from].insert((edge.from, edge.to));
         neighbors[edge.to].insert((edge.from, edge.to));
     }
@@ -244,7 +250,8 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let capture_budget =
             MemoryBudget::new(opened.streaming_bytes).map_err(|e| e.to_string())?;
         let mut cache = PlacementRecords::new(dir.path());
-        let mut diagnostics = PlacementDiagnostics::new(scratch, setting)?;
+        let mut diagnostics =
+            PlacementDiagnostics::new(scratch, setting, journal_trims.contains(trim))?;
         let start = Instant::now();
         run_captured_records(vec![prefix.clone()], ctx, opened.runtime, |record| {
             // Mapping preserves the raw FASTQ bytes, including unmapped mates.

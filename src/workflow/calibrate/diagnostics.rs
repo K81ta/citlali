@@ -64,7 +64,7 @@ pub(super) struct PlacementDelta {
 
 pub(super) struct PlacementProfile {
     pub counts: DiagnosticCounts,
-    snapshots: TempPath,
+    snapshots: Option<TempPath>,
 }
 
 // A run of consecutive confident raw-to-reference correspondences. This compact
@@ -191,7 +191,10 @@ impl PlacementProfile {
             reader.read_exact(bytes).map_err(io)?;
             postcard::from_bytes(bytes).map_err(|e| e.to_string())
         }
-        let (mut a, mut b) = (open(&self.snapshots)?, open(&newer.snapshots)?);
+        let (Some(before), Some(after)) = (&self.snapshots, &newer.snapshots) else {
+            return Err("missing scratch data for calibration placement comparison".into());
+        };
+        let (mut a, mut b) = (open(before)?, open(after)?);
         let mut delta = PlacementDelta::default();
         let mut bytes = Vec::new();
         for _ in 0..self.counts.pairs {
@@ -206,7 +209,7 @@ pub(super) struct PlacementDiagnostics {
     trim3: ([u64; 2], End3p),
     counts: DiagnosticCounts,
     bins: [[Vec<DiagnosticCycle>; 4]; 2],
-    writer: BufWriter<NamedTempFile>,
+    journal: Option<BufWriter<NamedTempFile>>,
 }
 
 fn io(e: std::io::Error) -> String {
@@ -279,13 +282,20 @@ impl InputCycles {
 }
 
 impl PlacementDiagnostics {
-    pub(super) fn new(scratch: &Path, ends: FragmentEndIntervals) -> Result<Self, String> {
+    pub(super) fn new(
+        scratch: &Path,
+        ends: FragmentEndIntervals,
+        needs_comparison: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
             trim5: ends.trim.0.map(u64::from),
             trim3: (ends.trim_3p.0.map(u64::from), ends.end_3p),
             counts: DiagnosticCounts::default(),
             bins: Default::default(),
-            writer: BufWriter::new(NamedTempFile::new_in(scratch).map_err(io)?),
+            journal: needs_comparison
+                .then(|| NamedTempFile::new_in(scratch).map(BufWriter::new))
+                .transpose()
+                .map_err(io)?,
         })
     }
 
@@ -324,15 +334,20 @@ impl PlacementDiagnostics {
             }
         });
 
-        let mut snapshot = PairSnapshot {
-            ordinal: record.ordinal,
-            mapped,
-            split: false,
-            template_end,
-            anchors: Vec::new(),
-        };
+        let mut journal = self.journal.as_mut().map(|writer| {
+            let snapshot = PairSnapshot {
+                ordinal: record.ordinal,
+                mapped,
+                split: record
+                    .representative
+                    .as_ref()
+                    .is_some_and(|p| p.segments.len() > 1),
+                template_end,
+                anchors: Vec::new(),
+            };
+            (writer, snapshot)
+        });
         if let Some(placed) = &record.representative {
-            snapshot.split = placed.segments.len() > 1;
             let length = match (record.physical.fragment_length, placed.relation) {
                 (Some(bp), _) => bp.to_string(),
                 (None, FragmentRelation::Separated) => "separated".to_string(),
@@ -402,7 +417,9 @@ impl PlacementDiagnostics {
                     continue;
                 }
                 let physical_known = item.same_physical != SamePhysicalInvariant::Unresolved;
-                Anchor::append(&mut snapshot.anchors, item.raw, id, coord, orientation);
+                if let Some((_, snapshot)) = &mut journal {
+                    Anchor::append(&mut snapshot.anchors, item.raw, id, coord, orientation);
+                }
                 let Some(raw) = record.raw_observation(item.raw) else {
                     continue;
                 };
@@ -459,11 +476,14 @@ impl PlacementDiagnostics {
             }
         }
 
-        let bytes = postcard::to_allocvec(&snapshot).map_err(|e| e.to_string())?;
-        self.writer
-            .write_all(&(bytes.len() as u64).to_le_bytes())
-            .map_err(io)?;
-        self.writer.write_all(&bytes).map_err(io)
+        if let Some((writer, snapshot)) = journal {
+            let bytes = postcard::to_allocvec(&snapshot).map_err(|e| e.to_string())?;
+            writer
+                .write_all(&(bytes.len() as u64).to_le_bytes())
+                .map_err(io)?;
+            writer.write_all(&bytes).map_err(io)?;
+        }
+        Ok(())
     }
 
     pub(super) fn finish(mut self, input: &InputCycles) -> Result<PlacementProfile, String> {
@@ -478,15 +498,15 @@ impl PlacementDiagnostics {
                 }
             }
         }
-        self.writer.flush().map_err(io)?;
+        let snapshots = self
+            .journal
+            .map(|writer| writer.into_inner().map(NamedTempFile::into_temp_path))
+            .transpose()
+            .map_err(|e| io(e.into_error()))?;
         self.counts.cycles = self.bins.into_iter().flatten().flatten().collect();
         Ok(PlacementProfile {
             counts: self.counts,
-            snapshots: self
-                .writer
-                .into_inner()
-                .map_err(|e| io(e.into_error()))?
-                .into_temp_path(),
+            snapshots,
         })
     }
 }
@@ -565,7 +585,8 @@ mod tests {
         std::fs::write(&fasta, ">c\nACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let mut diagnostics = PlacementDiagnostics::new(temp.path(), Default::default()).unwrap();
+        let mut diagnostics =
+            PlacementDiagnostics::new(temp.path(), Default::default(), false).unwrap();
         diagnostics.observe(&record, &reference).unwrap();
         diagnostics.bins.map(|ends| {
             let cycles = ends[0].iter().enumerate();
@@ -574,6 +595,25 @@ mod tests {
                 .map(|(raw, _)| raw)
                 .collect()
         })
+    }
+
+    #[test]
+    fn creates_snapshot_scratch_only_for_placement_comparisons() {
+        let scratch = tempfile::tempdir().unwrap();
+        let finish = |compare| {
+            PlacementDiagnostics::new(scratch.path(), Default::default(), compare)
+                .unwrap()
+                .finish(&InputCycles::default())
+                .unwrap()
+        };
+        let plain = finish(false);
+        assert!(plain.snapshots.is_none());
+        assert!(std::fs::read_dir(scratch.path()).unwrap().next().is_none());
+        let with_comparison = finish(true);
+        let path = with_comparison.snapshots.as_ref().unwrap();
+        assert!(path.is_file());
+        drop(with_comparison);
+        assert!(std::fs::read_dir(scratch.path()).unwrap().next().is_none());
     }
 
     #[test]
