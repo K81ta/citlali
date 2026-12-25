@@ -1,4 +1,4 @@
-use super::error::{invalid, Result};
+use super::error::{invalid, ReferenceError, Result};
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -124,10 +124,26 @@ pub(crate) fn decode_base(code: u8) -> Result<u8> {
         0xd => b'D',
         0xe => b'B',
         0xf => b'N',
-        0 => return Err(invalid("reserved zero base code found in used payload")),
+        0 => return Err(reserved_base_code()),
         _ => unreachable!(),
     })
 }
+
+pub(super) fn reserved_base_code() -> ReferenceError {
+    invalid("reserved zero base code found in used payload")
+}
+
+/// The two bases of every packed byte. The reserved code decodes to zero.
+pub(super) static BASE_PAIRS: [[u8; 2]; 256] = {
+    let bases = b"\0ACMGRSVTWYHKDBN";
+    let mut pairs = [[0; 2]; 256];
+    let mut pair = 0;
+    while pair < 256 {
+        pairs[pair] = [bases[pair >> 4], bases[pair & 0x0f]];
+        pair += 1;
+    }
+    pairs
+};
 
 #[inline]
 pub(crate) fn packed_base_at(bytes: &[u8], global_offset: u64) -> u8 {

@@ -1,5 +1,5 @@
 use crate::fragment_record::FragmentRecord;
-use crate::methylation::aggregation::ContextBreakdown;
+use crate::methylation::aggregation::ContigCalls;
 use crate::reference::CanonicalReference;
 use crate::report::{ContigReport, PerContigReport};
 use crate::runtime::memory::{MemoryBudget, MemoryCredit};
@@ -9,27 +9,22 @@ pub(super) struct ContigTally<'a> {
     reference: &'a CanonicalReference,
     fragments: Vec<u64>,
     multi_contig_fragments: u64,
-    pub(super) context_calls: Option<Vec<ContextBreakdown>>,
     _credit: MemoryCredit,
 }
 
 impl<'a> ContigTally<'a> {
     pub(super) fn new(
         reference: &'a CanonicalReference,
-        quantify: bool,
         memory: &MemoryBudget,
     ) -> Result<Self, String> {
         let len = reference.contigs().len();
-        let bytes_per_contig =
-            size_of::<u64>() + usize::from(quantify) * size_of::<ContextBreakdown>();
         let credit = memory
-            .reserve_now(len.saturating_mul(bytes_per_contig))
+            .reserve_now(len.saturating_mul(size_of::<u64>()))
             .map_err(|error| error.to_string())?;
         Ok(Self {
             reference,
             fragments: vec![0; len],
             multi_contig_fragments: 0,
-            context_calls: quantify.then(|| vec![ContextBreakdown::default(); len]),
             _credit: credit,
         })
     }
@@ -43,7 +38,8 @@ impl<'a> ContigTally<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> PerContigReport {
+    /// Takes the calls if methylation was quantified.
+    pub(super) fn finish(self, calls: Option<&ContigCalls>) -> PerContigReport {
         let contigs = self
             .reference
             .contigs()
@@ -52,7 +48,7 @@ impl<'a> ContigTally<'a> {
             .map(|(id, contig)| ContigReport {
                 name: contig.name.clone(),
                 mapped_fragments: self.fragments[id],
-                context_calls: self.context_calls.as_ref().map(|calls| calls[id]),
+                context_calls: calls.map(|contigs| contigs.calls[id]),
             })
             .collect();
         PerContigReport {

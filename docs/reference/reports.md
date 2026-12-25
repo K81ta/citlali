@@ -94,7 +94,7 @@ Fields for stages and outputs that were skipped are null. In particular, `--emit
 | `molecule_grouping` | Policy applied to these outputs. Export inherits the saved policy unless `--dedup` enables or `--no-dedup` disables coordinate grouping. |
 | `molecule_summary` | Effective grouping and family counts when grouping or methylation processing ran |
 | `per_contig` | Mapped fragments and methylation calls by reference contig |
-| `methylation_details` | Molecule-site counts by context and site depth |
+| `methylation_details` | Molecule-site counts by context, CpG depth and CpG coverage |
 | `mbias` | Cycle summaries; omitted for BAM-only output or with `--no-mbias` |
 | `methylation_sites` | Rows emitted to the selected CpG coverage file. Zero when methylation was quantified without selecting `coverage`; null when methylation was not quantified. |
 | `methylation_confidence_rejected_fragments` | Fragments sent to full methylation processing for which no saved correspondence passes the confidence checks, counted before coordinate duplicate selection. Does not include fragments that never reached methylation processing. |
@@ -130,15 +130,25 @@ The settings are null when coverage processing is skipped. When coverage runs an
 
 A sequenced fragment counts once on the contig of its representative placement, before duplicate grouping. If the representative spans contigs, it counts only in `multi_contig_fragments`. Multiple segments on the same contig still count as one fragment. As with the mapping summary, an equal-best alignment uses its deterministic representative for this count. The contig fragment counts plus `multi_contig_fragments` equal `mapping_summary.mapped`.
 
-`context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
+`context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. The cytosine reports [omit cytosines whose trinucleotide would cross a contig end](methylation.md#cpg-report), so their sums can be lower when such a cytosine is covered. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
 
 The HTML table shows at most 40 contigs, in descending mapped fragment count, breaking ties in reference order. The complete table is in JSON.
 
 ### `methylation_details`
 
-`context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. The report includes all processed context categories, even unresolved contexts not written to a coverage file. Sum `no_call` across the four contexts for the total number of inconclusive molecule/site outcomes, or sum `methylated`, `unmethylated`, and `no_call` across those contexts for all outcomes.
+`context_calls` reports `cg`, `chg`, `chh`, and `unresolved` categories. Each holds `methylated`, `unmethylated`, and `no_call` molecule/site counts, plus `callable_sites` for sites with at least one methylated or unmethylated molecule call. Without `cx-report`, individual sites are kept for CpG only, and `callable_sites` is null for the other three contexts, here and in `per_contig`. Their calls are counted in full either way. The report includes all processed context categories, even unresolved contexts not written to a coverage file. Sum `no_call` across the four contexts for the total number of inconclusive molecule/site outcomes, or sum `methylated`, `unmethylated`, and `no_call` across those contexts for all outcomes.
 
-`site_depth_histogram` maps callable molecular depth (M + U) to site counts, including zero-depth sites with only NoCall observations. The HTML depth and copies-per-molecule charts use wider bins for deep distributions and can pool the upper tail. A label ending in `+` includes every value from that lower bound upward. The JSON histograms retain the exact counts at each value.
+`site_depth_histogram` maps callable molecular depth (M + U) to the number of CpG cytosines, whichever outputs are selected. The two strands of a CpG count separately. Depth zero holds cytosines with only NoCall observations, not those that no molecule reached. The HTML depth and copies-per-molecule charts use wider bins for deep distributions and can pool the upper tail. A label ending in `+` includes every value from that lower bound upward. The JSON histograms retain the exact counts at each value.
+
+`cpg_coverage` tells how much of the reference is covered on each strand.
+
+| Field | Meaning |
+| --- | --- |
+| `reference_cpgs` | CpGs in the prepared reference, over all contigs. A CpG counts once, and both of its bases must be on the same contig. |
+| `forward.covered_cpgs`, `reverse.covered_cpgs` | CpGs with at least one methylated or unmethylated molecule call at the C of the forward strand, or at the C of the reverse strand |
+| `forward.fraction`, `reverse.fraction` | `covered_cpgs` divided by `reference_cpgs` (0 to 1), or null for a reference without CpGs |
+
+The two `covered_cpgs` add up to `callable_sites` of `cg`. The denominator includes CpGs that no read can be placed on with confidence, so the fraction can stay below 1 at any depth.
 
 When `pat` is selected, `execution_summary.pat` records the pattern and index paths and SHA-256 digests, the number of contributing molecules, the number of distinct pattern rows, and `overlong` (molecules omitted because the CpG span exceeds the PAT limit). Otherwise the field is absent.
 
@@ -163,7 +173,7 @@ These maps count observations, not molecule-site calls. An overlapping mate can 
 
 ## HTML
 
-`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, depth, M-bias, bisulfite strands for non-directional runs, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.
+`citlali.html` shows the part of the same results that a user checks first: read pairs, mapping, physical fragment lengths, duplicates, methylation by context, CpG depth and coverage by strand, M-bias, bisulfite strands for non-directional runs, output files, settings and checksums. The detailed search, physical-evidence and resource counts are only in `citlali.json`. The file is standalone and needs no network.
 
 The mapping table counts mapped fragments with or without a detected equal-best alternative. Not finding a tie does not imply a unique or high-confidence placement.
 

@@ -156,7 +156,7 @@ fn quantify(
         methylated: cg.methylated,
         unmethylated: cg.unmethylated,
         no_calls: cg.no_call,
-        sites: cg.callable_sites,
+        sites: cg.callable_sites.expect("CpG sites are counted"),
     })
 }
 

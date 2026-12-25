@@ -759,17 +759,16 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
                 format!("<strong>{}</strong>", percent(calls.methylated, total, 2)),
                 count(calls.methylated),
                 count(calls.unmethylated),
-                count(calls.callable_sites),
             ]
         });
-        let head = ["", "Level", "Methylated", "Unmethylated", "Cytosines"];
+        let head = ["", "Level", "Methylated", "Unmethylated"];
         number_table(&mut html, &head, &rows);
-        html.push_str(if contexts.cg.callable_sites == 0 {
+        html.push_str(if contexts.cg.methylated + contexts.cg.unmethylated == 0 {
             "<p class=\"soft note\">No CpG has a methylated or unmethylated call.</p>"
         } else {
             "<p class=\"soft note\">Where CHG and CHH are not methylated, as in most mammalian tissues, their level shows how much conversion was missed.</p>"
         });
-        html.push_str("</section><section class=\"card\"><h3>Depth</h3><p class=\"soft\">Molecules per covered cytosine, all contexts.");
+        html.push_str("</section><section class=\"card\"><h3>Depth</h3><p class=\"soft\">Molecules per covered CpG cytosine. The two strands count separately.");
         if let Some(depth) = median(&details.site_depth_histogram) {
             put!(html, " Median {}.", count(depth));
         }
@@ -778,9 +777,25 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         histogram(
             &mut html,
             depths,
-            "Cytosines by depth",
+            "CpG cytosines by depth",
             "Molecules",
-            "cytosines",
+            "CpG cytosines",
+        );
+        let coverage = &details.cpg_coverage;
+        let rows = [("Forward", coverage.forward), ("Reverse", coverage.reverse)].map(
+            |(strand, covered)| {
+                vec![
+                    strand.to_owned(),
+                    count(covered.covered_cpgs),
+                    percent(covered.covered_cpgs, coverage.reference_cpgs, 1),
+                ]
+            },
+        );
+        number_table(&mut html, &["Strand", "Covered CpGs", "Share"], &rows);
+        put!(
+            html,
+            "<p class=\"soft note\">Share of the {} CpGs in the reference with a methylated or unmethylated call on this strand.</p>",
+            count(coverage.reference_cpgs)
         );
         html.push_str("</section></div>");
     }

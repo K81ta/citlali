@@ -10,6 +10,7 @@ mod workflow;
 use citlali::reference::CanonicalReference;
 use cli::{binary, failure, prepare, prepare_output as prepare_command};
 use sequence::reverse_complement;
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -1121,10 +1122,15 @@ fn cx_report_matches_stranded_callable_totals_and_saved_export() {
     for report_only in [replay_report, genome_report, read_report(&merged, "export")] {
         let summary = &report_only["execution_summary"];
         assert_eq!(summary["methylation_sites"], 0);
-        assert_eq!(
-            summary["methylation_details"]["context_calls"],
-            execution["methylation_details"]["context_calls"]
-        );
+        let mut expected = execution["methylation_details"].clone();
+        if summary["cx_report"].is_null() {
+            // The sites of the other contexts are not kept apart, only their calls.
+            for context in ["chg", "chh", "unresolved"] {
+                assert!(expected["context_calls"][context]["callable_sites"].is_u64());
+                expected["context_calls"][context]["callable_sites"] = Value::Null;
+            }
+        }
+        assert_eq!(summary["methylation_details"], expected);
     }
     let cx_only_run = work.path().join("run-cx-only");
     cli::assert_success(&run_read(
