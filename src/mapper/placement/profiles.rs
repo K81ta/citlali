@@ -383,7 +383,7 @@ impl<'a> Profiles<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{AdapterProfile, FragmentInterpreter};
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use crate::mapper::evidence::can_exceed_floor;
 
@@ -400,7 +400,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_trim_lengths_3p([2, 0], crate::fragment::End3p::Read)
             .interpret(raw)
             .unwrap();
@@ -468,7 +468,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let raw = batch.fragment(0).unwrap();
-            let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .with_primer_lengths([1, 0])
                 .interpret(raw)
                 .unwrap();
@@ -561,7 +561,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
@@ -638,7 +638,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
@@ -732,7 +732,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new(AdapterProfile::none())
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));

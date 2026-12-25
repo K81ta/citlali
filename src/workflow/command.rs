@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::fragment::adapters::MateAdapter;
-use crate::fragment::{AdapterCandidateSource, FragmentInterpreter};
+use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::AnalysisMode;
 use crate::fragment_record::{
     AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, LibraryMetadata,
@@ -263,14 +263,14 @@ pub(super) fn make_catalog(
     reference: &CanonicalReference,
     mut entry: LibraryMetadata,
     molecule_grouping: MoleculeGroupingPolicy,
-    adapters: AdapterCandidateSource<'_>,
+    adapters: [MateAdapter<'_>; 2],
 ) -> Result<RunSemanticCatalog, String> {
     entry.molecule_grouping = molecule_grouping;
     for role in ReadRole::ALL {
         if role == ReadRole::R2 && !entry.paired {
             continue;
         }
-        adapters.for_each_candidate(role, |name, sequence| {
+        adapters[role.index()].for_each_candidate(role, |name, sequence| {
             entry.adapter_candidates.push(AdapterCandidateSummary {
                 role: EvidenceRole::from(role),
                 name: name.to_owned(),
@@ -282,10 +282,10 @@ pub(super) fn make_catalog(
 }
 
 pub(super) fn fragment_interpreter(
-    adapters: AdapterCandidateSource<'_>,
+    adapters: [MateAdapter<'_>; 2],
     ends: FragmentEndIntervals,
 ) -> FragmentInterpreter<'_> {
-    FragmentInterpreter::new_with_source(adapters)
+    FragmentInterpreter::new(adapters)
         .with_primer_lengths(ends.trim.0)
         .with_trim_lengths_3p(ends.trim_3p.0, ends.end_3p)
 }
@@ -307,8 +307,7 @@ fn execute_run_inner(
     }
     let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
     let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;
-    let adapters =
-        AdapterCandidateSource::PerMate([adapters_r1.candidates(), adapters_r2.candidates()]);
+    let adapters = [adapters_r1.candidates(), adapters_r2.candidates()];
     let memory = resolve_memory_budget(request.memory_bytes)?;
     let OpenedMapping {
         reference,
@@ -590,7 +589,7 @@ mod tests {
                             vec![FastqInput::single(at("input.fq"))],
                             MapperRunContext {
                                 scratch_dir: &config.temp_root,
-                                interpreter: FragmentInterpreter::new(Default::default()),
+                                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                                 mode,
                                 reference: &mapping.reference,
                                 index: &mapping.indexes,
