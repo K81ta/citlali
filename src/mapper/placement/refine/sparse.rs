@@ -293,12 +293,7 @@ impl<'a> Lattice<'a> {
     }
 
     /// The best paths, and whether others were left out.
-    fn paths(
-        &self,
-        mapper: &Mapper<'_>,
-        excluded: Option<&Component>,
-        periods: &[periodic::Period],
-    ) -> (Vec<Ranked>, bool) {
+    fn paths(&self, mapper: &Mapper<'_>, excluded: Option<&Component>) -> (Vec<Ranked>, bool) {
         let max_mate_gap = mapper.windows.max_mate_gap;
         let r = self.relation;
         let policy = self.policy;
@@ -312,13 +307,6 @@ impl<'a> Lattice<'a> {
         let left_cells = if paired { self.left * cut } else { 0 };
         let mut previous = Vec::with_capacity(left_cells + r.length + stride);
         previous.resize(left_cells, End::EMPTY);
-        let has_motif = !periods.is_empty();
-        let mut located = if has_motif {
-            vec![NONE; r.length + 1]
-        } else {
-            Vec::new()
-        };
-        let mut motif_ends = vec![(i64::MIN, NONE); periods.len()];
         let mut joins = Vec::new();
         let mut unlinked = NONE;
         let mut out = Vec::new();
@@ -342,7 +330,6 @@ impl<'a> Lattice<'a> {
                 );
             }
             let mut peak = NONE;
-            motif_ends.fill((i64::MIN, NONE));
             let mut offset = (range.start % self.rows) * stride;
             let mut available_back = 0;
             for q in range.clone() {
@@ -360,26 +347,6 @@ impl<'a> Lattice<'a> {
                 if peak != NONE && previous[peak].score - restart > before {
                     parent = peak;
                     before = previous[parent].score - restart;
-                }
-                for (motif, best) in periods.iter().zip(&mut motif_ends) {
-                    if q - range.start <= 2 * motif.length {
-                        break;
-                    }
-                    let first = q - 2 * motif.length;
-                    let i = located[first];
-                    if i != NONE {
-                        let prefix_score = previous[i].score - motif.prefix[first + motif.length];
-                        if prefix_score > best.0 {
-                            *best = (prefix_score, i);
-                        }
-                    }
-                    if best.1 != NONE {
-                        let score = best.0 + motif.prefix[q] - motif.open - restart;
-                        if score > before {
-                            before = score;
-                            parent = best.1;
-                        }
-                    }
                 }
                 let mut row = End::EMPTY;
                 for i in indices.clone() {
@@ -457,18 +424,9 @@ impl<'a> Lattice<'a> {
                         ends[i] = end;
                     }
                 }
-                if row.score != UNREACHABLE {
-                    let i = previous.len();
-                    let new_peak = peak == NONE || row.score > previous[peak].score;
-                    if new_peak {
-                        peak = i;
-                    }
-                    if has_motif {
-                        located[q + 1] = i;
-                    }
-                    if new_peak || has_motif {
-                        previous.push(row);
-                    }
+                if row.score != UNREACHABLE && (peak == NONE || row.score > previous[peak].score) {
+                    peak = previous.len();
+                    previous.push(row);
                 }
                 offset += stride;
                 if offset == grid_len {
@@ -544,7 +502,6 @@ impl Size {
                 + (2 + policy.competitive_gap().min(n)) * size_of::<Path>())
             + (self.left * cut.unwrap_or(0) + n + count) * size_of::<End>()
             + joins
-            + (n + 1) * (size_of::<usize>() + size_of::<(i64, usize)>())
             + n * size_of::<(i64, usize, Component)>()
             + 4 * count * (size_of::<Ranked>() + n * size_of::<Component>())
     }
@@ -574,9 +531,7 @@ pub(in crate::mapper::placement) fn solve(
     let width = windows.iter().map(|w| w.classes.len()).max().unwrap_or(0);
     let size = Size::new(windows, diagonals);
     // Shared by all searches of this relation.
-    let shared = JunctionBackground::workspace_bytes(mapper.floor, n)
-        + RefinementScratch::bytes(width)
-        + 2 * count * size_of::<(Component, i64)>();
+    let shared = RefinementScratch::bytes(width) + 2 * count * size_of::<(Component, i64)>();
     let search = |size: &Size| size.lattice_bytes() + size.paths_bytes(prep, mapper.policy);
     let full = shared + search(&size);
     memory.ensure(full)?;
@@ -585,55 +540,21 @@ pub(in crate::mapper::placement) fn solve(
     let base = shared + size.lattice_bytes();
     let passes = base + size.estimate_bytes(mapper, prep, windows.len());
     let estimated = passes <= full && mapper.has_room_for_unsolved(windows.len());
-    let background =
-        JunctionBackground::new(mapper, &prep.relation, 0..n, windows[0].domain.comparison);
     let all = Lattice::new(prep, windows, diagonals, mapper.policy);
     let max_mate_gap = mapper.windows.max_mate_gap;
     let estimate = estimated
-        .then(|| all.estimate(diagonals.len(), max_mate_gap, &background.periods))
+        .then(|| all.estimate(diagonals.len(), max_mate_gap))
         .flatten();
     let mut scores = Vec::with_capacity(2 * count);
     let mut scratch = RefinementScratch::new(width);
     let mut evaluate = |lattice: &Lattice<'_>, excluded: Option<&Component>| {
-        let mut refine = |p: &mut Ranked| {
-            refine_path(
-                &mut scratch,
-                &mut scores,
-                p,
-                prep,
-                windows,
-                mapper.policy,
-                &background,
-            );
-            // Predictable inserts may distinguish otherwise qualified
-            // placements, but cannot supply evidence of a genomic origin.
-            let gain = background.explained(p, &prep.relation);
-            if gain > 0 && p.score - gain <= mapper.floor {
-                p.score -= gain;
-                return true;
-            }
-            false
-        };
-        let (mut paths, coarse_overflow) = lattice.paths(mapper, excluded, &background.periods);
+        let (mut paths, coarse_overflow) = lattice.paths(mapper, excluded);
         let mut overflow = Overflow {
             coarse_overflow,
             omitted_score: None,
         };
-        let mut shadowed = false;
         for p in &mut paths {
-            shadowed |= refine(p);
-        }
-        // A periodic insert can win an endpoint before the genomic
-        // support test. Revisit the same lattice with uniform inserts,
-        // then compare all witnesses under the same full score.
-        if shadowed {
-            let (uniform, coarse_overflow) = lattice.paths(mapper, excluded, &[]);
-            overflow.coarse_overflow |= coarse_overflow;
-            for mut p in uniform {
-                p.score += background.explained(&p, &prep.relation);
-                refine(&mut p);
-                paths.push(p);
-            }
+            refine_path(&mut scratch, &mut scores, p, prep, windows, mapper.policy);
         }
         overflow.drop_refined(mapper.rank_witnesses(&mut paths));
         (paths, overflow)
@@ -679,9 +600,8 @@ pub(in crate::mapper::placement) fn solve(
                     unsolved,
                 });
             }
-            // The best falls short if its periodic insert is rejected after
-            // refinement, and other domains can come close if the solution has
-            // methylated CpGs. Keep the domains that could compete with it.
+            // Other domains can come close if the solution has methylated CpGs.
+            // Keep the domains that could compete with it.
             best = best.min(first.score);
         }
     }

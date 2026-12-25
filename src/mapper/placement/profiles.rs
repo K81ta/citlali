@@ -48,11 +48,6 @@ impl Relation {
         self.trim
             .is_none_or(|mask| mask.retains(role, offset as u64))
     }
-
-    /// A gap across the unobserved middle has no measured insert length.
-    pub(super) fn observed_junction(&self, start: usize, end: usize) -> bool {
-        start > 0 && end < self.length && !self.boundary.is_some_and(|b| (start..=end).contains(&b))
-    }
 }
 
 impl<'a> Profiles<'a> {

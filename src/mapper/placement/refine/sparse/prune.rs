@@ -107,7 +107,7 @@ struct Step {
 }
 
 /// The lines of one mate over its observations.
-struct Half<'a> {
+struct Half {
     lines: usize,
     length: usize,
     first: usize,
@@ -115,8 +115,6 @@ struct Half<'a> {
     steps: Vec<Step>,
     clip: Score,
     restart: Score,
-    /// Periodic inserts that can score more than others.
-    periods: &'a [periodic::Period],
 }
 
 /// Best scores of the paths that end on each line, by observation, in the
@@ -144,7 +142,7 @@ struct Join {
     offset: i128,
 }
 
-impl Half<'_> {
+impl Half {
     /// Cost of leaving out the observations before, or after, the k-th.
     fn clip(&self, k: usize) -> Score {
         if k == 0 {
@@ -160,25 +158,9 @@ impl Half<'_> {
         let mut rows = vec![0; n * width];
         let mut maxima = Vec::with_capacity(n);
         let mut peak = OUTSIDE;
-        let mut inserts = vec![OUTSIDE; self.periods.len()];
         for k in 0..n {
             let q = if reverse { n - 1 - k } else { k };
-            let mut start = (first - self.clip(k)).max(peak - self.restart);
-            for (period, best) in self.periods.iter().zip(&mut inserts) {
-                let length = period.length;
-                if k <= 2 * length {
-                    break;
-                }
-                // An insert from s to e scores prefix[e] - prefix[s + length].
-                let prefix = |i: usize| period.prefix[self.first + i];
-                let (before, after) = if reverse {
-                    (prefix(q + 1 + 2 * length), -prefix(q + 1 + length))
-                } else {
-                    (-prefix(q - length), prefix(q))
-                };
-                *best = (*best).max(maxima[k - 2 * length - 1] + reward(before));
-                start = start.max(*best + reward(after) - narrow(period.open) - self.restart);
-            }
+            let start = (first - self.clip(k)).max(peak - self.restart);
             let (done, rest) = rows.split_at_mut(k * width);
             let row = &mut rest[..width];
             if k == 0 {
@@ -259,7 +241,7 @@ struct Through {
 }
 
 /// What the light passes know about the lines of a lattice.
-pub(super) struct Estimate<'a> {
+pub(super) struct Estimate {
     /// Best score of a complete path through each line. A cytosine that was
     /// read as methylated matches either state here. If the CpGs of the source
     /// had been read as unmethylated, the source would keep its score, but a
@@ -270,19 +252,19 @@ pub(super) struct Estimate<'a> {
     pub best: i64,
     /// The conversions whose states `through` allows for.
     conversions: Vec<MethConversion>,
-    halves: [Half<'a>; 2],
+    halves: [Half; 2],
     joins: Vec<Join>,
     forward: [Pass; 2],
 }
 
-fn forward(halves: &[Half<'_>; 2], joins: &[Join]) -> [Pass; 2] {
+fn forward(halves: &[Half; 2], joins: &[Join]) -> [Pass; 2] {
     let [left, right] = halves;
     let first = left.pass(false, None, &[]);
     let second = right.pass(false, left.leave(&first, joins).as_ref(), joins);
     [first, second]
 }
 
-fn through(halves: &[Half<'_>; 2], forward: &[Pass; 2], joins: &[Join]) -> Through {
+fn through(halves: &[Half; 2], forward: &[Pass; 2], joins: &[Join]) -> Through {
     let [left, right] = halves;
     let last = right.pass(true, None, &[]);
     let first = left.pass(true, right.leave(&last, joins).as_ref(), joins);
@@ -306,7 +288,7 @@ fn through(halves: &[Half<'_>; 2], forward: &[Pass; 2], joins: &[Join]) -> Throu
 }
 
 /// Best score of the complete paths that end on each line.
-fn ending(halves: &[Half<'_>; 2], forward: &[Pass; 2]) -> Vec<i64> {
+fn ending(halves: &[Half; 2], forward: &[Pass; 2]) -> Vec<i64> {
     let mut ending = Vec::with_capacity(halves.iter().map(|half| half.lines).sum());
     for (mate, half) in halves.iter().enumerate() {
         // A path that ends in R1 leaves R2 unaligned.
@@ -327,8 +309,8 @@ fn ending(halves: &[Half<'_>; 2], forward: &[Pass; 2]) -> Vec<i64> {
     ending
 }
 
-impl<'a> Estimate<'a> {
-    fn new(halves: [Half<'a>; 2], joins: Vec<Join>) -> Self {
+impl Estimate {
+    fn new(halves: [Half; 2], joins: Vec<Join>) -> Self {
         let forward = forward(&halves, &joins);
         let ending = ending(&halves, &forward);
         Self {
@@ -344,13 +326,12 @@ impl<'a> Estimate<'a> {
 }
 
 impl Lattice<'_> {
-    fn half<'a>(
+    fn half(
         &self,
         conversions: &[MethConversion],
         lines: std::ops::Range<usize>,
         range: std::ops::Range<usize>,
-        periods: &'a [periodic::Period],
-    ) -> Half<'a> {
+    ) -> Half {
         let policy = self.policy;
         let width = lines.len();
         let mut emissions = vec![OUTSIDE; width * range.len()];
@@ -396,17 +377,11 @@ impl Lattice<'_> {
             steps,
             clip: narrow(policy.clip_cost(1)),
             restart: narrow(policy.segment_open_cost as i64),
-            periods,
         }
     }
 
     /// `None` if there is nothing to gain from dropping domains.
-    pub(super) fn estimate<'a>(
-        &self,
-        domains: usize,
-        max_mate_gap: u64,
-        periods: &'a [periodic::Period],
-    ) -> Option<Estimate<'a>> {
+    pub(super) fn estimate(&self, domains: usize, max_mate_gap: u64) -> Option<Estimate> {
         let n = self.relation.length;
         if !applies(domains, n) {
             return None;
@@ -420,22 +395,18 @@ impl Lattice<'_> {
                 Some(Join { lines, offset })
             }));
         }
-        let mut estimate = Estimate::new(self.halves(&[], periods), joins);
+        let mut estimate = Estimate::new(self.halves(&[]), joins);
         let source = (0..self.lines.len()).max_by_key(|&line| estimate.ending[line])?;
         self.relax(&mut estimate, std::iter::once(self.lines[source].route()));
         Some(estimate)
     }
 
-    fn halves<'a>(
-        &self,
-        conversions: &[MethConversion],
-        periods: &'a [periodic::Period],
-    ) -> [Half<'a>; 2] {
+    fn halves(&self, conversions: &[MethConversion]) -> [Half; 2] {
         let n = self.relation.length;
         let cut = self.relation.boundary.unwrap_or(n);
         [
-            self.half(conversions, 0..self.left, 0..cut, periods),
-            self.half(conversions, self.left..self.lines.len(), cut..n, periods),
+            self.half(conversions, 0..self.left, 0..cut),
+            self.half(conversions, self.left..self.lines.len(), cut..n),
         ]
     }
 
@@ -443,7 +414,7 @@ impl Lattice<'_> {
     /// CpGs of the sources on these routes.
     pub(super) fn relax(
         &self,
-        estimate: &mut Estimate<'_>,
+        estimate: &mut Estimate,
         sources: impl Iterator<Item = (GenomicOrientation, ComparisonPolicy)>,
     ) {
         let mut methylated = false;
@@ -465,7 +436,7 @@ impl Lattice<'_> {
         if methylated {
             estimate.through = Through::default();
             estimate.release();
-            let halves = self.halves(&estimate.conversions, estimate.halves[0].periods);
+            let halves = self.halves(&estimate.conversions);
             let forward = forward(&halves, &estimate.joins);
             estimate.through = through(&halves, &forward, &estimate.joins);
         } else if estimate.through.lines.is_empty() {
@@ -478,7 +449,7 @@ impl Lattice<'_> {
     pub(super) fn unsolved(
         &self,
         mapper: &Mapper<'_>,
-        estimate: &Estimate<'_>,
+        estimate: &Estimate,
         pruned: &Pruned,
     ) -> Unsolved {
         let endings = (pruned.dropped.iter())
@@ -515,7 +486,7 @@ impl Lattice<'_> {
     }
 }
 
-impl Estimate<'_> {
+impl Estimate {
     /// Free what only the passes need.
     fn release(&mut self) {
         for half in &mut self.halves {

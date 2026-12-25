@@ -66,7 +66,7 @@ CITLALI compares contiguous and split placements. The score includes insertions,
 
 A chimeric fragment can have several sources, in fragment order. Either or both mates can support each one. The BAM shows additional pieces of a read as supplementary alignments. A very short or repetitive piece can stay unassigned, and bases between pieces can appear soft-clipped. A split describes how the sequenced fragment was placed.
 
-At a junction, inserted bases can come from a short periodic pattern or from another genomic place. CITLALI compares both explanations with leaving the bases unassigned. The genomic placement must reach the reporting threshold without help from a periodic pattern. A true repetitive source can be hard to tell from an insert. Unique flanking bases help.
+At a junction, inserted bases can come from another genomic place. CITLALI compares that explanation with leaving the bases unassigned. Unassigned bases score the same whatever their sequence, so an inserted short repeat (such as a poly-A or `CACACA` tract) can be placed at a copy elsewhere as a further source. A true repetitive source can be hard to tell from an insert. The [periodic sequence check](#searching-for-candidates) limits the MAPQ of a source that a short repeated pattern explains nearly as well as the reference. Unique flanking bases help.
 
 ## Limits of the search
 
