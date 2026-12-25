@@ -368,18 +368,20 @@ impl Lattice<'_> {
             let end = classes.len().saturating_add_signed(-line.shift);
             let end = end.min(range.end);
             let first = range.start.max((-line.shift).max(0) as usize).min(end);
-            let col = first.wrapping_add_signed(line.shift);
-            let cells = (emissions.iter_mut())
-                .skip((first.max(range.start) - range.start) * width + i)
-                .step_by(width)
-                .zip(&line.scores[first..end]);
-            match orientation {
-                GenomicOrientation::Forward => cells
-                    .zip(&classes[col..])
-                    .for_each(|((cell, row), &c)| *cell = emission(row, c)),
-                GenomicOrientation::Reverse => cells
-                    .zip(classes[..classes.len() - col].iter().rev())
-                    .for_each(|((cell, row), &c)| *cell = emission(row, c)),
+            if first < end {
+                let col = first.wrapping_add_signed(line.shift);
+                let cells = (emissions.iter_mut())
+                    .skip((first - range.start) * width + i)
+                    .step_by(width)
+                    .zip(&line.scores[first..end]);
+                match orientation {
+                    GenomicOrientation::Forward => cells
+                        .zip(&classes[col..])
+                        .for_each(|((cell, row), &c)| *cell = emission(row, c)),
+                    GenomicOrientation::Reverse => cells
+                        .zip(classes[..classes.len() - col].iter().rev())
+                        .for_each(|((cell, row), &c)| *cell = emission(row, c)),
+                }
             }
             steps.extend(line.incoming.iter().map(|edge| Step {
                 to: i,

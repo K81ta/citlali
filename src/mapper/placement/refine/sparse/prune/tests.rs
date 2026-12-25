@@ -574,6 +574,37 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
 }
 
 #[test]
+fn a_diagonal_outside_the_window_has_no_emissions() {
+    let (reference, case) = distant_copies(3, 120, 8);
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mapper = mapper(&memory, false);
+        let domains = domain::discover(&mapper.windows, &mapper.profiles, mapper.reference, 40);
+        let references = ReferenceWindows::new(&mapper, &domains, &[]).unwrap();
+        let windows = references.windows(&domains, &[]);
+        let prep = PreparedRelation::new(&mapper, mapper.profiles.basic_key(), &windows).unwrap();
+        assert!(!windows.basic.is_empty());
+        let diagonals = windows
+            .basic
+            .iter()
+            .map(|w| {
+                vec![
+                    -(prep.relation.length as isize) - 1,
+                    w.classes.len() as isize + 1,
+                ]
+            })
+            .collect::<Vec<_>>();
+        let lattice = Lattice::new(&prep, &windows.basic, &diagonals, mapper.policy);
+        let halves = lattice.halves(&[], &[]);
+        assert!(!halves[0].emissions.is_empty());
+        assert!(halves
+            .iter()
+            .flat_map(|h| &h.emissions)
+            .all(|&v| v == OUTSIDE));
+    });
+}
+
+#[test]
 fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
     let (reference, mut case) = distant_copies(3, 120, 8);
     case.reads = long_adapters(&case.reads[0], 1500);
@@ -587,9 +618,7 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
         let key = mapper.profiles.basic_key();
         let prep = PreparedRelation::new(&mapper, key, &windows).unwrap();
         let windows = &windows.basic;
-        let diagonals: Vec<_> = (windows.iter())
-            .map(|w| proposals::terminal_shifts(&mapper, &prep, w, &mut Vec::new()))
-            .collect();
+        let diagonals = proposals::terminal_shifts(&mapper, &prep, windows);
         let lattice = Lattice::new(&prep, windows, &diagonals, mapper.policy);
         let estimate = lattice.estimate(windows.len(), 1000, &[]).unwrap();
         let pruned = estimate.prune(&mapper, &diagonals, estimate.best).unwrap();

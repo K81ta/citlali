@@ -228,14 +228,10 @@ pub(super) fn solve_witnesses(
         MemoryAccount::new(&mapper.memory.budget, mapper.memory.progress_reserve_bytes);
     memory.ensure(
         windows.len() * (size_of::<Vec<isize>>() + 4 * size_of::<isize>())
-            + (prepared.relation.length + 1) * size_of::<i64>()
+            + (2 * prepared.relation.length + 1) * size_of::<i64>()
             + 2 * anchor_count * (1 + 4 * radius) * size_of::<isize>(),
     )?;
-    let mut prefix = Vec::with_capacity(prepared.relation.length + 1);
-    let diagonals = windows
-        .iter()
-        .map(|w| proposals::terminal_shifts(mapper, prepared, w, &mut prefix))
-        .collect::<Vec<_>>();
+    let diagonals = proposals::terminal_shifts(mapper, prepared, windows);
     solve(mapper, prepared, windows, &diagonals)
 }
 

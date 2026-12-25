@@ -23,7 +23,7 @@ impl Domain {
             orientation: self.orientation,
         }
     }
-    fn group(&self) -> (u8, u64, GenomicOrientation, ComparisonPolicy) {
+    pub(super) fn group(&self) -> (u8, u64, GenomicOrientation, ComparisonPolicy) {
         (self.mate, self.contig, self.orientation, self.comparison)
     }
 }

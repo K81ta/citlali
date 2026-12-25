@@ -50,7 +50,7 @@ A hit can also be marked during the initial search if some occurrences were not 
 
 A source supported by any marked hit has an [unresolved competitor](bam.md#estimated-mapq), even if another supporting hit is unmarked. A short periodic sequence that explains the source nearly as well as the reference also sets this flag. In either case the source MAPQ is at most 19.
 
-Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
+Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap. A gap near the end of a read can start inside a hit’s scored flank: scoring that flank during discovery does not require every base in it to match during placement.
 
 The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. While scoring a span, CITLALI skips partial alignments that cannot reach the required score, even with the best possible scores on the remaining bases and the cheapest gaps needed to reach the endpoint. Ties at the required score are retained. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 

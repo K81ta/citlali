@@ -1,55 +1,93 @@
 //! Seed-supported diagonals, including terminal affine continuations.
 use super::*;
 
-fn shifts(mapper: &Mapper<'_>, relation: &Relation, prepared: &PreparedWindow<'_>) -> Vec<isize> {
-    let mut anchors = Vec::new();
-    let domain = &prepared.domain;
+/// Domains are merged, sorted and disjoint within each mate and reference
+/// route. An anchor belongs to at most one of those intervals.
+fn seed_shifts(
+    mapper: &Mapper<'_>,
+    relation: &Relation,
+    windows: &[PreparedWindow<'_>],
+) -> Vec<Vec<isize>> {
+    let mut shifts = vec![Vec::new(); windows.len()];
     let basic = mapper.profiles.relation(mapper.profiles.basic_key());
     for seed in &mapper.windows.anchors {
-        if seed.contig_id != domain.contig
-            || seed.orientation != domain.orientation
-            || seed.comparison != domain.comparison
-            || seed.support_reference_start < domain.start
-            || seed.support_reference_end > domain.end
-        {
-            continue;
-        }
-        let query = &seed.physical;
-        if relation.boundary.is_some() && seed.mate != domain.mate {
-            continue;
-        }
         let Some(first) =
             mapper
                 .profiles
-                .seed_position(&basic, relation, query.start, seed.raw_role)
+                .seed_position(&basic, relation, seed.physical.start, seed.raw_role)
         else {
             continue;
         };
+        let mate = if relation.boundary.is_some() {
+            seed.mate
+        } else {
+            0
+        };
+        let group = (mate, seed.contig_id, seed.orientation, seed.comparison);
+        let index = windows.partition_point(|w| {
+            (w.domain.group(), w.domain.end) < (group, seed.support_reference_end)
+        });
+        let Some(window) = windows.get(index) else {
+            continue;
+        };
+        let domain = &window.domain;
+        if domain.group() != group
+            || seed.support_reference_start < domain.start
+            || first >= mate_range(relation, mate).end
+        {
+            continue;
+        }
         let reference = match domain.orientation {
             GenomicOrientation::Forward => seed.support_reference_start - domain.start,
             GenomicOrientation::Reverse => domain.end - seed.support_reference_end,
         };
-        if first < mate_range(relation, domain.mate).end {
-            anchors.push(reference as isize - first as isize);
-        }
+        shifts[index].push(reference as isize - first as isize);
     }
-    anchors.sort_unstable();
-    anchors.dedup();
-    anchors
+    shifts
+}
+
+pub(super) fn terminal_shifts(
+    mapper: &Mapper<'_>,
+    prep: &PreparedRelation,
+    windows: &[PreparedWindow<'_>],
+) -> Vec<Vec<isize>> {
+    let mut shifts = seed_shifts(mapper, &prep.relation, windows);
+    let mut prefix = Vec::with_capacity(prep.relation.length + 1);
+    let mut line = Vec::with_capacity(prep.relation.length);
+    for (shifts, window) in shifts.iter_mut().zip(windows) {
+        shifts.sort_unstable();
+        shifts.dedup();
+        extend(mapper, prep, window, shifts, &mut prefix, &mut line);
+    }
+    shifts
+}
+
+/// Best ungapped run ending at each possible gap start.
+fn scan(prefix: &mut Vec<i64>, emissions: impl Iterator<Item = i64>) -> i64 {
+    let (mut score, mut peak) = (0, 0);
+    prefix.clear();
+    prefix.push(0);
+    prefix.extend(emissions.map(|s| {
+        score = (score + s).max(0);
+        peak = peak.max(score);
+        score
+    }));
+    peak
 }
 
 /// Propose a terminal continuation of an already informative diagonal.
 /// A gap can save a clip of the same cost, so the improvement must also
 /// identify the signed displacement within the search corridor.
-pub(super) fn terminal_shifts(
+fn extend(
     mapper: &Mapper<'_>,
     prep: &PreparedRelation,
     window: &PreparedWindow<'_>,
+    shifts: &mut Vec<isize>,
     prefix: &mut Vec<i64>,
-) -> Vec<isize> {
-    let mut shifts = shifts(mapper, &prep.relation, window);
+    line: &mut Vec<i64>,
+) {
     if shifts.is_empty() {
-        return shifts;
+        return;
     }
     let seed_count = shifts.len();
     let span = mate_range(&prep.relation, window.domain.mate);
@@ -57,7 +95,7 @@ pub(super) fn terminal_shifts(
     let start = span.start.max(prep.interior.start);
     let end = span.end.min(prep.interior.end);
     if start >= end {
-        return shifts;
+        return;
     }
     let length = end - start;
     let policy = mapper.policy;
@@ -69,21 +107,25 @@ pub(super) fn terminal_shifts(
     let radius = radius as isize;
     for index in 0..seed_count {
         let shift = shifts[index];
+        let emission = |q: usize, delta: isize| {
+            let r = (q as isize + shift + delta) as usize;
+            (r < window.classes.len()).then(|| route.rows[q][window.class(r)])
+        };
+        line.clear();
         for reverse in [false, true] {
-            let emission = |i: usize, delta: isize| {
-                let q = if reverse { end - 1 - i } else { start + i };
-                let r = (q as isize + shift + delta) as usize;
-                (r < window.classes.len()).then(|| route.rows[q][window.class(r)])
+            let peak = if reverse {
+                scan(prefix, line.iter().rev().copied())
+            } else {
+                scan(
+                    prefix,
+                    (start..end).map(|q| {
+                        // MIN resets any nonnegative run to zero outside the window.
+                        let s = emission(q, 0).unwrap_or(i64::MIN);
+                        line.push(s);
+                        s
+                    }),
+                )
             };
-            // Best ungapped run ending at every possible gap start.
-            prefix.clear();
-            prefix.push(0);
-            let mut peak = 0;
-            for i in 0..length {
-                let score = emission(i, 0).map_or(0, |s| (prefix[i] + s).max(0));
-                prefix.push(score);
-                peak = peak.max(score);
-            }
             // The best ungapped run and the emission bound are the same
             // in either direction. Even a saved clip cannot beat this bound.
             let minimum = peak - policy.clip_cost(1) + displacement_cost;
@@ -109,7 +151,8 @@ pub(super) fn terminal_shifts(
                 // Require support through the terminal base. Stop when
                 // the terminal suffix no longer gives positive evidence.
                 for i in (insert..length).rev() {
-                    let Some(s) = emission(i, offset) else {
+                    let q = if reverse { end - 1 - i } else { start + i };
+                    let Some(s) = emission(q, offset) else {
                         break;
                     };
                     tail += s;
@@ -135,5 +178,4 @@ pub(super) fn terminal_shifts(
         shifts.sort_unstable();
         shifts.dedup();
     }
-    shifts
 }
