@@ -5,7 +5,7 @@ mod packed;
 #[cfg(test)]
 mod tests;
 
-use self::packed::{Conserved, PackedQuery};
+use self::packed::PackedQuery;
 use super::{Sampling, SearchRoute};
 use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
@@ -33,9 +33,6 @@ pub(super) struct CandidateWindow {
     pub support_reference_end: u64,
     pub sampling: Sampling,
     mismatches: Mismatches,
-    // An extended word is at most 31 bases. Merged words overlap, so a
-    // sum would count the same incompatible observation repeatedly.
-    max_word_conflicts: u8,
 }
 
 /// Bit zero is the last base in the window. Exact windows need no positions,
@@ -156,7 +153,6 @@ impl CandidateWindow {
             support_reference_end: reference_start + query_range.len() as u64,
             sampling: Sampling::NONE,
             mismatches: Mismatches::default(),
-            max_word_conflicts: 0,
         };
         let known = retained
             .iter()
@@ -239,9 +235,7 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         + std::mem::size_of::<usize>()
         + std::mem::size_of::<bool>()
         + std::mem::size_of::<Option<i32>>();
-    let contexts = max_postings()
-        * (std::mem::size_of::<crate::search::batch::WordHit>()
-            + std::mem::size_of::<(usize, usize)>());
+    let contexts = max_postings() * std::mem::size_of::<crate::search::batch::WordHit>();
     // Query digits, keys, packed bases, covered positions and the best bits
     // at each position.
     contexts
@@ -275,13 +269,7 @@ fn collect(
     let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
-    let discriminating = match query.space() {
-        SearchSpace::Dna => None,
-        SearchSpace::C2t => Some(b'C'),
-        SearchSpace::G2a => Some(b'G'),
-    };
     let mut cursor = crate::search::batch::ContigCursor::new(reference);
-    let mut ranked = Vec::with_capacity(if discriminating.is_some() { limit } else { 0 });
 
     index
         .matching_words(
@@ -311,10 +299,12 @@ fn collect(
                 if matches!(probe, Probe::Paired) {
                     keep = word.hits.len();
                 }
-                let high_copy = word.hits.len() > keep;
+                let sampling = Sampling::WORD_UNEXAMINED
+                    .when(word.unexamined() > 0)
+                    .union(Sampling::WORD_TIES_DROPPED.when(word.hits.len() > keep));
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::thinned(word.hits.len().saturating_sub(keep));
-                let mut emit = |hit: crate::search::batch::WordHit, conflicts, tied_omissions| {
+                for hit in word.hits.iter().take(keep) {
                     let (contig, position) = cursor.locate(hit.global, k)?;
                     consume(CandidateWindow {
                         query: id,
@@ -323,53 +313,9 @@ fn collect(
                         query_end: word.start + k + usize::from(hit.right),
                         support_reference_start: position - u64::from(hit.left),
                         support_reference_end: position + k as u64 + u64::from(hit.right),
-                        sampling: Sampling::WORD_UNEXAMINED
-                            .when(word.unexamined() > 0)
-                            .union(Sampling::WORD_TIES_DROPPED.when(tied_omissions)),
+                        sampling,
                         mismatches: Mismatches(hit.mismatch_mask(k)),
-                        max_word_conflicts: conflicts,
-                    })
-                };
-                let Some(base) = discriminating else {
-                    // Without a collapsed alphabet, ranking would compare (0, i)
-                    // for every hit. The original order is already that rank.
-                    for &hit in word.hits.iter().take(keep) {
-                        emit(hit, 0, high_copy)?;
-                    }
-                    return Ok(());
-                };
-                ranked.clear();
-                if let [_] = word.hits {
-                    ranked.push((0, 0));
-                } else {
-                    // C and G that survived conversion distinguish some copies
-                    // of the same transformed word. Inspect them before thinning.
-                    // A tied score can come from different extents on either side.
-                    let mut span = (sample.left, sample.right);
-                    let conserved = |(left, right): (u8, u8)| {
-                        let start = word.start - usize::from(left);
-                        let end = word.start + k + usize::from(right);
-                        Conserved::new(&query.bases[start..end], base)
-                    };
-                    let mut bases = conserved(span);
-                    for (i, hit) in word.hits.iter().enumerate() {
-                        if let Some(later) = word.hits.get(i + PREFETCH_LEAD) {
-                            reference.prefetch(later.global - u64::from(later.left));
-                        }
-                        if (hit.left, hit.right) != span {
-                            span = (hit.left, hit.right);
-                            bases = conserved(span);
-                        }
-                        let first = hit.global - u64::from(hit.left);
-                        ranked.push((bases.conflicts(reference, first)?, i));
-                    }
-                }
-                if high_copy {
-                    ranked.sort_unstable();
-                }
-                let tied_omissions = ranked.len() > keep && ranked[keep].0 == ranked[0].0;
-                for &(conflicts, i) in ranked.iter().take(keep) {
-                    emit(word.hits[i], conflicts, tied_omissions)?;
+                    })?;
                 }
                 Ok(())
             },
@@ -433,7 +379,6 @@ fn merge(
                 last.support_reference_end =
                     last.support_reference_end.max(seed.support_reference_end);
                 last.sampling = last.sampling.coalesced(seed.sampling);
-                last.max_word_conflicts = last.max_word_conflicts.max(seed.max_word_conflicts);
                 continue;
             }
         }
@@ -452,7 +397,6 @@ fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
     seeds.select_nth_unstable_by_key(limit, |s| {
         (
             Reverse(s.score()),
-            s.max_word_conflicts,
             s.query,
             s.contig_id,
             s.support_reference_start,
@@ -639,9 +583,8 @@ impl<'a> Ranking<'a> {
                 max_mate_gap,
             );
         }
-        // Best first, by the paired score, the own score, fewer conflicts, the
-        // longer span and the seed. A chain has a positive score of at most
-        // the length of its query, far below the bits of its field.
+        // Best first, by paired score, own score, longer span and seed index.
+        // A chain has a positive score of at most its query length.
         const LENGTH_BITS: u32 = 29;
         let mut ranks: Vec<_> = (0..seeds.len())
             .map(|i| {
@@ -649,8 +592,7 @@ impl<'a> Ranking<'a> {
                 let (score, span) = (c.paired_score(&chains), seeds[i].query_end - c.first);
                 debug_assert!(score >> LENGTH_BITS == 0 && span >> LENGTH_BITS == 0);
                 let scores = (score as u128) << LENGTH_BITS | c.score as u128;
-                let conflicts = u128::from(u8::MAX - seeds[i].max_word_conflicts);
-                let rank = (scores << 8 | conflicts) << LENGTH_BITS | span as u128;
+                let rank = scores << LENGTH_BITS | span as u128;
                 !rank << 32 | i as u128
             })
             .collect();

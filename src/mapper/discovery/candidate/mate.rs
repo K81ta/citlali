@@ -335,7 +335,6 @@ pub(super) fn rescue(
                     support_reference_end: first + run.len() as u64,
                     sampling,
                     mismatches: super::Mismatches::default(),
-                    max_word_conflicts: 0,
                 });
             }
         }

@@ -114,7 +114,6 @@ fn exact(query: usize, contig_id: u64, start: usize, length: usize) -> Candidate
         support_reference_end: (start + length) as u64,
         sampling: Sampling::NONE,
         mismatches: Mismatches::default(),
-        max_word_conflicts: 0,
     }
 }
 
@@ -667,12 +666,7 @@ fn converted_score_ties_use_each_hits_own_flanks() {
                             expected
                         );
                     }
-                    found.push((
-                        window.contig_id,
-                        window.query_end,
-                        window.score(),
-                        window.max_word_conflicts,
-                    ));
+                    found.push((window.contig_id, window.query_end, window.score()));
                 }
                 Ok(())
             },
@@ -680,8 +674,59 @@ fn converted_score_ties_use_each_hits_own_flanks() {
         .unwrap();
         // The lengths differ by six; the same eight-base word plus two points
         // of flank evidence gives both seeds ten points.
-        assert!(found.contains(&(0, 10, 10, 0)));
-        assert!(found.contains(&(1, 16, 10, 1)));
+        assert!(found.contains(&(0, 10, 10)));
+        assert!(found.contains(&(1, 16, 10)));
+    }
+}
+
+#[test]
+fn converted_ties_are_marked_before_full_chain_comparison() {
+    for (space, conversion, base, counterpart) in [
+        (SearchSpace::C2t, MethConversion::C2T, b'C', b'T'),
+        (SearchSpace::G2a, MethConversion::G2A, b'G', b'A'),
+    ] {
+        let mut read = random(816, 52);
+        read[26] = base;
+        let mut decoy = read.clone();
+        decoy[26] = counterpart;
+        let mut query = route(ReadRole::R1, &read);
+        query.comparison = ComparisonPolicy::Meth(conversion);
+
+        // On a small reference the word budget is 8 × (stride + 1) = 16.
+        // There used to be one preferred copy, so the retained hits were
+        // not marked. Now all score ties at the word stage count.
+        let mut copies = vec![decoy.clone(); 20];
+        copies.push(read.clone());
+        {
+            let g = genome_in(&copies, space);
+            assert_eq!(g.index.stride(), 1);
+            let mut kept = Vec::new();
+            collect(
+                &g.reference,
+                &g.index,
+                0,
+                &query,
+                Probe::Independent,
+                &mut DiscoverState::default(),
+                |hit| {
+                    kept.push(hit);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!kept.is_empty());
+            assert!(kept
+                .iter()
+                .all(|hit| hit.sampling == Sampling::WORD_TIES_DROPPED));
+        }
+
+        // With only two copies, both survive seed collection; the original
+        // bases are still scored when the chains are compared.
+        let g = genome_in(&[decoy, read], space);
+        let (kept, _) = search(&g, &[query]);
+        assert_eq!(kept.first().map(|s| s.contig_id), Some(1));
+        assert!(kept.iter().any(|s| s.contig_id == 0));
+        assert!(kept.iter().all(|s| !s.sampling.marked()));
     }
 }
 
