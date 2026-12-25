@@ -215,8 +215,9 @@ fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
             rows,
             [
                 "whole 99 1 31 CT CT f",
-                "half 101 21 21 - - -",
-                "half 153 21 21 CT GA f",
+                // The complete pair has the same R2 end, so `half` is a copy.
+                "half 1125 21 21 - - -",
+                "half 1177 21 21 CT GA f",
                 "whole 147 31 1 CT GA f",
                 "lost 77 0 0 - - -",
                 "lost 141 0 0 - - -",

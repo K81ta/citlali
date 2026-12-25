@@ -2,7 +2,7 @@ use super::*;
 use crate::fragment::{adapters::MateAdapter, FragmentInterpretation, FragmentInterpreter};
 use crate::fragment_record::{
     AnalysisMode, ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence,
-    ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy,
+    ComponentMapqEvidence, ComponentRawInterval, MapqEvidence, MoleculeGroupingPolicy, MoleculeKey,
     MoleculeKeyDerivability, SamePhysicalInvariant,
 };
 use crate::input::{FastqInput, InputReader, ReadRole};
@@ -652,18 +652,12 @@ fn contained_overlap_five_prime_endpoint_excludes_adjacent_deletion() {
         )
         .unwrap();
         let record = captured.into_record();
-        let MoleculeKeyDerivability::Complete(key) =
+        let MoleculeKeyDerivability::Complete(MoleculeKey::Pair(ends)) =
             record.molecule_key(MoleculeGroupingPolicy::Coordinate)
         else {
             panic!("fixed endpoints unavailable")
         };
-        assert_eq!(
-            key.endpoints
-                .iter()
-                .map(|end| end.unclipped_5p)
-                .collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(ends.map(|end| end.unclipped_5p), expected);
         assert_eq!(
             record.representative.as_ref().unwrap().segments[0]
                 .columns

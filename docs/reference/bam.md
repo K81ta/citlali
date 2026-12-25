@@ -63,9 +63,11 @@ The reduction of 10 allows for a competitor that a [limited search](placement.md
 
 Fragments are grouped as duplicates if their mates have the same **unclipped 5′ ends** and orientations and, for WGBS, the same conversion strands. The unclipped end is where the first base of the read would lie if every base before the first aligned one were aligned as well: `position - offset` for a read on the forward strand, and `position + 1 + offset` for a read on the reverse strand. Copies whose 5′ ends are soft-clipped by different lengths, for example at a tail, a primer or a sequencing error, therefore stay together. The end can lie outside the contig.
 
-Paired-end input requires both reads’ 5′ ends. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role.
+For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role.
 
 Single-end input uses the read’s own 5′ end and, if the read runs into an adapter, the resolved fragment length. Molecules that start at the same base but end at different ones, such as 72 bp and 88 bp cell-free DNA fragments, then stay separate. Reads without a resolved length, because they end inside the fragment or were trimmed beforehand, are compared only with each other. A sequencing error in the adapter can hide the length of one copy, which is then counted as a separate molecule.
+
+A pair with only one placed mate has one known end. If a pair with two placed mates has the same end for that mate, it represents the fragment, which is marked as a duplicate whatever its base qualities are. Otherwise, fragments with the same single end form a group of their own. Fragments that lost different mates share no known end and stay separate unless a complete pair connects them. Picard MarkDuplicates and samtools markdup treat such fragments in a similar way.
 
 [Split fragments](placement.md) follow the same rule. Only the two outer ends are compared, each with its own contig, orientation and conversion strand. The sources and junctions between them are not, because copies can differ in how much of the junction their reads cover.
 
@@ -73,7 +75,7 @@ If placements tie, the fragment can still be grouped when at least one of its ge
 
 One fragment represents each group: the one with the greatest sum of base qualities over its eligible template bases. In a tie, the first in the input is used. All records of the other fragments receive the duplicate flag, including supplementary alignments. BAM exposes duplicate status through the duplicate flag and the `ZD` tag, but does not assign a public per-group ID. The representative also supplies the [methylation calls](methylation.md#pcr-copies) of the group.
 
-If the identity of a fragment is incomplete, for example because one mate has no aligned base, the duplicate flag is not set and `ZD` is `unresolved`. A fragment with a complete key and no matching copy has `ZD:Z:singleton`. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
+If a fragment is unmapped or all its sources are tied, the duplicate flag is not set and `ZD` is `unresolved`. A fragment without a matching copy has `ZD:Z:singleton`. So does a complete pair whose only copies have one placed mate, because several pairs can share that end. Every member of a resolved group, including its retained representative, has `ZD:Z:resolved_group`. To exclude duplicate copies without discarding the representative, filter on the BAM duplicate flag, not `ZD:Z:resolved_group`. Different molecules with matching keys cannot be told apart and are grouped together.
 
 For fixed-end libraries such as RRBS or amplicons, distinct molecules can have identical ends. Use `--no-dedup` on `run dna` or `run meth` to keep every fragment separate. No BAM records are marked as duplicates; their `ZD` tag is `unresolved` because grouping was not attempted. This also keeps real PCR copies.
 

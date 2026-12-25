@@ -701,16 +701,6 @@ fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
             assert_eq!(row["kind"], "case");
             assert_eq!(row["matched_groups"], "2", "{row:?}");
         }
-        for partial_col in [
-            "left_partial_m",
-            "left_partial_u",
-            "left_partial_n",
-            "right_partial_m",
-            "right_partial_u",
-            "right_partial_n",
-        ] {
-            assert_eq!(row[partial_col], "0", "expected 0 for {partial_col}");
-        }
     }
     assert!(saw_ignore_case);
 }

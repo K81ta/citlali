@@ -1,5 +1,5 @@
-//! Pairwise comparisons of measured calls. No match is attempted for a partial
-//! molecule or for a complete group whose members/representative have changed.
+//! Pairwise comparisons of measured calls. No match is attempted for a group
+//! whose members or representative have changed.
 use crate::methylation::aggregation::call_records::{Cursor, GroupCalls, Item};
 use std::cmp::Ordering;
 use std::path::Path;
@@ -15,18 +15,12 @@ pub(super) struct CallDifference {
     pub gained_sites: [u64; 3],
     pub left_unmatched_sites: [u64; 3],
     pub right_unmatched_sites: [u64; 3],
-    pub left_partial_sites: [u64; 3],
-    pub right_partial_sites: [u64; 3],
 }
 
 pub(super) fn compare(before: &Path, after: &Path) -> Result<CallDifference, String> {
     let mut l = Cursor::open(before)?;
     let mut r = Cursor::open(after)?;
-    let mut diff = CallDifference {
-        left_partial_sites: l.partial,
-        right_partial_sites: r.partial,
-        ..Default::default()
-    };
+    let mut diff = CallDifference::default();
     loop {
         crate::runtime::cancel::check()?;
         let order = match (&l.row, &r.row) {
@@ -123,11 +117,8 @@ mod tests {
     use crate::fragment_record::GenomicOrientation;
     use crate::methylation::aggregation::call_records::{Locus, Row};
     use std::{fs::File, io::Write};
-    fn write(path: &Path, family: &[u64], selected: u64, sites: &[(u64, u8)], partial: [u64; 3]) {
+    fn write(path: &Path, family: &[u64], selected: u64, sites: &[(u64, u8)]) {
         let mut f = File::create(path).unwrap();
-        for n in partial {
-            f.write_all(&n.to_le_bytes()).unwrap();
-        }
         for item in family
             .iter()
             .copied()
@@ -154,20 +145,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
-        write(
-            &a,
-            &[2, 7],
-            1,
-            &[(6, 0), (8, 1), (9, 2), (10, 0)],
-            [1, 0, 0],
-        );
-        write(
-            &b,
-            &[2, 7],
-            1,
-            &[(6, 1), (8, 2), (10, 0), (12, 0)],
-            [0, 2, 0],
-        );
+        write(&a, &[2, 7], 1, &[(6, 0), (8, 1), (9, 2), (10, 0)]);
+        write(&b, &[2, 7], 1, &[(6, 1), (8, 2), (10, 0), (12, 0)]);
         let d = compare(&a, &b).unwrap();
         assert_eq!(
             (
@@ -180,12 +159,8 @@ mod tests {
         assert_eq!(d.transitions, [[1, 1, 0], [0, 0, 1], [0, 0, 0]]);
         assert_eq!(d.lost_sites, [0, 0, 1]);
         assert_eq!(d.gained_sites, [1, 0, 0]);
-        assert_eq!(
-            (d.left_partial_sites, d.right_partial_sites),
-            ([1, 0, 0], [0, 2, 0])
-        );
         for (family, winner) in [(&[2, 8][..], 1), (&[2][..], 1), (&[2, 7][..], 3)] {
-            write(&b, family, winner, &[(6, 1)], [0; 3]);
+            write(&b, family, winner, &[(6, 1)]);
             let d = compare(&a, &b).unwrap();
             assert_eq!(
                 (

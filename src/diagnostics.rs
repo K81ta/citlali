@@ -49,7 +49,6 @@ struct Collected {
     representatives: HashMap<u64, u64>,
     calls: Vec<Call>,
     no_calls: u64,
-    sites: SiteSuppression,
 }
 
 static SESSION: OnceLock<Session> = OnceLock::new();
@@ -550,14 +549,14 @@ pub(crate) fn record(record: &FragmentRecord) {
 
 #[derive(Default, Serialize)]
 struct QuantificationTrace {
-    /// `complete` and `partial` evidence was prepared; `unavailable` was not.
+    /// `complete` evidence was prepared; `unavailable` was not.
     route: Option<&'static str>,
     acceptance: AcceptanceTally,
     group: Option<u64>,
     /// Ordinal of the representative of a fragment marked as a duplicate.
     duplicate_of: Option<u64>,
-    /// Why a partial fragment did not reach the site reducer on its own.
-    partial_outcome: Option<&'static str>,
+    /// Only one mate is placed, and a pair with its end stands for it.
+    represented_by_pair: bool,
 }
 
 /// Raw observations by the rule that admits their correspondence.
@@ -591,9 +590,9 @@ impl AcceptanceTally {
         } += 1;
     }
 
-    pub(crate) fn finish(self, ordinal: u64, partial: bool) {
+    pub(crate) fn finish(self, ordinal: u64) {
         fragment(ordinal, |f| {
-            f.quantification.route = Some(if partial { "partial" } else { "complete" });
+            f.quantification.route = Some("complete");
             f.quantification.acceptance = self;
         });
     }
@@ -615,64 +614,9 @@ pub(crate) fn grouped(group: u64, ordinal: u64, duplicate: bool) {
     }
 }
 
-/// A partial copy joined another partial copy, or shares an end with a
-/// complete molecule and is withheld.
-pub(crate) fn partial_joined(ordinal: u64, blocked: bool) {
-    fragment(ordinal, |f| {
-        f.quantification.partial_outcome = Some(if blocked {
-            "blocked_by_complete"
-        } else {
-            "merged_with_partial"
-        });
-    });
-}
-
-#[derive(Default, Clone, Copy, Serialize)]
-struct SiteSuppression {
-    collapsed_partial_rows: u64,
-    conflicting_partial_sites: u64,
-    blocked_opposite_rows: u64,
-}
-
-pub(crate) fn partial_rows_collapsed() {
-    if let Some(mut all) = collected() {
-        all.sites.collapsed_partial_rows += 1;
-    }
-}
-
-pub(crate) fn partial_site_conflict() {
-    if let Some(mut all) = collected() {
-        all.sites.conflicting_partial_sites += 1;
-    }
-}
-
-pub(crate) fn opposite_row_blocked() {
-    if let Some(mut all) = collected() {
-        all.sites.blocked_opposite_rows += 1;
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Attribution {
-    #[default]
-    Complete,
-    PartialDirect,
-    PartialOpposite,
-    /// Partial rows from several fragments were reduced to this one call, so
-    /// it does not identify a single molecule.
-    Unattributable,
-}
-
-impl Attribution {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::PartialDirect => "partial_direct",
-            Self::PartialOpposite => "partial_opposite",
-            Self::Unattributable => "unattributable",
-        }
-    }
+/// Only one mate is placed, and at least one pair has the same end.
+pub(crate) fn represented_by_pair(ordinal: u64) {
+    fragment(ordinal, |f| f.quantification.represented_by_pair = true);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -682,7 +626,6 @@ struct Call {
     position: u64,
     forward: bool,
     methylated: bool,
-    attribution: Attribution,
 }
 
 /// One reduced CpG call. `None` is evidence below the calling threshold.
@@ -692,7 +635,6 @@ pub(crate) fn cpg_call(
     position: u64,
     orientation: GenomicOrientation,
     methylated: Option<bool>,
-    attribution: Attribution,
 ) {
     if let Some(mut all) = collected() {
         match methylated {
@@ -702,7 +644,6 @@ pub(crate) fn cpg_call(
                 position,
                 forward: orientation == GenomicOrientation::Forward,
                 methylated,
-                attribution,
             }),
             None => all.no_calls += 1,
         }
@@ -960,7 +901,6 @@ fn write(output: &Path, options: &Options) -> Result<(), String> {
         representatives,
         calls,
         no_calls,
-        sites,
     } = &mut *all;
     let owner = |group: u64| representatives.get(&group).copied().unwrap_or(group);
     for (ordinal, f) in fragments.iter_mut() {
@@ -980,30 +920,29 @@ fn write(output: &Path, options: &Options) -> Result<(), String> {
 
     calls.sort_unstable_by_key(|c| (owner(c.group), *c));
     let mut table = gzip(&output.join("molecule_cpg_calls.tsv.gz"))?;
+    // Every call belongs to one molecule. The benchmark scorer also reads files
+    // from versions that had other kinds of attribution.
     writeln!(
         table,
         "read_name\tordinal\tgroup_ordinal\tcontig\tpos_0based\tstrand\tstate\tattribution_kind"
     )
     .map_err(io)?;
     let mut totals = SiteTotals::new();
-    let mut attribution = BTreeMap::<&str, [u64; 2]>::new();
     for c in calls.iter() {
         let ordinal = owner(c.group);
         let contig = contig_name(c.contig);
         writeln!(
             table,
-            "{}\t{ordinal}\t{}\t{contig}\t{}\t{}\t{}\t{}",
+            "{}\t{ordinal}\t{}\t{contig}\t{}\t{}\t{}\tcomplete",
             fragments[&ordinal].name,
             c.group,
             c.position,
             if c.forward { '+' } else { '-' },
             if c.methylated { 'M' } else { 'U' },
-            c.attribution.name(),
         )
         .map_err(io)?;
         let state = usize::from(!c.methylated);
         totals.entry((contig.to_owned(), c.position)).or_default()[state] += 1;
-        attribution.entry(c.attribution.name()).or_default()[state] += 1;
     }
     close(table).map_err(io)?;
 
@@ -1016,8 +955,6 @@ fn write(output: &Path, options: &Options) -> Result<(), String> {
     summary["cpg_calls"] = json!({
         "calls": calls.len(),
         "no_calls": no_calls,
-        "by_attribution_mu": attribution,
-        "partial_site_reduction": sites,
     });
     summary["cov_gz_parity"] = parity.clone();
     let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;

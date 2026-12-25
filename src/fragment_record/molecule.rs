@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AllBestInvariant, ChemistryComparison, FragmentRecord, FragmentRelation, GenomicOrientation,
-    MappingState, RawAtom, RawObservationKey, RawTemplateRead, RepresentativeSegment,
+    ChemistryComparison, FragmentRecord, GenomicOrientation, MappingState, RawAtom,
+    RawObservationKey, RawTemplateRead, RepresentativeSegment,
 };
 use crate::input::ReadRole;
 
@@ -16,13 +16,15 @@ pub enum MoleculeGroupingPolicy {
     None,
 }
 
-/// The mapped 5′ ends of a fragment’s mates, in R1/R2 order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MoleculeKey {
-    pub endpoints: Vec<MoleculeEndpoint>,
-    /// The resolved length of a single-end fragment, which fixes its other
-    /// end. Always `None` for a pair, whose second mate gives that end.
-    pub single_end_length: Option<u64>,
+/// The mapped ends that identify a molecule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoleculeKey {
+    /// Both mates of a pair, in R1/R2 order.
+    Pair([MoleculeEndpoint; 2]),
+    /// The only placed mate of a pair.
+    OneMate(MoleculeEndpoint),
+    /// A resolved fragment length also fixes the other end.
+    SingleEnd(MoleculeEndpoint, Option<u64>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +44,6 @@ pub enum KeyUnavailableReason {
     EqualBest,
     AssayNotEnabled,
     EndpointUnresolved,
-    SourceUnresolved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,19 +91,12 @@ impl FragmentRecord {
         if policy == MoleculeGroupingPolicy::None {
             return Unavailable(Reason::AssayNotEnabled);
         }
-        let mut endpoints = Vec::with_capacity(if self.r2.is_some() { 2 } else { 1 });
-        for role in ReadRole::ALL {
-            if self.raw_read(role).is_none() {
-                continue;
-            }
-            let Some(endpoint) = self.molecule_endpoint(role) else {
-                return Unavailable(Reason::EndpointUnresolved);
-            };
-            endpoints.push(endpoint);
-        }
-        Complete(MoleculeKey {
-            endpoints,
-            single_end_length: self.physical.fragment_length.filter(|_| self.r2.is_none()),
+        let ends = ReadRole::ALL.map(|role| self.molecule_endpoint(role));
+        Complete(match (ends, &self.r2) {
+            ([Some(first), Some(second)], Some(_)) => MoleculeKey::Pair([first, second]),
+            ([Some(end), None] | [None, Some(end)], Some(_)) => MoleculeKey::OneMate(end),
+            ([Some(end), None], None) => MoleculeKey::SingleEnd(end, self.physical.fragment_length),
+            _ => return Unavailable(Reason::EndpointUnresolved),
         })
     }
 
@@ -115,74 +109,6 @@ impl FragmentRecord {
                 evidence.equal_best_candidates > 1
                     || evidence.best_competitor_score == Some(evidence.best_score)
             })
-    }
-
-    /// A pair with only one placed mate still has one identifiable end.
-    /// This is a collision key for counting, never a full duplicate key.
-    pub(crate) fn partial_molecule_endpoint(&self) -> Option<MoleculeEndpoint> {
-        let placement = self
-            .representative
-            .as_ref()
-            .expect("mapped record has a placement");
-        let mate = self.r2.as_ref()?;
-        match placement.relation {
-            // Placement can use only R1 when R2 has no template bases,
-            // even if the saved R2 still contains adapter sequence.
-            FragmentRelation::SingleEnd => {}
-            // An adapter on the observed read can establish a fragment
-            // length without shared bases when the other read is empty.
-            FragmentRelation::Overlap { .. }
-                if self.physical.fragment_length.is_some()
-                    && (self.physical.same_physical_observations != 0
-                        || self.r1.sequence.is_empty()
-                        || mate.sequence.is_empty()) => {}
-            FragmentRelation::Separated if self.physical.fragment_length.is_none() => {}
-            _ => return None,
-        }
-        match ReadRole::ALL.map(|role| self.molecule_endpoint(role)) {
-            [Some(endpoint), None] | [None, Some(endpoint)] => Some(endpoint),
-            _ => None,
-        }
-    }
-
-    /// Lower bound from disjoint genomic correspondences in a separated,
-    /// single-source pair. The unresolved central sequence contributes no bound.
-    pub(crate) fn separated_length_lower_bound(
-        &self,
-        common: &AllBestInvariant,
-        confidence: &super::CorrespondenceConfidence<'_>,
-    ) -> Option<u64> {
-        if self.component_confidence.len() != 1 {
-            return None;
-        }
-        // Common correspondences are ordered by read and raw offset.
-        let mut runs = [0..0, 0..0];
-        for invariant in &common.raw_reference {
-            if invariant.reference_coordinate.is_none()
-                || confidence.acceptance(invariant).is_none()
-            {
-                continue;
-            }
-            let run = &mut runs[usize::from(invariant.raw.role == ReadRole::R2)];
-            let offset = invariant.raw.raw_offset;
-            if run.end != offset {
-                run.start = offset;
-            }
-            run.end = offset + 1;
-        }
-        let [left, right] = runs;
-        if left.is_empty() || right.is_empty() {
-            return None;
-        }
-        // A shared base has offsets summing to length - 1. If the shortest
-        // possible template puts these disjoint alignments in overlap, every
-        // length up to the first non-overlapping one is impossible.
-        let observed = left.end.max(right.end);
-        Some(if left.start + right.start < observed {
-            left.end + right.end
-        } else {
-            observed
-        })
     }
 
     /// The unclipped 5′ end of a mate in the representative alignment, or
@@ -220,39 +146,69 @@ impl FragmentRecord {
     }
 }
 
+/// What follows the shared end in an encoded key, in sort order.
+#[repr(u8)]
+enum KeyKind {
+    /// A pair, or a single-end fragment. The two never share a library.
+    Complete,
+    /// The other end of a pair, sorted elsewhere by its first end.
+    PairEnd,
+    OneMate,
+}
+
 impl MoleculeKey {
+    /// The bytes that identify the shared end at the start of an encoded key.
+    pub(crate) const END_BYTES: usize = 19;
+
+    /// Keys with the same first end sort together, pairs before a fragment
+    /// with only that mate placed.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + 2 * MoleculeEndpoint::BYTES);
-        bytes.push(self.endpoints.len() as u8);
-        for endpoint in &self.endpoints {
-            endpoint.encode(&mut bytes);
-        }
-        if self.endpoints.len() == 1 {
-            // The tag keeps an unknown length apart from every known one.
-            bytes.push(u8::from(self.single_end_length.is_some()));
-            bytes.extend_from_slice(&self.single_end_length.unwrap_or(0).to_be_bytes());
+        let mut bytes = Vec::with_capacity(1 + 2 * Self::END_BYTES);
+        match self {
+            Self::Pair([first, second]) => {
+                first.encode(KeyKind::Complete, &mut bytes);
+                second.encode_end(&mut bytes);
+            }
+            Self::OneMate(end) => end.encode(KeyKind::OneMate, &mut bytes),
+            Self::SingleEnd(end, length) => {
+                end.encode(KeyKind::Complete, &mut bytes);
+                // The tag keeps an unknown length apart from every known one.
+                bytes.push(u8::from(length.is_some()));
+                bytes.extend_from_slice(&length.unwrap_or(0).to_be_bytes());
+            }
         }
         bytes
+    }
+
+    /// Marks the second end of a pair, which its own key does not start with.
+    pub(crate) fn second_end_marker(&self) -> Option<Vec<u8>> {
+        let Self::Pair([_, second]) = self else {
+            return None;
+        };
+        let mut bytes = Vec::with_capacity(1 + Self::END_BYTES);
+        second.encode(KeyKind::PairEnd, &mut bytes);
+        Some(bytes)
+    }
+
+    pub(crate) fn is_one_mate(encoded: &[u8]) -> bool {
+        encoded[Self::END_BYTES] == KeyKind::OneMate as u8
     }
 }
 
 impl MoleculeEndpoint {
-    const BYTES: usize = 19;
-
-    /// Endpoint comparisons follow complete keys in the downstream sort.
-    pub(crate) fn collision_key(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + Self::BYTES);
-        bytes.push(u8::MAX);
-        self.encode(&mut bytes);
-        bytes
+    fn encode(self, kind: KeyKind, bytes: &mut Vec<u8>) {
+        self.encode_end(bytes);
+        bytes.push(kind as u8);
     }
 
-    fn encode(self, bytes: &mut Vec<u8>) {
+    fn encode_end(self, bytes: &mut Vec<u8>) {
+        let start = bytes.len();
         bytes.extend_from_slice(&[self.role as u8, chemistry_byte(self.chemistry)]);
         bytes.extend_from_slice(&self.contig_id.to_be_bytes());
         bytes.push(u8::from(self.orientation == GenomicOrientation::Reverse));
         // Flipping the sign bit makes the byte order the numeric order.
         bytes.extend_from_slice(&(self.unclipped_5p ^ i64::MIN).to_be_bytes());
+        debug_assert_eq!(bytes.len() - start, MoleculeKey::END_BYTES);
     }
 }
 
@@ -383,18 +339,7 @@ mod tests {
             (GenomicOrientation::Reverse, [11, 20]),
         ] {
             let record = record(ChemistryComparison::Dna, orientation, true);
-            let MoleculeKeyDerivability::Complete(key) =
-                record.molecule_key(MoleculeGroupingPolicy::Coordinate)
-            else {
-                panic!("fixed endpoints unavailable")
-            };
-            assert_eq!(
-                key.endpoints
-                    .iter()
-                    .map(|end| end.unclipped_5p)
-                    .collect::<Vec<_>>(),
-                expected
-            );
+            assert_eq!(ends(&record), expected);
         }
     }
 
@@ -403,6 +348,14 @@ mod tests {
             MoleculeKeyDerivability::Complete(key) => key,
             MoleculeKeyDerivability::Unavailable(reason) => panic!("no key: {reason:?}"),
         }
+    }
+
+    fn ends(record: &FragmentRecord) -> Vec<i64> {
+        let ends = match key(record) {
+            MoleculeKey::Pair(ends) => ends.to_vec(),
+            MoleculeKey::OneMate(end) | MoleculeKey::SingleEnd(end, _) => vec![end],
+        };
+        ends.iter().map(|end| end.unclipped_5p).collect()
     }
 
     /// Clips every base of `role` before `raw_offset`.
@@ -475,9 +428,8 @@ mod tests {
                 }),
                 Some(coordinate),
             )];
-            let key = key(&record);
-            assert_eq!(key.endpoints[0].unclipped_5p, expected);
-            keys.push(key.encode());
+            assert_eq!(ends(&record), [expected]);
+            keys.push(key(&record).encode());
         }
         assert!(keys.is_sorted());
         keys.dedup();
@@ -543,18 +495,7 @@ mod tests {
     #[test]
     fn copied_primer_retains_the_physical_mate_endpoint() {
         let record = copied_primer_record();
-        let MoleculeKeyDerivability::Complete(key) =
-            record.molecule_key(MoleculeGroupingPolicy::Coordinate)
-        else {
-            panic!("eligible physical endpoints unavailable")
-        };
-        assert_eq!(
-            key.endpoints
-                .iter()
-                .map(|end| end.unclipped_5p)
-                .collect::<Vec<_>>(),
-            vec![10, 12]
-        );
+        assert_eq!(ends(&record), [10, 12]);
     }
 
     #[test]
@@ -621,6 +562,32 @@ mod tests {
         assert_eq!(key(&original), key(&changed));
         let opposite = record(ChemistryComparison::G2A, GenomicOrientation::Forward, true);
         assert_ne!(key(&original), key(&opposite));
+    }
+
+    #[test]
+    fn one_placed_mate_sorts_after_every_pair_and_marker_at_its_end() {
+        let pair = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
+        for role in ReadRole::ALL {
+            let mut one = pair.clone();
+            let other = if role == ReadRole::R1 {
+                ReadRole::R2
+            } else {
+                ReadRole::R1
+            };
+            clip(&mut one, other, u64::MAX);
+            let one = key(&one).encode();
+            let marker = key(&pair).second_end_marker().unwrap();
+            let shared = match role {
+                ReadRole::R1 => key(&pair).encode(),
+                ReadRole::R2 => marker,
+            };
+            assert_eq!(
+                one[..MoleculeKey::END_BYTES],
+                shared[..MoleculeKey::END_BYTES]
+            );
+            assert!(shared < one);
+            assert!(MoleculeKey::is_one_mate(&one) && !MoleculeKey::is_one_mate(&shared));
+        }
     }
 
     #[test]
@@ -792,8 +759,12 @@ mod tests {
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
         );
         record.equal_best_distinct_identity = false;
-        // A mate without an aligned base has no end.
+        // R2 is present but not placed.
         record.r2 = Some(record.r1.clone());
+        assert!(matches!(key(&record), MoleculeKey::OneMate(_)));
+        for (atom, _) in &mut record.representative.as_mut().unwrap().segments[0].columns {
+            *atom = None;
+        }
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),
             MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EndpointUnresolved)

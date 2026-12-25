@@ -177,7 +177,7 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
                 .map(|(name, flag)| format!("{name}:{flag}"))
                 .collect();
             let expected = if paired {
-                "both-empty:77 both-empty:141 copy-r1:73 copy-r1:133 only-r1:73 only-r1:133 only-r2:101 only-r2:153 plain-r1:73 plain-r1:133"
+                "both-empty:77 both-empty:141 copy-r1:1097 copy-r1:1157 only-r1:73 only-r1:133 only-r2:101 only-r2:153 plain-r1:73 plain-r1:133"
             } else {
                 "both-empty:4 copy-r1:1024 only-r1:0 only-r2:4 plain-r1:0"
             };

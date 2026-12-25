@@ -1,12 +1,10 @@
-//! Transient complete-molecule CpG calls for condition-to-condition comparisons.
-//! Partial endpoint collisions can contribute to native totals without identifying a molecule.
+//! Transient CpG calls of single molecules for condition-to-condition comparisons.
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::molecule::ContextCallCounts;
 use crate::fragment_record::GenomicOrientation;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
@@ -57,7 +55,6 @@ impl SortRecordCodec<Row> for Codec {
 
 pub(crate) struct CallRecords<'a> {
     rows: ExternalSorter<'a, Row, Codec>,
-    complete: [u64; 3],
 }
 impl<'a> CallRecords<'a> {
     pub(super) fn new(
@@ -69,15 +66,9 @@ impl<'a> CallRecords<'a> {
         config.temp_root.set_file_name("calibration-call-sort");
         Ok(Self {
             rows: ExternalSorter::new(Codec, &config, memory, spill).map_err(|e| e.to_string())?,
-            complete: [0; 3],
         })
     }
     pub(super) fn push(&mut self, key: &[u8], item: Item) -> Result<(), String> {
-        if let Item::Calls(group) = &item {
-            for &(_, state) in &group.sites {
-                self.complete[usize::from(state)] += 1;
-            }
-        }
         self.rows
             .push(Row {
                 key: key.to_vec(),
@@ -85,26 +76,23 @@ impl<'a> CallRecords<'a> {
             })
             .map_err(|e| e.to_string())
     }
-    pub(super) fn finish(self, path: &Path, all: ContextCallCounts) -> Result<(), String> {
-        let native = [all.methylated, all.unmethylated, all.no_call];
+    pub(super) fn finish(self, path: &Path) -> Result<(), String> {
         let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
-        for (total, complete) in native.into_iter().zip(self.complete) {
-            writer
-                .write_all(&(total - complete).to_le_bytes())
-                .map_err(|e| e.to_string())?;
-        }
+        let mut scratch = Vec::new();
         self.rows
-            .finish(|row| write_row(&mut writer, &row))
+            .finish(|row| write_row(&mut writer, &row, &mut scratch))
             .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())
     }
 }
 
-fn write_row(writer: &mut impl Write, row: &Row) -> Result<(), String> {
-    let data = postcard::to_allocvec(row).map_err(|e| e.to_string())?;
+/// `scratch` keeps its allocation from row to row.
+fn write_row(writer: &mut impl Write, row: &Row, scratch: &mut Vec<u8>) -> Result<(), String> {
+    scratch.clear();
+    *scratch = postcard::to_extend(row, std::mem::take(scratch)).map_err(|e| e.to_string())?;
     writer
-        .write_all(&(data.len() as u64).to_le_bytes())
-        .and_then(|()| writer.write_all(&data))
+        .write_all(&(scratch.len() as u64).to_le_bytes())
+        .and_then(|()| writer.write_all(scratch))
         .map_err(|e| e.to_string())
 }
 
@@ -113,20 +101,13 @@ fn write_row(writer: &mut impl Write, row: &Row) -> Result<(), String> {
 pub(crate) struct Cursor {
     reader: BufReader<File>,
     buffer: Vec<u8>,
-    pub partial: [u64; 3],
     pub row: Option<Row>,
 }
 impl Cursor {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
-        let mut partial = [0; 3];
-        for n in &mut partial {
-            *n = read_u64(&mut reader).map_err(|e| e.to_string())?;
-        }
         let mut this = Self {
-            reader,
+            reader: BufReader::new(File::open(path).map_err(|e| e.to_string())?),
             buffer: Vec::new(),
-            partial,
             row: None,
         };
         this.advance()?;
@@ -167,7 +148,7 @@ fn read_u64(r: &mut impl Read) -> io::Result<u64> {
 mod tests {
     use super::*;
     #[test]
-    fn spill_orders_duplicate_members_and_preserves_native_partial_remainder() {
+    fn spill_orders_duplicate_members_before_the_representative() {
         let temp = tempfile::tempdir().unwrap();
         let memory = MemoryBudget::new(64 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
@@ -194,20 +175,9 @@ mod tests {
             journal.push(key, Item::Duplicate(n)).unwrap();
         }
         let path = temp.path().join("calls");
-        journal
-            .finish(
-                &path,
-                ContextCallCounts {
-                    methylated: 3,
-                    unmethylated: 2,
-                    no_call: 1,
-                    callable_sites: 0,
-                },
-            )
-            .unwrap();
+        journal.finish(&path).unwrap();
         assert!(spill.high_water_bytes() > 0);
         let mut cursor = Cursor::open(&path).unwrap();
-        assert_eq!(cursor.partial, [3, 1, 0]);
         for expected in 0..500 {
             assert!(matches!(cursor.take().unwrap().item,Item::Duplicate(n) if n==expected));
         }
