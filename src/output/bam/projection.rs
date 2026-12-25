@@ -332,6 +332,10 @@ fn sa_strings(
     records: &[DraftRecord],
     reference: &CanonicalReference,
 ) -> Result<Vec<Option<String>>, String> {
+    if records.len() < 2 {
+        return Ok(vec![None; records.len()]);
+    }
+    let primary = records.iter().position(|record| record.primary);
     let mut output = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
         if record.segment_index.is_none() {
@@ -339,8 +343,14 @@ fn sa_strings(
             continue;
         }
         let mut sa = String::new();
-        for (other_index, other) in records.iter().enumerate() {
-            if other_index == index || other.segment_index.is_none() {
+        // Supplementary SA tags point to their primary record first. A primary
+        // record skips itself here, leaving its supplementary entries in order.
+        let ordered = primary
+            .into_iter()
+            .chain((0..records.len()).filter(|&i| Some(i) != primary));
+        for i in ordered {
+            let other = &records[i];
+            if i == index || other.segment_index.is_none() {
                 continue;
             }
             let contig = reference
