@@ -433,35 +433,43 @@ pub(crate) fn finalize_fragment(
     ];
     let detailed = detail_placement(evidence, &first, reference, policy, scratch)?;
     let (mut all_best, memory) = common::collect(evidence, &detailed, scratch.memory.as_ref())?;
-    common::mask_ambiguous_junctions(
-        evidence,
-        &detailed,
-        reference,
-        policy,
-        &mut scratch.observations,
-        &mut all_best,
-    )
-    .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    common::mask_uncertain_extensions(
-        evidence,
-        &detailed,
-        reference,
-        policy,
-        &mut scratch.observations,
-        &mut all_best,
-    )
-    .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    terminal::mask_unanchored_tails(
-        evidence,
-        &detailed,
-        reference,
-        policy,
-        &mut scratch.observations,
-        &mut all_best,
-    )
-    .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
+    // The masks serve methylation evidence alone. BAM records and duplicate
+    // keys come from the representative alignment, so DNA mode skips them.
+    if first
+        .segments
+        .iter()
+        .any(|segment| matches!(segment.comparison, ComparisonPolicy::Meth(_)))
+    {
+        common::mask_ambiguous_junctions(
+            evidence,
+            &detailed,
+            reference,
+            policy,
+            &mut scratch.observations,
+            &mut all_best,
+        )
         .map_err(|error| MapperError::Invalid(error.to_string()))?;
+        common::mask_uncertain_extensions(
+            evidence,
+            &detailed,
+            reference,
+            policy,
+            &mut scratch.observations,
+            &mut all_best,
+        )
+        .map_err(|error| MapperError::Invalid(error.to_string()))?;
+        terminal::mask_unanchored_tails(
+            evidence,
+            &detailed,
+            reference,
+            policy,
+            &mut scratch.observations,
+            &mut all_best,
+        )
+        .map_err(|error| MapperError::Invalid(error.to_string()))?;
+        common::mask_state_dependent_cpgs(&detailed, reference, &state_dependent, &mut all_best)
+            .map_err(|error| MapperError::Invalid(error.to_string()))?;
+    }
 
     // The record shell keeps a raw prefix and annotates only the suffix,
     // so each present target is raw offset zero, even at a primer. In a

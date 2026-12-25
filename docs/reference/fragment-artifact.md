@@ -67,7 +67,7 @@ The header starts with a format number. `citlali export` reads only the current 
 
 ## Placement and confidence
 
-The summary `states` array is ordered `[Mapped, Unmapped]`. Every record stores whether its search was limited and has a separate `equal_best_distinct_identity` flag. A mapped record retains the physical relation, the deterministic representative alignment, and the correspondence and boundary facts shared by optimal alignments of the selected identity. Coordinates near an ambiguous junction or unsupported terminal extension can be missing from the common facts while still appearing in the BAM representative.
+The summary `states` array is ordered `[Mapped, Unmapped]`. Every record stores whether its search was limited and has a separate `equal_best_distinct_identity` flag. A mapped record retains the physical relation, the deterministic representative alignment, and the correspondence and boundary facts shared by optimal alignments of the selected identity. In methylation runs, coordinates near an ambiguous junction or unsupported terminal extension can be missing from the common facts while still appearing in the BAM representative.
 
 Each genomic source stores its contig, orientation, assigned reference span, chemistry, and raw R1/R2 intervals. Separated mate pieces can belong to the same genomic source. Evidence for an unassigned or query-only base retains its raw observation without a genomic coordinate.
 

@@ -953,52 +953,6 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
 }
 
 #[test]
-fn a_conversion_change_at_a_junction_does_not_create_a_false_cpg() {
-    use std::io::Read;
-
-    let dir = tempfile::tempdir().unwrap();
-    let fasta = dir.path().join("ref.fa");
-    let index = dir.path().join("index");
-    let left = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
-    let edge = "TCGGGTGAAAGTGGGAGTGGAGG";
-    let core = "AGGCGGTGGGTGTCTAGCATTAATACTATCAAAAGCACCAAAGAAAGTATACAATTCCCACCGGAAAAAGCAACTTGGCC";
-    fs::write(&fasta, format!(">left\n{left}\n>right\n{edge}{core}\n")).unwrap();
-    prepare(&fasta, &index);
-    let paths = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
-    let paths = paths.each_ref().map(|p| p.as_path());
-    let converted = core.replace('G', "A");
-    let switched = edge.replace("CG", "CA");
-    for (name, prefix, rest, expected) in [
-        ("retained", edge, converted.as_str(), vec![28, 86]),
-        ("converted", &switched, &converted, vec![28, 86]),
-        ("uniform", edge, core, vec![3, 28, 86]),
-    ] {
-        let molecule = format!("{}{prefix}{rest}", left.replace('G', "A"));
-        let seq = molecule.as_bytes();
-        write_pair(paths, [seq, &reverse_complement(seq)]);
-        let options = ["--direction", "pbat", "--trim", "6"];
-        let out = dir.path().join(name);
-        cli::assert_success(&run_read("meth", &index, paths, &out, &options));
-        let mut coverage = String::new();
-        flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
-            .read_to_string(&mut coverage)
-            .unwrap();
-        let positions = |contig: &str| {
-            coverage
-                .lines()
-                .filter_map(|line| {
-                    let mut fields = line.split('\t');
-                    (fields.next() == Some(contig))
-                        .then(|| fields.next().unwrap().parse::<usize>().unwrap())
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(positions("left"), [22, 32, 39, 47, 69], "{name}");
-        assert_eq!(positions("right"), expected, "{name}");
-    }
-}
-
-#[test]
 fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     use std::io::Read;
 

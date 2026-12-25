@@ -774,8 +774,9 @@ fn chemistry_is_selected_once_for_all_pieces_in_one_segment() {
         .all(|raw| raw.chemistry == Some(ChemistryComparison::C2T)));
 }
 
-#[test]
-fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
+/// Map AATT to AA and TT of AATCTT. The first T can be placed at reference 2
+/// or 4 at the same score.
+fn finalize_ambiguous_junction(comparison: ComparisonPolicy) -> FragmentRecord {
     let (_temp, reference, batch) = fixture(b"AATCTT", b"AATT", None);
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
@@ -792,7 +793,7 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
         &left_atoms,
         b"AA",
         0,
-        ComparisonPolicy::Dna,
+        comparison,
         GenomicOrientation::Forward,
     );
     let right_score = matched_piece_score(
@@ -800,7 +801,7 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
         &right_atoms,
         b"TT",
         0,
-        ComparisonPolicy::Dna,
+        comparison,
         GenomicOrientation::Forward,
     );
     let segment_cost = -(policy().segment_open_cost as i64);
@@ -811,7 +812,7 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
         relation: FragmentRelation::SingleEnd,
         segments: vec![
             SegmentPlacement {
-                comparison: ComparisonPolicy::Dna,
+                comparison,
                 pieces: vec![PiecePlacement {
                     span: Some(CanonicalSpan {
                         contig: reference.contigs()[0].internal_id,
@@ -824,7 +825,7 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
                 }],
             },
             SegmentPlacement {
-                comparison: ComparisonPolicy::Dna,
+                comparison,
                 pieces: vec![PiecePlacement {
                     span: Some(CanonicalSpan {
                         contig: reference.contigs()[0].internal_id,
@@ -838,28 +839,70 @@ fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
             },
         ],
     };
-    let result = complete_result(candidate);
-    let mut scratch = FinalizerScratch::new();
-    let (captured, _) =
-        finalize_fragment(evidence, result, &reference, policy(), &mut scratch).unwrap();
-    let record = captured.into_record();
-    // The first T can be placed at reference 2 or 4 at the same score.
-    // The representative displays 4 but common evidence must not claim it.
-    let right = &record.representative.as_ref().unwrap().segments[1];
-    assert_eq!(right.columns[0].1, Some(4));
-    let common = record.all_best.unwrap();
+    finalize_fragment(
+        evidence,
+        complete_result(candidate),
+        &reference,
+        policy(),
+        &mut FinalizerScratch::new(),
+    )
+    .unwrap()
+    .0
+    .into_record()
+}
+
+fn certain_coordinates(record: &FragmentRecord) -> Vec<Option<u64>> {
+    let common = record.all_best.as_ref().unwrap();
+    let raw_reference = common.raw_reference.iter();
+    raw_reference.map(|raw| raw.reference_coordinate).collect()
+}
+
+#[test]
+fn equal_junction_extension_retains_topology_but_not_its_ambiguous_atom() {
+    for conversion in [MethConversion::C2T, MethConversion::G2A] {
+        let record = finalize_ambiguous_junction(ComparisonPolicy::Meth(conversion));
+        // The representative displays 4 but common evidence must not claim it.
+        let representative = record.representative.as_ref().unwrap();
+        assert_eq!(representative.segments[1].columns[0].1, Some(4));
+        assert_eq!(
+            certain_coordinates(&record),
+            [Some(0), Some(1), None, Some(5)]
+        );
+        assert_eq!(
+            record.all_best.as_ref().unwrap().endpoint_boundaries,
+            [Some(0), None]
+        );
+        assert_eq!(
+            representative.transitions,
+            [SegmentTransitionKind::ObservedSplit]
+        );
+    }
+}
+
+#[test]
+fn dna_mode_skips_the_masks_without_changing_the_alignment_or_the_duplicate_key() {
+    let dna = finalize_ambiguous_junction(ComparisonPolicy::Dna);
     assert_eq!(
-        common
-            .raw_reference
-            .iter()
-            .map(|r| r.reference_coordinate)
-            .collect::<Vec<_>>(),
-        vec![Some(0), Some(1), None, Some(5)],
+        certain_coordinates(&dna),
+        [Some(0), Some(1), Some(4), Some(5)]
     );
-    assert_eq!(common.endpoint_boundaries, [Some(0), None]);
+
+    // BAM records are projected from the representative alignment.
+    let meth = finalize_ambiguous_junction(ComparisonPolicy::Meth(MethConversion::C2T));
+    let (shown, masked) = (dna.representative.as_ref(), meth.representative.as_ref());
+    assert_eq!(shown.unwrap().segments, masked.unwrap().segments);
+    assert_eq!(shown.unwrap().transitions, masked.unwrap().transitions);
+
+    // Withholding the base, as the masks did, gives the same key.
+    let key = dna.molecule_key(MoleculeGroupingPolicy::Coordinate);
+    assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
+    let mut withheld = dna.clone();
+    let raw = &mut withheld.all_best.as_mut().unwrap().raw_reference[2];
+    (raw.contig_id, raw.reference_coordinate) = (None, None);
+    (raw.orientation, raw.chemistry) = (None, None);
     assert_eq!(
-        record.representative.unwrap().transitions,
-        vec![SegmentTransitionKind::ObservedSplit]
+        withheld.molecule_key(MoleculeGroupingPolicy::Coordinate),
+        key
     );
 }
 
@@ -1135,7 +1178,7 @@ fn finalize_gapped(
             .collect();
         let source = &reference_sequence[..10];
         segments.push(SegmentPlacement {
-            comparison: ComparisonPolicy::Dna,
+            comparison,
             pieces: vec![PiecePlacement {
                 span: Some(CanonicalSpan {
                     contig: reference.contigs()[0].internal_id,
@@ -1143,14 +1186,7 @@ fn finalize_gapped(
                     end: 10,
                     orientation,
                 }),
-                score: matched_piece_score(
-                    evidence,
-                    &atoms,
-                    source,
-                    0,
-                    ComparisonPolicy::Dna,
-                    orientation,
-                ),
+                score: matched_piece_score(evidence, &atoms, source, 0, comparison, orientation),
                 assigned_atoms: atoms.into(),
             }],
         });
@@ -1324,8 +1360,9 @@ fn cigar(columns: &[(Option<usize>, Option<u64>)]) -> String {
 #[test]
 fn an_uncertain_extension_is_withheld_across_a_gap() {
     use GenomicOrientation::Forward;
-    let anchor = b"GATTACAGCT";
+    let anchor = b"GATTACATCG";
     let clip = b"CCCCC";
+    // The arm holds purines, which C-to-T conversion leaves at full weight.
     // The gap lies between unique bases or in a repeat. There it is displayed
     // at the left end of the repeat, which is the end next to the anchor or
     // the one next to the arm.
@@ -1342,7 +1379,7 @@ fn an_uncertain_extension_is_withheld_across_a_gap() {
         for (arm, across) in [(7, true), (9, false)] {
             for arm_on_the_right in [true, false] {
                 for orientation in STRANDS {
-                    let arm_bases = &b"GTGATCTGT"[..arm];
+                    let arm_bases = &b"GAGAAGGAG"[..arm];
                     let (left, right) = if arm_on_the_right {
                         (&anchor[..], arm_bases)
                     } else {
@@ -1368,7 +1405,7 @@ fn an_uncertain_extension_is_withheld_across_a_gap() {
                             &vec![b'I'; bases.len()],
                             &optimal,
                             orientation,
-                            ComparisonPolicy::Dna,
+                            ComparisonPolicy::Meth(MethConversion::C2T),
                             clip,
                         );
                         // The displayed alignment keeps the arm.
@@ -1400,8 +1437,8 @@ fn an_uncertain_extension_is_withheld_across_a_gap() {
 fn an_uncertain_pair_of_gaps_keeps_the_bases_that_it_does_not_move() {
     // A deletion and an insertion four bases apart, or four mismatches.
     for (gaps, segment, bases, quality) in [
-        ([(1, 'D'), (3, 'M'), (1, 'I')], b"CTGC", b"TGCA", b"III&"),
-        ([(1, 'I'), (3, 'M'), (1, 'D')], b"TGCA", b"CTGC", b"&III"),
+        ([(1, 'D'), (3, 'M'), (1, 'I')], b"ACGC", b"CGCA", b"III&"),
+        ([(1, 'I'), (3, 'M'), (1, 'D')], b"CGCA", b"ACGC", b"&III"),
     ] {
         let (left, right) = (b"GATTACAGAG", b"GTGATCTGTCATGGATCAGG");
         let reference = [&left[..], segment, right].concat();
@@ -1418,7 +1455,7 @@ fn an_uncertain_pair_of_gaps_keeps_the_bases_that_it_does_not_move() {
                 &qualities,
                 &optimal,
                 orientation,
-                ComparisonPolicy::Dna,
+                ComparisonPolicy::Meth(MethConversion::C2T),
                 clip,
             );
             assert!(certain[11..14].iter().all(Option::is_none), "{certain:?}");
@@ -1435,7 +1472,7 @@ fn left_alignment_does_not_weaken_an_extension() {
     // The inserted Q5 base could replace either neighbor for 2.25 nats. The
     // eight bases beyond it support the extension by 3.7 nats on the optimal
     // path, but the displayed path would leave only 2.85.
-    let (anchor, arm) = (b"GATTACAGCT", b"GTGATCTG");
+    let (anchor, arm) = (b"GATTACAGAT", b"GAGAGGAG");
     let reference = [&anchor[..], arm].concat();
     let bases = [&anchor[..], b"A", arm].concat();
     let mut quality = vec![b'I'; bases.len()];
@@ -1451,7 +1488,7 @@ fn left_alignment_does_not_weaken_an_extension() {
             &quality,
             &optimal,
             orientation,
-            ComparisonPolicy::Dna,
+            ComparisonPolicy::Meth(MethConversion::C2T),
             clip,
         );
         assert_eq!(cigar(&columns), "9M1I9M");
@@ -1499,25 +1536,26 @@ fn only_a_terminal_clip_counts_for_the_alignment_without_a_gap() {
     // Next to the deletion, nine matches and a clip of N. Without the gap,
     // three of the nine mismatch and N aligns, which saves the clip. The gap is
     // better by 3 * 5 - 7 = 8 nats, or by 1 nat with the clip.
-    let (anchor, arm) = (b"GATTACAGCT", b"AAACCCTTT");
-    let reference = [&anchor[..], b"G", arm].concat();
+    let (anchor, arm) = (b"GATTACAGTG", b"AAAGGGAAA");
+    let reference = [&anchor[..], b"T", arm].concat();
     let bases = [&anchor[..], arm].concat();
     let optimal = path(&[(10, 'M'), (1, 'D'), (9, 'M')]);
-    let finalize = |reference: &[u8], bases: &[u8], optimal: &[_], orientation, clip| {
-        let quality = vec![b'I'; bases.len()];
-        let comparison = ComparisonPolicy::Dna;
-        let (columns, certain) = finalize_gapped(
-            reference,
-            bases,
-            &quality,
-            optimal,
-            orientation,
-            comparison,
-            clip,
-        );
-        assert_eq!(displayed_atoms(&columns), optimal);
-        certain
-    };
+    let finalize =
+        |reference: &[u8], bases: &[u8], optimal: &[_], orientation, conversion, clip| {
+            let quality = vec![b'I'; bases.len()];
+            let comparison = ComparisonPolicy::Meth(conversion);
+            let (columns, certain) = finalize_gapped(
+                reference,
+                bases,
+                &quality,
+                optimal,
+                orientation,
+                comparison,
+                clip,
+            );
+            assert_eq!(displayed_atoms(&columns), optimal);
+            certain
+        };
     let withhold = |atoms: std::ops::Range<usize>| -> Vec<_> {
         (0..19)
             .map(|i| optimal[i].filter(|_| !atoms.contains(&i)))
@@ -1535,7 +1573,14 @@ fn only_a_terminal_clip_counts_for_the_alignment_without_a_gap() {
         (Forward, Clip::After(b"NN"), 17..19),
     ] {
         assert_eq!(
-            finalize(&reference, &bases, &optimal, orientation, clip),
+            finalize(
+                &reference,
+                &bases,
+                &optimal,
+                orientation,
+                MethConversion::C2T,
+                clip
+            ),
             withhold(uncertain),
             "{orientation:?} {clip:?}"
         );
@@ -1556,7 +1601,14 @@ fn only_a_terminal_clip_counts_for_the_alignment_without_a_gap() {
             .map(|i| optimal[i].filter(|_| i >= uncertain))
             .collect();
         assert_eq!(
-            finalize(&reference, &bases, &optimal, orientation, clip),
+            finalize(
+                &reference,
+                &bases,
+                &optimal,
+                orientation,
+                MethConversion::G2A,
+                clip
+            ),
             expected,
             "{orientation:?} {clip:?}"
         );

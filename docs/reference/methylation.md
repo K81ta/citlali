@@ -203,19 +203,28 @@ A read base counts only if its reference coordinate is certain. CITLALI withhold
 
 - **Next to an insertion in a repeat:** the base would get another coordinate if the insertion moved to another [plausible position](placement.md#position-of-an-insertion). In a CG repeat, this can apply to all CpGs of the repeat.
 - **Next to unassigned bases:** the end of the alignment could be left unassigned as well, because the evidence for aligning it is below 19 to 1. An insertion or deletion within that end counts against it with its gap cost. For example, seven high-quality matches between a one-base deletion and a soft clip are withheld. The same holds if the gap lies in a repeat next to these matches. Whether the end is certain is judged on the best alignment, not on the displayed position of an insertion.
+- **At a junction with an equal shift:** the first bases of one source can fit the reference next to the other source equally well. The junction could then lie on either side of them.
+- **Beyond a disrupted 3′ end:** see [below](#bases-beyond-a-disrupted-3-end).
 
-### Bases next to a junction
+The fragment file stores these decisions, so `export` uses the ones made during mapping. The checks in the last three points serve methylation counting alone, so DNA mode skips them. They do not affect the BAM or duplicate marking.
 
-In a chimeric WGBS fragment, bases inserted at the junction can match the neighboring reference by chance. They were not converted, so they look methylated. CITLALI checks each side of the junction for a run of unconverted **non-CpG** cytosines. The check:
+### Bases beyond a disrupted 3′ end
 
-- uses the strand-specific conversion and the joint evidence of both mates;
-- ignores primer and adapter bases;
-- needs odds of at least 19 to 1 between unconverted and converted at each cytosine;
-- stops at a gap, an uncertain position or a mismatch that conversion cannot explain.
+Late sequencing cycles can fail, so that the 3′ end of a read is mostly errors. A few bases of such an end can still fit the reference by chance. CITLALI looks for the last place where the read is well supported, and withholds the aligned bases after it when the evidence between that place and the 3′ end is poor.
 
-CITLALI withholds a base when the run extends farther from the junction than that base and the run is unusual: its probability is below 0.01 if the unconverted cytosines on that side were in random order. The tested cytosine is left out of this calculation. A CpG is tested with non-CpG evidence only, after discounting one unconverted cytosine.
+For each mate, starting from its 5′ end within an aligned part of a source:
 
-This can remove true calls where non-CpG methylation clusters near a junction. It cannot detect an insert that was converted. The BAM still shows the alignment. The fragment file stores the decision, so `export` uses the one made during mapping.
+1. The **anchor** is the end of the last run of at least 8 consecutive bases that fit the reference, counting converted cytosines as a fit. A mismatch, an insertion or a deletion ends a run.
+2. The costs of all mismatches, insertions and deletions after the anchor are added up. A mismatch costs less when its base quality is low. Bases left unassigned at the 3′ end add the cost of one gap.
+3. If this sum is at least the cost of starting another genomic source, the aligned bases after the anchor are withheld.
+
+A single mismatch or a short gap near the end is therefore not enough. The rule does not apply if the mate has no anchor in that part, or if the mate continues in another part after it. A base that the other mate also covers stays when it lies within the anchored part of that mate.
+
+This can remove correct calls together with wrong ones. The BAM still shows the alignment.
+
+### Inserted bases at a junction
+
+In a chimeric fragment, bases inserted at the junction can match the neighboring reference by chance. If they were not converted, their cytosines look methylated. **CITLALI does not detect such inserts, so an unconverted insert can appear methylated** in the counts of CpG and non-CpG sites. It affects only bases that are aligned to the reference; inserted bases that are left unassigned give no calls.
 
 ### From base qualities to a call
 

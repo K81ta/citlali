@@ -78,129 +78,8 @@ pub(super) fn collect(
     ))
 }
 
-/// Require 19:1 local likelihood support for a base or extension.
+/// Require 19:1 local likelihood support for an extension.
 pub(super) const MARGIN: i64 = 12_646_269_121;
-
-/// Under exchangeable non-CpG retention, this is the probability of at
-/// least the observed leading run given the arm's total retention. Round up
-/// in Q64. The 1% cutoff is a per-edge heuristic, not a mapping probability.
-fn unusual_run(total: usize, retained: usize, run: usize) -> bool {
-    let mut tail = 1_u128 << 64;
-    for i in 0..run {
-        tail = (tail * (retained - i) as u128).div_ceil((total - i) as u128);
-    }
-    tail * 100 < 1_u128 << 64
-}
-
-/// A templated junction insert may match the adjacent reference without
-/// undergoing conversion. Use other non-CpG observations on the same arm
-/// to decide whether the origin of an individual base is uncertain.
-fn mask_unconverted_edge(
-    evidence: FragmentEvidenceView<'_, '_>,
-    piece: &DetailedPiece,
-    left: bool,
-    reference: &CanonicalReference,
-    observations: &mut Vec<RawBaseObservation>,
-    common: &mut AllBestInvariant,
-) -> crate::reference::Result<()> {
-    let Some(ComparisonPolicy::Meth(conversion)) = piece.chemistry else {
-        return Ok(());
-    };
-    let span = piece.span.unwrap();
-    let columns = &piece.columns;
-    let reverse = left == (span.orientation == GenomicOrientation::Forward);
-    let edge = |i| &columns[if reverse { columns.len() - 1 - i } else { i }];
-    let contig = &reference.contigs()[span.contig as usize];
-    let base = |p| reference.base_at(contig.base_offset + p);
-    let (mut total, mut retained) = (0, 0);
-    let (mut leading, mut last, mut following) = (0, 0, 0);
-    let mut first_converted = None;
-    for i in 0..columns.len() {
-        let col = edge(i);
-        let (Some(atom), Some(pos)) = (col.atom, col.reference_coordinate) else {
-            break;
-        };
-        // Until the first gap, traceback and consensus have the same
-        // offset from this edge. Stop where alternative paths disagree.
-        let aligned = &piece.common_correspondence;
-        if aligned[if reverse { aligned.len() - 1 - i } else { i }]
-            .1
-            .is_none()
-        {
-            break;
-        }
-        let masked = atom
-            .observations()
-            .all(|raw| !evidence.mapping_eligible(raw.mate(), raw.raw_offset()));
-        if masked || col.event == BaseEvent::Unresolved {
-            continue;
-        }
-        if col.event == BaseEvent::OtherSubstitution {
-            break;
-        }
-        let (original, converted) = match conversion {
-            MethConversion::C2T
-                if base(pos)? == b'C'
-                    && pos + 1 < contig.base_length
-                    && matches!(base(pos + 1)?, b'A' | b'C' | b'T') =>
-            {
-                (1, 3)
-            }
-            MethConversion::G2A
-                if base(pos)? == b'G'
-                    && pos > 0
-                    && matches!(base(pos - 1)?, b'A' | b'G' | b'T') =>
-            {
-                (2, 0)
-            }
-            _ => continue,
-        };
-        let scores = atom_likelihoods(evidence, atom, span.orientation, observations);
-        if (scores[original] - scores[converted]).abs() < MARGIN {
-            continue;
-        }
-        total += 1;
-        if col.event == BaseEvent::Exact {
-            retained += 1;
-            match total - retained {
-                0 => {
-                    leading += 1;
-                    last = i;
-                }
-                1 => following += 1,
-                _ => {}
-            }
-        } else {
-            first_converted.get_or_insert(atom);
-        }
-    }
-    // Withhold only bases with a retained witness farther inside the arm.
-    // Omitting any one retained observation yields the same tail bound.
-    // CpGs never enter that calculation.
-    if leading > 0 && unusual_run(total - 1, retained - 1, leading - 1) {
-        for i in 0..last {
-            #[cfg(feature = "diagnostics")]
-            crate::diagnostics::masked(
-                crate::diagnostics::Mask::UnconvertedEdge,
-                common,
-                edge(i).atom.unwrap(),
-            );
-            invalidate_atom(common, edge(i).atom.unwrap());
-        }
-    }
-    // Only the first conversion can lie inside such a run when its own
-    // observation is left out. It joins the two flanking retained runs.
-    if following > 0 && unusual_run(total - 1, retained, leading + following) {
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::masked(
-            crate::diagnostics::Mask::UnconvertedEdge,
-            common,
-            first_converted.unwrap(),
-        );
-        invalidate_atom(common, first_converted.unwrap());
-    }
-    Ok(())
-}
 
 pub(super) fn mask_ambiguous_junctions(
     evidence: FragmentEvidenceView<'_, '_>,
@@ -218,12 +97,8 @@ pub(super) fn mask_ambiguous_junctions(
         if *transition != SegmentTransitionKind::ObservedSplit {
             continue;
         }
-        let left = pair[0].iter().rfind(|p| p.span.is_some()).unwrap();
-        let right = pair[1].iter().find(|p| p.span.is_some()).unwrap();
-        mask_unconverted_edge(evidence, left, true, reference, observations, common)?;
-        mask_unconverted_edge(evidence, right, false, reference, observations, common)?;
         // Touching sources may also support a shift of the junction at
-        // exactly the same score, even without any intervening insert.
+        // exactly the same score.
         let (Some(left), Some(right)) = (pair[0].last(), pair[1].first()) else {
             continue;
         };
