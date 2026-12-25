@@ -263,7 +263,10 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|s| s["unmarked_anchor_support"] == true)
+                .any(|s| {
+                    s["unmarked_anchor_support"] == true
+                        && s["marked_anchor_reasons"] == serde_json::json!([])
+                })
     }));
     assert!(some(&|f| {
         f["mapping"]["separated_fallback"] == false
