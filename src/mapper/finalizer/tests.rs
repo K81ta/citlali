@@ -211,6 +211,53 @@ fn matched_piece_score(
 }
 
 #[test]
+fn gapped_piece_finds_both_outer_edges_and_tracks_ambiguous_interior_endpoints() {
+    for (read, orientation, edge) in [
+        (b"ACG", GenomicOrientation::Forward, 0),
+        (b"CGT", GenomicOrientation::Reverse, 4),
+    ] {
+        let (_temp, reference, batch) = fixture(b"ACCG", read, None);
+        let interpreted = interpretation(&batch);
+        let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpreted);
+        let atoms: Box<_> = (0..3)
+            .map(|offset| EvidenceAtom::single(RawObservationId::new(ReadRole::R1, offset)))
+            .collect();
+        let comparison = ComparisonPolicy::Dna;
+        let piece = PiecePlacement {
+            span: Some(CanonicalSpan {
+                contig: reference.contigs()[0].internal_id,
+                start: 0,
+                end: 4,
+                orientation,
+            }),
+            score: matched_piece_score(evidence, &atoms, b"ACG", 1, comparison, orientation),
+            assigned_atoms: atoms,
+        };
+        for (raw_offset, expected) in [(0, Some(edge)), (1, None)] {
+            let target = RawObservationKey {
+                role: ReadRole::R1,
+                raw_offset,
+            };
+            let result = detail_piece(
+                evidence,
+                &piece,
+                &reference,
+                comparison,
+                policy(),
+                &mut FinalizerScratch::new(),
+                [Some(target), None],
+            )
+            .unwrap();
+            assert_eq!(result.endpoint_boundaries, [expected, None]);
+            assert!(result
+                .columns
+                .iter()
+                .any(|c| c.event == BaseEvent::Deletion));
+        }
+    }
+}
+
+#[test]
 fn internal_deletion_tie_keeps_one_placement_and_marks_only_variable_atom_unresolved() {
     let (_temp, reference, batch) = fixture(b"ACCG", b"ACG", None);
     let interpretation = interpretation(&batch);

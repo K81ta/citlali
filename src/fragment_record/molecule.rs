@@ -828,6 +828,56 @@ mod tests {
     }
 
     #[test]
+    fn cached_confidence_keeps_source_membership_and_the_shared_range_exception() {
+        use super::super::CorrespondenceAcceptance::{Mapq, SharedRange, TiedSingleSource};
+
+        let mut record = record(ChemistryComparison::C2T, GenomicOrientation::Forward, true);
+        let segments = &mut record.representative.as_mut().unwrap().segments;
+        let columns = segments[0].columns.split_off(2);
+        segments[0].reference_range = 10..12;
+        segments.push(RepresentativeSegment {
+            reference_range: 20..22,
+            columns,
+            ..segments[0].clone()
+        });
+        let mut right = record.component_confidence[0].clone();
+        right.assignment.pieces.remove(0);
+        right.evidence.placement.aligned_atoms = 40;
+        right.evidence.placement.seed_supported_atoms = 40;
+        let left = &mut record.component_confidence[0];
+        left.assignment.pieces.truncate(1);
+        left.assignment.pieces[0].shared_reference_range = Some(10..11);
+        left.evidence.placement = MapqEvidence {
+            aligned_atoms: 40,
+            seed_supported_atoms: 40,
+            ..MapqEvidence::new(1_i64 << 32, Some(0))
+        };
+        record.component_confidence.push(right);
+
+        for (tied, expected) in [
+            (false, [Some(SharedRange), None, Some(Mapq), Some(Mapq)]),
+            (
+                true,
+                [None, None, Some(TiedSingleSource), Some(TiedSingleSource)],
+            ),
+        ] {
+            record.equal_best_distinct_identity = tied;
+            let confidence = record.correspondence_confidence();
+            let raw = &record.all_best.as_ref().unwrap().raw_reference;
+            assert_eq!(
+                std::array::from_fn(|i| confidence.acceptance(&raw[i])),
+                expected,
+            );
+            // The coordinate alone does not link the observation to a source.
+            let wrong_mate = RawReferenceInvariant {
+                raw: raw[0].raw,
+                ..raw[2].clone()
+            };
+            assert_eq!(confidence.acceptance(&wrong_mate), None);
+        }
+    }
+
+    #[test]
     fn grouping_permission_and_ambiguity_semantics() {
         let mut record = record(ChemistryComparison::Dna, GenomicOrientation::Forward, false);
         assert_eq!(
