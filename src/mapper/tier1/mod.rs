@@ -387,6 +387,14 @@ impl Ranking {
         let best = self.best?;
         let score = best.score();
         let lead = self.second.map_or(i32::MAX, |second| score - second);
+        // Close methylation rivals can change rank with the conversion state.
+        let threshold = match best.comparison {
+            ComparisonPolicy::Meth(_) => 30,
+            ComparisonPolicy::Dna => 14,
+        };
+        if (1..threshold).contains(&lead) {
+            return None;
+        }
         if i64::from(score) * HALF_NAT <= floor {
             return None;
         }

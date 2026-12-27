@@ -259,16 +259,60 @@ fn overlap_uses_higher_quality_then_first_mate() {
     }
 }
 
-#[test]
-fn every_allowed_route_competes_even_at_identical_coordinates() {
-    let bases = random(512);
-    let fixture = Fixture::new(&bases);
+fn route_fixture() -> (Fixture, crate::input::InputBatch) {
+    // Avoid incidental seed matches so only the allowed chemistries compete.
+    let bases = &random(407)[7..];
+    let fixture = Fixture::new(bases);
     let mate = rc(&bases[300..400]);
     let batch = InputReader::new(vec![fixture.input(&[(&bases[50..150], &mate)])], 4096)
         .unwrap()
         .next_batch()
         .unwrap()
         .unwrap();
+    (fixture, batch)
+}
+
+#[test]
+fn close_rivals_defer_by_policy_but_ties_settle_at_zero_mapq() {
+    let (fixture, batch) = route_fixture();
+    let raw = batch.fragment(0).unwrap();
+    let context = fixture.context(AnalysisMode::Meth);
+    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    let query = Query::new(evidence).unwrap();
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let hit = Scratch::default()
+        .probe(evidence, context, config(context), &memory, 0)
+        .unwrap()
+        .unwrap();
+    for (comparison, threshold) in [(hit.best.comparison, 30), (ComparisonPolicy::Dna, 14)] {
+        let mut best = hit.best;
+        best.comparison = comparison;
+        let mut ranking = Ranking::default();
+        ranking.observe(best);
+        assert!(ranking.winner(2, 0, &query).is_some());
+        for lead in (1..=42).rev() {
+            let mut rival = best;
+            rival.arms[0].start += 1;
+            rival.arms[0].score -= lead;
+            ranking.observe(rival);
+            assert_eq!(
+                ranking.winner(2, 0, &query).is_some(),
+                lead >= threshold,
+                "lead {lead}"
+            );
+        }
+        let mut tied = best;
+        tied.arms[0].start += 1;
+        ranking.observe(tied);
+        let winner = ranking.winner(2, 0, &query).unwrap();
+        assert_eq!(winner.capture(evidence).as_record().mapq, 0);
+    }
+}
+
+#[test]
+fn every_allowed_route_competes_even_at_identical_coordinates() {
+    let (fixture, batch) = route_fixture();
     let raw = batch.fragment(0).unwrap();
     let memory = MemoryBudget::new(64 << 20).unwrap();
     let mut scratch = Scratch::default();
@@ -283,16 +327,30 @@ fn every_allowed_route_competes_even_at_identical_coordinates() {
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let hit = scratch
             .probe(evidence, context, config(context), &memory, 0)
+            .unwrap()
             .unwrap();
-        if mode == AnalysisMode::Meth {
-            assert_eq!(hit.unwrap().margin, 0);
+        let tied = mode == AnalysisMode::Meth;
+        if tied {
+            assert_eq!(hit.margin, 0);
         } else {
-            let hit = hit.unwrap();
             assert_eq!(hit.best.orientation, GenomicOrientation::Forward);
             assert_eq!(hit.best.arms[0].start, 50);
             assert_eq!(hit.best.arms[1].start, 300);
             assert_eq!(hit.margin, 20);
         }
+        let captured = hit.capture(evidence);
+        let record = captured.as_record();
+        let source = &record.sources[0];
+        let scores = captured.evidence().fragment.unwrap();
+        assert_eq!(
+            scores.best_competitor_score == Some(scores.best_score),
+            tied
+        );
+        assert!(record.search_limited);
+        assert_eq!(record.equal_best_distinct_identity, tied);
+        assert_eq!(source.tied, tied);
+        assert_eq!(record.mapq, if tied { 0 } else { 33 });
+        assert_eq!(source.mapq, record.mapq);
     }
 }
 

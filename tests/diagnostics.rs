@@ -106,6 +106,10 @@ fn prepare(root: &Path) {
             }
         }
         let other = sequence::reverse_complement(&fragment);
+        // A retained ambiguity sends this direct overlap to the general search.
+        if i == 5 {
+            fragment[10] = b'N';
+        }
         for _ in 0..1 + usize::from(i % 4 == 0) {
             for (reads, template, adapter) in [
                 (&mut r1, &fragment, "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"),
@@ -285,8 +289,6 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert!(some(
         &|f| f["report"]["physical_resolution"] == "direct_overlap"
     ));
-    // A tied overlap is compared with the separated mates, a clear one is not.
-    assert!(some(&|f| f["mapping"]["separated_fallback"] == true));
     // When the questioned overlap wins, its unmarked anchors still support
     // the selected source. They do not overrule a tied placement.
     assert!(some(&|f| {
@@ -303,9 +305,13 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
                         && s["marked_anchor_reasons"] == serde_json::json!([])
                 })
     }));
+    // A perfect tie can finish on the ungapped path without discovery.
     assert!(some(&|f| {
         f["mapping"]["separated_fallback"] == false
+            && f["mapping"]["placement"].is_null()
             && f["report"]["physical_resolution"] == "direct_overlap"
+            && f["report"]["equal_best_distinct_identity"] == true
+            && f["report"]["segments"][0]["mapq"] == 0
     }));
 }
 
@@ -449,9 +455,10 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
         reference.push(b'\n');
     }
     fs::write(root.join("ref.fa"), reference).unwrap();
+    // Short mates exercise discovery even when the copies tie perfectly.
     for (mate, seq) in [
-        fragment[..55].to_vec(),
-        sequence::reverse_complement(&fragment[185..]),
+        fragment[..49].to_vec(),
+        sequence::reverse_complement(&fragment[191..]),
     ]
     .iter()
     .enumerate()
