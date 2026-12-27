@@ -54,8 +54,12 @@ fn decoded(reference: &[u8], position: u64) -> Result<u8> {
 pub(super) trait Scan {
     /// Consecutive matches from an offset, and their bits.
     fn matches(&mut self, at: usize, count: usize, bits: i32);
-    /// One mismatch. Whether the scan ends here.
-    fn mismatch(&mut self, at: usize) -> bool;
+    /// Consecutive mismatches. Return true to end the scan.
+    fn mismatches(&mut self, at: usize, count: usize) -> bool;
+
+    fn mismatch(&mut self, at: usize) -> bool {
+        self.mismatches(at, 1)
+    }
 }
 
 /// A query with the reference bases that match each of its bases.
@@ -218,10 +222,12 @@ impl<'a> PackedQuery<'a> {
                 if next == count {
                     break;
                 }
-                if scan.mismatch(done + next) {
+                // The next nonzero nibble ends a run of mismatches. Consecutive
+                // penalties can be charged together until a match can score again.
+                at = count.min((matches & !first(next)).leading_zeros() as usize / 4);
+                if scan.mismatches(done + next, at - next) {
                     return Ok(());
                 }
-                at = next + 1;
                 mismatches &= !first(at);
             }
         }
@@ -262,10 +268,12 @@ mod tests {
             self.bits += bits;
         }
 
-        fn mismatch(&mut self, at: usize) -> bool {
-            self.steps.push((at, false));
-            self.mismatches += 1;
-            self.mismatches == self.limit
+        fn mismatches(&mut self, at: usize, count: usize) -> bool {
+            (at..at + count).any(|i| {
+                self.steps.push((i, false));
+                self.mismatches += 1;
+                self.mismatches == self.limit
+            })
         }
     }
 

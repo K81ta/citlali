@@ -79,15 +79,16 @@ impl Scan for Local {
     }
 
     #[inline]
-    fn mismatch(&mut self, at: usize) -> bool {
-        self.bits -= MISMATCH;
+    fn mismatches(&mut self, at: usize, count: usize) -> bool {
+        let end = at + count;
+        self.bits -= MISMATCH * count as i32;
         if self.bits <= 0 {
             self.bits = 0;
-            self.run = (at as u32 + 1, at as u32 + 1);
+            self.run = (end as u32, end as u32);
             self.longest = self.run;
         }
         // Even a perfect suffix can add at most two bits per base.
-        self.best.bits < self.floor && self.bits + 2 * ((self.length - at - 1) as i32) < self.floor
+        self.best.bits < self.floor && self.bits + 2 * ((self.length - end) as i32) < self.floor
     }
 }
 

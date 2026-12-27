@@ -98,8 +98,8 @@ impl Scan for Growth {
     }
 
     #[inline]
-    fn mismatch(&mut self, _: usize) -> bool {
-        self.gain -= MISMATCH;
+    fn mismatches(&mut self, _: usize, count: usize) -> bool {
+        self.gain -= MISMATCH * count as i32;
         self.best - self.gain >= ASSESSED_DROP
     }
 }
