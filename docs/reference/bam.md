@@ -73,6 +73,8 @@ The estimate starts from the score margin over the best placement that moves the
 | Another placement may compete but was not resolved | As above, and at most 19 |
 | The fragment ties after a limited search, and the source does not cover the whole template part of a read | As above, and at most 19 |
 
+The [ungapped fast path](placement.md#searching-for-candidates) sets `search_limited = true` for concordant placements. With two complete windows, the score margin is capped at 10 nats. After the limited-search reduction, the maximum MAPQ is 33, even for a sole hit. A filter requiring MAPQ above 33 therefore excludes all such two-window placements.
+
 The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It applies to a known margin only. It is a general rule and was not fitted to a data set. It also applies at MAPQ 20, the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement). A single substitution at a high-quality base gives a margin of about 21.7. It can therefore reach MAPQ 20 only after a complete search. After a limited search, the margin must be at least 30.
 
 The last row covers a short piece of a tied fragment. It can look unique only because its other copies were not examined.
