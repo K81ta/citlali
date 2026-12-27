@@ -57,6 +57,9 @@ fn packed_segments_match_scalar_exhaustive_clipping() {
                 for i in (0..len).step_by(7).chain(0..4).chain(len - 5..len) {
                     read[i] = oriented_base(read[i], true);
                 }
+                // Exercise each conversion and its disallowed reverse outside the clips.
+                reference[offset + 30..offset + 34].copy_from_slice(b"CTGA");
+                read[30..34].copy_from_slice(b"TCAG");
                 stream.prepare(&read, false, space);
                 let arm = stream.score(&pack(&reference), offset as u64).unwrap();
                 let mut best = (i32::MIN, 0, [0; 2]);

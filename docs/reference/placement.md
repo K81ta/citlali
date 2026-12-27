@@ -10,7 +10,7 @@ CITLALI compares R1 with the reverse complement of R2 at each possible fragment 
 
 A clear overlap identifies the fragment end even if the adapter is unknown. If a configured adapter matches at that exact boundary in either mate, it provides independent support for the length. If neither mate has a six-base tail beyond the proposed end, and mismatches cost at least 120 points relative to a perfect match at the informative positions, CITLALI leaves an adapter-unsupported length open for placement against the reference. If there is no clear overlap, CITLALI looks for the earliest adapter match in each read. If both mates supply one, they must indicate the same length; the overlapping bases at that length must score at least zero. Both adapter checks require at least six bases and allow up to 10% mismatches. A read made entirely of adapter contributes no template bases; its mate can still map.
 
-CITLALI checks an overlap accepted without adapter evidence after placement. It searches the mates again as separated reads if any of the following holds.
+In the general search, CITLALI checks an overlap accepted without adapter evidence after placement. It searches the mates again as separated reads if any of the following holds.
 
 - The overlap placement is missing, split or gapped.
 - At an unaligned end, the mate has bases the other mate did not read and fewer than 12 of those bases are aligned.
@@ -31,11 +31,15 @@ The middle of a separated pair stays unsequenced. On one genomic source, the ref
 
 ## Searching for candidates
 
+For paired reads, CITLALI first tries to place the fragment without gaps. It probes disjoint windows on each mate or on their combined sequence when they overlap. It checks compatible placements against the original reference and accepts a clear winner with enough complete windows. In methylation mode, a read T can match a reference C on the C2T route, and a read A can match a reference G on the G2A route. The reverse substitutions count as mismatches. When this search clips an end in methylation mode, it excludes three more bases at that end to limit chance matches.
+
+If this search cannot settle the pair, CITLALI uses the general search described below. Single reads start with the general search.
+
 CITLALI looks up words starting at positions 0, 2, 4, and so on in each oriented search sequence. With word length `k` and odd reference stride `s`, every exact stretch of `w = k + 2s − 1` definite bases contains an indexed word at a queried start. On a human-sized reference this takes 21 bases for DNA and 28 for converted sequence. If the sequence is shorter than `2w`, every start is queried: `k + s − 1` bases then suffice (16 for DNA, 21 for converted sequence). This guarantees an indexed word, not a surviving candidate.
 
 Among the examined occurrences of a word, CITLALI keeps those with the highest sum of the best prefix scores on the two flanks (+1 per match, −2 per mismatch, at most eight bases per side). The sum must reach `min(3, q × s − 1)`, where `q` is the query step (1 or 2) and `s` is the reference stride. It joins compatible hits. The same scores apply when ranking seeds and joining them into chains, counting only newly covered positions. Hits tied in the converted sequence are treated as equal at this stage. The base-by-base chain comparison and alignment still penalize a read C against reference T (G against A in G2A). When ranking complete chains or searching a nearby mate, an ambiguous read base adds no score or mismatch penalty on either strand. Alignment still scores the original IUPAC observation.
 
-- CITLALI skips words with more than 256 index entries when two disjoint stretches of the required length for the current sampling step have every sampled word within the occurrence limit. A place that matches such a stretch has an examined posting. The search then counts as limited, because a more distant copy can be missed.
+- CITLALI skips words with more than 256 index entries when two disjoint stretches of the required length for the current sampling step have every sampled word within the occurrence limit. A place that matches such a stretch has an examined posting. Otherwise, if a word still has more than 256 entries after flank narrowing, CITLALI samples 64 evenly spaced entries. The search then counts as limited, because a more distant copy can be missed.
 - A single-end read or a pair searched as one sequence can have many equally good hits for one word. Above eight hits (two when the flank score is below three), CITLALI spaces these probes at least `s + 1` bases apart and keeps up to `8 × (s + 1)` hits per probe, or `2 × (s + 1)` for a weak flank. On a human-sized reference the higher limits are 48 DNA and 64 converted hits. Dropping hits tied with the best marks the retained hits. Skipping a word to maintain the spacing does not mark another hit or set the search-limit flag.
 - Hits share a pool across the oriented search sequences. When the pool is compacted, overlapping hits on the same diagonal are merged and the best 16 hits per base of search sequence are retained in total.
 - When the two ends are searched separately, they share one pool of candidates. A pair of hits can identify a copy even when each end alone is repetitive, so CITLALI keeps both ends of such a pair first.
@@ -43,7 +47,7 @@ Among the examined occurrences of a word, CITLALI keeps those with the highest s
 - The first selection pass looks for chains that cover at least eight previously uncovered query bases. A chain whose score, including its mate’s contribution, is below 26 can enter the competitor pass only if it covers at least eight bases covered by exactly one retained chain. These are chain scores, not counts of exact matches.
 - The coverage test in the competitor pass applies only to chains scoring below 26. Of the eligible competitors, the first four do not need to pass a score margin. Further ones must come within 20 bits of the best kept chain on the same bases. A match counts two bits, or one if conversion merges the base, and a mismatch costs five. If only one mate has a hit at a place, the other mate counts as a perfect match.
 
-When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). The nearby search compares positions that share an exact 8-base word in DNA, or a 10-base word in the converted alphabet for methylation data. It does this at up to four places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
+When the mates are searched separately, one mate can have hits at a place where the other has none. CITLALI then looks for the other mate nearby, within the distance that `--max-mate-gap` allows (at most 4,096 bp of gap). The nearby search compares positions that share an exact 8-base word in DNA, or a 10-base word in the converted alphabet for methylation data. It does this at up to two places per mate and keeps up to two distinct placements at each. The result is marked as uncertain if
 
 - more placements compete at that place;
 - a competing place was not searched; or
@@ -78,12 +82,12 @@ At a junction, inserted bases can come from another genomic place. CITLALI compa
 
 ## Limits of the search
 
-The search is heuristic, so a better place can be missed. It limits
+The general search is heuristic, so a better place can be missed. CITLALI limits
 
-- the index entries examined for repetitive words: 256 for each word;
-- the chains compared: 512 per search;
-- the number of hits retained per search to 24 primary anchors plus up to 16 anchors from nearby mate searches
-- the competing placements kept: the best 32 placements, including the selected one. If all of them keep a source of the selected placement [at the same locus](bam.md#estimated-mapq), the best further one found that moves this source is kept as well. So is the best further one that changes any of its bases, if none of the 32 does.
+- the number of index entries examined per word to 256, with the sampling rule above
+- the number of chains compared per search to 512
+- the number of hits retained per search to 24 primary anchors plus up to eight anchors from nearby mate searches
+- the competing placements kept to the best 16 placements, including the selected one. If all of them keep a source of the selected placement [at the same locus](bam.md#estimated-mapq), the best further one found that moves this source is kept as well. So is the best further one that changes any of its bases, if none of the 16 does.
 
 The search counts as limited if index entries were left unexamined, if competitors beyond the leading 512 chains were not examined, or if hits were dropped at the limit of 24. Competitors that are too far behind to be kept do not count. For a very frequent word, CITLALI first narrows the list by an exact prefix of the bases that follow the word, before scoring both flanks. Entries discarded by this filter do not count as unexamined. A full list of competing placements does not make the search limited. If close ones may have been left out, a [shared interval](methylation.md#confidence-of-the-placement) is recorded only for sources that no close competitor changes, whether it was kept or left out. A source has no interval if this is not known, for example because a relation between the mates was not searched and its best possible score is close. The kept competitors of each source set its MAPQ, but they are not an exhaustive list.
 
