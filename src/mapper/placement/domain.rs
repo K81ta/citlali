@@ -347,9 +347,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);

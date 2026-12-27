@@ -417,8 +417,7 @@ mod tests {
             let trimmed = FragmentInterpreter::new([MateAdapter::None; 2])
                 .with_primer_lengths([1, 2])
                 .with_trim_lengths_3p([2, 1], end)
-                .interpret(raw)
-                .unwrap();
+                .interpret(raw);
             let profiles = Profiles::new(FragmentEvidenceView::new(raw, &trimmed));
             let bounds = profiles.overlap_support(1..profiles.len());
             for (length, bound) in bounds.iter().enumerate().skip(1) {
@@ -449,8 +448,7 @@ mod tests {
         }
         let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_trim_lengths_3p([2, 0], crate::fragment::End3p::Read)
-            .interpret(raw)
-            .unwrap();
+            .interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);
         let profiles = Profiles::new(evidence);
@@ -517,8 +515,7 @@ mod tests {
             let raw = batch.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
                 .with_primer_lengths([1, 0])
-                .interpret(raw)
-                .unwrap();
+                .interpret(raw);
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             if evidence.read(ReadRole::R2).is_some() {
                 check(evidence, RelationKey::Separated);
@@ -608,9 +605,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         let limit = profiles.maximum;
         assert!(can_exceed_floor(profiles.evidence, limit - 1));
@@ -685,9 +680,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);
         // This is an oracle-only full F sweep: 150 different physical relations
@@ -777,9 +770,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
         assert_eq!(profiles.basic_key(), RelationKey::Separated);
         let policy = crate::mapper::policy::ProductionMappingPolicy::for_reference(

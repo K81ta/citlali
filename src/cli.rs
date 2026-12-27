@@ -237,14 +237,14 @@ pub struct MappingArgs {
     #[arg(
         long = "adapter1",
         value_name = "SEQUENCE",
-        help = "R1 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
+        help = "R1 adapter sequence (at least 6 A/C/G/T bases), or none to skip adapter matching (default: known Illumina adapters)"
     )]
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
         requires = "paired_input",
         value_name = "SEQUENCE",
-        help = "R2 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
+        help = "R2 adapter sequence (at least 6 A/C/G/T bases), or none to skip adapter matching (default: known Illumina adapters)"
     )]
     pub adapter_r2: Option<String>,
     #[arg(

@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::fragment::adapters::MateAdapter;
-use crate::fragment::FragmentInterpreter;
+use crate::fragment::{FragmentInterpreter, ADAPTER_MIN_ALIGNED_BASES};
 use crate::fragment_record::AnalysisMode;
 use crate::fragment_record::{
     AdapterCandidateSummary, EvidenceRole, FragmentEndIntervals, LibraryMetadata,
@@ -182,13 +182,13 @@ pub(super) fn normalize_adapter(
     if value.eq_ignore_ascii_case("none") {
         return Ok(RequestedAdapter::None);
     }
-    if value.is_empty()
+    if value.len() < ADAPTER_MIN_ALIGNED_BASES
         || !value
             .bytes()
             .all(|b| crate::fragment::adapters::is_adapter_base(b.to_ascii_uppercase()))
     {
         return Err(format!(
-            "{option}: expected a nonempty A/C/G/T sequence or none"
+            "{option}: expected an A/C/G/T sequence of at least {ADAPTER_MIN_ALIGNED_BASES} bases or none"
         ));
     }
     Ok(RequestedAdapter::Sequence(

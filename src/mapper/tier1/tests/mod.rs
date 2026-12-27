@@ -250,8 +250,7 @@ fn overlap_uses_higher_quality_then_first_mate() {
         let interpretation = fixture
             .context(AnalysisMode::Dna)
             .interpreter
-            .interpret(raw)
-            .unwrap();
+            .interpret(raw);
         let query = Query::new(FragmentEvidenceView::new(raw, &interpretation)).unwrap();
         assert_eq!(query.union, Some(0..100));
         assert_eq!(query.bases[40], expected);
@@ -276,7 +275,7 @@ fn close_rivals_defer_by_policy_but_ties_settle_at_zero_mapq() {
     let (fixture, batch) = route_fixture();
     let raw = batch.fragment(0).unwrap();
     let context = fixture.context(AnalysisMode::Meth);
-    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let interpretation = context.interpreter.interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let query = Query::new(evidence).unwrap();
     let memory = MemoryBudget::new(64 << 20).unwrap();
@@ -322,7 +321,7 @@ fn every_allowed_route_competes_even_at_identical_coordinates() {
         AnalysisMode::Dna,
     ] {
         let context = fixture.context(mode);
-        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let hit = scratch
             .probe(evidence, context, config(context), &memory, 0)
@@ -389,7 +388,7 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
     let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
     let mut expected = Vec::new();
     for raw in batch.fragments() {
-        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), None);
         let hit = Scratch::default()
@@ -543,7 +542,7 @@ fn retry_recovers_inner_seeds_and_preserves_the_outer_starts() {
         .unwrap()
         .unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let interpretation = context.interpreter.interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let mut scratch = Scratch::default();
     let memory = MemoryBudget::new(1 << 20).unwrap();
@@ -636,7 +635,7 @@ fn directional_hit(
         .unwrap();
     let raw = batch.fragment(0).unwrap();
     let context = fixture.context(AnalysisMode::MethDirectional);
-    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let interpretation = context.interpreter.interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let hit = Scratch::default()
         .probe(

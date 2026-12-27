@@ -83,9 +83,7 @@ fn fixture_with_quality(
 }
 
 fn interpretation(batch: &crate::input::InputBatch) -> FragmentInterpretation {
-    FragmentInterpreter::new([MateAdapter::None; 2])
-        .interpret(batch.fragment(0).unwrap())
-        .unwrap()
+    FragmentInterpreter::new([MateAdapter::None; 2]).interpret(batch.fragment(0).unwrap())
 }
 
 #[test]
@@ -94,8 +92,7 @@ fn a_mate_made_of_adapter_does_not_shorten_its_partner() {
     let (_, _, batch) = fixture(b"CCGGTTAA", adapter, Some(b"CCGGTTAA"));
     let raw = batch.fragment(0).unwrap();
     let input = FragmentInterpreter::new([MateAdapter::Sequence(adapter), MateAdapter::None])
-        .interpret(raw)
-        .unwrap();
+        .interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &input);
     let record = build_record_shell(evidence);
     let facts = record.physical;
@@ -120,7 +117,7 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
             PhysicalResolution::ReferenceSupported,
         ),
     ] {
-        let input = FragmentInterpreter::new(profile).interpret(raw).unwrap();
+        let input = FragmentInterpreter::new(profile).interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &input);
         let chosen = evidence.resolved_interpretation(4);
         let selected = FragmentEvidenceView::new(raw, &chosen);
@@ -224,8 +221,7 @@ fn gapped_overlap_is_certain_at_both_shared_outer_atoms_even_at_a_primer() {
         let raw = batch.fragment(0).unwrap();
         let interpreted = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_primer_lengths([1, 0])
-            .interpret(raw)
-            .unwrap();
+            .interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpreted);
         let resolved = evidence.resolved_interpretation(3);
         let resolved = FragmentEvidenceView::new(raw, &resolved);
