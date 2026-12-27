@@ -227,9 +227,8 @@ fn short_fragments_that_read_into_adapters() {
 
 #[test]
 fn pbat_fragments_with_primer_mismatches() {
-    // v0.1.1 recovered 335 CpGs. The smaller candidate search still places
-    // every base correctly, but two placements fall just below the mapping
-    // quality for calls.
+    // Coarse CI bounds for PBAT fragments with primer mismatches; v0.1.1
+    // recovered 335 CpGs.
     check(score("pbat", "pbat", "6"), [36_000, 250], [315, 3]);
 }
 
