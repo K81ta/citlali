@@ -1206,3 +1206,49 @@ fn a_short_unseeded_flank_can_extend_the_seeded_mate_across_a_deletion() {
         assert_eq!(aligned, [(100, 150, 50), (190, 241, 50)], "{mode:?}");
     }
 }
+
+#[test]
+fn source_support_includes_unseeded_matches_and_excludes_terminal_clip_cost() {
+    let temp = tempfile::tempdir().unwrap();
+    let fasta = temp.path().join("truth.fa");
+    let artifact = temp.path().join("ref");
+    let bases = b"GTCATGACTGCCAAGTTCCGTAATGAATCCGT";
+    std::fs::write(&fasta, [b">truth\n".as_slice(), bases, b"\n"].concat()).unwrap();
+    crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    let index = SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
+    let memory = MemoryBudget::new(32 << 20).unwrap();
+    let mode = AnalysisMode::Dna;
+    let p = ProductionMappingPolicy::for_reference(mode, bases.len() as u64);
+    let floor = p.validity_floor.score();
+    // Only the first ten bases supply exact words. The tail runs off the contig.
+    let mut query = bases[11..].to_vec();
+    query[10..19].fill(b'N');
+    query.extend_from_slice(b"AAAA");
+    let read = temp.path().join("read.fq");
+    fastq(&read, &query);
+    let batch = InputReader::new(vec![FastqInput::single(read)], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
+        .interpret(raw)
+        .unwrap();
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    let windows =
+        discover_candidate_windows(evidence, &reference, &[index], mode, &memory, 0).unwrap();
+    let result = Mapper::new(windows, evidence, &reference, p.score, floor, &memory, 0)
+        .unwrap()
+        .map()
+        .unwrap();
+    let source = result.component_confidence[0].evidence;
+    let piece = &result.best.as_ref().unwrap().segments[0].pieces[0];
+    assert_eq!(piece.assigned_atoms.len(), 21);
+    assert_eq!(source.seed_supported_atoms, 10);
+    assert_eq!(source.best_score, piece.score - p.score.clip_cost(4));
+    let support = crate::mapper::mapq::margin_phred(piece.score, floor);
+    assert!((1..60).contains(&support));
+    assert_eq!(i128::from(source.support_cap), support);
+}

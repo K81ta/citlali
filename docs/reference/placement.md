@@ -63,7 +63,7 @@ A source supported by any marked hit has an [unresolved competitor](bam.md#estim
 
 The general search uses a validity floor that reflects the information needed to specify a genomic position and orientation. For a reference of `N` bases, CITLALI starts with `ceil(log2(N))` bits. It adds one bit for DNA, directional methylation or PBAT, and two bits for non-directional methylation. It converts the result to nats and applies a minimum of 4 nats.
 
-The amount by which a source’s alignment score exceeds this floor limits its [MAPQ](bam.md#estimated-mapq). A short converted read or a short piece that forms a source on its own can therefore fall below MAPQ 20 even at a unique match. The required length depends on the sequence, the analysis mode and the reference size.
+The amount by which a source’s alignment score exceeds this floor limits its [MAPQ](bam.md#estimated-mapq). Even a unique match can fall below MAPQ 20 for a [short converted single-end read](limitations.md#short-converted-reads-can-fall-below-a-mapq-filter). For a short source in a split fragment, the competitor margin can be tighter than this limit. For example, a placement that omits the short source may score almost as well as the full split placement.
 
 Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
 

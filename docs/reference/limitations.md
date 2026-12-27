@@ -16,6 +16,10 @@ When one mate lies entirely in a repeat, duplicate marking uses the displayed on
 
 When the unsequenced gap between two mates exceeds `--max-mate-gap` (default: 1,000 bp) on the reference, CITLALI does not place them as one contiguous fragment. It can still map each mate, but as separate genomic sources of a split fragment and without the proper-pair flag. Raise the limit for a long-insert library; this also allows more distant, same-contig hits to compete as one source. Mates on different contigs cannot form a proper pair regardless of the limit.
 
+## Short converted reads can fall below a MAPQ filter
+
+On a human-sized reference, directional single-end reads after conversion often fall below MAPQ 20 when shorter than about 28–30 bp. In one test with 10,000 reads per length, 105 reads at 22 bp, 1,950 at 25 bp, 5,076 at 28 bp and 6,798 at 32 bp reached MAPQ 20 or higher. There is no fixed length cutoff. The [support cap](bam.md#estimated-mapq) depends on the aligned sequence and reference size, and competing placements can further reduce MAPQ.
+
 ## A repeat can hide the true origin
 
 When a fragment fits several places equally well, the BAM shows one of them with `ZT:i:1`. The genomic sources that differ between the places have MAPQ 0. That place may not be the true origin. The candidate search is also limited in repetitive sequence, so a better or an equally good place can be missed. MAPQ allows for this only by a [fixed reduction](bam.md#estimated-mapq), so a fragment from a large repeat family can occasionally have a high MAPQ at the wrong copy. MAPQ ranks confidence but is not a calibrated error probability. Filter by MAPQ before treating a BAM position as unique. CpG counting applies its own [confidence check](methylation.md#confidence-of-the-placement).
