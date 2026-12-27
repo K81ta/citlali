@@ -13,7 +13,9 @@ fn packed_rescue_matches_exhaustive_diagonals() {
                 reference[i] = b"TNMRACG"[i % 7];
             }
             let mut packed: Vec<_> = reference
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| base_code(pair[0]).unwrap() << 4 | base_code(pair[1]).unwrap())
                 .collect();
             packed.extend([0; 8]);

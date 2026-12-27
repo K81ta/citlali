@@ -600,9 +600,9 @@ fn only_inward_facing_mates_support_each_other() {
 #[test]
 fn the_admitted_workspace_follows_the_corridor_up_to_its_limit() {
     let at = |gap| workspace_bytes(300, gap);
-    // Each base has a letter and a diagonal with a mark and a score.
+    // The packed reference needs no decoded copy. Each diagonal has a mark and a score.
     let diagonal = 1 + std::mem::size_of::<mate::Diagonal>();
-    assert_eq!(at(2000) - at(1000), (1 + diagonal) * 1000);
+    assert_eq!(at(2000) - at(1000), diagonal * 1000);
     assert_eq!(at(SearchPolicy::MAX_LOCAL_GAP), at(1 << 40));
     // Every seed can hold a remembered comparison.
     let seeds = seed_capacity(300);

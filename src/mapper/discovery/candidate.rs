@@ -274,7 +274,9 @@ fn collect(
     index
         .matching_words(
             reference,
-            index.word_query(&query.bases, limit),
+            index
+                .word_query(&query.bases, limit)
+                .with_sample(scaled(SearchPolicy::COMMON_SAMPLE, 16)),
             &mut state.scratch,
             |word| {
                 state.unexamined |= word.unexamined() > 0;

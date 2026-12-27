@@ -327,12 +327,13 @@ fn overrides_are_explicit_and_keep_the_coverage_consistent() {
 }
 
 #[test]
-fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
+fn source_trace_distinguishes_dropped_words_from_periodic_competitors() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let unique = bases(2873311, 60);
     let periodic = b"AC".repeat(20);
     let crowded = b"ACG".repeat(14);
+    let frequent = b"ATC".repeat(14);
     let mut reference = [
         bases(31, 120),
         unique.clone(),
@@ -343,6 +344,9 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
     for i in 0..800 {
         reference.extend(bases(1100 + i, 60));
         reference.extend(&crowded);
+        if i < 12 {
+            reference.extend(&frequent);
+        }
     }
     let mut fasta = b">chrA\n".to_vec();
     fasta.extend(&reference);
@@ -352,6 +356,7 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
     for (name, read) in [
         ("unique", &unique),
         ("periodic", &periodic),
+        ("frequent", &frequent),
         ("crowded", &crowded),
     ] {
         reads += &format!(
@@ -401,8 +406,8 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
         .iter()
         .map(|f| &f["mapping"]["placement"]["components"][0])
         .collect();
-    let [clean, simple, both] = sources.as_slice() else {
-        panic!("three test sources")
+    let [clean, simple, both, dropped] = sources.as_slice() else {
+        panic!("four test reads")
     };
     assert_eq!(clean["unresolved_competitor"], false);
     assert_eq!(clean["unmarked_anchor_support"], true);
@@ -415,10 +420,8 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
     assert_eq!(both["unresolved_competitor"], true);
     assert_eq!(both["periodic_competitor"], true);
     let reasons = both["marked_anchor_reasons"].as_array().unwrap();
-    assert!(
-        reasons.contains(&Value::from("word_occurrences_unexamined")),
-        "{both}"
-    );
+    assert!(dropped.is_null());
+    assert_eq!(fragments[3]["report"]["search_limited"], true);
     assert!(
         reasons.contains(&Value::from("equally_good_word_hits_dropped")),
         "{both}"

@@ -28,6 +28,7 @@ pub(crate) struct SearchScratch {
 pub(crate) struct WordQuery<'a> {
     bases: &'a [u8],
     limit: usize,
+    sample: usize,
     step: usize,
     min_flank_score: usize,
 }
@@ -419,6 +420,11 @@ fn seed_window(k: usize, stride: usize, step: usize) -> usize {
 }
 
 impl<'a> WordQuery<'a> {
+    pub(crate) fn with_sample(mut self, sample: usize) -> Self {
+        self.sample = sample.min(self.limit);
+        self
+    }
+
     fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize) -> Self {
         let step = if bases.len() < 2 * seed_window(k, stride, 2) {
             1
@@ -431,6 +437,7 @@ impl<'a> WordQuery<'a> {
         Self {
             bases,
             limit,
+            sample: limit,
             step,
             min_flank_score,
         }
@@ -504,6 +511,7 @@ impl SearchIndex {
         let WordQuery {
             bases: query,
             limit,
+            sample,
             step,
             min_flank_score,
         } = query;
@@ -594,7 +602,8 @@ impl SearchIndex {
                 limit,
             );
             let available = range.len();
-            let examined = available.min(limit);
+            // Keep complete windows and flank narrowing independent of sampling.
+            let examined = if available > limit { sample } else { available };
             let lookup = Lookup {
                 reference,
                 space,
@@ -942,14 +951,22 @@ mod tests {
         let reference = CanonicalReference::open(&artifact).unwrap();
         let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         assert_eq!(index.key_len(), word.len());
-        for (limit, examined, unexamined) in [(8, 8, 0), (4, 4, 4)] {
+        for (limit, sample, examined, unexamined) in [
+            (8, 8, 8, 0),
+            (8, 0, 8, 0),
+            (4, 4, 4, 4),
+            (4, 2, 2, 6),
+            (4, 0, 0, 8),
+        ] {
             let mut seen = Vec::new();
             index
                 .matching_words(
                     &reference,
                     WordQuery {
                         min_flank_score: 0,
-                        ..index.word_query(b"ACGTTGCACCGATTAC", limit)
+                        ..index
+                            .word_query(b"ACGTTGCACCGATTAC", limit)
+                            .with_sample(sample)
                     },
                     &mut SearchScratch::default(),
                     |word| {
