@@ -41,20 +41,19 @@ fn chemistry_likelihoods(mut scores: [i64; 4], comparison: ComparisonPolicy) -> 
 /// and a one-bit reward. These quantities are additive across query intervals.
 #[derive(Clone, Copy, Default)]
 pub(super) struct EmissionUpper {
-    pub(super) score: i128,
-    insertion_deficit: i128,
-    insertion_deficit_1bit: i128,
+    pub(super) score: i64,
+    insertion_deficit: i64,
+    insertion_deficit_1bit: i64,
 }
 
-const LN_TWO_128: i128 = LN_TWO as i128;
-const INSERTION_REWARD: i128 = 2 * LN_TWO_128;
+const INSERTION_REWARD: i64 = 2 * LN_TWO;
 
 impl EmissionUpper {
     pub(super) fn include(&mut self, emission: i64) {
-        let score = i128::from(emission.max(0));
+        let score = emission.max(0);
         self.score += score;
         self.insertion_deficit += (INSERTION_REWARD - score).max(0);
-        self.insertion_deficit_1bit += (LN_TWO_128 - score).max(0);
+        self.insertion_deficit_1bit += (LN_TWO - score).max(0);
     }
 
     pub(super) fn after(self, first: Self) -> Self {
@@ -82,16 +81,18 @@ pub(super) fn gap_band(
 ) -> (usize, usize) {
     let extend = i128::from(extend);
     let net_insertions = n.saturating_sub(m);
-    let paired_budget = upper.score
+    let paired_budget = i128::from(upper.score)
         - i128::from(score)
         - n.abs_diff(m) as i128 * extend
         - 2 * (i128::from(open) - extend);
-    let emission_bound = |reward: i128, deficit: i128| {
-        (paired_budget + deficit - net_insertions as i128 * reward) / (2 * extend + reward)
+    let emission_bound = |reward: i64, deficit: i64| {
+        let reward = i128::from(reward);
+        (paired_budget + i128::from(deficit) - net_insertions as i128 * reward)
+            / (2 * extend + reward)
     };
     let pairs = (paired_budget / (2 * extend))
         .min(emission_bound(INSERTION_REWARD, upper.insertion_deficit))
-        .min(emission_bound(LN_TWO_128, upper.insertion_deficit_1bit))
+        .min(emission_bound(LN_TWO, upper.insertion_deficit_1bit))
         .clamp(0, n.min(m) as i128) as usize;
     (pairs + net_insertions, pairs + m.saturating_sub(n))
 }
@@ -548,7 +549,7 @@ mod tests {
     /// The bound without the one-bit reward.
     fn two_bit_only(upper: EmissionUpper) -> EmissionUpper {
         EmissionUpper {
-            insertion_deficit_1bit: i128::MAX / 2,
+            insertion_deficit_1bit: i64::MAX / 2,
             ..upper
         }
     }
@@ -760,7 +761,7 @@ mod tests {
             let upper =
                 emission_upper((0..150).map(|i| genomic(&[(pattern[i % 2], 40)], comparison)));
             for (nats, before, after) in [(20, 13, 5), (30, 33, 13), (40, 41, 22)] {
-                let score = upper.score as i64 - (nats << 32);
+                let score = upper.score - (nats << 32);
                 let band = |upper| gap_band(150, 150, upper, score, open, extend);
                 assert_eq!(band(two_bit_only(upper)), (before, before), "{nats} nats");
                 assert_eq!(band(upper), (after, after), "{nats} nats");
@@ -769,7 +770,7 @@ mod tests {
         // Unconverted bases carry two bits, so the two-bit reward stays tighter.
         let upper =
             emission_upper((0..150).map(|i| genomic(&[(b"AT"[i % 2], 40)], ComparisonPolicy::Dna)));
-        let score = upper.score as i64 - (40 << 32);
+        let score = upper.score - (40 << 32);
         assert_eq!(
             gap_band(150, 150, upper, score, open, extend),
             gap_band(150, 150, two_bit_only(upper), score, open, extend)

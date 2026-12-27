@@ -293,7 +293,9 @@ pub struct MappingArgs {
         help = END_3P_HELP
     )]
     pub end_3p: End3p,
-    #[arg(long, requires = "paired_input", value_name = "BP", default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+    #[arg(long, requires = "paired_input", value_name = "BP",
+        value_parser = clap::value_parser!(u64).range(..=1 << 30),
+        default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
         help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
     pub max_mate_gap: u64,
 }
@@ -790,6 +792,33 @@ fn list_outputs(output: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mate_gap_accepts_the_inclusive_limit() {
+        let parse = |gap| {
+            Cli::try_parse_from([
+                "citlali",
+                "run",
+                "dna",
+                "-r",
+                "index",
+                "--r1",
+                "a",
+                "--r2",
+                "b",
+                "-o",
+                "out",
+                "--max-mate-gap",
+                gap,
+            ])
+        };
+        parse("0").unwrap();
+        parse("1073741824").unwrap();
+        assert_eq!(
+            parse("1073741825").unwrap_err().kind(),
+            clap::error::ErrorKind::ValueValidation
+        );
+    }
 
     #[test]
     fn command_definition_is_consistent() {

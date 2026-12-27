@@ -266,7 +266,7 @@ impl Mapper<'_> {
                     c.span.orientation,
                     c.comparison,
                 );
-                Cost::from(likelihood.into_iter().max().unwrap().max(0))
+                likelihood.into_iter().max().unwrap().max(0)
             })
             .sum();
         c.fixed_diagonal(upper, self.policy)

@@ -27,7 +27,7 @@ When fragment lengths are compared, a match within a class that conversion can m
 - **Overlapping mates:** the search uses the shared sequence of both reads. Base qualities from both reads count at each shared position.
 - **Separated or unresolved mates:** CITLALI combines compatible R1 and R2 hits to select places in the reference. It can compare separated placement with the overlap lengths that the hits and the reads support. For each pair of hits, a proposed overlap must have positive agreement between the reads and fall within 6 nats of the best agreement for that pair (`OVERLAP_DROP`).
 
-The middle of a separated pair stays unsequenced. On one genomic source, the reference gap between the aligned inner ends of the mates must not exceed `--max-mate-gap` (default: 1,000 bp). For example, with two fully aligned 100 bp reads and 1,200 unsequenced bp between them, the inner gap is 1,200 bp and the outer fragment length is 1,400 bp. Set `--max-mate-gap 1200` or higher to allow this placement. See [mates far apart](limitations.md#mates-far-apart-are-not-placed-as-one-pair).
+The middle of a separated pair stays unsequenced. On one genomic source, the reference gap between the aligned inner ends of the mates must not exceed `--max-mate-gap` (default 1,000 bp, maximum 1,073,741,824 bp). For example, with two fully aligned 100 bp reads and 1,200 unsequenced bp between them, the inner gap is 1,200 bp and the outer fragment length is 1,400 bp. Set `--max-mate-gap 1200` or higher to allow this placement. See [mates far apart](limitations.md#mates-far-apart-are-not-placed-as-one-pair).
 
 ## Searching for candidates
 
@@ -63,7 +63,7 @@ A source supported by any marked hit has an [unresolved competitor](bam.md#estim
 
 Further pieces of a split fragment are placed from the same hits or by extending a nearby alignment, also across a gap.
 
-The selected places are first compared by an estimated score. Those that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
+When there are at least three candidate reference windows and the sequence being placed spans at most 4,096 bases, CITLALI first compares the windows by estimated score. The memory budget does not change these thresholds. Windows that are at least 60 Phred behind the best one (70 after a limited search) are not aligned, and count as competitors only by this estimate. The others are then aligned with affine gap costs. CITLALI records which base-to-reference matches are common to the applicable best alignments.
 
 Exact words require definite bases. In alignment scoring, an IUPAC read symbol such as `R` supplies evidence for its allowed bases (`A` or `G`), not for one base chosen from that set. `N` supplies no evidence. An ambiguous reference base supplies no genomic score.
 

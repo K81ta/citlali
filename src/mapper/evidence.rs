@@ -16,20 +16,20 @@ pub(super) fn raw_likelihood(
     }
 }
 
-pub(super) fn raw_likelihood_upper(likelihood: [i64; 4]) -> i128 {
-    i128::from(*likelihood.iter().max().unwrap()).max(0)
+pub(super) fn raw_likelihood_upper(likelihood: [i64; 4]) -> i64 {
+    likelihood.into_iter().max().unwrap().max(0)
 }
 
 /// The optimistic placement bound can be checked without allocating a profile.
 pub(super) fn can_exceed_floor(evidence: FragmentEvidenceView<'_, '_>, floor: i64) -> bool {
-    let mut maximum = 0_i128;
+    let mut maximum = 0;
     for role in ReadRole::ALL {
         for offset in evidence.template_offsets(role) {
             maximum += raw_likelihood_upper(raw_likelihood(
                 evidence,
                 RawObservationId::new(role, offset),
             ));
-            if maximum > i128::from(floor) {
+            if maximum > floor {
                 return true;
             }
         }

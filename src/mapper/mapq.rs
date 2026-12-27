@@ -221,6 +221,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn margin_handles_the_full_score_range() {
+        let expected = i128::from(u64::MAX) * 4343 / (1000_i128 << 32);
+        assert_eq!(margin_phred(i64::MAX, i64::MIN), expected);
+        assert_eq!(margin_phred(i64::MIN, i64::MAX), -expected);
+    }
+
+    #[test]
     fn mapq_follows_the_score_margin_and_search_limits() {
         const NAT: i64 = 1 << 32;
         let mut evidence = MapqEvidence::new(100 * NAT, Some(98 * NAT));
