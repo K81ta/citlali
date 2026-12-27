@@ -27,6 +27,13 @@ impl Default for SearchPolicy {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PRIMARY_ANCHORS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(SearchPolicy::PRIMARY_ANCHORS)
+    };
+}
+
 impl SearchPolicy {
     /// Postings sampled when flank narrowing still exceeds the full search limit.
     pub(crate) const COMMON_SAMPLE: usize = 0;
@@ -44,7 +51,11 @@ impl SearchPolicy {
     /// Maximum number of ranked distinct placement witnesses retained at once.
     pub(crate) const WITNESSES: usize = 16;
     pub(crate) fn primary_anchors() -> usize {
-        scaled(Self::PRIMARY_ANCHORS, 4)
+        #[cfg(test)]
+        let limit = TEST_PRIMARY_ANCHORS.get();
+        #[cfg(not(test))]
+        let limit = Self::PRIMARY_ANCHORS;
+        scaled(limit, 4)
     }
     pub(crate) fn local_anchors() -> usize {
         2 * Self::local_loci() * Self::LOCAL_COPIES

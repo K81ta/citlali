@@ -2,7 +2,7 @@ use super::*;
 use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
 use crate::input::{FastqInput, InputReader};
 use crate::mapper::mapq::{margin_phred, negligible};
-use crate::mapper::policy::ProductionMappingPolicy;
+use crate::mapper::policy::{ProductionMappingPolicy, TEST_PRIMARY_ANCHORS};
 use std::cell::Cell;
 
 thread_local! {
@@ -766,11 +766,23 @@ fn with_repeats(
     );
 }
 
+// Let all 40 copies and both mates reach placement. These cases exercise
+// witness overflow independently of the production discovery budget.
+fn repeated_case(
+    reference: &[u8],
+    case: Case,
+    check: impl for<'a> FnMut(usize, &MapperFor<'a, '_>),
+) {
+    let previous = TEST_PRIMARY_ANCHORS.replace(48);
+    each_case(reference, vec![case], check);
+    TEST_PRIMARY_ANCHORS.set(previous);
+}
+
 fn check_pair(
     (reference, case): (Vec<u8>, Case),
     check: impl Fn(&Mapper<'_>, &[Ranked], Overflow, MappingResult),
 ) {
-    each_case(&reference, vec![case], |_, mapper| {
+    repeated_case(&reference, case, |_, mapper| {
         let memory = MemoryBudget::new(256 << 20).unwrap();
         let mut mapper = mapper(&memory, false);
         let found = mapper.search().unwrap();
@@ -1542,7 +1554,7 @@ fn a_relation_that_was_not_searched_may_hold_a_close_competitor() {
             mode: AnalysisMode::Dna,
             reads: vec![first, reverse_complement(&second)],
         };
-        each_case(&reference, vec![case], |_, mapper| {
+        repeated_case(&reference, case, |_, mapper| {
             let memory = MemoryBudget::new(256 << 20).unwrap();
             let mut mapper = mapper(&memory, true);
             let found = mapper.search().unwrap();

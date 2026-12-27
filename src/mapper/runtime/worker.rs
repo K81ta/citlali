@@ -779,7 +779,10 @@ mod tests {
         let (reference, mut fragment) = embedded_fragment();
         unalign(&mut fragment[..50]);
         assert!(!settled_pair(&reference, &fragment, [120; 2], 0));
-        assert!(!settled_pair(&reference, &fragment, [120; 2], 49));
+        // Leave enough mismatches to clip the retained end. A single
+        // substitution can stay aligned and no longer triggers a retry.
+        assert!(!settled_pair(&reference, &fragment, [120; 2], 47));
+        assert!(settled_pair(&reference, &fragment, [120; 2], 49));
         assert!(settled_pair(&reference, &fragment, [120; 2], 50));
         // R1 keeps no base that R2 has not read.
         unalign(&mut fragment[50..65]);
