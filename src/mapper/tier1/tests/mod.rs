@@ -496,3 +496,58 @@ fn retry_recovers_inner_seeds_and_preserves_the_outer_starts() {
         1
     );
 }
+
+#[test]
+fn stream_preparation_matches_each_oriented_base() {
+    let mut stream = Stream::new();
+    for space in SearchSpace::ALL {
+        for reverse in [true, false] {
+            for len in (1..=2 * MAX_READ).rev() {
+                let read: Vec<_> = b"ACGTgtca".iter().copied().cycle().take(len).collect();
+                stream.prepare(&read, reverse, space);
+                for i in 0..len {
+                    let raw = read[if reverse { len - 1 - i } else { i }];
+                    let base = oriented_base(raw, reverse);
+                    assert_eq!(stream.digits[i], space.digit(base).unwrap());
+                    let mask = (stream.accepted[i / 16] >> (60 - 4 * (i % 16))) & 15;
+                    for target in *b"ACGT" {
+                        let allowed = base == target
+                            || matches!(
+                                (space, base, target),
+                                (SearchSpace::C2t, b'T', b'C') | (SearchSpace::G2a, b'A', b'G')
+                            );
+                        assert_eq!(mask & u64::from(base_code(target).unwrap()) != 0, allowed);
+                    }
+                }
+                if len % 16 != 0 {
+                    assert_eq!(stream.accepted[len / 16] << (4 * (len % 16)), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clipping_matches_every_end_mismatch_pattern() {
+    for mask in 0..1u32 << CLIP {
+        let mut bits = [0u128; 2];
+        let mut expected = [(0, 0, 0); 2];
+        let mut removed = 0;
+        for p in 0..CLIP {
+            if mask & (1 << p) != 0 {
+                removed += 1;
+                bits[0] |= 1 << (4 * (CLIP - 1 - p));
+                bits[1] |= 1 << (4 * p);
+            }
+            let gain = 11 * removed as i32 - (p + 1) as i32 - 14;
+            for (side, best) in expected.iter_mut().enumerate() {
+                if gain > best.2 || (side == 1 && gain == best.2) {
+                    *best = (p + 1, removed, gain);
+                }
+            }
+        }
+        for side in 0..2 {
+            assert_eq!(best_clip(bits[side], side == 1), expected[side], "{mask:x}");
+        }
+    }
+}

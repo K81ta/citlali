@@ -118,20 +118,31 @@ impl Stream {
         self.starts.clear();
         self.complete = 0;
         self.len = bases.len();
-        self.accepted[..bases.len().div_ceil(16)].fill(0);
-        for i in 0..bases.len() {
-            let base = oriented_base(
-                bases[if reverse { bases.len() - 1 - i } else { i }],
-                reverse,
-            );
-            let digit = space.digit(base).unwrap();
-            self.digits[i] = digit;
+        // Query construction admits only A, C, T and G. Bits 1 and 2 of
+        // their ASCII codes index this table in either case.
+        let table = (*b"ACTG").map(|raw| {
+            let base = oriented_base(raw, reverse);
             let mask = match (space, base) {
                 (SearchSpace::C2t, b'T') => 0xa,
                 (SearchSpace::G2a, b'A') => 0x5,
-                _ => u64::from(base_code(base).unwrap()),
+                _ => base_code(base).unwrap(),
             };
-            self.accepted[i / 16] |= mask << (60 - 4 * (i % 16));
+            (space.digit(base).unwrap(), mask)
+        });
+        for (chunk, (digits, word)) in self.digits[..bases.len()]
+            .chunks_mut(16)
+            .zip(&mut self.accepted)
+            .enumerate()
+        {
+            let mut packed = 0;
+            for (i, digit) in digits.iter_mut().enumerate() {
+                let p = 16 * chunk + i;
+                let raw = bases[if reverse { bases.len() - 1 - p } else { p }];
+                let (code, mask) = table[usize::from((raw >> 1) & 3)];
+                *digit = code;
+                packed = (packed << 4) | u64::from(mask);
+            }
+            *word = packed << (4 * (16 - digits.len()));
         }
     }
 
@@ -243,7 +254,9 @@ impl Stream {
 
     fn score(&self, reference: &[u8], start: u64) -> Option<Arm> {
         let mut mm = 0;
-        let mut ends = [0u32; 2];
+        // Accumulate the end mismatches in packed reference order.
+        // Each end needs 20 nibbles, including a possible partial word.
+        let mut ends = [0u128; 2];
         for i in (0..self.len).step_by(16) {
             let n = (self.len - i).min(16);
             let mask = u64::MAX << (4 * (16 - n));
@@ -256,38 +269,23 @@ impl Stream {
             let errors = n - matches.count_ones() as usize;
             mm += errors;
             if errors != 0 && (i < CLIP || i + n + CLIP > self.len) {
-                let mut bits = ones ^ occupied(matches);
-                while bits != 0 {
-                    let p = i + 15 - bits.trailing_zeros() as usize / 4;
-                    if p < CLIP {
-                        ends[0] |= 1 << p;
-                    }
-                    if self.len - p <= CLIP {
-                        ends[1] |= 1 << (self.len - p - 1);
-                    }
-                    bits &= bits - 1;
+                let bits = u128::from(ones ^ occupied(matches));
+                if i < CLIP {
+                    ends[0] |= bits << (64 - 4 * i);
+                }
+                if i + n + CLIP > self.len {
+                    ends[1] |= (bits >> (4 * (16 - n))) << (4 * (self.len - i - n));
                 }
             }
         }
-        // At least 50 bases: the two 20-base clipping choices are independent.
-        // Only a cut just past a mismatch can improve on a shorter clip.
         let mut score = self.len as i32 - 11 * mm as i32;
         let mut clips = [0; 2];
-        for (side, mut bits) in ends.into_iter().enumerate() {
-            let mut gain = 0;
-            let mut removed = 0;
-            while bits != 0 {
-                let n = bits.trailing_zeros() + 1;
-                removed += 1;
-                let delta = 11 * removed - n as i32 - 14;
-                // The left-to-right scan keeps the earliest equal-scoring end.
-                if delta > gain || (side == 1 && delta == gain) {
-                    clips[side] = n as usize;
-                    gain = delta;
-                }
-                bits &= bits - 1;
-            }
-            mm -= (ends[side] & ((1 << clips[side]) - 1)).count_ones() as usize;
+        ends[0] >>= 128 - 4 * CLIP;
+        ends[1] &= (1 << (4 * CLIP)) - 1;
+        for (side, bits) in ends.into_iter().enumerate() {
+            let (length, removed, gain) = best_clip(bits, side == 1);
+            clips[side] = length;
+            mm -= removed;
             score += gain;
         }
         Some(Arm {
@@ -297,6 +295,40 @@ impl Stream {
             clips,
             len: self.len,
         })
+    }
+}
+
+/// The lowest bit of every mismatching nibble is set. The first base
+/// occupies the highest nibble, on either side of the alignment.
+fn best_clip(bits: u128, right: bool) -> (usize, usize, i32) {
+    let mut removed = bits.count_ones() as usize;
+    // A single mismatch cannot pay the fixed cost of a clip.
+    if removed < 2 {
+        return (0, 0, 0);
+    }
+    // Only cuts just past a mismatch can win. Removing two more errors
+    // gains 22 points, more than the entire 20-base clipping allowance.
+    // This leaves the two deepest mismatches as the only candidates.
+    let (long, short) = if right {
+        let depth = |x: u128| (u128::BITS - x.leading_zeros()).div_ceil(4) as usize;
+        let long = depth(bits);
+        (long, depth(bits ^ (1 << (4 * (long - 1)))))
+    } else {
+        let depth = |x: u128| CLIP - x.trailing_zeros() as usize / 4;
+        (depth(bits), depth(bits & (bits - 1)))
+    };
+    // On a tie prefer less clipping on the left and more on the right.
+    let length = if long - short > 11 || (!right && long - short == 11) {
+        removed -= 1;
+        short
+    } else {
+        long
+    };
+    let gain = 11 * removed as i32 - length as i32 - 14;
+    if gain > 0 || (right && gain == 0) {
+        (length, removed, gain)
+    } else {
+        (0, 0, 0)
     }
 }
 
