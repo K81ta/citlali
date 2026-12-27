@@ -114,8 +114,9 @@ SECTIONS = {
     'discovery': (
         'Stage 2: discovery',
         f'Truth segments with at least {MIN_SEGMENT} observed bases, by the anchors on their locus, strand and '
-        'comparison. `natural_missing`: no primary or rescue anchor. `truth_only_injected`: the part of these '
-        'that `--inject-truth` supplied after discovery. `post_injection_missing`: the rest, in runs with '
+        'comparison. `natural_missing` counts segments without a primary or rescue anchor, including those '
+        'found only through a Tier 1 handoff. In runs with `--inject-truth`, `truth_only_injected` counts '
+        'segments found only through injection. `post_injection_missing` counts those still missing after '
         'injection. `rival_anchor`: of the fragments with a known rival locus. `truth_without_rival`: only the '
         'true one of the two was found.'),
     'limits': (
