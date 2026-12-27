@@ -648,7 +648,7 @@ pub(in crate::mapper::placement) fn solve(
         && (mapper.windows.mode == crate::mapper::model::AnalysisMode::Dna
             || !mapper.profiles.conflicting_states(&prep.relation));
     let passes = if estimated {
-        base + size.estimate_bytes(mapper, prep, windows.len())
+        base + size.estimate_bytes(prep, windows.len())
     } else {
         0
     };
@@ -723,8 +723,9 @@ pub(in crate::mapper::placement) fn solve(
                 &mut estimate,
                 sources.map(|c| (c.span.orientation, c.comparison)),
             );
-            if mapper.negligible(first.score, estimate.bound(&pruned)) {
-                let unsolved = all.unsolved(mapper, &estimate, &pruned);
+            let bound = estimate.bound(&pruned);
+            if mapper.negligible(first.score, bound) {
+                let unsolved = estimate.unsolved(&pruned, bound);
                 return Ok(Solution::funded(&mut memory, paths, overflow, unsolved));
             }
             // Other domains can come close if the solution has retained cytosines.

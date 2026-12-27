@@ -193,23 +193,6 @@ impl<'a> Profiles<'a> {
             _ => unreachable!("relation covers its atoms"),
         }
     }
-    /// Number of raw observations, whatever part of the reads is used.
-    pub(super) fn raw_length(&self) -> usize {
-        ReadRole::ALL
-            .map(|role| self.raw_read_length(role))
-            .iter()
-            .sum()
-    }
-    /// The raw observations at a position, counted through both reads.
-    pub(super) fn raw_indices(&self, r: &Relation, q: usize) -> impl Iterator<Item = usize> {
-        let second = self.raw_read_length(ReadRole::R1);
-        self.atom(r, q)
-            .observations()
-            .map(move |id| match id.mate() {
-                ReadRole::R1 => id.raw_offset(),
-                ReadRole::R2 => second + id.raw_offset(),
-            })
-    }
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn seed_supported(
         &self,
