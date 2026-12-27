@@ -301,6 +301,7 @@ fn assert_same_confidence(case: usize, full: &MappingResult, pruned: &MappingRes
     assert_eq!(close(evidence), close(other), "case {case}");
     assert_eq!(mapq(full, evidence), mapq(pruned, other), "case {case}");
     assert_eq!(full.state_dependent, pruned.state_dependent, "case {case}");
+    assert_eq!(full.state_shared, pruned.state_shared, "case {case}");
     for (a, b) in full
         .component_confidence
         .iter()
@@ -657,6 +658,45 @@ fn convert_unmethylated(bases: &[u8]) -> Vec<u8> {
             _ => b'T',
         })
         .collect()
+}
+
+#[test]
+fn non_cpg_copies_survive_pruning_in_both_orientations() {
+    let mut random = Random(71);
+    let mut element: Vec<_> = (0..120).map(|_| b"AGT"[random.below(3)]).collect();
+    for start in [20, 55, 90] {
+        element[start..start + 3].copy_from_slice(if start == 55 { b"CAG" } else { b"CAT" });
+    }
+    let mut copy = element.clone();
+    for i in [20, 55, 90] {
+        copy[i] = b'T';
+    }
+    for reverse in [false, true] {
+        let mut reference = random.bases(300);
+        for bases in [
+            element.clone(),
+            copy.clone(),
+            mutate(&mut random, &element, 8),
+            mutate(&mut random, &element, 8),
+        ] {
+            reference.extend(if reverse {
+                reverse_complement(&bases)
+            } else {
+                bases
+            });
+            reference.extend(random.bases(300));
+        }
+        let case = Case {
+            mode: AnalysisMode::MethDirectional,
+            reads: vec![element.clone()],
+        };
+        compare(&reference, vec![case], |_, [full, pruned], dropped| {
+            assert!(dropped > 0);
+            assert_same_confidence(0, &full, &pruned);
+            assert_eq!(full.state_dependent, [true], "reverse: {reverse}");
+            assert!(full.state_shared.is_empty());
+        });
+    }
 }
 
 #[test]

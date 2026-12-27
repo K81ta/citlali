@@ -146,7 +146,8 @@ impl Mapper<'_> {
             }
             let pieces = summary.assignment.pieces.iter_mut();
             for ((piece, c), &ungapped) in pieces.zip(source).zip(&ungapped[group.clone()]) {
-                piece.shared_reference_range = self.shared_range(relation, c, ungapped, close);
+                piece.shared_reference_range =
+                    self.shared_range(relation, c, ungapped, close.iter());
             }
         }
         confidence
@@ -288,12 +289,12 @@ impl Mapper<'_> {
     /// The longest interval of a component in which every other placement has
     /// the same bases at the same coordinates. Where the mates overlap, this
     /// must hold for both.
-    fn shared_range(
+    pub(super) fn shared_range<'a>(
         &self,
         relation: &Relation,
         c: &Component,
         ungapped: bool,
-        others: &[Ranked],
+        others: impl Iterator<Item = &'a Ranked>,
     ) -> Option<std::ops::Range<u64>> {
         let mates = ReadRole::ALL.map(|role| self.mate_atoms(relation, c, role));
         let mut shared = vec![true; c.end - c.first];

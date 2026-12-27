@@ -244,22 +244,50 @@ impl<'a> Profiles<'a> {
         }
         p
     }
-    /// The likelihood of an atom if the observations in `swapped`, which is
-    /// sorted, had been read in the other state of a convertible base. The
-    /// conversion is that of the fragment strand.
+    /// Swapping the two state columns of a joint likelihood only bounds
+    /// changes to one mate when the other has no opposing state evidence.
+    pub(super) fn conflicting_states(&self, relation: &Relation) -> bool {
+        let RelationKey::Overlap { .. } = relation.identity else {
+            return false;
+        };
+        let start = self.mate_atoms(relation, ReadRole::R2).start;
+        let end = self.mate_atoms(relation, ReadRole::R1).end;
+        (start..end).any(|q| {
+            let [Some(a), Some(b)] = self.indices(relation, q) else {
+                return false;
+            };
+            let left = self.placement_likelihood(relation, 0, a);
+            let right = self.placement_likelihood(relation, 1, b);
+            [(1, 3), (2, 0)].into_iter().any(|(x, y)| {
+                left[x].cmp(&left[y]) == right[y].cmp(&right[x]) && left[x] != left[y]
+            })
+        })
+    }
+
+    pub(super) fn observation_index(&self, id: RawObservationId) -> usize {
+        id.raw_offset()
+            + if id.mate() == ReadRole::R2 {
+                self.raw[0].len()
+            } else {
+                0
+            }
+    }
+
+    /// Likelihood after changing the marked observations in fragment
+    /// orientation, before orienting the atom for its own placement.
     pub fn likelihood_swapping(
         &self,
         r: &Relation,
         q: usize,
         orientation: GenomicOrientation,
         fragment_conversion: MethConversion,
-        swapped: &[RawObservationId],
+        swapped: &[bool],
     ) -> [i64; 4] {
         let mut p = [0; 4];
         for (m, index) in self.indices(r, q).into_iter().enumerate() {
             let Some(i) = index else { continue };
             let mut read = self.placement_likelihood(r, m, i);
-            if swapped.binary_search(&self.raw[m][i].id).is_ok() {
+            if swapped[self.observation_index(self.raw[m][i].id)] {
                 match fragment_conversion {
                     MethConversion::C2T => read.swap(1, 3),
                     MethConversion::G2A => read.swap(0, 2),

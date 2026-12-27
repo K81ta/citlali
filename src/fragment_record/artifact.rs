@@ -1214,6 +1214,43 @@ mod tests {
     }
 
     #[test]
+    fn saved_source_veto_overrides_all_coordinate_support() {
+        let fixture = Fixture::new();
+        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let shared = Some(BaseAcceptance::Shared(vec![1..2, 3..4]));
+        let records: Vec<_> = [
+            (true, None),
+            (true, Some(BaseAcceptance::Unrivaled)),
+            (true, shared.clone()),
+            (false, shared),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (veto, acceptance))| {
+            let mut record = mapped(i as u64);
+            let source = &mut record.sources[0];
+            source.chemistry = ChemistryComparison::C2T;
+            source.state_dependent = veto;
+            source.acceptance = acceptance;
+            record
+        })
+        .collect();
+        fixture.write("veto", &records, 2000, &memory).unwrap();
+        let saved = fixture.read("veto", &memory).unwrap();
+        assert_eq!(saved, records);
+        for record in &saved[..3] {
+            let source = &record.sources[0];
+            assert_eq!(source.effective_acceptance(), None);
+            assert!(!(0..4).any(|coord| source.accepts(coord)));
+        }
+        let partial = &saved[3].sources[0];
+        assert_eq!(
+            [0, 1, 2, 3].map(|coord| partial.accepts(coord)),
+            [false, true, false, true]
+        );
+    }
+
+    #[test]
     fn plain_bases_take_two_bits() {
         let size = |sequence: &[u8]| {
             let mut record = unmapped(0);

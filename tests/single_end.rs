@@ -704,3 +704,95 @@ fn calibrate_no_dedup_counts_identical_single_end_fragments_separately() {
     }
     assert!(saw_ignore_case);
 }
+
+#[test]
+fn retained_non_cpg_cannot_resolve_a_paralog_for_methylation() {
+    for (marker, reverse, paralog) in [
+        ("CAG", false, false),
+        ("CAG", false, true),
+        ("CAA", true, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut source = bases(98312345, 240);
+        source.replace_range(59..63, "CCGG");
+        source.replace_range(110..113, marker);
+        let orient = |s: &str| {
+            if reverse {
+                String::from_utf8(sequence::reverse_complement(s.as_bytes())).unwrap()
+            } else {
+                s.to_owned()
+            }
+        };
+        let mut fasta = format!(">source\n{}\n", orient(&source));
+        if paralog {
+            let mut copy = source.clone();
+            copy.replace_range(110..111, "T");
+            fasta.push_str(&format!(">copy\n{}\n", orient(&copy)));
+        }
+        fs::write(root.join("ref.fa"), fasta).unwrap();
+        // Raw cycle zero is the CpG at the MspI cut (C|CGG). Only the
+        // shorter read shares that physical 5' end with the first read.
+        let reads = fq("first", &source[60..180])
+            + &fq("short", &source[60..170])
+            + &fq("next", &source[61..180]);
+        fs::write(root.join("r.fq"), reads).unwrap();
+        run(
+            root,
+            &["prepare", "ref.fa", "-i", "meth", "-o", "ref", "-t", "1"],
+        );
+        run(
+            root,
+            &[
+                "run",
+                "meth",
+                "-r",
+                "ref",
+                "-1",
+                "r.fq",
+                "-o",
+                "out",
+                "-d",
+                "directional",
+                "--adapter1",
+                "none",
+                "-e",
+                "bam,cpg-report,cx-report",
+                "-t",
+                "1",
+                "-m",
+                "512MiB",
+            ],
+        );
+
+        let records = read_bam(&root.join("out/alignments.bam"));
+        assert_eq!(records.len(), 3);
+        for name in ["first", "short", "next"] {
+            let record = records.iter().find(|r| r.name().unwrap() == name).unwrap();
+            assert_eq!(record.reference_sequence_id().transpose().unwrap(), Some(0));
+            assert_eq!(record.flags().is_reverse_complemented(), reverse);
+            assert_eq!(
+                record.mapping_quality().unwrap().get(),
+                if paralog { 21 } else { 60 }
+            );
+            assert_eq!(record.flags().is_duplicate(), name == "short");
+        }
+
+        let cpg = gunzip(&root.join("out/methylation.CpG_report.txt.gz"));
+        let cx = gunzip(&root.join("out/methylation.CX_report.txt.gz"));
+        assert!(!cpg.is_empty());
+        if paralog {
+            for line in cpg.lines() {
+                let fields: Vec<_> = line.split('\t').collect();
+                assert_eq!(&fields[3..5], &["0", "0"], "{marker}: {line}");
+            }
+            assert!(cx.is_empty(), "{marker}: {cx}");
+        } else {
+            let cut = "source\t61\t+\t1\t0\tCG\tCGG";
+            assert!(cpg.lines().any(|line| line == cut));
+            assert!(cx.lines().any(|line| line == cut));
+            assert!(cx.contains("source\t70\t+\t2\t0\tCHH\tCCC"));
+            assert!(cx.contains("source\t111\t+\t2\t0\tCHG\tCAG"));
+        }
+    }
+}

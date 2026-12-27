@@ -30,7 +30,6 @@ mod trace;
 pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
 use profiles::{Profiles, Relation, RelationKey};
-pub(crate) use state::is_cpg;
 type Cost = i64;
 
 pub(crate) use crate::mapper::model::FragmentRelation;
@@ -67,8 +66,10 @@ pub(crate) struct MappingResult {
     pub search_limited: bool,
     pub mapq_evidence: Option<crate::mapper::mapq::MapqEvidence>,
     pub component_confidence: Vec<crate::mapper::mapq::ComponentConfidence>,
-    /// Sources of the best placement that hold only for methylated CpGs.
+    /// Sources whose placement depends on retained cytosines.
     pub state_dependent: Vec<bool>,
+    /// Additional coordinate restriction for dependent sources only.
+    pub state_shared: Vec<Vec<std::ops::Range<u64>>>,
     pub(super) paths: SelectedPaths,
     pub(crate) _memory: Option<MemoryCredit>,
 }
@@ -81,6 +82,7 @@ impl MappingResult {
             mapq_evidence: None,
             component_confidence: Vec::new(),
             state_dependent: Vec::new(),
+            state_shared: Vec::new(),
             paths: SelectedPaths::default(),
             _memory: None,
         }
@@ -572,7 +574,8 @@ impl<'a> Mapper<'a> {
             + atoms * std::mem::size_of::<EvidenceAtom>()
             + sources * std::mem::size_of::<crate::mapper::mapq::ComponentConfidence>()
             + components * std::mem::size_of::<crate::mapper::mapq::ComponentAssignmentPiece>()
-            + sources * std::mem::size_of::<bool>();
+            + sources * (size_of::<bool>() + size_of::<Vec<std::ops::Range<u64>>>())
+            + components * size_of::<std::ops::Range<u64>>();
         result._memory = self
             .memory
             .budget
@@ -644,13 +647,13 @@ impl<'a> Mapper<'a> {
                 source.evidence.bound_competitor(score);
             }
         }
-        result.state_dependent = self.state_dependent(
+        self.state_dependent(
             &candidates,
             &relation,
             &groups,
-            result.search_limited,
+            overflow,
             scratch,
-            &mut result.paths,
+            &mut result,
         )?;
         #[cfg(feature = "diagnostics")]
         self.trace_components(

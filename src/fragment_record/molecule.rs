@@ -682,6 +682,8 @@ mod tests {
                 MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
             );
             record.sources[0].has_shared_coordinates = true;
+            record.sources[0].state_dependent = true;
+            record.sources[0].acceptance = None;
             assert_eq!(key(&record), expected);
         }
     }
