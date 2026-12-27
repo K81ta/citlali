@@ -8,6 +8,7 @@ use command::{OutputKind, OutputRequest, Outputs};
 use contigs::ContigTally;
 
 mod contigs;
+mod fragment_qc;
 mod parallel_export;
 mod prepared_run;
 
@@ -83,6 +84,7 @@ fn coverage_config(config: &WorkflowOutputConfig, products: Outputs) -> BismarkC
 }
 struct DownstreamConsumers<'a> {
     fragment_lengths: BTreeMap<u64, u64>,
+    fragment_qc: fragment_qc::Counts,
     contigs: ContigTally<'a>,
     molecule: Option<MoleculeConsumer<'a>>,
     bam: Option<BamConsumer<'a>>,
@@ -101,6 +103,7 @@ struct Preparer<'a> {
 struct PreparedRecord {
     /// Only of a mapped fragment.
     fragment_length: Option<u64>,
+    fragment_qc: fragment_qc::Bins,
     contig: Option<Option<u64>>,
     strand: Option<strands::BisulfiteStrand>,
     rows: Prepared,
@@ -113,6 +116,7 @@ impl Preparer<'_> {
         meth: Option<&mut EvidenceBuilder<'_>>,
     ) -> Result<PreparedRecord, String> {
         Ok(PreparedRecord {
+            fragment_qc: fragment_qc::Bins::prepare(record)?,
             fragment_length: record
                 .physical
                 .fragment_length
@@ -166,6 +170,7 @@ impl<'a> DownstreamConsumers<'a> {
         if let Some(bp) = prepared.fragment_length {
             *self.fragment_lengths.entry(bp).or_default() += 1;
         }
+        self.fragment_qc.add(prepared.fragment_qc);
         self.contigs.add(prepared.contig);
         if let (Some(strands), Some(vote)) = (&mut self.strands, prepared.strand) {
             strands.observe(vote);
@@ -251,6 +256,7 @@ fn make_consumers<'a>(
     };
     Ok(DownstreamConsumers {
         fragment_lengths: BTreeMap::new(),
+        fragment_qc: fragment_qc::Counts::new(source.paired),
         contigs,
         molecule,
         bam,
@@ -283,6 +289,7 @@ fn finalize(
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
         fragment_lengths,
+        fragment_qc,
         contigs,
         molecule,
         mut bam,
@@ -290,6 +297,8 @@ fn finalize(
         strands,
     } = consumers;
     mapping_summary.fragment_lengths = fragment_lengths.into();
+    mapping_summary.fragment_mapq = fragment_qc.mapq;
+    mapping_summary.outer_5p_spans = fragment_qc.spans;
     mapping_summary.bisulfite_strands = strands;
     let (molecule_summary, duplicates) = if let Some(molecule) = molecule {
         let (summary, duplicates) = molecule.finish(bam.as_mut(), meth.as_mut())?;
@@ -475,6 +484,8 @@ impl MappingReport {
             unmapped: summary.states[1],
             counts: summary.counts,
             fragment_lengths: Default::default(),
+            fragment_mapq: Vec::new(),
+            outer_5p_spans: None,
             bisulfite_strands: None,
             end_intervals: source.end_intervals,
             molecule_grouping: source.molecule_grouping,

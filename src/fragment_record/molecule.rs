@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{AlignedSource, ChemistryComparison, FragmentRecord, GenomicOrientation};
+use super::{
+    AlignedInterval, AlignedOp, AlignedSource, ChemistryComparison, FragmentRecord,
+    GenomicOrientation,
+};
 use crate::input::ReadRole;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +55,54 @@ pub enum MoleculeKeyDerivability {
     Unavailable(KeyUnavailableReason),
 }
 
+impl AlignedSource {
+    /// Contiguous runs on both the raw read and the reference, shared by BAM
+    /// projection and fragment QC. Only internal deletions belong to a run.
+    pub(crate) fn mate_alignments(
+        &self,
+        role: ReadRole,
+    ) -> impl Iterator<Item = &[AlignedInterval]> {
+        let reverse = self.orientation.reverses(role);
+        let mut rest = self.intervals.as_slice();
+        std::iter::from_fn(move || loop {
+            let first = rest
+                .iter()
+                .position(|i| i.read_start[role.index()].is_some())?;
+            rest = &rest[first..];
+            let mut raw = rest[0].read_range(role, reverse)?;
+            let mut end = rest[0].reference_end();
+            let mut len = 1;
+            for (index, interval) in rest.iter().enumerate().skip(1) {
+                if interval.reference_start != end {
+                    break;
+                }
+                end = interval.reference_end();
+                if interval.op == AlignedOp::Deletion {
+                    continue;
+                }
+                let Some(next) = interval.read_range(role, reverse) else {
+                    break;
+                };
+                let contiguous = if reverse {
+                    next.end == raw.start
+                } else {
+                    next.start == raw.end
+                };
+                if !contiguous {
+                    break;
+                }
+                raw = next;
+                len = index + 1;
+            }
+            let piece = &rest[..len];
+            rest = &rest[len..];
+            if piece.iter().any(AlignedInterval::is_match) {
+                return Some(piece);
+            }
+        })
+    }
+}
+
 impl FragmentRecord {
     pub fn molecule_key(&self, policy: MoleculeGroupingPolicy) -> MoleculeKeyDerivability {
         use KeyUnavailableReason as Reason;
@@ -87,7 +138,7 @@ impl FragmentRecord {
     /// first aligned base, so copies clipped differently keep the same end.
     /// A tied source supplies the end only if the mate has no other: molecules
     /// that share a repeat would otherwise share the end.
-    fn molecule_endpoint(&self, role: ReadRole) -> Option<MoleculeEndpoint> {
+    pub(crate) fn molecule_endpoint(&self, role: ReadRole) -> Option<MoleculeEndpoint> {
         let first_aligned = |(index, source): (usize, &AlignedSource)| {
             let reversed = source.orientation.reverses(role);
             source

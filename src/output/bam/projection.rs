@@ -409,62 +409,6 @@ struct AlignedPiece {
     md: String,
 }
 
-/// The alignments of one mate in a source: runs in which neither the raw bases
-/// nor the reference coordinates leave a gap. The other mate alone can hold
-/// bases between two of them.
-fn mate_alignments(source: &AlignedSource, role: ReadRole) -> Vec<Vec<AlignedInterval>> {
-    let reverse = source.orientation.reverses(role);
-    let mut alignments = Vec::<Vec<AlignedInterval>>::new();
-    // Whether the last alignment can go on, and the deletions behind it. They
-    // belong to the mate only if its next raw base follows them.
-    let mut open = false;
-    let mut deletions = Vec::new();
-    for &interval in &source.intervals {
-        if interval.op == AlignedOp::Deletion {
-            deletions.push(interval);
-            continue;
-        }
-        let Some(raw) = interval.read_range(role, reverse) else {
-            open = false;
-            deletions.clear();
-            continue;
-        };
-        let last = alignments.last_mut().filter(|_| open);
-        let continued = last.filter(|alignment| {
-            let last = alignment.last().expect("alignments are not empty");
-            let last_raw = last
-                .read_range(role, reverse)
-                .expect("an alignment ends with a base");
-            let mut reference_end = last.reference_end();
-            for deletion in &deletions {
-                if deletion.reference_start != reference_end {
-                    return false;
-                }
-                reference_end = deletion.reference_end();
-            }
-            reference_end == interval.reference_start
-                && if reverse {
-                    raw.end == last_raw.start
-                } else {
-                    raw.start == last_raw.end
-                }
-        });
-        match continued {
-            Some(alignment) => {
-                alignment.append(&mut deletions);
-                alignment.push(interval);
-            }
-            None => {
-                deletions.clear();
-                alignments.push(vec![interval]);
-            }
-        }
-        open = true;
-    }
-    alignments.retain(|alignment| alignment.iter().any(AlignedInterval::is_match));
-    alignments
-}
-
 fn project_source_for_mate(
     segment_index: usize,
     source: &AlignedSource,
@@ -474,8 +418,8 @@ fn project_source_for_mate(
 ) -> Result<Vec<AlignedPiece>, String> {
     let reverse = source.orientation.reverses(read.role);
     let mut pieces = Vec::new();
-    for alignment in mate_alignments(source, read.role) {
-        let piece = build_aligned_piece(source.contig_id, reference, read, reverse, &alignment)?;
+    for alignment in source.mate_alignments(read.role) {
+        let piece = build_aligned_piece(source.contig_id, reference, read, reverse, alignment)?;
         geometry.add_piece(
             segment_index,
             piece.pos,

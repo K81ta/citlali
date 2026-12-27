@@ -248,6 +248,7 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
         let summary = report(root, mode);
         assert_eq!(summary["mapping_summary"]["single_end"], true);
         assert!(summary["mapping_summary"].get("max_mate_gap").is_none());
+        assert!(summary["mapping_summary"].get("outer_5p_spans").is_none());
         assert_eq!(
             summary["mapping_summary"]["fragment_lengths"]["median_bp"],
             end - start

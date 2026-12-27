@@ -77,6 +77,49 @@ fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
     html.push_str("</tbody></table></div>");
 }
 
+fn fragment_mapq(html: &mut String, scores: &[u64], mapped: u64) {
+    if mapped == 0 {
+        html.push_str("<p>Fragment MAPQ ≥ 20 unavailable (no mapped fragments).</p>");
+        return;
+    }
+    let passing = scores[20..].iter().sum();
+    let unit = if mapped == 1 { "fragment" } else { "fragments" };
+    put!(
+        html,
+        "<p>Fragment MAPQ ≥ 20 in {} of {} mapped {unit}.</p>",
+        percent(passing, mapped, 1),
+        count(mapped)
+    );
+}
+
+fn outer_5p_spans(html: &mut String, bins: &[u64]) {
+    let total: u64 = bins.iter().sum();
+    if total == 0 {
+        return;
+    }
+    let mut seen = 0;
+    for (index, &n) in bins.iter().enumerate() {
+        seen += n;
+        if seen < total.div_ceil(2) {
+            continue;
+        }
+        let width = super::OUTER_5P_BIN_WIDTH as u64;
+        let low = index as u64 * width + 1;
+        let range = if index + 1 == bins.len() {
+            format!("≥{}", count(low))
+        } else {
+            format!("{}–{}", count(low), count(low + width - 1))
+        };
+        let unit = if total == 1 { "pair" } else { "pairs" };
+        put!(
+            html,
+            "<p>Estimated outer 5′ span for {} eligible non-overlapping {unit} (median bin {range} bp).</p>",
+            count(total)
+        );
+        break;
+    }
+}
+
 fn bisulfite_strands(html: &mut String, counts: super::BisulfiteStrandCounts) {
     html.push_str("<h2>Bisulfite strands</h2><section class=\"card\"><p class=\"soft\">Each mapped fragment counts once, before duplicate grouping. Percentages are shares of classified fragments.</p>");
     let strands = counts.classified();
@@ -676,6 +719,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         ]
     });
     number_table(&mut html, &["", column, "Share"], &rows);
+    fragment_mapq(&mut html, &mapping.fragment_mapq, mapping.mapped);
+    if let Some(bins) = &mapping.outer_5p_spans {
+        outer_5p_spans(&mut html, bins);
+    }
     if let Some((molecules, _)) = grouped
         && let Some(keys) = &molecules.key_counts
         && let Some(note) = unchecked_pairs(keys, column)
@@ -992,6 +1039,44 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_mapq_includes_twenty_and_uses_all_mapped_fragments() {
+        let mut scores = [0; super::super::FRAGMENT_MAPQ_BINS];
+        let mut html = String::new();
+        fragment_mapq(&mut html, &scores, 0);
+        assert!(html.contains("unavailable"));
+        assert!(!html.contains('%'));
+
+        html.clear();
+        for q in [0, 19, 20, 60] {
+            scores[q] = 1;
+        }
+        fragment_mapq(&mut html, &scores, 4);
+        assert_eq!(
+            html,
+            "<p>Fragment MAPQ ≥ 20 in 50.0% of 4 mapped fragments.</p>"
+        );
+    }
+
+    #[test]
+    fn estimated_span_uses_lower_middle_bin_and_open_ended_overflow() {
+        let mut bins = [0; super::super::OUTER_5P_BINS];
+        let mut html = String::new();
+        outer_5p_spans(&mut html, &bins);
+        assert!(html.is_empty());
+
+        bins[99] = 2;
+        bins[100] = 2;
+        outer_5p_spans(&mut html, &bins);
+        assert!(html.contains("4 eligible non-overlapping pairs"));
+        assert!(html.contains("median bin 991–1,000 bp"));
+
+        html.clear();
+        bins[100] += 1;
+        outer_5p_spans(&mut html, &bins);
+        assert!(html.contains("median bin ≥1,001 bp"));
+    }
 
     #[test]
     fn contig_table_is_bounded_and_breaks_ties_in_reference_order() {
