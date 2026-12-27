@@ -375,6 +375,33 @@ struct Candidate {
     arms: [Arm; 2],
 }
 
+/// Signed diagonal offsets in physical molecule order, one bit per displacement.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClipShifts(u8);
+
+impl ClipShifts {
+    const OFFSETS: [i64; 8] = [-4, -3, -2, -1, 1, 2, 3, 4];
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub(super) fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub(super) fn offsets(mut self) -> impl Iterator<Item = isize> {
+        std::iter::from_fn(move || {
+            if self.0 == 0 {
+                return None;
+            }
+            let bit = self.0.trailing_zeros();
+            self.0 &= self.0 - 1;
+            Some(Self::OFFSETS[bit as usize] as isize)
+        })
+    }
+}
+
 impl Candidate {
     fn score(self) -> i32 {
         self.arms[0].score + self.arms[1].score
@@ -382,11 +409,12 @@ impl Candidate {
 
     // An ungapped winner can hide a small indel by clipping one end. Require
     // support across the whole clip before paying for general search.
-    fn has_shifted_clip(
+    fn clip_shifts(
         &self,
         arms: &[&[u8]],
         reference: &CanonicalReference,
-    ) -> Result<bool, MapperError> {
+    ) -> Result<Option<[ClipShifts; 2]>, MapperError> {
+        let mut shifts = [ClipShifts::default(); 2];
         let reverse = self.orientation == GenomicOrientation::Reverse;
         for (i, arm) in self.arms[..arms.len()].iter().enumerate() {
             for (side, &len) in arm.clips.iter().enumerate() {
@@ -416,16 +444,17 @@ impl Candidate {
                 let Some(limit) = mismatches(start)?.checked_sub(5) else {
                     continue;
                 };
-                for shift in [-4, -3, -2, -1, 1, 2, 3, 4] {
+                for (bit, delta) in ClipShifts::OFFSETS.into_iter().enumerate() {
+                    let shift = if reverse { -delta } else { delta };
                     if let Some(p) = start.checked_add_signed(shift) {
                         if p <= contig.base_length - len as u64 && mismatches(p)? <= limit.min(2) {
-                            return Ok(true);
+                            shifts[i].0 |= 1 << bit;
                         }
                     }
                 }
             }
         }
-        Ok(false)
+        Ok(shifts.iter().any(|mask| mask.0 != 0).then_some(shifts))
     }
 }
 
@@ -525,7 +554,7 @@ pub(super) enum Probe {
 }
 
 /// Already checked against the same contig, in the original interpretation.
-/// The shifted clip is only a trigger and supplies no alignment evidence.
+/// Clip shifts propose continuations without contributing seed evidence.
 pub(super) struct Verified(pub(super) [Option<SeedAnchor>; 2]);
 
 impl Verified {
@@ -535,7 +564,11 @@ impl Verified {
 }
 
 impl Hit {
-    fn verified(&self, evidence: FragmentEvidenceView<'_, '_>) -> Verified {
+    fn verified(
+        &self,
+        evidence: FragmentEvidenceView<'_, '_>,
+        shifts: [ClipShifts; 2],
+    ) -> Verified {
         let reverse = self.best.orientation == GenomicOrientation::Reverse;
         let length: usize = ReadRole::ALL
             .iter()
@@ -574,6 +607,7 @@ impl Hit {
                 support_reference_start: reference.start,
                 support_reference_end: reference.end,
                 sampling: Sampling::NONE,
+                clip_shifts: shifts[i],
             })
         }))
     }
@@ -732,9 +766,9 @@ impl Scratch {
                     }
                     if hit.best.comparison == ComparisonPolicy::Dna
                         && hit.margin != 0
-                        && hit.best.has_shifted_clip(&arms[..n], reference)?
+                        && let Some(shifts) = hit.best.clip_shifts(&arms[..n], reference)?
                     {
-                        return Ok(Probe::Refine(hit.verified(evidence)));
+                        return Ok(Probe::Refine(hit.verified(evidence, shifts)));
                     }
                     if hit.rivals != 0
                         && hit.margin != 0

@@ -7,7 +7,7 @@ pub(super) use sampling::Sampling;
 
 use self::candidate::CandidateWindow;
 use super::error::MapperError;
-use super::tier1::Verified;
+use super::tier1::{ClipShifts, Verified};
 use crate::fragment::{FragmentEvidenceView, ObservedBlock};
 use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
@@ -97,6 +97,7 @@ impl SearchRoute {
             support_reference_start: seed.support_reference_start,
             support_reference_end: seed.support_reference_end,
             sampling: seed.sampling,
+            clip_shifts: ClipShifts::default(),
         }
     }
 }
@@ -113,6 +114,7 @@ pub(super) struct SeedAnchor {
     pub(super) support_reference_start: u64,
     pub(super) support_reference_end: u64,
     pub(super) sampling: Sampling,
+    pub(super) clip_shifts: ClipShifts,
 }
 
 impl SeedAnchor {
@@ -138,7 +140,9 @@ impl Verified {
         // A verified arm can contain mismatches or span several physical
         // search blocks. It provides a diagonal, never additional seed bases.
         for arm in self.0.into_iter().flatten() {
-            if !anchors.iter().any(|a| a.same_diagonal(&arm)) {
+            if let Some(seed) = anchors.iter_mut().find(|a| a.same_diagonal(&arm)) {
+                seed.clip_shifts.merge(arm.clip_shifts);
+            } else {
                 anchors.push(arm);
             }
         }
@@ -674,6 +678,7 @@ mod tests {
             support_reference_start: start,
             support_reference_end: start + 10,
             sampling: Sampling::NONE,
+            clip_shifts: ClipShifts::default(),
         };
         let mut anchors = Vec::with_capacity(capacity + 2);
         anchors.extend((0..capacity).map(|i| anchor(i as u64, 100, 110)));

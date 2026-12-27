@@ -997,6 +997,38 @@ fn winner_fragment_trim_cannot_select_either_copy() {
 }
 
 #[test]
+fn shifted_clips_keep_all_supported_offsets_on_both_arms_within_the_contig() {
+    // Alternating bases admit either odd displacement, except beyond the ends.
+    let bases = b"AC".repeat(100);
+    let fixture = Fixture::new(&bases);
+    let read = b"CA".repeat(50);
+    let candidate = Candidate {
+        orientation: GenomicOrientation::Forward,
+        comparison: ComparisonPolicy::Dna,
+        contig: 1,
+        arms: [
+            Arm {
+                len: 100,
+                clips: [15, 0],
+                ..Arm::default()
+            },
+            Arm {
+                start: 100,
+                len: 100,
+                clips: [0, 15],
+                ..Arm::default()
+            },
+        ],
+    };
+    let [left, right] = candidate
+        .clip_shifts(&[&read, &read], &fixture.reference)
+        .unwrap()
+        .unwrap();
+    assert_eq!(left.offsets().collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(right.offsets().collect::<Vec<_>>(), [-3, -1]);
+}
+
+#[test]
 fn shifted_clip_hands_off_the_original_reverse_arms() {
     let bases = random(500);
     let fixture = Fixture::new(&bases);
@@ -1025,6 +1057,7 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
         assert_eq!(left.orientation, GenomicOrientation::Reverse);
         assert_eq!(left.contig_id, 1);
         assert_eq!(left.support_reference_start, 70);
+        assert_eq!(left.clip_shifts.offsets().collect::<Vec<_>>(), [2]);
         if end == 210 {
             assert_eq!(left.raw_role, None);
             assert_eq!(left.physical, 0..140);
@@ -1032,11 +1065,38 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
         } else {
             assert_eq!(left.raw_role, Some(ReadRole::R2));
             assert_eq!(left.physical, 100..182);
-            let right = right.unwrap();
+            let right = right.as_ref().unwrap();
             assert_eq!(right.raw_role, Some(ReadRole::R1));
             assert_eq!(right.physical, 0..100);
             assert_eq!(right.support_reference_start, 230);
+            assert_eq!(right.clip_shifts.len(), 0);
         }
+
+        // Discovery already found the diagonal. Only the continuation is new.
+        let discover = |verified| {
+            crate::mapper::discovery::discover_one(
+                evidence,
+                context.reference,
+                context.index,
+                context.mode,
+                config(context).search_policy,
+                None,
+                verified,
+            )
+            .unwrap()
+        };
+        let ordinary = discover(None);
+        let refined = discover(Some(Verified([Some(left), right])));
+        assert_eq!(refined.anchors.len(), ordinary.anchors.len());
+        assert_eq!(refined.seed_observations(), ordinary.seed_observations());
+        assert_eq!(
+            refined
+                .anchors
+                .iter()
+                .flat_map(|a| a.clip_shifts.offsets())
+                .collect::<Vec<_>>(),
+            [2]
+        );
     }
 }
 
