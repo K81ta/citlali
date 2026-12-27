@@ -113,7 +113,7 @@ fn outer_5p_spans(html: &mut String, bins: &[u64]) {
         let unit = if total == 1 { "pair" } else { "pairs" };
         put!(
             html,
-            "<p>Estimated outer 5′ span for {} non-overlapping {unit} (median bin {range} bp).</p>",
+            "<p>Estimated outer 5′ span for {} eligible non-overlapping {unit} (median bin {range} bp).</p>",
             count(total)
         );
         break;
@@ -1069,7 +1069,7 @@ mod tests {
         bins[99] = 2;
         bins[100] = 2;
         outer_5p_spans(&mut html, &bins);
-        assert!(html.contains("4 non-overlapping pairs"));
+        assert!(html.contains("4 eligible non-overlapping pairs"));
         assert!(html.contains("median bin 991–1,000 bp"));
 
         html.clear();

@@ -211,6 +211,25 @@ mod tests {
     }
 
     #[test]
+    fn deletion_before_the_other_mate_does_not_extend_the_first_piece() {
+        let mut record = pair();
+        let source = &mut record.sources[0];
+        source.intervals[1].reference_start = 7;
+        source.intervals.insert(
+            1,
+            AlignedInterval {
+                op: AlignedOp::Deletion,
+                length: 2,
+                read_start: [None; 2],
+                reference_start: 5,
+            },
+        );
+        let mut pieces = source.mate_alignments(ReadRole::R1);
+        assert_eq!(pieces.next(), Some(&source.intervals[..1]));
+        assert_eq!(pieces.next(), None);
+    }
+
+    #[test]
     fn internal_deletions_preserve_a_piece_but_raw_or_reference_gaps_split_it() {
         let mut record = pair();
         record.sources[0].intervals = vec![
