@@ -379,7 +379,7 @@ struct MaskCounts {
     microhomology_shift: u64,
     uncertain_extension: u64,
     unanchored_tail: u64,
-    state_dependent_cpg: u64,
+    state_dependent: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -387,7 +387,6 @@ pub(crate) enum Mask {
     MicrohomologyShift,
     UncertainExtension,
     UnanchoredTail,
-    StateDependentCpg,
 }
 
 /// Count an atom for the first pass that withdraws it.
@@ -400,8 +399,21 @@ pub(crate) fn masked(pass: Mask, certain: bool) {
             Mask::MicrohomologyShift => &mut trace.masked_atoms.microhomology_shift,
             Mask::UncertainExtension => &mut trace.masked_atoms.uncertain_extension,
             Mask::UnanchoredTail => &mut trace.masked_atoms.unanchored_tail,
-            Mask::StateDependentCpg => &mut trace.masked_atoms.state_dependent_cpg,
         } += 1;
+    });
+}
+
+/// Count only certain atoms that passed the original confidence test.
+pub(crate) fn trace_state_dependent(source: &AlignedSource, shared: &[std::ops::Range<u64>]) {
+    mapping(|trace| {
+        for interval in source.intervals.iter().filter(|i| i.is_certain()) {
+            let coordinates = interval.reference_start..interval.reference_end();
+            trace.masked_atoms.state_dependent += coordinates
+                .filter(|&coord| {
+                    source.accepts(coord) && !shared.iter().any(|r| r.contains(&coord))
+                })
+                .count() as u64;
+        }
     });
 }
 
@@ -581,7 +593,7 @@ impl AcceptanceTally {
     ) {
         let bases = interval.read_start.iter().flatten().count() as u64;
         self.without_coordinate -= bases;
-        *match &source.acceptance {
+        *match source.effective_acceptance() {
             Some(BaseAcceptance::Unrivaled) => &mut self.no_close_competitor,
             Some(BaseAcceptance::Shared(_)) if accepted => &mut self.shared_by_close_competitors,
             _ => &mut self.rejected,
@@ -1009,7 +1021,7 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         masks.microhomology_shift += m.masked_atoms.microhomology_shift;
         masks.uncertain_extension += m.masked_atoms.uncertain_extension;
         masks.unanchored_tail += m.masked_atoms.unanchored_tail;
-        masks.state_dependent_cpg += m.masked_atoms.state_dependent_cpg;
+        masks.state_dependent += m.masked_atoms.state_dependent;
         let a = &f.quantification.acceptance;
         acceptance.no_close_competitor += a.no_close_competitor;
         acceptance.shared_by_close_competitors += a.shared_by_close_competitors;

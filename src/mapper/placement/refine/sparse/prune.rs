@@ -233,9 +233,9 @@ impl Half {
 /// What the light passes know about the lines of a lattice.
 pub(super) struct Estimate {
     /// Best score of a complete path through each line. A cytosine that was
-    /// read as methylated matches either state here. If the CpGs of the source
+    /// read as methylated matches either state here. If the cytosines of the source
     /// had been read as unmethylated, the source would keep its score, but a
-    /// copy with TpG would gain. No copy that then comes close may be dropped.
+    /// copy with T would gain. No copy that then comes close may be dropped.
     through: Vec<i64>,
     /// Score of the best path that ends on the line, as the read is.
     ending: Vec<i64>,
@@ -401,7 +401,7 @@ impl Lattice<'_> {
     }
 
     /// Find the best paths through each line, and allow for the methylated
-    /// CpGs of the sources on these routes.
+    /// cytosines of the sources on these routes.
     pub(super) fn relax(
         &self,
         estimate: &mut Estimate,

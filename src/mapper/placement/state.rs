@@ -4,8 +4,10 @@ use super::refine::{affine_score, RefinementScratch};
 use super::*;
 use crate::mapper::align::{AlignmentPolicy, MethConversion};
 use crate::mapper::alignment_semantics::{
-    emission_upper, gap_band, genomic_likelihoods, prepare_reference_base, EmissionUpper,
+    emission_upper, gap_band, genomic_likelihoods, iupac_mask, orient_mask, prepare_reference_base,
+    EmissionUpper,
 };
+#[cfg(test)]
 use crate::mapper::evidence::RawObservationId;
 use crate::mapper::mapq::{margin_phred, sufficient};
 
@@ -25,94 +27,202 @@ fn atoms_along_reference(c: &Component) -> impl ExactSizeIterator<Item = usize> 
     })
 }
 
+/// Storage shared by all exact comparisons of a fragment.
+struct StateScratch {
+    rows: Vec<Row>,
+    classes: Vec<u8>,
+    affine: RefinementScratch,
+    memory: MemoryAccount,
+}
+
+impl StateScratch {
+    fn new(mapper: &Mapper<'_>, n: usize, m: usize) -> Result<Self, MapperError> {
+        let mut memory = mapper.scratch_account();
+        memory.ensure(n * size_of::<Row>() + m)?;
+        Ok(Self {
+            rows: Vec::with_capacity(n),
+            classes: Vec::with_capacity(m),
+            affine: RefinementScratch::default(),
+            memory,
+        })
+    }
+}
+
 impl Mapper<'_> {
-    /// Tell for each source whether it would lose its confidence if its CpGs
-    /// had been read as unmethylated. Where another copy has TpG, a retained
-    /// C excludes that copy but T matches both. Only methylated molecules
-    /// would then be counted, so the source cannot inform a methylation level.
-    ///
-    /// Every retained competitor is rescored, also one that overlaps the
-    /// source: in a tandem repeat it puts the same read base elsewhere.
+    /// Change the same raw observations in every placement. Original
+    /// acceptance still applies, so only a narrowing margin can remove calls.
     pub(super) fn state_dependent(
         &self,
         candidates: &[Ranked],
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
-        search_limited: bool,
+        overflow: Overflow,
         scratch: &mut FinalizerScratch,
-        paths: &mut SelectedPaths,
-    ) -> Result<Vec<bool>, MapperError> {
+        result: &mut MappingResult,
+    ) -> Result<(), MapperError> {
         let (selected, competitors) = candidates.split_first().expect("a selected placement");
-        let mut dependent = vec![false; groups.len()];
-        if competitors.is_empty() {
-            return Ok(dependent);
+        result.state_dependent = vec![false; groups.len()];
+        if competitors.is_empty()
+            || !selected
+                .components
+                .iter()
+                .any(|c| matches!(c.comparison, ComparisonPolicy::Meth(_)))
+        {
+            return Ok(());
         }
-        for (group, dependent) in groups.iter().zip(&mut dependent) {
+        let mut memory = self.scratch_account();
+        memory.ensure(competitors.len() * size_of::<&Ranked>())?;
+        let mut close = Vec::with_capacity(competitors.len());
+        let mut scores = None;
+        for (index, group) in groups.iter().enumerate() {
             let source = &selected.components[group.clone()];
             let ComparisonPolicy::Meth(conversion) = source[0].comparison else {
                 continue;
             };
-            let mut memory = self.scratch_account();
-            let methylated = self.methylated_cpgs(
+            let mut source_memory = self.scratch_account();
+            let methylated = self.retained_cytosines(
                 relation,
                 source,
                 conversion,
-                &mut memory,
+                &mut source_memory,
                 group.start,
                 scratch,
-                paths,
+                &mut result.paths,
             )?;
-            if methylated.is_empty() {
+            if !methylated.contains(&true) {
                 continue;
             }
-            // Both strands of a fragment see the same change of its bases.
+            let scores = match &mut scores {
+                Some(scores) => scores,
+                None => {
+                    let (n, m) = candidates
+                        .iter()
+                        .flat_map(|p| &p.components)
+                        .fold((0usize, 0usize), |(n, m), c| {
+                            (n.max(c.end - c.first), m.max(span_length(c)))
+                        });
+                    scores.insert(StateScratch::new(self, n, m)?)
+                }
+            };
             let conversion = match (source[0].span.orientation, conversion) {
                 (GenomicOrientation::Forward, same) => same,
                 (GenomicOrientation::Reverse, MethConversion::C2T) => MethConversion::G2A,
                 (GenomicOrientation::Reverse, MethConversion::G2A) => MethConversion::C2T,
             };
-            let delta = |relation: &Relation, c: &Component| -> Result<i64, MapperError> {
-                Ok(self.rescore_component(relation, c, &methylated, conversion)? - c.score)
+            let mut delta = |relation: &Relation, c: &Component| -> Result<i64, MapperError> {
+                Ok(self.rescore_component(relation, c, &methylated, conversion, scores)? - c.score)
             };
             let mut source_deltas = Vec::with_capacity(source.len());
             for s in source {
                 source_deltas.push(delta(relation, s)?);
             }
             let source_gain: i64 = source_deltas.iter().sum();
+            let best = selected.score + source_gain;
+            let mut tied = false;
+            close.clear();
             for competitor in competitors {
                 let other = self.profiles.relation(competitor.relation);
+                let preserved = |c: &Component| {
+                    source.iter().position(|s| {
+                        same_component_assignment(&self.profiles, relation, s, &other, c)
+                    })
+                };
+                let matters = |gain| {
+                    gain > source_gain
+                        && !sufficient(
+                            margin_phred(best, competitor.score + gain),
+                            result.search_limited,
+                        )
+                };
+                // Every retained component has already been refined between
+                // fixed ends. Omitted coarse paths have no such baseline.
+                let upper = competitor
+                    .components
+                    .iter()
+                    .map(|c| match preserved(c) {
+                        Some(i) => source_deltas[i],
+                        None => self.gain_bound(&other, c, &methylated, conversion),
+                    })
+                    .sum();
+                if !matters(upper) {
+                    continue;
+                }
                 let mut gain = 0;
                 for c in &competitor.components {
-                    let preserved = source.iter().position(|s| {
-                        same_component_assignment(&self.profiles, relation, s, &other, c)
-                    });
-                    gain += match preserved {
+                    gain += match preserved(c) {
                         Some(i) => source_deltas[i],
                         None => delta(&other, c)?,
                     };
                 }
-                if gain > source_gain
-                    && !sufficient(
-                        margin_phred(selected.score + source_gain, competitor.score + gain),
-                        search_limited,
-                    )
-                {
-                    *dependent = true;
-                    break;
+                if matters(gain) {
+                    tied |= competitor.score + gain >= best;
+                    close.push(competitor);
                 }
             }
+            if close.is_empty() {
+                continue;
+            }
+            result.state_dependent[index] = true;
+            // A truncated witness list cannot certify coordinates for a
+            // source that an omitted path could move. On a limited tie a
+            // partial source may also have copies outside the search.
+            let partial = || {
+                !source.iter().any(|c| {
+                    ReadRole::ALL.into_iter().any(|role| {
+                        let evidence = self.profiles.evidence;
+                        evidence.observation_interval(role, c.first..c.end, relation.length)
+                            == Some(evidence.template_offsets(role))
+                    })
+                })
+            };
+            if result
+                .component_confidence
+                .get(index)
+                .is_some_and(|source| source.evidence.unresolved_competitor)
+                || overflow.coarse_all
+                || overflow.unchecked_score.is_some()
+                || overflow.checked_score.is_some()
+                || overflow
+                    .coarse_changed
+                    .checked_shr(index as u32)
+                    .is_some_and(|bits| bits & 1 != 0)
+                || ((tied || result.equal_best_distinct_identity)
+                    && result.search_limited
+                    && partial())
+            {
+                continue;
+            }
+            let mut ranges = Vec::with_capacity(source.len());
+            for c in source {
+                if let Some(range) = self.shared_range(
+                    relation,
+                    c,
+                    self.ungapped(relation, c),
+                    close.iter().copied(),
+                ) {
+                    ranges.push(range);
+                }
+            }
+            if !ranges.is_empty() {
+                if result.state_shared.is_empty() {
+                    result.state_shared.reserve_exact(groups.len());
+                    result.state_shared.resize_with(groups.len(), Vec::new);
+                }
+                result.state_shared[index] = ranges;
+            }
         }
-        Ok(dependent)
+        Ok(())
     }
 
     fn scratch_account(&self) -> MemoryAccount {
         MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes)
     }
 
-    /// Observations of the CpGs of a source that were read as methylated,
-    /// in order. `memory` keeps the credit of the result.
+    /// Only change observations matching the winning reference C (G on the
+    /// opposite strand). A C at reference T can be a true variant. Mates
+    /// that disagree must not exchange their states.
     #[allow(clippy::too_many_arguments)]
-    fn methylated_cpgs(
+    fn retained_cytosines(
         &self,
         relation: &Relation,
         source: &[Component],
@@ -121,17 +231,19 @@ impl Mapper<'_> {
         first_component: usize,
         scratch: &mut FinalizerScratch,
         paths: &mut SelectedPaths,
-    ) -> Result<Vec<RawObservationId>, MapperError> {
-        let atoms: usize = source.iter().map(|s| s.end - s.first).sum();
+    ) -> Result<Vec<bool>, MapperError> {
         let longest = source.iter().map(|s| s.end - s.first).max().unwrap_or(0);
-        // Up to two mate observations per atom, and one score change per
-        // component for the caller.
         memory.ensure(
-            2 * atoms * size_of::<RawObservationId>()
+            self.profiles.len() * size_of::<bool>()
                 + longest * size_of::<Option<u64>>()
                 + source.len() * size_of::<i64>(),
         )?;
-        let mut observations = Vec::with_capacity(2 * atoms);
+        let base = match conversion {
+            MethConversion::C2T => b'C',
+            MethConversion::G2A => b'G',
+        };
+        let expected = iupac_mask(base).unwrap();
+        let mut observations = vec![false; self.profiles.len()];
         for (index, s) in source.iter().enumerate() {
             let coordinates =
                 self.aligned_coordinates(relation, s, first_component + index, scratch, paths)?;
@@ -139,18 +251,31 @@ impl Mapper<'_> {
                 let Some(coordinate) = coordinate else {
                     continue;
                 };
-                let [a, cytosine, g, t] = self.profiles.likelihood(relation, q, s.span.orientation);
-                let retained = match conversion {
-                    MethConversion::C2T => cytosine > t,
-                    MethConversion::G2A => g > a,
-                };
-                if retained && is_cpg(self.reference, s.span.contig, coordinate, conversion)? {
-                    observations.extend(self.profiles.atom(relation, q).observations());
+                for raw in self.profiles.atom(relation, q).observations() {
+                    if !relation.retains(raw.mate(), raw.raw_offset()) {
+                        continue;
+                    }
+                    let observation = crate::mapper::evidence::raw_observation(
+                        self.profiles.evidence,
+                        raw,
+                        s.span.orientation,
+                    );
+                    let observed = iupac_mask(observation.raw_base).expect("validated observation");
+                    if orient_mask(observed, observation.orientation) == expected
+                        && self
+                            .profiles
+                            .evidence
+                            .mapping_eligible(raw.mate(), raw.raw_offset())
+                        && self
+                            .reference
+                            .base_by_internal_id(s.span.contig, coordinate)?
+                            == base
+                    {
+                        observations[self.profiles.observation_index(raw)] = true;
+                    }
                 }
             }
         }
-        observations.sort_unstable();
-        observations.dedup();
         Ok(observations)
     }
 
@@ -223,29 +348,73 @@ impl Mapper<'_> {
         Ok(coordinates)
     }
 
+    /// An atom can be inserted (zero gain) or use one reference class.
+    /// Maximizing each independently bounds even a changed optimal path.
+    fn gain_bound(
+        &self,
+        relation: &Relation,
+        c: &Component,
+        mask: &[bool],
+        conversion: MethConversion,
+    ) -> i64 {
+        (c.first..c.end)
+            .filter(|&q| {
+                self.profiles
+                    .atom(relation, q)
+                    .observations()
+                    .any(|raw| mask[self.profiles.observation_index(raw)])
+            })
+            .map(|q| {
+                let old = self.row(
+                    self.profiles.likelihood(relation, q, c.span.orientation),
+                    c.comparison,
+                );
+                let new = self.row(
+                    self.profiles.likelihood_swapping(
+                        relation,
+                        q,
+                        c.span.orientation,
+                        conversion,
+                        mask,
+                    ),
+                    c.comparison,
+                );
+                new.into_iter()
+                    .zip(old)
+                    .map(|(new, old)| new - old)
+                    .fold(0, i64::max)
+            })
+            .sum()
+    }
+
     /// The optimal score of a component between its fixed ends if the given
     /// observations had been read in the other state.
     fn rescore_component(
         &self,
         relation: &Relation,
         c: &Component,
-        methylated: &[RawObservationId],
+        methylated: &[bool],
         fragment_conversion: MethConversion,
+        scratch: &mut StateScratch,
     ) -> Result<i64, MapperError> {
         let changed = |q| {
             self.profiles
                 .atom(relation, q)
                 .observations()
-                .any(|raw| methylated.binary_search(&raw).is_ok())
+                .any(|raw| methylated[self.profiles.observation_index(raw)])
         };
         if !(c.first..c.end).any(changed) {
             return Ok(c.score);
         }
         let n = c.end - c.first;
         let m = span_length(c);
-        let mut memory = self.scratch_account();
-        memory.ensure(n * size_of::<Row>() + m)?;
-        let mut rows = Vec::with_capacity(n);
+        let StateScratch {
+            rows,
+            classes,
+            affine,
+            memory,
+        } = scratch;
+        rows.clear();
         // The present path loses at most this much, which bounds the optimum
         // from below.
         let mut loss = 0;
@@ -275,18 +444,22 @@ impl Mapper<'_> {
             }
             rows.push(row);
         }
-        let classes = self.reference_classes(c.span)?;
+        classes.clear();
+        self.reference
+            .append_sequence(c.span.contig, c.span.start, m as u64, classes, |base| {
+                prepare_reference_base(base).score_class()
+            })?;
         let mut lower = c.score - loss;
         if n == m {
             let diagonal = rows
                 .iter()
-                .zip(&classes)
+                .zip(classes.iter())
                 .map(|(row, &class)| row[usize::from(class)])
                 .sum();
             lower = lower.max(diagonal);
         }
         let mut upper = EmissionUpper::default();
-        for row in &rows {
+        for row in rows.iter() {
             upper.include(row.iter().copied().max().unwrap());
         }
         let band = gap_band(
@@ -300,10 +473,15 @@ impl Mapper<'_> {
         if band == (0, 0) {
             return Ok(lower);
         }
-        memory.ensure(n * size_of::<Row>() + m + RefinementScratch::bytes(m))?;
+        let width = classes.capacity();
+        let bytes = rows.capacity() * size_of::<Row>() + width + RefinementScratch::bytes(width);
+        if memory.accounted_bytes < bytes {
+            memory.ensure(bytes)?;
+            *affine = RefinementScratch::new(width);
+        }
         Ok(affine_score(
-            &mut RefinementScratch::new(m),
-            &rows,
+            affine,
+            rows,
             m,
             |r| usize::from(classes[r]),
             band,
@@ -332,6 +510,7 @@ impl Mapper<'_> {
 
     /// Reference classes of a span in ascending order. The scores are oriented
     /// instead of the bases, so nothing is complemented.
+    #[cfg(test)]
     fn reference_classes(&self, span: CanonicalSpan) -> Result<Vec<u8>, MapperError> {
         let mut bases = self.reference_bases(span)?;
         for base in &mut bases {
@@ -339,26 +518,6 @@ impl Mapper<'_> {
         }
         Ok(bases)
     }
-}
-
-/// Whether a coordinate holds the convertible base of a CpG.
-pub(crate) fn is_cpg(
-    reference: &CanonicalReference,
-    contig: u64,
-    coordinate: u64,
-    conversion: MethConversion,
-) -> crate::reference::Result<bool> {
-    let base = |p| reference.base_by_internal_id(contig, p);
-    Ok(match conversion {
-        MethConversion::C2T => {
-            base(coordinate)? == b'C'
-                && coordinate + 1 < reference.contigs()[contig as usize].base_length
-                && base(coordinate + 1)? == b'G'
-        }
-        MethConversion::G2A => {
-            base(coordinate)? == b'G' && coordinate > 0 && base(coordinate - 1)? == b'C'
-        }
-    })
 }
 
 #[cfg(test)]
@@ -654,9 +813,21 @@ mod tests {
                 let displayed = left_aligned(mapper, &relation, &component, &coordinates);
                 shifted += usize::from(displayed != coordinates);
                 assert_eq!(actual, displayed, "{round}");
+                let mut mask = vec![false; mapper.profiles.len()];
+                for &raw in &swapped {
+                    mask[mapper.profiles.observation_index(raw)] = true;
+                }
+                let upper = mapper.gain_bound(&relation, &component, &mask, fragment_conversion);
+                assert!(expected - score <= upper, "round {round}");
                 assert_eq!(
                     mapper
-                        .rescore_component(&relation, &component, &swapped, fragment_conversion)
+                        .rescore_component(
+                            &relation,
+                            &component,
+                            &mask,
+                            fragment_conversion,
+                            &mut StateScratch::new(mapper, 7, 7).unwrap()
+                        )
                         .unwrap(),
                     expected,
                     "{round}"
@@ -1184,16 +1355,166 @@ mod tests {
             relation: relation.identity,
             components,
         };
+        let mut result = MappingResult::unmapped(false);
         mapper
             .state_dependent(
                 &[ranked(0, selected), ranked(-margin, competitor)],
                 relation,
                 std::slice::from_ref(&group),
-                false,
+                Overflow::default(),
                 &mut FinalizerScratch::new(),
-                &mut SelectedPaths::default(),
+                &mut result,
             )
-            .unwrap()[0]
+            .unwrap();
+        result.state_dependent[0]
+    }
+
+    #[test]
+    fn discordant_mates_change_only_the_retained_observation() {
+        for (conversion, reference, r1, r2) in
+            [(C2T, b"CC", b"CT", b"GA"), (G2A, b"GG", b"GA", b"CT")]
+        {
+            let reference = open_reference(&[reference]);
+            let reads = [r1, r2].map(|s| (s.to_vec(), vec![b'I'; 2]));
+            with_mapper(&reference, &reads, CHEAP_GAPS, &budget(), |mapper| {
+                let relation = mapper.profiles.relation(RelationKey::Overlap {
+                    raw_fragment_length: 2,
+                });
+                assert!(mapper.profiles.conflicting_states(&relation));
+                let mut source = ungapped(mapper, &relation, 0, 0..2, 0);
+                source.comparison = ComparisonPolicy::Meth(conversion);
+                source.score = Paths::diagonal(mapper, &relation, &source);
+                let mask = mapper
+                    .retained_cytosines(
+                        &relation,
+                        &[source],
+                        conversion,
+                        &mut mapper.scratch_account(),
+                        0,
+                        &mut FinalizerScratch::new(),
+                        &mut SelectedPaths::default(),
+                    )
+                    .unwrap();
+                assert_eq!(mask, [true, false, true, false]);
+                for q in 0..2 {
+                    let [a, c, g, t] = mapper
+                        .profiles
+                        .likelihood_swapping(&relation, q, Forward, conversion, &mask);
+                    assert!(if conversion == C2T { t > c } else { a > g });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_read_c_at_reference_t_is_not_flipped_between_a_and_g_paralogs() {
+        let (read, original) = copies();
+        let mut other = original.clone();
+        assert_eq!(original[19], b'A');
+        other[19] = b'G';
+        assert_eq!((read[20], original[20]), (b'C', b'T'));
+        let reference = open_reference(&[&original, &other]);
+        let policy =
+            crate::mapper::policy::ProductionMappingPolicy::for_reference(AnalysisMode::Meth, 100)
+                .score;
+        let quality = vec![b'I'; read.len()];
+        with_mapper(
+            &reference,
+            &[(read, quality)],
+            policy,
+            &budget(),
+            |mapper| {
+                let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+                let [winner, copy] =
+                    [0, 1].map(|id| ungapped(mapper, &relation, id, 0..relation.length, 0));
+                let mask = mapper
+                    .retained_cytosines(
+                        &relation,
+                        &[winner],
+                        C2T,
+                        &mut mapper.scratch_account(),
+                        0,
+                        &mut FinalizerScratch::new(),
+                        &mut SelectedPaths::default(),
+                    )
+                    .unwrap();
+                assert!(!mask.contains(&true));
+                let margin = winner.score - copy.score;
+                assert!(sufficient(margin_phred(winner.score, copy.score), false));
+                assert!(!is_dependent(
+                    mapper,
+                    &relation,
+                    vec![winner],
+                    0..1,
+                    vec![copy],
+                    margin
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn a_new_tie_keeps_only_the_shared_mate_unless_the_limited_source_is_partial() {
+        let left = b"ACGATATTAGTAGTTAGAAT";
+        let right = b"TATTACAGGTAGTTATAATG";
+        let mut copy = *right;
+        copy[5] = b'T';
+        let reference = open_reference(&[&[left.as_slice(), right, &copy].concat()]);
+        let r2 = right
+            .iter()
+            .rev()
+            .map(|base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let reads = [(left.to_vec(), vec![b'I'; 20]), (r2, vec![b'I'; 20])];
+        let policy =
+            crate::mapper::policy::ProductionMappingPolicy::for_reference(AnalysisMode::Meth, 100)
+                .score;
+        with_mapper(&reference, &reads, policy, &budget(), |mapper| {
+            let relation = mapper.profiles.relation(RelationKey::Separated);
+            let check = |trim: usize, limited, overflow| {
+                let first = ungapped(mapper, &relation, 0, trim..20, trim as u64);
+                let candidates = [20, 40].map(|start| {
+                    let second = ungapped(mapper, &relation, 0, 20..40 - trim, start);
+                    Ranked {
+                        score: first.score + second.score,
+                        relation: relation.identity,
+                        components: vec![first, second],
+                    }
+                });
+                let mut result = MappingResult::unmapped(limited);
+                mapper
+                    .state_dependent(
+                        &candidates,
+                        &relation,
+                        std::slice::from_ref(&(0..2)),
+                        overflow,
+                        &mut FinalizerScratch::new(),
+                        &mut result,
+                    )
+                    .unwrap();
+                assert_eq!(result.state_dependent, [true]);
+                result.state_shared
+            };
+            let full = check(0, true, Overflow::default());
+            assert_eq!(full[0].len(), 1);
+            assert_eq!(full[0][0], 0..20);
+            assert_eq!(check(1, false, Overflow::default())[0][0], 1..20);
+            assert!(check(1, true, Overflow::default()).is_empty());
+            assert!(check(
+                0,
+                false,
+                Overflow {
+                    coarse_all: true,
+                    ..Overflow::default()
+                }
+            )
+            .is_empty());
+        });
     }
 
     #[test]
@@ -1218,10 +1539,11 @@ mod tests {
                     ungapped(mapper, &relation, contig, atoms, start)
                 };
                 let source = at(0, 0..40);
-                let methylated = [RawObservationId::new(ReadRole::R1, 15)];
+                let mut methylated = vec![false; 40];
+                methylated[15] = true;
                 assert_eq!(
                     mapper
-                        .methylated_cpgs(
+                        .retained_cytosines(
                             &relation,
                             &[source],
                             C2T,
@@ -1235,7 +1557,13 @@ mod tests {
                 );
                 let gain = |c: &Component| {
                     mapper
-                        .rescore_component(&relation, c, &methylated, C2T)
+                        .rescore_component(
+                            &relation,
+                            c,
+                            &methylated,
+                            C2T,
+                            &mut StateScratch::new(mapper, 40, 40).unwrap(),
+                        )
                         .unwrap()
                         - c.score
                 };
@@ -1265,6 +1593,16 @@ mod tests {
                     )
                 };
                 assert!(judge(vec![other]));
+                // An independent difference can leave a sufficient margin
+                // after the retained base loses all distinguishing power.
+                assert!(!is_dependent(
+                    mapper,
+                    &relation,
+                    vec![source],
+                    0..1,
+                    vec![other],
+                    substitution + (5 << 32)
+                ));
                 assert!(!judge(vec![at(1, 16..40)]));
                 // A preserved source next to another arm that changed.
                 let (left, right) = (at(0, 0..25), at(0, 25..40));
@@ -1314,7 +1652,7 @@ mod tests {
                     source.score = Paths::best(mapper, &relation, source).0;
                     let mut memory = mapper.scratch_account();
                     let methylated = mapper
-                        .methylated_cpgs(
+                        .retained_cytosines(
                             &relation,
                             &[source],
                             C2T,
@@ -1325,7 +1663,13 @@ mod tests {
                         )
                         .unwrap();
                     let gain = mapper
-                        .rescore_component(&relation, &source, &methylated, C2T)
+                        .rescore_component(
+                            &relation,
+                            &source,
+                            &methylated,
+                            C2T,
+                            &mut StateScratch::new(mapper, 6, 6).unwrap(),
+                        )
                         .unwrap()
                         - source.score;
                     if gain == 0 {

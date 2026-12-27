@@ -670,7 +670,8 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
     for (case, tied, decoys) in [
         ("late", true, 6),
         ("early", true, 6),
-        ("unique", false, 6),
+        ("unique", false, 0),
+        ("conversion-only", false, 6),
         ("late-high", true, 148),
     ] {
         let mut fasta = [b">true-a\n", true_copy.as_slice(), b"\n"].concat();
@@ -734,8 +735,10 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
                     // Sampling can hide the last copy from the overlap search.
                     // The unresolved competitor must still prevent a call.
                     assert!(mapq < 20, "{case} {mode} MAPQ {mapq}");
+                } else if tied {
+                    assert_eq!(mapq, 0, "{case} {mode}");
                 } else {
-                    assert_eq!(mapq == 0, tied, "{case} {mode}");
+                    assert!(mapq >= 20, "{case} {mode} MAPQ {mapq}");
                 }
             }
             let mut coverage = String::new();
@@ -744,15 +747,19 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
             )
             .read_to_string(&mut coverage)
             .unwrap();
+            // Retained Cs distinguish the winner from the decoys in BAM.
+            // After conversion, the same observations fit every copy equally well.
+            let withheld = tied || decoys > 0;
             assert_eq!(
                 coverage.is_empty(),
-                tied,
+                withheld,
                 "{case} {mode}: only the unique fragment contributes coverage"
             );
             let html = fs::read_to_string(output.join("citlali.html")).unwrap();
             assert_eq!(
                 html.contains("No CpG has a methylated or unmethylated call."),
-                tied
+                withheld,
+                "{case} {mode}"
             );
         }
     }

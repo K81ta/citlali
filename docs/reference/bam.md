@@ -85,7 +85,7 @@ The MAPQ is calculated during mapping and [stored in the fragment file](fragment
 
 Fragments are grouped as duplicates if their mates have the same **unclipped 5′ ends** and orientations and, for WGBS, the same conversion strands. The unclipped end is where the first base of the read would lie if every base before the first aligned one were aligned as well: `position - offset` for a read on the forward strand, and `position + 1 + offset` for a read on the reverse strand. Copies whose 5′ ends are soft-clipped by different lengths, for example at a tail, a primer or a sequencing error, therefore stay together. The end can lie outside the contig.
 
-For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#cpgs-that-count-only-when-methylated) play no role in the comparison.
+For a pair with two placed mates, both ends must match. The ends come from the displayed alignment. MAPQ and [withheld methylation calls](methylation.md#when-placement-depends-on-cytosine-conversion) play no role in the comparison.
 
 Single-end input uses the read’s own 5′ end and, if the read runs into an adapter, the resolved fragment length. Molecules that start at the same base but end at different ones, such as 72 bp and 88 bp cell-free DNA fragments, then stay separate. Reads without a resolved length, because they end inside the fragment or were trimmed beforehand, are compared only with each other. A sequencing error in the adapter can hide the length of one copy, which is then counted as a separate molecule.
 

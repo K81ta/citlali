@@ -28,9 +28,9 @@ When a fragment fits several places equally well, the BAM shows one of them with
 
 In a chimeric fragment, bases inserted at the junction can match the neighboring reference by chance. If they were not converted, CITLALI counts their cytosines as methylated. It does not look for such inserts, so a library with many long unconverted inserts can show too much methylation next to junctions. See [inserted bases at a junction](methylation.md#inserted-bases-at-a-junction).
 
-## Similar copies can reduce CpG coverage
+## Similar copies can reduce cytosine coverage
 
-Where another copy of a sequence has TpG or CpA in place of a CpG, only methylated molecules may be placed with confidence. If the search retained such a copy as a competing placement, CITLALI withholds the CpG calls of the source to avoid a bias toward methylation. Similar repeats and paralogs can therefore have little or no CpG coverage. A copy that the search did not retain has no effect, so this does not exclude every such CpG in the genome. See [CpGs that count only when methylated](methylation.md#cpgs-that-count-only-when-methylated).
+A C in one copy and a T in another can make placement depend on conversion. The same applies to G and A on the opposite strand. CITLALI can withhold calls at ambiguous positions in any cytosine context while keeping positions shared by both copies. If the search retains an alternate copy only as part of a split alignment, the full copy can escape the conversion check. Some bias may therefore remain. See [when placement depends on cytosine conversion](methylation.md#when-placement-depends-on-cytosine-conversion).
 
 ## Outside the current scope
 

@@ -301,33 +301,3 @@ pub(super) fn mask_uncertain_extensions(
     }
     Ok(())
 }
-
-/// Trace the certain CpGs that a source withholds because its confidence rests
-/// on methylated reads. They are still marked as certain.
-#[cfg(feature = "diagnostics")]
-pub(super) fn trace_state_dependent_cpgs(
-    placement: &DetailedPlacement,
-    reference: &CanonicalReference,
-    state_dependent: &[bool],
-    certain: &Certainty,
-) -> crate::reference::Result<()> {
-    let sources = placement.segments.iter().zip(state_dependent);
-    for piece in sources.filter(|&(_, &d)| d).flat_map(|(source, _)| source) {
-        let (Some(span), Some(ComparisonPolicy::Meth(conversion))) = (piece.span, piece.chemistry)
-        else {
-            continue;
-        };
-        for column in &piece.columns {
-            let (Some(atom), Some(coordinate)) = (column.atom, column.reference_coordinate) else {
-                continue;
-            };
-            if crate::mapper::placement::is_cpg(reference, span.contig, coordinate, conversion)? {
-                crate::diagnostics::masked(
-                    crate::diagnostics::Mask::StateDependentCpg,
-                    certain.contains(atom),
-                );
-            }
-        }
-    }
-    Ok(())
-}

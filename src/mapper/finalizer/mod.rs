@@ -5,8 +5,9 @@
 
 use crate::fragment::{FragmentEvidenceView, FragmentExtent};
 use crate::fragment_record::{
-    AlignedInterval, AlignedOp, AlignedSource, CapturedFragmentRecord, ChemistryComparison,
-    FragmentRecord, GenomicOrientation, PhysicalFragmentFacts, PhysicalResolution, RawTemplateRead,
+    AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, CapturedFragmentRecord,
+    ChemistryComparison, FragmentRecord, GenomicOrientation, PhysicalFragmentFacts,
+    PhysicalResolution, RawTemplateRead,
 };
 use crate::input::{ReadRole, ReadView};
 use crate::mapper::align::{
@@ -337,6 +338,7 @@ pub(crate) fn finalize_fragment(
         mapq_evidence,
         component_confidence,
         state_dependent,
+        state_shared,
         mut paths,
         ..
     } = proof;
@@ -405,9 +407,6 @@ pub(crate) fn finalize_fragment(
             )
         })
         .map_err(|error| MapperError::Invalid(error.to_string()))?;
-        #[cfg(feature = "diagnostics")]
-        common::trace_state_dependent_cpgs(&detailed, reference, &state_dependent, &certain)
-            .map_err(|error| MapperError::Invalid(error.to_string()))?;
         Some(certain)
     } else {
         None
@@ -439,21 +438,30 @@ pub(crate) fn finalize_fragment(
     let sources = (detailed.segments.iter())
         .zip(&component_confidence)
         .zip(state_dependent)
-        .map(|((segment, component), state_dependent)| {
+        .enumerate()
+        .map(|(index, ((segment, component), affected))| {
             let span = (segment.iter())
                 .find_map(|piece| piece.span)
                 .expect("finalized genomic segment has an anchor");
-            AlignedSource {
+            let mut source = AlignedSource {
                 contig_id: span.contig,
                 orientation: span.orientation,
                 chemistry: component.assignment.chemistry,
                 mapq: confidence.source_mapq(component),
                 tied: confidence.source_tied(component),
-                state_dependent,
+                state_dependent: false,
                 has_shared_coordinates: component.assignment.has_shared_coordinates(),
                 acceptance: confidence.acceptance(component),
                 intervals: aligned_intervals(segment, certain.as_ref()),
+            };
+            if affected {
+                let shared = state_shared.get(index).map_or(&[][..], Vec::as_slice);
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::trace_state_dependent(&source, shared);
+                source.acceptance = intersect_acceptance(source.acceptance, shared);
+                source.state_dependent = source.acceptance.is_none();
             }
+            source
         })
         .collect();
     record.mapq = mapq;
@@ -467,6 +475,26 @@ pub(crate) fn finalize_fragment(
             transitions: detailed.transitions,
         },
     ))
+}
+
+/// Rescoring can only restrict the coordinates admitted by the observed reads.
+fn intersect_acceptance(
+    original: Option<BaseAcceptance>,
+    shared: &[std::ops::Range<u64>],
+) -> Option<BaseAcceptance> {
+    let ranges = match original? {
+        BaseAcceptance::Unrivaled => shared.to_vec(),
+        BaseAcceptance::Shared(ranges) => ranges
+            .into_iter()
+            .flat_map(|a| {
+                shared.iter().filter_map(move |b| {
+                    let overlap = a.start.max(b.start)..a.end.min(b.end);
+                    (!overlap.is_empty()).then_some(overlap)
+                })
+            })
+            .collect(),
+    };
+    (!ranges.is_empty()).then_some(BaseAcceptance::Shared(ranges))
 }
 
 /// The runs of columns of the aligned pieces. Unaligned bases are left out.

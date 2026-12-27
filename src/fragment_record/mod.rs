@@ -7,9 +7,6 @@
 use std::ops::Range;
 
 use crate::input::ReadRole;
-use crate::mapper::align::MethConversion;
-use crate::mapper::placement::is_cpg;
-use crate::reference::CanonicalReference;
 use crate::runtime::memory::vec_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -175,41 +172,32 @@ pub struct AlignedSource {
     pub mapq: u8,
     /// Whether a competitor of equal score changes this source.
     pub tied: bool,
-    /// Whether the confidence rests on methylated reads, so that its CpGs
-    /// cannot count.
+    /// Withhold all methylation evidence from this source regardless of acceptance.
     pub state_dependent: bool,
-    /// Whether every close competitor places some base at the same coordinate.
+    /// Whether the original close competitors share coordinates for grouping.
     pub has_shared_coordinates: bool,
-    /// Absent if no base is admitted.
+    /// Coordinate support before the source-wide veto.
     pub acceptance: Option<BaseAcceptance>,
     /// Clipped bases are in no interval.
     pub intervals: Vec<AlignedInterval>,
 }
 
 impl AlignedSource {
+    pub(crate) fn effective_acceptance(&self) -> Option<&BaseAcceptance> {
+        if self.state_dependent {
+            None
+        } else {
+            self.acceptance.as_ref()
+        }
+    }
+
     /// Whether the source is confident enough at this coordinate.
     pub(crate) fn accepts(&self, coordinate: u64) -> bool {
-        match &self.acceptance {
+        match self.effective_acceptance() {
             None => false,
             Some(BaseAcceptance::Unrivaled) => true,
             Some(BaseAcceptance::Shared(ranges)) => ranges.iter().any(|r| r.contains(&coordinate)),
         }
-    }
-
-    /// Whether this coordinate is a CpG of a source that holds only for
-    /// methylated reads.
-    pub(crate) fn withholds(
-        &self,
-        reference: &CanonicalReference,
-        coordinate: u64,
-    ) -> crate::reference::Result<bool> {
-        let conversion = match self.chemistry {
-            _ if !self.state_dependent => return Ok(false),
-            ChemistryComparison::Dna => return Ok(false),
-            ChemistryComparison::C2T => MethConversion::C2T,
-            ChemistryComparison::G2A => MethConversion::G2A,
-        };
-        is_cpg(reference, self.contig_id, coordinate, conversion)
     }
 
     /// The raw bases of a mate in each interval that holds some.

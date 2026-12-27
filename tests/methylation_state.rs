@@ -1,7 +1,11 @@
-//! Reads that differ only in the methylation of their CpGs must reach the
-//! same sites, also where another copy of the sequence has lost a CpG.
+//! Conversion alone must not decide which molecules contribute methylation calls.
+#[path = "support/cli.rs"]
+mod cli;
 #[path = "support/sequence.rs"]
 mod sequence;
+#[allow(dead_code)]
+#[path = "support/cli_workflow.rs"]
+mod workflow;
 use std::{fs, io::Read, path::Path, process::Command};
 
 fn run(root: &Path, args: &[&str]) {
@@ -41,6 +45,15 @@ fn convert(top: &[u8], methylated: bool) -> Vec<u8> {
         .collect()
 }
 
+fn prepare_reference(root: &Path, contigs: &[(&str, &[u8])]) {
+    let fasta: String = contigs
+        .iter()
+        .map(|(name, s)| format!(">{name}\n{}\n", std::str::from_utf8(s).unwrap()))
+        .collect();
+    fs::write(root.join("ref.fa"), fasta).unwrap();
+    cli::prepare(&root.join("ref.fa"), &root.join("ref"));
+}
+
 type Site = (String, usize, u64, u64);
 
 /// Sites counted for one read as (contig, position, methylated, unmethylated).
@@ -48,12 +61,7 @@ fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
-    let fasta: String = contigs
-        .iter()
-        .map(|(name, s)| format!(">{name}\n{}\n", text(s)))
-        .collect();
-    fs::write(root.join("ref.fa"), fasta).unwrap();
-    run(root, &["prepare", "ref.fa", "-o", "ref"]);
+    prepare_reference(root, contigs);
     fs::write(
         root.join("r.fq"),
         format!("@r\n{}\n+\n{}\n", text(read), "I".repeat(read.len())),
@@ -179,6 +187,66 @@ fn unlike(base: u8) -> u8 {
         b'T'
     } else {
         b'A'
+    }
+}
+
+#[test]
+fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut original = bases(98312345, 260);
+    let differences = [24, 73, 185, 231];
+    for i in differences {
+        original[i..i + 2].copy_from_slice(b"CA");
+    }
+    let mut copy = original.clone();
+    let mut retained = convert(&original, false);
+    for i in differences {
+        copy[i] = b'T';
+        retained[i] = b'C';
+    }
+    prepare_reference(root, &[("original", &original), ("copy", &copy)]);
+    let reference = root.join("ref");
+
+    // The retained Cs give the ungapped winner a large lead on the original reads.
+    let reads = [root.join("r1.fq"), root.join("r2.fq")];
+    let paths = reads.each_ref().map(|p| p.as_path());
+    for (name, molecule, mapq) in [
+        ("converted", convert(&original, false), 0),
+        ("retained", retained, 33),
+    ] {
+        workflow::write_pair(
+            paths,
+            [
+                &molecule[..100],
+                &sequence::reverse_complement(&molecule[160..]),
+            ],
+        );
+        let out = root.join(name);
+        cli::assert_success(&workflow::run_read(
+            "meth",
+            &reference,
+            paths,
+            &out,
+            &["-d", "directional", "-e", "bam,cx-report"],
+        ));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let qualities: Vec<_> = bam
+            .records()
+            .map(|r| r.unwrap().mapping_quality().unwrap().get())
+            .collect();
+        assert_eq!(qualities, [mapq; 2], "{name}");
+
+        let mut report = String::new();
+        flate2::read::MultiGzDecoder::new(
+            fs::File::open(out.join("methylation.CX_report.txt.gz")).unwrap(),
+        )
+        .read_to_string(&mut report)
+        .unwrap();
+        assert!(report.is_empty(), "{name}: {report}");
     }
 }
 

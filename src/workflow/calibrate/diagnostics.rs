@@ -452,12 +452,7 @@ impl PlacementDiagnostics {
                     } else {
                         interval.reference_start + (raw_offset - run.start)
                     };
-                    if !source.accepts(coord)
-                        || !mask.retains(role, raw_offset)
-                        || source
-                            .withholds(reference, coord)
-                            .map_err(|e| e.to_string())?
-                    {
+                    if !source.accepts(coord) || !mask.retains(role, raw_offset) {
                         continue;
                     }
                     let key = RawObservationKey { role, raw_offset };
@@ -645,6 +640,35 @@ mod tests {
 
     fn clipped(sources: &[&[Raw<'_>]]) -> [Vec<usize>; 2] {
         clipping(sources, Default::default()).map(|(_, clipped)| clipped)
+    }
+
+    #[test]
+    fn calibration_respects_both_shared_ranges_and_a_source_veto() {
+        use crate::fragment_record::BaseAcceptance;
+        let mut record = pair(&[&[&[(ReadRole::R1, 0..4)]]]);
+        record.r1.sequence[..4].copy_from_slice(b"ACGT");
+        let source = &mut record.sources[0];
+        source.intervals[0].op = AlignedOp::Match { certain: true };
+        source.chemistry = ChemistryComparison::C2T;
+        source.acceptance = Some(BaseAcceptance::Shared(vec![1..2, 3..4]));
+        let diagnostics = observe(&record, Default::default());
+        let cycles = &diagnostics.bins[0][0];
+        assert_eq!(cycles[0].compared, 0);
+        assert_eq!(cycles[1].methylation[0], [1, 0]);
+        assert_eq!(cycles[2].compared, 0);
+        assert_eq!(cycles[3].compared, 1);
+
+        record.sources[0].state_dependent = true;
+        for acceptance in [
+            record.sources[0].acceptance.take(),
+            Some(BaseAcceptance::Unrivaled),
+        ] {
+            record.sources[0].acceptance = acceptance;
+            let diagnostics = observe(&record, Default::default());
+            assert!(diagnostics.bins[0][0]
+                .iter()
+                .all(|cycle| cycle.compared == 0));
+        }
     }
 
     #[test]

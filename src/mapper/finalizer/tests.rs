@@ -169,6 +169,7 @@ fn complete_result(candidate: Placement) -> MappingResult {
         component_confidence,
         paths: SelectedPaths::default(),
         state_dependent: vec![false; candidate.segments.len()],
+        state_shared: Vec::new(),
         best: Some(candidate),
         equal_best_distinct_identity: false,
         search_limited: false,
@@ -822,9 +823,11 @@ fn dna_mode_skips_certainty_without_changing_the_alignment_or_the_duplicate_key(
 }
 
 #[test]
-fn a_state_dependent_source_keeps_its_certainty_and_withholds_only_cpgs() {
-    let sequence = b"CGATCA";
-    let (_temp, reference, batch) = fixture(sequence, sequence, None);
+fn state_withholding_preserves_the_mspi_end_and_bam_mapping_quality() {
+    // MspI cuts C|CGG. The CpG at raw offset zero is the physical 5′ end.
+    let genome = b"CCGGATCAGCAA";
+    let sequence = &genome[1..];
+    let (_temp, reference, batch) = fixture(genome, sequence, None);
     let interpretation = interpretation(&batch);
     let evidence = FragmentEvidenceView::new(batch.fragment(0).unwrap(), &interpretation);
     let atoms: Vec<_> = (0..sequence.len())
@@ -833,7 +836,7 @@ fn a_state_dependent_source_keeps_its_certainty_and_withholds_only_cpgs() {
     let comparison = ComparisonPolicy::Meth(MethConversion::C2T);
     let orientation = GenomicOrientation::Forward;
     let score = matched_piece_score(evidence, &atoms, sequence, 0, comparison, orientation);
-    let capture = |state_dependent| {
+    let capture = |state_dependent, state_shared| {
         let mut result = complete_result(Placement {
             physical_overlap_length: None,
             score,
@@ -843,8 +846,8 @@ fn a_state_dependent_source_keeps_its_certainty_and_withholds_only_cpgs() {
                 pieces: vec![PiecePlacement {
                     span: Some(CanonicalSpan {
                         contig: reference.contigs()[0].internal_id,
-                        start: 0,
-                        end: sequence.len() as u64,
+                        start: 1,
+                        end: genome.len() as u64,
                         orientation,
                     }),
                     score,
@@ -853,28 +856,46 @@ fn a_state_dependent_source_keeps_its_certainty_and_withholds_only_cpgs() {
             }],
         });
         result.state_dependent = vec![state_dependent];
+        result.state_shared = state_shared;
         let mut scratch = FinalizerScratch::new();
         finalize_fragment(evidence, result, &reference, policy(), &mut scratch)
             .unwrap()
             .into_record()
     };
-    let withheld = |record: &FragmentRecord| -> Vec<u64> {
-        let source = &record.sources[0];
-        (0..6)
-            .filter(|&coordinate| source.withholds(&reference, coordinate).unwrap())
-            .collect()
-    };
-    let (before, after) = (capture(false), capture(true));
-    assert_eq!(before.sources[0].intervals, after.sources[0].intervals);
-    assert_eq!(
-        certain_coordinates(&after),
-        (0..6).map(Some).collect::<Vec<_>>()
-    );
-    assert!(withheld(&before).is_empty());
-    assert_eq!(withheld(&after), [0]);
+    let before = capture(false, Vec::new());
     let key = before.molecule_key(MoleculeGroupingPolicy::Coordinate);
     assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
-    assert_eq!(after.molecule_key(MoleculeGroupingPolicy::Coordinate), key);
+    assert_eq!(before.sources[0].mapq, 60);
+    assert!(before.sources[0].accepts(1));
+    let withheld = capture(true, Vec::new());
+    assert!(withheld.sources[0].state_dependent);
+    assert_eq!(withheld.sources[0].acceptance, None);
+    let partial = capture(true, vec![vec![5..8, 9..12]]);
+    let source = &partial.sources[0];
+    assert!(!source.state_dependent);
+    assert!(!source.accepts(1));
+    assert!(source.accepts(6));
+    assert!(source.accepts(9));
+    assert!(!source.has_shared_coordinates);
+    for record in [withheld, partial] {
+        assert_eq!(record.certain_coordinate(ReadRole::R1, 0), Some(1));
+        assert_eq!(record.sources[0].intervals, before.sources[0].intervals);
+        assert_eq!(record.mapq, before.mapq);
+        assert_eq!(record.sources[0].mapq, before.sources[0].mapq);
+        assert_eq!(record.molecule_key(MoleculeGroupingPolicy::Coordinate), key);
+    }
+}
+
+#[test]
+fn rescoring_never_restores_an_originally_rejected_coordinate() {
+    let original = Some(BaseAcceptance::Shared(vec![1..5, 8..12]));
+    let shared = [0..3, 4..8, 10..14];
+    assert_eq!(
+        intersect_acceptance(original.clone(), &shared),
+        Some(BaseAcceptance::Shared(vec![1..3, 4..5, 10..12]))
+    );
+    assert_eq!(intersect_acceptance(original, &[0..1, 5..8]), None);
+    assert_eq!(intersect_acceptance(None, &shared), None);
 }
 
 #[test]

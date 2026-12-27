@@ -641,7 +641,12 @@ pub(in crate::mapper::placement) fn solve(
     let search = |size: &Size| size.lattice_bytes() + size.paths_bytes(prep, mapper.policy);
     let full = shared + search(&size) + 4 * count * size_of::<Component>();
     let base = shared + size.lattice_bytes();
-    let estimated = prune::applies(windows.len(), n);
+    // A discordant overlap can become concordant when just one mate
+    // changes. The joint row permutation in the light passes cannot
+    // bound that gain, so keep every domain for the exact search.
+    let estimated = prune::applies(windows.len(), n)
+        && (mapper.windows.mode == crate::mapper::model::AnalysisMode::Dna
+            || !mapper.profiles.conflicting_states(&prep.relation));
     let passes = if estimated {
         base + size.estimate_bytes(mapper, prep, windows.len())
     } else {
@@ -722,7 +727,7 @@ pub(in crate::mapper::placement) fn solve(
                 let unsolved = all.unsolved(mapper, &estimate, &pruned);
                 return Ok(Solution::funded(&mut memory, paths, overflow, unsolved));
             }
-            // Other domains can come close if the solution has methylated CpGs.
+            // Other domains can come close if the solution has retained cytosines.
             // Keep the domains that could compete with it.
             best = best.min(first.score);
         }

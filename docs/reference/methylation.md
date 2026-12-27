@@ -195,15 +195,19 @@ Equally good placements are close competitors, so the [same rule](#confidence-of
 
 The rule for each base is the same for single-end and paired reads, with coordinate grouping and with `--no-dedup`. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 
-### CpGs that count only when methylated
+### When placement depends on cytosine conversion
 
-Another copy of a sequence can have TpG where the selected place has CpG, or CpA when the G is converted. A methylated CpG then separates the two copies, but an unmethylated one fits both. Counting such a place would find methylated molecules and miss unmethylated ones.
+A retained C can distinguish a reference C from a T in another copy of the sequence. After conversion to T, the same read may fit both copies. Counting only the reads that distinguish the copies would bias the estimate toward methylation. This can happen in any cytosine context, including CG, CHG and CHH.
 
-CITLALI estimates whether reading the source’s methylated CpGs as unmethylated would make a retained alternative placement competitive. This check is not a genome-wide test of methylation-dependent mapping. It covers only the retained placements, so it can miss a copy that comes close only after the change if the [list of competitors](placement.md#limits-of-the-search) was full.
+For each genomic source, the winning alignment determines which read bases to change for the conversion check. Where a retained read C aligns to a reference C, CITLALI scores the read as if it had a T there. It makes all such changes together. For G-to-A comparison, it changes each retained read G aligned to a reference G into A. Each competitor is scored with the **same changes to the same read observations**, even when it aligns them to different reference bases. The reference and the original reads stay unchanged.
 
-All methylated CpGs of a genomic source are changed together. The source and the alternatives that the search retained are then scored again under the same alignment model, with their insertions and deletions. An alternative can overlap the source on the same contig, as in a tandem repeat. If an alternative gains more than the source and comes within the margin that MAPQ 20 requires (20, or 30 after a [limited search](placement.md#limits-of-the-search)), all CpG calls of that source are withheld.
+The [ungapped fast path](placement.md#searching-for-candidates) (Tier 1) rechecks competing starts scored during the original search. It applies its usual mismatch penalties and ungapped end clipping to the changed sequence. The changes preserve the winner’s score. If a rival ties or comes within the limited-search threshold (a truncated margin below 30 Phred), only arms that keep the same start, orientation and conversion can supply calls. For a merged overlap, Tier 1 treats the combined sequence as one arm.
 
-The BAM alignment, its MAPQ and the other bases of the source stay the same. [Duplicate marking](bam.md#duplicate-marking) is not affected. The fragment file stores the decision, so `export` uses the one made during mapping.
+The general search rescores only the alignments it retained. A competitor that gains ground and comes within the confidence threshold can restrict calls. A tie or a truncated margin below 20 Phred qualifies, or below 30 Phred after a [limited search](placement.md#limits-of-the-search). A base must pass the original confidence test and keep its coordinate, strand and conversion across the close alternatives after rescoring. For example, if only R2 moves between copies, the shared positions of R1 can still count. If no coordinates remain shared, the source gives no calls. Rescoring can never restore a base rejected by the original test. If a competitor ties or overtakes the winner after a limited search, one piece of the source must still cover the entire template part of at least one read. A truncated competitor list can also leave too little evidence to establish a shared interval.
+
+Neither search looks for new placements during this check. For example, an alternate copy may appear only as part of a split alignment. The full copy can then escape the conversion check even if it would tie after conversion.
+
+The same restrictions apply to CpG calls, all three contexts in the CX report, M-bias and calibration evidence. The [fragment file](fragment-artifact.md#placement-and-confidence) stores the surviving ranges for `export`. A source flagged for complete withholding contributes no calls, regardless of its stored coordinate support. The BAM alignment and MAPQ stay unchanged. [Duplicate marking](bam.md#duplicate-marking) uses the original shared coordinates and physical 5′ ends, even if the first raw base gives no call.
 
 ### Bases without a certain coordinate
 

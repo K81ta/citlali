@@ -764,7 +764,7 @@ impl EvidenceBuilder<'_> {
         // no coordinate is certain.
         let mut confidence_eligible = matches!(
             &record.sources[..],
-            [source] if source.acceptance == Some(BaseAcceptance::Unrivaled)
+            [source] if source.effective_acceptance() == Some(&BaseAcceptance::Unrivaled)
         );
         #[cfg(feature = "diagnostics")]
         let mut acceptance = crate::diagnostics::AcceptanceTally::new(record);
@@ -785,7 +785,7 @@ impl EvidenceBuilder<'_> {
         };
         for source in &record.sources {
             #[cfg(not(feature = "diagnostics"))]
-            if source.acceptance.is_none() {
+            if source.effective_acceptance().is_none() {
                 continue;
             }
             let orientation = source.orientation;
@@ -802,22 +802,10 @@ impl EvidenceBuilder<'_> {
             {
                 let reference_coordinate = interval.reference_start + u64::from(index);
                 let accepted = source.accepts(reference_coordinate);
-                #[cfg(not(feature = "diagnostics"))]
+                #[cfg(feature = "diagnostics")]
+                acceptance.add(source, accepted, interval);
                 if !accepted {
                     continue;
-                }
-                if source
-                    .withholds(self.reference, reference_coordinate)
-                    .map_err(|error| error.to_string())?
-                {
-                    continue;
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    acceptance.add(source, accepted, interval);
-                    if !accepted {
-                        continue;
-                    }
                 }
                 confidence_eligible = true;
                 // The base that each mate read. Each has its own exclusions, and
