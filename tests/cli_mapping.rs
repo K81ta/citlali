@@ -1549,3 +1549,207 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
         .collect();
     assert_eq!(coverage, expected);
 }
+
+// Use the same reference stream as the Tier 1 winner tests.
+fn winner_reference(root: &Path, difference: Option<usize>) -> Vec<u8> {
+    let mut state = 7143183u64;
+    let mut bases: Vec<_> = (0..900)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGT"[(state >> 32) as usize % 4]
+        })
+        .collect();
+    if let Some(offset) = difference {
+        bases.copy_within(100..200, 600);
+        complement(&mut bases[600 + offset..602 + offset]);
+    }
+    let fasta = root.join("ref.fa");
+    fs::write(&fasta, [b">ref\n".as_slice(), &bases, b"\n"].concat()).unwrap();
+    prepare(&fasta, &root.join("index"));
+    bases
+}
+
+fn complement(bases: &mut [u8]) {
+    bases.copy_from_slice(&reverse_complement(bases));
+    bases.reverse();
+}
+
+fn run_winner_case(
+    root: &Path,
+    name: &str,
+    mode: &str,
+    options: &[&str],
+    gap: u64,
+) -> citlali::fragment_record::artifact::AdmittedFragmentRecord {
+    use citlali::fragment_record::artifact::ArtifactReader;
+    use citlali::runtime::memory::MemoryBudget;
+    use noodles_sam::alignment::record::cigar::op::Kind;
+
+    let index = root.join("index");
+    let out = root.join(name);
+    let reads = [root.join("r1.fq"), root.join("r2.fq")];
+    let limit = gap.to_string();
+    let mut flags = vec!["--adapter1", "none", "--adapter2", "none"];
+    flags.extend(["--max-mate-gap", &limit]);
+    flags.extend_from_slice(options);
+    cli::assert_success(&run_read(
+        mode,
+        &index,
+        reads.each_ref().map(|p| p.as_path()),
+        &out,
+        &flags,
+    ));
+    let archive = out.join("mapping.citlali-fragments");
+    let replay = out.join("replay");
+    cli::assert_success(&export(&index, &archive, &replay, &[]));
+    assert_same_file("alignments.bam", &out, &replay);
+
+    let reference = CanonicalReference::open(&index).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let mut reader = ArtifactReader::open(&archive, &reference, &memory).unwrap();
+    let saved = reader.next_record().unwrap().unwrap();
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(out.join("alignments.bam"))
+        .unwrap();
+    let header = bam.read_header().unwrap();
+    let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
+    assert_eq!(records.len(), 2);
+    let paired = saved.sources.len() == 1;
+    let mut spans = [0..0, 0..0];
+    for read in records {
+        let reverse = read.flags().is_reverse_complemented();
+        let mate = usize::from(read.flags().is_last_segment());
+        assert_eq!(reverse, mate == 1);
+        let source = saved
+            .sources
+            .iter()
+            .find(|s| s.intervals.iter().any(|i| i.read_start[mate].is_some()))
+            .unwrap();
+        let mut intervals = source
+            .intervals
+            .iter()
+            .filter(|i| i.read_start[mate].is_some());
+        let first = intervals.next().unwrap();
+        let last = intervals.next_back().unwrap_or(first);
+        let start = read.alignment_start().unwrap().get() as u64 - 1;
+        let end = read.alignment_end().unwrap().get() as u64;
+        assert_eq!(
+            read.reference_sequence_id(),
+            Some(source.contig_id as usize)
+        );
+        assert_eq!(start..end, first.reference_start..last.reference_end());
+        spans[mate] = start..end;
+        assert_eq!(read.flags().is_properly_segmented(), paired);
+        let len = read.sequence().len() as u32;
+        let offset = |raw: u32| if reverse { len - 1 - raw } else { raw };
+        let cigar = read.cigar().as_ref();
+        let clips = [cigar.first(), cigar.last()].map(|op| {
+            op.filter(|o| o.kind() == Kind::SoftClip)
+                .map_or(0, |o| o.len() as u32)
+        });
+        assert_eq!(
+            clips,
+            [
+                offset(first.read_start[mate].unwrap()),
+                len - offset(last.read_start[mate].unwrap()) - last.length
+            ]
+        );
+    }
+    if paired {
+        let inner = spans[1].start.saturating_sub(spans[0].end);
+        assert!(
+            inner <= gap,
+            "{name}: {spans:?} leave {inner} bp, limit {gap}"
+        );
+    }
+    saved
+}
+
+#[test]
+fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bases = winner_reference(root, None);
+    let mut left = bases[100..200].to_vec();
+    let mut right = reverse_complement(&bases[210..310]);
+    complement(&mut left[96..]);
+    complement(&mut right[96..]);
+    write_pair([&root.join("r1.fq"), &root.join("r2.fq")], [&left, &right]);
+    let run = |name, gap, extra: &[&str]| {
+        let options = [&["-d", "directional"][..], extra].concat();
+        run_winner_case(root, name, "meth", &options, gap)
+    };
+    // The 10 bp gap grows by 4 mismatches and 3 reporting bases per mate.
+    let equal = run("equal", 24, &[]);
+    assert_eq!(equal.sources.len(), 1);
+    let intervals = &equal.sources[0].intervals;
+    assert_eq!(intervals.first().unwrap().reference_end(), 193);
+    assert_eq!(intervals.last().unwrap().reference_start, 217);
+    let ignored = run("ignored", 24, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
+    assert_eq!(ignored.sources, equal.sources);
+    // General search may choose different clips or separate the sources.
+    run("over", 23, &[]);
+}
+
+#[test]
+fn winner_fragment_trim_preserves_the_tie_when_excluded_bases_swap() {
+    use citlali::fragment_record::PhysicalResolution;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bases = winner_reference(root, Some(90));
+    for (first, second) in [(100, 600), (600, 100)] {
+        write_pair(
+            [&root.join("r1.fq"), &root.join("r2.fq")],
+            [
+                &bases[first..first + 100],
+                &reverse_complement(&bases[second..second + 100]),
+            ],
+        );
+        let run = |trim: &str| {
+            let flags = ["--trim", "0,10", "--trim-3p", trim, "--end-3p", "fragment"];
+            run_winner_case(root, &format!("{first}-{trim}"), "dna", &flags, 0)
+        };
+        // R2 lacks the distinguishing bases. Only untrimmed R1 selects its copy.
+        let informative = run("0");
+        assert_eq!(
+            informative.physical.resolution,
+            PhysicalResolution::ReferenceSupported
+        );
+        assert_eq!(informative.physical.fragment_length, Some(100));
+        assert_eq!(informative.sources.len(), 1);
+        assert!(!informative.equal_best_distinct_identity);
+        assert_eq!(
+            informative.sources[0].intervals[0].reference_start,
+            first as u64
+        );
+        let trimmed = run("10,0");
+        assert_eq!(trimmed.sources.len(), 1);
+        assert!(
+            trimmed.equal_best_distinct_identity,
+            "{first}: {:?}",
+            trimmed.sources
+        );
+    }
+}
+
+#[test]
+fn winner_unequal_mates_preserve_the_tie_when_the_overhang_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bases = winner_reference(root, Some(96));
+    let mut right = reverse_complement(&bases[100..195]);
+    // Keep the pair open. Only the R1 overhang distinguishes the copies.
+    complement(&mut right[40..42]);
+    for first in [100, 600] {
+        write_pair(
+            [&root.join("r1.fq"), &root.join("r2.fq")],
+            [&bases[first..first + 100], &right],
+        );
+        let saved = run_winner_case(root, &first.to_string(), "dna", &[], 0);
+        assert!(
+            saved.equal_best_distinct_identity,
+            "{first}: {:?}",
+            saved.sources
+        );
+    }
+}

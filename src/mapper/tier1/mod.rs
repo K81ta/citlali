@@ -355,6 +355,11 @@ struct Arm {
 }
 
 impl Arm {
+    fn reference(self) -> std::ops::Range<u64> {
+        let start = self.start + self.clips[0] as u64;
+        start..start + self.aligned() as u64
+    }
+
     fn aligned(self) -> usize {
         self.len - self.clips[0] - self.clips[1]
     }
@@ -434,6 +439,33 @@ pub(super) struct Hit {
     margin: i32,
     rivals: usize,
     shared_arms: [bool; 2],
+}
+
+impl Hit {
+    fn inferred_length(&self) -> Option<usize> {
+        let [left, right] = self.best.arms;
+        let distance = right.start - left.start;
+        (distance < left.len as u64).then(|| {
+            // The right arm starts at its last retained raw base.
+            let [a, b] = self.blocks;
+            let (l, r) = if self.best.orientation == GenomicOrientation::Reverse {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            l.start + distance as usize + r.end
+        })
+    }
+
+    fn retained_ranges_change(&self, evidence: FragmentEvidenceView<'_, '_>) -> bool {
+        // An inferred fragment end can shorten a read even without explicit trimming.
+        self.inferred_length().is_some_and(|length| {
+            let mask = evidence.trim_mask(Some(length));
+            self.blocks
+                .iter()
+                .any(|block| mask.range(block.role) != (block.start as u64..block.end as u64))
+        })
+    }
 }
 
 impl Scratch {
@@ -577,6 +609,16 @@ impl Scratch {
                 if let Some(mut hit) =
                     ranking.winner(complete, policy.validity_floor.score(), &query)
                 {
+                    // Validate only the winner so all scored rivals still count.
+                    if hit.union.is_none() {
+                        let [left, right] = hit.best.arms;
+                        let gap = right.reference().start.saturating_sub(left.reference().end);
+                        if gap > config.search_policy.max_mate_gap
+                            || hit.retained_ranges_change(evidence)
+                        {
+                            return Ok(None);
+                        }
+                    }
                     if hit.rivals != 0
                         && hit.margin != 0
                         && hit.best.comparison != ComparisonPolicy::Dna

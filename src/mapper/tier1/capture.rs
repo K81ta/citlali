@@ -8,14 +8,6 @@ use crate::mapper::mapq::{
     ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence, FragmentConfidence,
     MapqEvidence,
 };
-use std::ops::Range;
-
-impl Arm {
-    fn reference(self) -> Range<u64> {
-        let start = self.start + self.clips[0] as u64;
-        start..start + self.aligned() as u64
-    }
-}
 
 impl Hit {
     pub(in crate::mapper) fn capture(
@@ -30,15 +22,9 @@ impl Hit {
         } = self.best;
         let reverse = orientation == GenomicOrientation::Reverse;
         let [a, b] = self.blocks;
-        // The left read starts at its retained 5' offset. The right read's
-        // first reference column is the last retained raw base on that read.
-        let length = evidence.physical_overlap().or_else(|| {
-            let distance = right.start - left.start;
-            (distance < left.len as u64).then(|| {
-                let (l, r) = if reverse { (b, a) } else { (a, b) };
-                l.start + distance as usize + r.end
-            })
-        });
+        let length = evidence
+            .physical_overlap()
+            .or_else(|| self.inferred_length());
         let resolved = length.map(|f| evidence.resolved_interpretation(f));
         let evidence = resolved
             .as_ref()
