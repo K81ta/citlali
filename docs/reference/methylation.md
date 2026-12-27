@@ -10,7 +10,7 @@ Select files with `-e` / `--emit` on `run meth` or on `export` of a methylation 
 | --- | --- | --- |
 | Counts for each covered CpG cytosine (default) | `coverage` | [`methylation.cov.gz`](#cpg-coverage) |
 | One row per CpG, both strands summed | `merged-coverage` | [`methylation.merged_CpG.cov.gz`](#strand-merged-coverage) |
-| Every CpG in the reference, for tools such as bsseq | `cpg-report` | [`methylation.CpG_report.txt.gz`](#cpg-report) |
+| Reference CpGs including uncovered sites, for tools such as bsseq | `cpg-report` | [`methylation.CpG_report.txt.gz`](#cpg-report) |
 | Covered cytosines in CG, CHG and CHH | `cx-report` | [`methylation.CX_report.txt.gz`](#cx-report) |
 | CpG patterns of single molecules, for wgbstools | `pat` | [`methylation.pat.gz`](#molecular-cpg-patterns) and its index |
 | Final CpG calls by physical fragment length | `fragment-length-methylation` (export only) | [`methylation.fragment-length.tsv`](#cpg-calls-by-fragment-length) |
@@ -58,16 +58,17 @@ Merging assumes that both strands have the same methylation. Keep the strands se
 | 6 | Context, always `CG` |
 | 7 | Trinucleotide on that strand, such as `CGT` |
 
-- It lists both cytosines of every CpG in the prepared reference, in reference order. Uncovered cytosines have zero counts.
-- The counts equal those in `methylation.cov.gz`, which also lists covered cytosines that this report omits at contig ends.
-- As in Bismark, a cytosine whose trinucleotide would cross a contig end is omitted. So are both cytosines of a CpG that ends a contig, and the reverse-strand cytosine of a CpG that starts one.
-- A human genome gives nearly 60 million rows.
+The report lists CpGs in reference order, with separate rows for each strand. Uncovered cytosines have zero counts. Counts for covered cytosines match `methylation.cov.gz`. A human genome gives nearly 60 million rows.
+
+Both cytosine reports omit rows whose trinucleotide would cross a contig boundary. They also omit a reverse-strand cytosine at the last base of a contig. A CpG that starts a contig therefore loses its reverse row, and one that ends a contig loses both rows. These omissions do not affect `methylation.cov.gz` or the [coverage denominator](reports.md#methylation_details).
+
+In both reports, column 7 uses the IUPAC complement on the reverse strand. For example, at position 3 of `RCGT`, the reverse trinucleotide is `CGY`. [Bismark 3.6.0](https://github.com/FelixKrueger/Bismark/blob/bismark-rust-v3.6.0/rust/bismark/src/coverage2cytosine/report.rs#L133-L146) leaves ambiguity codes unchanged and gives `CGR` here. This difference affects only the annotation.
 
 ## CX report
 
-`methylation.CX_report.txt.gz` has the same seven columns as the CpG report. It lists every covered cytosine in the `CG`, `CHG` and `CHH` contexts. The two strands are not merged.
+`methylation.CX_report.txt.gz` uses the same seven columns and contig-end rules as the [CpG report](#cpg-report). It lists covered cytosines in the `CG`, `CHG` and `CHH` contexts separately by strand.
 
-Cytosines with an ambiguous context, or without a methylated or unmethylated call, are omitted. This matches Bismark's `coverage2cytosine --CX_context --coverage_threshold 1`.
+As in Bismark's `coverage2cytosine --CX_context --coverage_threshold 1`, a row requires a resolved context and at least one methylated or unmethylated call. A CpG remains identifiable even if the third base is ambiguous.
 
 ## Molecular CpG patterns
 

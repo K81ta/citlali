@@ -7,6 +7,7 @@ use crate::fragment_record::{
     GenomicOrientation,
 };
 use crate::input::ReadRole;
+use crate::output::complement_base;
 use crate::reference::CanonicalReference;
 
 use super::encode::{BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
@@ -602,33 +603,6 @@ fn complement_base_checked(base: u8) -> Result<u8, String> {
     }
 }
 
-fn complement_base(base: u8) -> u8 {
-    let lower = base.is_ascii_lowercase();
-    let upper = match base.to_ascii_uppercase() {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' | b'U' => b'A',
-        b'R' => b'Y',
-        b'Y' => b'R',
-        b'S' => b'S',
-        b'W' => b'W',
-        b'K' => b'M',
-        b'M' => b'K',
-        b'B' => b'V',
-        b'D' => b'H',
-        b'H' => b'D',
-        b'V' => b'B',
-        b'N' => b'N',
-        _ => return 0,
-    };
-    if lower {
-        upper.to_ascii_lowercase()
-    } else {
-        upper
-    }
-}
-
 pub(super) fn project_record_fragment(
     record: &FragmentRecord,
     reference: &CanonicalReference,
@@ -655,6 +629,15 @@ pub(super) fn project_record_fragment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_sequence_preserves_case_and_checks_iupac_bytes() {
+        assert_eq!(oriented_sequence(b"uURy", true).unwrap(), b"rYAa");
+        assert_eq!(
+            oriented_sequence(b"?", true).unwrap_err(),
+            "invalid IUPAC base 0x3f"
+        );
+    }
 
     #[test]
     fn primary_template_span_requires_two_mates_on_the_same_contig() {

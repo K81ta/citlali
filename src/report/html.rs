@@ -884,7 +884,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             &fragment_length_methylation.map(|report| report.sha256.clone()),
         ),
         (
-            "All CpGs in the reference",
+            "Reference CpGs including uncovered sites",
             path(&run.cpg_report),
             &run.cpg_report.as_ref().map(|r| r.sha256.clone()),
         ),

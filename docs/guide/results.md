@@ -20,10 +20,12 @@ Select the other outputs with `-e` / `--emit`, separated by commas. A selection 
 | `bam` (default) | `alignments.bam` and its `.bai` or `.csi` index | [Coordinate-sorted alignments](../reference/bam.md) |
 | `coverage` (default for methylation) | `methylation.cov.gz` | [CpG counts](../reference/methylation.md#cpg-coverage), one row per strand |
 | `merged-coverage` | `methylation.merged_CpG.cov.gz` | [CpG counts](../reference/methylation.md#strand-merged-coverage) summed over both strands |
-| `cpg-report` | `methylation.CpG_report.txt.gz` | [Every reference CpG](../reference/methylation.md#cpg-report) on both strands, in Bismark's layout |
+| `cpg-report` | `methylation.CpG_report.txt.gz` | [Reference CpGs](../reference/methylation.md#cpg-report) including uncovered sites, in Bismark's layout |
 | `cx-report` | `methylation.CX_report.txt.gz` | [Covered CG, CHG and CHH cytosines](../reference/methylation.md#cx-report), in Bismark's layout |
 | `pat` | `methylation.pat.gz` and `methylation.pat.gz.csi` | [CpG patterns of single molecules](../reference/methylation.md#molecular-cpg-patterns) |
 | `fragment-length-methylation` (export only) | `methylation.fragment-length.tsv` | [Final CpG calls by physical fragment length](../reference/methylation.md#cpg-calls-by-fragment-length) |
+
+Both cytosine reports omit some rows at [contig ends](../reference/methylation.md#cpg-report). A CpG at the start loses its reverse row and one at the end loses both rows. Both still count toward [reference CpG coverage](../reference/reports.md#methylation_details) on each strand.
 
 For example, `-e coverage,pat` writes CpG counts and patterns but no BAM. DNA runs accept only `bam`. The reports include [M-bias](../reference/methylation.md#m-bias) when methylation is counted, unless you use `--no-mbias`. A BAM-only selection does not count methylation.
 

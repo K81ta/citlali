@@ -30,8 +30,9 @@ which is bam,coverage for methylation and bam for DNA
 bam              alignments
 coverage         CpG counts, one row per strand
 merged-coverage  CpG counts, both strands in one row
-cpg-report       every CpG in the reference, Bismark layout
+cpg-report       reference CpGs including uncovered sites, Bismark layout
 cx-report        covered CG, CHG and CHH cytosines, Bismark layout
+                 Both reports omit some rows at contig ends.
 pat              CpG patterns of single molecules, for wgbstools
 fragment-length-methylation  molecular CpG counts by physical length (export only)";
 const DIRECTION_HELP: &str = "\
