@@ -23,14 +23,12 @@ impl Random {
 }
 
 /// All paths through two tiny mates. `through` and `ending` keep the best
-/// score of the paths that use each line, and of those that end on it, and
-/// `rows` that of the paths that use a line at an observation.
+/// score of the paths that use each line, and of those that end on it.
 struct Paths<'a> {
     halves: &'a [Half; 2],
     joins: &'a [Join],
     through: Vec<Score>,
     ending: Vec<Score>,
-    rows: [Vec<Score>; 2],
 }
 impl Paths<'_> {
     fn extend(
@@ -39,23 +37,21 @@ impl Paths<'_> {
         line: usize,
         q: usize,
         score: Score,
-        used: &mut Vec<[usize; 3]>,
+        used: &mut Vec<[usize; 2]>,
     ) {
         let half = &self.halves[mate];
         let n = half.length;
         let score = score + half.emissions[q * half.lines + line];
         let clipped = score - half.clip(n - 1 - q);
         let base = mate * self.halves[0].lines;
-        used.push([mate, q, line]);
+        used.push([mate, line]);
         let unread = if mate == 0 { half.clip } else { 0 };
         let total = clipped - unread;
         self.ending[base + line] = self.ending[base + line].max(total);
-        for &[mate, q, line] in used.iter() {
+        for &[mate, line] in used.iter() {
             let lines = self.halves[0].lines;
             let through = &mut self.through[mate * lines + line];
             *through = (*through).max(total);
-            let cell = &mut self.rows[mate][q * lines + line];
-            *cell = (*cell).max(total);
         }
         if q + 1 < n {
             self.extend(mate, line, q + 1, score, used);
@@ -94,10 +90,9 @@ fn line_values_match_the_best_of_all_paths() {
     for round in 0..80 {
         let clip = 1 + random.below(5) as Score;
         let restart = 1 + random.below(9) as Score;
-        let halves = [0, n].map(|first| Half {
+        let halves = [(); 2].map(|_| Half {
             lines,
             length: n,
-            first,
             emissions: (0..lines * n)
                 .map(|_| 4 - random.below(12) as Score)
                 .collect(),
@@ -124,7 +119,6 @@ fn line_values_match_the_best_of_all_paths() {
             joins: &joins,
             through: vec![OUTSIDE; 2 * lines],
             ending: vec![OUTSIDE; 2 * lines],
-            rows: [(); 2].map(|_| vec![OUTSIDE; n * lines]),
         };
         for (mate, half) in halves.iter().enumerate() {
             for (q, line) in (0..n).flat_map(|q| (0..lines).map(move |line| (q, line))) {
@@ -136,14 +130,9 @@ fn line_values_match_the_best_of_all_paths() {
             scores.into_iter().map(|s| i64::from(s) << SHIFT).collect()
         };
         let (through, ending) = (wide(paths.through), wide(paths.ending));
-        // The rows of the estimate run from the last observation backward.
-        let backward =
-            |rows: Vec<Score>| -> Vec<_> { rows.rchunks(lines).flatten().copied().collect() };
-        let rows = paths.rows.map(backward);
         let estimate = Estimate::new(halves, joins);
         let actual = super::through(&estimate.halves, &estimate.forward, &estimate.joins);
-        assert_eq!(actual.lines, through);
-        assert_eq!(actual.rows, rows);
+        assert_eq!(actual, through);
         assert_eq!(estimate.ending, ending);
     }
 }

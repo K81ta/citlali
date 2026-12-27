@@ -67,6 +67,7 @@ pub(super) struct PackedQuery<'a> {
     accepted: Vec<u8>,
     /// Reference bases whose match is worth one bit only, in every nibble.
     convertible: u64,
+    perfect: i32,
 }
 
 impl<'a> PackedQuery<'a> {
@@ -92,6 +93,7 @@ impl<'a> PackedQuery<'a> {
             space,
             bases,
             accepted,
+            perfect: bases.iter().map(|&x| base_score(space, x, x)).sum(),
             convertible: match space {
                 SearchSpace::Dna => 0,
                 SearchSpace::C2t => 0xaaaa_aaaa_aaaa_aaaa,
@@ -120,16 +122,20 @@ impl<'a> PackedQuery<'a> {
     }
 
     #[inline]
-    fn bits(&self, matches: u64) -> i32 {
-        2 * matches.count_ones() as i32 - (matches & self.convertible).count_ones() as i32
+    fn bits(&self, matches: u64, count: usize) -> i32 {
+        2 * count as i32 - (matches & self.convertible).count_ones() as i32
     }
 
-    /// Matched information of a range of the query without a mismatch.
+    /// Both selection and mate rescue ask for the same whole-query bound.
     pub(super) fn perfect(&self, span: std::ops::Range<usize>) -> i32 {
-        self.bases[span]
-            .iter()
-            .map(|&base| base_score(self.space, base, base))
-            .sum()
+        if span == (0..self.bases.len()) {
+            self.perfect
+        } else {
+            self.bases[span]
+                .iter()
+                .map(|&x| base_score(self.space, x, x))
+                .sum()
+        }
     }
 
     fn score_at(&self, reference: &[u8], q: usize, r: u64) -> Result<i32> {
@@ -152,8 +158,8 @@ impl<'a> PackedQuery<'a> {
             let n = BLOCK.min(span.len() - done);
             let (q, r) = (span.start + done, r + done as u64);
             if let Some(matches) = self.block(reference, q, r, n) {
-                let mismatches = n as i32 - matches.count_ones() as i32;
-                score += self.bits(matches) - MISMATCH * mismatches;
+                let count = matches.count_ones() as usize;
+                score += self.bits(matches, count) - MISMATCH * (n - count) as i32;
             } else {
                 for i in 0..n {
                     score += self.score_at(reference, q + i, r + i as u64)?;
@@ -198,12 +204,16 @@ impl<'a> PackedQuery<'a> {
                 matches = reversed(matches) << (4 * (BLOCK - count));
             }
             let mut mismatches = occupied(first(count)) & !occupied(matches);
+            if mismatches == 0 {
+                scan.matches(done, count, self.bits(matches, count));
+                continue;
+            }
             let mut at = 0;
             loop {
                 let next = count.min(mismatches.leading_zeros() as usize / 4);
                 if next > at {
                     let run = matches & first(next) & !first(at);
-                    scan.matches(done + at, next - at, self.bits(run));
+                    scan.matches(done + at, next - at, self.bits(run, next - at));
                 }
                 if next == count {
                     break;

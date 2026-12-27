@@ -218,7 +218,7 @@ fn mate_joins(
                 }
                 while active
                     .front()
-                    .is_some_and(|&p| ((p / left) as i128) < earliest)
+                    .is_some_and(|&p| (previous[p].q as i128) < earliest)
                 {
                     active.pop_front();
                 }
@@ -630,6 +630,23 @@ pub(in crate::mapper::placement) fn solve(
             // diagonal from the join, leaving cells reachable on the way to
             // other endpoints. Competitors may start on the same diagonal.
             for c in &primary.components[..primary.components.len() - 1] {
+                // Excluding the only line across the entire first mate
+                // leaves at most the second mate's emission bound.
+                if lattice.lines.len() == 2
+                    && lattice.left == 1
+                    && c.first == 0
+                    && Some(c.end) == prep.relation.boundary
+                {
+                    let left = prep.emissions(&lattice.lines[0].window.domain).upper(c);
+                    let upper = prep.interior_upper
+                        - left.score
+                        - Cost::from(mapper.policy.clip_cost(c.end));
+                    if i64::try_from(upper)
+                        .is_ok_and(|bound| mapper.negligible(primary.score, bound))
+                    {
+                        continue;
+                    }
+                }
                 let others = evaluate(lattice, Some(c));
                 mapper.merge_witnesses((&mut paths, &mut overflow), others, 0);
             }

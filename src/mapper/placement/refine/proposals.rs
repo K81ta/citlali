@@ -60,13 +60,15 @@ pub(super) fn terminal_shifts(
         return shifts;
     }
     let length = end - start;
+    prefix.resize(length + 1, 0);
     let policy = mapper.policy;
     let route = prep.emissions(&window.domain);
     let upper = route.prefix[end].after(route.prefix[start]).score;
     let radius = SearchPolicy::CORRIDOR_SLACK.min(policy.competitive_gap());
     let bits = (2 * radius).next_power_of_two().ilog2();
     let displacement_cost = i64::from(bits) * crate::mapper::alignment_semantics::LN_TWO;
-    let radius = radius as isize;
+    // Search short terminal gaps. Seeded diagonals still span the full corridor.
+    let radius = radius.min(4) as isize;
     for index in 0..seed_count {
         let shift = shifts[index];
         for reverse in [false, true] {
@@ -76,12 +78,11 @@ pub(super) fn terminal_shifts(
                 (r < window.classes.len()).then(|| route.rows[q][window.class(r)])
             };
             // Best ungapped run ending at every possible gap start.
-            prefix.clear();
-            prefix.push(0);
             let mut peak = 0;
-            for i in 0..length {
-                let score = emission(i, 0).map_or(0, |s| (prefix[i] + s).max(0));
-                prefix.push(score);
+            let mut score = 0;
+            for (i, cell) in prefix[1..].iter_mut().enumerate() {
+                score = emission(i, 0).map_or(0, |s| (score + s).max(0));
+                *cell = score;
                 peak = peak.max(score);
             }
             // The best ungapped run and the emission bound are the same

@@ -243,6 +243,7 @@ pub(super) fn geometry_bytes(windows: &CandidateWindows, profiles: &Profiles<'_>
                 .saturating_mul(
                     std::mem::size_of::<profiles::OverlapSupport>()
                         + std::mem::size_of::<(Cost, RelationKey)>()
+                        + std::mem::size_of::<Cost>()
                         + 1,
                 ),
         )
