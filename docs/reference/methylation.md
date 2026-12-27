@@ -68,7 +68,7 @@ In both reports, column 7 uses the IUPAC complement on the reverse strand. For e
 
 `methylation.CX_report.txt.gz` uses the same seven columns and contig-end rules as the [CpG report](#cpg-report). It lists covered cytosines in the `CG`, `CHG` and `CHH` contexts separately by strand.
 
-As in Bismark's `coverage2cytosine --CX_context --coverage_threshold 1`, a row requires a resolved context and at least one methylated or unmethylated call. A CpG remains identifiable even if the third base is ambiguous.
+Like Bismark with `--coverage_threshold 1`, the CX report requires at least one methylated or unmethylated call. CITLALI also omits unresolved contexts. For example, `CNG` yields no row, while `CGN` is reported as `CG`.
 
 ## Molecular CpG patterns
 
