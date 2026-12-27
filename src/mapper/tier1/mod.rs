@@ -21,6 +21,7 @@ const CAP: usize = 64;
 const LIMIT: usize = 1024;
 const MAX_READ: usize = 256;
 const CLIP: usize = 20;
+const METH_CLIP_GUARD: usize = 3;
 const HALF_NAT: i64 = 1 << 31;
 
 struct Query {
@@ -556,7 +557,7 @@ impl Scratch {
                             if comparison != ComparisonPolicy::Dna {
                                 // Bases beside a clip can match by chance.
                                 for clip in arm.clips.iter_mut().filter(|c| **c > 0) {
-                                    *clip += 3;
+                                    *clip += METH_CLIP_GUARD;
                                 }
                             }
                             arms[i] = arm;

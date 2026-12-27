@@ -20,7 +20,9 @@ impl Hit {
         let len = self.best.arms.iter().map(|a| a.len).sum::<usize>();
         let mut offset = 0;
         for arm in self.best.arms {
-            for i in arm.clips[0]..arm.len - arm.clips[1] {
+            // The reporting guard hides bases that still contributed to the score.
+            let [left, right] = arm.clips.map(|clip| clip.saturating_sub(METH_CLIP_GUARD));
+            for i in left..arm.len - right {
                 let p = offset + i;
                 let base = &mut query.bases[if reverse { len - 1 - p } else { p }];
                 if oriented_base(*base, reverse) == retained

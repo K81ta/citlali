@@ -687,6 +687,42 @@ fn converted_pair_veto_preserves_ordinary_placement_on_both_strands() {
 }
 
 #[test]
+fn scored_bases_beside_a_clip_can_make_placement_state_dependent() {
+    for right in [false, true] {
+        let mut winner = random(260);
+        winner[16..20].fill(b'A');
+        winner[20..23].fill(b'C');
+        let mut rival = winner.clone();
+        rival[20..23].fill(b'T');
+        let mut read = winner.clone();
+        read[16..20].fill(b'G');
+        if right {
+            winner.reverse();
+            rival.reverse();
+            read.reverse();
+        }
+        for reverse in [false, true] {
+            let orient = |bases: &[u8]| if reverse { rc(bases) } else { bases.to_vec() };
+            let reference = [orient(&winner), vec![b'N'; 1200], orient(&rival)].concat();
+            let captured = directional_hit(&reference, &read);
+            let record = captured.as_record();
+            let source = &record.sources[0];
+            assert_eq!(record.mapq, 33);
+            assert_eq!(source.mapq, 33);
+            assert_eq!(source.orientation == GenomicOrientation::Reverse, reverse);
+            // Scoring clips 20 bases. Reporting also drops all three markers.
+            let clipped = source.intervals.iter().find(|i| i.length == 77).unwrap();
+            assert_eq!(
+                clipped.reference_start,
+                if right ^ reverse { 160 } else { 23 }
+            );
+            assert!(source.state_dependent);
+            assert!(source.acceptance.is_none());
+        }
+    }
+}
+
+#[test]
 fn converted_pair_preserves_only_the_mate_fixed_across_close_rivals() {
     use crate::fragment_record::BaseAcceptance;
     let mut fragment = random(260);
@@ -728,7 +764,7 @@ fn merged_query_keeps_clipped_bases_and_reference_t_variants() {
             arms: [
                 Arm {
                     len: 100,
-                    clips: [2, 0],
+                    clips: [5, 0],
                     ..Default::default()
                 },
                 Arm::default(),
