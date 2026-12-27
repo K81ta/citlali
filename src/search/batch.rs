@@ -272,6 +272,37 @@ fn narrow(
     }
 }
 
+impl PostingList<'_> {
+    /// Narrow a complete phase without sampling. If even the closest nonempty
+    /// prefix is too frequent, the full prefix can still prove an empty range.
+    pub(crate) fn right_prefix(
+        self,
+        code: u32,
+        right: usize,
+        limit: usize,
+    ) -> std::ops::Range<usize> {
+        let flanks = Flanks {
+            code,
+            left_unknown: u8::MAX,
+            right_unknown: u8::MAX.checked_shr(right as u32).unwrap_or(0),
+        };
+        let range = narrow(
+            self.len(),
+            |i| self.context(i),
+            |i| self.prefetch_at(i),
+            flanks,
+            limit,
+        );
+        if range.len() > limit
+            && right > 0
+            && (self.context(range.start) ^ code).leading_zeros() < 2 * right as u32
+        {
+            return 0..0;
+        }
+        range
+    }
+}
+
 /// One posting list next to its query word.
 struct Lookup<'a> {
     reference: &'a CanonicalReference,

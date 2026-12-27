@@ -230,20 +230,29 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert_eq!(trace.len(), 75);
     for fragment in &trace {
         let mapping = &fragment["mapping"];
-        assert!(mapping["primary_words"]["words"].as_u64().unwrap() > 0);
-        assert!(!mapping["anchors"].as_array().unwrap().is_empty());
-        let witnesses = &mapping["placement"]["witnesses"];
-        assert!(!witnesses.as_array().unwrap().is_empty());
-        for source in mapping["placement"]["components"].as_array().unwrap() {
-            assert_eq!(
-                source["unresolved_competitor"],
-                source["periodic_competitor"] == true
-                    || !source["marked_anchor_reasons"]
-                        .as_array()
-                        .unwrap()
-                        .is_empty()
-            );
-            assert!(source["unmarked_anchor_support"].is_boolean());
+        if mapping["placement"].is_null() {
+            // An ungapped exit has report evidence but no discovery or solver trace.
+            assert_eq!(mapping["primary_words"]["words"], 0);
+            assert!(mapping["anchors"].as_array().unwrap().is_empty());
+            assert_eq!(fragment["report"]["mapped"], true);
+            assert_eq!(fragment["report"]["search_limited"], true);
+            assert_eq!(fragment["report"]["segments"].as_array().unwrap().len(), 1);
+        } else {
+            assert!(mapping["primary_words"]["words"].as_u64().unwrap() > 0);
+            assert!(!mapping["anchors"].as_array().unwrap().is_empty());
+            let witnesses = &mapping["placement"]["witnesses"];
+            assert!(!witnesses.as_array().unwrap().is_empty());
+            for source in mapping["placement"]["components"].as_array().unwrap() {
+                assert_eq!(
+                    source["unresolved_competitor"],
+                    source["periodic_competitor"] == true
+                        || !source["marked_anchor_reasons"]
+                            .as_array()
+                            .unwrap()
+                            .is_empty()
+                );
+                assert!(source["unmarked_anchor_support"].is_boolean());
+            }
         }
         let sources = fragment["report"]["segments"].as_array().unwrap();
         assert!(sources.iter().all(|source| source["mapq"].is_u64()));
@@ -265,6 +274,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);
+    assert!(some(&|f| f["mapping"]["placement"].is_null()));
     assert!(some(&|f| f["quantification"]["duplicate_of"].is_u64()));
     assert!(some(
         &|f| f["report"]["equal_best_distinct_identity"] == true

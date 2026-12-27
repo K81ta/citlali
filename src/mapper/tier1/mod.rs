@@ -1,0 +1,558 @@
+//! Bounded ungapped search for concordant pairs. A failed attempt leaves the
+//! original interpretation and the full placement search untouched.
+use super::align::ComparisonPolicy;
+use super::discovery::{candidate::packed::definite, oriented_base, search_space};
+use super::error::MapperError;
+use super::model::GenomicOrientation;
+use super::policy::ProductionMappingPolicy;
+use super::runtime::{MapperRunContext, RuntimeConfig};
+use crate::fragment::{FragmentEvidenceView, FragmentExtent, ObservedBlock};
+use crate::input::ReadRole;
+use crate::reference::{occupied, packed_word, CanonicalReference};
+use crate::runtime::memory::{MemoryAccount, MemoryBudget};
+use crate::search::{batch::ContigCursor, SearchError, SearchIndex, SearchSpace};
+
+mod capture;
+#[cfg(test)]
+mod tests;
+
+const CAP: usize = 64;
+const LIMIT: usize = 1024;
+const MAX_READ: usize = 256;
+const CLIP: usize = 20;
+const HALF_NAT: i64 = 1 << 31;
+
+struct Query {
+    bases: [u8; 2 * MAX_READ],
+    blocks: [ObservedBlock; 2],
+    union: Option<std::ops::Range<usize>>,
+}
+
+impl Query {
+    fn new(evidence: FragmentEvidenceView<'_, '_>) -> Option<Self> {
+        let blocks = [
+            evidence.mapping_blocks(ReadRole::R1).next()?,
+            evidence.mapping_blocks(ReadRole::R2).next()?,
+        ];
+        let [a, b] = blocks;
+        let first = evidence.raw().r1();
+        let second = evidence.read(ReadRole::R2)?;
+        for block in blocks {
+            let raw = evidence.read(block.role)?.sequence();
+            if raw.len() > MAX_READ
+                || raw[block.start..block.end]
+                    .iter()
+                    .any(|&x| oriented_base(x, false) == b'N')
+            {
+                return None;
+            }
+        }
+        let mut bases = [0; 2 * MAX_READ];
+        let union = match evidence.extent() {
+            FragmentExtent::Open => {
+                bases[..a.len()].copy_from_slice(&first.sequence()[a.start..a.end]);
+                for (dst, &base) in bases[a.len()..]
+                    .iter_mut()
+                    .zip(second.sequence()[b.start..b.end].iter().rev())
+                {
+                    *dst = oriented_base(base, true);
+                }
+                None
+            }
+            FragmentExtent::Direct(f) | FragmentExtent::Adapter(f) => {
+                let right = f - b.end..f - b.start;
+                if a.start.max(right.start) >= a.end.min(right.end) {
+                    return None;
+                }
+                let span = a.start.min(right.start)..a.end.max(right.end);
+                for (dst, p) in bases.iter_mut().zip(span.clone()) {
+                    let q = f - 1 - p;
+                    *dst = if !right.contains(&p)
+                        || ((a.start..a.end).contains(&p)
+                            && first.quality()[p] >= second.quality()[q])
+                    {
+                        first.sequence()[p]
+                    } else {
+                        oriented_base(second.sequence()[q], true)
+                    };
+                }
+                Some(span)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            bases,
+            blocks,
+            union,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scratch {
+    streams: Vec<Stream>,
+    joins: Vec<[u64; 2]>,
+    credit: Option<MemoryAccount>,
+}
+
+struct Stream {
+    digits: [u8; 2 * MAX_READ],
+    accepted: [u64; 2 * MAX_READ / 16],
+    len: usize,
+    complete: usize,
+    starts: Vec<u64>,
+}
+
+impl Stream {
+    fn new() -> Self {
+        Self {
+            digits: [0; 2 * MAX_READ],
+            accepted: [0; 2 * MAX_READ / 16],
+            len: 0,
+            complete: 0,
+            starts: Vec::with_capacity(LIMIT),
+        }
+    }
+
+    fn prepare(&mut self, bases: &[u8], reverse: bool, space: SearchSpace) {
+        self.starts.clear();
+        self.complete = 0;
+        self.len = bases.len();
+        self.accepted[..bases.len().div_ceil(16)].fill(0);
+        for i in 0..bases.len() {
+            let base = oriented_base(
+                bases[if reverse { bases.len() - 1 - i } else { i }],
+                reverse,
+            );
+            let digit = space.digit(base).unwrap();
+            self.digits[i] = digit;
+            let mask = match space {
+                SearchSpace::Dna => 1u64 << digit,
+                SearchSpace::C2t => [1, 10, 4][digit as usize],
+                SearchSpace::G2a => [5, 2, 8][digit as usize],
+            };
+            self.accepted[i / 16] |= mask << (60 - 4 * (i % 16));
+        }
+    }
+
+    // Reserve all right context used for narrowing inside the disjoint footprint.
+    fn windows(&self, index: &SearchIndex) -> (usize, usize) {
+        let width = index.key_len() + index.stride() - 1;
+        let divisor = if self.len >= 3 * (width + 4) { 3 } else { 2 };
+        let d = (width + 8).min(self.len / divisor);
+        (d, (self.len / d).min(6))
+    }
+
+    fn extend(
+        &mut self,
+        index: &SearchIndex,
+        retry: bool,
+        bases: u64,
+    ) -> Result<bool, MapperError> {
+        let (d, count) = self.windows(index);
+        let windows = if retry { 1..count - 1 } else { 0..2 };
+        for i in windows {
+            let start = if retry {
+                (self.len - d) * i / (count - 1)
+            } else {
+                (self.len - d) * i
+            };
+            if !self.window(index, start, d, bases)? {
+                return Ok(false);
+            }
+        }
+        self.starts.sort_unstable();
+        self.starts.dedup();
+        Ok(true)
+    }
+
+    // Stage every phase before scanning. A bucket over the cap invalidates
+    // this whole window, whereas overflowing the start buffer ends the probe.
+    fn window(
+        &mut self,
+        index: &SearchIndex,
+        start: usize,
+        d: usize,
+        bases: u64,
+    ) -> Result<bool, MapperError> {
+        let (k, s) = (index.key_len(), index.stride());
+        let q = &self.digits[start..start + d];
+        let radix = index.space().radix();
+        let high = radix.pow((k - 1) as u32);
+        let mut key = q[..k].iter().fold(0, |key, &b| key * radix + u32::from(b));
+        let mut keys = [0; 7];
+        for (j, slot) in keys[..s].iter_mut().enumerate() {
+            if j != 0 {
+                key = (key - u32::from(q[j - 1]) * high) * radix + u32::from(q[j + k - 1]);
+            }
+            *slot = key;
+            index.prefetch(key);
+        }
+        let mut lists = [None; 7];
+        for j in 0..s {
+            let bucket = index.bucket(keys[j]);
+            bucket.prefetch(CAP);
+            lists[j] = Some(bucket);
+        }
+        let mut ranges = [const { 0..0 }; 7];
+        let mut right = [0u32; 7];
+        for j in 0..s {
+            let r = (d - j - k).min(8);
+            for i in 0..r {
+                right[j] |= u32::from(q[j + k + i]) << (30 - 2 * i);
+            }
+            let bucket = lists[j].unwrap();
+            ranges[j] = bucket.right_prefix(right[j], r, CAP);
+            if ranges[j].len() > CAP {
+                return Ok(true);
+            }
+        }
+        self.complete += 1;
+        let mut left = 0;
+        let mut overflow = false;
+        let mut invalid = false;
+        for j in 0..s {
+            let mask = ((1u32 << (2 * j)) - 1)
+                | u32::MAX
+                    .checked_shl(32 - 2 * (s - 1 - j) as u32)
+                    .unwrap_or(0);
+            let target = left | right[j];
+            lists[j]
+                .unwrap()
+                .scan(ranges[j].clone(), |context, global| {
+                    invalid |= global >= bases;
+                    if (context ^ target) & mask == 0
+                        && let Some(x) = global.checked_sub((start + j) as u64)
+                    {
+                        if self.starts.len() == LIMIT {
+                            overflow = true;
+                        } else {
+                            self.starts.push(x);
+                        }
+                    }
+                });
+            left = (left << 2) | u32::from(q[j]);
+        }
+        if invalid {
+            return Err(MapperError::Search(SearchError::Invalid(
+                "posting outside reference".into(),
+            )));
+        }
+        Ok(!overflow)
+    }
+
+    fn score(&self, reference: &[u8], start: u64) -> Option<Arm> {
+        let mut mm = 0;
+        let mut ends = [0u32; 2];
+        for i in (0..self.len).step_by(16) {
+            let n = (self.len - i).min(16);
+            let mask = u64::MAX << (4 * (16 - n));
+            let y = packed_word(reference, start + i as u64) & mask;
+            let ones = occupied(mask);
+            if !definite(y, ones) {
+                return None;
+            }
+            let matches = y & self.accepted[i / 16];
+            let errors = n - matches.count_ones() as usize;
+            mm += errors;
+            if errors != 0 && (i < CLIP || i + n + CLIP > self.len) {
+                let mut bits = ones ^ occupied(matches);
+                while bits != 0 {
+                    let p = i + 15 - bits.trailing_zeros() as usize / 4;
+                    if p < CLIP {
+                        ends[0] |= 1 << p;
+                    }
+                    if self.len - p <= CLIP {
+                        ends[1] |= 1 << (self.len - p - 1);
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        // At least 50 bases: the two 20-base clipping choices are independent.
+        // Only a cut just past a mismatch can improve on a shorter clip.
+        let mut score = self.len as i32 - 11 * mm as i32;
+        let mut clips = [0; 2];
+        for (side, mut bits) in ends.into_iter().enumerate() {
+            let mut gain = 0;
+            let mut removed = 0;
+            while bits != 0 {
+                let n = bits.trailing_zeros() + 1;
+                removed += 1;
+                let delta = 11 * removed - n as i32 - 14;
+                // The left-to-right scan keeps the earliest equal-scoring end.
+                if delta > gain || (side == 1 && delta == gain) {
+                    clips[side] = n as usize;
+                    gain = delta;
+                }
+                bits &= bits - 1;
+            }
+            mm -= (ends[side] & ((1 << clips[side]) - 1)).count_ones() as usize;
+            score += gain;
+        }
+        Some(Arm {
+            start,
+            score,
+            mm,
+            clips,
+            len: self.len,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Arm {
+    start: u64,
+    score: i32,
+    mm: usize,
+    clips: [usize; 2],
+    len: usize,
+}
+
+impl Arm {
+    fn aligned(self) -> usize {
+        self.len - self.clips[0] - self.clips[1]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    orientation: GenomicOrientation,
+    comparison: ComparisonPolicy,
+    contig: u64,
+    arms: [Arm; 2],
+}
+
+impl Candidate {
+    fn score(self) -> i32 {
+        self.arms[0].score + self.arms[1].score
+    }
+}
+
+#[derive(Default)]
+struct Ranking {
+    best: Option<Candidate>,
+    second: Option<i32>,
+    count: usize,
+}
+
+impl Ranking {
+    // Starts have already been deduplicated within each route. Different
+    // chemistries at identical coordinates still compete, even on a tie.
+    fn observe(&mut self, candidate: Candidate) {
+        self.count += 1;
+        let mut other = candidate;
+        if self.best.is_none_or(|b| b.score() < candidate.score()) {
+            let Some(previous) = self.best.replace(candidate) else {
+                return;
+            };
+            other = previous;
+        }
+        self.second = self.second.max(Some(other.score()));
+    }
+
+    fn winner(&self, complete: usize, floor: i64, query: &Query) -> Option<Hit> {
+        let best = self.best?;
+        let score = best.score();
+        let lead = self.second.map_or(i32::MAX, |second| score - second);
+        if lead < 30 || i64::from(score) * HALF_NAT <= floor {
+            return None;
+        }
+        for arm in best.arms.iter().filter(|a| a.len != 0) {
+            if arm.mm > 10 || arm.score < 25 || complete < if arm.mm > 2 { 3 } else { 2 } {
+                return None;
+            }
+        }
+        Some(Hit {
+            best,
+            blocks: query.blocks,
+            union: query.union.clone(),
+            margin: lead.min(10 * complete as i32),
+            rivals: self.count - 1,
+        })
+    }
+}
+
+pub(super) struct Hit {
+    best: Candidate,
+    blocks: [ObservedBlock; 2],
+    union: Option<std::ops::Range<usize>>,
+    margin: i32,
+    rivals: usize,
+}
+
+impl Scratch {
+    pub(super) fn probe(
+        &mut self,
+        evidence: FragmentEvidenceView<'_, '_>,
+        context: MapperRunContext<'_>,
+        config: RuntimeConfig,
+        memory: &MemoryBudget,
+        reserve: usize,
+    ) -> Result<Option<Hit>, MapperError> {
+        #[cfg(feature = "diagnostics")]
+        if crate::diagnostics::overrides_search() {
+            return Ok(None);
+        }
+        let reference = context.reference;
+        let policy = ProductionMappingPolicy::for_reference(context.mode, reference.base_count());
+        if config.score_policy != policy.score
+            || config.search_policy.validity_floor != policy.validity_floor
+        {
+            return Ok(None);
+        }
+        let Some(query) = Query::new(evidence) else {
+            return Ok(None);
+        };
+        let [a, b] = query.blocks;
+        let arms = match &query.union {
+            Some(span) => [&query.bases[..span.len()], &[][..]],
+            None => [
+                &query.bases[..a.len()],
+                &query.bases[a.len()..a.len() + b.len()],
+            ],
+        };
+        let n = if query.union.is_some() { 1 } else { 2 };
+        if arms[..n].iter().any(|arm| arm.len() < 50) {
+            return Ok(None);
+        }
+
+        let mut routes = [None; 4];
+        let mut count = 0;
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            for &comparison in context.mode.comparisons() {
+                if context.mode.allows(comparison, orientation) {
+                    let index = context
+                        .index
+                        .iter()
+                        .find(|ix| ix.space() == search_space(comparison))
+                        .ok_or("missing search index")?;
+                    routes[count] = Some((orientation, comparison, index));
+                    count += 1;
+                }
+            }
+        }
+        let needed = count * n;
+        if self.streams.len() < needed {
+            let bytes = needed * (size_of::<Stream>() + LIMIT * size_of::<u64>())
+                + LIMIT * size_of::<[u64; 2]>();
+            self.credit
+                .get_or_insert_with(|| MemoryAccount::new(memory, reserve))
+                .ensure(bytes)?;
+            self.streams.reserve_exact(needed - self.streams.len());
+            self.streams.resize_with(needed, Stream::new);
+            if self.joins.capacity() == 0 {
+                self.joins.reserve_exact(LIMIT);
+            }
+        }
+        let streams = &mut self.streams[..needed];
+        for (route, &(orientation, _, index)) in routes.iter().flatten().enumerate() {
+            let reverse = orientation == GenomicOrientation::Reverse;
+            for i in 0..n {
+                streams[route * n + i].prepare(
+                    arms[if reverse { n - 1 - i } else { i }],
+                    reverse,
+                    index.space(),
+                );
+            }
+        }
+        for retry in [false, true] {
+            let mut complete = usize::MAX;
+            let mut more = false;
+            for (route, &(_, _, index)) in routes.iter().flatten().enumerate() {
+                for stream in &mut streams[route * n..(route + 1) * n] {
+                    more |= stream.windows(index).1 > 2;
+                    if !stream.extend(index, retry, reference.base_count())? {
+                        return Ok(None);
+                    }
+                    complete = complete.min(stream.complete);
+                }
+            }
+            if complete >= 2 {
+                let mut ranking = Ranking::default();
+                let mut remaining = LIMIT;
+                for (route, &(orientation, comparison, _)) in routes.iter().flatten().enumerate() {
+                    let group = &streams[route * n..(route + 1) * n];
+                    if !join(
+                        group,
+                        config.search_policy.max_mate_gap,
+                        reference,
+                        &mut self.joins,
+                        remaining,
+                    ) {
+                        return Ok(None);
+                    }
+                    remaining -= self.joins.len();
+                    let mut cursor = ContigCursor::new(reference);
+                    for &[x, y] in &self.joins {
+                        let (contig, local) = cursor.locate(x, 1).map_err(MapperError::Search)?;
+                        let end = reference.contigs()[contig as usize].base_length;
+                        let mut arms = [Arm::default(); 2];
+                        if group.iter().zip([x, y]).any(|(stream, start)| {
+                            (start - (x - local))
+                                .checked_add(stream.len as u64)
+                                .is_none_or(|r| r > end)
+                        }) {
+                            continue;
+                        }
+                        for (i, stream) in group.iter().enumerate() {
+                            let Some(mut arm) = stream.score(reference.packed_bases(), [x, y][i])
+                            else {
+                                return Ok(None);
+                            };
+                            arm.start -= x - local;
+                            arms[i] = arm;
+                        }
+                        ranking.observe(Candidate {
+                            orientation,
+                            comparison,
+                            contig,
+                            arms,
+                        });
+                    }
+                }
+                if let Some(hit) = ranking.winner(complete, policy.validity_floor.score(), &query) {
+                    return Ok(Some(hit));
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn join(
+    group: &[Stream],
+    gap: u64,
+    reference: &CanonicalReference,
+    joins: &mut Vec<[u64; 2]>,
+    remaining: usize,
+) -> bool {
+    joins.clear();
+    let mut lo = 0;
+    for &x in &group[0].starts {
+        let ys = if let Some(right) = group.get(1) {
+            let starts = &right.starts;
+            while lo < starts.len() && starts[lo] < x {
+                lo += 1;
+            }
+            &starts[lo..]
+        } else {
+            std::slice::from_ref(&x)
+        };
+        let last = x.saturating_add(group[0].len as u64).saturating_add(gap);
+        for &y in ys.iter().take_while(|&&y| y <= last) {
+            if joins.len() == remaining {
+                return false;
+            }
+            reference.prefetch(x);
+            if y != x {
+                reference.prefetch(y);
+            }
+            joins.push([x, y]);
+        }
+    }
+    true
+}

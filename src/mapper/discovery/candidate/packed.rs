@@ -7,6 +7,12 @@ use crate::search::{Result, SearchError};
 
 const BLOCK: usize = 16;
 
+#[inline]
+pub(in crate::mapper) fn definite(word: u64, expected: u64) -> bool {
+    // Removing the lowest bit in each occupied nibble must leave nothing.
+    occupied(word) == expected && word & word.wrapping_sub(expected) == 0
+}
+
 /// Bits lost by a mismatch.
 pub(super) const MISMATCH: i32 = 5;
 
@@ -110,9 +116,7 @@ impl<'a> PackedQuery<'a> {
         let x = packed_word(&self.accepted, q as u64) & covered;
         let y = packed_word(reference, r) & covered;
         let expected = occupied(covered);
-        // Without its lowest bit, a single base leaves nothing.
-        (occupied(x) == expected && occupied(y) == expected && y & (y - expected) == 0)
-            .then_some(x & y)
+        (occupied(x) == expected && definite(y, expected)).then_some(x & y)
     }
 
     #[inline]

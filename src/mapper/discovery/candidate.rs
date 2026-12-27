@@ -1,7 +1,7 @@
 //! Seed discovery for one physical fragment, across all legal orientations.
 mod assess;
 mod mate;
-mod packed;
+pub(in crate::mapper) mod packed;
 #[cfg(test)]
 mod tests;
 
