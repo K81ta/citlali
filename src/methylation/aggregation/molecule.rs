@@ -1517,7 +1517,7 @@ mod tests {
                 (4001, GenomicOrientation::Reverse, -1),
             ] {
                 // Each strand of c0 has three CpGs, a CHH and two more CpGs.
-                let weights = cytosines
+                let mut weights: Vec<_> = cytosines
                     .iter()
                     .take_while(|(tile, _)| tile.contig == 0)
                     .filter(|(_, site)| site.orientation == orientation)
@@ -1526,6 +1526,10 @@ mod tests {
                         Some((tile, site, state? * sign * CALL_THRESHOLD_Q32))
                     })
                     .collect();
+                if orientation == GenomicOrientation::Reverse {
+                    // Exercise the reducer's ordering across tiles and within each tile.
+                    weights.reverse();
+                }
                 let mut evidence = MolecularEvidence::new(weights, cx);
                 if orientation == GenomicOrientation::Reverse {
                     assert_eq!(
