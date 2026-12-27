@@ -73,6 +73,8 @@ The estimate starts from the score margin over the best placement that moves the
 | Another placement may compete but was not resolved | As above, and at most 19 |
 | The fragment ties after a limited search, and the source does not cover the whole template part of a read | As above, and at most 19 |
 
+The [ungapped fast path](placement.md#searching-for-candidates) sets `search_limited = true` for concordant placements. With two complete windows, the score margin is capped at 10 nats. After the limited-search reduction, the maximum MAPQ is 33, even for a sole hit. A filter requiring MAPQ above 33 therefore excludes all such two-window placements.
+
 The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It applies to a known margin only. It is a general rule and was not fitted to a data set. It also applies at MAPQ 20, the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement). A single substitution at a high-quality base gives a margin of about 21.7. It can therefore reach MAPQ 20 only after a complete search. After a limited search, the margin must be at least 30.
 
 The last row covers a short piece of a tied fragment. It can look unique only because its other copies were not examined.
@@ -93,7 +95,7 @@ In DNA mode, it does not matter which mate read which end. PCR copies both stran
 
 [Split fragments](placement.md) follow the same rule. Only the two outer ends are compared, each with its own contig, orientation and conversion strand. The sources and junctions between them are not, because copies can differ in how much of the junction their reads cover.
 
-If placements tie, the fragment can still be grouped when at least one of its genomic sources does not tie, or when all [close competitors](methylation.md#confidence-of-the-placement) share a part of a source that does. Each mate then takes its end from its first base aligned in a source that is not tied, extended outward in the same way. Molecules that start in the same repeat but continue in different unique sequence therefore stay separate. If every source of a mate is tied, the displayed placement supplies its end. It is chosen in the same way for identical copies, and the other mate still has to match. If every source of the fragment is tied and none has a shared part, the duplicate status is unresolved.
+If placements tie, the fragment can still be grouped when at least one of its genomic sources does not tie, or when all [close competitors](methylation.md#confidence-of-the-placement) share a part of a source that does. Each mate then takes its end from its first base aligned in a source that is not tied, extended outward in the same way. Molecules that start in the same repeat but continue in different unique sequence therefore stay separate. If every source of a mate is tied, the displayed placement supplies its end. It is chosen in the same way for identical copies, and the other mate still has to match. If every source of the fragment is tied and none has a shared part, the duplicate status is unresolved. A tie settled by the ungapped fast path has no shared part, so its duplicate status is unresolved.
 
 Copies with a mate in a tied repeat can still be separated. A sequencing error or a search limit occasionally changes the set of tied placements of one copy, and with it the displayed one. See [known limitations](limitations.md#copies-in-a-repeat-can-stay-separate).
 

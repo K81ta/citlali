@@ -86,6 +86,12 @@ pub(crate) fn scaled(limit: usize, factor: usize) -> usize {
     }
 }
 
+pub(crate) fn overrides_search() -> bool {
+    SESSION
+        .get()
+        .is_some_and(|s| s.enlarge || !s.truth.is_empty())
+}
+
 pub(crate) fn enlarged() -> bool {
     SESSION.get().is_some_and(|s| s.enlarge)
 }

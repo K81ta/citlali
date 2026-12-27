@@ -311,70 +311,45 @@ impl<'a> Profiles<'a> {
             .raw_read_length(ReadRole::R1)
             .saturating_add(self.raw_read_length(ReadRole::R2));
         let mut bounds = vec![OverlapSupport::default(); limit];
-        if self.evidence.has_end_trim() {
-            // A candidate fragment length can move a 3′ mask inward; removing
-            // conflicting mate evidence can increase the joint bound.
-            // Evaluate the same mask used in candidate scoring.
-            for length in lengths {
-                let relation = self.relation(RelationKey::Overlap {
-                    raw_fragment_length: length,
-                });
-                for q in 0..length {
-                    let scores = self.likelihood(&relation, q, GenomicOrientation::Forward);
-                    let joint = scores.into_iter().max().unwrap();
-                    let individual = self
-                        .indices(&relation, q)
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(mate, index)| {
-                            index.map(|index| {
-                                self.placement_likelihood(&relation, mate, index)
-                                    .into_iter()
-                                    .max()
-                                    .unwrap()
-                            })
-                        })
-                        .max()
-                        .unwrap();
-                    bounds[length].upper += Cost::from(joint.max(0));
-                    bounds[length].agreement += Cost::from(joint - individual);
-                }
-            }
-            return bounds;
-        }
-        for mate in &self.raw {
-            for observation in mate {
-                let next = observation.id.raw_offset() + 1;
-                if next < limit {
-                    bounds[next].upper += observation.upper();
-                }
-            }
-        }
-        let mut prefix = 0;
-        for bound in bounds.iter_mut().skip(1) {
-            prefix += bound.upper;
-            bound.upper = prefix;
-        }
-        // Template observations retain a contiguous prefix of each raw
-        // read. For F, the same pairs are visited in increasing R1 order.
-        let [left, right] = self.raw.each_ref().map(Vec::as_slice);
+        // Start with the independent bounds of the two retained intervals.
+        // Only the intersection needs a joint likelihood, even with end trim.
+        let prefix = self.raw.each_ref().map(|mate| {
+            let mut sum = 0;
+            mate.iter()
+                .map(|base| {
+                    sum += base.upper();
+                    sum
+                })
+                .collect::<Vec<_>>()
+        });
+        let [left, right] = &self.raw;
         for length in lengths {
-            let pairs = length.saturating_sub(right.len())..length.min(left.len());
-            for i in pairs {
+            let mask = self
+                .evidence
+                .has_end_trim()
+                .then(|| self.evidence.trim_mask(Some(length)));
+            let [a, b] = ReadRole::ALL.map(|role| {
+                let sums = &prefix[role.index()];
+                let range = mask.map_or(0..length.min(sums.len()), |mask| {
+                    let r = mask.range(role);
+                    r.start as usize..r.end as usize
+                });
+                let total = |n| sums[..n].last().copied().unwrap_or(0);
+                bounds[length].upper += total(range.end) - total(range.start);
+                range
+            });
+            let start = a.start.max(length - b.end);
+            let end = a.end.min(length - b.start);
+            for i in start..end {
                 let first = &left[i];
                 let second = &right[length - 1 - i];
-                let first_upper = first.upper();
-                let second_upper = second.upper();
                 let joint = (0..4)
-                    .map(|base| {
-                        Cost::from(first.likelihood[base]) + Cost::from(second.likelihood[base])
-                    })
+                    .map(|base| first.likelihood[base] + second.likelihood[base])
                     .max()
                     .unwrap();
-                bounds[length].upper += joint.max(0) - first_upper - second_upper;
-                // Incremental likelihood supplied by the second observation
-                // when both reads constrain the same latent nucleotide.
-                bounds[length].agreement += joint - first_upper.max(second_upper);
+                let (x, y) = (first.upper(), second.upper());
+                bounds[length].upper += Cost::from(joint.max(0)) - x - y;
+                bounds[length].agreement += Cost::from(joint) - x.max(y);
             }
         }
         bounds
@@ -404,6 +379,45 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
+        // Check both overlap statistics against a direct walk, including
+        // lengths too short for either mate to retain an observation.
+        for end in [
+            crate::fragment::End3p::Read,
+            crate::fragment::End3p::Fragment,
+        ] {
+            let trimmed = FragmentInterpreter::new([MateAdapter::None; 2])
+                .with_primer_lengths([1, 2])
+                .with_trim_lengths_3p([2, 1], end)
+                .interpret(raw)
+                .unwrap();
+            let profiles = Profiles::new(FragmentEvidenceView::new(raw, &trimmed));
+            let bounds = profiles.overlap_support(1..profiles.len());
+            for (length, bound) in bounds.iter().enumerate().skip(1) {
+                let r = profiles.relation(RelationKey::Overlap {
+                    raw_fragment_length: length,
+                });
+                let agreement: Cost = (0..length)
+                    .map(|q| {
+                        let joint = profiles.likelihood(&r, q, GenomicOrientation::Forward);
+                        let single = profiles
+                            .atom(&r, q)
+                            .observations()
+                            .flat_map(|id| {
+                                profiles.placement_likelihood(
+                                    &r,
+                                    id.mate().index(),
+                                    id.raw_offset(),
+                                )
+                            })
+                            .max()
+                            .unwrap();
+                        Cost::from(joint.into_iter().max().unwrap() - single)
+                    })
+                    .sum();
+                assert_eq!(bound.upper, profiles.relation_upper(&r));
+                assert_eq!(bound.agreement, agreement);
+            }
+        }
         let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_trim_lengths_3p([2, 0], crate::fragment::End3p::Read)
             .interpret(raw)

@@ -12,7 +12,6 @@ use std::thread;
 use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::CapturedFragmentRecord;
 use crate::input::{BatchMode, FastqInput, InputBatch, InputError, InputReader};
-use crate::mapper::finalizer::FinalizerScratch;
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
@@ -25,7 +24,7 @@ use crate::search::SearchIndex;
 mod preparation;
 mod worker;
 pub(crate) use preparation::{ChunkPreparation, OrderedSink};
-use worker::{DiscoveryAdmission, MappedFragmentWork, MappingWorkers};
+use worker::{DiscoveryAdmission, MappedFragmentWork, MappingWorkers, WorkerScratch};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
 const SCHEDULER_PROGRESS_RESERVE_BYTES: usize = 256 * 1024;
@@ -181,7 +180,7 @@ fn run_with_window<P: ChunkPreparation>(
     if active_workers == 1 {
         loop {
             let (batch, error, _) = reader.next_mapping_batch(BatchMode::Serial);
-            let mut scratch = FinalizerScratch::in_dir(context.scratch_dir);
+            let mut scratch = WorkerScratch::new(context.scratch_dir);
             map_chunk(&workers, &batch, &mut scratch, |mapped| {
                 sink.one(mapped.record).map_err(RuntimeError::Sink)
             })?;
@@ -249,7 +248,7 @@ fn parallel_discovery_limit(
 fn map_chunk(
     workers: &MappingWorkers<'_>,
     batch: &InputBatch,
-    scratch: &mut FinalizerScratch<'_>,
+    scratch: &mut WorkerScratch<'_>,
     mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
     for fragment in batch.fragments() {
@@ -398,7 +397,7 @@ fn map_chunks<P: ChunkPreparation>(
             break;
         };
         // Drop mapper scratch before this worker asks for the next chunk.
-        let mut scratch = FinalizerScratch::in_dir(workers.context.scratch_dir);
+        let mut scratch = WorkerScratch::new(workers.context.scratch_dir);
         let mut output = None;
         let error = map_chunk(workers, &batch, &mut scratch, |mapped| {
             if output.is_none() {
@@ -924,12 +923,19 @@ mod tests {
         assert_eq!(run(r1, &r2, enough).unwrap().0, record);
         assert!(run(r1, &r2, peak - 1).is_err());
 
-        // A true overlap that is questioned for its errors is confirmed.
+        // The ungapped retry can confirm this true overlap despite three errors.
         let mut r1 = genome[700..780].to_vec();
         for i in [5, 20, 35] {
             r1[i] = reverse_complement(&r1[i..=i])[0];
         }
         let r2 = reverse_complement(&genome[740..820]);
+        let (record, _) = run(&r1, &r2, budget).unwrap();
+        assert_eq!(record.sources[0].reference_range(), 700..820);
+        assert_eq!(record.physical.fragment_length, Some(120));
+        assert!(record.search_limited);
+
+        // A retained ambiguity sends the same overlap through both full searches.
+        r1[50] = b'N';
         let (record, _) = run(&r1, &r2, budget).unwrap();
         assert_eq!(record.sources[0].reference_range(), 700..820);
         assert_eq!(record.physical.fragment_length, Some(120));

@@ -1,0 +1,611 @@
+use super::*;
+use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+use crate::fragment_record::{AnalysisMode, PhysicalResolution};
+use crate::input::{FastqInput, InputReader};
+use crate::mapper::runtime::run_captured_records;
+use std::fs;
+
+fn config(context: MapperRunContext<'_>) -> RuntimeConfig {
+    let policy =
+        ProductionMappingPolicy::for_reference(context.mode, context.reference.base_count());
+    RuntimeConfig {
+        worker_count: 1,
+        input_batch_byte_target: 128,
+        memory_budget_bytes: 64 << 20,
+        score_policy: policy.score,
+        search_policy: super::super::policy::SearchPolicy {
+            validity_floor: policy.validity_floor,
+            ..Default::default()
+        },
+    }
+}
+
+fn random(n: usize) -> Vec<u8> {
+    let mut state = 7143183u64;
+    (0..n)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGT"[(state >> 32) as usize % 4]
+        })
+        .collect()
+}
+
+fn rc(bases: &[u8]) -> Vec<u8> {
+    bases
+        .iter()
+        .rev()
+        .map(|&b| oriented_base(b, true))
+        .collect()
+}
+
+fn pack(bases: &[u8]) -> Vec<u8> {
+    let code = |b| crate::reference::base_code(b).unwrap();
+    bases
+        .chunks(2)
+        .map(|p| (code(p[0]) << 4) | p.get(1).copied().map_or(0, code))
+        .collect()
+}
+
+#[test]
+fn packed_segments_match_scalar_exhaustive_clipping() {
+    let mut stream = Stream::new();
+    for space in SearchSpace::ALL {
+        for len in 64..80 {
+            for offset in [0, 1] {
+                let mut reference = random(len + offset);
+                let mut read = reference[offset..].to_vec();
+                for i in (0..len).step_by(7).chain(0..4).chain(len - 5..len) {
+                    read[i] = oriented_base(read[i], true);
+                }
+                // Exercise each conversion and its disallowed reverse outside the clips.
+                reference[offset + 30..offset + 34].copy_from_slice(b"CTGA");
+                read[30..34].copy_from_slice(b"TCAG");
+                stream.prepare(&read, false, space);
+                let arm = stream.score(&pack(&reference), offset as u64).unwrap();
+                let mut best = (i32::MIN, 0, [0; 2]);
+                for right in (0..=20).rev() {
+                    for left in 0..=20 {
+                        let mm = (left..len - right)
+                            .filter(|&p| {
+                                let (query, target) = (read[p], reference[offset + p]);
+                                query != target
+                                    && !matches!(
+                                        (space, query, target),
+                                        (SearchSpace::C2t, b'T', b'C')
+                                            | (SearchSpace::G2a, b'A', b'G')
+                                    )
+                            })
+                            .count();
+                        let score = (len - left - right) as i32
+                            - 11 * mm as i32
+                            - 14 * (i32::from(left > 0) + i32::from(right > 0));
+                        if score > best.0 {
+                            best = (score, mm, [left, right]);
+                        }
+                    }
+                }
+                assert_eq!((arm.score, arm.mm, arm.clips), best);
+                reference[offset + len - 1] = b'N';
+                assert!(stream.score(&pack(&reference), offset as u64).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn clipping_stops_at_twenty_on_both_ends() {
+    for errors in [20, 21] {
+        let mut stream = Stream::new();
+        let mut bases = [b'A'; 100];
+        bases[..errors].fill(b'C');
+        bases[100 - errors..].fill(b'C');
+        stream.prepare(&bases, false, SearchSpace::Dna);
+        let arm = stream.score(&[0x11; 50], 0).unwrap();
+        assert_eq!(arm.clips, [20, 20]);
+        assert_eq!(arm.mm, 2 * (errors - 20));
+    }
+}
+
+#[test]
+fn all_competitors_count_before_arm_and_visibility_thresholds() {
+    let query = Query {
+        bases: [0; 512],
+        blocks: ReadRole::ALL.map(|role| ObservedBlock {
+            role,
+            start: 0,
+            end: 100,
+        }),
+        union: None,
+    };
+    let candidate = |score, mm| Candidate {
+        orientation: GenomicOrientation::Forward,
+        comparison: ComparisonPolicy::Dna,
+        contig: 0,
+        arms: [
+            Arm {
+                score,
+                mm,
+                len: 100,
+                ..Default::default()
+            },
+            Arm::default(),
+        ],
+    };
+    let mut ranking = Ranking::default();
+    ranking.observe(candidate(25, 3));
+    ranking.observe(candidate(-5, 12));
+    assert!(ranking.winner(2, 0, &query).is_none());
+    assert!(ranking.winner(3, 0, &query).is_some());
+    assert!(ranking.winner(3, 25 * HALF_NAT, &query).is_none());
+    ranking.observe(candidate(-4, 12));
+    assert_eq!(ranking.winner(6, 0, &query).unwrap().margin, 29);
+    for (score, mm, ok) in [(24, 0, false), (25, 10, true), (25, 11, false)] {
+        let mut ranking = Ranking::default();
+        ranking.observe(candidate(score, mm));
+        assert_eq!(ranking.winner(3, 0, &query).is_some(), ok);
+    }
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    reference: CanonicalReference,
+    indexes: Vec<SearchIndex>,
+}
+
+impl Fixture {
+    fn new(bases: &[u8]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let root = dir.path().join("ref");
+        fs::write(
+            &fasta,
+            [&b">first\nTGC\n>target\n"[..], bases, b"\n"].concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = SearchSpace::ALL
+            .into_iter()
+            .rev()
+            .map(|s| SearchIndex::open(&root, s, &reference).unwrap())
+            .collect();
+        Self {
+            dir,
+            reference,
+            indexes,
+        }
+    }
+
+    fn context(&self, mode: AnalysisMode) -> MapperRunContext<'_> {
+        MapperRunContext {
+            reference: &self.reference,
+            index: &self.indexes,
+            mode,
+            scratch_dir: self.dir.path(),
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+        }
+    }
+
+    fn input(&self, pairs: &[(&[u8], &[u8])]) -> FastqInput {
+        let paths = ["one.fq", "two.fq"].map(|name| self.dir.path().join(name));
+        for (i, path) in paths.iter().enumerate() {
+            let mut bytes = Vec::new();
+            for (j, &(first, second)) in pairs.iter().enumerate() {
+                let seq = [first, second][i];
+                bytes.extend(format!("@pair{j}\n").bytes());
+                bytes.extend(seq);
+                bytes.extend(b"\n+\n");
+                bytes.extend(vec![b'I'; seq.len()]);
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        FastqInput::paired(&paths[0], &paths[1])
+    }
+}
+
+#[test]
+fn complete_window_uses_whole_prefix_or_rolls_back() {
+    let mut bases = vec![b'A'; 200];
+    bases.extend_from_slice(b"CCCCCCCC");
+    let fixture = Fixture::new(&bases);
+    let index = fixture
+        .indexes
+        .iter()
+        .find(|i| i.space() == SearchSpace::Dna)
+        .unwrap();
+    let bucket = index.bucket(0);
+    assert!(bucket.len() > CAP);
+    assert_eq!(bucket.right_prefix(0, 0, CAP).len(), bucket.len());
+    assert!(bucket.right_prefix(0, 8, CAP).len() > CAP);
+    assert_eq!(bucket.right_prefix(0x5555_0000, 8, CAP).len(), 1);
+    assert!(bucket.right_prefix(0x0002_0000, 8, CAP).is_empty());
+    let mut stream = Stream::new();
+    stream.prepare(&[b'A'; 100], false, SearchSpace::Dna);
+    assert!(stream
+        .window(index, 0, 16, fixture.reference.base_count())
+        .unwrap());
+    assert_eq!(stream.complete, 0);
+    assert!(stream.starts.is_empty());
+}
+
+#[test]
+fn overlap_uses_higher_quality_then_first_mate() {
+    let bases = random(100);
+    let fixture = Fixture::new(&bases);
+    let mut second = rc(&bases);
+    second[59] = oriented_base(second[59], true);
+    let input = fixture.input(&[(&bases, &second)]);
+    let path = fixture.dir.path().join("one.fq");
+    let mut bytes = fs::read(&path).unwrap();
+    let q = bytes.len() - 101 + 40;
+    for (quality, expected) in [(b'I', bases[40]), (b'!', oriented_base(second[59], true))] {
+        bytes[q] = quality;
+        fs::write(&path, &bytes).unwrap();
+        let batch = InputReader::new(vec![input.clone()], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = fixture
+            .context(AnalysisMode::Dna)
+            .interpreter
+            .interpret(raw)
+            .unwrap();
+        let query = Query::new(FragmentEvidenceView::new(raw, &interpretation)).unwrap();
+        assert_eq!(query.union, Some(0..100));
+        assert_eq!(query.bases[40], expected);
+    }
+}
+
+fn route_fixture() -> (Fixture, crate::input::InputBatch) {
+    // Avoid incidental seed matches so only the allowed chemistries compete.
+    let bases = &random(407)[7..];
+    let fixture = Fixture::new(bases);
+    let mate = rc(&bases[300..400]);
+    let batch = InputReader::new(vec![fixture.input(&[(&bases[50..150], &mate)])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    (fixture, batch)
+}
+
+#[test]
+fn close_rivals_defer_by_policy_but_ties_settle_at_zero_mapq() {
+    let (fixture, batch) = route_fixture();
+    let raw = batch.fragment(0).unwrap();
+    let context = fixture.context(AnalysisMode::Meth);
+    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    let query = Query::new(evidence).unwrap();
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let hit = Scratch::default()
+        .probe(evidence, context, config(context), &memory, 0)
+        .unwrap()
+        .unwrap();
+    for (comparison, threshold) in [(hit.best.comparison, 30), (ComparisonPolicy::Dna, 14)] {
+        let mut best = hit.best;
+        best.comparison = comparison;
+        let mut ranking = Ranking::default();
+        ranking.observe(best);
+        assert!(ranking.winner(2, 0, &query).is_some());
+        for lead in (1..=42).rev() {
+            let mut rival = best;
+            rival.arms[0].start += 1;
+            rival.arms[0].score -= lead;
+            ranking.observe(rival);
+            assert_eq!(
+                ranking.winner(2, 0, &query).is_some(),
+                lead >= threshold,
+                "lead {lead}"
+            );
+        }
+        let mut tied = best;
+        tied.arms[0].start += 1;
+        ranking.observe(tied);
+        let winner = ranking.winner(2, 0, &query).unwrap();
+        assert_eq!(winner.capture(evidence).as_record().mapq, 0);
+    }
+}
+
+#[test]
+fn every_allowed_route_competes_even_at_identical_coordinates() {
+    let (fixture, batch) = route_fixture();
+    let raw = batch.fragment(0).unwrap();
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let mut scratch = Scratch::default();
+    for mode in [
+        AnalysisMode::MethDirectional,
+        AnalysisMode::MethPbat,
+        AnalysisMode::Meth,
+        AnalysisMode::Dna,
+    ] {
+        let context = fixture.context(mode);
+        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let hit = scratch
+            .probe(evidence, context, config(context), &memory, 0)
+            .unwrap()
+            .unwrap();
+        let tied = mode == AnalysisMode::Meth;
+        if tied {
+            assert_eq!(hit.margin, 0);
+        } else {
+            assert_eq!(hit.best.orientation, GenomicOrientation::Forward);
+            assert_eq!(hit.best.arms[0].start, 50);
+            assert_eq!(hit.best.arms[1].start, 300);
+            assert_eq!(hit.margin, 20);
+        }
+        let captured = hit.capture(evidence);
+        let record = captured.as_record();
+        let source = &record.sources[0];
+        let scores = captured.evidence().fragment.unwrap();
+        assert_eq!(
+            scores.best_competitor_score == Some(scores.best_score),
+            tied
+        );
+        assert!(record.search_limited);
+        assert_eq!(record.equal_best_distinct_identity, tied);
+        assert_eq!(source.tied, tied);
+        assert_eq!(record.mapq, if tied { 0 } else { 33 });
+        assert_eq!(source.mapq, record.mapq);
+    }
+}
+
+#[test]
+fn inferred_overlap_round_trips_and_projects_in_both_directions() {
+    use crate::fragment_record::{
+        artifact::{ArtifactMetadata, ArtifactReader, ArtifactWriter, FORMAT_VERSION},
+        LibraryMetadata, RunSemanticCatalog,
+    };
+    use crate::output::bam::{BamConsumer, BamInput, BamOutputConfig};
+    use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
+    let bases = random(400);
+    let fixture = Fixture::new(&bases);
+    let mut context = fixture.context(AnalysisMode::Dna);
+    context.interpreter = context.interpreter.with_primer_lengths([3, 5]);
+    let left = &bases[30..130];
+    let right = rc(&bases[122..222]);
+    let input = fixture.input(&[(left, &right), (&right, left)]);
+    let batch = InputReader::new(vec![input], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let catalog = RunSemanticCatalog::new(
+        fixture.reference.reference_id(),
+        context.mode,
+        LibraryMetadata::new(true, Default::default()),
+    )
+    .unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &fixture.reference, &memory).unwrap();
+    let path = fixture.dir.path().join("paired.citlali-fragments");
+    assert_eq!(FORMAT_VERSION, 9);
+    let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
+    let mut expected = Vec::new();
+    for raw in batch.fragments() {
+        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        assert_eq!(evidence.physical_overlap(), None);
+        let hit = Scratch::default()
+            .probe(evidence, context, config(context), &memory, 0)
+            .unwrap()
+            .unwrap();
+        let captured = hit.capture(evidence);
+        assert_eq!(captured.evidence().sources.len(), 1);
+        let record = captured.into_record();
+        assert_eq!(
+            record.physical.resolution,
+            PhysicalResolution::ReferenceSupported
+        );
+        assert_eq!(record.physical.fragment_length, Some(192));
+        let source = &record.sources[0];
+        assert_eq!(source.intervals.len(), 3);
+        assert_eq!(source.intervals[1].length, 8);
+        assert!(source.intervals[1].read_start.iter().all(Option::is_some));
+        assert_eq!(
+            source.reference_range(),
+            if raw.ordinal() == 0 { 33..217 } else { 35..219 }
+        );
+        record.validate().unwrap();
+        record.validate_bases().unwrap();
+        record.validate_reference_bounds(&metadata.contigs).unwrap();
+        writer.push(&record).unwrap();
+        expected.push(record);
+    }
+    writer.complete().unwrap();
+    let spill = SpillDiskTracker::new();
+    let consumer = BamConsumer::new(
+        context.reference,
+        &catalog,
+        BamInput::Archive,
+        BamOutputConfig {
+            bam_path: fixture.dir.path().join("reads.bam"),
+            compression_level: 1,
+            output_threads: 1,
+            external_sort: ExternalSortConfig {
+                temp_root: fixture.dir.path().into(),
+                run_budget_divisor: 2,
+                merge_fan_in: 4,
+            },
+        },
+        &memory,
+        &spill,
+    )
+    .unwrap();
+    let mut reader = ArtifactReader::open(&path, context.reference, &memory).unwrap();
+    for record in expected {
+        let decoded = reader.next_record().unwrap().unwrap();
+        assert_eq!(*decoded, record);
+        let projected = consumer.projector().project(&decoded).unwrap();
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected, consumer.projector().project(&record).unwrap());
+    }
+    assert!(reader.next_record().unwrap().is_none());
+}
+
+#[test]
+fn mixed_fast_and_fallback_records_are_independent_of_workers_budget_and_batches() {
+    let bases = random(512);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let right = rc(&bases[300..400]);
+    let overlap = rc(&bases[100..200]);
+    let mut clipped = bases[50..150].to_vec();
+    for base in &mut clipped[..6] {
+        *base = oriented_base(*base, true);
+    }
+    let pairs = [
+        (&bases[50..150], right.as_slice()),
+        (b"NNNNNN", b"NNNNNN"),
+        (&bases[50..150], &overlap),
+        (&clipped, &right),
+    ]
+    .repeat(6);
+    let source = fixture.input(&pairs);
+    let mut expected = None;
+    for (workers, memory, batch) in [
+        (1, 4 << 20, 1),
+        (2, 64 << 20, 128),
+        (8, 64 << 20, 128),
+        (8, 4 << 20, 24576),
+        (8, 64 << 20, 24576),
+    ] {
+        let mut runtime = config(context);
+        runtime.worker_count = workers;
+        runtime.memory_budget_bytes = memory;
+        runtime.input_batch_byte_target = batch;
+        let mut records = Vec::new();
+        let stats = run_captured_records(vec![source.clone()], context, runtime, |record| {
+            records.push(record.into_record());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stats.memory.current_bytes, 0);
+        assert!(stats.memory.peak_bytes <= memory);
+        assert_eq!(records.len(), pairs.len());
+        assert_eq!(records[0].mapq, 33);
+        assert!(records[1].sources.is_empty());
+        assert_eq!(
+            records[2].physical.resolution,
+            PhysicalResolution::DirectOverlap
+        );
+        assert_eq!(records[2].mapq, 33);
+        let first = &records[3].sources[0].intervals[0];
+        assert_eq!(first.read_start, [Some(6), None]);
+        assert_eq!(first.length, 94);
+        assert_eq!(first.reference_start, 56);
+        assert_eq!(&records, expected.get_or_insert_with(|| records.clone()));
+    }
+}
+
+#[test]
+fn join_includes_overlaps_and_gap_limit_and_never_truncates_competition() {
+    let fixture = Fixture::new(&random(500));
+    let mut group = [Stream::new(), Stream::new()];
+    group[0].len = 100;
+    group[0].starts.push(10);
+    group[1].starts.extend([9, 10, 109, 110, 115, 116]);
+    let mut joined = Vec::new();
+    assert!(join(&group, 5, &fixture.reference, &mut joined, LIMIT));
+    assert_eq!(joined, [[10, 10], [10, 109], [10, 110], [10, 115]]);
+    assert!(!join(&group, 5, &fixture.reference, &mut joined, 3));
+    assert!(join(&group, 0, &fixture.reference, &mut joined, 3));
+    assert_eq!(joined.len(), 3);
+}
+
+#[test]
+fn retry_recovers_inner_seeds_and_preserves_the_outer_starts() {
+    let bases = random(500);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let mut first = bases[50..150].to_vec();
+    for i in [1, 40, 90] {
+        first[i] = oriented_base(first[i], true);
+    }
+    let right = rc(&bases[300..400]);
+    let batch = InputReader::new(vec![fixture.input(&[(&first, &right)])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    let mut scratch = Scratch::default();
+    let memory = MemoryBudget::new(1 << 20).unwrap();
+    let hit = scratch
+        .probe(evidence, context, config(context), &memory, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.best.arms[0].mm, 3);
+    assert_eq!(hit.best.arms[0].start, 50);
+    assert_eq!(hit.best.arms[1].start, 300);
+    assert!(scratch.streams.iter().all(|s| s.complete == 6));
+    assert_eq!(
+        scratch.streams[1]
+            .starts
+            .iter()
+            .filter(|&&x| x == 303)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn stream_preparation_matches_each_oriented_base() {
+    let mut stream = Stream::new();
+    for space in SearchSpace::ALL {
+        for reverse in [true, false] {
+            for len in (1..=2 * MAX_READ).rev() {
+                let read: Vec<_> = b"ACGTgtca".iter().copied().cycle().take(len).collect();
+                stream.prepare(&read, reverse, space);
+                for i in 0..len {
+                    let raw = read[if reverse { len - 1 - i } else { i }];
+                    let base = oriented_base(raw, reverse);
+                    assert_eq!(stream.digits[i], space.digit(base).unwrap());
+                    let mask = (stream.accepted[i / 16] >> (60 - 4 * (i % 16))) & 15;
+                    for target in *b"ACGT" {
+                        let allowed = base == target
+                            || matches!(
+                                (space, base, target),
+                                (SearchSpace::C2t, b'T', b'C') | (SearchSpace::G2a, b'A', b'G')
+                            );
+                        assert_eq!(mask & u64::from(base_code(target).unwrap()) != 0, allowed);
+                    }
+                }
+                if len % 16 != 0 {
+                    assert_eq!(stream.accepted[len / 16] << (4 * (len % 16)), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clipping_matches_every_end_mismatch_pattern() {
+    for mask in 0..1u32 << CLIP {
+        let mut bits = [0u128; 2];
+        let mut expected = [(0, 0, 0); 2];
+        let mut removed = 0;
+        for p in 0..CLIP {
+            if mask & (1 << p) != 0 {
+                removed += 1;
+                bits[0] |= 1 << (4 * (CLIP - 1 - p));
+                bits[1] |= 1 << (4 * p);
+            }
+            let gain = 11 * removed as i32 - (p + 1) as i32 - 14;
+            for (side, best) in expected.iter_mut().enumerate() {
+                if gain > best.2 || (side == 1 && gain == best.2) {
+                    *best = (p + 1, removed, gain);
+                }
+            }
+        }
+        for side in 0..2 {
+            assert_eq!(best_clip(bits[side], side == 1), expected[side], "{mask:x}");
+        }
+    }
+}

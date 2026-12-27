@@ -314,7 +314,7 @@ pub(crate) struct PlacementEvidence {
     pub transitions: Vec<SegmentTransitionKind>,
 }
 
-fn build_record_shell(evidence: FragmentEvidenceView<'_, '_>) -> FragmentRecord {
+pub(super) fn build_record_shell(evidence: FragmentEvidenceView<'_, '_>) -> FragmentRecord {
     let raw = evidence.raw();
     let extent = evidence.extent();
     let resolution = if raw.read(ReadRole::R2).is_none() {

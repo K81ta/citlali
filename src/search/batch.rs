@@ -6,16 +6,18 @@ use super::runtime::PostingList;
 use super::{Result, SearchIndex, SearchSpace};
 use crate::reference::{base_code, packed_base_at, CanonicalReference, ContigRecord};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod simd;
+
 /// Marks the end of a query word with an ambiguous base. No key is as large.
 const NO_KEY: u32 = u32::MAX;
 /// Index lookups miss the caches. Announce the directory entry of a key this
 /// many steps before its use, and its postings once the entry is there.
 const DIRECTORY_LEAD: usize = 16;
 const POSTINGS_LEAD: usize = 6;
-/// Complete windows that make common words dispensable. A place that none of
-/// them reaches has a difference in each. Three mismatches cost more than the
-/// whole MAPQ scale, and the read may have one of its own.
-const COMPLETE_WINDOWS: usize = 4;
+/// With two disjoint complete windows, a single substitution still leaves
+/// an exact window whose postings are examined.
+const COMPLETE_WINDOWS: usize = 2;
 
 #[derive(Default)]
 pub(crate) struct SearchScratch {
@@ -28,11 +30,12 @@ pub(crate) struct SearchScratch {
 pub(crate) struct WordQuery<'a> {
     bases: &'a [u8],
     limit: usize,
+    sample: usize,
     step: usize,
     min_flank_score: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WordHit {
     /// Reference coordinate of the word itself before extension.
     pub(crate) global: u64,
@@ -180,43 +183,10 @@ impl Flanks {
     }
 }
 
-/// The first index of a range for which an ordered condition no longer holds.
-/// Every probe of a long list misses the caches, so both that can follow are
-/// announced.
-fn partition(
-    mut range: std::ops::Range<usize>,
-    holds: impl Fn(usize) -> bool,
-    prefetch: impl Fn(usize),
-) -> usize {
-    while !range.is_empty() {
-        let middle = range.start + range.len() / 2;
-        prefetch(range.start + (middle - range.start) / 2);
-        prefetch((middle + 1 + (range.end - middle - 1) / 2).min(range.end - 1));
-        if holds(middle) {
-            range.start = middle + 1;
-        } else {
-            range.end = middle;
-        }
-    }
-    range.start
-}
-
-/// The same for offsets below a limit, and cheap if the result is small.
-fn gallop(limit: usize, holds: impl Fn(usize) -> bool, prefetch: impl Fn(usize)) -> usize {
-    let (mut known, mut step) = (0, 1);
-    while known + step <= limit && holds(known + step - 1) {
-        known += step;
-        step *= 2;
-        prefetch((known + 3 * step - 1).min(limit - 1));
-    }
-    partition(known..limit.min(known + step - 1), holds, prefetch)
-}
-
-/// The occurrences of a repetitive word that share the fewest bases of the
-/// right flank that leave at most `limit`, or else the most bases that any
-/// occurrence shares. The right context occupies the high bits, so each
-/// further base selects a range within the one before. All of them meet
-/// where the query would be inserted.
+/// Find the shortest nonempty right prefix that fits the limit, or the
+/// longest nonempty one if even that is too frequent. Search the sorted
+/// contexts at intervals of `limit` postings. Two of these samples
+/// sharing a prefix imply at least `limit + 1` consecutive matches.
 fn narrow(
     len: usize,
     context: impl Fn(usize) -> u32,
@@ -229,43 +199,100 @@ fn narrow(
         return 0..len;
     }
     let target = flanks.code & (u32::MAX << (32 - 2 * right));
-    let insertion = partition(0..len, |i| context(i) < target, &prefetch);
-    // Shared bases of the closest occurrence outside of a range.
-    let next = |range: &std::ops::Range<usize>| {
-        let shared = |i: usize| ((context(i) ^ target).leading_zeros() / 2).min(right);
-        let before = range.start.checked_sub(1).map_or(0, shared);
-        before.max(if range.end < len {
-            shared(range.end)
+    let step = limit.max(1);
+    // One-based sample positions let zero stand for the missing left neighbour.
+    let (mut lo, mut hi) = (0, len / step);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if context((mid + 1) * step - 1) < target {
+            lo = mid + 1;
         } else {
+            hi = mid;
+        }
+        if lo < hi {
+            prefetch((lo + (hi - lo) / 2 + 1) * step - 1);
+        }
+    }
+    let shared = |p: usize| {
+        if p == 0 || p > len {
             0
-        })
+        } else {
+            ((context(p - 1) ^ target).leading_zeros() / 2).min(right)
+        }
     };
-    let mut range = insertion..insertion;
-    loop {
-        let width = next(&range);
-        if width == 0 {
-            // Without a shared base, all occurrences remain.
-            return if range.is_empty() { 0..len } else { range };
+    // All prefixes longer than the second-best sample's match are confined
+    // to the two gaps around the best sample, or just one gap on a tie.
+    let p = lo * step;
+    let (a, b) = (shared(p), shared(p + step));
+    let (mut range, mut common) = match a.cmp(&b) {
+        std::cmp::Ordering::Greater => (p - step..(p + step - 1).min(len), b.max(shared(p - step))),
+        std::cmp::Ordering::Less => (p..(p + 2 * step - 1).min(len), a.max(shared(p + 2 * step))),
+        std::cmp::Ordering::Equal => (p..(p + step - 1).min(len), a),
+    };
+    // Advance both binary searches together so their loads can overlap.
+    let edges = |range: std::ops::Range<usize>, width: u32| {
+        let mask = u32::MAX << (32 - 2 * width);
+        let (mut a, mut b, mut n) = (range.start, range.start, range.len());
+        if n == 0 {
+            return range;
         }
-        let same = |i: usize| (context(i) ^ target) >> (32 - 2 * width) == 0;
-        // Only the first range is needed in full if it exceeds the limit.
-        let reach = if range.is_empty() { len } else { limit + 1 };
-        let (start, end) = (range.start, range.end);
-        let before = gallop(
-            start.min(reach),
-            |d| same(start - 1 - d),
-            |d| prefetch(start - 1 - d),
-        );
-        let after = gallop(
-            (len - end).min(reach),
-            |d| same(end + d),
-            |d| prefetch(end + d),
-        );
-        let wider = range.start - before..range.end + after;
-        if wider.len() > limit {
-            return if range.is_empty() { wider } else { range };
+        while n > 1 {
+            let half = n / 2;
+            if context(a + half) < target & mask {
+                a += half;
+            }
+            if context(b + half) <= target | !mask {
+                b += half;
+            }
+            n -= half;
         }
-        range = wider;
+        a + usize::from(context(a) < target & mask)..b + usize::from(context(b) <= target | !mask)
+    };
+    while common < right {
+        range = edges(range, common + 1);
+        if range.is_empty() {
+            break;
+        }
+        if range.len() <= limit {
+            return range;
+        }
+        common += 1;
+    }
+    if common == 0 {
+        0..len
+    } else {
+        edges(0..len, common)
+    }
+}
+
+impl PostingList<'_> {
+    /// Narrow a complete phase without sampling. If even the closest nonempty
+    /// prefix is too frequent, the full prefix can still prove an empty range.
+    pub(crate) fn right_prefix(
+        self,
+        code: u32,
+        right: usize,
+        limit: usize,
+    ) -> std::ops::Range<usize> {
+        let flanks = Flanks {
+            code,
+            left_unknown: u8::MAX,
+            right_unknown: u8::MAX.checked_shr(right as u32).unwrap_or(0),
+        };
+        let range = narrow(
+            self.len(),
+            |i| self.context(i),
+            |i| self.prefetch_at(i),
+            flanks,
+            limit,
+        );
+        if range.len() > limit
+            && right > 0
+            && (self.context(range.start) ^ code).leading_zeros() < 2 * right as u32
+        {
+            return 0..0;
+        }
+        range
     }
 }
 
@@ -378,6 +405,21 @@ impl Lookup<'_> {
         #[cfg(feature = "diagnostics")] tally: &mut crate::diagnostics::WordTally,
     ) -> Result<()> {
         hits.clear();
+        // Sampling and the confirmed rerank must still visit individual postings.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if !CONFIRM
+            && self.examined >= 16
+            && self.examined == self.range.len()
+            && let Some(records) = self.bucket.compact()
+            && simd::rank(
+                &records[self.range.clone()],
+                self.flanks,
+                self.min_flank_score,
+                hits,
+            )
+        {
+            return Ok(());
+        }
         let mut best = self.min_flank_score;
         let mut result = Ok(());
         self.occurrences(|context, global| {
@@ -412,25 +454,37 @@ impl Lookup<'_> {
     }
 }
 
-/// Since the reference stride is odd, a stretch of this length contains
-/// a queried start in every reference phase for a query step of one or two.
+/// When the query step and reference stride are coprime, a stretch of
+/// this length contains a queried start in every reference phase.
 fn seed_window(k: usize, stride: usize, step: usize) -> usize {
     k + step * stride - 1
 }
 
 impl<'a> WordQuery<'a> {
-    fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize) -> Self {
-        let step = if bases.len() < 2 * seed_window(k, stride, 2) {
+    pub(crate) fn with_sample(mut self, sample: usize) -> Self {
+        self.sample = sample.min(self.limit);
+        self
+    }
+
+    fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize, paired: bool) -> Self {
+        // Paired probes retain all tied hits for the join. Long mates can
+        // cover two disjoint windows at step four on every sparse index
+        // because its stride is odd. Independent probes thin ties, so
+        // keep their closer spacing for split alignments.
+        let step = if paired && stride > 1 && bases.len() >= 100 {
+            4
+        } else if bases.len() < 2 * seed_window(k, stride, 2) {
             1
         } else {
             2
         };
-        // Base the required flank support on the spacing of sampled starts
-        // on both sides. Short queries still use the dense-query threshold.
-        let min_flank_score = (step * stride - 1).min(3);
+        // Discard weak flank matches before expanding ties into chains.
+        // Shorter seed windows need less evidence on either side.
+        let min_flank_score = (step * stride - 1).min(6);
         Self {
             bases,
             limit,
+            sample: limit,
             step,
             min_flank_score,
         }
@@ -438,11 +492,16 @@ impl<'a> WordQuery<'a> {
 }
 
 impl SearchIndex {
-    pub(crate) fn word_query<'a>(&self, bases: &'a [u8], limit: usize) -> WordQuery<'a> {
-        WordQuery::new(bases, limit, self.key_len(), self.stride())
+    pub(crate) fn word_query<'a>(
+        &self,
+        bases: &'a [u8],
+        limit: usize,
+        paired: bool,
+    ) -> WordQuery<'a> {
+        WordQuery::new(bases, limit, self.key_len(), self.stride(), paired)
     }
 
-    /// Four disjoint windows covered by uncapped words allow the caller to
+    /// Disjoint windows covered by uncapped words allow the caller to
     /// skip common ones. Counts refer to examined postings, not retained hits.
     fn has_complete_windows(
         &self,
@@ -490,10 +549,9 @@ impl SearchIndex {
         }
     }
 
-    /// Look up even starts unless the sequence is shorter than two sparse
-    /// seed windows. Ambiguities break a word without changing the sampling
-    /// phase. Nonempty buckets still contribute search counts when no hit
-    /// reaches the minimum flank score.
+    /// Ambiguities break a word without changing the sampling phase.
+    /// Nonempty buckets still contribute search counts when no hit reaches
+    /// the minimum flank score.
     pub(crate) fn matching_words(
         &self,
         reference: &CanonicalReference,
@@ -504,6 +562,7 @@ impl SearchIndex {
         let WordQuery {
             bases: query,
             limit,
+            sample,
             step,
             min_flank_score,
         } = query;
@@ -594,7 +653,8 @@ impl SearchIndex {
                 limit,
             );
             let available = range.len();
-            let examined = available.min(limit);
+            // Keep complete windows and flank narrowing independent of sampling.
+            let examined = if available > limit { sample } else { available };
             let lookup = Lookup {
                 reference,
                 space,
@@ -646,6 +706,7 @@ impl SearchIndex {
 
 #[cfg(test)]
 mod tests {
+    mod prefix;
     use super::*;
     use std::collections::BTreeMap;
 
@@ -747,7 +808,7 @@ mod tests {
                         &reference,
                         WordQuery {
                             min_flank_score: 0,
-                            ..index.word_query(query, 256)
+                            ..index.word_query(query, 256, false)
                         },
                         &mut scratch,
                         |word| {
@@ -791,21 +852,30 @@ mod tests {
     }
 
     #[test]
-    fn flank_support_tracks_sampling_spacing_up_to_three() {
+    fn flank_support_tracks_sampling_spacing() {
         use crate::search::format::Geometry;
         let bases = [b'A'; 150];
         for (space, ref_len, stride, dense_floor, sparse_floor) in [
-            (SearchSpace::Dna, 4_u64.pow(11), 3, 2, 3),
-            (SearchSpace::C2t, 3_u64.pow(11), 3, 2, 3),
-            (SearchSpace::Dna, 3_100_000_000, 5, 3, 3),
-            (SearchSpace::C2t, 3_100_000_000, 7, 3, 3),
-            (SearchSpace::G2a, 3_100_000_000, 7, 3, 3),
+            (SearchSpace::Dna, 4_u64.pow(9), 1, 0, 1),
+            (SearchSpace::Dna, 4_u64.pow(11), 3, 2, 5),
+            (SearchSpace::C2t, 3_u64.pow(11), 3, 2, 5),
+            (SearchSpace::Dna, 3_100_000_000, 5, 4, 6),
+            (SearchSpace::C2t, 3_100_000_000, 7, 6, 6),
+            (SearchSpace::G2a, 3_100_000_000, 7, 6, 6),
         ] {
             let g = Geometry::new(space, ref_len);
             assert_eq!(g.stride, stride);
             let boundary = 2 * (g.key_len + 2 * stride - 1);
-            for (n, step, floor) in [(boundary - 1, 1, dense_floor), (boundary, 2, sparse_floor)] {
-                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride);
+            let (step, floor) = if stride == 1 { (2, 1) } else { (4, 6) };
+            for (n, paired, step, floor) in [
+                (boundary - 1, true, 1, dense_floor),
+                (boundary, true, 2, sparse_floor),
+                (99, true, 2, sparse_floor),
+                (100, true, step, floor),
+                (100, false, 2, sparse_floor),
+                (150, false, 2, sparse_floor),
+            ] {
+                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride, paired);
                 assert_eq!(
                     (q.step, q.min_flank_score),
                     (step, floor),
@@ -844,7 +914,7 @@ mod tests {
             let sparse_width = k + 2 * stride - 1;
             // Check window boundaries (including an unsampled first or last
             // base) against direct enumeration of disjoint reference spans.
-            for step in [1, 2] {
+            for step in [1, 2, 4] {
                 let width = k + step * stride - 1;
                 for read_len in (4 * width - 1)..=(4 * width + 2) {
                     let n = (read_len - k) / step + 1;
@@ -877,11 +947,12 @@ mod tests {
                 (1, 2 * sparse_width - 1),
                 (2, 2 * sparse_width),
                 (2, 2 * sparse_width + 1),
+                (4, 100),
             ] {
                 let width = k + step * stride - 1;
                 let mut misses = [0usize; 2];
                 for (shorter, match_len) in [width, width - 1].into_iter().enumerate() {
-                    for query_phase in 0..2 {
+                    for query_phase in 0..step.max(2) {
                         for ref_phase in 0..stride {
                             let start = 8 * stride + ref_phase;
                             let mut query = vec![b'N'; read_len];
@@ -893,7 +964,7 @@ mod tests {
                                     &reference,
                                     WordQuery {
                                         min_flank_score: 0,
-                                        ..index.word_query(&query, 256)
+                                        ..index.word_query(&query, 256, true)
                                     },
                                     &mut SearchScratch::default(),
                                     |word| {
@@ -942,14 +1013,22 @@ mod tests {
         let reference = CanonicalReference::open(&artifact).unwrap();
         let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         assert_eq!(index.key_len(), word.len());
-        for (limit, examined, unexamined) in [(8, 8, 0), (4, 4, 4)] {
+        for (limit, sample, examined, unexamined) in [
+            (8, 8, 8, 0),
+            (8, 0, 8, 0),
+            (4, 4, 4, 4),
+            (4, 2, 2, 6),
+            (4, 0, 0, 8),
+        ] {
             let mut seen = Vec::new();
             index
                 .matching_words(
                     &reference,
                     WordQuery {
                         min_flank_score: 0,
-                        ..index.word_query(b"ACGTTGCACCGATTAC", limit)
+                        ..index
+                            .word_query(b"ACGTTGCACCGATTAC", limit, false)
+                            .with_sample(sample)
                     },
                     &mut SearchScratch::default(),
                     |word| {
@@ -996,7 +1075,7 @@ mod tests {
             let (mut common, mut skipped, mut found) = (0, 0, false);
             let query = WordQuery {
                 min_flank_score: 0,
-                ..index.word_query(query, LIMIT)
+                ..index.word_query(query, LIMIT, false)
             };
             let count = |word: WordMatches<'_>| {
                 common += usize::from(word.occurrences > LIMIT);
@@ -1077,7 +1156,7 @@ mod tests {
             codes.extend(contexts.iter().step_by(len / 6 + 1).map(|c| c ^ random(4)));
             for code in codes {
                 for right in 0..=8 {
-                    for limit in [1, 2, 4, 32, 256, 1024] {
+                    for limit in [0, 1, 2, 4, 32, 64, 256, 1024] {
                         let flanks = Flanks {
                             code,
                             left_unknown: 0,
@@ -1176,7 +1255,7 @@ mod tests {
         let k = fixture.index.key_len();
         let query = WordQuery {
             min_flank_score: 3,
-            ..fixture.index.word_query(query, limit)
+            ..fixture.index.word_query(query, limit, false)
         };
         fixture
             .index
@@ -1314,7 +1393,7 @@ mod tests {
                     &fixture.reference,
                     WordQuery {
                         min_flank_score: 3,
-                        ..fixture.index.word_query(&query, limit)
+                        ..fixture.index.word_query(&query, limit, false)
                     },
                     &mut SearchScratch::default(),
                     |_| {

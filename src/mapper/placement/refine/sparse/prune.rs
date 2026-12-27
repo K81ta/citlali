@@ -33,8 +33,7 @@ impl Size {
         let n = prep.relation.length;
         let (left, right) = (self.left, self.lines - self.left);
         let cut = prep.relation.boundary.unwrap_or(n);
-        // Emissions, a forward pass, a backward pass, which then holds the
-        // values of each observation, and its exits.
+        // Emissions, forward and backward scores, and exits.
         4 * (left * cut + right * (n - cut) + n) * size_of::<Score>()
             + self.edges * size_of::<Step>()
             + 3 * left * right * size_of::<Join>()
@@ -110,7 +109,6 @@ struct Step {
 struct Half {
     lines: usize,
     length: usize,
-    first: usize,
     emissions: Vec<Score>,
     steps: Vec<Step>,
     clip: Score,
@@ -232,21 +230,13 @@ impl Half {
     }
 }
 
-/// Best scores of the complete paths through the lines.
-#[derive(Default)]
-struct Through {
-    lines: Vec<i64>,
-    /// The same by observation, for each mate and from its last one backward.
-    rows: [Vec<Score>; 2],
-}
-
 /// What the light passes know about the lines of a lattice.
 pub(super) struct Estimate {
     /// Best score of a complete path through each line. A cytosine that was
     /// read as methylated matches either state here. If the CpGs of the source
     /// had been read as unmethylated, the source would keep its score, but a
     /// copy with TpG would gain. No copy that then comes close may be dropped.
-    through: Through,
+    through: Vec<i64>,
     /// Score of the best path that ends on the line, as the read is.
     ending: Vec<i64>,
     pub best: i64,
@@ -264,27 +254,26 @@ fn forward(halves: &[Half; 2], joins: &[Join]) -> [Pass; 2] {
     [first, second]
 }
 
-fn through(halves: &[Half; 2], forward: &[Pass; 2], joins: &[Join]) -> Through {
+fn through(halves: &[Half; 2], forward: &[Pass; 2], joins: &[Join]) -> Vec<i64> {
     let [left, right] = halves;
     let last = right.pass(true, None, &[]);
     let first = left.pass(true, right.leave(&last, joins).as_ref(), joins);
-    let mut rows = [first.rows, last.rows];
+    let rows = [first.rows, last.rows];
     let mut lines = Vec::with_capacity(left.lines + right.lines);
-    for ((half, forward), rows) in halves.iter().zip(forward).zip(&mut rows) {
+    for ((half, forward), rows) in halves.iter().zip(forward).zip(&rows) {
         let width = half.lines;
         let mut total = vec![OUTSIDE; width];
         for k in 0..half.length {
             let row = &forward.rows[k * width..][..width];
-            let rest = &mut rows[(half.length - 1 - k) * width..][..width];
+            let rest = &rows[(half.length - 1 - k) * width..][..width];
             let emissions = &half.emissions[k * width..][..width];
             for i in 0..width {
-                rest[i] += row[i] - emissions[i];
-                total[i] = total[i].max(rest[i]);
+                total[i] = total[i].max(rest[i] + (row[i] - emissions[i]));
             }
         }
         lines.extend(total.into_iter().map(widen));
     }
-    Through { lines, rows }
+    lines
 }
 
 /// Best score of the complete paths that end on each line.
@@ -314,7 +303,7 @@ impl Estimate {
         let forward = forward(&halves, &joins);
         let ending = ending(&halves, &forward);
         Self {
-            through: Through::default(),
+            through: Vec::new(),
             best: ending.iter().copied().max().unwrap_or(UNREACHABLE),
             ending,
             conversions: Vec::new(),
@@ -372,7 +361,6 @@ impl Lattice<'_> {
         Half {
             lines: width,
             length: range.len(),
-            first: range.start,
             emissions,
             steps,
             clip: narrow(policy.clip_cost(1)),
@@ -434,12 +422,12 @@ impl Lattice<'_> {
                 (line.scores.iter()).any(|row| (0..5).any(|class| row[other[class]] > row[class]));
         }
         if methylated {
-            estimate.through = Through::default();
+            estimate.through = Vec::new();
             estimate.release();
             let halves = self.halves(&estimate.conversions);
             let forward = forward(&halves, &estimate.joins);
             estimate.through = through(&halves, &forward, &estimate.joins);
-        } else if estimate.through.lines.is_empty() {
+        } else if estimate.through.is_empty() {
             estimate.through = through(&estimate.halves, &estimate.forward, &estimate.joins);
             estimate.release();
         }
@@ -455,33 +443,11 @@ impl Lattice<'_> {
         let endings = (pruned.dropped.iter())
             .filter_map(|lines| estimate.ending[lines.clone()].iter().max().copied())
             .collect();
-        let mut explaining = vec![UNREACHABLE; mapper.profiles.raw_length()];
-        let mut first = 0;
-        for (half, rows) in estimate.halves.iter().zip(&estimate.through.rows) {
-            let width = half.lines;
-            let local = |line: usize| (line.checked_sub(first)).filter(|&i| i < width);
-            let dropped: Vec<_> = (pruned.dropped.iter().cloned().flatten())
-                .filter_map(local)
-                .collect();
-            for k in 0..half.length {
-                let row = &rows[(half.length - 1 - k) * width..][..width];
-                let inside = |line: &Line<'_>| {
-                    let col = (half.first + k).checked_add_signed(line.shift);
-                    col.is_some_and(|col| col < line.window.classes.len())
-                };
-                let best = (dropped.iter())
-                    .filter(|&&i| inside(&self.lines[first + i]))
-                    .map(|&i| widen(row[i]))
-                    .max();
-                for raw in mapper.profiles.raw_indices(self.relation, half.first + k) {
-                    explaining[raw] = explaining[raw].max(best.unwrap_or(UNREACHABLE));
-                }
-            }
-            first += width;
-        }
+        // Any dropped line could change any source. Its best complete
+        // path bounds that risk without a second pass over raw positions.
         Unsolved {
             endings,
-            explaining,
+            explaining: vec![estimate.bound(pruned); mapper.profiles.raw_length()],
         }
     }
 }
@@ -498,10 +464,8 @@ impl Estimate {
 
     /// What stays during the search of the domains that are left.
     pub(super) fn bytes(&self, pruned: &Pruned) -> usize {
-        let rows: usize = self.through.rows.iter().map(Vec::capacity).sum();
         let shifts: usize = pruned.diagonals.iter().map(Vec::capacity).sum();
-        rows * size_of::<Score>()
-            + (self.through.lines.capacity() + self.ending.capacity()) * size_of::<i64>()
+        (self.through.capacity() + self.ending.capacity()) * size_of::<i64>()
             + self.joins.capacity() * size_of::<Join>()
             + shifts * size_of::<isize>()
             + pruned.diagonals.capacity() * size_of::<Vec<isize>>()
@@ -511,7 +475,7 @@ impl Estimate {
     /// Best score of the paths through the dropped domains.
     pub(super) fn bound(&self, pruned: &Pruned) -> i64 {
         (pruned.dropped.iter().cloned().flatten())
-            .map(|line| self.through.lines[line])
+            .map(|line| self.through[line])
             .max()
             .expect("a dropped line")
     }
@@ -533,7 +497,7 @@ impl Estimate {
             .map(|shifts| {
                 let lines = end..end + shifts.len();
                 end = lines.end;
-                let value = self.through.lines[lines.clone()].iter().max().copied();
+                let value = self.through[lines.clone()].iter().max().copied();
                 if value.is_none_or(|value| !mapper.negligible(best, value)) {
                     return shifts.clone();
                 }

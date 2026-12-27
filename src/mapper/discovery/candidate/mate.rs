@@ -4,6 +4,7 @@
 use super::packed::{PackedQuery, Scan, MISMATCH};
 use super::{outer, CandidateWindow, Ranking, Sampling, SearchPolicy, SearchRoute, SearchSpace};
 use crate::mapper::error::MapperError;
+use crate::reference::{base_code, decode_base, packed_base_at};
 use std::cmp::Reverse;
 
 /// The bits and the shift of a diagonal, in the order of preference, and the
@@ -30,10 +31,10 @@ fn corridor(template_bases: usize, max_mate_gap: u64) -> usize {
 
 pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let width = corridor(symbols, max_mate_gap);
-    // Decoded bases, one mark and one score per diagonal, the words of the
+    // An exact word filter, one mark and one score per diagonal, the words of the
     // mate, and the rescued anchors.
     let per_diagonal = 1 + std::mem::size_of::<Diagonal>();
-    width
+    std::mem::size_of::<[u64; FILTER_WORDS]>()
         .saturating_add((width + symbols).saturating_mul(per_diagonal))
         .saturating_add(symbols.saturating_mul(std::mem::size_of::<(u32, usize)>()))
         .saturating_add(SearchPolicy::local_anchors() * std::mem::size_of::<CandidateWindow>())
@@ -50,6 +51,8 @@ struct Segment {
 /// The state of a local alignment without gaps along a diagonal.
 #[derive(Default)]
 struct Local {
+    length: usize,
+    floor: i32,
     bits: i32,
     run: Run,
     longest: Run,
@@ -76,29 +79,32 @@ impl Scan for Local {
     }
 
     #[inline]
-    fn mismatch(&mut self, at: usize) -> bool {
-        self.bits -= MISMATCH;
+    fn mismatches(&mut self, at: usize, count: usize) -> bool {
+        let end = at + count;
+        self.bits -= MISMATCH * count as i32;
         if self.bits <= 0 {
             self.bits = 0;
-            self.run = (at as u32 + 1, at as u32 + 1);
+            self.run = (end as u32, end as u32);
             self.longest = self.run;
         }
-        false
+        // Even a perfect suffix can add at most two bits per base.
+        self.best.bits < self.floor && self.bits + 2 * ((self.length - end) as i32) < self.floor
     }
 }
 
-/// Reference bases of a contig near one mate, packed and decoded.
+/// Reference bases of a contig near one mate, in the packed reference.
 struct Corridor<'a> {
     packed: &'a [u8],
     /// Where the corridor starts in the packed reference.
     origin: u64,
-    bases: &'a [u8],
+    len: usize,
 }
 
 fn best_segment(
     query: &PackedQuery<'_>,
     corridor: &Corridor<'_>,
     shift: isize,
+    floor: i32,
 ) -> crate::search::Result<Segment> {
     // A base outside of the corridor is a mismatch. Before the first match
     // and after the last one it changes nothing.
@@ -106,9 +112,13 @@ fn best_segment(
     let end = query
         .bases()
         .len()
-        .min((corridor.bases.len() as isize - shift).max(0) as usize);
-    let mut local = Local::default();
-    if first < end {
+        .min((corridor.len as isize - shift).max(0) as usize);
+    let mut local = Local {
+        length: end.saturating_sub(first),
+        floor,
+        ..Local::default()
+    };
+    if local.length >= (floor as usize).div_ceil(2) {
         let start = corridor.origin + (first as isize + shift) as u64;
         query.scan(
             corridor.packed,
@@ -127,23 +137,40 @@ fn best_segment(
     Ok(Segment { bits, run })
 }
 
-/// Rolling codes of the words without an ambiguous base, by end position.
-fn words(space: SearchSpace, bases: &[u8], mut visit: impl FnMut(usize, u32)) {
-    let radix = space.radix();
-    // Conversion collapses the alphabet, so an 8-base word admits many
-    // more chance diagonals in the corridor than it does for DNA.
-    let length = match space {
-        SearchSpace::Dna => 8,
-        SearchSpace::C2t | SearchSpace::G2a => 10,
-    };
-    let modulus = radix.pow(length as u32);
+// Both alphabets fit in 16 bits (4^8 and 3^10).
+const FILTER_WORDS: usize = 1024;
+
+#[derive(Default)]
+struct Scratch {
+    partner: Option<usize>,
+    table: Vec<(u32, usize)>,
+    present: Vec<u64>,
+    seen: Vec<bool>,
+    segments: Vec<Diagonal>,
+}
+
+fn slot(code: u32) -> (usize, u64) {
+    ((code / 64) as usize, 1 << (code % 64))
+}
+
+/// Rolling codes of words without an ambiguous base.
+fn words(
+    space: SearchSpace,
+    digits: impl Iterator<Item = Option<u8>>,
+    mut visit: impl FnMut(usize, u32),
+) {
     let (mut code, mut run) = (0, 0);
-    for (i, &base) in bases.iter().enumerate() {
-        let Some(digit) = space.digit(base) else {
+    let length = if space == SearchSpace::Dna { 8 } else { 10 };
+    for (i, digit) in digits.enumerate() {
+        let Some(digit) = digit else {
             run = 0;
             continue;
         };
-        code = (code * radix + u32::from(digit)) % modulus;
+        code = if length == 8 {
+            (code * 4 + u32::from(digit)) & 65535
+        } else {
+            (code * 3 + u32::from(digit)) % 59049
+        };
         run += 1;
         if run >= length {
             visit(i + 1 - length, code);
@@ -161,27 +188,51 @@ struct Placement {
 /// Distinct placements of a mate in a corridor that compete with the best
 /// one, best first, and whether there are more than the limit.
 fn locate(
+    scratch: &mut Scratch,
+    partner: usize,
     mate: &PackedQuery<'_>,
     corridor: &Corridor<'_>,
     limit: usize,
-) -> crate::search::Result<(Vec<Placement>, bool)> {
+) -> Result<(Vec<Placement>, bool), MapperError> {
     let (space, bases) = (mate.space(), mate.bases());
-    let mut table = Vec::with_capacity(bases.len());
-    // Most words of the corridor are not in the mate. A few bits of the code
-    // show that for the larger part of them.
-    let mut present = [0_u64; 64];
-    let slot = |code: u32| ((code / 64 % 64) as usize, 1 << (code % 64));
-    words(space, bases, |q, code| {
-        table.push((code, q));
-        let (cell, bit) = slot(code);
-        present[cell] |= bit;
-    });
-    table.sort_unstable();
-    let diagonals = corridor.bases.len() + bases.len();
-    let mut seen = vec![false; diagonals];
-    let mut segments = Vec::<Diagonal>::with_capacity(diagonals);
+    let Scratch {
+        partner: cached,
+        table,
+        present,
+        seen,
+        segments,
+    } = scratch;
+    if *cached != Some(partner) {
+        *cached = Some(partner);
+        table.clear();
+        table.reserve(bases.len());
+        present.clear();
+        present.resize(FILTER_WORDS, 0);
+        words(space, bases.iter().map(|&b| space.digit(b)), |q, code| {
+            table.push((code, q));
+            let (cell, bit) = slot(code);
+            present[cell] |= bit;
+        });
+        table.sort_unstable();
+    }
+    let diagonals = corridor.len + bases.len();
+    seen.clear();
+    seen.resize(diagonals, false);
+    segments.clear();
+    segments.reserve(diagonals);
+    let mut floor = MIN_BITS;
     let mut result = Ok(());
-    words(space, corridor.bases, |r, code| {
+    let mut digits = [None; 16];
+    for &b in b"ACGT" {
+        digits[base_code(b).unwrap() as usize] = space.digit(b);
+    }
+    let mut reserved = false;
+    let reference = (0..corridor.len).map(|i| {
+        let code = packed_base_at(corridor.packed, corridor.origin + i as u64);
+        reserved |= code == 0;
+        digits[code as usize]
+    });
+    words(space, reference, |r, code| {
         let (cell, bit) = slot(code);
         if present[cell] & bit == 0 {
             return;
@@ -193,8 +244,9 @@ fn locate(
             if std::mem::replace(mark, true) {
                 continue;
             }
-            match best_segment(mate, corridor, shift) {
-                Ok(Segment { bits, run }) if bits >= MIN_BITS => {
+            match best_segment(mate, corridor, shift, floor) {
+                Ok(Segment { bits, run }) if bits >= floor => {
+                    floor = floor.max(bits - COMPETITIVE_BITS);
                     segments.push((Reverse(bits), shift as i32, run));
                 }
                 Ok(_) => {}
@@ -202,10 +254,13 @@ fn locate(
             }
         }
     });
-    result?;
+    if reserved {
+        decode_base(0)?;
+    }
+    result.map_err(MapperError::Search)?;
     segments.sort_unstable();
     let mut placements = Vec::<Placement>::with_capacity(limit);
-    for (Reverse(bits), shift, run) in segments {
+    for (Reverse(bits), shift, run) in segments.drain(..) {
         let shift = shift as isize;
         if placements
             .first()
@@ -285,6 +340,7 @@ pub(super) fn rescue(
     }
 
     let mut found = Vec::with_capacity(SearchPolicy::local_anchors());
+    let mut scratch = Scratch::default();
     for loci in &loci {
         let unsearched = loci.iter().skip(per_mate).map(|&(_, _, bits)| bits).max();
         for &(i, partner, bits) in loci.iter().take(per_mate) {
@@ -304,21 +360,17 @@ pub(super) fn rescue(
             };
             let length = i128::from(reference.contigs()[seed.contig_id as usize].base_length);
             let (start, end) = (start.clamp(0, length), end.clamp(0, length));
-            let bases = reference.sequence_by_internal_id(
-                seed.contig_id,
-                start as u64,
-                (end - start) as u64,
-            )?;
             let (placements, dropped) = locate(
+                &mut scratch,
+                partner,
                 &ranking.packed[partner],
                 &Corridor {
                     packed: reference.packed_bases(),
                     origin: reference.contigs()[seed.contig_id as usize].base_offset + start as u64,
-                    bases: &bases,
+                    len: (end - start) as usize,
                 },
                 SearchPolicy::LOCAL_COPIES,
-            )
-            .map_err(MapperError::Search)?;
+            )?;
             let unsearched_competitor =
                 unsearched.is_some_and(|other| other + COMPETITIVE_BITS >= bits);
             let sampling = Sampling::MATE_CORRIDOR
@@ -341,3 +393,6 @@ pub(super) fn rescue(
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests;

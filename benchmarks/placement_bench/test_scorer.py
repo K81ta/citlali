@@ -854,8 +854,16 @@ class EndToEndTest(unittest.TestCase):
                     trace = [json.loads(line) for line in lines]
                 self.assertEqual(len(trace), 200)
                 for fragment in trace:
-                    self.assertTrue(fragment['mapping']['anchors'])
-                    self.assertTrue(fragment['mapping']['placement']['witnesses'])
+                    mapping = fragment['mapping']
+                    if mapping['placement'] is None:
+                        self.assertEqual(mapping['primary_words']['words'], 0)
+                        self.assertFalse(mapping['anchors'])
+                        self.assertTrue(fragment['report']['search_limited'])
+                        self.assertEqual(len(fragment['report']['segments']), 1)
+                        self.assertTrue(fragment['report']['segments'][0]['evidence'])
+                    else:
+                        self.assertTrue(mapping['anchors'])
+                        self.assertTrue(mapping['placement']['witnesses'])
                     for key in ('primary_words', 'masked_atoms'):
                         self.assertTrue(fragment['mapping'][key])
                     self.assertTrue(all(s['mapq'] is not None for s in fragment['report']['segments']))

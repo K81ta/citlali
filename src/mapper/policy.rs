@@ -27,10 +27,19 @@ impl Default for SearchPolicy {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PRIMARY_ANCHORS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(SearchPolicy::PRIMARY_ANCHORS)
+    };
+}
+
 impl SearchPolicy {
-    pub(crate) const PRIMARY_ANCHORS: usize = 48;
+    /// Postings sampled when flank narrowing still exceeds the full search limit.
+    pub(crate) const COMMON_SAMPLE: usize = 32;
+    pub(crate) const PRIMARY_ANCHORS: usize = 24;
     /// Anchored loci of each mate beside which the other is searched.
-    pub(crate) const LOCAL_LOCI: usize = 4;
+    pub(crate) const LOCAL_LOCI: usize = 1;
     /// Placements of the other mate retained beside one locus.
     pub(crate) const LOCAL_COPIES: usize = 2;
     /// A wider allowed gap does not widen the search beside an anchor.
@@ -40,9 +49,13 @@ impl SearchPolicy {
     pub(crate) const MIN_SEED: usize = 8;
     pub(crate) const CORRIDOR_SLACK: usize = 24;
     /// Maximum number of ranked distinct placement witnesses retained at once.
-    pub(crate) const WITNESSES: usize = 32;
+    pub(crate) const WITNESSES: usize = 16;
     pub(crate) fn primary_anchors() -> usize {
-        scaled(Self::PRIMARY_ANCHORS, 4)
+        #[cfg(test)]
+        let limit = TEST_PRIMARY_ANCHORS.get();
+        #[cfg(not(test))]
+        let limit = Self::PRIMARY_ANCHORS;
+        scaled(limit, 4)
     }
     pub(crate) fn local_anchors() -> usize {
         2 * Self::local_loci() * Self::LOCAL_COPIES
@@ -57,7 +70,7 @@ impl SearchPolicy {
         scaled(Self::WITNESSES, 4)
     }
     /// Maximum loss of physical overlap agreement to consider a nearby length.
-    pub(crate) const OVERLAP_DROP: i64 = 12 * (1_i64 << 32);
+    pub(crate) const OVERLAP_DROP: i64 = 6 * (1_i64 << 32);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

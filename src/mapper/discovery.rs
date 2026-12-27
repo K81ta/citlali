@@ -245,7 +245,7 @@ pub(crate) fn discover_candidate_windows_admitted(
     discover_one(evidence, reference, indexes, mode, policy, Some(retained))
 }
 
-fn oriented_base(raw: u8, reverse: bool) -> u8 {
+pub(super) fn oriented_base(raw: u8, reverse: bool) -> u8 {
     match (raw.to_ascii_uppercase(), reverse) {
         (b'A', true) => b'T',
         (b'T', true) => b'A',

@@ -1,7 +1,7 @@
 //! Seed discovery for one physical fragment, across all legal orientations.
 mod assess;
 mod mate;
-mod packed;
+pub(in crate::mapper) mod packed;
 #[cfg(test)]
 mod tests;
 
@@ -182,7 +182,7 @@ const ANCHORS_PER_BASE: usize = 2 * PER_WORD;
 const MAX_POSTINGS: usize = 256;
 /// Reads of the reference are announced this many comparisons before.
 const PREFETCH_LEAD: usize = 12;
-const COMPARED_CHAINS: usize = 512;
+const COMPARED_CHAINS: usize = 256;
 
 /// How many chains a search retains.
 #[derive(Clone, Copy)]
@@ -274,7 +274,9 @@ fn collect(
     index
         .matching_words(
             reference,
-            index.word_query(&query.bases, limit),
+            index
+                .word_query(&query.bases, limit, matches!(probe, Probe::Paired))
+                .with_sample(scaled(SearchPolicy::COMMON_SAMPLE, 16)),
             &mut state.scratch,
             |word| {
                 state.unexamined |= word.unexamined() > 0;

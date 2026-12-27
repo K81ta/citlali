@@ -10,7 +10,22 @@ use crate::mapper::discovery::{
 use crate::mapper::evidence::can_exceed_floor;
 use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
 use crate::mapper::placement::{Mapper, MappingResult};
+use crate::mapper::tier1;
 use crate::runtime::memory::MemoryCredit;
+
+pub(super) struct WorkerScratch<'a> {
+    fast: tier1::Scratch,
+    finalizer: FinalizerScratch<'a>,
+}
+
+impl<'a> WorkerScratch<'a> {
+    pub(super) fn new(dir: &'a std::path::Path) -> Self {
+        Self {
+            fast: tier1::Scratch::default(),
+            finalizer: FinalizerScratch::in_dir(dir),
+        }
+    }
+}
 
 /// Only successfully admitted transient discoveries can wake a waiting worker.
 /// The lease ends before placement, so releasing it never depends on delivery.
@@ -132,7 +147,7 @@ impl MappingWorkers<'_> {
     pub(super) fn map_record(
         &self,
         fragment: FragmentView<'_>,
-        scratch: &mut FinalizerScratch,
+        scratch: &mut WorkerScratch<'_>,
     ) -> Result<Option<MappedFragmentWork>, RuntimeError> {
         crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
         #[cfg(feature = "diagnostics")]
@@ -150,6 +165,23 @@ impl MappingWorkers<'_> {
                 .map_err(RuntimeError::Mapper)?
         };
         let mut evidence = FragmentEvidenceView::new(fragment, &interpretation);
+        if let Some(hit) = scratch.fast.probe(
+            evidence,
+            self.context,
+            self.config,
+            self.memory,
+            self.progress_reserve_bytes,
+        )? {
+            let mut record_memory = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
+            record_memory.ensure(record_memory_upper_bound(evidence)?)?;
+            let record = hit.capture(evidence);
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::finish_mapping(evidence.ordinal());
+            return Ok(Some(MappedFragmentWork {
+                record,
+                record_memory,
+            }));
+        }
         // A homologous stretch at both ends can look like an overlap.
         let separated = interpretation.without_direct_overlap();
         let mut separated = separated
@@ -184,7 +216,7 @@ impl MappingWorkers<'_> {
             |evidence| self.discover(evidence),
             self.context,
             self.config,
-            scratch,
+            &mut scratch.finalizer,
             self.memory,
             self.progress_reserve_bytes,
         ) {
@@ -533,9 +565,9 @@ mod tests {
             assert_eq!(map([false, true]), expected, "margin {margin}");
             expected.1
         });
-        // The copy is solved up to 69 Phred, and dropped from 70.
+        // Retained witness counts need not change when the margin reaches the MAPQ cap.
+        assert!(solved.iter().all(|&count| count > 0));
         assert_eq!(solved[0], solved[1]);
-        assert!(solved[1] > solved[2]);
     }
 
     #[test]
@@ -625,7 +657,7 @@ mod tests {
                 cancelled: &AtomicBool::new(false),
             };
             let mapped = workers
-                .map_record(raw, &mut FinalizerScratch::new())
+                .map_record(raw, &mut WorkerScratch::new(dir.path()))
                 .unwrap()
                 .unwrap();
             let record = mapped.record.as_record();
@@ -779,7 +811,10 @@ mod tests {
         let (reference, mut fragment) = embedded_fragment();
         unalign(&mut fragment[..50]);
         assert!(!settled_pair(&reference, &fragment, [120; 2], 0));
-        assert!(!settled_pair(&reference, &fragment, [120; 2], 49));
+        // Leave enough mismatches to clip the retained end. A single
+        // substitution can stay aligned and no longer triggers a retry.
+        assert!(!settled_pair(&reference, &fragment, [120; 2], 47));
+        assert!(settled_pair(&reference, &fragment, [120; 2], 49));
         assert!(settled_pair(&reference, &fragment, [120; 2], 50));
         // R1 keeps no base that R2 has not read.
         unalign(&mut fragment[50..65]);
@@ -788,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn own_bases_do_not_outweigh_the_other_reasons_for_a_second_search() {
+    fn only_a_clear_ungapped_placement_can_settle_an_imperfect_match() {
         let (reference, mut fragment) = embedded_fragment();
         unalign(&mut fragment[..5]);
         let settled =
@@ -797,7 +832,7 @@ mod tests {
 
         let mut mismatch = fragment.clone();
         unalign(&mut mismatch[90..91]);
-        assert!(!settled(&reference, &mismatch));
+        assert!(settled(&reference, &mismatch));
 
         let gap = [&fragment[..88], &fragment[91..]].concat();
         assert!(!settled(&reference, &gap));

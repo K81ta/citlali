@@ -191,7 +191,7 @@ Some bases are left out to be safe:
 
 ### Tied placements
 
-Equally good placements are close competitors, so the [same rule](#confidence-of-the-placement) applies. A genomic source that ties has MAPQ 0 in the BAM. Another source of the same fragment can still contribute to cytosine counts and M-bias if no close competitor moves its bases. So can the part of a tied source that all close competitors share, such as a unique mate whose partner fits two copies nearby. Bases that differ between the placements never contribute.
+Equally good placements are close competitors, so the [same rule](#confidence-of-the-placement) applies. A genomic source that ties has MAPQ 0 in the BAM. Another source of the same fragment can still contribute to cytosine counts and M-bias if no close competitor moves its bases. So can the part of a tied source that all close competitors share, such as a unique mate whose partner fits two copies nearby. This applies to ties resolved by the general search. A tie settled by the [ungapped fast path](placement.md#searching-for-candidates) records no shared part and contributes no calls. Bases that differ between the placements never contribute.
 
 The rule for each base is the same for single-end and paired reads, with coordinate grouping and with `--no-dedup`. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 

@@ -3,6 +3,11 @@ use super::*;
 use crate::mapper::align::UNREACHABLE;
 use crate::mapper::alignment_semantics::gap_band;
 
+#[cfg(target_arch = "x86_64")]
+mod simd;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests;
+
 #[derive(Default)]
 pub(in crate::mapper::placement) struct RefinementScratch {
     previous: Vec<[i64; 3]>,
@@ -25,6 +30,24 @@ impl RefinementScratch {
 /// The exact affine optimum of `rows` against `bases` reference classes in a
 /// band of (insertions, deletions). Both ends of the path are matches.
 pub(in crate::mapper::placement) fn affine_score(
+    scratch: &mut RefinementScratch,
+    rows: &[[i64; 5]],
+    bases: usize,
+    class: impl Fn(usize) -> usize,
+    band: (usize, usize),
+    policy: WholeFragmentScorePolicy,
+) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    // Narrow bands cannot amortize vector setup and the horizontal scan.
+    if band.0 + band.1 >= 8
+        && let Some(score) = simd::score::<true>(scratch, rows, bases, &class, band, policy)
+    {
+        return score;
+    }
+    scalar_score(scratch, rows, bases, class, band, policy)
+}
+
+fn scalar_score(
     scratch: &mut RefinementScratch,
     rows: &[[i64; 5]],
     bases: usize,
