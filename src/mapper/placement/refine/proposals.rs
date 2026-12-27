@@ -77,6 +77,28 @@ pub(super) fn terminal_shifts(
                 let r = (q as isize + shift + delta) as usize;
                 (r < window.classes.len()).then(|| route.rows[q][window.class(r)])
             };
+            // The head cannot exceed the best ungapped run, and opening
+            // the gap costs at least the saved clip. No prefix scores are
+            // needed unless a terminal run can pay for the displacement.
+            if !(-radius..=radius).any(|delta| {
+                if delta == 0 {
+                    return false;
+                }
+                let mut tail = 0;
+                for i in (0..length).rev() {
+                    let Some(s) = emission(i, delta) else { break };
+                    tail += s;
+                    if tail <= 0 {
+                        break;
+                    }
+                    if tail > displacement_cost {
+                        return true;
+                    }
+                }
+                false
+            }) {
+                continue;
+            }
             // Best ungapped run ending at every possible gap start.
             let mut peak = 0;
             let mut score = 0;
