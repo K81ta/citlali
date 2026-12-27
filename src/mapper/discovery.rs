@@ -97,7 +97,6 @@ impl SearchRoute {
             support_reference_start: seed.support_reference_start,
             support_reference_end: seed.support_reference_end,
             sampling: seed.sampling,
-            clip_shifts: ClipShifts::default(),
         }
     }
 }
@@ -114,38 +113,53 @@ pub(super) struct SeedAnchor {
     pub(super) support_reference_start: u64,
     pub(super) support_reference_end: u64,
     pub(super) sampling: Sampling,
-    pub(super) clip_shifts: ClipShifts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SeedDiagonal {
+    raw_role: Option<ReadRole>,
+    mate: u8,
+    orientation: GenomicOrientation,
+    comparison: ComparisonPolicy,
+    contig: u64,
+    intercept: i128,
 }
 
 impl SeedAnchor {
-    fn same_diagonal(&self, other: &Self) -> bool {
-        let diagonal = |a: &Self| match a.orientation {
-            GenomicOrientation::Forward => {
-                i128::from(a.support_reference_start) - a.physical.start as i128
-            }
-            GenomicOrientation::Reverse => {
-                i128::from(a.support_reference_end) + a.physical.start as i128
-            }
-        };
-        self.raw_role == other.raw_role
-            && self.orientation == other.orientation
-            && self.comparison == other.comparison
-            && self.contig_id == other.contig_id
-            && diagonal(self) == diagonal(other)
+    pub(super) fn diagonal(&self) -> SeedDiagonal {
+        SeedDiagonal {
+            raw_role: self.raw_role,
+            mate: self.mate,
+            orientation: self.orientation,
+            comparison: self.comparison,
+            contig: self.contig_id,
+            intercept: match self.orientation {
+                GenomicOrientation::Forward => {
+                    i128::from(self.support_reference_start) - self.physical.start as i128
+                }
+                GenomicOrientation::Reverse => {
+                    i128::from(self.support_reference_end) + self.physical.start as i128
+                }
+            },
+        }
     }
 }
 
 impl Verified {
-    fn append_to(self, anchors: &mut Vec<SeedAnchor>) {
-        // A verified arm can contain mismatches or span several physical
-        // search blocks. It provides a diagonal, never additional seed bases.
-        for arm in self.0.into_iter().flatten() {
-            if let Some(seed) = anchors.iter_mut().find(|a| a.same_diagonal(&arm)) {
-                seed.clip_shifts.merge(arm.clip_shifts);
-            } else {
+    pub(super) fn append_to(
+        self,
+        anchors: &mut Vec<SeedAnchor>,
+    ) -> [Option<(SeedDiagonal, ClipShifts)>; 2] {
+        // A verified arm supplies a missing diagonal, never extra seed bases.
+        // Keep its shifts independent of which seeds survive a later overlap.
+        self.0.map(|entry| {
+            let (arm, shifts) = entry?;
+            let key = arm.diagonal();
+            if !anchors.iter().any(|a| a.diagonal() == key) {
                 anchors.push(arm);
             }
-        }
+            (shifts.len() > 0).then_some((key, shifts))
+        })
     }
 }
 
@@ -154,6 +168,7 @@ pub(crate) struct CandidateWindows {
     pub(super) mode: AnalysisMode,
     pub(super) search_limited: bool,
     pub(super) anchors: Vec<SeedAnchor>,
+    pub(super) clip_shifts: [Option<(SeedDiagonal, ClipShifts)>; 2],
     #[cfg(any(test, feature = "diagnostics"))]
     seed_observations: [Vec<bool>; 2],
     _memory: Option<MemoryCredit>,
@@ -360,6 +375,7 @@ pub(super) fn discover_one(
         mode,
         search_limited: false,
         anchors: Vec::new(),
+        clip_shifts: [None; 2],
         #[cfg(any(test, feature = "diagnostics"))]
         seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
         _memory: memory,
@@ -441,7 +457,7 @@ pub(super) fn discover_one(
     #[cfg(feature = "diagnostics")]
     let discovered = result.anchors.len();
     if let Some(verified) = verified {
-        verified.append_to(&mut result.anchors);
+        result.clip_shifts = verified.append_to(&mut result.anchors);
     }
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::anchors(
@@ -653,6 +669,7 @@ impl CandidateWindows {
             mode,
             search_limited: false,
             anchors: Vec::new(),
+            clip_shifts: [None; 2],
             seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
             _memory: None,
         }
@@ -678,11 +695,12 @@ mod tests {
             support_reference_start: start,
             support_reference_end: start + 10,
             sampling: Sampling::NONE,
-            clip_shifts: ClipShifts::default(),
         };
         let mut anchors = Vec::with_capacity(capacity + 2);
         anchors.extend((0..capacity).map(|i| anchor(i as u64, 100, 110)));
-        let verified = Verified([Some(anchor(0, 101, 110)), Some(anchor(99, 100, 110))]);
+        let arm =
+            |contig, start, offset| Some((anchor(contig, start, offset), ClipShifts::default()));
+        let verified = Verified([arm(0, 101, 110), arm(99, 100, 110)]);
         assert_eq!(
             retained_bytes_for_raw(200, verified.len()),
             200 + anchors.capacity() * size_of::<SeedAnchor>()
@@ -690,7 +708,7 @@ mod tests {
         verified.append_to(&mut anchors);
         assert_eq!(anchors.len(), capacity + 2);
         assert_eq!(anchors[0].support_reference_start, 100);
-        Verified([Some(anchor(0, 90, 120)), Some(anchor(99, 95, 115))]).append_to(&mut anchors);
+        Verified([arm(0, 90, 120), arm(99, 95, 115)]).append_to(&mut anchors);
         assert_eq!(anchors.len(), capacity + 2);
         assert_eq!(anchors.capacity(), capacity + 2);
     }

@@ -380,11 +380,11 @@ struct Candidate {
 pub(super) struct ClipShifts(u8);
 
 impl ClipShifts {
-    const OFFSETS: [i64; 8] = [-4, -3, -2, -1, 1, 2, 3, 4];
-
-    pub(super) fn merge(&mut self, other: Self) {
-        self.0 |= other.0;
+    #[cfg(test)]
+    pub(super) fn all() -> Self {
+        Self(u8::MAX)
     }
+    const OFFSETS: [i64; 8] = [-4, -3, -2, -1, 1, 2, 3, 4];
 
     pub(super) fn len(self) -> usize {
         self.0.count_ones() as usize
@@ -555,7 +555,7 @@ pub(super) enum Probe {
 
 /// Already checked against the same contig, in the original interpretation.
 /// Clip shifts propose continuations without contributing seed evidence.
-pub(super) struct Verified(pub(super) [Option<SeedAnchor>; 2]);
+pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 2]);
 
 impl Verified {
     pub(super) fn len(&self) -> usize {
@@ -597,18 +597,20 @@ impl Hit {
                 arm.clips
             };
             let reference = arm.reference();
-            Some(SeedAnchor {
-                physical: span.start + lo..span.end - hi,
-                raw_role: role,
-                mate: u8::from(role == Some(ReadRole::R2)),
-                orientation: self.best.orientation,
-                comparison: self.best.comparison,
-                contig_id: self.best.contig,
-                support_reference_start: reference.start,
-                support_reference_end: reference.end,
-                sampling: Sampling::NONE,
-                clip_shifts: shifts[i],
-            })
+            Some((
+                SeedAnchor {
+                    physical: span.start + lo..span.end - hi,
+                    raw_role: role,
+                    mate: u8::from(role == Some(ReadRole::R2)),
+                    orientation: self.best.orientation,
+                    comparison: self.best.comparison,
+                    contig_id: self.best.contig,
+                    support_reference_start: reference.start,
+                    support_reference_end: reference.end,
+                    sampling: Sampling::NONE,
+                },
+                shifts[i],
+            ))
         }))
     }
 }

@@ -1052,7 +1052,7 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
         let raw = batch.fragment(0).unwrap();
         let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        let Probe::Refine(Verified([Some(left), right])) = scratch
+        let Probe::Refine(Verified([Some((left, shifts)), right])) = scratch
             .search(evidence, context, config(context), &memory, 0)
             .unwrap()
         else {
@@ -1061,7 +1061,7 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
         assert_eq!(left.orientation, GenomicOrientation::Reverse);
         assert_eq!(left.contig_id, 1);
         assert_eq!(left.support_reference_start, 70);
-        assert_eq!(left.clip_shifts.offsets().collect::<Vec<_>>(), [2]);
+        assert_eq!(shifts.offsets().collect::<Vec<_>>(), [2]);
         if end == 210 {
             assert_eq!(left.raw_role, None);
             assert_eq!(left.mate, 0);
@@ -1071,12 +1071,12 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
             assert_eq!(left.raw_role, Some(ReadRole::R2));
             assert_eq!(left.mate, 1);
             assert_eq!(left.physical, 100..182);
-            let right = right.as_ref().unwrap();
+            let (right, shifts) = right.as_ref().unwrap();
             assert_eq!(right.raw_role, Some(ReadRole::R1));
             assert_eq!(right.mate, 0);
             assert_eq!(right.physical, 0..100);
             assert_eq!(right.support_reference_start, 230);
-            assert_eq!(right.clip_shifts.len(), 0);
+            assert_eq!(shifts.len(), 0);
         }
 
         // Charge for both admission and retention even if discovery already
@@ -1107,16 +1107,17 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
             (windows, admitted, budget.snapshot().current_bytes)
         };
         let (ordinary, admission, retention) = discover(None);
-        let (refined, charged, retained) = discover(Some(Verified([Some(left), right])));
+        let (refined, charged, retained) = discover(Some(Verified([Some((left, shifts)), right])));
         let extra = arm_count * std::mem::size_of::<SeedAnchor>();
         assert_eq!((charged, retained), (admission + extra, retention + extra));
         assert_eq!(refined.anchors.len(), ordinary.anchors.len());
         assert_eq!(refined.seed_observations(), ordinary.seed_observations());
         assert_eq!(
             refined
-                .anchors
+                .clip_shifts
                 .iter()
-                .flat_map(|a| a.clip_shifts.offsets())
+                .flatten()
+                .flat_map(|(_, shifts)| shifts.offsets())
                 .collect::<Vec<_>>(),
             [2]
         );

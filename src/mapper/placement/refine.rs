@@ -228,9 +228,10 @@ pub(super) fn solve_witnesses(
         MemoryAccount::new(&mapper.memory.budget, mapper.memory.progress_reserve_bytes);
     let continuations = mapper
         .windows
-        .anchors
+        .clip_shifts
         .iter()
-        .map(|a| a.clip_shifts.len())
+        .flatten()
+        .map(|(_, shifts)| shifts.len())
         .sum::<usize>();
     memory.ensure(
         windows.len() * (size_of::<Vec<isize>>() + 4 * size_of::<isize>())
