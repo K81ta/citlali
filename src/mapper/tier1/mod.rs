@@ -668,6 +668,7 @@ impl Scratch {
                         }
                     }
                     if hit.best.comparison == ComparisonPolicy::Dna
+                        && hit.margin != 0
                         && hit.best.has_shifted_clip(&arms[..n], reference)?
                     {
                         return Ok(None);

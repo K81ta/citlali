@@ -979,6 +979,44 @@ fn winner_fragment_trim_cannot_select_either_copy() {
 }
 
 #[test]
+fn shifted_clip_preserves_dna_ties_in_either_reference_order() {
+    // Both prefixes mismatch all 15 bases. At shift -1 the first matches
+    // perfectly, while the second still has five mismatches at its best shift.
+    let shifted = b"TGTAGTACGTACATGTACA";
+    let other = b"GTGTCTACGTACGCATACG";
+    let mut bases = random(2000);
+    bases[115..125].copy_from_slice(b"CATTGCCGGA");
+    bases.copy_within(115..400, 1615);
+    let mut left = bases[100..200].to_vec();
+    left[..15].copy_from_slice(b"AGTACGTACATGTAC");
+    let right = rc(&bases[300..400]);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let results = [[shifted, other], [other, shifted]].map(|[first, second]| {
+        bases[96..115].copy_from_slice(first);
+        bases[1596..1615].copy_from_slice(second);
+        let fixture = Fixture::new(&bases);
+        let context = fixture.context(AnalysisMode::Dna);
+        let input = fixture.input(&[(&left, &right)]);
+        let batch = InputReader::new(vec![input], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        Scratch::default()
+            .probe(evidence, context, config(context), &memory, 0)
+            .unwrap()
+            .map(|hit| {
+                assert_eq!(hit.best.arms[0].clips, [15, 0]);
+                (hit.margin, hit.capture(evidence).as_record().mapq)
+            })
+    });
+    assert_eq!(results, [Some((0, 0)); 2]);
+}
+
+#[test]
 fn shifted_dna_clips_recover_gaps_in_both_orientations() {
     use crate::fragment_record::AlignedOp;
     let bases = random(500);
