@@ -435,6 +435,15 @@ fn a_domain_competes_for_an_earlier_source_than_its_best_path_does() {
             margin_phred(evidence.best_score, evidence.best_competitor_score.unwrap())
         });
         assert_eq!(first, [65, 65]);
+        // No solved path competes for the second source. Both sources
+        // still receive the same bound from the dropped domains.
+        let competitor = |result: &MappingResult, i: usize| {
+            result.component_confidence[i]
+                .evidence
+                .best_competitor_score
+        };
+        assert_eq!(competitor(&full, 1), None);
+        assert_eq!(competitor(&pruned, 1), competitor(&pruned, 0));
     });
 }
 
@@ -454,6 +463,23 @@ fn dropped_domains_do_not_displace_a_solved_competitor() {
         assert_eq!(found.ranked.len(), solved);
         // They still count when another relation could be searched.
         assert_eq!(found.least(), Some(best - 1));
+    });
+}
+
+#[test]
+fn merge_accounts_for_spare_capacity_after_truncating_endings() {
+    let (reference, case) = distant_copies(3, 120, 1);
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = mapper(&memory, false);
+        let mut found = mapper.search().unwrap();
+        let mut other = Solution::default();
+        // Make the incoming buffer large enough to exceed the existing reservation.
+        let count = found._memory.accounted_bytes / size_of::<i64>() + SearchPolicy::witnesses();
+        other.unsolved.endings = vec![found.ranked[0].score - 1; count];
+        found.merge(&mapper, other, 0).unwrap();
+        assert_eq!(found.unsolved.endings.len(), SearchPolicy::witnesses());
+        assert!(found._memory.accounted_bytes >= retained_bytes(&found));
     });
 }
 
@@ -488,6 +514,33 @@ fn pruning_includes_the_domain_and_length_boundaries() {
     assert!(!applies(MIN_DOMAINS - 1, MAX_LENGTH));
     assert!(applies(MIN_DOMAINS, MAX_LENGTH));
     assert!(!applies(MIN_DOMAINS, MAX_LENGTH + 1));
+}
+
+#[test]
+fn a_questioned_overlap_keeps_the_stronger_source_bound_from_either_search() {
+    let (reference, mut case) = distant_copies(3, 120, 8);
+    let fragment = &case.reads[0];
+    case.reads = vec![fragment[..80].to_vec(), reverse_complement(&fragment[40..])];
+    each_case(&reference, vec![case], |_, mapper| {
+        let memory = MemoryBudget::new(256 << 20).unwrap();
+        for weaker in [Some(10), None] {
+            for (joined, apart) in [(Some(20), weaker), (weaker, Some(20))] {
+                let mut overlap = mapper(&memory, false);
+                let mut found = overlap.search().unwrap();
+                found.unsolved.source_bound = joined;
+                let incumbent = overlap.question(found).unwrap();
+                let mut separate = mapper(&memory, true);
+                let mut found = separate.search().unwrap();
+                found.unsolved.source_bound = apart;
+                separate.compete(&mut found, incumbent).unwrap();
+                assert_eq!(
+                    found.unsolved.source_bound,
+                    Some(20),
+                    "{joined:?} {apart:?}"
+                );
+            }
+        }
+    });
 }
 
 #[test]
