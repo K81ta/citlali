@@ -226,10 +226,17 @@ pub(super) fn solve_witnesses(
     // extensions in both directions. Allow for vector growth and scan storage.
     let mut memory =
         MemoryAccount::new(&mapper.memory.budget, mapper.memory.progress_reserve_bytes);
+    let continuations = mapper
+        .windows
+        .clip_shifts
+        .iter()
+        .flatten()
+        .map(|(_, shifts)| shifts.len())
+        .sum::<usize>();
     memory.ensure(
         windows.len() * (size_of::<Vec<isize>>() + 4 * size_of::<isize>())
             + (prepared.relation.length + 1) * size_of::<i64>()
-            + 2 * anchor_count * (1 + 4 * radius) * size_of::<isize>(),
+            + 2 * (anchor_count * (1 + 4 * radius) + continuations) * size_of::<isize>(),
     )?;
     let mut prefix = Vec::with_capacity(prepared.relation.length + 1);
     let diagonals = windows

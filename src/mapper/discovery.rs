@@ -7,6 +7,7 @@ pub(super) use sampling::Sampling;
 
 use self::candidate::CandidateWindow;
 use super::error::MapperError;
+use super::tier1::{ClipShifts, Verified};
 use crate::fragment::{FragmentEvidenceView, ObservedBlock};
 use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
@@ -114,11 +115,60 @@ pub(super) struct SeedAnchor {
     pub(super) sampling: Sampling,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SeedDiagonal {
+    raw_role: Option<ReadRole>,
+    mate: u8,
+    orientation: GenomicOrientation,
+    comparison: ComparisonPolicy,
+    contig: u64,
+    intercept: i128,
+}
+
+impl SeedAnchor {
+    pub(super) fn diagonal(&self) -> SeedDiagonal {
+        SeedDiagonal {
+            raw_role: self.raw_role,
+            mate: self.mate,
+            orientation: self.orientation,
+            comparison: self.comparison,
+            contig: self.contig_id,
+            intercept: match self.orientation {
+                GenomicOrientation::Forward => {
+                    i128::from(self.support_reference_start) - self.physical.start as i128
+                }
+                GenomicOrientation::Reverse => {
+                    i128::from(self.support_reference_end) + self.physical.start as i128
+                }
+            },
+        }
+    }
+}
+
+impl Verified {
+    pub(super) fn append_to(
+        self,
+        anchors: &mut Vec<SeedAnchor>,
+    ) -> [Option<(SeedDiagonal, ClipShifts)>; 2] {
+        // A verified arm supplies a missing diagonal, never extra seed bases.
+        // Keep its shifts independent of which seeds survive a later overlap.
+        self.0.map(|entry| {
+            let (arm, shifts) = entry?;
+            let key = arm.diagonal();
+            if !anchors.iter().any(|a| a.diagonal() == key) {
+                anchors.push(arm);
+            }
+            (shifts.len() > 0).then_some((key, shifts))
+        })
+    }
+}
+
 pub(crate) struct CandidateWindows {
     pub(super) max_mate_gap: u64,
     pub(super) mode: AnalysisMode,
     pub(super) search_limited: bool,
     pub(super) anchors: Vec<SeedAnchor>,
+    pub(super) clip_shifts: [Option<(SeedDiagonal, ClipShifts)>; 2],
     #[cfg(any(test, feature = "diagnostics"))]
     seed_observations: [Vec<bool>; 2],
     _memory: Option<MemoryCredit>,
@@ -153,12 +203,15 @@ fn read_lengths(evidence: FragmentEvidenceView<'_, '_>) -> [usize; 2] {
     ReadRole::ALL.map(|role| evidence.read(role).map_or(0, |r| r.sequence().len()))
 }
 
-fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>) -> usize {
-    retained_bytes_for_raw(read_lengths(evidence).into_iter().sum())
+fn retained_bytes(evidence: FragmentEvidenceView<'_, '_>, verified: Option<&Verified>) -> usize {
+    retained_bytes_for_raw(
+        read_lengths(evidence).into_iter().sum(),
+        verified.map_or(0, Verified::len),
+    )
 }
 
-fn retained_bytes_for_raw(raw_bases: usize) -> usize {
-    raw_bases.saturating_add(SearchPolicy::anchors() * std::mem::size_of::<SeedAnchor>())
+fn retained_bytes_for_raw(raw_bases: usize, extra: usize) -> usize {
+    raw_bases.saturating_add((SearchPolicy::anchors() + extra) * std::mem::size_of::<SeedAnchor>())
 }
 
 fn discovery_scratch(
@@ -185,11 +238,8 @@ fn scratch_for_template(per_route: usize, mode: AnalysisMode, max_mate_gap: u64)
 /// scheduler uses this only to choose whether to run an expensive fragment
 /// without read-ahead. The mapper still admits its actual interpretation.
 pub(crate) fn discovery_bound(raw_bases: usize, mode: AnalysisMode, max_mate_gap: u64) -> usize {
-    retained_bytes_for_raw(raw_bases).saturating_add(scratch_for_template(
-        raw_bases,
-        mode,
-        max_mate_gap,
-    ))
+    retained_bytes_for_raw(raw_bases, if mode == AnalysisMode::Dna { 2 } else { 0 })
+        .saturating_add(scratch_for_template(raw_bases, mode, max_mate_gap))
 }
 
 #[cfg(test)]
@@ -206,21 +256,26 @@ pub(crate) fn discover_candidate_windows(
         evidence,
         mode,
         policy.max_mate_gap,
+        None,
         memory,
         progress_reserve_bytes,
     )?;
-    discover_candidate_windows_admitted(evidence, reference, indexes, mode, policy, credit)
+    discover_candidate_windows_admitted(evidence, reference, indexes, mode, policy, credit, None)
 }
 
-pub(crate) fn admit_candidate_discovery(
+pub(super) fn admit_candidate_discovery(
     evidence: FragmentEvidenceView<'_, '_>,
     mode: AnalysisMode,
     max_mate_gap: u64,
+    verified: Option<&Verified>,
     memory: &MemoryBudget,
     progress_reserve_bytes: usize,
 ) -> Result<MemoryCredit, MemoryError> {
-    let bytes =
-        retained_bytes(evidence).saturating_add(discovery_scratch(evidence, mode, max_mate_gap));
+    let bytes = retained_bytes(evidence, verified).saturating_add(discovery_scratch(
+        evidence,
+        mode,
+        max_mate_gap,
+    ));
     memory
         .try_acquire_now(bytes, progress_reserve_bytes)?
         .ok_or_else(|| {
@@ -234,18 +289,27 @@ pub(crate) fn admit_candidate_discovery(
         })
 }
 
-pub(crate) fn discover_candidate_windows_admitted(
+pub(super) fn discover_candidate_windows_admitted(
     evidence: FragmentEvidenceView<'_, '_>,
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
     mode: AnalysisMode,
     policy: SearchPolicy,
     mut credit: MemoryCredit,
+    verified: Option<Verified>,
 ) -> Result<CandidateWindows, MapperError> {
     let retained = credit
-        .split_off_bytes(retained_bytes(evidence))
+        .split_off_bytes(retained_bytes(evidence, verified.as_ref()))
         .expect("discovery reserves the retained windows and transient workspace");
-    discover_one(evidence, reference, indexes, mode, policy, Some(retained))
+    discover_one(
+        evidence,
+        reference,
+        indexes,
+        mode,
+        policy,
+        Some(retained),
+        verified,
+    )
 }
 
 pub(super) fn oriented_base(raw: u8, reverse: bool) -> u8 {
@@ -304,12 +368,14 @@ pub(super) fn discover_one(
     mode: AnalysisMode,
     policy: SearchPolicy,
     memory: Option<MemoryCredit>,
+    verified: Option<Verified>,
 ) -> Result<CandidateWindows, MapperError> {
     let mut result = CandidateWindows {
         max_mate_gap: policy.max_mate_gap,
         mode,
         search_limited: false,
         anchors: Vec::new(),
+        clip_shifts: [None; 2],
         #[cfg(any(test, feature = "diagnostics"))]
         seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
         _memory: memory,
@@ -359,7 +425,11 @@ pub(super) fn discover_one(
     #[cfg(feature = "diagnostics")]
     let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
     result.search_limited = search_limited;
-    result.anchors.reserve_exact(anchors.len());
+    // Verified arms bypass word selection, so only the projected vector
+    // needs extra capacity. CandidateWindow scratch retains its usual cap.
+    result
+        .anchors
+        .reserve_exact(anchors.len() + verified.as_ref().map_or(0, Verified::len));
     let template = ReadRole::ALL.map(|role| evidence.template_offsets(role).len());
     for seed in anchors {
         let route = &routes[seed.query];
@@ -385,7 +455,16 @@ pub(super) fn discover_one(
         result.anchors.push(route.project(seed, template));
     }
     #[cfg(feature = "diagnostics")]
-    crate::diagnostics::anchors(result.anchors.iter().map(trace_anchor).collect(), injected);
+    let discovered = result.anchors.len();
+    if let Some(verified) = verified {
+        result.clip_shifts = verified.append_to(&mut result.anchors);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostics::anchors(
+        result.anchors.iter().map(trace_anchor).collect(),
+        injected,
+        discovered,
+    );
     Ok(result)
 }
 
@@ -590,6 +669,7 @@ impl CandidateWindows {
             mode,
             search_limited: false,
             anchors: Vec::new(),
+            clip_shifts: [None; 2],
             seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
             _memory: None,
         }
@@ -601,6 +681,37 @@ mod tests {
     use super::*;
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
+
+    #[test]
+    fn verified_arms_preserve_full_discovery_and_deduplicate_projected_diagonals() {
+        let capacity = SearchPolicy::anchors();
+        let anchor = |contig_id, start, offset| SeedAnchor {
+            physical: offset..offset + 10,
+            raw_role: Some(ReadRole::R2),
+            mate: 1,
+            orientation: GenomicOrientation::Reverse,
+            comparison: ComparisonPolicy::Dna,
+            contig_id,
+            support_reference_start: start,
+            support_reference_end: start + 10,
+            sampling: Sampling::NONE,
+        };
+        let mut anchors = Vec::with_capacity(capacity + 2);
+        anchors.extend((0..capacity).map(|i| anchor(i as u64, 100, 110)));
+        let arm =
+            |contig, start, offset| Some((anchor(contig, start, offset), ClipShifts::default()));
+        let verified = Verified([arm(0, 101, 110), arm(99, 100, 110)]);
+        assert_eq!(
+            retained_bytes_for_raw(200, verified.len()),
+            200 + anchors.capacity() * size_of::<SeedAnchor>()
+        );
+        verified.append_to(&mut anchors);
+        assert_eq!(anchors.len(), capacity + 2);
+        assert_eq!(anchors[0].support_reference_start, 100);
+        Verified([arm(0, 90, 120), arm(99, 95, 115)]).append_to(&mut anchors);
+        assert_eq!(anchors.len(), capacity + 2);
+        assert_eq!(anchors.capacity(), capacity + 2);
+    }
 
     #[test]
     fn search_orientations_treat_ambiguous_bases_as_unknown() {

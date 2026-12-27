@@ -1,7 +1,14 @@
 //! Seed-supported diagonals, including terminal affine continuations.
 use super::*;
 
-fn shifts(mapper: &Mapper<'_>, relation: &Relation, prepared: &PreparedWindow<'_>) -> Vec<isize> {
+pub(super) fn shifts(
+    mapper: &Mapper<'_>,
+    relation: &Relation,
+    prepared: &PreparedWindow<'_>,
+    verified: &mut [isize; 16],
+) -> (Vec<isize>, usize) {
+    let mut count = 0;
+    let mut pending = mapper.windows.clip_shifts;
     let mut anchors = Vec::new();
     let domain = &prepared.domain;
     let basic = mapper.profiles.relation(mapper.profiles.basic_key());
@@ -30,12 +37,25 @@ fn shifts(mapper: &Mapper<'_>, relation: &Relation, prepared: &PreparedWindow<'_
             GenomicOrientation::Reverse => domain.end - seed.support_reference_end,
         };
         if first < mate_range(relation, domain.mate).end {
-            anchors.push(reference as isize - first as isize);
+            let diagonal = reference as isize - first as isize;
+            anchors.push(diagonal);
+            // Each arm contributes once per window, even with several surviving seeds.
+            for entry in &mut pending {
+                if let Some((key, shifts)) = *entry
+                    && key == seed.diagonal()
+                {
+                    for delta in shifts.offsets() {
+                        verified[count] = diagonal + delta;
+                        count += 1;
+                    }
+                    *entry = None;
+                }
+            }
         }
     }
     anchors.sort_unstable();
     anchors.dedup();
-    anchors
+    (anchors, count)
 }
 
 /// Propose a terminal continuation of an already informative diagonal.
@@ -47,7 +67,9 @@ pub(super) fn terminal_shifts(
     window: &PreparedWindow<'_>,
     prefix: &mut Vec<i64>,
 ) -> Vec<isize> {
-    let mut shifts = shifts(mapper, &prep.relation, window);
+    // At most two verified arms, each with eight possible displacements.
+    let mut verified = [0; 16];
+    let (mut shifts, count) = shifts(mapper, &prep.relation, window, &mut verified);
     if shifts.is_empty() {
         return shifts;
     }
@@ -152,6 +174,12 @@ pub(super) fn terminal_shifts(
                     shifts.push(shift + offset);
                 }
             }
+        }
+    }
+    // Never use a clip continuation as the source of another extension.
+    for &shift in &verified[..count] {
+        if shift + (start as isize) < window.classes.len() as isize && shift + end as isize > 0 {
+            shifts.push(shift);
         }
     }
     if shifts.len() != seed_count {

@@ -1,7 +1,9 @@
-//! Bounded ungapped search for concordant pairs. A failed attempt leaves the
-//! original interpretation and the full placement search untouched.
+//! Bounded ungapped search for concordant pairs. A shifted DNA clip can
+//! pass the original placement to the general search for refinement.
 use super::align::ComparisonPolicy;
-use super::discovery::{candidate::packed::definite, oriented_base, search_space};
+use super::discovery::{
+    candidate::packed::definite, oriented_base, search_space, Sampling, SeedAnchor,
+};
 use super::error::MapperError;
 use super::model::GenomicOrientation;
 use super::policy::ProductionMappingPolicy;
@@ -373,9 +375,86 @@ struct Candidate {
     arms: [Arm; 2],
 }
 
+/// Signed diagonal offsets in physical molecule order, one bit per displacement.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClipShifts(u8);
+
+impl ClipShifts {
+    #[cfg(test)]
+    pub(super) fn all() -> Self {
+        Self(u8::MAX)
+    }
+    const OFFSETS: [i64; 8] = [-4, -3, -2, -1, 1, 2, 3, 4];
+
+    pub(super) fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub(super) fn offsets(mut self) -> impl Iterator<Item = isize> {
+        std::iter::from_fn(move || {
+            if self.0 == 0 {
+                return None;
+            }
+            let bit = self.0.trailing_zeros();
+            self.0 &= self.0 - 1;
+            Some(Self::OFFSETS[bit as usize] as isize)
+        })
+    }
+}
+
 impl Candidate {
     fn score(self) -> i32 {
         self.arms[0].score + self.arms[1].score
+    }
+
+    // An ungapped winner can hide a small indel by clipping one end. Require
+    // support across the whole clip before paying for general search.
+    fn clip_shifts(
+        &self,
+        arms: &[&[u8]],
+        reference: &CanonicalReference,
+    ) -> Result<Option<[ClipShifts; 2]>, MapperError> {
+        let mut shifts = [ClipShifts::default(); 2];
+        let reverse = self.orientation == GenomicOrientation::Reverse;
+        for (i, arm) in self.arms[..arms.len()].iter().enumerate() {
+            for (side, &len) in arm.clips.iter().enumerate() {
+                if len < 15 {
+                    continue;
+                }
+                let bases = arms[if reverse { arms.len() - 1 - i } else { i }];
+                let offset = if side == 0 { 0 } else { arm.len - len };
+                let mut clip = [0; CLIP];
+                for (j, base) in clip[..len].iter_mut().enumerate() {
+                    let k = offset + j;
+                    *base =
+                        oriented_base(bases[if reverse { arm.len - 1 - k } else { k }], reverse);
+                }
+                let contig = &reference.contigs()[self.contig as usize];
+                let mismatches = |start: u64| -> Result<usize, MapperError> {
+                    let mut count = 0;
+                    for (j, &base) in clip[..len].iter().enumerate() {
+                        count += usize::from(
+                            reference.base_at(contig.base_offset + start + j as u64)? != base,
+                        );
+                    }
+                    Ok(count)
+                };
+                // The unshifted arm already fits this contig, including both clips.
+                let start = arm.start + offset as u64;
+                let Some(limit) = mismatches(start)?.checked_sub(5) else {
+                    continue;
+                };
+                for (bit, delta) in ClipShifts::OFFSETS.into_iter().enumerate() {
+                    let shift = if reverse { -delta } else { delta };
+                    if let Some(p) = start.checked_add_signed(shift) {
+                        if p <= contig.base_length - len as u64 && mismatches(p)? <= limit.min(2) {
+                            shifts[i].0 |= 1 << bit;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(shifts.iter().any(|mask| mask.0 != 0).then_some(shifts))
     }
 }
 
@@ -468,33 +547,101 @@ impl Hit {
     }
 }
 
+pub(super) enum Probe {
+    Accepted(Hit),
+    Fallback,
+    Refine(Verified),
+}
+
+/// Already checked against the same contig, in the original interpretation.
+/// Clip shifts propose continuations without contributing seed evidence.
+pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 2]);
+
+impl Verified {
+    pub(super) fn len(&self) -> usize {
+        self.0.iter().flatten().count()
+    }
+}
+
+impl Hit {
+    fn verified(
+        &self,
+        evidence: FragmentEvidenceView<'_, '_>,
+        shifts: [ClipShifts; 2],
+    ) -> Verified {
+        let reverse = self.best.orientation == GenomicOrientation::Reverse;
+        let length: usize = ReadRole::ALL
+            .iter()
+            .map(|&r| evidence.template_offsets(r).len())
+            .sum();
+        Verified(std::array::from_fn(|i| {
+            let arm = self.best.arms[i];
+            if arm.len == 0 {
+                return None;
+            }
+            // Arms are ordered on the reference. Independent R2 runs from
+            // the right end of the separated template, even on reverse hits.
+            let (role, span) = if let Some(union) = &self.union {
+                (None, union.clone())
+            } else {
+                let block = self.blocks[if reverse { 1 - i } else { i }];
+                let span = match block.role {
+                    ReadRole::R1 => block.start..block.end,
+                    ReadRole::R2 => length - block.end..length - block.start,
+                };
+                (Some(block.role), span)
+            };
+            let [lo, hi] = if reverse {
+                [arm.clips[1], arm.clips[0]]
+            } else {
+                arm.clips
+            };
+            let reference = arm.reference();
+            Some((
+                SeedAnchor {
+                    physical: span.start + lo..span.end - hi,
+                    raw_role: role,
+                    mate: u8::from(role == Some(ReadRole::R2)),
+                    orientation: self.best.orientation,
+                    comparison: self.best.comparison,
+                    contig_id: self.best.contig,
+                    support_reference_start: reference.start,
+                    support_reference_end: reference.end,
+                    sampling: Sampling::NONE,
+                },
+                shifts[i],
+            ))
+        }))
+    }
+}
+
 impl Scratch {
-    pub(super) fn probe(
+    pub(super) fn search(
         &mut self,
         evidence: FragmentEvidenceView<'_, '_>,
         context: MapperRunContext<'_>,
         config: RuntimeConfig,
         memory: &MemoryBudget,
         reserve: usize,
-    ) -> Result<Option<Hit>, MapperError> {
+    ) -> Result<Probe, MapperError> {
         #[cfg(feature = "diagnostics")]
         if crate::diagnostics::overrides_search() {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         }
         let reference = context.reference;
         let policy = ProductionMappingPolicy::for_reference(context.mode, reference.base_count());
         if config.score_policy != policy.score
             || config.search_policy.validity_floor != policy.validity_floor
         {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         }
         let Some(query) = Query::new(evidence) else {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         };
         let arms = query.arms();
         let n = if query.union.is_some() { 1 } else { 2 };
         if arms[..n].iter().any(|arm| arm.len() < 50) {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         }
 
         let mut routes = [None; 4];
@@ -543,7 +690,7 @@ impl Scratch {
                 for stream in &mut streams[route * n..(route + 1) * n] {
                     more |= stream.windows(index).1 > 2;
                     if !stream.extend(index, retry, reference.base_count())? {
-                        return Ok(None);
+                        return Ok(Probe::Fallback);
                     }
                     complete = complete.min(stream.complete);
                 }
@@ -563,7 +710,7 @@ impl Scratch {
                         &mut self.joins,
                         first + remaining,
                     ) {
-                        return Ok(None);
+                        return Ok(Probe::Fallback);
                     }
                     remaining -= self.joins.len() - first;
                     let mut valid = first;
@@ -583,7 +730,7 @@ impl Scratch {
                         for (i, stream) in group.iter().enumerate() {
                             let Some(mut arm) = stream.score(reference.packed_bases(), [x, y][i])
                             else {
-                                return Ok(None);
+                                return Ok(Probe::Fallback);
                             };
                             arm.start -= x - local;
                             if comparison != ComparisonPolicy::Dna {
@@ -616,8 +763,14 @@ impl Scratch {
                         if gap > config.search_policy.max_mate_gap
                             || hit.retained_ranges_change(evidence)
                         {
-                            return Ok(None);
+                            return Ok(Probe::Fallback);
                         }
+                    }
+                    if hit.best.comparison == ComparisonPolicy::Dna
+                        && hit.margin != 0
+                        && let Some(shifts) = hit.best.clip_shifts(&arms[..n], reference)?
+                    {
+                        return Ok(Probe::Refine(hit.verified(evidence, shifts)));
                     }
                     if hit.rivals != 0
                         && hit.margin != 0
@@ -642,14 +795,14 @@ impl Scratch {
                             }
                         }
                     }
-                    return Ok(Some(hit));
+                    return Ok(Probe::Accepted(hit));
                 }
             }
             if !more {
                 break;
             }
         }
-        Ok(None)
+        Ok(Probe::Fallback)
     }
 }
 

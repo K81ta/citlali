@@ -1886,3 +1886,68 @@ fn a_relation_that_was_not_searched_may_hold_a_close_competitor() {
         });
     }
 }
+
+#[test]
+fn verified_shifts_follow_any_surviving_seed_after_overlap_reprojection() {
+    use crate::mapper::discovery::{Sampling, SeedAnchor};
+    use crate::mapper::tier1::{ClipShifts, Verified};
+
+    let mut random = Random(77);
+    let case = Case {
+        mode: AnalysisMode::Dna,
+        reads: vec![random.bases(100), random.bases(100)],
+    };
+    each_case(&random.bases(400), vec![case], |_, build| {
+        let budget = MemoryBudget::new(256 << 20).unwrap();
+        let mut mapper = build(&budget, true);
+        assert_eq!(mapper.profiles.basic_key(), RelationKey::Separated);
+        let window = PreparedWindow {
+            domain: Domain {
+                mate: 0,
+                contig: 0,
+                orientation: GenomicOrientation::Forward,
+                comparison: ComparisonPolicy::Dna,
+                start: 0,
+                end: 200,
+            },
+            classes: &[0; 200],
+        };
+        let anchor = |start: usize, end: usize| SeedAnchor {
+            physical: start..end,
+            raw_role: Some(ReadRole::R1),
+            mate: 0,
+            orientation: GenomicOrientation::Forward,
+            comparison: ComparisonPolicy::Dna,
+            contig_id: 0,
+            support_reference_start: 20 + start as u64,
+            support_reference_end: 20 + end as u64,
+            sampling: Sampling::NONE,
+        };
+        for starts in [[80, 30], [30, 80]] {
+            mapper.windows.anchors = starts.map(|s| anchor(s, s + 10)).into();
+            // A leading clip precedes both seeds on the verified arm.
+            mapper.windows.clip_shifts =
+                Verified([Some((anchor(10, 100), ClipShifts::all())), None])
+                    .append_to(&mut mapper.windows.anchors);
+            assert_eq!(mapper.windows.anchors.len(), 2);
+            for length in [75, 100, 25] {
+                let relation = mapper.profiles.relation(RelationKey::Overlap {
+                    raw_fragment_length: length,
+                });
+                let mut verified = [0; 16];
+                let (seeds, count) = proposals::shifts(&mapper, &relation, &window, &mut verified);
+                if length == 25 {
+                    assert!(seeds.is_empty());
+                    assert_eq!(count, 0);
+                } else {
+                    assert_eq!(seeds, [20]);
+                    assert_eq!(
+                        &verified[..count],
+                        &[16, 17, 18, 19, 21, 22, 23, 24],
+                        "{starts:?}, {length}"
+                    );
+                }
+            }
+        }
+    });
+}
