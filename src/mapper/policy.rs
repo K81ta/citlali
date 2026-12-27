@@ -36,7 +36,7 @@ thread_local! {
 
 impl SearchPolicy {
     /// Postings sampled when flank narrowing still exceeds the full search limit.
-    pub(crate) const COMMON_SAMPLE: usize = 0;
+    pub(crate) const COMMON_SAMPLE: usize = 64;
     pub(crate) const PRIMARY_ANCHORS: usize = 24;
     /// Anchored loci of each mate beside which the other is searched.
     pub(crate) const LOCAL_LOCI: usize = 2;

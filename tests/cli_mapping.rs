@@ -537,18 +537,13 @@ fn genomic_tails_disambiguate_a_perfect_bisulfite_overlap_between_copies() {
 
 #[test]
 fn repetitive_seeds_retain_their_raw_offsets_after_reference_supported_read_through() {
-    check_repetitive_insert(128, 1);
-    check_repetitive_insert(1050, 0);
-}
-
-fn check_repetitive_insert(copies_per_template: usize, resolved: u64) {
     let root = tempfile::tempdir().unwrap();
     let reference = root.path().join("ref");
     let input = root.path().join("copies.fa");
     let template = "TGGGTTAACCATTCGCTCCAGCGTCATGAAAG";
     let mut copies = String::new();
-    // Only the smaller repeat leaves full posting lists to resolve the insert.
-    for i in 0..copies_per_template {
+    // Enough copies for a subsampled posting list in either orientation.
+    for i in 0..1050 {
         copies.push_str(&format!(">copy{i}\n{template}\n"));
     }
     fs::write(&input, copies).unwrap();
@@ -581,9 +576,9 @@ fn check_repetitive_insert(copies_per_template: usize, resolved: u64) {
     cli::assert_success(&run_read("dna", &reference, [&r1, &r2], &output, &[]));
     let report = read_report(&output, "run");
     let counts = &report["mapping_summary"]["counts"];
-    assert_eq!(counts["physical"]["reference_resolved"], resolved);
-    assert_eq!(counts["physical"]["short_insert"], resolved);
-    assert_eq!(counts["equal_best_distinct_identity"], resolved);
+    assert_eq!(counts["physical"]["reference_resolved"], 1);
+    assert_eq!(counts["physical"]["short_insert"], 1);
+    assert_eq!(counts["equal_best_distinct_identity"], 1);
 }
 
 #[test]
