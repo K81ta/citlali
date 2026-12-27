@@ -36,10 +36,10 @@ thread_local! {
 
 impl SearchPolicy {
     /// Postings sampled when flank narrowing still exceeds the full search limit.
-    pub(crate) const COMMON_SAMPLE: usize = 64;
+    pub(crate) const COMMON_SAMPLE: usize = 32;
     pub(crate) const PRIMARY_ANCHORS: usize = 24;
     /// Anchored loci of each mate beside which the other is searched.
-    pub(crate) const LOCAL_LOCI: usize = 2;
+    pub(crate) const LOCAL_LOCI: usize = 1;
     /// Placements of the other mate retained beside one locus.
     pub(crate) const LOCAL_COPIES: usize = 2;
     /// A wider allowed gap does not widen the search beside an anchor.

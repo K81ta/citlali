@@ -454,8 +454,8 @@ impl Lookup<'_> {
     }
 }
 
-/// Since the reference stride is odd, a stretch of this length contains
-/// a queried start in every reference phase for a query step of one or two.
+/// When the query step and reference stride are coprime, a stretch of
+/// this length contains a queried start in every reference phase.
 fn seed_window(k: usize, stride: usize, step: usize) -> usize {
     k + step * stride - 1
 }
@@ -467,14 +467,19 @@ impl<'a> WordQuery<'a> {
     }
 
     fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize) -> Self {
-        let step = if bases.len() < 2 * seed_window(k, stride, 2) {
+        // On sparse indexes long queries can cover two disjoint windows
+        // even at step four. Every reference stride is odd. On dense
+        // indexes keep the shorter words and their weaker flanks useful.
+        let step = if stride > 1 && bases.len() >= 100 {
+            4
+        } else if bases.len() < 2 * seed_window(k, stride, 2) {
             1
         } else {
             2
         };
-        // Base the required flank support on the spacing of sampled starts
-        // on both sides. Short queries still use the dense-query threshold.
-        let min_flank_score = (step * stride - 1).min(3);
+        // Discard weak flank matches before expanding ties into chains.
+        // Shorter seed windows need less evidence on either side.
+        let min_flank_score = (step * stride - 1).min(6);
         Self {
             bases,
             limit,
@@ -538,10 +543,9 @@ impl SearchIndex {
         }
     }
 
-    /// Look up even starts unless the sequence is shorter than two sparse
-    /// seed windows. Ambiguities break a word without changing the sampling
-    /// phase. Nonempty buckets still contribute search counts when no hit
-    /// reaches the minimum flank score.
+    /// Ambiguities break a word without changing the sampling phase.
+    /// Nonempty buckets still contribute search counts when no hit reaches
+    /// the minimum flank score.
     pub(crate) fn matching_words(
         &self,
         reference: &CanonicalReference,
@@ -842,20 +846,30 @@ mod tests {
     }
 
     #[test]
-    fn flank_support_tracks_sampling_spacing_up_to_three() {
+    fn flank_support_tracks_sampling_spacing() {
         use crate::search::format::Geometry;
         let bases = [b'A'; 150];
         for (space, ref_len, stride, dense_floor, sparse_floor) in [
-            (SearchSpace::Dna, 4_u64.pow(11), 3, 2, 3),
-            (SearchSpace::C2t, 3_u64.pow(11), 3, 2, 3),
-            (SearchSpace::Dna, 3_100_000_000, 5, 3, 3),
-            (SearchSpace::C2t, 3_100_000_000, 7, 3, 3),
-            (SearchSpace::G2a, 3_100_000_000, 7, 3, 3),
+            (SearchSpace::Dna, 4_u64.pow(9), 1, 0, 1),
+            (SearchSpace::Dna, 4_u64.pow(11), 3, 2, 5),
+            (SearchSpace::C2t, 3_u64.pow(11), 3, 2, 5),
+            (SearchSpace::Dna, 3_100_000_000, 5, 4, 6),
+            (SearchSpace::C2t, 3_100_000_000, 7, 6, 6),
+            (SearchSpace::G2a, 3_100_000_000, 7, 6, 6),
         ] {
             let g = Geometry::new(space, ref_len);
             assert_eq!(g.stride, stride);
             let boundary = 2 * (g.key_len + 2 * stride - 1);
-            for (n, step, floor) in [(boundary - 1, 1, dense_floor), (boundary, 2, sparse_floor)] {
+            for (n, step, floor) in [
+                (boundary - 1, 1, dense_floor),
+                (boundary, 2, sparse_floor),
+                (99, 2, sparse_floor),
+                (
+                    100,
+                    if stride == 1 { 2 } else { 4 },
+                    if stride == 1 { 1 } else { 6 },
+                ),
+            ] {
                 let q = WordQuery::new(&bases[..n], 256, g.key_len, stride);
                 assert_eq!(
                     (q.step, q.min_flank_score),
@@ -895,7 +909,7 @@ mod tests {
             let sparse_width = k + 2 * stride - 1;
             // Check window boundaries (including an unsampled first or last
             // base) against direct enumeration of disjoint reference spans.
-            for step in [1, 2] {
+            for step in [1, 2, 4] {
                 let width = k + step * stride - 1;
                 for read_len in (4 * width - 1)..=(4 * width + 2) {
                     let n = (read_len - k) / step + 1;
@@ -928,11 +942,12 @@ mod tests {
                 (1, 2 * sparse_width - 1),
                 (2, 2 * sparse_width),
                 (2, 2 * sparse_width + 1),
+                (4, 100),
             ] {
                 let width = k + step * stride - 1;
                 let mut misses = [0usize; 2];
                 for (shorter, match_len) in [width, width - 1].into_iter().enumerate() {
-                    for query_phase in 0..2 {
+                    for query_phase in 0..step.max(2) {
                         for ref_phase in 0..stride {
                             let start = 8 * stride + ref_phase;
                             let mut query = vec![b'N'; read_len];
