@@ -183,43 +183,10 @@ impl Flanks {
     }
 }
 
-/// The first index of a range for which an ordered condition no longer holds.
-/// Every probe of a long list misses the caches, so both that can follow are
-/// announced.
-fn partition(
-    mut range: std::ops::Range<usize>,
-    holds: impl Fn(usize) -> bool,
-    prefetch: impl Fn(usize),
-) -> usize {
-    while !range.is_empty() {
-        let middle = range.start + range.len() / 2;
-        prefetch(range.start + (middle - range.start) / 2);
-        prefetch((middle + 1 + (range.end - middle - 1) / 2).min(range.end - 1));
-        if holds(middle) {
-            range.start = middle + 1;
-        } else {
-            range.end = middle;
-        }
-    }
-    range.start
-}
-
-/// The same for offsets below a limit, and cheap if the result is small.
-fn gallop(limit: usize, holds: impl Fn(usize) -> bool, prefetch: impl Fn(usize)) -> usize {
-    let (mut known, mut step) = (0, 1);
-    while known + step <= limit && holds(known + step - 1) {
-        known += step;
-        step *= 2;
-        prefetch((known + 3 * step - 1).min(limit - 1));
-    }
-    partition(known..limit.min(known + step - 1), holds, prefetch)
-}
-
-/// The occurrences of a repetitive word that share the fewest bases of the
-/// right flank that leave at most `limit`, or else the most bases that any
-/// occurrence shares. The right context occupies the high bits, so each
-/// further base selects a range within the one before. All of them meet
-/// where the query would be inserted.
+/// Find the shortest nonempty right prefix that fits the limit, or the
+/// longest nonempty one if even that is too frequent. Search the sorted
+/// contexts at intervals of `limit` postings. Two of these samples
+/// sharing a prefix imply at least `limit + 1` consecutive matches.
 fn narrow(
     len: usize,
     context: impl Fn(usize) -> u32,
@@ -232,43 +199,69 @@ fn narrow(
         return 0..len;
     }
     let target = flanks.code & (u32::MAX << (32 - 2 * right));
-    let insertion = partition(0..len, |i| context(i) < target, &prefetch);
-    // Shared bases of the closest occurrence outside of a range.
-    let next = |range: &std::ops::Range<usize>| {
-        let shared = |i: usize| ((context(i) ^ target).leading_zeros() / 2).min(right);
-        let before = range.start.checked_sub(1).map_or(0, shared);
-        before.max(if range.end < len {
-            shared(range.end)
+    let step = limit.max(1);
+    // One-based sample positions let zero stand for the missing left neighbour.
+    let (mut lo, mut hi) = (0, len / step);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if context((mid + 1) * step - 1) < target {
+            lo = mid + 1;
         } else {
+            hi = mid;
+        }
+        if lo < hi {
+            prefetch((lo + (hi - lo) / 2 + 1) * step - 1);
+        }
+    }
+    let shared = |p: usize| {
+        if p == 0 || p > len {
             0
-        })
+        } else {
+            ((context(p - 1) ^ target).leading_zeros() / 2).min(right)
+        }
     };
-    let mut range = insertion..insertion;
-    loop {
-        let width = next(&range);
-        if width == 0 {
-            // Without a shared base, all occurrences remain.
-            return if range.is_empty() { 0..len } else { range };
+    // All prefixes longer than the second-best sample's match are confined
+    // to the two gaps around the best sample, or just one gap on a tie.
+    let p = lo * step;
+    let (a, b) = (shared(p), shared(p + step));
+    let (mut range, mut common) = match a.cmp(&b) {
+        std::cmp::Ordering::Greater => (p - step..(p + step - 1).min(len), b.max(shared(p - step))),
+        std::cmp::Ordering::Less => (p..(p + 2 * step - 1).min(len), a.max(shared(p + 2 * step))),
+        std::cmp::Ordering::Equal => (p..(p + step - 1).min(len), a),
+    };
+    // Advance both binary searches together so their loads can overlap.
+    let edges = |range: std::ops::Range<usize>, width: u32| {
+        let mask = u32::MAX << (32 - 2 * width);
+        let (mut a, mut b, mut n) = (range.start, range.start, range.len());
+        if n == 0 {
+            return range;
         }
-        let same = |i: usize| (context(i) ^ target) >> (32 - 2 * width) == 0;
-        // Only the first range is needed in full if it exceeds the limit.
-        let reach = if range.is_empty() { len } else { limit + 1 };
-        let (start, end) = (range.start, range.end);
-        let before = gallop(
-            start.min(reach),
-            |d| same(start - 1 - d),
-            |d| prefetch(start - 1 - d),
-        );
-        let after = gallop(
-            (len - end).min(reach),
-            |d| same(end + d),
-            |d| prefetch(end + d),
-        );
-        let wider = range.start - before..range.end + after;
-        if wider.len() > limit {
-            return if range.is_empty() { wider } else { range };
+        while n > 1 {
+            let half = n / 2;
+            if context(a + half) < target & mask {
+                a += half;
+            }
+            if context(b + half) <= target | !mask {
+                b += half;
+            }
+            n -= half;
         }
-        range = wider;
+        a + usize::from(context(a) < target & mask)..b + usize::from(context(b) <= target | !mask)
+    };
+    while common < right {
+        range = edges(range, common + 1);
+        if range.is_empty() {
+            break;
+        }
+        if range.len() <= limit {
+            return range;
+        }
+        common += 1;
+    }
+    if common == 0 {
+        0..len
+    } else {
+        edges(0..len, common)
     }
 }
 
@@ -703,6 +696,7 @@ impl SearchIndex {
 
 #[cfg(test)]
 mod tests {
+    mod prefix;
     use super::*;
     use std::collections::BTreeMap;
 
@@ -1142,7 +1136,7 @@ mod tests {
             codes.extend(contexts.iter().step_by(len / 6 + 1).map(|c| c ^ random(4)));
             for code in codes {
                 for right in 0..=8 {
-                    for limit in [1, 2, 4, 32, 256, 1024] {
+                    for limit in [0, 1, 2, 4, 32, 64, 256, 1024] {
                         let flanks = Flanks {
                             code,
                             left_unknown: 0,
