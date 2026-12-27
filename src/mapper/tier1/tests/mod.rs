@@ -801,3 +801,128 @@ fn converted_rival_reoptimizes_clipping_before_testing_the_margin() {
         assert_eq!(source.acceptance.is_none(), veto);
     }
 }
+
+#[test]
+fn winner_spacing_uses_reported_inner_ends() {
+    let bases = random(450);
+    let fixture = Fixture::new(&bases);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    for (mode, clip) in [(AnalysisMode::Dna, 4), (AnalysisMode::MethDirectional, 7)] {
+        let mut context = fixture.context(mode);
+        // The inferred fragments extend past both reads, so this trim has no effect.
+        context.interpreter = context
+            .interpreter
+            .with_trim_lengths_3p([10; 2], crate::fragment::End3p::Fragment);
+        for start in [210, 196, 200 - 2 * clip, 198 - 2 * clip] {
+            let mut left = bases[100..200].to_vec();
+            let mut right = rc(&bases[start..start + 100]);
+            for base in left[96..].iter_mut().chain(&mut right[96..]) {
+                *base = oriented_base(*base, true);
+            }
+            let input = fixture.input(&[(&left, &right), (&right, &left)]);
+            let batch = InputReader::new(vec![input], 4096)
+                .unwrap()
+                .next_batch()
+                .unwrap()
+                .unwrap();
+            for (raw, orientation) in batch
+                .fragments()
+                .zip([GenomicOrientation::Forward, GenomicOrientation::Reverse])
+            {
+                let interpretation = context.interpreter.interpret(raw);
+                let evidence = FragmentEvidenceView::new(raw, &interpretation);
+                assert_eq!(evidence.physical_overlap(), None);
+                let mut config = config(context);
+                let gap = (start + clip).saturating_sub(200 - clip) as u64;
+                config.search_policy.max_mate_gap = gap;
+                let mut scratch = Scratch::default();
+                let hit = scratch
+                    .probe(evidence, context, config, &memory, 0)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.best.orientation, orientation);
+                assert!(hit.union.is_none());
+                let [a, b] = hit.best.arms;
+                assert_eq!((a.start, b.start), (100, start as u64));
+                assert_eq!((a.clips, b.clips), ([0, clip], [clip, 0]));
+                if gap > 0 {
+                    config.search_policy.max_mate_gap = gap - 1;
+                    assert!(
+                        scratch
+                            .probe(evidence, context, config, &memory, 0)
+                            .unwrap()
+                            .is_none(),
+                        "{mode:?} {orientation:?} start={start} gap={gap}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn winner_fragment_trim_cannot_select_either_copy() {
+    let mut bases = random(900);
+    bases.copy_within(100..200, 600);
+    for base in &mut bases[690..692] {
+        *base = oriented_base(*base, true);
+    }
+    let fixture = Fixture::new(&bases);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    for (first, second) in [(100, 600), (600, 100)] {
+        let r1 = &bases[first..first + 100];
+        let r2 = rc(&bases[second..second + 100]);
+        let input = fixture.input(&[(r1, &r2), (&r2, r1)]);
+        let batch = InputReader::new(vec![input], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        // Swap the mates and their trim settings to exercise the reverse route.
+        for (raw, orientation) in batch
+            .fragments()
+            .zip([GenomicOrientation::Forward, GenomicOrientation::Reverse])
+        {
+            let oriented = |a, b| {
+                if orientation == GenomicOrientation::Forward {
+                    [a, b]
+                } else {
+                    [b, a]
+                }
+            };
+            for trim in [0, 10] {
+                let mut context = fixture.context(AnalysisMode::Dna);
+                context.interpreter = context
+                    .interpreter
+                    .with_primer_lengths(oriented(0, 10))
+                    .with_trim_lengths_3p(oriented(trim, 0), crate::fragment::End3p::Fragment);
+                let interpretation = context.interpreter.interpret(raw);
+                let evidence = FragmentEvidenceView::new(raw, &interpretation);
+                assert_eq!(evidence.physical_overlap(), None);
+                let mut config = config(context);
+                config.search_policy.max_mate_gap = 0;
+                let hit = Scratch::default()
+                    .probe(evidence, context, config, &memory, 0)
+                    .unwrap();
+                if trim == 0 {
+                    let hit = hit.unwrap();
+                    assert!(hit.margin > 0);
+                    assert_eq!(hit.best.orientation, orientation);
+                    assert_eq!(hit.best.arms.map(|a| a.start), [first as u64; 2]);
+                    assert_eq!(
+                        hit.capture(evidence).as_record().physical.fragment_length,
+                        Some(100)
+                    );
+                } else {
+                    let mask = evidence.trim_mask(Some(100));
+                    assert_eq!(
+                        ReadRole::ALL.map(|role| mask.range(role)),
+                        oriented(0, 10).map(|start| u64::from(start)..u64::from(start) + 90)
+                    );
+                    assert_eq!(&r1[..90], rc(&r2[10..]));
+                    assert!(hit.is_none(), "excluded bases selected copy at {first}");
+                }
+            }
+        }
+    }
+}
