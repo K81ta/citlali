@@ -525,35 +525,26 @@ impl MolecularEvidence {
         }
     }
 
-    fn pat_calls(&self, contig: u64) -> Vec<(u64, u8)> {
-        let mut canonical = BTreeMap::<u64, u8>::new();
-        for batch in self
-            .tiles
-            .iter()
-            .filter(|batch| batch.tile.contig == contig)
-        {
+    fn pat_calls(&self) -> Vec<(u64, u8)> {
+        // A PAT source has one conversion for both mates. Canonicalization
+        // shifts every reverse call by one, preserving the reducer's strict order.
+        let mut calls = Vec::new();
+        for batch in &self.tiles {
             for &(site, call) in &batch.calls {
                 if site.context != CytosineContext::Cg {
                     continue;
                 }
-                let mask = match call {
-                    MolecularState::Methylated => 1,
-                    MolecularState::Unmethylated => 2,
+                let base = match call {
+                    MolecularState::Methylated => b'C',
+                    MolecularState::Unmethylated => b'T',
                     MolecularState::NoCall => continue,
                 };
                 let pos =
                     canonical_cpg(batch.tile.start + u64::from(site.offset), site.orientation);
-                *canonical.entry(pos).or_default() |= mask;
+                calls.push((pos, base));
             }
         }
-        canonical
-            .into_iter()
-            .filter_map(|(pos, mask)| match mask {
-                1 => Some((pos, b'C')),
-                2 => Some((pos, b'T')),
-                _ => None, // The two strands disagree.
-            })
-            .collect()
+        calls
     }
 }
 
@@ -954,7 +945,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         if let Some(pat) = &mut self.pat
             && let Some(contig) = evidence.pat_contig
         {
-            pat.push_molecule(contig, &evidence.pat_calls(contig))?;
+            pat.push_molecule(contig, &evidence.pat_calls())?;
         }
         // Calls are already reduced once per CpG after mate overlap and
         // representative selection. The site reducer only adds their finalized states.
@@ -1419,13 +1410,17 @@ mod tests {
 
     #[test]
     fn cpg_array_and_sorter_give_the_same_outputs() {
+        use std::io::Read;
         const SMALL: usize = 512 * 1024;
         let temp = tempfile::tempdir().unwrap();
         let fasta = temp.path().join("ref.fa");
         // CpGs across blocks, tiles and words, at both ends of the contigs, and a
         // contig without any. The array takes more than a third of the small budget.
         let filler = b"CGACGTTNCGCGAT".repeat(4_000);
-        let contigs: [&[u8]; 5] = [b"CGAC", &filler, b"GATTC", b"G", b"ACG"];
+        let mut first = b"CGCGCGCAAG".to_vec();
+        first.resize(1023, b'A');
+        first.extend(b"CGCG");
+        let contigs: [&[u8]; 5] = [&first, &filler, b"GATTC", b"G", b"ACG"];
         let mut text = Vec::new();
         for (i, contig) in contigs.iter().enumerate() {
             text.extend(format!(">c{i}\n").bytes().chain(contig.iter().copied()));
@@ -1436,17 +1431,29 @@ mod tests {
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
         let cpgs = reference.cpg_count().unwrap();
-        assert_eq!(cpgs, 4 * 4_000 + 2);
+        assert_eq!(cpgs, 4 * 4_000 + 6);
         assert!(cpgs as usize * 16 > SMALL / 3);
 
-        // Cytosines in reference order, as (contig, position, conversion).
+        // Cytosines in reference order.
         let mut cytosines = Vec::new();
         for contig in reference.contigs() {
             for position in 0..contig.base_length {
                 for chemistry in [Conversion::C2T, Conversion::G2A] {
                     let context = reference_context(&reference, contig, position, chemistry);
                     if let Some(context) = context.unwrap() {
-                        cytosines.push((contig.internal_id, position, chemistry, context));
+                        let tile = Tile {
+                            contig: contig.internal_id,
+                            start: position / TILE_SIZE * TILE_SIZE,
+                        };
+                        let site = Site {
+                            offset: (position % TILE_SIZE) as u16,
+                            orientation: match chemistry {
+                                Conversion::C2T => GenomicOrientation::Forward,
+                                Conversion::G2A => GenomicOrientation::Reverse,
+                            },
+                            context,
+                        };
+                        cytosines.push((tile, site));
                     }
                 }
             }
@@ -1457,19 +1464,7 @@ mod tests {
             (first..(first + 12 + molecule % 5).min(cytosines.len()))
                 .chain((molecule % 50 == 0).then_some(cytosines.len() - 1))
                 .map(|i| {
-                    let (contig, position, chemistry, context) = cytosines[i];
-                    let tile = Tile {
-                        contig,
-                        start: position / TILE_SIZE * TILE_SIZE,
-                    };
-                    let site = Site {
-                        offset: (position % TILE_SIZE) as u16,
-                        orientation: match chemistry {
-                            Conversion::C2T => GenomicOrientation::Forward,
-                            Conversion::G2A => GenomicOrientation::Reverse,
-                        },
-                        context,
-                    };
+                    let (tile, site) = cytosines[i];
                     // Some cytosines have NoCalls only.
                     let weight = match (i % 11, (i + molecule) % 4) {
                         (0, _) | (_, 0) => 0,
@@ -1509,11 +1504,38 @@ mod tests {
                 &spill,
             )
             .unwrap();
+            // Mixed observations can span contigs and conversions, so keep them out of PAT.
             for molecule in 0..4_000 {
                 let mut evidence = MolecularEvidence::new(weights(molecule), cx);
                 evidence.length_bin = Some(LengthBin::of(Some(100 + molecule as u64 % 300)));
-                evidence.pat_contig = evidence.tiles.first().map(|tile| tile.tile.contig);
                 consumer.push_group(evidence, molecule as u64).unwrap();
+            }
+            // Leave the third CpG unobserved. The second is a NoCall.
+            // The reverse calls at 1 and 1024 map to 0 and 1023.
+            for (ordinal, orientation, sign) in [
+                (4000, GenomicOrientation::Forward, 1),
+                (4001, GenomicOrientation::Reverse, -1),
+            ] {
+                // Each strand of c0 has three CpGs, a CHH and two more CpGs.
+                let weights = cytosines
+                    .iter()
+                    .take_while(|(tile, _)| tile.contig == 0)
+                    .filter(|(_, site)| site.orientation == orientation)
+                    .zip([Some(1), Some(0), None, Some(1), Some(-1), Some(1)])
+                    .filter_map(|(&(tile, site), state)| {
+                        Some((tile, site, state? * sign * CALL_THRESHOLD_Q32))
+                    })
+                    .collect();
+                let mut evidence = MolecularEvidence::new(weights, cx);
+                if orientation == GenomicOrientation::Reverse {
+                    assert_eq!(
+                        evidence.pat_calls(),
+                        [(0, b'T'), (1023, b'C'), (1025, b'T')]
+                    );
+                }
+                evidence.length_bin = Some(LengthBin::of(Some(1027)));
+                evidence.pat_contig = Some(0);
+                consumer.push_group(evidence, ordinal).unwrap();
             }
             assert_eq!(matches!(consumer.cpgs, CpgStore::Array(_)), array, "{name}");
             // The report writer has no room next to the small sorter.
@@ -1557,6 +1579,13 @@ mod tests {
 
         // Keeping all contexts takes the sorter and adds only their sites.
         let mut all = run("all", ample, true, false);
+        let mut patterns = String::new();
+        flate2::read::MultiGzDecoder::new(
+            array.0[std::ffi::OsStr::new("methylation.pat.gz")].as_slice(),
+        )
+        .read_to_string(&mut patterns)
+        .unwrap();
+        assert_eq!(patterns, "c0\t1\tC..TC\t1\nc0\t1\tT..CT\t1\n");
         assert_eq!(array.0.len(), 6);
         assert_eq!(array.0, all.0);
         let rows = all.2.as_array_mut().unwrap();
