@@ -1360,6 +1360,64 @@ mod tests {
     }
 
     #[test]
+    fn contig_end_omissions_do_not_change_strand_coverage() {
+        use std::io::Read;
+        use GenomicOrientation::{Forward, Reverse};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (fasta, root) = (temp.path().join("ref.fa"), temp.path().join("ref"));
+        std::fs::write(&fasta, ">first\nCGA\n>last\nACG\n").unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let memory = MemoryBudget::new(64 * 1024 * 1024).unwrap();
+        let spill = SpillDiskTracker::new();
+        let sort = ExternalSortConfig {
+            temp_root: temp.path().join("sort"),
+            run_budget_divisor: 8,
+            merge_fan_in: 8,
+        };
+        let mut config = BismarkCoverageConfig::cpg(None);
+        let cpg = temp.path().join("cpg.gz");
+        let cx = temp.path().join("cx.gz");
+        config.cpg_report_path = Some(cpg.clone());
+        config.cx_report_path = Some(cx.clone());
+        let mut consumer = MolecularMethylationConsumer::new(
+            &reference,
+            config,
+            Default::default(),
+            End3p::Read,
+            &sort,
+            &memory,
+            &spill,
+        )
+        .unwrap();
+        for (contig, offset, orientation) in [(0, 1, Reverse), (1, 1, Forward)] {
+            let tile = Tile { contig, start: 0 };
+            let site = Site {
+                offset,
+                orientation,
+                context: CytosineContext::Cg,
+            };
+            let evidence = MolecularEvidence::new(vec![(tile, site, CALL_THRESHOLD_Q32)], true);
+            consumer.push_group(evidence, contig).unwrap();
+        }
+        let coverage = consumer.finish().unwrap().details.cpg_coverage;
+        assert_eq!(coverage.reference_cpgs, 2);
+        for strand in [coverage.forward, coverage.reverse] {
+            assert_eq!(strand.covered_cpgs, 1);
+            assert_eq!(strand.fraction, Some(0.5));
+        }
+        // Only the uncovered forward cytosine on the first contig survives.
+        for (path, expected) in [(cpg, "first\t1\t+\t0\t0\tCG\tCGA\n"), (cx, "")] {
+            let mut text = String::new();
+            flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
     fn cpg_array_and_sorter_give_the_same_outputs() {
         const SMALL: usize = 512 * 1024;
         let temp = tempfile::tempdir().unwrap();

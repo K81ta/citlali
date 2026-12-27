@@ -141,7 +141,7 @@ The settings are null when coverage processing is skipped. When coverage runs an
 
 A sequenced fragment counts once on the contig of its representative placement, before duplicate grouping. If the representative spans contigs, it counts only in `multi_contig_fragments`. Multiple segments on the same contig still count as one fragment. As with the mapping summary, an equal-best alignment uses its deterministic representative for this count. The contig fragment counts plus `multi_contig_fragments` equal `mapping_summary.mapped`.
 
-`context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. The cytosine reports [omit cytosines whose trinucleotide would cross a contig end](methylation.md#cpg-report), so their sums can be lower when such a cytosine is covered. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
+`context_calls` has the same fields as [genome-wide context counts](#methylation_details). Molecular calls count on the contig of each cytosine, using the same reduction as the coverage and cytosine reports; a cross-contig fragment can contribute calls to more than one contig. Methylated and unmethylated totals match the corresponding contig in `methylation.cov.gz` for CG and `methylation.CX_report.txt.gz` for CG, CHG and CHH, when selected. The cytosine reports [omit some cytosines at contig ends](methylation.md#cpg-report), so their sums can be lower when such a cytosine is covered. Unresolved contexts are counted in JSON but not written to those files. `context_calls` is null when no quantification ran (for example, DNA or methylation BAM-only output), and reports zero when quantification ran with no calls on that contig.
 
 The HTML table shows at most 40 contigs, in descending mapped fragment count, breaking ties in reference order. The complete table is in JSON.
 
@@ -155,7 +155,7 @@ The HTML table shows at most 40 contigs, in descending mapped fragment count, br
 
 | Field | Meaning |
 | --- | --- |
-| `reference_cpgs` | CpGs in the prepared reference, over all contigs. A CpG counts once, and both of its bases must be on the same contig. |
+| `reference_cpgs` | CpGs in the prepared reference, over all contigs. Each CpG within a contig counts once for both strand denominators, including CpGs at either end even if the cytosine reports omit rows. |
 | `forward.covered_cpgs`, `reverse.covered_cpgs` | CpGs with at least one methylated or unmethylated molecule call at the C of the forward strand, or at the C of the reverse strand |
 | `forward.fraction`, `reverse.fraction` | `covered_cpgs` divided by `reference_cpgs` (0 to 1), or null for a reference without CpGs |
 
@@ -163,7 +163,7 @@ The two `covered_cpgs` add up to `callable_sites` of `cg`. The denominator inclu
 
 When `pat` is selected, `execution_summary.pat` records the pattern and index paths and SHA-256 digests, the number of contributing molecules, the number of distinct pattern rows, and `overlong` (molecules omitted because the CpG span exceeds the PAT limit). Otherwise the field is absent.
 
-When `cx-report` is selected, `execution_summary.cx_report` gives the path of the CX report, its SHA-256 digest, and the number of covered cytosines. This optional field is absent otherwise.
+When `cx-report` is selected, `execution_summary.cx_report` gives the path of the CX report, its SHA-256 digest, and the number of covered cytosines written. This optional field is absent otherwise.
 
 When `merged-coverage` is selected, `execution_summary.merged_coverage` gives the same fields for the strand-merged coverage. Its `sites` counts covered CpGs.
 

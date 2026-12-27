@@ -223,12 +223,12 @@ fn each_case(
         let raw = batch.fragment(0).unwrap();
         let adapter = (reads[0].windows(ADAPTER.len()).any(|w| w == ADAPTER)).then_some(ADAPTER);
         let adapters = [adapter.map_or(MateAdapter::None, MateAdapter::Sequence); 2];
-        let interpretation = FragmentInterpreter::new(adapters).interpret(raw).unwrap();
+        let interpretation = FragmentInterpreter::new(adapters).interpret(raw);
         // An adapter proves where the insert ends, so the mapper never searches
         // such mates apart. The memory test does.
         let open = (interpretation.without_direct_overlap()).unwrap_or_else(|| {
             let unknown = FragmentInterpreter::new([MateAdapter::None; 2]);
-            unknown.interpret(raw).unwrap()
+            unknown.interpret(raw)
         });
         let bases = reference.contigs().iter().map(|c| c.base_length).sum();
         let policy = ProductionMappingPolicy::for_reference(mode, bases);

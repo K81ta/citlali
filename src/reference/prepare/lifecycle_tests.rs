@@ -147,39 +147,57 @@ fn symlink_and_broken_symlink_targets_are_preserved() {
 fn concatenated_gzip_and_plain_fasta_produce_identical_artifacts() {
     let temp = tempdir().unwrap();
     let plain = temp.path().join("reference.fa");
-    let gzip = temp.path().join("reference.fa.gz");
     let plain_out = temp.path().join("plain.ref");
-    let gzip_out = temp.path().join("gzip.ref");
-    let first = b">chr1\nACGTACGTNN\n";
-    let second = b">chr2\nTTTCCCGGGAAA\n";
-    let mut bytes = first.to_vec();
-    bytes.extend_from_slice(second);
+    let first = b">chr1\r\nACGTacgtNNry\r";
+    let second = b"\n>chr2\nTTTCCCGGGAAATGCACGTACGTACTGATGCA";
+    let bytes = [first.as_slice(), second].concat();
     fs::write(&plain, &bytes).unwrap();
+    let reference = prepare_reference(&plain, &plain_out).unwrap();
 
-    let mut compressed = gzip_member(first);
-    compressed.extend_from_slice(&gzip_member(second));
-    fs::write(&gzip, compressed).unwrap();
-
-    prepare_reference(&plain, &plain_out).unwrap();
-    prepare_reference(&gzip, &gzip_out).unwrap();
-
-    assert_eq!(
-        load_manifest(&plain_out).unwrap(),
-        load_manifest(&gzip_out).unwrap()
-    );
-    for path in [
-        "reference/cpg-rank.bin",
-        "reference/cpg-dictionary.tsv",
-        "reference/bases.bin",
-        "search/dna/index.bin",
-        "search/c2t/index.bin",
-        "search/g2a/index.bin",
-        "manifest.json",
+    for (name, compressed) in [
+        ("single", gzip_member(&bytes)),
+        (
+            "concatenated",
+            [gzip_member(first), gzip_member(second)].concat(),
+        ),
     ] {
+        let gzip = temp.path().join(format!("{name}.fa.gz"));
+        let gzip_out = temp.path().join(format!("{name}.ref"));
+        fs::write(&gzip, compressed).unwrap();
+        let observed = prepare_reference(&gzip, &gzip_out).unwrap();
+        assert_eq!(reference.reference_id, observed.reference_id);
         assert_eq!(
-            fs::read(plain_out.join(path)).unwrap(),
-            fs::read(gzip_out.join(path)).unwrap(),
-            "{path}"
+            load_manifest(&plain_out).unwrap(),
+            load_manifest(&gzip_out).unwrap()
         );
+        for path in [
+            "reference/cpg-rank.bin",
+            "reference/cpg-dictionary.tsv",
+            "reference/bases.bin",
+            "search/dna/index.bin",
+            "search/c2t/index.bin",
+            "search/g2a/index.bin",
+            "manifest.json",
+        ] {
+            assert_eq!(
+                fs::read(plain_out.join(path)).unwrap(),
+                fs::read(gzip_out.join(path)).unwrap(),
+                "{name}: {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gzip_member_boundary_does_not_start_a_header() {
+    let temp = tempdir().unwrap();
+    let input = temp.path().join("bad.fa.gz");
+    let output = temp.path().join("bad.ref");
+    for first in [b">a\nACGT".as_slice(), b">a\nACGT\r"] {
+        let bytes = [gzip_member(first), gzip_member(b">b\nTGCA\n")].concat();
+        fs::write(&input, bytes).unwrap();
+        let expected = entries(temp.path());
+        assert!(prepare_reference(&input, &output).is_err());
+        assert_eq!(entries(temp.path()), expected);
     }
 }

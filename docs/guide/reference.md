@@ -17,6 +17,7 @@ If mapping reports an incompatible search index, run `citlali prepare` with the 
 ## FASTA requirements
 
 - Plain or gzip-compressed FASTA is accepted. CITLALI detects compression from file content.
+- Start each header with `>` at the beginning of a line. Use LF or CRLF line endings. The final sequence can end without a newline.
 - Contig identifiers must be non-empty, unique, and valid SAM reference names.
 - Uppercase and lowercase IUPAC bases are equivalent. Soft masking does not change the reference ID, indexes, or results.
 - Unsupported sequence bytes stop preparation.

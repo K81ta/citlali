@@ -53,7 +53,7 @@ The binary components do not contain checksums or reference IDs. Checks catch ma
 
 ## Optional CpG rank component
 
-When Meth is selected, preparation writes one little-endian u64 cumulative CpG count at each 512-base boundary, starting at position zero of each contig. A CG spanning a block boundary is included in the next checkpoint; bases from different contigs never form a CpG. The last checkpoint is followed by the total CpG count as a little-endian u64. PAT and the counting of CpG calls for the coverage and CpG outputs open this file. If the file is absent, they compute the checkpoints from the canonical bases. If it is present, they require the expected byte length, nondecreasing checkpoints starting at zero, and a plausible total.
+When Meth is selected, preparation writes one little-endian u64 cumulative CpG count at each 512-base boundary, starting at position zero of each contig. A CG spanning a block boundary is included in the next checkpoint; bases from different contigs never form a CpG. The last checkpoint is followed by the total CpG count as a little-endian u64. PAT and the counting of CpG calls for the coverage and CpG outputs open this file. If the file is absent, they compute the checkpoints from the canonical bases. Reading only the total checks the file length and verifies that the total does not exceed half the number of reference bases. Loading the checkpoints also verifies that they start at zero, never decrease and never exceed the total.
 
 ## Search component layout
 

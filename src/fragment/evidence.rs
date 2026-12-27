@@ -180,9 +180,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.ordinal(), raw.ordinal());
         assert_eq!(evidence.extent(), FragmentExtent::Open);

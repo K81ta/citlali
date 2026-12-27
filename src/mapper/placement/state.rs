@@ -585,9 +585,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let windows = CandidateWindows::empty(evidence, AnalysisMode::Meth);
         check(&mut Mapper::new(windows, evidence, reference, policy, 0, budget, 0).unwrap())

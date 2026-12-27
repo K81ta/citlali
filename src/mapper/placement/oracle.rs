@@ -612,9 +612,7 @@ fn dense_diagonal_search_matches_exhaustive_paths_and_cuts() {
         let mut reader = InputReader::new(vec![source], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let mode = match comparison {
             Dna => AnalysisMode::Dna,
@@ -755,9 +753,7 @@ fn separated_overlapping_spans_require_a_source_change() {
     let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-        .interpret(raw)
-        .unwrap();
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let policy = WholeFragmentScorePolicy {
         substitution_cost: 4 << 32,
@@ -828,9 +824,7 @@ fn compatible_mates_extend_the_same_source() {
     let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-        .interpret(raw)
-        .unwrap();
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let policy = WholeFragmentScorePolicy {
         substitution_cost: 4 << 32,
@@ -914,9 +908,7 @@ fn equal_prefixes_with_different_exit_diagonals_survive_the_same_mate_join() {
     let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
     let batch = reader.next_batch().unwrap().unwrap();
     let raw = batch.fragment(0).unwrap();
-    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-        .interpret(raw)
-        .unwrap();
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let policy = ProductionMappingPolicy::for_reference(AnalysisMode::Dna, 182);
     let memory = MemoryBudget::new(64 << 20).unwrap();

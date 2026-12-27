@@ -274,6 +274,43 @@ fn prepared_reference_is_shared_by_dna_and_meth() {
 }
 
 #[test]
+fn invalid_adapters_fail_before_opening_the_reference_or_publishing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let reference = dir.path().join("missing-ref");
+    let read = sample_read(dir.path());
+    let mate = dir.path().join("r2.fq");
+    fs::copy(&read, &mate).unwrap();
+    for command in ["run", "calibrate"] {
+        for option in ["--adapter1", "--adapter2"] {
+            for sequence in ["", "ACGTA", "ACGTAN"] {
+                let result = map_input(
+                    &[
+                        command,
+                        "meth",
+                        "-d",
+                        "directional",
+                        "-2",
+                        mate.to_str().unwrap(),
+                        option,
+                        sequence,
+                    ],
+                    &reference,
+                    &read,
+                    &out,
+                );
+                failure(
+                    result,
+                    1,
+                    &format!("{option}: expected an A/C/G/T sequence of at least 6 bases or none"),
+                );
+                assert!(!out.exists(), "published output: {}", out.display());
+            }
+        }
+    }
+}
+
+#[test]
 fn short_flags_and_mate_specific_adapter_options_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let ref_path = sample_reference(dir.path());
@@ -320,10 +357,10 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
     }
 
     for (ordinal, opts, expect_r2) in [
-        ("automatic-r2", &["--adapter1", "ACGTACGT"][..], true),
+        ("automatic-r2", &["--adapter1", "acgtac"][..], true),
         (
             "disabled-r2",
-            &["--adapter1", "ACGTACGT", "--adapter2", "none"][..],
+            &["--adapter1", "acgtac", "--adapter2", "NoNe"][..],
             false,
         ),
     ] {
@@ -344,9 +381,9 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
         let report = read_report(&out, "run");
         let mapping = &report["mapping_summary"];
         let candidates = mapping["adapter_candidates"].as_array().unwrap();
-        assert!(candidates
-            .iter()
-            .any(|row| row["role"] == "r1" && row["name"] == "user"));
+        assert!(candidates.iter().any(|row| row["role"] == "r1"
+            && row["name"] == "user"
+            && row["sequence"] == "ACGTAC"));
         assert_eq!(candidates.iter().any(|row| row["role"] == "r2"), expect_r2);
         assert!(report["execution_summary"].get("mbias").is_none());
         assert!(out.join("mapping.citlali-fragments").is_file());

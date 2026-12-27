@@ -151,10 +151,7 @@ impl MappingWorkers<'_> {
             workspace.ensure(crate::fragment::FragmentInterpreter::workspace_bytes(
                 fragment,
             ))?;
-            self.context
-                .interpreter
-                .interpret(fragment)
-                .map_err(RuntimeError::Mapper)?
+            self.context.interpreter.interpret(fragment)
         };
         let mut evidence = FragmentEvidenceView::new(fragment, &interpretation);
         if let Some(hit) = scratch.fast.probe(
@@ -369,7 +366,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let memory = MemoryBudget::new(1 << 20).unwrap();
         let windows = discover_candidate_windows(
@@ -476,7 +473,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = context.interpreter.interpret(raw).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
         let open = interpretation.without_direct_overlap().unwrap();
         let memory = MemoryBudget::new(64 << 20).unwrap();
         let discover = |evidence: FragmentEvidenceView<'_, '_>, limited: bool| {
@@ -627,7 +624,7 @@ mod tests {
         ] {
             let interpreter = FragmentInterpreter::new([adapter, MateAdapter::None])
                 .with_primer_lengths([trim; 2]);
-            let interpretation = interpreter.interpret(raw).unwrap();
+            let interpretation = interpreter.interpret(raw);
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
             assert_eq!(evidence.physical_overlap(), Some(repeat.len()));
             assert_eq!(interpretation.without_direct_overlap().is_some(), direct);
@@ -712,8 +709,7 @@ mod tests {
         let raw = batch.fragment(0).unwrap();
         let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
             .with_primer_lengths([trim, 0])
-            .interpret(raw)
-            .unwrap();
+            .interpret(raw);
         assert!(interpretation.without_direct_overlap().is_some());
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let memory = MemoryBudget::new(64 << 20).unwrap();

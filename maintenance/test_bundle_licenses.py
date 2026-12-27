@@ -234,7 +234,6 @@ class BundleLicensesTests(unittest.TestCase):
             "noodles-bgzf",
             "noodles-core",
             "noodles-csi",
-            "noodles-fasta",
             "noodles-sam",
         ):
             self.assertIn("Michael Macias", by_name[name]["licenses"][0]["text"])

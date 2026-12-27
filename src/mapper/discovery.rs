@@ -656,8 +656,7 @@ mod tests {
             MateAdapter::Sequence(adapter),
             MateAdapter::Sequence(adapter),
         ])
-        .interpret(raw)
-        .unwrap();
+        .interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(sequence.len()));
         let blocks = physical_search_blocks(evidence, AnalysisMode::Dna);
@@ -710,9 +709,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         assert_eq!(evidence.physical_overlap(), Some(first.len()));
         let blocks = physical_search_blocks(evidence, AnalysisMode::Meth);
@@ -784,9 +781,7 @@ mod tests {
         let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
         let batch = reader.next_batch().unwrap().unwrap();
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2])
-            .interpret(raw)
-            .unwrap();
+        let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let physical = evidence.physical_overlap().unwrap();
         assert_eq!(

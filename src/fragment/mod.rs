@@ -188,16 +188,13 @@ impl<'a> FragmentInterpreter<'a> {
         self
     }
 
-    pub(crate) fn interpret(
-        &self,
-        fragment: FragmentView<'_>,
-    ) -> Result<FragmentInterpretation, String> {
-        Ok(FragmentInterpretation {
+    pub(crate) fn interpret(&self, fragment: FragmentView<'_>) -> FragmentInterpretation {
+        FragmentInterpretation {
             extent: physical::infer(fragment, self.adapters),
             primer_lengths: self.primer_lengths,
             trim_lengths_3p: self.trim_lengths_3p,
             end_3p: self.end_3p,
-        })
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use super::cpg_counts::canonical_cpg;
 use super::{ContigCursor, MethylationSiteKey, SiteAggregationError};
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
+use crate::output::complement_base;
 use crate::reference::{CanonicalReference, ContigRecord};
 use crate::runtime::memory::MemoryBudget;
 
@@ -57,8 +58,8 @@ impl<'a> Trinucleotides<'a> {
                 '-',
                 [
                     b'C',
-                    complement(self.bases[i - 1]),
-                    complement(self.bases[i - 2]),
+                    complement_base(self.bases[i - 1]),
+                    complement_base(self.bases[i - 2]),
                 ],
             )),
             _ => None,
@@ -96,7 +97,7 @@ fn write_row(
     ))
 }
 
-/// Lists every covered cytosine in the CG, CHG and CHH contexts.
+/// Lists covered cytosines in the CG, CHG and CHH contexts.
 pub(super) struct CxReportWriter<'a> {
     output: TableWriter,
     contigs: ContigCursor<'a>,
@@ -162,7 +163,7 @@ impl<'a> CxReportWriter<'a> {
 /// Counts at the C and at the G of one CpG.
 type CpgCounts = [[u64; 2]; 2];
 
-/// Lists both cytosines of every reference CpG in genome order. Called sites
+/// Lists reference CpGs in genome order, subject to contig-end exclusions. Called sites
 /// arrive in the same order, and the gaps between them get zero counts.
 pub(super) struct CpgReportWriter<'a> {
     output: TableWriter,
@@ -302,7 +303,7 @@ impl<'a> CpgReportWriter<'a> {
                     };
                     write(GenomicOrientation::Forward, '+', after)?;
                     if let Some(before) = before {
-                        write(GenomicOrientation::Reverse, '-', complement(before))?;
+                        write(GenomicOrientation::Reverse, '-', complement_base(before))?;
                     }
                 }
             }
@@ -312,21 +313,76 @@ impl<'a> CpgReportWriter<'a> {
     }
 }
 
-fn complement(base: u8) -> u8 {
-    match base {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' => b'A',
-        other => other,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Read;
 
     use super::*;
+
+    fn read_report(path: &Path) -> String {
+        let mut text = String::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    #[test]
+    fn cpg_and_cx_reports_use_strand_specific_iupac_trinucleotides() {
+        let cases = [
+            ("ACGT", "CGT"),
+            ("CCGT", "CGG"),
+            ("GCGT", "CGC"),
+            ("TCGT", "CGA"),
+            ("RCGT", "CGY"),
+            ("YCGT", "CGR"),
+            ("KCGT", "CGM"),
+            ("MCGT", "CGK"),
+            ("BCGT", "CGV"),
+            ("VCGT", "CGB"),
+            ("DCGT", "CGH"),
+            ("HCGT", "CGD"),
+            ("SCGT", "CGS"),
+            ("WCGT", "CGW"),
+            ("NCGT", "CGN"),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let fasta = temp.path().join("ref.fa");
+        let text: String = cases
+            .iter()
+            .map(|(seq, _)| format!(">{seq}\n{seq}\n"))
+            .collect();
+        std::fs::write(&fasta, text).unwrap();
+        let root = temp.path().join("ref");
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let memory = MemoryBudget::new(4 * 1024 * 1024).unwrap();
+        let cpg_path = temp.path().join("cpg.gz");
+        let cx_path = temp.path().join("cx.gz");
+        let mut cpg = CpgReportWriter::create(&cpg_path, &reference, 1, 1, &memory, 0).unwrap();
+        let mut cx = CxReportWriter::create(&cx_path, &reference, 1, 1, &memory, 0).unwrap();
+        let mut expected = String::new();
+        use GenomicOrientation::{Forward, Reverse};
+        for (id, (seq, reverse)) in cases.into_iter().enumerate() {
+            for (reference_coordinate, genomic_orientation, m, u) in
+                [(1, Forward, 1, 2), (2, Reverse, 3, 4)]
+            {
+                let key = MethylationSiteKey {
+                    contig_id: id as u64,
+                    reference_coordinate,
+                    genomic_orientation,
+                    context: CytosineContext::Cg,
+                };
+                cpg.write_site(key, m, u).unwrap();
+                cx.write_site(key, m, u).unwrap();
+            }
+            expected += &format!("{seq}\t2\t+\t1\t2\tCG\tCGT\n{seq}\t3\t-\t3\t4\tCG\t{reverse}\n");
+        }
+        cpg.finish().unwrap();
+        cx.finish().unwrap();
+        assert_eq!(read_report(&cpg_path), expected);
+        assert_eq!(read_report(&cx_path), expected);
+    }
 
     #[test]
     fn cpg_report_covers_window_boundaries_and_contig_ends() {
@@ -369,41 +425,19 @@ mod tests {
             (site(2, 2, Forward), [1, 1]),
             (site(5, 0, Forward), [0, 1]),
         ];
-        // The definition, one base at a time.
-        let mut expected = String::new();
-        for (id, bases) in contigs.iter().enumerate() {
-            let bases = bases.to_ascii_uppercase();
-            for position in 0..bases.len() {
-                let complete = position + 2 <= bases.len();
-                let (strand, sign, third) = match bases[position] {
-                    b'C' if bases[position..].starts_with(b"CG") => match bases.get(position + 2) {
-                        Some(&third) => (Forward, '+', third),
-                        None => continue,
-                    },
-                    b'G' if position >= 2 && bases[position - 1] == b'C' && complete => {
-                        (Reverse, '-', complement(bases[position - 2]))
-                    }
-                    _ => continue,
-                };
-                let key = site(id as u64, position as u64, strand);
-                let counts = called.iter().find(|(called, _)| *called == key);
-                let [methylated, unmethylated] = counts.map_or([0, 0], |&(_, counts)| counts);
-                expected += &format!(
-                    "c{id}\t{}\t{sign}\t{methylated}\t{unmethylated}\tCG\tCG{}\n",
-                    position + 1,
-                    char::from(third),
-                );
-            }
-        }
-        for row in [
-            format!("c0\t{WINDOW}\t+\t3\t1\tCG\tCGN\n"),
-            format!("c0\t{}\t-\t0\t2\tCG\tCGA\n", WINDOW + 1),
-            format!("c0\t{}\t+\t0\t0\tCG\tCGC\n", 3 * WINDOW + 1),
-        ] {
-            assert!(expected.contains(&row), "{row}");
-        }
-        assert!(expected.starts_with("c0\t1\t+\t0\t0\tCG\tCGA\n"));
-        assert!(!["c2\t", "c4\t"].iter().any(|name| expected.contains(name)));
+        let expected = format!(
+            "c0\t1\t+\t0\t0\tCG\tCGA\n\
+             c0\t{WINDOW}\t+\t3\t1\tCG\tCGN\n\
+             c0\t{}\t-\t0\t2\tCG\tCGA\n\
+             c0\t{}\t+\t0\t0\tCG\tCGC\n\
+             c0\t{}\t-\t5\t0\tCG\tCGT\n\
+             c1\t3\t+\t0\t0\tCG\tCGT\n\
+             c1\t4\t-\t0\t0\tCG\tCGT\n\
+             c5\t1\t+\t0\t1\tCG\tCGA\n",
+            WINDOW + 1,
+            3 * WINDOW + 1,
+            3 * WINDOW + 2,
+        );
 
         let path = temp.path().join("report.gz");
         let create = |path: &Path| CpgReportWriter::create(path, &reference, 1, 1, &memory, 0);
@@ -412,11 +446,7 @@ mod tests {
             writer.write_site(key, methylated, unmethylated).unwrap();
         }
         let stats = writer.finish().unwrap();
-        let mut found = String::new();
-        flate2::read::MultiGzDecoder::new(std::fs::File::open(&path).unwrap())
-            .read_to_string(&mut found)
-            .unwrap();
-        assert_eq!(found, expected);
+        assert_eq!(read_report(&path), expected);
         assert_eq!(stats.rows, expected.lines().count() as u64);
 
         let mut writer = create(&temp.path().join("unordered.gz")).unwrap();

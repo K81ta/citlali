@@ -30,8 +30,9 @@ which is bam,coverage for methylation and bam for DNA
 bam              alignments
 coverage         CpG counts, one row per strand
 merged-coverage  CpG counts, both strands in one row
-cpg-report       every CpG in the reference, Bismark layout
+cpg-report       reference CpGs including uncovered sites, Bismark layout
 cx-report        covered CG, CHG and CHH cytosines, Bismark layout
+                 Both reports omit some rows at contig ends.
 pat              CpG patterns of single molecules, for wgbstools
 fragment-length-methylation  molecular CpG counts by physical length (export only)";
 const DIRECTION_HELP: &str = "\
@@ -236,14 +237,14 @@ pub struct MappingArgs {
     #[arg(
         long = "adapter1",
         value_name = "SEQUENCE",
-        help = "R1 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
+        help = "R1 adapter sequence (at least 6 A/C/G/T bases), or none to skip adapter matching (default: known Illumina adapters)"
     )]
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
         requires = "paired_input",
         value_name = "SEQUENCE",
-        help = "R2 adapter sequence, or none to skip adapter matching (default: known Illumina adapters)"
+        help = "R2 adapter sequence (at least 6 A/C/G/T bases), or none to skip adapter matching (default: known Illumina adapters)"
     )]
     pub adapter_r2: Option<String>,
     #[arg(
