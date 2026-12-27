@@ -182,7 +182,7 @@ const ANCHORS_PER_BASE: usize = 2 * PER_WORD;
 const MAX_POSTINGS: usize = 256;
 /// Reads of the reference are announced this many comparisons before.
 const PREFETCH_LEAD: usize = 12;
-const COMPARED_CHAINS: usize = 192;
+const COMPARED_CHAINS: usize = 256;
 
 /// How many chains a search retains.
 #[derive(Clone, Copy)]
