@@ -63,21 +63,21 @@ A high MAPQ does not vouch for every base. Methylation calls have a [stricter ru
 
 The MAPQ is 0 only if the source itself ties. The tag `ZT:i:1` marks every record of a fragment with tied placements, including the records of its sources that do not tie. To select well-placed alignments, filter by MAPQ and not by `ZT`.
 
-The estimate starts from the score margin over the best placement that moves the source, in Phred units. When no competitor score is available, it starts from the number of aligned, seed-supported positions instead. The estimate cannot exceed that support or any applicable cap:
+In the general search, two score differences determine the estimate. CITLALI uses fixed-point scores with 32 fractional bits. For a difference of `d` in these fixed-point units, CITLALI computes `(d × 4343) / (1000 × 2^32)` using integer division toward zero. This converts nats to Phred and truncates only the final result. CITLALI does not empirically calibrate MAPQ against observed error rates.
 
-| Situation | Estimate |
-| --- | --- |
-| Complete search with a known competitor | Margin, at most 60 |
-| Search stopped at a limit, with a known competitor | Margin minus 10, at most 60 |
-| No competitor seen | Supported positions, at most 60 |
-| Another placement may compete but was not resolved | As above, and at most 19 |
-| The fragment ties after a limited search, and the source does not cover the whole template part of a read | As above, and at most 19 |
+- **Source evidence.** CITLALI sums the alignment scores of the pieces belonging to this source and subtracts the [validity floor](placement.md#searching-for-candidates) once. The sum includes aligned bases outside the seeds and excludes penalties for clipping the ends of the fragment. CITLALI converts the difference to Phred and clamps it to the range 0–60. This gives the support cap for that source.
+- **Competition.** When a competitor score is available, CITLALI compares the whole fragment score with the best score of a placement that moves this source. After a [limited search](placement.md#limits-of-the-search), it subtracts 10 Phred from this margin to allow for unseen competitors. The deduction never applies to the source evidence.
 
-The [ungapped fast path](placement.md#searching-for-candidates) sets `search_limited = true` for concordant placements. With two complete windows, the score margin is capped at 10 nats. After the limited-search reduction, the maximum MAPQ is 33, even for a sole hit. A filter requiring MAPQ above 33 therefore excludes all such two-window placements.
+CITLALI takes the smaller of the support cap and the adjusted margin. If no competitor score is available, it uses the support cap alone. A tied source gets MAPQ 0. Every other mapped source gets at least 1, even if the support cap is zero or the adjusted margin is negative. The maximum drops from 60 to 19 in either of the following cases.
 
-The reduction of 10 allows for a competitor that a [limited search](placement.md#limits-of-the-search) did not examine. It applies to a known margin only. It is a general rule and was not fitted to a data set. It also applies at MAPQ 20, the usual [threshold for methylation counting](methylation.md#confidence-of-the-placement). A single substitution at a high-quality base gives a margin of about 21.7. It can therefore reach MAPQ 20 only after a complete search. After a limited search, the margin must be at least 30.
+- A competitor remains unresolved, for example because a short repeated pattern explains the source almost as well as the reference.
+- The fragment ties after a limited search and no single piece of the source covers the entire template part of either read. Other copies of a short piece may have gone unseen.
 
-The last row covers a short piece of a tied fragment. It can look unique only because its other copies were not examined.
+The fragment as a whole has a separate MAPQ. It uses the lowest support cap among its sources and the best competing fragment placement. A tie anywhere in the fragment gives it MAPQ 0, and an unresolved competitor for any source limits it to 19. Each BAM record still uses its own source’s MAPQ, including the limited-search rule above.
+
+For example, a margin of 5 nats over a competitor gives 21 Phred after truncation (5 × 4.343 = 21.715). A limited search reduces this to 11. The same 5 nats above the validity floor still give 21 Phred of source evidence in either search.
+
+The [ungapped fast path](placement.md#searching-for-candidates) (Tier 1) uses the same evidence for the fragment and its single source. The support cap is the number of aligned columns after clipping, up to 60. Mismatches count, and a merged overlap counts once. Tier 1 always supplies a margin and counts as a limited search. With two complete windows, the margin is at most 10 nats, even for a sole hit. This gives at most 43 Phred before the deduction of 10, so a filter requiring MAPQ above 33 excludes all such placements.
 
 The MAPQ is calculated during mapping and [stored in the fragment file](fragment-artifact.md#placement-and-confidence). `export` writes the saved values unchanged and reads only the current format. To apply newer MAPQ rules, map the FASTQs again.
 

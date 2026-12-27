@@ -281,8 +281,7 @@ fn compare(
     });
 }
 
-fn mapq(result: &MappingResult, mut evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
-    evidence.aligned_atoms = evidence.physical_atoms;
+fn mapq(result: &MappingResult, evidence: crate::mapper::mapq::MapqEvidence) -> u8 {
     evidence.mapq(result.search_limited, result.equal_best_distinct_identity)
 }
 
@@ -816,8 +815,7 @@ fn is_tied(evidence: &crate::mapper::mapq::MapqEvidence) -> bool {
 
 fn source_mapq(result: &MappingResult) -> [u8; 2] {
     [0, 1].map(|i| {
-        let mut evidence = result.component_confidence[i].evidence;
-        evidence.aligned_atoms = evidence.physical_atoms;
+        let evidence = result.component_confidence[i].evidence;
         evidence.mapq(false, is_tied(&evidence))
     })
 }
@@ -1126,8 +1124,7 @@ fn behind(best: &Ranked, nats: i64, components: Vec<Component>) -> Ranked {
     }
 }
 
-/// The MAPQ of each source of the first placement if all of its bases were
-/// aligned, and the shared interval of its first piece.
+/// The MAPQ of each source of the first placement and the shared interval of its first piece.
 fn confidence(
     mapper: &Mapper<'_>,
     ranked: &[Ranked],
@@ -1138,9 +1135,7 @@ fn confidence(
     (mapper.component_confidence(ranked, overflow, &relation, &groups, false))
         .into_iter()
         .map(|source| {
-            let mut evidence = source.evidence;
-            evidence.aligned_atoms = evidence.physical_atoms;
-            evidence.seed_supported_atoms = evidence.physical_atoms;
+            let evidence = source.evidence;
             let shared = source.assignment.pieces[0].shared_reference_range.clone();
             (evidence.mapq(false, is_tied(&evidence)), shared)
         })
@@ -1169,6 +1164,51 @@ fn shifted_junction(mapper: &Mapper<'_>, orientation: GenomicOrientation) -> [Ra
     };
     let extended = behind(&best, 2, vec![right(25)]);
     [best, extended]
+}
+
+#[test]
+fn support_is_local_to_the_selected_source_even_without_a_competitor() {
+    with_mapper(vec![Random(31).bases(248)], |mapper| {
+        let [mut split, _] = shifted_junction(mapper, Forward);
+        split.components[0].score = mapper.floor + (3 << 32);
+        let found = confidence(mapper, &[split], Overflow::default());
+        assert_eq!(found, [(13, None), (60, None)]);
+    });
+}
+
+#[test]
+fn single_end_confidence_tracks_the_floor_at_short_and_full_lengths() {
+    let reference = Random(73).bases(400);
+    let mode = AnalysisMode::MethDirectional;
+    let policy = ProductionMappingPolicy::for_reference(mode, 3_100_000_000);
+    let cases = [23, 50].map(|len| {
+        let mut read = reference[100..100 + len].to_vec();
+        for base in &mut read {
+            if *base == b'C' {
+                *base = b'T';
+            }
+        }
+        Case {
+            mode,
+            reads: vec![read],
+        }
+    });
+    each_case(&reference, cases.into(), |i, make| {
+        let mut mapper = make(&MemoryBudget::new(64 << 20).unwrap(), false);
+        mapper.floor = policy.validity_floor.score();
+        mapper.policy = policy.score;
+        let result = mapper.map().unwrap();
+        let source = result.component_confidence[0].evidence;
+        let score = result.best.as_ref().unwrap().segments[0].pieces[0].score;
+        let expected = margin_phred(score, mapper.floor).clamp(1, 60) as u8;
+        assert_eq!(mapq(&result, source), expected);
+        assert_eq!(mapq(&result, result.mapq_evidence.unwrap()), expected);
+        if i == 0 {
+            assert!(expected < 20, "{expected}");
+        } else {
+            assert_eq!(expected, 60);
+        }
+    });
 }
 
 #[test]

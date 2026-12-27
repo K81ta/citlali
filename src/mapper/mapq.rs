@@ -7,7 +7,7 @@ use crate::fragment_record::{
 };
 use crate::input::ReadRole;
 
-/// Highest MAPQ. It is reached when no competitor comes closer than this.
+/// Highest reportable MAPQ.
 const MAX_MAPQ: u8 = 60;
 
 /// Allowance for competitors that a limited search may have left unexamined,
@@ -41,7 +41,7 @@ pub(crate) fn sufficient(margin: i128, limited: bool) -> bool {
 
 /// The evidence that sets the MAPQ of a fragment or of one of its sources.
 /// Only the resulting values are saved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "diagnostics", derive(serde::Serialize))]
 pub(crate) struct MapqEvidence {
     pub best_score: i64,
@@ -49,30 +49,65 @@ pub(crate) struct MapqEvidence {
     pub best_competitor_score: Option<i64>,
     /// Additional placements may compete with the selected identity.
     pub unresolved_competitor: bool,
+    /// Support in Phred, before the non-tie minimum and competitor limits.
+    pub support_cap: u8,
+    #[cfg(any(test, feature = "diagnostics"))]
+    /// For a general-search fragment, the source that sets its support cap.
+    pub source_score: Option<i64>,
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub validity_floor: Option<i64>,
     /// Number of M columns in the deterministic representative.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub aligned_atoms: u64,
+    #[cfg(any(test, feature = "diagnostics"))]
     pub seed_supported_atoms: u64,
     /// Deduplicated retained competing identity witnesses; a lower bound on
     /// alternatives. This count and the next one serve the diagnostic trace.
+    #[cfg(any(test, feature = "diagnostics"))]
     pub observed_competitors: u64,
+    #[cfg(any(test, feature = "diagnostics"))]
     pub physical_atoms: u64,
 }
 
 impl MapqEvidence {
-    pub fn new(best_score: i64, best_competitor_score: Option<i64>) -> Self {
+    pub fn new(best_score: i64, best_competitor_score: Option<i64>, support_cap: u8) -> Self {
         Self {
             best_score,
             best_competitor_score,
-            unresolved_competitor: false,
-            aligned_atoms: 0,
-            seed_supported_atoms: 0,
+            support_cap,
+            #[cfg(any(test, feature = "diagnostics"))]
             observed_competitors: u64::from(best_competitor_score.is_some()),
-            physical_atoms: 0,
+            ..Self::default()
         }
     }
 
-    fn support(self) -> u64 {
-        self.aligned_atoms.min(self.seed_supported_atoms)
+    /// Tier 1 limits support by aligned columns, including on a retry.
+    pub fn tier1(best: i64, competing: i64, atoms: u64, _rivals: usize) -> Self {
+        let cap = atoms.min(u64::from(MAX_MAPQ)) as u8;
+        Self {
+            #[cfg(any(test, feature = "diagnostics"))]
+            aligned_atoms: atoms,
+            #[cfg(any(test, feature = "diagnostics"))]
+            physical_atoms: atoms,
+            #[cfg(any(test, feature = "diagnostics"))]
+            seed_supported_atoms: atoms,
+            #[cfg(any(test, feature = "diagnostics"))]
+            observed_competitors: _rivals as u64,
+            ..Self::new(best, Some(competing), cap)
+        }
+    }
+
+    /// Compare whole placements for competition, but charge the validity
+    /// floor once against the aligned pieces of the selected source alone.
+    pub fn for_source(best_score: i64, source_score: i64, floor: i64) -> Self {
+        let cap = margin_phred(source_score, floor).clamp(0, i128::from(MAX_MAPQ)) as u8;
+        Self {
+            #[cfg(any(test, feature = "diagnostics"))]
+            source_score: Some(source_score),
+            #[cfg(any(test, feature = "diagnostics"))]
+            validity_floor: Some(floor),
+            ..Self::new(best_score, None, cap)
+        }
     }
 
     /// Include the score of a competitor that was seen but not solved.
@@ -86,7 +121,7 @@ impl MapqEvidence {
         if tied {
             return 0;
         }
-        let support = i128::from(self.support()).max(1);
+        let support = i128::from(self.support_cap).max(1);
         let margin = self.best_competitor_score.map_or(support, |score| {
             margin_phred(self.best_score, score) - allowance(search_limited)
         });
@@ -202,7 +237,7 @@ impl FragmentConfidence<'_> {
     /// some of the bases.
     pub(crate) fn acceptance(self, source: &ComponentConfidence) -> Option<BaseAcceptance> {
         if source.evidence.unresolved_competitor
-            || source.evidence.support() < u64::from(MIN_CORRESPONDENCE_QUALITY)
+            || source.evidence.support_cap < MIN_CORRESPONDENCE_QUALITY
             || self.other_copies_may_be_unseen(&source.assignment)
         {
             return None;
@@ -230,9 +265,7 @@ mod tests {
     #[test]
     fn mapq_follows_the_score_margin_and_search_limits() {
         const NAT: i64 = 1 << 32;
-        let mut evidence = MapqEvidence::new(100 * NAT, Some(98 * NAT));
-        evidence.aligned_atoms = 60;
-        evidence.seed_supported_atoms = 40;
+        let evidence = MapqEvidence::new(100 * NAT, Some(98 * NAT), 40);
         assert_eq!(evidence.mapq(false, false), 8);
         assert_eq!(evidence.mapq(false, true), 0);
         let repeat = MapqEvidence {
@@ -246,8 +279,7 @@ mod tests {
         let limited = |best_competitor_score, support| {
             let evidence = MapqEvidence {
                 best_competitor_score,
-                aligned_atoms: support,
-                seed_supported_atoms: support,
+                support_cap: support,
                 ..evidence
             };
             evidence.mapq(true, false)
@@ -283,9 +315,7 @@ mod tests {
         const NAT: i64 = 1 << 32;
         // These score gaps give margins of 21 and 35 Phred, respectively.
         for (score_gap, unflagged, flagged) in [(5 * NAT, 11, 11), (81 * NAT / 10, 25, 19)] {
-            let mut evidence = MapqEvidence::new(100 * NAT, Some(100 * NAT - score_gap));
-            evidence.aligned_atoms = 60;
-            evidence.seed_supported_atoms = 60;
+            let mut evidence = MapqEvidence::new(100 * NAT, Some(100 * NAT - score_gap), 60);
             assert_eq!(evidence.mapq(true, false), unflagged);
             evidence.unresolved_competitor = true;
             assert_eq!(evidence.mapq(true, false), flagged);
@@ -294,10 +324,9 @@ mod tests {
 
     #[test]
     fn without_a_competitor_score_only_support_and_an_unresolved_competitor_limit_mapq() {
-        for (support, expected) in [(70, 60), (50, 50), (18, 18)] {
-            let mut evidence = MapqEvidence::new(0, None);
-            evidence.aligned_atoms = support;
-            evidence.seed_supported_atoms = support;
+        let floor = 24 << 32;
+        for (nats, expected) in [(-1, 1), (0, 1), (4, 17), (5, 21), (14, 60)] {
+            let mut evidence = MapqEvidence::for_source(100 << 32, floor + (nats << 32), floor);
             for limited in [false, true] {
                 evidence.unresolved_competitor = false;
                 assert_eq!(evidence.mapq(limited, false), expected);
@@ -310,7 +339,7 @@ mod tests {
     #[test]
     fn the_better_of_a_solved_and_an_unsolved_competitor_counts() {
         for (solved, unsolved, best) in [(None, 5, 5), (Some(3), 5, 5), (Some(7), 5, 7)] {
-            let mut evidence = MapqEvidence::new(100, solved);
+            let mut evidence = MapqEvidence::new(100, solved, 60);
             evidence.bound_competitor(unsolved);
             assert_eq!(evidence.best_competitor_score, Some(best));
         }
@@ -326,8 +355,7 @@ mod tests {
 
     /// A source that holds these bases of R1 at the same coordinates.
     fn source(raw: Range<usize>, shared: Option<Range<u64>>) -> ComponentConfidence {
-        let mut evidence = MapqEvidence::new(1 << 32, None);
-        (evidence.aligned_atoms, evidence.seed_supported_atoms) = (40, 40);
+        let evidence = MapqEvidence::new(1 << 32, None, 40);
         ComponentConfidence {
             assignment: ComponentAssignment {
                 chemistry: ChemistryComparison::C2T,
@@ -347,7 +375,7 @@ mod tests {
         let fragment = |competitor, tied, search_limited| FragmentConfidence {
             tied,
             search_limited,
-            evidence: MapqEvidence::new(1 << 32, competitor),
+            evidence: MapqEvidence::new(1 << 32, competitor, 60),
             reads: [Some(&read), None],
         };
         let unique = source(0..50, None);
@@ -387,8 +415,12 @@ mod tests {
         doubtful.evidence.unresolved_competitor = true;
         assert_eq!(tied.acceptance(&doubtful), None);
         let mut doubtful = part.clone();
-        doubtful.evidence.aligned_atoms = 19;
+        doubtful.evidence = MapqEvidence::for_source(1 << 32, 9 << 31, 0);
         assert_eq!(tied.acceptance(&doubtful), None);
+        doubtful.evidence = MapqEvidence::for_source(1 << 32, 19 << 30, 0);
+        doubtful.evidence.bound_competitor(1 << 32);
+        assert_eq!(tied.source_mapq(&doubtful), 0);
+        assert_eq!(tied.acceptance(&doubtful), shared);
     }
 
     #[test]
@@ -397,7 +429,7 @@ mod tests {
         let fragment = FragmentConfidence {
             tied: true,
             search_limited: false,
-            evidence: MapqEvidence::new(1 << 32, Some(1 << 32)),
+            evidence: MapqEvidence::new(1 << 32, Some(1 << 32), 60),
             reads: [Some(&read), None],
         };
         let kept = source(0..50, None);

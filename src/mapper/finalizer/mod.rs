@@ -335,7 +335,7 @@ pub(crate) fn finalize_fragment(
         equal_best_distinct_identity,
         search_limited,
         mapq_evidence,
-        mut component_confidence,
+        component_confidence,
         state_dependent,
         mut paths,
         ..
@@ -413,16 +413,22 @@ pub(crate) fn finalize_fragment(
         None
     };
 
-    let mut fragment = mapq_evidence.expect("a placement has evidence");
-    for (segment, component) in detailed.segments.iter().zip(&mut component_confidence) {
-        let aligned = segment
-            .iter()
-            .flat_map(|piece| &piece.columns)
-            .filter(|column| column.atom.is_some() && column.reference_coordinate.is_some())
-            .count() as u64;
-        component.evidence.aligned_atoms = aligned;
-        fragment.aligned_atoms += aligned;
-    }
+    let fragment = mapq_evidence.expect("a placement has evidence");
+    #[cfg(any(test, feature = "diagnostics"))]
+    let (fragment, component_confidence) = {
+        let mut fragment = fragment;
+        let mut component_confidence = component_confidence;
+        for (segment, component) in detailed.segments.iter().zip(&mut component_confidence) {
+            let aligned = segment
+                .iter()
+                .flat_map(|piece| &piece.columns)
+                .filter(|column| column.atom.is_some() && column.reference_coordinate.is_some())
+                .count() as u64;
+            component.evidence.aligned_atoms = aligned;
+            fragment.aligned_atoms += aligned;
+        }
+        (fragment, component_confidence)
+    };
     let confidence = FragmentConfidence {
         tied: equal_best_distinct_identity,
         search_limited,

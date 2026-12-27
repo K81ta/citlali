@@ -341,6 +341,9 @@ fn every_allowed_route_competes_even_at_identical_coordinates() {
         let record = captured.as_record();
         let source = &record.sources[0];
         let scores = captured.evidence().fragment.unwrap();
+        assert_eq!(scores.source_score, None);
+        assert_eq!(scores.validity_floor, None);
+        assert_eq!(scores.support_cap, scores.aligned_atoms.min(60) as u8);
         assert_eq!(
             scores.best_competitor_score == Some(scores.best_score),
             tied
@@ -544,6 +547,9 @@ fn retry_recovers_inner_seeds_and_preserves_the_outer_starts() {
     assert_eq!(hit.best.arms[0].start, 50);
     assert_eq!(hit.best.arms[1].start, 300);
     assert!(scratch.streams.iter().all(|s| s.complete == 6));
+    let captured = hit.capture(evidence);
+    assert_eq!(captured.as_record().mapq, 60);
+    assert_eq!(captured.as_record().sources[0].mapq, 60);
     assert_eq!(
         scratch.streams[1]
             .starts

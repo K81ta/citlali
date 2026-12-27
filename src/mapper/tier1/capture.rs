@@ -149,11 +149,12 @@ impl Hit {
         }
         let atoms = intervals.iter().map(|i| u64::from(i.length)).sum();
         let score = i64::from(self.best.score()) * HALF_NAT;
-        let mut ev = MapqEvidence::new(score, Some(score - i64::from(self.margin) * HALF_NAT));
-        ev.aligned_atoms = atoms;
-        ev.physical_atoms = atoms;
-        ev.seed_supported_atoms = atoms;
-        ev.observed_competitors = self.rivals as u64;
+        let ev = MapqEvidence::tier1(
+            score,
+            score - i64::from(self.margin) * HALF_NAT,
+            atoms,
+            self.rivals,
+        );
         let component = ComponentConfidence {
             assignment: ComponentAssignment { chemistry, pieces },
             evidence: ev,

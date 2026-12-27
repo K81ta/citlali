@@ -267,6 +267,21 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
             evidence["best_score"].is_i64() && fields.iter().all(|&key| evidence[key].is_u64())
         };
         assert!(sources.iter().all(|source| complete(&source["evidence"])));
+        for source in sources {
+            let evidence = &source["evidence"];
+            if evidence["validity_floor"].is_null() {
+                assert!(evidence["source_score"].is_null());
+                assert_eq!(
+                    evidence["support_cap"],
+                    evidence["aligned_atoms"].as_u64().unwrap().min(60)
+                );
+            } else {
+                let score = i128::from(evidence["source_score"].as_i64().unwrap());
+                let floor = i128::from(evidence["validity_floor"].as_i64().unwrap());
+                let cap = ((score - floor) * 4343 / (1000_i128 << 32)).clamp(0, 60);
+                assert_eq!(evidence["support_cap"], cap as u64);
+            }
+        }
         if report["mapped"] == true {
             assert!(complete(&report["mapq_evidence"]));
             assert!(report["mapq_evidence"]["physical_atoms"].as_u64().unwrap() > 0);
