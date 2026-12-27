@@ -63,7 +63,15 @@ fn packed_segments_match_scalar_exhaustive_clipping() {
                 for right in (0..=20).rev() {
                     for left in 0..=20 {
                         let mm = (left..len - right)
-                            .filter(|&p| space.digit(read[p]) != space.digit(reference[offset + p]))
+                            .filter(|&p| {
+                                let (query, target) = (read[p], reference[offset + p]);
+                                query != target
+                                    && !matches!(
+                                        (space, query, target),
+                                        (SearchSpace::C2t, b'T', b'C')
+                                            | (SearchSpace::G2a, b'A', b'G')
+                                    )
+                            })
                             .count();
                         let score = (len - left - right) as i32
                             - 11 * mm as i32

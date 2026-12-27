@@ -8,7 +8,7 @@ use super::policy::ProductionMappingPolicy;
 use super::runtime::{MapperRunContext, RuntimeConfig};
 use crate::fragment::{FragmentEvidenceView, FragmentExtent, ObservedBlock};
 use crate::input::ReadRole;
-use crate::reference::{occupied, packed_word, CanonicalReference};
+use crate::reference::{base_code, occupied, packed_word, CanonicalReference};
 use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 use crate::search::{batch::ContigCursor, SearchError, SearchIndex, SearchSpace};
 
@@ -126,10 +126,10 @@ impl Stream {
             );
             let digit = space.digit(base).unwrap();
             self.digits[i] = digit;
-            let mask = match space {
-                SearchSpace::Dna => 1u64 << digit,
-                SearchSpace::C2t => [1, 10, 4][digit as usize],
-                SearchSpace::G2a => [5, 2, 8][digit as usize],
+            let mask = match (space, base) {
+                (SearchSpace::C2t, b'T') => 0xa,
+                (SearchSpace::G2a, b'A') => 0x5,
+                _ => u64::from(base_code(base).unwrap()),
             };
             self.accepted[i / 16] |= mask << (60 - 4 * (i % 16));
         }
@@ -501,6 +501,12 @@ impl Scratch {
                                 return Ok(None);
                             };
                             arm.start -= x - local;
+                            if comparison != ComparisonPolicy::Dna {
+                                // Bases beside a clip can match by chance.
+                                for clip in arm.clips.iter_mut().filter(|c| **c > 0) {
+                                    *clip += 3;
+                                }
+                            }
                             arms[i] = arm;
                         }
                         ranking.observe(Candidate {

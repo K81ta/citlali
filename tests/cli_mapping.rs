@@ -640,6 +640,7 @@ fn copied_primers_cannot_establish_a_genomic_insert() {
 
 #[test]
 fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
+    use noodles_sam::alignment::record::cigar::op::Kind;
     use std::io::Read;
 
     let root = tempfile::tempdir().unwrap();
@@ -717,8 +718,14 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
                     canonical.contigs()[contig].name.starts_with("true-"),
                     "{case} {mode}"
                 );
+                let leading_clip = record.cigar().iter().next().unwrap().unwrap();
+                let offset = if leading_clip.kind() == Kind::SoftClip {
+                    leading_clip.len()
+                } else {
+                    0
+                };
                 assert_eq!(
-                    usize::from(record.alignment_start().unwrap().unwrap()),
+                    usize::from(record.alignment_start().unwrap().unwrap()) - offset,
                     pos,
                     "{case} {mode}"
                 );
