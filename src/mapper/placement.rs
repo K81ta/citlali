@@ -4,6 +4,7 @@ use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, UNREACHABLE};
 use crate::mapper::error::MapperError;
 use crate::mapper::evidence::EvidenceAtom;
+use crate::mapper::finalizer::{FinalizerScratch, SelectedPaths};
 #[cfg(test)]
 use crate::mapper::model::AnalysisMode;
 use crate::mapper::model::GenomicOrientation;
@@ -68,6 +69,7 @@ pub(crate) struct MappingResult {
     pub component_confidence: Vec<crate::mapper::mapq::ComponentConfidence>,
     /// Sources of the best placement that hold only for methylated CpGs.
     pub state_dependent: Vec<bool>,
+    pub(super) paths: SelectedPaths,
     pub(crate) _memory: Option<MemoryCredit>,
 }
 impl MappingResult {
@@ -79,6 +81,7 @@ impl MappingResult {
             mapq_evidence: None,
             component_confidence: Vec::new(),
             state_dependent: Vec::new(),
+            paths: SelectedPaths::default(),
             _memory: None,
         }
     }
@@ -322,7 +325,7 @@ impl<'a> Mapper<'a> {
     #[cfg(test)]
     pub(crate) fn map(&mut self) -> Result<MappingResult, MapperError> {
         let found = self.search()?;
-        self.conclude(found, &std::env::temp_dir())
+        self.conclude(found, &mut FinalizerScratch::default())
     }
 
     /// Allow for the limits of another search of the same reads. The final
@@ -530,7 +533,7 @@ impl<'a> Mapper<'a> {
     pub(crate) fn conclude(
         &mut self,
         found: Witnesses,
-        scratch_dir: &std::path::Path,
+        scratch: &mut FinalizerScratch,
     ) -> Result<MappingResult, MapperError> {
         let Witnesses {
             ranked: candidates,
@@ -651,7 +654,8 @@ impl<'a> Mapper<'a> {
             &relation,
             &groups,
             result.search_limited,
-            scratch_dir,
+            scratch,
+            &mut result.paths,
         )?;
         #[cfg(feature = "diagnostics")]
         self.trace_components(

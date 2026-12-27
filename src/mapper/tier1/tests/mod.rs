@@ -181,7 +181,6 @@ impl Fixture {
             reference: &self.reference,
             index: &self.indexes,
             mode,
-            scratch_dir: self.dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
         }
     }

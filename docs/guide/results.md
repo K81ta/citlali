@@ -158,4 +158,6 @@ During mapping, `-t` is an upper bound. CITLALI can use fewer workers on a tight
 
 Once CITLALI has identified the candidate reference windows and possible mate overlaps, it releases the temporary storage used to find them. It reserves space for the largest search step, including any repeated score comparisons, and grows the reservation as needed for split placements. A window set aside by score can still affect mapping confidence, so the budget includes competitor scores for the original reads, including adapter tails.
 
+CITLALI keeps the traceback data needed to reconstruct gapped alignments in RAM. Mapping can fail if these data do not fit within the memory budget. Moving the temporary directory with `--tmp` can help with disk space for sorting, but it does not increase the memory available for traceback.
+
 A larger budget can reduce temporary file traffic. The budget and the number of threads do not change placements or molecular counts.

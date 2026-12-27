@@ -167,6 +167,7 @@ fn complete_result(candidate: Placement) -> MappingResult {
     MappingResult {
         mapq_evidence: Some(MapqEvidence::new(candidate.score, None)),
         component_confidence,
+        paths: SelectedPaths::default(),
         state_dependent: vec![false; candidate.segments.len()],
         best: Some(candidate),
         equal_best_distinct_identity: false,
