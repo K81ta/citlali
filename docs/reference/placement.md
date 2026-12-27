@@ -10,14 +10,13 @@ CITLALI compares R1 with the reverse complement of R2 at each possible fragment 
 
 A clear overlap identifies the fragment end even if the adapter is unknown. If a configured adapter matches at that exact boundary in either mate, it provides independent support for the length. If neither mate has a six-base tail beyond the proposed end, and mismatches cost at least 120 points relative to a perfect match at the informative positions, CITLALI leaves an adapter-unsupported length open for placement against the reference. If there is no clear overlap, CITLALI looks for the earliest adapter match in each read. If both mates supply one, they must indicate the same length; the overlapping bases at that length must score at least zero. Both adapter checks require at least six bases and allow up to 10% mismatches. A read made entirely of adapter contributes no template bases; its mate can still map.
 
-An overlap accepted without adapter evidence is still checked after placement. CITLALI searches the mates again as separated reads if the placement of the overlap
+CITLALI checks an overlap accepted without adapter evidence after placement. It searches the mates again as separated reads if any of the following holds.
 
-- is missing, split or gapped;
-- leaves an end of the fragment unaligned, and fewer than 12 of the bases that only the mate at this end has read are aligned;
-- is less than 20 Phred ahead of a competitor; or
-- scores at least one substitution below a perfect match.
+- The overlap placement is missing, split or gapped.
+- At an unaligned end, the mate has bases the other mate did not read and fewer than 12 of those bases are aligned.
+- The placement is less than 20 Phred ahead of a competitor.
 
-Trimmed bases do not count, neither as unaligned nor as aligned. If the other mate has read all bases of the mate at the unaligned end, that end is no reason to search again. Aligned bases include mismatches, which the score reflects.
+Trimmed bases are excluded from the end check. Mismatches with the reference affect placement scores but do not by themselves trigger another search.
 
 The placements from both searches then compete under the same score. If the overlap wins, only the limits reached by its own search affect its confidence.
 

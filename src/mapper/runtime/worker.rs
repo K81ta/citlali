@@ -788,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn own_bases_do_not_outweigh_the_other_reasons_for_a_second_search() {
+    fn only_a_clear_ungapped_placement_can_settle_an_imperfect_match() {
         let (reference, mut fragment) = embedded_fragment();
         unalign(&mut fragment[..5]);
         let settled =
@@ -797,7 +797,7 @@ mod tests {
 
         let mut mismatch = fragment.clone();
         unalign(&mut mismatch[90..91]);
-        assert!(!settled(&reference, &mismatch));
+        assert!(settled(&reference, &mismatch));
 
         let gap = [&fragment[..88], &fragment[91..]].concat();
         assert!(!settled(&reference, &gap));

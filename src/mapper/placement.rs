@@ -272,8 +272,7 @@ impl Incumbent {
 
 /// Aligned bases that only one mate has read, from which they support the
 /// position of this mate apart from the overlap. Unrelated converted bases
-/// match this far without a mismatch in about 1 of 110,000 cases. With a
-/// mismatch, the score questions the overlap.
+/// match this far without a mismatch in about 1 of 110,000 cases.
 const OWN_BASES: usize = 12;
 
 impl<'a> Mapper<'a> {
@@ -320,8 +319,8 @@ impl<'a> Mapper<'a> {
         crate::mapper::mapq::negligible(margin, self.limited)
     }
 
-    /// Whether a complete, ungapped and well separated single source leaves
-    /// no reason to doubt the physical relation that was searched.
+    /// A clear ungapped placement supports the direct overlap even when
+    /// some bases disagree with the reference.
     pub(crate) fn settled(&self, found: &Witnesses) -> bool {
         let Some(best) = found.ranked.first() else {
             return false;
@@ -339,7 +338,6 @@ impl<'a> Mapper<'a> {
             && (c.end - c.first) as u64 == c.span.end - c.span.start
             && margin
                 .is_none_or(|m| m >= i128::from(crate::fragment_record::MIN_CORRESPONDENCE_QUALITY))
-            && self.shortfall(&relation, c) < Cost::from(self.policy.substitution_cost)
     }
 
     /// Whether the end of the fragment that belongs to a mate leaves no reason
@@ -359,28 +357,6 @@ impl<'a> Mapper<'a> {
         unaligned.all(|q| !self.profiles.retained(relation, q))
             || (c.first..c.end).filter(own).count() >= OWN_BASES
             || !(0..relation.length).any(|q| own(&q))
-    }
-
-    /// Score a source lacks to a perfect match of its reads, on its own
-    /// strand and chemistry.
-    fn shortfall(&self, relation: &Relation, c: &Component) -> Cost {
-        let bases = b"ACGTN".map(crate::mapper::alignment_semantics::prepare_reference_base);
-        let upper: Cost = (c.first..c.end)
-            .map(|q| {
-                let likelihoods = self.profiles.genomic_likelihoods(
-                    relation,
-                    q,
-                    c.span.orientation,
-                    c.comparison,
-                );
-                bases
-                    .iter()
-                    .map(|b| b.score(likelihoods, c.comparison, self.policy.substitution_cost))
-                    .max()
-                    .map_or(0, Cost::from)
-            })
-            .sum();
-        upper - Cost::from(c.score)
     }
 
     /// Keep what a questioned overlap needs to compete, and release the
