@@ -24,12 +24,7 @@ pub(super) fn applies(domains: usize, n: usize) -> bool {
 impl Size {
     /// The passes and what they leave behind. A vector that grows can take
     /// three times its length while it moves.
-    pub(super) fn estimate_bytes(
-        &self,
-        mapper: &Mapper<'_>,
-        prep: &PreparedRelation,
-        domains: usize,
-    ) -> usize {
+    pub(super) fn estimate_bytes(&self, prep: &PreparedRelation, domains: usize) -> usize {
         let n = prep.relation.length;
         let (left, right) = (self.left, self.lines - self.left);
         let cut = prep.relation.boundary.unwrap_or(n);
@@ -43,8 +38,7 @@ impl Size {
                     + size_of::<isize>()
                     + 3 * size_of::<usize>())
             + domains * (size_of::<Vec<isize>>() + 3 * size_of::<std::ops::Range<usize>>())
-            + 3 * Unsolved::room(0, domains)
-            + Unsolved::room(mapper.profiles.raw_length(), 0)
+            + 3 * Unsolved::room(domains)
     }
 }
 
@@ -434,27 +428,20 @@ impl Lattice<'_> {
             estimate.release();
         }
     }
-
-    /// The dropped domains as competitors.
-    pub(super) fn unsolved(
-        &self,
-        mapper: &Mapper<'_>,
-        estimate: &Estimate,
-        pruned: &Pruned,
-    ) -> Unsolved {
-        let endings = (pruned.dropped.iter())
-            .filter_map(|lines| estimate.ending[lines.clone()].iter().max().copied())
-            .collect();
-        // Any dropped line could change any source. Its best complete
-        // path bounds that risk without a second pass over raw positions.
-        Unsolved {
-            endings,
-            explaining: vec![estimate.bound(pruned); mapper.profiles.raw_length()],
-        }
-    }
 }
 
 impl Estimate {
+    /// The dropped domains as competitors.
+    pub(super) fn unsolved(&self, pruned: &Pruned, bound: i64) -> Unsolved {
+        let endings = (pruned.dropped.iter())
+            .filter_map(|lines| self.ending[lines.clone()].iter().max().copied())
+            .collect();
+        Unsolved {
+            endings,
+            source_bound: Some(bound),
+        }
+    }
+
     /// Free what only the passes need.
     fn release(&mut self) {
         for half in &mut self.halves {

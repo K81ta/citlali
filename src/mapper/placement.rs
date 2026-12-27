@@ -186,20 +186,18 @@ impl Overflow {
 struct Unsolved {
     /// Score of the best one that ends on each domain.
     endings: Vec<i64>,
-    /// Score of the best one that explains each raw observation by such a
-    /// domain. It can share its other sources with the selected placement. Not
-    /// truncated, so that every source finds its best competitor.
-    explaining: Vec<i64>,
+    /// Any dropped domain could change any source, even if the list of
+    /// endings was truncated.
+    source_bound: Option<i64>,
 }
 
 impl Unsolved {
-    /// Room for so many raw observations and endings.
-    fn room(raw_length: usize, endings: usize) -> usize {
-        (raw_length + endings) * size_of::<i64>()
+    fn room(endings: usize) -> usize {
+        endings * size_of::<i64>()
     }
 
     fn bytes(&self) -> usize {
-        (self.endings.capacity() + self.explaining.capacity()) * size_of::<i64>()
+        vec_bytes(&self.endings)
     }
 
     /// Add those of another relation, whose scores lack `support`.
@@ -207,13 +205,17 @@ impl Unsolved {
         self.endings.reserve_exact(other.endings.len());
         self.endings
             .extend(other.endings.iter().map(|score| score + support));
-        if self.explaining.is_empty() {
-            self.explaining = vec![UNREACHABLE; other.explaining.len()];
+        if let Some(score) = other.source_bound.filter(|&score| score > UNREACHABLE) {
+            self.source_bound = self.source_bound.max(Some(score + support));
         }
-        for (mine, theirs) in self.explaining.iter_mut().zip(other.explaining) {
-            if theirs > UNREACHABLE {
-                *mine = (*mine).max(theirs + support);
-            }
+    }
+
+    fn bound_source(&self, pieces: &[Component], evidence: &mut crate::mapper::mapq::MapqEvidence) {
+        if let Some(score) = self.source_bound
+            && score > UNREACHABLE
+            && pieces.iter().any(|c| c.first < c.end)
+        {
+            evidence.bound_competitor(score);
         }
     }
 }
@@ -391,8 +393,7 @@ impl<'a> Mapper<'a> {
         found.ranked.shrink_to_fit();
         found.unsolved.endings.shrink_to_fit();
         // Retain room for omitted competitors across the second search.
-        let bytes = witness_bytes(&found.ranked)
-            + Unsolved::room(self.profiles.raw_length(), SearchPolicy::witnesses());
+        let bytes = witness_bytes(&found.ranked) + Unsolved::room(SearchPolicy::witnesses());
         found._memory.ensure(bytes)?;
         Ok(Incumbent {
             relation: self.profiles.basic_key(),
@@ -439,21 +440,19 @@ impl<'a> Mapper<'a> {
 
     /// The incoming solution carries its own credit. Keep room for ranking,
     /// the score list in least(), and both sets of omitted competitors while
-    /// their endings are combined. Raw positions include trimmed adapter tails.
+    /// their endings are combined.
     fn witness_bytes(&self, ranked: &Vec<Ranked>, domains: usize) -> usize {
         let limit = SearchPolicy::witnesses();
         witness_bytes(ranked)
             + (ranked.len() + limit) * size_of::<i64>()
             + self.profiles.len()
                 * (size_of::<std::ops::Range<usize>>() + 4 * size_of::<usize>() + 1)
-            + 4 * Unsolved::room(self.profiles.raw_length(), domains.max(limit))
+            + 4 * Unsolved::room(domains.max(limit))
     }
 
     fn has_room_for_unsolved(&self, found: &Witnesses, domains: usize) -> bool {
         let endings = domains.max(SearchPolicy::witnesses());
-        found._memory.accounted_bytes
-            >= witness_bytes(&found.ranked)
-                + 4 * Unsolved::room(self.profiles.raw_length(), endings)
+        found._memory.accounted_bytes >= witness_bytes(&found.ranked) + 4 * Unsolved::room(endings)
     }
 
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
@@ -637,15 +636,7 @@ impl<'a> Mapper<'a> {
             result.search_limited,
         );
         for (group, source) in groups.iter().zip(&mut result.component_confidence) {
-            let competitor = (selected.components[group.clone()].iter())
-                .flat_map(|c| c.first..c.end)
-                .flat_map(|q| self.profiles.raw_indices(&relation, q))
-                .filter_map(|raw| unsolved.explaining.get(raw).copied())
-                .max()
-                .filter(|&score| score > UNREACHABLE);
-            if let Some(score) = competitor {
-                source.evidence.bound_competitor(score);
-            }
+            unsolved.bound_source(&selected.components[group.clone()], &mut source.evidence);
         }
         self.state_dependent(
             &candidates,

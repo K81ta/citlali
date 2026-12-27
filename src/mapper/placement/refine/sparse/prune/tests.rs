@@ -2,7 +2,7 @@ use super::*;
 use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
 use crate::input::{FastqInput, InputReader};
 use crate::mapper::finalizer::FinalizerScratch;
-use crate::mapper::mapq::{margin_phred, negligible};
+use crate::mapper::mapq::{margin_phred, negligible, MapqEvidence};
 use crate::mapper::policy::{ProductionMappingPolicy, TEST_PRIMARY_ANCHORS};
 use std::cell::Cell;
 
@@ -520,7 +520,7 @@ fn pruning_preserves_confidence_at_its_own_memory_limit() {
         ("PE150", 3, 400, 8, pe150, false),
         ("pair", 3, 120, 8, pair, false),
         ("methylation", 3, 120, 8, methylation, false),
-        ("passes exceed full search", 3, 120, 8, tails, false),
+        ("longer adapters", 3, 120, 8, tails, false),
         ("long adapters", 3, 120, 8, adapters, false),
         ("questioned overlap", 3, 120, 8, overlap, true),
         ("questioned, no copies", 3, 400, 0, long_overlap, true),
@@ -537,10 +537,13 @@ fn pruning_preserves_confidence_at_its_own_memory_limit() {
                 let mut found = mapper_of.search().ok()?;
                 let dropped = found.unsolved.endings.len();
                 if questioned {
+                    let overlap_bound = found.unsolved.source_bound;
                     let overlap = mapper_of.question(found).ok()?;
                     mapper_of = mapper(&memory, true);
                     found = mapper_of.search().ok()?;
+                    let expected = overlap_bound.max(found.unsolved.source_bound);
                     mapper_of.compete(&mut found, overlap).ok()?;
+                    assert_eq!(found.unsolved.source_bound, expected);
                     assert!(found._memory.accounted_bytes >= retained_bytes(&found));
                 }
                 let result = mapper_of
@@ -553,8 +556,9 @@ fn pruning_preserves_confidence_at_its_own_memory_limit() {
             if name == "PE150" {
                 assert!(peak < 512 << 10, "PE150 peak was {peak} bytes");
             }
-            if name == "passes exceed full search" {
-                assert!(peak > needed);
+            // Unused tails no longer make the pruning passes dominate the peak.
+            if name == "longer adapters" {
+                assert_eq!(peak, needed);
             }
             let (full, _, _) = map(true, needed).unwrap();
             let (pruned, dropped, _) = map(false, peak).expect(name);
@@ -567,10 +571,69 @@ fn pruning_preserves_confidence_at_its_own_memory_limit() {
 }
 
 #[test]
-fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
-    let (reference, mut case) = distant_copies(3, 120, 8);
-    case.reads = long_adapters(&case.reads[0], 1500);
-    each_case(&reference, vec![case], |_, mapper| {
+fn dropped_domains_bound_each_nonempty_source_after_relation_support() {
+    with_mapper(vec![Random(19).bases(32)], |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+        let piece = |atoms| {
+            component(
+                mapper,
+                &relation,
+                atoms,
+                (0, 0, 8),
+                GenomicOrientation::Forward,
+            )
+        };
+        let empty = piece(0..0);
+        let left = piece(0..8);
+        let right = piece(16..24);
+        let scores = |unsolved: &Unsolved| {
+            [
+                (&[left][..], None),
+                (&[empty, right][..], Some(2)),
+                (&[right][..], Some(90)),
+                (&[empty][..], None),
+                (&[][..], None),
+            ]
+            .map(|(pieces, previous)| {
+                let mut evidence = MapqEvidence::new(100, previous, 60);
+                let observed = evidence.observed_competitors;
+                unsolved.bound_source(pieces, &mut evidence);
+                assert_eq!(evidence.observed_competitors, observed);
+                evidence.best_competitor_score
+            })
+        };
+        let bound = |score| Unsolved {
+            source_bound: Some(score),
+            ..Default::default()
+        };
+        let unchanged = [None, Some(2), Some(90), None, None];
+        let mut none = Unsolved::default();
+        assert_eq!(scores(&none), unchanged);
+        none.absorb(bound(UNREACHABLE), 100);
+        assert_eq!(none.source_bound, None);
+        assert_eq!(scores(&none), unchanged);
+        none.absorb(bound(UNREACHABLE + 1), -1);
+        assert_eq!(scores(&none), unchanged);
+        for order in [[(50, -20), (40, 7)], [(40, 7), (50, -20)]] {
+            let mut merged = Unsolved::default();
+            for (score, support) in order {
+                merged.absorb(bound(score), support);
+            }
+            merged.absorb(Unsolved::default(), 100);
+            assert_eq!(scores(&merged), [Some(47), Some(47), Some(90), None, None]);
+        }
+    });
+}
+
+#[test]
+fn unused_tails_do_not_increase_storage_for_dropped_domains() {
+    let (reference, case) = distant_copies(3, 120, 8);
+    let cases = [1500, 8000].map(|length| Case {
+        mode: case.mode,
+        reads: long_adapters(&case.reads[0], length),
+    });
+    let mut storage = Vec::new();
+    each_case(&reference, cases.into(), |_, mapper| {
         DISABLED.set(false);
         let memory = MemoryBudget::new(256 << 20).unwrap();
         let mut mapper = mapper(&memory, false);
@@ -586,9 +649,11 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
         let lattice = Lattice::new(&prep, windows, &diagonals, mapper.policy);
         let estimate = lattice.estimate(windows.len(), 1000).unwrap();
         let pruned = estimate.prune(&mapper, &diagonals, estimate.best).unwrap();
-        let unsolved = lattice.unsolved(&mapper, &estimate, &pruned);
+        let bound = estimate.bound(&pruned);
+        let unsolved = estimate.unsolved(&pruned, bound);
         assert_eq!(prep.relation.length, 120);
-        assert_eq!(unsolved.explaining.len(), 2 * (120 + ADAPTER.len() + 1500));
+        assert!(bound > UNREACHABLE);
+        assert_eq!(unsolved.source_bound, Some(bound));
         // All that the passes hold at the end, before they release a part.
         let halves = lattice.halves(&[]);
         let passes = forward(&halves, &estimate.joins);
@@ -601,16 +666,30 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
             + estimate.bytes(&pruned)
             + unsolved.bytes();
         let size = Size::new(windows, &diagonals);
-        assert!(size.estimate_bytes(&mapper, &prep, windows.len()) >= used);
+        let reserved = size.estimate_bytes(&prep, windows.len());
+        assert!(reserved >= used);
 
-        // Retained competitors have space for the entire raw fragment.
         let found = mapper.search().unwrap();
-        assert_eq!(
-            found.unsolved.explaining.len(),
-            2 * (120 + ADAPTER.len() + 1500)
-        );
         assert!(found._memory.accounted_bytes >= retained_bytes(&found));
+        let score = found.unsolved.source_bound.unwrap();
+        storage.push((
+            reserved,
+            unsolved.bytes(),
+            found.unsolved.bytes(),
+            found._memory.accounted_bytes,
+        ));
+        let result = mapper
+            .conclude(found, &mut FinalizerScratch::new())
+            .unwrap();
+        assert_eq!(result.component_confidence.len(), 1);
+        assert_eq!(
+            result.component_confidence[0]
+                .evidence
+                .best_competitor_score,
+            Some(score)
+        );
     });
+    assert_eq!(storage[0], storage[1]);
 }
 
 fn retained_bytes(found: &Witnesses) -> usize {
