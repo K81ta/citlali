@@ -6,6 +6,9 @@ use super::runtime::PostingList;
 use super::{Result, SearchIndex, SearchSpace};
 use crate::reference::{base_code, packed_base_at, CanonicalReference, ContigRecord};
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod simd;
+
 /// Marks the end of a query word with an ambiguous base. No key is as large.
 const NO_KEY: u32 = u32::MAX;
 /// Index lookups miss the caches. Announce the directory entry of a key this
@@ -33,7 +36,7 @@ pub(crate) struct WordQuery<'a> {
     min_flank_score: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WordHit {
     /// Reference coordinate of the word itself before extension.
     pub(crate) global: u64,
@@ -379,6 +382,21 @@ impl Lookup<'_> {
         #[cfg(feature = "diagnostics")] tally: &mut crate::diagnostics::WordTally,
     ) -> Result<()> {
         hits.clear();
+        // Sampling and the confirmed rerank must still visit individual postings.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if !CONFIRM
+            && self.examined >= 16
+            && self.examined == self.range.len()
+            && let Some(records) = self.bucket.compact()
+            && simd::rank(
+                &records[self.range.clone()],
+                self.flanks,
+                self.min_flank_score,
+                hits,
+            )
+        {
+            return Ok(());
+        }
         let mut best = self.min_flank_score;
         let mut result = Ok(());
         self.occurrences(|context, global| {

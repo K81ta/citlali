@@ -90,7 +90,11 @@ pub(crate) struct PostingList<'a> {
     len: usize,
 }
 
-impl PostingList<'_> {
+impl<'a> PostingList<'a> {
+    pub(super) fn compact(self) -> Option<&'a [[u8; 8]]> {
+        (self.coordinate_width == 4).then_some(self.bytes.as_chunks::<8>().0)
+    }
+
     pub(crate) fn len(self) -> usize {
         self.len
     }
@@ -123,8 +127,8 @@ impl PostingList<'_> {
     /// Visit consecutive postings.
     #[inline]
     pub(crate) fn scan(self, range: std::ops::Range<usize>, mut visit: impl FnMut(u32, u64)) {
-        if self.coordinate_width == 4 {
-            for record in &self.bytes.as_chunks::<8>().0[range] {
+        if let Some(records) = self.compact() {
+            for record in &records[range] {
                 let (context, position) = posting(record, 4);
                 visit(context, position);
             }
