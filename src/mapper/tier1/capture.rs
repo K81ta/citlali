@@ -159,19 +159,20 @@ impl Hit {
             evidence: ev,
         };
         let confidence = FragmentConfidence {
-            tied: false,
+            tied: self.margin == 0,
             search_limited: true,
             evidence: ev,
             reads: [Some(&record.r1), record.r2.as_ref()],
         };
         record.search_limited = true;
+        record.equal_best_distinct_identity = self.margin == 0;
         record.mapq = confidence.mapq();
         record.sources = vec![AlignedSource {
             contig_id: contig,
             orientation,
             chemistry,
             mapq: confidence.source_mapq(&component),
-            tied: false,
+            tied: self.margin == 0,
             has_shared_coordinates: false,
             state_dependent: false,
             acceptance: confidence.acceptance(&component),

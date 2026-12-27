@@ -138,7 +138,7 @@ fn all_competitors_count_before_arm_and_visibility_thresholds() {
     assert!(ranking.winner(3, 0, &query).is_some());
     assert!(ranking.winner(3, 25 * HALF_NAT, &query).is_none());
     ranking.observe(candidate(-4, 12));
-    assert!(ranking.winner(6, 0, &query).is_none());
+    assert_eq!(ranking.winner(6, 0, &query).unwrap().margin, 29);
     for (score, mm, ok) in [(24, 0, false), (25, 10, true), (25, 11, false)] {
         let mut ranking = Ranking::default();
         ranking.observe(candidate(score, mm));
@@ -285,7 +285,7 @@ fn every_allowed_route_competes_even_at_identical_coordinates() {
             .probe(evidence, context, config(context), &memory, 0)
             .unwrap();
         if mode == AnalysisMode::Meth {
-            assert!(hit.is_none());
+            assert_eq!(hit.unwrap().margin, 0);
         } else {
             let hit = hit.unwrap();
             assert_eq!(hit.best.orientation, GenomicOrientation::Forward);

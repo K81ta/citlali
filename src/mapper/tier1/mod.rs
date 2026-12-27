@@ -387,7 +387,7 @@ impl Ranking {
         let best = self.best?;
         let score = best.score();
         let lead = self.second.map_or(i32::MAX, |second| score - second);
-        if lead < 30 || i64::from(score) * HALF_NAT <= floor {
+        if i64::from(score) * HALF_NAT <= floor {
             return None;
         }
         for arm in best.arms.iter().filter(|a| a.len != 0) {
