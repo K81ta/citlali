@@ -110,12 +110,12 @@ pub(super) fn terminal_shifts(
             // The best ungapped run and the emission bound are the same
             // in either direction. Even a saved clip cannot beat this bound.
             let minimum = peak - policy.clip_cost(1) + displacement_cost;
-            let ceiling = upper - Cost::from(policy.gap_open_cost);
-            if peak <= mapper.floor || ceiling <= Cost::from(minimum) {
+            let ceiling = upper - policy.gap_open_cost as i64;
+            if peak <= mapper.floor || ceiling <= minimum {
                 break;
             }
             let threshold = minimum.max(prefix[length] + displacement_cost);
-            if ceiling <= Cost::from(threshold) {
+            if ceiling <= threshold {
                 continue;
             }
             let mut best = threshold;

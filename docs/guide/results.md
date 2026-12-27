@@ -156,4 +156,6 @@ Set `--mem` to a positive size when you share a machine with other jobs. CITLALI
 
 During mapping, `-t` is an upper bound. CITLALI can use fewer workers on a tight budget to leave room for completed chunks that are waiting for earlier input to be written. A fragment whose estimated search space exceeds its share of memory runs on its own after earlier chunks are delivered. A library of such long reads can therefore use only one mapping worker at a time.
 
+Once CITLALI has identified the candidate reference windows and possible mate overlaps, it releases the temporary storage used to find them. It reserves space for the largest search step, including any repeated score comparisons, and grows the reservation as needed for split placements. A window set aside by score can still affect mapping confidence, so the budget includes competitor scores for the original reads, including adapter tails.
+
 A larger budget can reduce temporary file traffic. The budget and the number of threads do not change placements or molecular counts.

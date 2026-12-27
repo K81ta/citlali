@@ -169,7 +169,7 @@ impl PreparedRelation {
             if mapper.profiles.retained(&relation, q) {
                 first_interior = first_interior.min(q);
                 end_interior = q + 1;
-                interior_upper += Cost::from(genomic);
+                interior_upper += genomic;
             }
         }
         let bases = b"ACGTN".map(prepare_reference_base);

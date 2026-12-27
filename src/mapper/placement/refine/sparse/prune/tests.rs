@@ -445,7 +445,9 @@ fn dropped_domains_do_not_displace_a_solved_competitor() {
         assert!(solved > 1);
         let best = found.ranked[0].score;
         found.unsolved.endings = vec![best - 1; 2 * SearchPolicy::witnesses()];
-        found.merge(&mapper(&memory, false), Solution::default(), 0);
+        found
+            .merge(&mapper(&memory, false), Solution::default(), 0)
+            .unwrap();
         assert_eq!(found.ranked.len(), solved);
         // They still count when another relation could be searched.
         assert_eq!(found.least(), Some(best - 1));
@@ -478,7 +480,15 @@ fn long_adapters(insert: &[u8], length: usize) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
+fn pruning_includes_the_domain_and_length_boundaries() {
+    DISABLED.set(false);
+    assert!(!applies(MIN_DOMAINS - 1, MAX_LENGTH));
+    assert!(applies(MIN_DOMAINS, MAX_LENGTH));
+    assert!(!applies(MIN_DOMAINS, MAX_LENGTH + 1));
+}
+
+#[test]
+fn pruning_preserves_confidence_at_its_own_memory_limit() {
     let read = |case: &Case| case.reads[0].clone();
     let ends = |case: &Case, n: usize| {
         let read = read(case);
@@ -490,9 +500,11 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
     type Change<'a> = &'a dyn Fn(&mut Case);
     let same: Change = &|_| {};
     let pair: Change = &|case| case.reads = ends(case, 55);
+    let pe150: Change = &|case| case.reads = ends(case, 150);
     let overlap: Change = &|case| case.reads = ends(case, 80);
     let long_overlap: Change = &|case| case.reads = ends(case, 250);
     let adapters: Change = &|case| case.reads = long_adapters(&read(case), 1500);
+    let tails: Change = &|case| case.reads = long_adapters(&read(case), 8000);
     let methylation: Change = &|case| {
         case.mode = AnalysisMode::MethDirectional;
         case.reads = vec![convert_unmethylated(&read(case))];
@@ -502,8 +514,10 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
         ("two domains", 3, 120, 1, same, false),
         ("three domains", 3, 120, 2, same, false),
         ("more domains", 3, 120, 8, same, false),
+        ("PE150", 3, 400, 8, pe150, false),
         ("pair", 3, 120, 8, pair, false),
         ("methylation", 3, 120, 8, methylation, false),
+        ("passes exceed full search", 3, 120, 8, tails, false),
         ("long adapters", 3, 120, 8, adapters, false),
         ("questioned overlap", 3, 120, 8, overlap, true),
         ("questioned, no copies", 3, 400, 0, long_overlap, true),
@@ -529,15 +543,20 @@ fn dropping_domains_needs_no_more_memory_than_solving_all_of_them() {
                 let result = mapper_of.conclude(found, &std::env::temp_dir()).ok()?;
                 Some((result, dropped, memory.snapshot().peak_bytes))
             };
-            // The smallest budget that is enough if no domain is ever dropped.
             let (_, _, needed) = map(true, 256 << 20).unwrap();
+            let (_, _, peak) = map(false, 256 << 20).unwrap();
+            if name == "PE150" {
+                assert!(peak < 512 << 10, "PE150 peak was {peak} bytes");
+            }
+            if name == "passes exceed full search" {
+                assert!(peak > needed);
+            }
             let (full, _, _) = map(true, needed).unwrap();
-            let (pruned, dropped, _) = map(false, needed).expect(name);
+            let (pruned, dropped, _) = map(false, peak).expect(name);
             assert_eq!(dropped > 0, copies >= 2, "{name}");
             assert_same_confidence(copies, &full, &pruned);
             assert!(map(true, needed - 1).is_none(), "{name}");
-            // A questioned overlap keeps fewer witnesses if it drops domains.
-            assert!(questioned || map(false, needed - 1).is_none(), "{name}");
+            assert!(map(false, peak - 1).is_none(), "{name}");
         });
     }
 }
@@ -579,7 +598,7 @@ fn the_estimate_accounts_for_raw_observations_outside_the_relation() {
         let size = Size::new(windows, &diagonals);
         assert!(size.estimate_bytes(&mapper, &prep, windows.len()) >= used);
 
-        // The retained competitors share the room for witnesses.
+        // Retained competitors have space for the entire raw fragment.
         let found = mapper.search().unwrap();
         assert_eq!(
             found.unsolved.explaining.len(),
@@ -775,6 +794,7 @@ fn check_pair(
         let memory = MemoryBudget::new(256 << 20).unwrap();
         let mut mapper = mapper(&memory, false);
         let found = mapper.search().unwrap();
+        assert!(found._memory.accounted_bytes >= retained_bytes(&found));
         let (ranked, overflow) = (found.ranked.clone(), found.overflow);
         let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
         assert!(!result.search_limited);
@@ -974,6 +994,90 @@ fn with_mapper(reads: Vec<Vec<u8>>, check: impl Fn(&Mapper<'_>)) {
     };
     each_case(&reference, vec![case], |_, mapper| {
         check(&mapper(&MemoryBudget::new(256 << 20).unwrap(), false));
+    });
+}
+
+#[test]
+fn fragmented_tracebacks_grow_the_component_reservation_before_allocation() {
+    with_mapper(vec![Random(19).bases(32)], |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+        let window = PreparedWindow {
+            domain: Domain {
+                mate: 0,
+                contig: 0,
+                orientation: GenomicOrientation::Forward,
+                comparison: ComparisonPolicy::Dna,
+                start: 0,
+                end: 32,
+            },
+            classes: &[0; 32],
+        };
+        // Reward every other base enough to start a new component.
+        let reward = 3 * mapper.policy.segment_open_cost as i64;
+        let scores: Vec<_> = (0..32)
+            .map(|q| [if q % 2 == 0 { reward } else { -reward }; 5])
+            .collect();
+        let lattice = Lattice {
+            lines: vec![Line {
+                window: &window,
+                scores: &scores,
+                shift: 0,
+                incoming: Vec::new(),
+            }],
+            rows: 2,
+            left: 1,
+            relation: &relation,
+            policy: mapper.policy,
+        };
+        let search = |limit| {
+            let budget = MemoryBudget::new(limit).unwrap();
+            let mut memory = MemoryAccount::new(&budget, 0);
+            // Isolate the variable component storage from the fixed search buffers.
+            memory.ensure(4 * size_of::<Component>()).unwrap();
+            let (paths, _) = lattice.paths(mapper, None, &mut memory, 0)?;
+            assert_eq!(paths[0].components.len(), 16);
+            assert_eq!(memory.accounted_bytes, vec_bytes(&paths[0].components));
+            Ok::<_, MapperError>(())
+        };
+        let bytes = 16 * size_of::<Component>();
+        search(bytes).unwrap();
+        assert!(search(bytes - 1).is_err());
+    });
+}
+
+#[test]
+fn lines_outside_the_window_have_no_emissions_on_either_strand() {
+    with_mapper(vec![Random(19).bases(32)], |mapper| {
+        let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let window = PreparedWindow {
+                domain: Domain {
+                    mate: 0,
+                    contig: 0,
+                    orientation,
+                    comparison: ComparisonPolicy::Dna,
+                    start: 0,
+                    end: 4,
+                },
+                classes: &[0; 4],
+            };
+            let lattice = Lattice {
+                lines: [-5, 5]
+                    .into_iter()
+                    .map(|shift| Line {
+                        window: &window,
+                        scores: &[[0; 5]; 32],
+                        shift,
+                        incoming: Vec::new(),
+                    })
+                    .collect(),
+                rows: 2,
+                left: 2,
+                relation: &relation,
+                policy: mapper.policy,
+            };
+            assert_eq!(lattice.half(&[], 0..2, 0..4).emissions, [OUTSIDE; 8]);
+        }
     });
 }
 
@@ -1246,7 +1350,7 @@ fn another_fragment_length_moves_only_the_second_mate() {
                 relation: relation.identity,
                 components: vec![Component {
                     // Whatever the reads say, there is no gap.
-                    score: mapper.profiles.relation_upper(&relation) as i64,
+                    score: mapper.profiles.relation_upper(&relation),
                     ..component(mapper, &relation, 0..length, (0, start, end), Forward)
                 }],
             }
@@ -1464,11 +1568,13 @@ fn another_leader_forgets_which_sources_were_compared() {
             ..Solution::default()
         };
         ranked.push(moved.clone());
-        found.merge(&mapper, solution(ranked), 0);
+        found.merge(&mapper, solution(ranked), 0).unwrap();
         assert_eq!(found.ranked.len(), limit);
         assert_eq!(found.overflow.checked_score, Some(moved.score));
         assert_eq!(found.overflow.unchecked_score, None);
-        other.merge(&mapper, solution(vec![winner.clone()]), 0);
+        other
+            .merge(&mapper, solution(vec![winner.clone()]), 0)
+            .unwrap();
         // The order of the searches does not matter.
         let mut reversed = (other.ranked.clone(), other.overflow);
         mapper.merge_witnesses(

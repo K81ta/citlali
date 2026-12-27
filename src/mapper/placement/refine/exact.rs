@@ -250,7 +250,7 @@ pub(super) fn refine_path(
             let n = joined.end - joined.first;
             let m = (joined.span.end - joined.span.start) as usize;
             let upper = prep.emissions(&window.domain).upper(&joined).score;
-            if upper - Cost::from(policy.gap_cost(n.abs_diff(m))) <= Cost::from(joined.score) {
+            if upper - policy.gap_cost(n.abs_diff(m)) <= joined.score {
                 continue;
             }
             joined.score = refine_span(scratch, scores, &joined, prep, window, policy);

@@ -10,7 +10,7 @@ use crate::mapper::model::GenomicOrientation;
 use crate::mapper::policy::SearchPolicy;
 use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
-use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
+use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
 #[cfg(test)]
 use crate::search::SearchIndex;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
 use profiles::{Profiles, Relation, RelationKey};
 pub(crate) use state::is_cpg;
-type Cost = i128;
+type Cost = i64;
 
 pub(crate) use crate::mapper::model::FragmentRelation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -95,7 +95,7 @@ struct Component {
 impl Component {
     fn fixed_diagonal(&self, upper: Cost, policy: WholeFragmentScorePolicy) -> bool {
         self.end - self.first == (self.span.end - self.span.start) as usize
-            && upper - Cost::from(self.score) < 2 * Cost::from(policy.gap_open_cost)
+            && upper.saturating_sub(self.score) < 2 * policy.gap_open_cost as i64
     }
     fn identity(&self) -> (usize, usize, CanonicalSpan, ComparisonPolicy) {
         (self.first, self.end, self.span, self.comparison)
@@ -193,7 +193,6 @@ impl Unsolved {
         (raw_length + endings) * size_of::<i64>()
     }
 
-    #[cfg(test)]
     fn bytes(&self) -> usize {
         (self.endings.capacity() + self.explaining.capacity()) * size_of::<i64>()
     }
@@ -218,10 +217,26 @@ impl Witnesses {
     /// Add the witnesses of another search of the same reads, whose scores
     /// lack `support`. Dropped domains never displace a solved competitor,
     /// which can be the only one of an earlier source.
-    fn merge(&mut self, mapper: &Mapper<'_>, other: refine::Solution, support: i64) {
-        debug_assert!(
-            witness_bytes(&self.ranked) + witness_bytes(&other.paths) <= mapper.witness_bytes()
-        );
+    fn merge(
+        &mut self,
+        mapper: &Mapper<'_>,
+        other: refine::Solution,
+        support: i64,
+    ) -> Result<(), MapperError> {
+        if let Some(credit) = other.credit {
+            self._memory.absorb(credit);
+        }
+        // Include both input buffers and the replacement if reserve_exact moves
+        // the ranked list. A source can retain competitors beyond the limit.
+        let domains = self
+            .unsolved
+            .endings
+            .capacity()
+            .max(other.unsolved.endings.capacity());
+        let merged = (self.ranked.len() + other.paths.len()) * size_of::<Ranked>();
+        self._memory.ensure(
+            mapper.witness_bytes(&self.ranked, domains) + witness_bytes(&other.paths) + merged,
+        )?;
         mapper.merge_witnesses(
             (&mut self.ranked, &mut self.overflow),
             (other.paths, other.overflow),
@@ -231,6 +246,9 @@ impl Witnesses {
         let endings = &mut self.unsolved.endings;
         endings.sort_unstable_by_key(|&score| std::cmp::Reverse(score));
         endings.truncate(SearchPolicy::witnesses());
+        self._memory
+            .ensure(mapper.witness_bytes(&self.ranked, endings.capacity()))?;
+        Ok(())
     }
 
     /// Score below which another relation adds nothing to the best witnesses,
@@ -367,11 +385,8 @@ impl<'a> Mapper<'a> {
         }
         found.ranked.shrink_to_fit();
         found.unsolved.endings.shrink_to_fit();
-        let components: usize = found.ranked.iter().map(|w| w.components.len()).sum();
-        // Retain room for the unsolved competitors even if none remain:
-        // pruning a domain must not require a larger reservation.
-        let bytes = found.ranked.len() * size_of::<Ranked>()
-            + components * size_of::<Component>()
+        // Retain room for omitted competitors across the second search.
+        let bytes = witness_bytes(&found.ranked)
             + Unsolved::room(self.profiles.raw_length(), SearchPolicy::witnesses());
         found._memory.ensure(bytes)?;
         Ok(Incumbent {
@@ -388,13 +403,19 @@ impl<'a> Mapper<'a> {
         found: &mut Witnesses,
         mut incumbent: Incumbent,
     ) -> Result<(), MapperError> {
-        found._memory.ensure(self.witness_bytes())?;
         let solution = refine::Solution {
+            credit: Some(
+                incumbent
+                    .found
+                    ._memory
+                    .split_off_bytes(incumbent.found._memory.accounted_bytes)
+                    .expect("the incumbent owns its witness reservation"),
+            ),
             paths: std::mem::take(&mut incumbent.found.ranked),
             overflow: incumbent.found.overflow,
             unsolved: std::mem::take(&mut incumbent.found.unsolved),
         };
-        found.merge(self, solution, 0);
+        found.merge(self, solution, 0)?;
         found.search_limited |= incumbent.found.search_limited;
         self.windows.adopt_seeds(&incumbent.windows);
         self.incumbent = Some(incumbent);
@@ -410,21 +431,23 @@ impl<'a> Mapper<'a> {
             .filter(|overlap| overlap.relation == selected)
     }
 
-    /// Room for the retained witnesses and as many new ones, and for the
-    /// competitors that were left out. The few witnesses beyond the limit fit
-    /// too: a source needs several bases to pay for its junction, so no witness
-    /// comes near one component for each observation.
-    fn witness_bytes(&self) -> usize {
-        2 * SearchPolicy::witnesses()
-            * (self.profiles.len() * size_of::<Component>() + size_of::<Ranked>())
+    /// The incoming solution carries its own credit. Keep room for ranking,
+    /// the score list in least(), and both sets of omitted competitors while
+    /// their endings are combined. Raw positions include trimmed adapter tails.
+    fn witness_bytes(&self, ranked: &Vec<Ranked>, domains: usize) -> usize {
+        let limit = SearchPolicy::witnesses();
+        witness_bytes(ranked)
+            + (ranked.len() + limit) * size_of::<i64>()
+            + self.profiles.len()
+                * (size_of::<std::ops::Range<usize>>() + 4 * size_of::<usize>() + 1)
+            + 4 * Unsolved::room(self.profiles.raw_length(), domains.max(limit))
     }
 
-    /// Whether the witnesses leave room to join two sets of competitors that
-    /// were left out. A change of source costs more than two observations can
-    /// earn, so the witnesses fill at most half of their room.
-    fn has_room_for_unsolved(&self, domains: usize) -> bool {
+    fn has_room_for_unsolved(&self, found: &Witnesses, domains: usize) -> bool {
         let endings = domains.max(SearchPolicy::witnesses());
-        4 * Unsolved::room(self.profiles.raw_length(), endings) <= self.witness_bytes() / 2
+        found._memory.accounted_bytes
+            >= witness_bytes(&found.ranked)
+                + 4 * Unsolved::room(self.profiles.raw_length(), endings)
     }
 
     pub(crate) fn search(&mut self) -> Result<Witnesses, MapperError> {
@@ -435,11 +458,11 @@ impl<'a> Mapper<'a> {
             unsolved: Unsolved::default(),
             _memory: MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes),
         };
-        if self.profiles.maximum <= i128::from(self.floor) {
+        if self.profiles.maximum <= self.floor {
             return Ok(found);
         }
-        let allowance = (self.profiles.maximum - Cost::from(self.floor)).max(0);
-        let drift = (allowance / Cost::from(self.policy.gap_extend_cost)) as usize;
+        let allowance = self.profiles.maximum - self.floor;
+        let drift = (allowance / self.policy.gap_extend_cost as i64) as usize;
         let mut geometry_memory =
             MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes);
         let basic_key = self.profiles.basic_key();
@@ -453,30 +476,29 @@ impl<'a> Mapper<'a> {
         } else {
             Vec::new()
         };
+        // Only the merged domains and schedule survive geometry discovery.
+        let retained = vec_bytes(&domains) + vec_bytes(&overlap_domains) + vec_bytes(&schedule);
+        let _geometry = geometry_memory
+            .split_off_bytes(retained)
+            .expect("geometry includes the merged domains and relation schedule");
+        drop(geometry_memory);
         #[cfg(feature = "diagnostics")]
         let (overlaps, relations) = (overlap_domains.len(), schedule.len());
         let reference_windows = refine::ReferenceWindows::new(self, &domains, &overlap_domains)?;
         let windows = reference_windows.windows(&domains, &overlap_domains);
-        found._memory.ensure(
-            self.witness_bytes()
-                + self.profiles.len() * std::mem::size_of::<std::ops::Range<usize>>(),
-        )?;
-        found.ranked.reserve(2 * SearchPolicy::witnesses());
         for (upper, key) in schedule {
             // An overlap has its own raw-to-physical correspondence. Even a
             // relation that cannot win can supply the closest competitor.
             // The schedule is ordered by decreasing raw emission bound.
-            if upper <= Cost::from(self.floor) {
+            if upper <= self.floor {
                 break;
             }
-            if (found.least()).is_some_and(|score| upper < Cost::from(score)) {
-                found
-                    .overflow
-                    .drop_unchecked(upper.min(Cost::from(i64::MAX)) as i64);
+            if found.least().is_some_and(|score| upper < score) {
+                found.overflow.drop_unchecked(upper);
                 break;
             }
             let prepared = refine::PreparedRelation::new(self, key, &windows)?;
-            if prepared.interior_upper <= Cost::from(self.floor) {
+            if prepared.interior_upper <= self.floor {
                 continue;
             }
             let active = if key == basic_key {
@@ -484,13 +506,18 @@ impl<'a> Mapper<'a> {
             } else {
                 &windows.overlap
             };
+            let capacity = active.len().max(found.unsolved.endings.capacity());
+            found
+                ._memory
+                .ensure(self.witness_bytes(&found.ranked, capacity))?;
+            debug_assert!(self.has_room_for_unsolved(&found, active.len()));
             let support = prepared.physical_support;
             let solution = refine::solve_witnesses(self, &prepared, active)?;
             // The reporting floor decides whether this physical
             // configuration can win. Keep weaker competing identities
             // in its margin even if they would not be reportable alone.
             if (solution.paths.first()).is_some_and(|p| p.score > self.floor) {
-                found.merge(self, solution, support);
+                found.merge(self, solution, support)?;
             }
         }
         drop(windows);
@@ -528,9 +555,8 @@ impl<'a> Mapper<'a> {
         let tied = second == Some(selected.score);
         let relation = self.profiles.relation(selected.relation);
         let groups = self.source_groups(&selected.components, &relation);
-        witness_memory.ensure(
-            self.witness_bytes() + groups.len() * std::mem::size_of::<std::ops::Range<usize>>(),
-        )?;
+        witness_memory
+            .ensure(witness_bytes(&candidates) + unsolved.bytes() + vec_bytes(&groups))?;
         result.equal_best_distinct_identity = tied;
         let key = selected.relation;
         let mut features = crate::mapper::mapq::MapqEvidence::new(selected.score, second);
@@ -710,9 +736,12 @@ fn last_place(ranked: &[Ranked]) -> Option<i64> {
     let last = ranked.get(SearchPolicy::witnesses() - 1);
     last.or_else(|| ranked.last()).map(|p| p.score)
 }
-fn witness_bytes(ranked: &[Ranked]) -> usize {
-    let components: usize = ranked.iter().map(|w| w.components.len()).sum();
-    size_of_val(ranked) + components * size_of::<Component>()
+fn witness_bytes(ranked: &Vec<Ranked>) -> usize {
+    vec_bytes(ranked)
+        + ranked
+            .iter()
+            .map(|w| vec_bytes(&w.components))
+            .sum::<usize>()
 }
 
 impl Mapper<'_> {
@@ -796,6 +825,7 @@ impl Mapper<'_> {
             }
         }
         overflow.absorb(other_overflow);
+        ranked.reserve_exact(others.len());
         ranked.extend(others);
         overflow.drop_checked(self.rank_witnesses(ranked));
     }

@@ -194,7 +194,7 @@ pub(super) fn relation_schedule(
             .unwrap();
         // A separated pair contributes zero raw overlap agreement. Preserve
         // close competitors from this seed pair before canonical scoring.
-        let threshold = best.max(0) - Cost::from(crate::mapper::policy::SearchPolicy::OVERLAP_DROP);
+        let threshold = best.max(0) - crate::mapper::policy::SearchPolicy::OVERLAP_DROP;
         for length in range {
             if support[length].agreement >= threshold {
                 proposed[length] = true;

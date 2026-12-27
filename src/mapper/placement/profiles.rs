@@ -348,14 +348,14 @@ impl<'a> Profiles<'a> {
                     .max()
                     .unwrap();
                 let (x, y) = (first.upper(), second.upper());
-                bounds[length].upper += Cost::from(joint.max(0)) - x - y;
-                bounds[length].agreement += Cost::from(joint) - x.max(y);
+                bounds[length].upper += joint.max(0) - x - y;
+                bounds[length].agreement += joint - x.max(y);
             }
         }
         bounds
     }
     pub fn relation_upper(&self, r: &Relation) -> Cost {
-        (0..r.length).map(|q| Cost::from(self.upper(r, q))).sum()
+        (0..r.length).map(|q| self.upper(r, q)).sum()
     }
 }
 
@@ -411,7 +411,7 @@ mod tests {
                             })
                             .max()
                             .unwrap();
-                        Cost::from(joint.into_iter().max().unwrap() - single)
+                        joint.into_iter().max().unwrap() - single
                     })
                     .sum();
                 assert_eq!(bound.upper, profiles.relation_upper(&r));
@@ -583,7 +583,7 @@ mod tests {
             .interpret(raw)
             .unwrap();
         let profiles = Profiles::new(FragmentEvidenceView::new(raw, &interpretation));
-        let limit = i64::try_from(profiles.maximum).unwrap();
+        let limit = profiles.maximum;
         assert!(can_exceed_floor(profiles.evidence, limit - 1));
         assert!(!can_exceed_floor(profiles.evidence, limit));
         assert!(!can_exceed_floor(profiles.evidence, limit + 1));
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!(observations.len(), 16);
         assert!(observations.iter().all(|id| id.raw_offset() < 8));
         let joint_upper: Cost = (0..relation.length)
-            .map(|q| Cost::from(profiles.upper(&relation, q)))
+            .map(|q| profiles.upper(&relation, q))
             .sum();
         assert!(joint_upper <= profiles.maximum);
         let raw_length = ReadRole::ALL.map(|role| profiles.raw_read_length(role));
@@ -668,7 +668,7 @@ mod tests {
                 raw_fragment_length: length,
             });
             let upper: Cost = (0..relation.length)
-                .map(|q| Cost::from(profiles.upper(&relation, q)))
+                .map(|q| profiles.upper(&relation, q))
                 .sum();
             assert_eq!(upper, profiles.maximum, "F={length}");
         }
@@ -680,9 +680,7 @@ mod tests {
             .map(|q| profiles.atom(&short, q).observations().count())
             .sum::<usize>();
         assert_eq!(retained, 16);
-        let short_upper: Cost = (0..short.length)
-            .map(|q| Cost::from(profiles.upper(&short, q)))
-            .sum();
+        let short_upper: Cost = (0..short.length).map(|q| profiles.upper(&short, q)).sum();
         assert_eq!(short_upper * 300, profiles.maximum * 16);
         // A single exact seed displacement proposes one reference-supported F,
         // even though the emission oracle alone admits all of the above keys.
@@ -692,8 +690,8 @@ mod tests {
             crate::mapper::model::AnalysisMode::Dna,
             16,
         );
-        let slack = ((profiles.maximum - Cost::from(policy.validity_floor.score()))
-            / Cost::from(policy.score.gap_extend_cost)) as usize;
+        let slack = ((profiles.maximum - policy.validity_floor.score())
+            / policy.score.gap_extend_cost as i64) as usize;
         let broad: Vec<_> = profiles.overlap_lengths(0, 0, 349, slack).collect();
         let viable = broad
             .iter()
@@ -702,7 +700,7 @@ mod tests {
                     raw_fragment_length,
                 });
                 (0..relation.length)
-                    .map(|q| Cost::from(profiles.upper(&relation, q)))
+                    .map(|q| profiles.upper(&relation, q))
                     .sum::<Cost>()
                     >= profiles.maximum
             })
@@ -759,8 +757,8 @@ mod tests {
             crate::mapper::model::AnalysisMode::Dna,
             16,
         );
-        let slack = ((profiles.maximum - Cost::from(policy.validity_floor.score()))
-            / Cost::from(policy.score.gap_extend_cost)) as usize;
+        let slack = ((profiles.maximum - policy.validity_floor.score())
+            / policy.score.gap_extend_cost as i64) as usize;
         let supported: Vec<_> = profiles.overlap_lengths(0, 0, 349, slack).collect();
         let viable: Vec<_> = supported
             .iter()
@@ -769,7 +767,7 @@ mod tests {
                     raw_fragment_length,
                 });
                 (0..relation.length)
-                    .map(|q| Cost::from(profiles.upper(&relation, q)))
+                    .map(|q| profiles.upper(&relation, q))
                     .sum::<Cost>()
                     >= profiles.maximum
             })
