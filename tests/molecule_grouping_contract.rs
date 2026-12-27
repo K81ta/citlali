@@ -207,7 +207,7 @@ fn export_fixture(
     grouping: MoleculeGroupingPolicy,
     in_memory: bool,
 ) -> ExportedFixture {
-    export_fixture_with_override(records, grouping, None, in_memory)
+    export_fixture_with_override(records, grouping, None, in_memory, None)
 }
 
 fn export_fixture_with_override(
@@ -215,6 +215,7 @@ fn export_fixture_with_override(
     grouping: MoleculeGroupingPolicy,
     grouping_override: Option<MoleculeGroupingPolicy>,
     in_memory: bool,
+    expected_pat: Option<&str>,
 ) -> ExportedFixture {
     let temp = tempfile::tempdir().unwrap();
     let fasta = temp.path().join("ref.fa");
@@ -252,6 +253,10 @@ fn export_fixture_with_override(
         output_threads: 1,
         outputs: citlali::workflow::command::OutputRequest {
             grouping_override,
+            emit: expected_pat.map(|_| {
+                use citlali::workflow::command::OutputKind::*;
+                [Bam, Coverage, Pat].into_iter().collect()
+            }),
             mbias_report: true,
             ..Default::default()
         },
@@ -266,6 +271,14 @@ fn export_fixture_with_override(
         &SpillDiskTracker::new(),
     )
     .unwrap();
+    if let Some(expected) = expected_pat {
+        let pat = summary.execution_summary.pat.as_ref().unwrap();
+        let mut rows = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(&pat.path).unwrap())
+            .read_to_string(&mut rows)
+            .unwrap();
+        assert_eq!(rows, expected);
+    }
     let mut coverage = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(output.join("methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
@@ -1092,7 +1105,7 @@ fn a_pair_represents_the_copies_with_only_one_placed_mate() {
             ),
         ] {
             let (coverage, membership, summary) =
-                export_fixture_with_override(&records, saved, override_policy, in_memory);
+                export_fixture_with_override(&records, saved, override_policy, in_memory, None);
             assert_eq!(coverage, baseline, "{role:?}");
             assert_eq!(duplicates(&membership), ["alone", "better", "pair-copy"]);
             assert_eq!(unavailable_keys(&summary), 0);
@@ -1484,7 +1497,10 @@ fn a_tied_source_gives_the_bases_that_all_placements_share() {
             (MoleculeGroupingPolicy::Coordinate, 1, 1),
             (MoleculeGroupingPolicy::None, 2, 0),
         ] {
-            let (coverage, membership, summary) = export_fixture(&records, policy, false);
+            let (coverage, membership, summary) =
+                export_fixture_with_override(&records, policy, None, false, Some(""));
+            let pat = summary.execution_summary.pat.as_ref().unwrap();
+            assert_eq!((pat.molecules, pat.patterns, pat.overlong), (0, 0, 0));
             assert_eq!(coverage, format!("chr1\t1\t1\t100.000000\t{depth}\t0\n"));
             assert_eq!(unavailable_keys(&summary), 0);
             assert_eq!(membership.values().filter(|&&dup| dup).count(), duplicates);
