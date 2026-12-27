@@ -356,7 +356,6 @@ fn execute_run_inner(
                 archive_complete,
                 move |sink| {
                     let context = MapperRunContext {
-                        scratch_dir: &config.temp_root,
                         interpreter,
                         mode: request.mode,
                         reference,
@@ -599,7 +598,6 @@ mod tests {
                         sink.map(
                             vec![FastqInput::single(at("input.fq"))],
                             MapperRunContext {
-                                scratch_dir: &config.temp_root,
                                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                                 mode,
                                 reference: &mapping.reference,

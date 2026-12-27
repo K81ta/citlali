@@ -6,7 +6,6 @@ pub mod memory;
 pub(crate) mod parser_io;
 pub(crate) mod prefetch;
 pub(crate) mod publish;
-pub(crate) mod temp_arena;
 
 /// Name the input at the operation that failed, keeping the operating system's reason.
 pub(crate) fn input_file_error(

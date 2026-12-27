@@ -41,7 +41,6 @@ pub(crate) struct RuntimeConfig {
 
 #[derive(Clone, Copy)]
 pub(crate) struct MapperRunContext<'a> {
-    pub scratch_dir: &'a std::path::Path,
     pub interpreter: FragmentInterpreter<'a>,
     pub mode: AnalysisMode,
     pub reference: &'a CanonicalReference,
@@ -176,7 +175,7 @@ fn run_with_window<P: ChunkPreparation>(
     if active_workers == 1 {
         loop {
             let (batch, error, _) = reader.next_mapping_batch(BatchMode::Serial);
-            let mut scratch = WorkerScratch::new(context.scratch_dir);
+            let mut scratch = WorkerScratch::default();
             map_chunk(&workers, &batch, &mut scratch, |mapped| {
                 sink.one(mapped.record).map_err(RuntimeError::Sink)
             })?;
@@ -244,7 +243,7 @@ fn parallel_discovery_limit(
 fn map_chunk(
     workers: &MappingWorkers<'_>,
     batch: &InputBatch,
-    scratch: &mut WorkerScratch<'_>,
+    scratch: &mut WorkerScratch,
     mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
     for fragment in batch.fragments() {
@@ -393,7 +392,7 @@ fn map_chunks<P: ChunkPreparation>(
             break;
         };
         // Drop mapper scratch before this worker asks for the next chunk.
-        let mut scratch = WorkerScratch::new(workers.context.scratch_dir);
+        let mut scratch = WorkerScratch::default();
         let mut output = None;
         let error = map_chunk(workers, &batch, &mut scratch, |mapped| {
             if output.is_none() {
@@ -747,7 +746,6 @@ mod tests {
             });
             let source = FastqInput::paired(r1, r2);
             let context = MapperRunContext {
-                scratch_dir: self.dir.path(),
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
                 reference: &self.reference,
@@ -799,7 +797,6 @@ mod tests {
             AnalysisMode::MethPbat,
         ] {
             let context = MapperRunContext {
-                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode,
                 reference: &reference,
@@ -844,7 +841,6 @@ mod tests {
         let index =
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1012,7 +1008,6 @@ mod tests {
             let index =
                 SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
             let context = MapperRunContext {
-                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
                 reference: &reference,
@@ -1046,7 +1041,6 @@ mod tests {
         let index =
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1078,7 +1072,6 @@ mod tests {
         let index =
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1114,7 +1107,6 @@ mod tests {
         let pairs = Pairs::new(b"CCAACACCAACCCC");
         let workers = super::MappingWorkers {
             context: MapperRunContext {
-                scratch_dir: pairs.dir.path(),
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
                 reference: &pairs.reference,
@@ -1161,7 +1153,6 @@ mod tests {
         let index =
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -1276,7 +1267,6 @@ mod tests {
             (AnalysisMode::MethPbat, true),
         ] {
             let context = MapperRunContext {
-                scratch_dir: dir.path(),
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode,
                 reference: &reference,
@@ -1413,7 +1403,6 @@ mod tests {
             ..config(64 << 20)
         };
         let context = MapperRunContext {
-            scratch_dir: pairs.dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &pairs.reference,
@@ -1516,7 +1505,6 @@ mod tests {
         let index =
             SearchIndex::open(&artifact, crate::search::SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,

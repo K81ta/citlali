@@ -13,18 +13,10 @@ use crate::mapper::placement::{Mapper, MappingResult};
 use crate::mapper::tier1;
 use crate::runtime::memory::MemoryCredit;
 
-pub(super) struct WorkerScratch<'a> {
+#[derive(Default)]
+pub(super) struct WorkerScratch {
     fast: tier1::Scratch,
-    finalizer: FinalizerScratch<'a>,
-}
-
-impl<'a> WorkerScratch<'a> {
-    pub(super) fn new(dir: &'a std::path::Path) -> Self {
-        Self {
-            fast: tier1::Scratch::default(),
-            finalizer: FinalizerScratch::in_dir(dir),
-        }
-    }
+    finalizer: FinalizerScratch,
 }
 
 /// Only successfully admitted transient discoveries can wake a waiting worker.
@@ -147,7 +139,7 @@ impl MappingWorkers<'_> {
     pub(super) fn map_record(
         &self,
         fragment: FragmentView<'_>,
-        scratch: &mut WorkerScratch<'_>,
+        scratch: &mut WorkerScratch,
     ) -> Result<Option<MappedFragmentWork>, RuntimeError> {
         crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
         #[cfg(feature = "diagnostics")]
@@ -281,7 +273,7 @@ fn map_fragment<'a, 'i>(
                     }
                     found = mapper.search()?;
                     mapper.compete(&mut found, overlap)?;
-                    let result = mapper.conclude(found, context.scratch_dir)?;
+                    let result = mapper.conclude(found, scratch)?;
                     // A confirmed overlap keeps its raw evidence.
                     if result.best.as_ref().is_some_and(|best| {
                         best.physical_overlap_length != evidence.physical_overlap()
@@ -290,7 +282,7 @@ fn map_fragment<'a, 'i>(
                     }
                     result
                 }
-                _ => mapper.conclude(found, context.scratch_dir)?,
+                _ => mapper.conclude(found, scratch)?,
             }
         } else {
             MappingResult::unmapped(false)
@@ -366,7 +358,6 @@ mod tests {
         let reference = CanonicalReference::open(&artifact).unwrap();
         let index = SearchIndex::open(&artifact, SearchSpace::Dna, &reference).unwrap();
         let context = MapperRunContext {
-            scratch_dir: dir.path(),
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
             mode: AnalysisMode::Dna,
             reference: &reference,
@@ -477,7 +468,6 @@ mod tests {
             mode: AnalysisMode::Dna,
             reference: &reference,
             index: std::slice::from_ref(&index),
-            scratch_dir: dir.path(),
         };
         let source = FastqInput::paired(path("1.fq"), path("2.fq"));
         let batch = InputReader::new(vec![source], 4096)
@@ -648,7 +638,6 @@ mod tests {
                     mode: AnalysisMode::Dna,
                     reference: &reference,
                     index: std::slice::from_ref(&index),
-                    scratch_dir: dir.path(),
                 },
                 config,
                 memory: &memory,
@@ -657,7 +646,7 @@ mod tests {
                 cancelled: &AtomicBool::new(false),
             };
             let mapped = workers
-                .map_record(raw, &mut WorkerScratch::new(dir.path()))
+                .map_record(raw, &mut WorkerScratch::default())
                 .unwrap()
                 .unwrap();
             let record = mapped.record.as_record();

@@ -1,6 +1,7 @@
 use super::*;
 use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
 use crate::input::{FastqInput, InputReader};
+use crate::mapper::finalizer::FinalizerScratch;
 use crate::mapper::mapq::{margin_phred, negligible};
 use crate::mapper::policy::{ProductionMappingPolicy, TEST_PRIMARY_ANCHORS};
 use std::cell::Cell;
@@ -267,7 +268,9 @@ fn compare(
             let found = mapper.search().unwrap();
             let dropped = found.unsolved.endings.len();
             (
-                mapper.conclude(found, &std::env::temp_dir()).unwrap(),
+                mapper
+                    .conclude(found, &mut FinalizerScratch::new())
+                    .unwrap(),
                 dropped,
             )
         };
@@ -540,7 +543,9 @@ fn pruning_preserves_confidence_at_its_own_memory_limit() {
                     mapper_of.compete(&mut found, overlap).ok()?;
                     assert!(found._memory.accounted_bytes >= retained_bytes(&found));
                 }
-                let result = mapper_of.conclude(found, &std::env::temp_dir()).ok()?;
+                let result = mapper_of
+                    .conclude(found, &mut FinalizerScratch::new())
+                    .ok()?;
                 Some((result, dropped, memory.snapshot().peak_bytes))
             };
             let (_, _, needed) = map(true, 256 << 20).unwrap();
@@ -796,7 +801,9 @@ fn check_pair(
         let found = mapper.search().unwrap();
         assert!(found._memory.accounted_bytes >= retained_bytes(&found));
         let (ranked, overflow) = (found.ranked.clone(), found.overflow);
-        let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
+        let result = mapper
+            .conclude(found, &mut FinalizerScratch::new())
+            .unwrap();
         assert!(!result.search_limited);
         assert_eq!(result.component_confidence.len(), 2);
         check(&mapper, &ranked, overflow, result);
@@ -1658,7 +1665,9 @@ fn a_relation_that_was_not_searched_may_hold_a_close_competitor() {
             assert_eq!(found.least(), Some(best));
             let behind = margin_phred(best, found.overflow.unchecked_score.unwrap());
             assert!(if close { 1..20 } else { 20..30 }.contains(&behind));
-            let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
+            let result = mapper
+                .conclude(found, &mut FinalizerScratch::new())
+                .unwrap();
             assert!(!result.search_limited);
             assert_eq!(shared(&result, 0).is_none(), close);
             assert_eq!(shared(&result, 1), None);

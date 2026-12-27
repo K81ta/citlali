@@ -1,41 +1,41 @@
-use std::io;
-
 use super::common::MARGIN;
 use super::*;
-use crate::runtime::temp_arena::TempArray;
 
 const STATE_COUNT: usize = 3;
 
 // Each cell persists only the all-optimal predecessor transitions. Numeric
 // scores remain in two rolling rows, so retained matrix storage is 2 bytes/cell.
 struct PredecessorMatrix {
-    storage: TempArray,
+    masks: Vec<u16>,
     stride: usize,
     max_insertions: usize,
+    _memory: Option<MemoryAccount>,
 }
 
 impl PredecessorMatrix {
     fn new(
-        cells: usize,
-        memory: Option<&MemoryAccount>,
-        scratch_dir: &std::path::Path,
+        rows: usize,
         stride: usize,
         max_insertions: usize,
-    ) -> io::Result<Self> {
-        let bytes = cells * size_of::<u16>();
-        TempArray::new(bytes, memory, scratch_dir).map(|storage| Self {
-            storage,
+        memory: Option<&MemoryAccount>,
+    ) -> Result<Self, MapperError> {
+        let cells = rows
+            .checked_mul(stride)
+            .ok_or("Predecessor matrix size overflow")?;
+        let mut account = memory.map(|m| MemoryAccount::new(&m.budget, m.progress_reserve_bytes));
+        if let Some(account) = &mut account {
+            account.ensure(
+                cells
+                    .checked_mul(size_of::<u16>())
+                    .ok_or("Predecessor matrix size overflow")?,
+            )?;
+        }
+        Ok(Self {
+            masks: vec![0; cells],
             stride,
             max_insertions,
+            _memory: account,
         })
-    }
-
-    fn read(&mut self, cell: usize) -> io::Result<u16> {
-        self.storage.read_u16(cell)
-    }
-
-    fn write_run(&mut self, first: usize, bytes: &[u8]) -> io::Result<()> {
-        self.storage.write(first * size_of::<u16>(), bytes)
     }
 }
 
@@ -56,7 +56,7 @@ pub(super) fn detail_exact_span(
     canonical_start: u64,
     policy: AlignmentPolicy,
     selected_score: i64,
-) -> io::Result<ExactDetail> {
+) -> Result<ExactDetail, MapperError> {
     let upper = emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods));
 
     let query_len = scratch.atoms.len();
@@ -95,50 +95,6 @@ pub(super) fn detail_exact_span(
     })
 }
 
-/// The displayed path alone: the optimal score, and the coordinate of each atom
-/// or `None` for an insertion. The facts common to all optimal paths need a
-/// second pass over the table, which this omits.
-pub(super) fn representative_exact_span(
-    scratch: &mut FinalizerScratch,
-    canonical_start: u64,
-    policy: AlignmentPolicy,
-    selected_score: i64,
-) -> io::Result<(i64, Vec<Option<u64>>)> {
-    let query_len = scratch.atoms.len();
-    let band = crate::mapper::alignment_semantics::gap_band(
-        query_len,
-        scratch.reference.len(),
-        emission_upper(scratch.atoms.iter().map(|atom| atom.likelihoods)),
-        selected_score,
-        policy.gap_open_cost,
-        policy.gap_extend_cost,
-    );
-    if band == (0, 0) {
-        debug_assert_eq!(
-            selected_score,
-            scratch
-                .atoms
-                .iter()
-                .zip(&scratch.reference)
-                .map(|(atom, &base)| emission_at(atom.likelihoods, base, policy).score)
-                .sum::<i64>()
-        );
-        let coordinates = (0..query_len).map(|i| Some(canonical_start + i as u64));
-        return Ok((selected_score, coordinates.collect()));
-    }
-    let (score, mut transitions) = banded_predecessors(scratch, policy, band, selected_score)?;
-    let mut coordinates = representative_path(scratch, &mut transitions, canonical_start)?;
-    left_align_insertions(
-        &scratch.atoms,
-        &scratch.reference,
-        canonical_start,
-        policy,
-        &mut coordinates,
-        |_| {},
-    );
-    Ok((score, coordinates))
-}
-
 /// The reference offsets inside a band of (insertions, deletions).
 fn band_range(
     q: usize,
@@ -157,19 +113,17 @@ fn banded_predecessors(
     policy: AlignmentPolicy,
     band: (usize, usize),
     selected_score: i64,
-) -> io::Result<(i64, PredecessorMatrix)> {
+) -> Result<(i64, PredecessorMatrix), MapperError> {
     const DEAD: [i64; STATE_COUNT] = [UNREACHABLE; STATE_COUNT];
     let query_len = scratch.atoms.len();
     let reference_len = scratch.reference.len();
     let rows = query_len + 1;
     let stride = (reference_len + 1).min(band.0.saturating_add(band.1).saturating_add(1));
-    let mut transitions = PredecessorMatrix::new(
-        rows * stride,
-        scratch.memory.as_ref(),
-        &scratch.scratch_dir,
-        stride,
-        band.0,
-    )?;
+    let mut transitions = PredecessorMatrix::new(rows, stride, band.0, scratch.memory.as_ref())?;
+    #[cfg(test)]
+    {
+        scratch.banded_fills += 1;
+    }
     scratch.row_current.resize(stride, DEAD);
     scratch.row_previous.resize(stride, DEAD);
 
@@ -182,10 +136,6 @@ fn banded_predecessors(
     let row_upper = |atom: &PreparedAtom| atom.likelihoods.into_iter().fold(0, i64::max);
     let mut remaining: i64 = scratch.atoms.iter().map(row_upper).sum();
 
-    // Write contiguous masks together. The fixed buffer keeps the
-    // temporary-store overhead bounded independently of the band width.
-    const MASKS_PER_WRITE: usize = 256;
-    let mut masks = [[0; size_of::<u16>()]; MASKS_PER_WRITE];
     scratch.row_previous[0] = DEAD;
     scratch.row_previous[0][State::Aligned.index()] = 0;
     // Only this range of reference offsets is valid in the previous row.
@@ -213,8 +163,6 @@ fn banded_predecessors(
         let mut next = 0..0;
         let mut diagonal = prior(first - 1);
         let mut left = DEAD;
-        let mut cell = query_index * stride + first - start;
-        let mut used = 0;
         for reference_offset in first..=end {
             // Beyond the previous row, only a deletion can go on.
             if reference_offset > live.end && left == DEAD {
@@ -245,15 +193,9 @@ fn banded_predecessors(
             }
             scratch.row_current[reference_offset - start] = left;
 
-            masks[used] = (aligned_mask | inserted_mask | deleted_mask).to_le_bytes();
-            used += 1;
-            if used == MASKS_PER_WRITE {
-                transitions.write_run(cell, masks.as_flattened())?;
-                cell += used;
-                used = 0;
-            }
+            transitions.masks[query_index * stride + reference_offset - start] =
+                aligned_mask | inserted_mask | deleted_mask;
         }
-        transitions.write_run(cell, masks[..used].as_flattened())?;
         live = next;
         std::mem::swap(&mut scratch.row_current, &mut scratch.row_previous);
     }
@@ -270,10 +212,10 @@ fn replay_banded(
     policy: AlignmentPolicy,
     band: (usize, usize),
     selected_score: i64,
-) -> io::Result<ExactDetail> {
+) -> Result<ExactDetail, MapperError> {
     let query_len = scratch.atoms.len();
     let reference_len = scratch.reference.len();
-    let (best_score, mut transitions) = banded_predecessors(scratch, policy, band, selected_score)?;
+    let (best_score, transitions) = banded_predecessors(scratch, policy, band, selected_score)?;
     let stride = transitions.stride;
     scratch
         .reference_common
@@ -298,7 +240,7 @@ fn replay_banded(
             if reachable == [UNREACHABLE; STATE_COUNT] {
                 continue;
             }
-            let mask = transitions.read(query_index * stride + index)?;
+            let mask = transitions.masks[query_index * stride + index];
             for target in State::ALL {
                 if reachable[target.index()] == UNREACHABLE {
                     continue;
@@ -340,7 +282,7 @@ fn replay_banded(
         scratch.row_previous.fill([UNREACHABLE; STATE_COUNT]);
     }
 
-    let optimal = representative_path(scratch, &mut transitions, canonical_start)?;
+    let optimal = representative_path(scratch, &transitions, canonical_start);
     let mut coordinates = optimal.clone();
     left_align_insertions(
         &scratch.atoms,
@@ -374,17 +316,21 @@ fn replay_banded(
 /// for an insertion. Ties prefer a match, then an insertion, then a deletion,
 /// from the last operation to the first.
 fn representative_path(
-    scratch: &FinalizerScratch,
-    transitions: &mut PredecessorMatrix,
+    scratch: &mut FinalizerScratch,
+    transitions: &PredecessorMatrix,
     canonical_start: u64,
-) -> io::Result<Vec<Option<u64>>> {
+) -> Vec<Option<u64>> {
+    #[cfg(test)]
+    {
+        scratch.tracebacks += 1;
+    }
     let mut query_index = scratch.atoms.len();
     let mut reference_offset = scratch.reference.len();
     let mut coordinates = vec![None; query_index];
     let mut state = State::Aligned;
     while query_index > 0 || reference_offset > 0 {
         let index = reference_offset - query_index.saturating_sub(transitions.max_insertions);
-        let mask = transitions.read(query_index * transitions.stride + index)?;
+        let mask = transitions.masks[query_index * transitions.stride + index];
         let previous = State::ALL
             .into_iter()
             .find(|parent| mask & transition_bit(state, *parent) != 0)
@@ -396,7 +342,7 @@ fn representative_path(
         reference_offset -= usize::from(state != State::Insertion);
         state = previous;
     }
-    Ok(coordinates)
+    coordinates
 }
 
 /// Move each insertion to the lowest reference position that the evidence does
@@ -704,50 +650,26 @@ mod tests {
     }
 
     #[test]
-    fn spilled_tied_gap_keeps_representative_and_common_correspondence() {
-        use crate::runtime::memory::MemoryBudget;
-        // Removing one A can be placed anywhere inside the A run.
-        let root = tempfile::tempdir().unwrap();
-        let run = |name, limit| {
-            let dir = root.path().join(name);
-            std::fs::create_dir(&dir).unwrap();
-            let budget = MemoryBudget::new(limit).unwrap();
-            let mut scratch = FinalizerScratch::in_dir(&dir);
-            scratch.memory = Some(MemoryAccount::new(&budget, 0));
-            scratch.atoms = (0..151)
-                .map(|i| PreparedAtom {
-                    atom: EvidenceAtom::single(RawObservationId::new(
-                        crate::input::ReadRole::R1,
-                        i,
-                    )),
-                    likelihoods: [10, -10, -10, -10],
-                })
-                .collect();
-            scratch.reference = vec![prepare_reference_base(b'A'); 150];
-            let policy = AlignmentPolicy {
-                comparison: ComparisonPolicy::Dna,
-                substitution_cost: 4,
-                gap_open_cost: 5,
-                gap_extend_cost: 1,
-            };
-            let result = replay_banded(&mut scratch, 100, policy, (12, 12), 150 * 10 - 5).unwrap();
-            assert_eq!(dir.read_dir().unwrap().count(), 0);
-            (result, budget.snapshot().peak_bytes)
-        };
-        let (expected, bytes) = run("resident", 1 << 16);
-        assert_eq!(bytes, 152 * 25 * 2);
-        assert_eq!(expected.score, 150 * 10 - 5);
-        assert!(expected
-            .columns
-            .iter()
-            .any(|c| c.event == BaseEvent::Insertion));
-        for (name, limit, charged) in [("buffered", 4096, 4096), ("unbuffered", 1, 0)] {
-            let (actual, bytes) = run(name, limit);
-            assert_eq!(bytes, charged);
-            assert_eq!(actual.score, expected.score);
-            assert_eq!(actual.columns, expected.columns);
-            assert_eq!(actual.common_correspondence, expected.common_correspondence);
-        }
+    fn predecessor_credit_is_scoped_to_the_matrix() {
+        use crate::runtime::memory::MemoryError;
+        let budget = MemoryBudget::new(1024).unwrap();
+        let mut memory = MemoryAccount::new(&budget, 24);
+        memory.ensure(200).unwrap();
+        let matrix = PredecessorMatrix::new(20, 20, 3, Some(&memory)).unwrap();
+        assert_eq!(budget.snapshot().current_bytes, 1000);
+        assert!(matches!(
+            PredecessorMatrix::new(1, 1, 0, Some(&memory)),
+            Err(MapperError::Memory(MemoryError::MemoryUnavailable {
+                requested_bytes: 2,
+                ..
+            }))
+        ));
+        assert_eq!(budget.snapshot().current_bytes, 1000);
+        drop(matrix);
+        assert_eq!(budget.snapshot().current_bytes, 200);
+        let resident = PredecessorMatrix::new(20, 20, 3, None).unwrap();
+        assert_eq!(resident.masks.len(), 400);
+        assert_eq!(budget.snapshot().current_bytes, 200);
     }
 
     #[test]
@@ -1005,10 +927,6 @@ mod tests {
                 .map(|c| c.reference_coordinate)
                 .collect();
             assert!(paths.iter().any(|p| p.coordinates == representative));
-            assert_eq!(
-                representative_exact_span(&mut scratch, 0, p, selected_score).unwrap(),
-                (best, representative)
-            );
             for q in 0..n {
                 let expected = paths
                     .iter()

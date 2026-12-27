@@ -7,7 +7,6 @@ use crate::mapper::alignment_semantics::{
     emission_upper, gap_band, genomic_likelihoods, prepare_reference_base, EmissionUpper,
 };
 use crate::mapper::evidence::RawObservationId;
-use crate::mapper::finalizer::{representative_coordinates, FinalizerScratch};
 use crate::mapper::mapq::{margin_phred, sufficient};
 
 /// Scores of one atom against A, C, G, T and an unresolved reference base.
@@ -40,7 +39,8 @@ impl Mapper<'_> {
         relation: &Relation,
         groups: &[std::ops::Range<usize>],
         search_limited: bool,
-        scratch_dir: &std::path::Path,
+        scratch: &mut FinalizerScratch,
+        paths: &mut SelectedPaths,
     ) -> Result<Vec<bool>, MapperError> {
         let (selected, competitors) = candidates.split_first().expect("a selected placement");
         let mut dependent = vec![false; groups.len()];
@@ -53,8 +53,15 @@ impl Mapper<'_> {
                 continue;
             };
             let mut memory = self.scratch_account();
-            let methylated =
-                self.methylated_cpgs(relation, source, conversion, &mut memory, scratch_dir)?;
+            let methylated = self.methylated_cpgs(
+                relation,
+                source,
+                conversion,
+                &mut memory,
+                group.start,
+                scratch,
+                paths,
+            )?;
             if methylated.is_empty() {
                 continue;
             }
@@ -104,13 +111,16 @@ impl Mapper<'_> {
 
     /// Observations of the CpGs of a source that were read as methylated,
     /// in order. `memory` keeps the credit of the result.
+    #[allow(clippy::too_many_arguments)]
     fn methylated_cpgs(
         &self,
         relation: &Relation,
         source: &[Component],
         conversion: MethConversion,
         memory: &mut MemoryAccount,
-        scratch_dir: &std::path::Path,
+        first_component: usize,
+        scratch: &mut FinalizerScratch,
+        paths: &mut SelectedPaths,
     ) -> Result<Vec<RawObservationId>, MapperError> {
         let atoms: usize = source.iter().map(|s| s.end - s.first).sum();
         let longest = source.iter().map(|s| s.end - s.first).max().unwrap_or(0);
@@ -122,9 +132,9 @@ impl Mapper<'_> {
                 + source.len() * size_of::<i64>(),
         )?;
         let mut observations = Vec::with_capacity(2 * atoms);
-        let mut scratch = FinalizerScratch::in_dir(scratch_dir);
-        for s in source {
-            let coordinates = self.aligned_coordinates(relation, s, &mut scratch)?;
+        for (index, s) in source.iter().enumerate() {
+            let coordinates =
+                self.aligned_coordinates(relation, s, first_component + index, scratch, paths)?;
             for (q, coordinate) in (s.first..s.end).zip(coordinates) {
                 let Some(coordinate) = coordinate else {
                     continue;
@@ -150,7 +160,9 @@ impl Mapper<'_> {
         &self,
         relation: &Relation,
         s: &Component,
+        index: usize,
         scratch: &mut FinalizerScratch,
+        paths: &mut SelectedPaths,
     ) -> Result<Vec<Option<u64>>, MapperError> {
         let likelihoods = |q| {
             self.profiles
@@ -188,7 +200,8 @@ impl Mapper<'_> {
             gap_open_cost: self.policy.gap_open_cost,
             gap_extend_cost: self.policy.gap_extend_cost,
         };
-        let mut coordinates = representative_coordinates(
+        let columns = paths.reconstruct(
+            index,
             scratch,
             atoms,
             &reference,
@@ -197,6 +210,13 @@ impl Mapper<'_> {
             s.score,
             &memory,
         )?;
+        let mut coordinates = Vec::with_capacity(n);
+        coordinates.extend(
+            columns
+                .iter()
+                .filter(|c| c.atom.is_some())
+                .map(|c| c.reference_coordinate),
+        );
         if s.span.orientation == GenomicOrientation::Reverse {
             coordinates.reverse();
         }
@@ -623,7 +643,13 @@ mod tests {
                 let (score, operations, coordinates) = Paths::best(mapper, &relation, component);
                 component.score = score;
                 let actual = mapper
-                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                    .aligned_coordinates(
+                        &relation,
+                        &component,
+                        0,
+                        &mut FinalizerScratch::new(),
+                        &mut SelectedPaths::default(),
+                    )
                     .unwrap();
                 let displayed = left_aligned(mapper, &relation, &component, &coordinates);
                 shifted += usize::from(displayed != coordinates);
@@ -694,6 +720,95 @@ mod tests {
         along_reference(&displayed)
     }
 
+    /// Force state scoring with a competitor. Compare the complete record
+    /// with an independent reconstruction from raw observations.
+    fn check_shared_paths(
+        mapper: &mut Mapper<'_>,
+        relation: &Relation,
+        components: &[Component],
+        gapped: usize,
+    ) -> crate::fragment_record::FragmentRecord {
+        use crate::mapper::finalizer::finalize_fragment;
+        let budget = mapper.memory.budget.clone();
+        let before = budget.snapshot().current_bytes;
+        let score = components.iter().map(|c| c.score).sum::<i64>();
+        let competitor = ungapped(mapper, relation, 0, 0..2, 0);
+        let mut scratch = FinalizerScratch::new();
+        let mut capture = |reuse: bool| {
+            let found = Witnesses {
+                ranked: vec![
+                    Ranked {
+                        score,
+                        relation: relation.identity,
+                        components: components.to_vec(),
+                    },
+                    Ranked {
+                        score: score - (32 << 32),
+                        relation: relation.identity,
+                        components: vec![competitor],
+                    },
+                ],
+                overflow: Overflow::default(),
+                search_limited: false,
+                unsolved: Unsolved::default(),
+                _memory: mapper.scratch_account(),
+            };
+            scratch.banded_fills = 0;
+            scratch.tracebacks = 0;
+            let mut result = mapper.conclude(found, &mut scratch).unwrap();
+            assert_eq!(scratch.banded_fills, gapped);
+            assert_eq!(scratch.tracebacks, gapped);
+            if !reuse {
+                let held = budget.snapshot().current_bytes;
+                result.paths = SelectedPaths::default();
+                assert!(budget.snapshot().current_bytes < held);
+            }
+            scratch.admit_for(&result, &budget, 0).unwrap();
+            let record = finalize_fragment(
+                mapper.profiles.evidence,
+                result,
+                mapper.reference,
+                mapper.policy,
+                &mut scratch,
+            )
+            .unwrap()
+            .into_record();
+            let expected = if reuse { gapped } else { 2 * gapped };
+            assert_eq!(scratch.banded_fills, expected);
+            assert_eq!(scratch.tracebacks, expected);
+            scratch.retain_capacity_credit().unwrap();
+            assert_eq!(
+                budget.snapshot().current_bytes,
+                before + scratch.capacity_bytes()
+            );
+            record
+        };
+        let actual = capture(true);
+        assert_eq!(actual, capture(false));
+        actual
+    }
+
+    #[test]
+    fn gapped_pieces_share_one_traceback_each_across_clips_and_an_ungapped_piece() {
+        let reference = open_reference(&[b"TACCGAN", b"AGTT", b"TACGGAT"]);
+        let read = b"TACGATNAGTTNATCGTR".to_vec();
+        let reads = [(read.clone(), vec![b'I'; read.len()])];
+        with_mapper(&reference, &reads, CHEAP_GAPS, &budget(), |mapper| {
+            let relation = mapper.profiles.relation(RelationKey::SingleEnd);
+            let mut left = ungapped(mapper, &relation, 0, 0..6, 0);
+            left.span.end = 7;
+            left.score = Paths::best(mapper, &relation, left).0;
+            let middle = ungapped(mapper, &relation, 1, 7..11, 0);
+            let mut right = ungapped(mapper, &relation, 2, 12..18, 0);
+            right.span.end = 7;
+            right.span.orientation = Reverse;
+            right.comparison = ComparisonPolicy::Meth(G2A);
+            right.score = Paths::best(mapper, &relation, right).0;
+            let record = check_shared_paths(mapper, &relation, &[left, middle, right], 2);
+            assert_eq!(record.sources.len(), 3);
+        });
+    }
+
     /// The coordinate of each atom of one component, in fragment order, as the
     /// finalizer displays it.
     fn finalized_coordinates(
@@ -701,28 +816,7 @@ mod tests {
         relation: &Relation,
         component: Component,
     ) -> Vec<Option<u64>> {
-        use crate::mapper::finalizer::finalize_fragment;
-        let found = Witnesses {
-            ranked: vec![Ranked {
-                score: component.score,
-                relation: relation.identity,
-                components: vec![component],
-            }],
-            overflow: Overflow::default(),
-            search_limited: false,
-            unsolved: Unsolved::default(),
-            _memory: mapper.scratch_account(),
-        };
-        let result = mapper.conclude(found, &std::env::temp_dir()).unwrap();
-        let captured = finalize_fragment(
-            mapper.profiles.evidence,
-            result,
-            mapper.reference,
-            mapper.policy,
-            &mut FinalizerScratch::new(),
-        )
-        .unwrap();
-        let record = captured.into_record();
+        let record = check_shared_paths(mapper, relation, &[component], 1);
         let mut finalized: Vec<_> = (record.sources[0].columns().into_iter())
             .filter(|(raw, _)| *raw != [None; 2])
             .collect();
@@ -776,7 +870,13 @@ mod tests {
                     let (score, _, optimal) = Paths::best(mapper, &relation, component);
                     component.score = score;
                     let coordinates = mapper
-                        .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                        .aligned_coordinates(
+                            &relation,
+                            &component,
+                            0,
+                            &mut FinalizerScratch::new(),
+                            &mut SelectedPaths::default(),
+                        )
                         .unwrap();
                     let mut expected: Vec<_> = [Some(0), Some(1), None, None]
                         .into_iter()
@@ -842,7 +942,13 @@ mod tests {
                     }
                     component.score = score;
                     let coordinates = mapper
-                        .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                        .aligned_coordinates(
+                            &relation,
+                            &component,
+                            0,
+                            &mut FinalizerScratch::new(),
+                            &mut SelectedPaths::default(),
+                        )
                         .unwrap();
                     assert_eq!(coordinates, expected, "{comparison:?} {orientation:?}");
                     let finalized = finalized_coordinates(mapper, &relation, component);
@@ -853,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn a_predecessor_table_without_credit_gives_the_same_path() {
+    fn a_gapped_path_releases_its_credit_on_success_and_contention() {
         let mut state = 78;
         let contig: Vec<u8> = (0..300).map(|_| b"ACGT"[random(&mut state, 4)]).collect();
         let reference = open_reference(&[&contig]);
@@ -903,12 +1009,16 @@ mod tests {
                 policy,
             );
             let coordinates = || {
-                mapper
-                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
-                    .unwrap()
+                mapper.aligned_coordinates(
+                    &relation,
+                    &component,
+                    0,
+                    &mut FinalizerScratch::new(),
+                    &mut SelectedPaths::default(),
+                )
             };
             let before = budget.snapshot();
-            let resident = coordinates();
+            let resident = coordinates().unwrap();
             assert_eq!(resident[0], Some(40));
             assert_eq!(resident[n - 1], Some(239));
             assert_eq!(resident.iter().filter(|c| c.is_none()).count(), 3);
@@ -923,31 +1033,11 @@ mod tests {
                 .reserve(before.limit_bytes - before.current_bytes - needed + 1)
                 .unwrap();
             let filled = budget.snapshot().current_bytes;
-            assert_eq!(coordinates(), resident);
-            let after = budget.snapshot();
-            assert_eq!(after.current_bytes, filled);
-            // The spilled two-byte-per-cell table is replaced by one read block.
-            let (insertions, deletions) = gap_band(
-                n,
-                m,
-                emission_upper((0..n).map(|q| {
-                    mapper
-                        .profiles
-                        .genomic_likelihoods(&relation, q, Forward, component.comparison)
-                })),
-                component.score,
-                policy.gap_open_cost,
-                policy.gap_extend_cost,
-            );
-            let table = 2 * (n + 1) * (insertions + deletions + 1);
-            assert_eq!(
-                after.peak_bytes - filled,
-                needed - table + crate::runtime::temp_arena::READ_BLOCK_BYTES
-            );
-            // The rest holds the atoms, the reference and two score rows. It
-            // has no columns or common facts, as the finalizer would keep.
-            let rows = RefinementScratch::bytes(m);
-            assert!(needed - table <= 80 * n + 2 * m + rows, "{needed} {table}");
+            assert!(matches!(
+                coordinates(),
+                Err(MapperError::Memory(MemoryError::MemoryUnavailable { .. }))
+            ));
+            assert_eq!(budget.snapshot().current_bytes, filled);
             drop(held);
         });
     }
@@ -1015,24 +1105,16 @@ mod tests {
                     .reserve(before.limit_bytes - before.current_bytes)
                     .unwrap();
                 let actual = mapper
-                    .aligned_coordinates(&relation, &component, &mut FinalizerScratch::new())
+                    .aligned_coordinates(
+                        &relation,
+                        &component,
+                        0,
+                        &mut FinalizerScratch::new(),
+                        &mut SelectedPaths::default(),
+                    )
                     .unwrap();
                 drop(held);
-                let mut expected = representative_coordinates(
-                    &mut FinalizerScratch::new(),
-                    atoms.into_iter(),
-                    &bases,
-                    span.start,
-                    AlignmentPolicy {
-                        substitution_cost: CHEAP_GAPS.substitution_cost,
-                        comparison,
-                        gap_open_cost: CHEAP_GAPS.gap_open_cost,
-                        gap_extend_cost: CHEAP_GAPS.gap_extend_cost,
-                    },
-                    component.score,
-                    &mapper.scratch_account(),
-                )
-                .unwrap();
+                let mut expected: Vec<_> = (span.start..span.end).map(Some).collect();
                 if orientation == Reverse {
                     expected.reverse();
                 }
@@ -1108,7 +1190,8 @@ mod tests {
                 relation,
                 std::slice::from_ref(&group),
                 false,
-                &std::env::temp_dir(),
+                &mut FinalizerScratch::new(),
+                &mut SelectedPaths::default(),
             )
             .unwrap()[0]
     }
@@ -1143,7 +1226,9 @@ mod tests {
                             &[source],
                             C2T,
                             &mut mapper.scratch_account(),
-                            &std::env::temp_dir()
+                            0,
+                            &mut FinalizerScratch::new(),
+                            &mut SelectedPaths::default()
                         )
                         .unwrap(),
                     methylated
@@ -1234,7 +1319,9 @@ mod tests {
                             &[source],
                             C2T,
                             &mut memory,
-                            &std::env::temp_dir(),
+                            0,
+                            &mut FinalizerScratch::new(),
+                            &mut SelectedPaths::default(),
                         )
                         .unwrap();
                     let gain = mapper

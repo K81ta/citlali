@@ -3,8 +3,6 @@
 //! Expand only the selected canonical identity into a representative traceback and
 //! the bases that all optimal ones share, constructing `FragmentRecord` directly.
 
-use std::io;
-
 use crate::fragment::{FragmentEvidenceView, FragmentExtent};
 use crate::fragment_record::{
     AlignedInterval, AlignedOp, AlignedSource, CapturedFragmentRecord, ChemistryComparison,
@@ -34,9 +32,9 @@ use common::Certainty;
 mod detail;
 mod terminal;
 
+use detail::detail_exact_span;
 #[cfg(test)]
 pub(super) use detail::left_align_exhaustively;
-use detail::{detail_exact_span, representative_exact_span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FinalizedColumn {
@@ -115,8 +113,11 @@ struct PreparedAtom {
 }
 
 #[derive(Default)]
-pub(crate) struct FinalizerScratch<'a> {
-    scratch_dir: std::borrow::Cow<'a, std::path::Path>,
+pub(crate) struct FinalizerScratch {
+    #[cfg(test)]
+    pub(super) banded_fills: usize,
+    #[cfg(test)]
+    pub(super) tracebacks: usize,
     atoms: Vec<PreparedAtom>,
     reference: Vec<PreparedReferenceBase>,
     row_current: Vec<[i64; 3]>,
@@ -135,20 +136,10 @@ fn grown(capacity: usize, required: usize) -> usize {
     }
 }
 
-impl<'a> FinalizerScratch<'a> {
-    pub(crate) fn in_dir(dir: &'a std::path::Path) -> Self {
-        Self {
-            scratch_dir: dir.into(),
-            ..Self::default()
-        }
-    }
-
+impl FinalizerScratch {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self {
-            scratch_dir: std::env::temp_dir().into(),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     pub(crate) fn admit_for(
@@ -180,7 +171,9 @@ impl<'a> FinalizerScratch<'a> {
         self.admit_lengths(
             query,
             reference,
-            placement_units,
+            placement_units
+                .saturating_mul(512)
+                .saturating_sub(proof.paths.column_bytes),
             budget,
             progress_reserve_bytes,
         )
@@ -190,7 +183,7 @@ impl<'a> FinalizerScratch<'a> {
         &mut self,
         query: usize,
         reference: usize,
-        placement_units: usize,
+        detail_bytes: usize,
         budget: &MemoryBudget,
         progress_reserve_bytes: usize,
     ) -> Result<(), MapperError> {
@@ -219,30 +212,10 @@ impl<'a> FinalizerScratch<'a> {
             )
             // Detailed legal-chemistry alternatives, the certainty of the bases
             // and the accumulator coexist during one placement.
-            .saturating_add(placement_units.saturating_mul(512))
+            .saturating_add(detail_bytes)
             .saturating_add(4096);
         self.memory
             .get_or_insert_with(|| MemoryAccount::new(budget, progress_reserve_bytes))
-            .ensure(bytes)?;
-        Ok(())
-    }
-
-    /// Admit only what the representative path of one piece uses.
-    fn admit_representative_lengths(
-        &mut self,
-        query: usize,
-        reference: usize,
-        memory: &MemoryAccount,
-    ) -> Result<(), MapperError> {
-        let bytes = grown(self.atoms.capacity(), query) * size_of::<PreparedAtom>()
-            + grown(self.reference.capacity(), reference) * size_of::<PreparedReferenceBase>()
-            + (grown(self.row_current.capacity(), reference + 1)
-                + grown(self.row_previous.capacity(), reference + 1))
-                * size_of::<[i64; 3]>();
-        self.memory
-            .get_or_insert_with(|| {
-                MemoryAccount::new(&memory.budget, memory.progress_reserve_bytes)
-            })
             .ensure(bytes)?;
         Ok(())
     }
@@ -364,6 +337,7 @@ pub(crate) fn finalize_fragment(
         mapq_evidence,
         mut component_confidence,
         state_dependent,
+        mut paths,
         ..
     } = proof;
     let Some(first) = best else {
@@ -394,7 +368,7 @@ pub(crate) fn finalize_fragment(
         search_limited,
         ..build_record_shell(evidence)
     };
-    let detailed = detail_placement(evidence, &first, reference, policy, scratch)?;
+    let detailed = detail_placement(evidence, &first, reference, policy, scratch, &mut paths)?;
     // Only methylation evidence asks which bases are certain. BAM records and
     // duplicate keys come from the alignment itself, so DNA mode skips this.
     let certain = if (first.segments.iter())
@@ -552,7 +526,11 @@ fn detail_placement(
     reference: &CanonicalReference,
     policy: WholeFragmentScorePolicy,
     scratch: &mut FinalizerScratch,
+    paths: &mut SelectedPaths,
 ) -> Result<DetailedPlacement, MapperError> {
+    // State visits anchored pieces in placement order. Clipped runs have no path.
+    let mut component = 0;
+    let mut prepared = paths.details.drain(..).peekable();
     let mut segments = Vec::with_capacity(placement.segments.len());
     let mut transitions = Vec::with_capacity(placement.segments.len().saturating_sub(1));
     let mut previous_mate = None;
@@ -588,14 +566,24 @@ fn detail_placement(
         );
         let mut pieces = Vec::with_capacity(segment.pieces.len());
         for piece in &segment.pieces {
-            let detail = detail_piece(
-                evidence,
-                piece,
-                reference,
-                segment.comparison,
-                policy,
-                scratch,
-            )?;
+            let cached = piece.span.and_then(|_| {
+                let index = component;
+                component += 1;
+                prepared
+                    .next_if(|(i, _)| *i == index)
+                    .map(|(_, detail)| detail)
+            });
+            let detail = match cached {
+                Some(detail) => detail,
+                None => detail_piece(
+                    evidence,
+                    piece,
+                    reference,
+                    segment.comparison,
+                    policy,
+                    scratch,
+                )?,
+            };
             pieces.push(DetailedPiece {
                 span: piece.span,
                 score: detail.score,
@@ -627,6 +615,7 @@ fn detail_placement(
             "selected fragment alignment score differs from exact CIGAR reconstruction"
         );
     }
+    debug_assert!(prepared.next().is_none());
     Ok(DetailedPlacement {
         relation: placement.relation,
         segments,
@@ -669,34 +658,65 @@ fn detail_piece(
         gap_extend_cost: policy.gap_extend_cost,
     };
     detail_exact_span(scratch, span.start, alignment_policy, piece.score)
-        .map_err(|error: io::Error| MapperError::Invalid(error.to_string()))
 }
 
-/// The reference coordinate of each atom on the representative path, or `None`
-/// for an insertion. Atoms are given and returned along the ascending reference.
-/// The caller holds the credit of the result.
-pub(super) fn representative_coordinates(
-    scratch: &mut FinalizerScratch,
-    atoms: impl ExactSizeIterator<Item = (EvidenceAtom, [i64; 4])>,
-    reference: &[u8],
-    start: u64,
-    policy: AlignmentPolicy,
-    score: i64,
-    memory: &MemoryAccount,
-) -> Result<Vec<Option<u64>>, MapperError> {
-    scratch.admit_representative_lengths(atoms.len(), reference.len(), memory)?;
-    scratch.atoms.clear();
-    scratch
-        .atoms
-        .extend(atoms.map(|(atom, likelihoods)| PreparedAtom { atom, likelihoods }));
-    scratch.reference.clear();
-    scratch
-        .reference
-        .extend(reference.iter().map(|&base| prepare_reference_base(base)));
-    let (found, coordinates) = representative_exact_span(scratch, start, policy, score)
-        .map_err(|error| MapperError::Invalid(error.to_string()))?;
-    debug_assert_eq!(found, score);
-    Ok(coordinates)
+/// Gapped pieces already expanded for state scoring, in selected component
+/// order. Their columns live through record construction, even when the worker
+/// reuses its rolling rows for a different piece.
+#[derive(Default)]
+pub(super) struct SelectedPaths {
+    details: Vec<(usize, ExactDetail)>,
+    column_bytes: usize,
+    memory: Option<MemoryAccount>,
+}
+
+impl SelectedPaths {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconstruct(
+        &mut self,
+        index: usize,
+        scratch: &mut FinalizerScratch,
+        atoms: impl ExactSizeIterator<Item = (EvidenceAtom, [i64; 4])>,
+        reference: &[u8],
+        start: u64,
+        policy: AlignmentPolicy,
+        score: i64,
+        memory: &MemoryAccount,
+    ) -> Result<&[FinalizedColumn], MapperError> {
+        let (n, m) = (atoms.len(), reference.len());
+        let account = self.memory.get_or_insert_with(|| {
+            MemoryAccount::new(&memory.budget, memory.progress_reserve_bytes)
+        });
+        let entries = grown(self.details.capacity(), self.details.len() + 1)
+            * size_of::<(usize, ExactDetail)>();
+        let columns = (n + m) * size_of::<FinalizedColumn>();
+        let common = n * size_of::<(EvidenceAtom, Option<u64>)>();
+        account.ensure(entries + self.column_bytes + common + 2 * columns)?;
+        // The original and normalized coordinates coexist during traceback.
+        scratch.admit_lengths(
+            n,
+            m,
+            2 * n * size_of::<Option<u64>>(),
+            &memory.budget,
+            memory.progress_reserve_bytes,
+        )?;
+        scratch.atoms.clear();
+        scratch
+            .atoms
+            .extend(atoms.map(|(atom, likelihoods)| PreparedAtom { atom, likelihoods }));
+        scratch.reference.clear();
+        scratch
+            .reference
+            .extend(reference.iter().map(|&base| prepare_reference_base(base)));
+        let detail = detail_exact_span(scratch, start, policy, score);
+        scratch.retain_capacity_credit()?;
+        let detail = detail?;
+        debug_assert_eq!(detail.score, score);
+        self.column_bytes += common + columns * (1 + usize::from(detail.optimal_columns.is_some()));
+        self.details.push((index, detail));
+        account.ensure(crate::runtime::memory::vec_bytes(&self.details) + self.column_bytes)?;
+        Ok(&self.details.last().unwrap().1.columns)
+    }
 }
 
 fn prepare_piece(
