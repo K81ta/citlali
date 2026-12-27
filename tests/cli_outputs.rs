@@ -311,10 +311,13 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
             .iter()
             .map(|&b| if mode == "meth" && b == b'C' { b'T' } else { b })
             .collect();
-        write_pair(
-            paths,
-            [&sequence[8..40], &reverse_complement(&sequence[24..54])],
-        );
+        // Leave a gap for DNA and retain overlapping CpGs for methylation.
+        let (left, right) = if mode == "dna" {
+            (&sequence[..32], &sequence[38..70])
+        } else {
+            (&sequence[8..40], &sequence[24..54])
+        };
+        write_pair(paths, [left, &reverse_complement(right)]);
         for (mate, path) in paths.iter().enumerate() {
             let first = fs::read_to_string(path).unwrap();
             let (_, tail) = first.split_once('\n').unwrap();
@@ -339,7 +342,18 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
         cli::assert_success(&run_read(mode, &reference, paths, &separate, &flags));
         for (directory, copies, policy) in [(&baseline, 1, "coordinate"), (&separate, 2, "none")] {
             let report = read_report(directory, "run");
-            assert_eq!(report["mapping_summary"]["molecule_grouping"], policy);
+            let mapping = &report["mapping_summary"];
+            assert_eq!(mapping["molecule_grouping"], policy);
+            let mapq = mapping["fragment_mapq"].as_array().unwrap();
+            assert_eq!(mapq.len(), 61);
+            assert_eq!(mapq.iter().map(|n| n.as_u64().unwrap()).sum::<u64>(), 2);
+            assert_eq!(mapping["mapped"], 2);
+            let mut spans = vec![0; 101];
+            if mode == "dna" {
+                spans[6] = 2; // Both copies span 70 bp before duplicate selection.
+                assert_eq!(mapping["fragment_lengths"]["resolved"], 0);
+            }
+            assert_eq!(mapping["outer_5p_spans"], serde_json::json!(spans));
             assert_eq!(report["execution_summary"]["molecule_grouping"], policy);
             let mut reader = noodles_bam::io::reader::Builder
                 .build_from_path(directory.join("alignments.bam"))

@@ -14,6 +14,8 @@ Every run reports the mapping summary. A run without `--no-fragments` stores the
 | `fragments` | Total FragmentRecords |
 | `mapped`, `unmapped` | Fragment-level mapping outcomes |
 | `counts` | Physical, search, component, and identity counts |
+| `fragment_mapq` | Counts of mapped fragments by fragment MAPQ, from 0 through 60 |
+| `outer_5p_spans` | Binned estimates of outer 5′ span for eligible non-overlapping pairs, omitted for single-end input |
 | `fragment_lengths` | Physical length distribution of mapped fragments with a resolved length, before duplicate selection |
 | `bisulfite_strands` | OT, CTOT, CTOB and OB counts before duplicate grouping; omitted in DNA mode |
 | `end_intervals` | `trim`, `ignore`, `trim_3p` and `ignore_3p` lengths recorded by the original run, each in R1,R2 order, and `end_3p`, where the 3′ lengths start (`read` or `fragment`) |
@@ -37,6 +39,22 @@ Physical counts describe the original observations and inferred geometry of each
 | `unresolved_pairs` | Pairs with no resolved fragment length or adapter-supported mate boundary |
 | `short_insert` | Physical fragment shorter than both original read lengths |
 | `technical_observations` | Read bases past the end of the fragment, such as adapter |
+
+### `fragment_mapq`
+
+The array has 61 entries. Index `q` counts mapped fragments with [fragment MAPQ](bam.md#estimated-mapq) equal to `q`. Each single-end read or pair contributes once, even if its alignment is split. Tied placements count at zero. Unmapped fragments are excluded, so the sum equals `mapping_summary.mapped`. A BAM alignment carries the MAPQ of its own source, which can differ from the fragment score.
+
+HTML shows the percentage of mapped fragments with fragment MAPQ ≥ 20 and the number of mapped fragments. The numerator sums entries 20 through 60. With no mapped fragments the percentage is unavailable. MAPQ is an estimate of placement confidence and does not guarantee accuracy at every base.
+
+### `outer_5p_spans`
+
+For paired-end input, the array has 101 entries. Indices 0 through 99 cover 1–10, 11–20, …, 991–1,000 bp. Index 100 includes every span ≥1,001 bp. The sum counts pairs with an estimated span. All entries are zero if no pair qualifies.
+
+A pair contributes once when its physical length is unresolved and both mates map to one untied, nonchimeric source with one aligned piece per mate. The mates must face inward and their reference alignments may touch but cannot overlap. There is no minimum MAPQ. Pairs with a missing alignment, split placement or tie are excluded.
+
+The span is the distance between the two [unclipped outer 5′ ends](bam.md#duplicate-marking). Projecting clipped bases can put either end outside the contig. Clipping and differences between the sample and reference can affect the estimate. These spans describe only the qualifying pairs and never enter `fragment_lengths`. When any pairs qualify, HTML shows their count and the bin containing the median span, using the lower middle observation for an even count.
+
+Both `fragment_mapq` and `outer_5p_spans` count before duplicate selection, including duplicate copies. Output selection and duplicate grouping settings leave both distributions unchanged on run and export. Neither distribution estimates library complexity.
 
 ### `fragment_lengths`
 

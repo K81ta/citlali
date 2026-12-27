@@ -807,6 +807,12 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
         report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
         2
     );
+    let mut mapq = vec![0; 61];
+    mapq[0] = 2;
+    assert_eq!(
+        report["mapping_summary"]["fragment_mapq"],
+        serde_json::json!(mapq)
+    );
     let per_contig = &report["execution_summary"]["per_contig"];
     assert_eq!(per_contig["multi_contig_fragments"], 2);
     let rows = per_contig["contigs"].as_array().unwrap();

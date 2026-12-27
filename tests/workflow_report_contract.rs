@@ -77,6 +77,9 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     assert_eq!(mapping["citlali_version"], "0.1.0-test-producer");
     assert!(mapping["methylation_directionality"].is_null());
     assert_eq!(mapping["mapped"], 1);
+    let mut mapq = vec![0; 61];
+    mapq[60] = 1;
+    assert_eq!(mapping["fragment_mapq"], serde_json::json!(mapq));
     assert_eq!(
         mapping["fragment_lengths"],
         serde_json::json!({

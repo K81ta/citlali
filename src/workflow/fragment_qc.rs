@@ -1,0 +1,234 @@
+//! Placement confidence and unresolved paired spans before duplicate grouping.
+use crate::fragment_record::{FragmentRecord, GenomicOrientation, MappingState};
+use crate::input::ReadRole;
+use crate::report::{FRAGMENT_MAPQ_BINS, OUTER_5P_BINS, OUTER_5P_BIN_WIDTH};
+
+pub(super) struct Counts {
+    pub(super) mapq: Vec<u64>,
+    pub(super) spans: Option<Vec<u64>>,
+}
+
+impl Counts {
+    pub(super) fn new(paired: bool) -> Self {
+        Self {
+            mapq: vec![0; FRAGMENT_MAPQ_BINS],
+            spans: paired.then(|| vec![0; OUTER_5P_BINS]),
+        }
+    }
+
+    pub(super) fn add(&mut self, bins: Bins) {
+        if let Some(score) = bins.mapq {
+            self.mapq[usize::from(score)] += 1;
+        }
+        if let (Some(counts), Some(bin)) = (&mut self.spans, bins.span) {
+            counts[usize::from(bin)] += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Bins {
+    mapq: Option<u8>,
+    span: Option<u8>,
+}
+
+impl Bins {
+    pub(super) fn prepare(record: &FragmentRecord) -> Result<Self, String> {
+        if record.state() == MappingState::Unmapped {
+            return Ok(Self::default());
+        }
+        if usize::from(record.mapq) >= FRAGMENT_MAPQ_BINS {
+            return Err(format!(
+                "fragment {} has MAPQ {} outside 0..={}",
+                record.ordinal,
+                record.mapq,
+                FRAGMENT_MAPQ_BINS - 1
+            ));
+        }
+        Ok(Self {
+            mapq: Some(record.mapq),
+            span: outer_span(record).map(span_bin),
+        })
+    }
+}
+
+fn span_bin(bp: u64) -> u8 {
+    ((bp - 1) / OUTER_5P_BIN_WIDTH as u64).min((OUTER_5P_BINS - 1) as u64) as u8
+}
+
+fn outer_span(record: &FragmentRecord) -> Option<u64> {
+    let [source] = record.sources.as_slice() else {
+        return None;
+    };
+    if record.r2.is_none()
+        || record.physical.fragment_length.is_some()
+        || record.equal_best_distinct_identity
+        || source.tied
+    {
+        return None;
+    }
+    let [left, right] = match source.orientation {
+        GenomicOrientation::Forward => [ReadRole::R1, ReadRole::R2],
+        GenomicOrientation::Reverse => [ReadRole::R2, ReadRole::R1],
+    };
+    let single_piece = |role| {
+        let mut pieces = source.mate_alignments(role);
+        let piece = pieces.next()?;
+        pieces.next().is_none().then_some(piece)
+    };
+    if single_piece(left)?.last()?.reference_end() > single_piece(right)?.first()?.reference_start {
+        return None;
+    }
+    let start = record.molecule_endpoint(left)?.unclipped_5p;
+    let end = record.molecule_endpoint(right)?.unclipped_5p;
+    (start < end).then(|| end.abs_diff(start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fragment_record::{
+        AlignedInterval, AlignedOp, AlignedSource, ChemistryComparison, RawTemplateRead,
+    };
+
+    fn aligned(pos: u64, starts: [Option<u32>; 2]) -> AlignedInterval {
+        AlignedInterval {
+            op: AlignedOp::Match { certain: true },
+            length: 5,
+            read_start: starts,
+            reference_start: pos,
+        }
+    }
+
+    fn pair() -> FragmentRecord {
+        let read = RawTemplateRead {
+            sequence: vec![b'A'; 20],
+            quality: vec![b'I'; 20],
+            template_end: 20,
+        };
+        FragmentRecord {
+            ordinal: 7,
+            qname: b"pair".to_vec(),
+            r1: read.clone(),
+            r2: Some(read),
+            physical: Default::default(),
+            equal_best_distinct_identity: false,
+            search_limited: true,
+            mapq: 0,
+            sources: vec![AlignedSource {
+                contig_id: 0,
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::G2A,
+                mapq: 37,
+                tied: false,
+                state_dependent: false,
+                has_shared_coordinates: false,
+                acceptance: None,
+                intervals: vec![aligned(0, [Some(3), None]), aligned(5, [None, Some(6)])],
+            }],
+        }
+    }
+
+    #[test]
+    fn mapped_scores_count_once_per_fragment_and_invalid_scores_fail() {
+        let mut counts = Counts::new(true);
+        let mut record = pair();
+        counts.add(Bins::prepare(&record).unwrap());
+        record.equal_best_distinct_identity = true;
+        counts.add(Bins::prepare(&record).unwrap());
+        record.equal_best_distinct_identity = false;
+        record.mapq = 60;
+        record.sources.push(record.sources[0].clone());
+        counts.add(Bins::prepare(&record).unwrap());
+        record.mapq = 61;
+        assert!(Bins::prepare(&record).is_err());
+        record.mapq = 255;
+        assert!(Bins::prepare(&record).is_err());
+        record.sources.clear();
+        counts.add(Bins::prepare(&record).unwrap());
+        assert_eq!(counts.mapq.len(), 61);
+        assert_eq!(counts.mapq.iter().sum::<u64>(), 3);
+        assert_eq!((counts.mapq[0], counts.mapq[60]), (2, 1));
+        let spans = counts.spans.unwrap();
+        assert_eq!(spans.len(), 101);
+        assert_eq!(spans.iter().sum::<u64>(), 1);
+        assert_eq!(spans[1], 1);
+
+        let mut single = pair();
+        single.r2 = None;
+        single.sources[0].intervals.pop();
+        single.mapq = 19;
+        let mut counts = Counts::new(false);
+        counts.add(Bins::prepare(&single).unwrap());
+        assert_eq!(counts.mapq[19], 1);
+        assert!(counts.spans.is_none());
+    }
+
+    #[test]
+    fn touching_mates_use_unclipped_ends_in_both_orientations() {
+        let mut record = pair();
+        // The aligned intervals meet at 5, but the raw ends are -3 and 12.
+        assert_eq!(outer_span(&record), Some(15));
+        record.sources[0].orientation = GenomicOrientation::Reverse;
+        for interval in &mut record.sources[0].intervals {
+            interval.read_start.swap(0, 1);
+        }
+        assert_eq!(outer_span(&record), Some(15));
+        record.sources[0].intervals[1].reference_start = 1 << 40;
+        assert_eq!(Bins::prepare(&record).unwrap().span, Some(100));
+    }
+
+    #[test]
+    fn span_bins_include_their_upper_boundary_and_saturate() {
+        assert_eq!(
+            [1, 10, 11, 20, 21, 990, 991, 1000, 1001, u64::MAX].map(span_bin),
+            [0, 0, 1, 1, 2, 98, 99, 99, 100, 100]
+        );
+    }
+
+    #[test]
+    fn spans_require_unresolved_untied_disjoint_inward_pairs() {
+        let excluded = |change: fn(&mut FragmentRecord)| {
+            let mut record = pair();
+            change(&mut record);
+            assert_eq!(outer_span(&record), None);
+        };
+        excluded(|r| r.physical.fragment_length = Some(15));
+        excluded(|r| r.equal_best_distinct_identity = true);
+        excluded(|r| r.sources[0].tied = true);
+        excluded(|r| r.r2 = None);
+        excluded(|r| r.sources[0].intervals.truncate(1));
+        excluded(|r| r.sources[0].intervals[1].reference_start = 4);
+        excluded(|r| {
+            r.sources[0].intervals[0].read_start = [None, Some(6)];
+            r.sources[0].intervals[1].read_start = [Some(3), None];
+        });
+        excluded(|r| {
+            let mut other = r.sources[0].clone();
+            other.contig_id = 1;
+            r.sources.push(other);
+        });
+    }
+
+    #[test]
+    fn internal_deletions_preserve_a_piece_but_raw_or_reference_gaps_split_it() {
+        let mut record = pair();
+        record.sources[0].intervals = vec![
+            aligned(0, [Some(3), None]),
+            AlignedInterval {
+                op: AlignedOp::Deletion,
+                length: 2,
+                read_start: [None; 2],
+                reference_start: 5,
+            },
+            aligned(7, [Some(8), None]),
+            aligned(15, [None, Some(6)]),
+        ];
+        assert_eq!(outer_span(&record), Some(25));
+        record.sources[0].intervals[2].read_start[0] = Some(9);
+        assert_eq!(outer_span(&record), None);
+        record.sources[0].intervals[2].read_start[0] = Some(8);
+        record.sources[0].intervals.remove(1);
+        assert_eq!(outer_span(&record), None);
+    }
+}

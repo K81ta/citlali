@@ -22,6 +22,10 @@ pub struct WorkflowSummary {
     pub execution_summary: ExecutionReport,
 }
 
+pub(crate) const FRAGMENT_MAPQ_BINS: usize = 61;
+pub(crate) const OUTER_5P_BIN_WIDTH: usize = 10;
+pub(crate) const OUTER_5P_BINS: usize = 101;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MappingReport {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -34,6 +38,11 @@ pub struct MappingReport {
     pub unmapped: u64,
     pub counts: MappingCounts,
     pub fragment_lengths: FragmentLengthReport,
+    /// Mapped fragments by placement MAPQ, before duplicate grouping.
+    pub fragment_mapq: Vec<u64>,
+    /// Unresolved, disjoint inward pairs by unclipped span, with a final overflow bin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outer_5p_spans: Option<Vec<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bisulfite_strands: Option<BisulfiteStrandCounts>,
     pub end_intervals: FragmentEndIntervals,
@@ -250,6 +259,8 @@ mod tests {
                     ..Default::default()
                 },
                 fragment_lengths: FragmentLengthReport::default(),
+                fragment_mapq: vec![0; FRAGMENT_MAPQ_BINS],
+                outer_5p_spans: Some(vec![0; OUTER_5P_BINS]),
                 bisulfite_strands: None,
                 end_intervals: FragmentEndIntervals::default(),
                 molecule_grouping: MoleculeGroupingPolicy::Coordinate,
