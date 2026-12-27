@@ -161,11 +161,11 @@ fn complete_result(candidate: Placement) -> MappingResult {
                     })
                     .collect(),
             },
-            evidence: MapqEvidence::new(candidate.score, None),
+            evidence: MapqEvidence::new(candidate.score, None, 60),
         })
         .collect();
     MappingResult {
-        mapq_evidence: Some(MapqEvidence::new(candidate.score, None)),
+        mapq_evidence: Some(MapqEvidence::new(candidate.score, None, 60)),
         component_confidence,
         paths: SelectedPaths::default(),
         state_dependent: vec![false; candidate.segments.len()],

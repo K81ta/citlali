@@ -210,6 +210,7 @@ impl<'a> Profiles<'a> {
                 ReadRole::R2 => second + id.raw_offset(),
             })
     }
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn seed_supported(
         &self,
         windows: &CandidateWindows,

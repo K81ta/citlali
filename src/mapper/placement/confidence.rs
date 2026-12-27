@@ -55,9 +55,10 @@ impl Mapper<'_> {
         for group in groups {
             let first = &selected.components[group.start];
             let mut pieces = Vec::with_capacity(group.len());
-            let mut physical_atoms = 0;
-            let mut seed_supported_atoms = 0;
-            for component in &selected.components[group.clone()] {
+            let source = &selected.components[group.clone()];
+            let score = source.iter().map(|piece| piece.score).sum();
+            let mut evidence = MapqEvidence::for_source(selected.score, score, self.floor);
+            for component in source {
                 let raw_intervals = ReadRole::ALL.map(|role| {
                     (self.profiles.evidence).observation_interval(
                         role,
@@ -65,20 +66,19 @@ impl Mapper<'_> {
                         relation.length,
                     )
                 });
-                physical_atoms += (component.end - component.first) as u64;
-                seed_supported_atoms += (component.first..component.end)
-                    .filter(|&q| self.profiles.seed_supported(&self.windows, relation, q))
-                    .count() as u64;
+                #[cfg(any(test, feature = "diagnostics"))]
+                {
+                    evidence.physical_atoms += (component.end - component.first) as u64;
+                    evidence.seed_supported_atoms += (component.first..component.end)
+                        .filter(|&q| self.profiles.seed_supported(&self.windows, relation, q))
+                        .count() as u64;
+                }
                 pieces.push(ComponentAssignmentPiece {
                     shared_reference_range: None,
                     reference_range: component.span.start..component.span.end,
                     raw_intervals,
                 });
             }
-            let mut evidence = MapqEvidence::new(selected.score, None);
-            evidence.physical_atoms = physical_atoms;
-            evidence.seed_supported_atoms = seed_supported_atoms;
-            let source = &selected.components[group.clone()];
             evidence.unresolved_competitor = anchors.iter().any(|a| {
                 a.sampling.marked()
                     && supports_source(a, (discovery_length, relation.length), source)
@@ -103,7 +103,10 @@ impl Mapper<'_> {
                     continue;
                 }
                 component.evidence.bound_competitor(competitor.score);
-                component.evidence.observed_competitors += 1;
+                #[cfg(any(test, feature = "diagnostics"))]
+                {
+                    component.evidence.observed_competitors += 1;
+                }
             }
         }
         // A base counts only where every close competitor places it at the same

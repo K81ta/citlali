@@ -420,6 +420,7 @@ impl<'a> Mapper<'a> {
         };
         found.merge(self, solution, 0)?;
         found.search_limited |= incumbent.found.search_limited;
+        #[cfg(any(test, feature = "diagnostics"))]
         self.windows.adopt_seeds(&incumbent.windows);
         self.incumbent = Some(incumbent);
         Ok(())
@@ -562,9 +563,6 @@ impl<'a> Mapper<'a> {
             .ensure(witness_bytes(&candidates) + unsolved.bytes() + vec_bytes(&groups))?;
         result.equal_best_distinct_identity = tied;
         let key = selected.relation;
-        let mut features = crate::mapper::mapq::MapqEvidence::new(selected.score, second);
-        features.observed_competitors = candidates.len().saturating_sub(1) as u64;
-        features.physical_atoms = relation.length as u64;
         let atoms = relation.length;
         let components = selected.components.len();
         let sources = groups.len();
@@ -628,9 +626,6 @@ impl<'a> Mapper<'a> {
             relation.length,
             &mut segments.last_mut().expect("nonempty placement").pieces,
         );
-        features.seed_supported_atoms = (0..relation.length)
-            .filter(|&q| self.profiles.seed_supported(&self.windows, &relation, q))
-            .count() as u64;
         result.component_confidence = self.component_confidence(
             &candidates,
             overflow,
@@ -664,6 +659,23 @@ impl<'a> Mapper<'a> {
             &relation,
             &groups,
         );
+        // Confidence in the entire placement cannot exceed the support
+        // for its weakest source. Competition still uses the whole objective.
+        let mut features = result
+            .component_confidence
+            .iter()
+            .map(|component| component.evidence)
+            .min_by_key(|evidence| evidence.support_cap)
+            .expect("a placement has a source");
+        features.best_competitor_score = second;
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            features.observed_competitors = candidates.len().saturating_sub(1) as u64;
+            features.physical_atoms = relation.length as u64;
+            features.seed_supported_atoms = (0..relation.length)
+                .filter(|&q| self.profiles.seed_supported(&self.windows, &relation, q))
+                .count() as u64;
+        }
         features.unresolved_competitor = result
             .component_confidence
             .iter()

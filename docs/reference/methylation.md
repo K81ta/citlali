@@ -173,15 +173,15 @@ Each length applies to one read. If only one mate leaves out a position, the bas
 
 ### Confidence of the placement
 
-A base counts only when its position in the reference is certain enough: **every close competitor must place it at the same reference coordinate**, on the same strand and with the same conversion. A competitor is any other placement of the fragment whose score margin is below 20 Phred, or below 30 after a [limited search](placement.md#limits-of-the-search). If there is none, all bases of the source qualify.
+A base counts only when its position in the reference is certain enough: **every close competitor must place it at the same reference coordinate**, on the same strand and with the same conversion. A competing fragment placement is close if it ties or if the truncated score margin is below 20 Phred, or below 30 Phred after a [limited search](placement.md#limits-of-the-search). If there is none, all bases of the source pass this coordinate test.
 
 This rule is separate from the [MAPQ of the BAM record](bam.md#estimated-mapq), which describes a source as a whole. A source can have a high MAPQ although a close competitor moves a few of its bases, for example at a junction that can shift by three bases. Those bases do not count. In the other direction, the bases that all close competitors share can count although the MAPQ is low.
 
 The source must also meet these conditions:
 
-- It has at least 20 aligned, seed-supported positions.
-- It has no [unresolved competitor](placement.md#limits-of-the-search).
-- If the fragment ties after a limited search, the source covers the whole template part of at least one read.
+- The [support cap](bam.md#estimated-mapq) must be at least 20 before competition and the limited-search deduction. In the general search, the sum of the source’s piece scores must exceed the [validity floor](placement.md#searching-for-candidates) by at least 20 Phred after truncation. On the ungapped fast path, at least 20 aligned columns must remain after clipping. Mismatches count, and a merged overlap counts once.
+- The source has no [unresolved competitor](placement.md#searching-for-candidates).
+- If the fragment ties after a limited search, one piece of the source must cover the entire template part of at least one read.
 
 Some bases are left out to be safe:
 
@@ -191,7 +191,7 @@ Some bases are left out to be safe:
 
 ### Tied placements
 
-Equally good placements are close competitors, so the [same rule](#confidence-of-the-placement) applies. A genomic source that ties has MAPQ 0 in the BAM. Another source of the same fragment can still contribute to cytosine counts and M-bias if no close competitor moves its bases. So can the part of a tied source that all close competitors share, such as a unique mate whose partner fits two copies nearby. This applies to ties resolved by the general search. A tie settled by the [ungapped fast path](placement.md#searching-for-candidates) records no shared part and contributes no calls. Bases that differ between the placements never contribute.
+Equally good placements are close competitors, so the [same rule](#confidence-of-the-placement) applies. A genomic source that ties has MAPQ 0 in the BAM. Another source of the same fragment can still contribute to cytosine counts and M-bias if no close competitor moves its bases. So can the part of a tied source that all close competitors share, such as a unique mate whose partner fits two copies nearby. The general search records these shared intervals even for a source with MAPQ 0, and the same support requirements apply. A tie settled by the [ungapped fast path](placement.md#searching-for-candidates) records no shared part and contributes no calls. Bases that differ between the placements never contribute.
 
 The rule for each base is the same for single-end and paired reads, with coordinate grouping and with `--no-dedup`. Qualifying observations from either mate can contribute in CpG and non-CpG contexts. These rules do not change the BAM placement or PAT eligibility.
 

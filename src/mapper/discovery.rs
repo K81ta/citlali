@@ -21,6 +21,7 @@ enum RouteEvidence {
     Raw(ObservedBlock),
     Physical {
         first: usize,
+        #[cfg(any(test, feature = "diagnostics"))]
         observations: Vec<PhysicalSearchObservation>,
     },
 }
@@ -118,10 +119,12 @@ pub(crate) struct CandidateWindows {
     pub(super) mode: AnalysisMode,
     pub(super) search_limited: bool,
     pub(super) anchors: Vec<SeedAnchor>,
+    #[cfg(any(test, feature = "diagnostics"))]
     seed_observations: [Vec<bool>; 2],
     _memory: Option<MemoryCredit>,
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 impl CandidateWindows {
     #[cfg(test)]
     pub(super) fn seed_observations(&self) -> &[Vec<bool>; 2] {
@@ -285,6 +288,7 @@ impl PhysicalBlock {
             bases,
             evidence: RouteEvidence::Physical {
                 first: self.first,
+                #[cfg(any(test, feature = "diagnostics"))]
                 observations: self.observations,
             },
             orientation: self.orientation,
@@ -306,6 +310,7 @@ pub(super) fn discover_one(
         mode,
         search_limited: false,
         anchors: Vec::new(),
+        #[cfg(any(test, feature = "diagnostics"))]
         seed_observations: read_lengths(evidence).map(|n| vec![false; n]),
         _memory: memory,
     };
@@ -358,17 +363,20 @@ pub(super) fn discover_one(
     let template = ReadRole::ALL.map(|role| evidence.template_offsets(role).len());
     for seed in anchors {
         let route = &routes[seed.query];
-        let range = route.observed_range(seed.query_start, seed.query_end);
-        match &route.evidence {
-            RouteEvidence::Raw(block) => {
-                result.seed_observations[block.role.index()][range].fill(true);
-            }
-            RouteEvidence::Physical { observations, .. } => {
-                let start = route.offset();
-                for o in &observations[range.start - start..range.end - start] {
-                    for (role, offset) in [(ReadRole::R1, o.r1), (ReadRole::R2, o.r2)] {
-                        if let Some(offset) = offset {
-                            result.seed_observations[role.index()][offset] = true;
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            let range = route.observed_range(seed.query_start, seed.query_end);
+            match &route.evidence {
+                RouteEvidence::Raw(block) => {
+                    result.seed_observations[block.role.index()][range].fill(true);
+                }
+                RouteEvidence::Physical { observations, .. } => {
+                    let start = route.offset();
+                    for o in &observations[range.start - start..range.end - start] {
+                        for (role, offset) in [(ReadRole::R1, o.r1), (ReadRole::R2, o.r2)] {
+                            if let Some(offset) = offset {
+                                result.seed_observations[role.index()][offset] = true;
+                            }
                         }
                     }
                 }
