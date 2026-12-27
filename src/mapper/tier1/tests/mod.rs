@@ -977,3 +977,118 @@ fn winner_fragment_trim_cannot_select_either_copy() {
         }
     }
 }
+
+#[test]
+fn shifted_dna_clips_recover_gaps_in_both_orientations() {
+    use crate::fragment_record::AlignedOp;
+    let bases = random(500);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    for end in [210, 330] {
+        for op in [AlignedOp::Deletion, AlignedOp::Insertion] {
+            let mut fragment = bases[50..end].to_vec();
+            let pos = if op == AlignedOp::Deletion {
+                fragment.drain(18..20);
+                68
+            } else {
+                let i = fragment.len() - 16;
+                fragment.splice(i..i, *b"CC");
+                end - 16
+            };
+            let left = &fragment[..100];
+            let right = rc(&fragment[fragment.len() - 100..]);
+            let input = fixture.input(&[(left, &right), (&right, left)]);
+            let mut orientations = Vec::new();
+            run_captured_records(vec![input], context, config(context), |captured| {
+                let record = captured.as_record();
+                assert_eq!(
+                    record.physical.resolution == PhysicalResolution::DirectOverlap,
+                    end == 210
+                );
+                let source = record
+                    .sources
+                    .iter()
+                    .find(|s| s.intervals.iter().any(|i| i.op == op))
+                    .expect("clipped end should be recovered as a gap");
+                let gap = source.intervals.iter().find(|i| i.op == op).unwrap();
+                assert_eq!((gap.reference_start, gap.length), (pos as u64, 2));
+                assert_eq!(source.contig_id, 1);
+                orientations.push(source.orientation);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                orientations,
+                [GenomicOrientation::Forward, GenomicOrientation::Reverse]
+            );
+        }
+    }
+}
+
+#[test]
+fn dna_clip_requires_a_nearly_exact_and_better_shift_on_the_same_contig() {
+    let mut bases = random(500);
+    // Shifting by one changes exactly five of the first fifteen bases.
+    bases[150..166].copy_from_slice(b"AAAAACCCGGGTTTAC");
+    let fixture = Fixture::new(&bases);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let mut scratch = Scratch::default();
+    let mut probe = |mode, left: &[u8], right: &[u8]| {
+        let context = fixture.context(mode);
+        let input = fixture.input(&[(left, &rc(right))]);
+        let batch = InputReader::new(vec![input], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        scratch
+            .probe(evidence, context, config(context), &memory, 0)
+            .unwrap()
+    };
+    let right = &bases[400..];
+    let dna = AnalysisMode::Dna;
+    let mut left = bases[150..250].to_vec();
+    left[..15].copy_from_slice(&bases[151..166]);
+    assert!(probe(dna, &left, right).is_none());
+    left[4] = b'T'; // Still five original mismatches, but only four gained matches.
+    assert_eq!(
+        probe(dna, &left, right).unwrap().best.arms[0].clips,
+        [15, 0]
+    );
+
+    let mut left = bases[..100].to_vec();
+    left[..15].copy_from_slice(&bases[4..19]);
+    assert!(probe(AnalysisMode::MethDirectional, &left, right).is_some());
+    for base in &mut left[..2] {
+        *base = oriented_base(*base, true);
+    }
+    assert!(probe(dna, &left, right).is_none());
+    left[2] = oriented_base(left[2], true);
+    assert_eq!(
+        probe(dna, &left, right).unwrap().best.arms[0].clips,
+        [15, 0]
+    );
+    left[..15].copy_from_slice(&bases[5..20]);
+    assert_eq!(
+        probe(dna, &left, right).unwrap().best.arms[0].clips,
+        [15, 0]
+    );
+    left[..14].copy_from_slice(&bases[4..18]);
+    left[14] = bases[14];
+    assert_eq!(
+        probe(dna, &left, right).unwrap().best.arms[0].clips,
+        [14, 0]
+    );
+
+    // An apparent match would cross into the previous contig or past the last base.
+    left[..15].copy_from_slice(&[&b"C"[..], &bases[..14]].concat());
+    let mut right = right.to_vec();
+    right[85..99].copy_from_slice(&bases[486..]);
+    let hit = probe(dna, &left, &right).unwrap();
+    assert_eq!(hit.best.arms.map(|arm| arm.clips), [[15, 0], [0, 15]]);
+    right[84..].copy_from_slice(&bases[480..496]);
+    assert!(probe(dna, &left, &right).is_none());
+}

@@ -377,6 +377,54 @@ impl Candidate {
     fn score(self) -> i32 {
         self.arms[0].score + self.arms[1].score
     }
+
+    // An ungapped winner can hide a small indel by clipping one end. Require
+    // support across the whole clip before paying for general search.
+    fn has_shifted_clip(
+        &self,
+        arms: &[&[u8]],
+        reference: &CanonicalReference,
+    ) -> Result<bool, MapperError> {
+        let reverse = self.orientation == GenomicOrientation::Reverse;
+        for (i, arm) in self.arms[..arms.len()].iter().enumerate() {
+            for (side, &len) in arm.clips.iter().enumerate() {
+                if len < 15 {
+                    continue;
+                }
+                let bases = arms[if reverse { arms.len() - 1 - i } else { i }];
+                let offset = if side == 0 { 0 } else { arm.len - len };
+                let mut clip = [0; CLIP];
+                for (j, base) in clip[..len].iter_mut().enumerate() {
+                    let k = offset + j;
+                    *base =
+                        oriented_base(bases[if reverse { arm.len - 1 - k } else { k }], reverse);
+                }
+                let contig = &reference.contigs()[self.contig as usize];
+                let mismatches = |start: u64| -> Result<usize, MapperError> {
+                    let mut count = 0;
+                    for (j, &base) in clip[..len].iter().enumerate() {
+                        count += usize::from(
+                            reference.base_at(contig.base_offset + start + j as u64)? != base,
+                        );
+                    }
+                    Ok(count)
+                };
+                // The unshifted arm already fits this contig, including both clips.
+                let start = arm.start + offset as u64;
+                let Some(limit) = mismatches(start)?.checked_sub(5) else {
+                    continue;
+                };
+                for shift in [-4, -3, -2, -1, 1, 2, 3, 4] {
+                    if let Some(p) = start.checked_add_signed(shift) {
+                        if p <= contig.base_length - len as u64 && mismatches(p)? <= limit.min(2) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -618,6 +666,11 @@ impl Scratch {
                         {
                             return Ok(None);
                         }
+                    }
+                    if hit.best.comparison == ComparisonPolicy::Dna
+                        && hit.best.has_shifted_clip(&arms[..n], reference)?
+                    {
+                        return Ok(None);
                     }
                     if hit.rivals != 0
                         && hit.margin != 0
