@@ -1,6 +1,8 @@
 //! Project verified columns back onto the original raw reads.
 use super::*;
-use crate::fragment_record::{AlignedInterval, AlignedOp, AlignedSource, CapturedFragmentRecord};
+use crate::fragment_record::{
+    AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, CapturedFragmentRecord,
+};
 use crate::mapper::finalizer::{build_record_shell, chemistry_comparison};
 use crate::mapper::mapq::{
     ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence, FragmentConfidence,
@@ -168,7 +170,7 @@ impl Hit {
         record.search_limited = true;
         record.equal_best_distinct_identity = self.margin == 0;
         record.mapq = confidence.mapq();
-        record.sources = vec![AlignedSource {
+        let mut source = AlignedSource {
             contig_id: contig,
             orientation,
             chemistry,
@@ -178,7 +180,28 @@ impl Hit {
             state_dependent: false,
             acceptance: confidence.acceptance(&component),
             intervals,
-        }];
+        };
+        if self.shared_arms != [true; 2] && source.acceptance.is_some() {
+            // A coordinate covered by both mates requires both observations
+            // to stay fixed. Ordinary Tier 1 acceptance is always unrestricted
+            // when present, and its duplicate-key evidence stays unchanged.
+            let shared: Vec<_> = source
+                .intervals
+                .iter()
+                .filter(|interval| {
+                    ReadRole::ALL.into_iter().all(|role| {
+                        interval.read_start[role.index()].is_none()
+                            || self.shared_arms[usize::from(orientation.reverses(role))]
+                    })
+                })
+                .map(|interval| interval.reference_start..interval.reference_end())
+                .collect();
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::trace_state_dependent(&source, &shared);
+            source.state_dependent = shared.is_empty();
+            source.acceptance = (!shared.is_empty()).then_some(BaseAcceptance::Shared(shared));
+        }
+        record.sources = vec![source];
         CapturedFragmentRecord::from_mapper(
             record,
             #[cfg(any(test, feature = "diagnostics"))]

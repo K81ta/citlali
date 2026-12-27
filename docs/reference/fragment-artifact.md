@@ -100,6 +100,8 @@ The mapper judges the confidence of each placement and stores the results, not t
 - whether [cytosine conversion](methylation.md#when-placement-depends-on-cytosine-conversion) rules out all methylation evidence from the source;
 - which certain bases of a source are [accepted for methylation calls](methylation.md#confidence-of-the-placement): none, all, or those in the ranges that pass both the original and conversion checks.
 
+Export uses the conversion decisions saved during mapping. To test saved reads against new competing placements or apply a new conversion check, remap the original reads.
+
 Export applies the stored `state_dependent` flag first. When set, it excludes the entire source in every cytosine context, even if the record also stores support for all coordinates or for shared ranges. When some coordinates survive rescoring, the mapper leaves the flag clear and stores only the shared ranges that passed both checks. Withholding a call at raw offset zero leaves the physical 5′ end and the duplicate key unchanged.
 
 These results cover the placements kept by the [heuristic search](placement.md). Export uses them as they are, so a later version with other MAPQ rules applies them only to newly mapped reads. The duplicate and molecular counting rules are applied at export. See also [BAM projection](bam.md#placement-projection).

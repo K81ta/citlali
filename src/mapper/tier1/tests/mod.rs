@@ -512,10 +512,18 @@ fn join_includes_overlaps_and_gap_limit_and_never_truncates_competition() {
     group[0].starts.push(10);
     group[1].starts.extend([9, 10, 109, 110, 115, 116]);
     let mut joined = Vec::new();
-    assert!(join(&group, 5, &fixture.reference, &mut joined, LIMIT));
+    assert!(append_joins(
+        &group,
+        5,
+        &fixture.reference,
+        &mut joined,
+        LIMIT
+    ));
     assert_eq!(joined, [[10, 10], [10, 109], [10, 110], [10, 115]]);
-    assert!(!join(&group, 5, &fixture.reference, &mut joined, 3));
-    assert!(join(&group, 0, &fixture.reference, &mut joined, 3));
+    joined.clear();
+    assert!(!append_joins(&group, 5, &fixture.reference, &mut joined, 3));
+    joined.clear();
+    assert!(append_joins(&group, 0, &fixture.reference, &mut joined, 3));
     assert_eq!(joined.len(), 3);
 }
 
@@ -612,5 +620,149 @@ fn clipping_matches_every_end_mismatch_pattern() {
         for side in 0..2 {
             assert_eq!(best_clip(bits[side], side == 1), expected[side], "{mask:x}");
         }
+    }
+}
+
+fn directional_hit(
+    reference: &[u8],
+    fragment: &[u8],
+) -> crate::fragment_record::CapturedFragmentRecord {
+    let fixture = Fixture::new(reference);
+    let mate = rc(&fragment[fragment.len() - 100..]);
+    let batch = InputReader::new(vec![fixture.input(&[(&fragment[..100], &mate)])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let context = fixture.context(AnalysisMode::MethDirectional);
+    let interpretation = context.interpreter.interpret(raw).unwrap();
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    let hit = Scratch::default()
+        .probe(
+            evidence,
+            context,
+            config(context),
+            &MemoryBudget::new(64 << 20).unwrap(),
+            0,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(hit.rivals > 0);
+    hit.capture(evidence)
+}
+
+#[test]
+fn converted_pair_veto_preserves_ordinary_placement_on_both_strands() {
+    for reverse in [false, true] {
+        let mut fragment = random(260);
+        let mut other = fragment.clone();
+        for p in [30, 45, 60] {
+            fragment[p] = b'C';
+            other[p] = b'T';
+        }
+        let orient = |bases: &[u8]| if reverse { rc(bases) } else { bases.to_vec() };
+        for opposite in [false, true] {
+            let rival = if opposite {
+                rc(&orient(&other))
+            } else {
+                orient(&other)
+            };
+            let reference = [orient(&fragment), vec![b'N'; 1200], rival].concat();
+            let captured = directional_hit(&reference, &fragment);
+            let record = captured.as_record();
+            let source = &record.sources[0];
+            assert_eq!(record.mapq, 33);
+            assert_eq!(source.mapq, 33);
+            assert_eq!(source.orientation == GenomicOrientation::Reverse, reverse);
+            assert_eq!(
+                source.intervals.iter().map(|i| i.reference_start).min(),
+                Some(0)
+            );
+            assert!(source.state_dependent);
+            assert!(source.acceptance.is_none());
+            assert!(!source.has_shared_coordinates);
+        }
+    }
+}
+
+#[test]
+fn converted_pair_preserves_only_the_mate_fixed_across_close_rivals() {
+    use crate::fragment_record::BaseAcceptance;
+    let mut fragment = random(260);
+    let mut other = fragment[..100].to_vec();
+    for p in [30, 45, 60] {
+        fragment[p] = b'C';
+        other[p] = b'T';
+    }
+    let reference = [other, fragment.clone()].concat();
+    let captured = directional_hit(&reference, &fragment);
+    let source = &captured.as_record().sources[0];
+    assert!(!source.state_dependent);
+    assert!(!source.has_shared_coordinates);
+    assert!(
+        matches!(&source.acceptance,Some(BaseAcceptance::Shared(ranges)) if ranges.len()==1 && ranges[0]==(260..360))
+    );
+}
+
+#[test]
+fn merged_query_keeps_clipped_bases_and_reference_t_variants() {
+    use crate::mapper::align::MethConversion;
+    let mut reference = random(100);
+    reference[..5].copy_from_slice(b"CCCTC");
+    let fixture = Fixture::new(&reference);
+    let mut query = Query {
+        bases: [b'C'; 2 * MAX_READ],
+        blocks: ReadRole::ALL.map(|role| ObservedBlock {
+            role,
+            start: 0,
+            end: 100,
+        }),
+        union: Some(0..100),
+    };
+    let hit = Hit {
+        best: Candidate {
+            orientation: GenomicOrientation::Forward,
+            comparison: ComparisonPolicy::Meth(MethConversion::C2T),
+            contig: 1,
+            arms: [
+                Arm {
+                    len: 100,
+                    clips: [2, 0],
+                    ..Default::default()
+                },
+                Arm::default(),
+            ],
+        },
+        blocks: query.blocks,
+        union: query.union.clone(),
+        margin: 20,
+        rivals: 1,
+        shared_arms: [true; 2],
+    };
+    assert!(hit
+        .convert_retained(&mut query, &fixture.reference)
+        .unwrap());
+    assert_eq!(&query.bases[..5], b"CCTCT");
+}
+
+#[test]
+fn converted_rival_reoptimizes_clipping_before_testing_the_margin() {
+    let mut fragment = random(260);
+    fragment[..4].copy_from_slice(b"AACC");
+    fragment[30] = b'C';
+    fragment[45] = b'C';
+    for (prefix, veto) in [(b"GATT", true), (b"GGTT", false)] {
+        let mut other = fragment.clone();
+        other[..4].copy_from_slice(prefix);
+        other[30] = b'T';
+        other[45] = b'T';
+        // The original rival clips its left end. After conversion it either
+        // pays one mismatch (11 half-nats) or clips two bases (16 half-nats).
+        let reference = [fragment.clone(), vec![b'N'; 1200], other].concat();
+        let captured = directional_hit(&reference, &fragment);
+        let source = &captured.as_record().sources[0];
+        assert_eq!(source.state_dependent, veto);
+        assert_eq!(source.acceptance.is_none(), veto);
     }
 }

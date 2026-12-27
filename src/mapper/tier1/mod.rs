@@ -13,6 +13,7 @@ use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 use crate::search::{batch::ContigCursor, SearchError, SearchIndex, SearchSpace};
 
 mod capture;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,17 @@ struct Query {
 }
 
 impl Query {
+    fn arms(&self) -> [&[u8]; 2] {
+        let [a, b] = self.blocks;
+        match &self.union {
+            Some(span) => [&self.bases[..span.len()], &[][..]],
+            None => [
+                &self.bases[..a.len()],
+                &self.bases[a.len()..a.len() + b.len()],
+            ],
+        }
+    }
+
     fn new(evidence: FragmentEvidenceView<'_, '_>) -> Option<Self> {
         let blocks = [
             evidence.mapping_blocks(ReadRole::R1).next()?,
@@ -409,6 +421,7 @@ impl Ranking {
             union: query.union.clone(),
             margin: lead.min(10 * complete as i32),
             rivals: self.count - 1,
+            shared_arms: [true; 2],
         })
     }
 }
@@ -419,6 +432,7 @@ pub(super) struct Hit {
     union: Option<std::ops::Range<usize>>,
     margin: i32,
     rivals: usize,
+    shared_arms: [bool; 2],
 }
 
 impl Scratch {
@@ -444,14 +458,7 @@ impl Scratch {
         let Some(query) = Query::new(evidence) else {
             return Ok(None);
         };
-        let [a, b] = query.blocks;
-        let arms = match &query.union {
-            Some(span) => [&query.bases[..span.len()], &[][..]],
-            None => [
-                &query.bases[..a.len()],
-                &query.bases[a.len()..a.len() + b.len()],
-            ],
-        };
+        let arms = query.arms();
         let n = if query.union.is_some() { 1 } else { 2 };
         if arms[..n].iter().any(|arm| arm.len() < 50) {
             return Ok(None);
@@ -511,20 +518,25 @@ impl Scratch {
             if complete >= 2 {
                 let mut ranking = Ranking::default();
                 let mut remaining = LIMIT;
+                self.joins.clear();
+                let mut bounds = [0; 5];
                 for (route, &(orientation, comparison, _)) in routes.iter().flatten().enumerate() {
                     let group = &streams[route * n..(route + 1) * n];
-                    if !join(
+                    let first = self.joins.len();
+                    if !append_joins(
                         group,
                         config.search_policy.max_mate_gap,
                         reference,
                         &mut self.joins,
-                        remaining,
+                        first + remaining,
                     ) {
                         return Ok(None);
                     }
-                    remaining -= self.joins.len();
+                    remaining -= self.joins.len() - first;
+                    let mut valid = first;
                     let mut cursor = ContigCursor::new(reference);
-                    for &[x, y] in &self.joins {
+                    for j in first..self.joins.len() {
+                        let [x, y] = self.joins[j];
                         let (contig, local) = cursor.locate(x, 1).map_err(MapperError::Search)?;
                         let end = reference.contigs()[contig as usize].base_length;
                         let mut arms = [Arm::default(); 2];
@@ -549,6 +561,8 @@ impl Scratch {
                             }
                             arms[i] = arm;
                         }
+                        self.joins[valid] = [x, y];
+                        valid += 1;
                         ranking.observe(Candidate {
                             orientation,
                             comparison,
@@ -556,8 +570,35 @@ impl Scratch {
                             arms,
                         });
                     }
+                    self.joins.truncate(valid);
+                    bounds[route + 1] = valid;
                 }
-                if let Some(hit) = ranking.winner(complete, policy.validity_floor.score(), &query) {
+                if let Some(mut hit) =
+                    ranking.winner(complete, policy.validity_floor.score(), &query)
+                {
+                    if hit.rivals != 0
+                        && hit.margin != 0
+                        && hit.best.comparison != ComparisonPolicy::Dna
+                    {
+                        let mut converted = query;
+                        if hit.convert_retained(&mut converted, reference)? {
+                            for (route, &(orientation, comparison, _)) in
+                                routes.iter().flatten().enumerate()
+                            {
+                                let starts = &self.joins[bounds[route]..bounds[route + 1]];
+                                if !starts.is_empty() {
+                                    hit.check_rivals(
+                                        &converted,
+                                        reference,
+                                        orientation,
+                                        comparison,
+                                        &mut streams[route * n..(route + 1) * n],
+                                        starts,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     return Ok(Some(hit));
                 }
             }
@@ -569,14 +610,13 @@ impl Scratch {
     }
 }
 
-fn join(
+fn append_joins(
     group: &[Stream],
     gap: u64,
     reference: &CanonicalReference,
     joins: &mut Vec<[u64; 2]>,
-    remaining: usize,
+    limit: usize,
 ) -> bool {
-    joins.clear();
     let mut lo = 0;
     for &x in &group[0].starts {
         let ys = if let Some(right) = group.get(1) {
@@ -590,7 +630,7 @@ fn join(
         };
         let last = x.saturating_add(group[0].len as u64).saturating_add(gap);
         for &y in ys.iter().take_while(|&&y| y <= last) {
-            if joins.len() == remaining {
+            if joins.len() == limit {
                 return false;
             }
             reference.prefetch(x);

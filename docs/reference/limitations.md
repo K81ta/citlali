@@ -30,7 +30,7 @@ In a chimeric fragment, bases inserted at the junction can match the neighboring
 
 ## Similar copies can reduce cytosine coverage
 
-A C in one copy and a T in another can make placement depend on conversion. The same applies to G and A on the opposite strand. CITLALI can withhold calls at ambiguous positions in any cytosine context while keeping positions shared by both copies. The search can miss a competing copy, so some bias may remain. See [when placement depends on cytosine conversion](methylation.md#when-placement-depends-on-cytosine-conversion).
+A C in one copy and a T in another can make placement depend on conversion. The same applies to G and A on the opposite strand. CITLALI can withhold calls at ambiguous positions in any cytosine context while keeping positions shared by both copies. If the search retains an alternate copy only as part of a split alignment, the full copy can escape the conversion check. Some bias may therefore remain. See [when placement depends on cytosine conversion](methylation.md#when-placement-depends-on-cytosine-conversion).
 
 ## Outside the current scope
 
