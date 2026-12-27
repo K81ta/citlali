@@ -798,7 +798,7 @@ fn thinned_hits_are_counted_without_resolving_them() {
         .index
         .matching_words(
             &genome.reference,
-            genome.index.word_query(&repeat, max_postings()),
+            genome.index.word_query(&repeat, max_postings(), false),
             &mut state.scratch,
             |word| {
                 let Some(hit) = word.hits.first() else {

@@ -275,7 +275,7 @@ fn collect(
         .matching_words(
             reference,
             index
-                .word_query(&query.bases, limit)
+                .word_query(&query.bases, limit, matches!(probe, Probe::Paired))
                 .with_sample(scaled(SearchPolicy::COMMON_SAMPLE, 16)),
             &mut state.scratch,
             |word| {

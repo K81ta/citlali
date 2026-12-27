@@ -466,11 +466,12 @@ impl<'a> WordQuery<'a> {
         self
     }
 
-    fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize) -> Self {
-        // On sparse indexes long queries can cover two disjoint windows
-        // even at step four. Every reference stride is odd. On dense
-        // indexes keep the shorter words and their weaker flanks useful.
-        let step = if stride > 1 && bases.len() >= 100 {
+    fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize, paired: bool) -> Self {
+        // Paired probes retain all tied hits for the join. Long mates can
+        // cover two disjoint windows at step four on every sparse index
+        // because its stride is odd. Independent probes thin ties, so
+        // keep their closer spacing for split alignments.
+        let step = if paired && stride > 1 && bases.len() >= 100 {
             4
         } else if bases.len() < 2 * seed_window(k, stride, 2) {
             1
@@ -491,8 +492,13 @@ impl<'a> WordQuery<'a> {
 }
 
 impl SearchIndex {
-    pub(crate) fn word_query<'a>(&self, bases: &'a [u8], limit: usize) -> WordQuery<'a> {
-        WordQuery::new(bases, limit, self.key_len(), self.stride())
+    pub(crate) fn word_query<'a>(
+        &self,
+        bases: &'a [u8],
+        limit: usize,
+        paired: bool,
+    ) -> WordQuery<'a> {
+        WordQuery::new(bases, limit, self.key_len(), self.stride(), paired)
     }
 
     /// Disjoint windows covered by uncapped words allow the caller to
@@ -802,7 +808,7 @@ mod tests {
                         &reference,
                         WordQuery {
                             min_flank_score: 0,
-                            ..index.word_query(query, 256)
+                            ..index.word_query(query, 256, false)
                         },
                         &mut scratch,
                         |word| {
@@ -860,17 +866,16 @@ mod tests {
             let g = Geometry::new(space, ref_len);
             assert_eq!(g.stride, stride);
             let boundary = 2 * (g.key_len + 2 * stride - 1);
-            for (n, step, floor) in [
-                (boundary - 1, 1, dense_floor),
-                (boundary, 2, sparse_floor),
-                (99, 2, sparse_floor),
-                (
-                    100,
-                    if stride == 1 { 2 } else { 4 },
-                    if stride == 1 { 1 } else { 6 },
-                ),
+            let (step, floor) = if stride == 1 { (2, 1) } else { (4, 6) };
+            for (n, paired, step, floor) in [
+                (boundary - 1, true, 1, dense_floor),
+                (boundary, true, 2, sparse_floor),
+                (99, true, 2, sparse_floor),
+                (100, true, step, floor),
+                (100, false, 2, sparse_floor),
+                (150, false, 2, sparse_floor),
             ] {
-                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride);
+                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride, paired);
                 assert_eq!(
                     (q.step, q.min_flank_score),
                     (step, floor),
@@ -959,7 +964,7 @@ mod tests {
                                     &reference,
                                     WordQuery {
                                         min_flank_score: 0,
-                                        ..index.word_query(&query, 256)
+                                        ..index.word_query(&query, 256, true)
                                     },
                                     &mut SearchScratch::default(),
                                     |word| {
@@ -1022,7 +1027,7 @@ mod tests {
                     WordQuery {
                         min_flank_score: 0,
                         ..index
-                            .word_query(b"ACGTTGCACCGATTAC", limit)
+                            .word_query(b"ACGTTGCACCGATTAC", limit, false)
                             .with_sample(sample)
                     },
                     &mut SearchScratch::default(),
@@ -1070,7 +1075,7 @@ mod tests {
             let (mut common, mut skipped, mut found) = (0, 0, false);
             let query = WordQuery {
                 min_flank_score: 0,
-                ..index.word_query(query, LIMIT)
+                ..index.word_query(query, LIMIT, false)
             };
             let count = |word: WordMatches<'_>| {
                 common += usize::from(word.occurrences > LIMIT);
@@ -1250,7 +1255,7 @@ mod tests {
         let k = fixture.index.key_len();
         let query = WordQuery {
             min_flank_score: 3,
-            ..fixture.index.word_query(query, limit)
+            ..fixture.index.word_query(query, limit, false)
         };
         fixture
             .index
@@ -1388,7 +1393,7 @@ mod tests {
                     &fixture.reference,
                     WordQuery {
                         min_flank_score: 3,
-                        ..fixture.index.word_query(&query, limit)
+                        ..fixture.index.word_query(&query, limit, false)
                     },
                     &mut SearchScratch::default(),
                     |_| {
