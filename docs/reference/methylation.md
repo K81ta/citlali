@@ -83,11 +83,10 @@ Like Bismark with `--coverage_threshold 1`, the CX report requires at least one 
 
 **CpG numbers are not base-pair coordinates.** They start at 1 and count the CpGs of the whole reference, in contig order and forward coordinate order. The index uses the number of the first CpG, as in wgbstools.
 
-- Each molecule contributes once. Evidence from both mates is combined.
-- A pattern can come from a single-end or paired-end fragment mapped to one genomic source on one contig. Split fragments can contribute to site files, but not to PAT.
-- Calls on the two strands of a CpG share one symbol. If they disagree, the symbol is `.`.
+- Each eligible molecule contributes at most one pattern. Both mates of a paired-end fragment use the same conversion, and their evidence is combined before calling. Reverse-strand calls use the forward cytosine's CpG number.
+- A single-end or paired-end fragment must map to one genomic source with no tie between distinct best placements. Calls shared by all tied placements can contribute to site counts, but the fragment produces no PAT row. Split fragments can also contribute to site counts and are ineligible for PAT.
 - A pattern starts and ends with a called CpG. Excluded, uncalled or unobserved CpGs between them are dots.
-- A fragment without any call has no pattern.
+- A fragment without a called CpG has no pattern.
 - A pattern longer than 4,096 CpGs from its first call to its last is omitted, not cut. Dots between calls count toward the limit; uncalled positions outside them do not. The report counts these omissions.
 
 ### Using PAT with wgbstools
@@ -115,6 +114,15 @@ wgbstools pat2beta --genome my_reference methylation.pat.gz
 ```
 
 See [wgbstools' reference setup](https://github.com/nloyfer/wgbs_tools/blob/master/docs/init_genome_ref_wgbs.md). Its [beta format](https://github.com/nloyfer/wgbs_tools/blob/master/docs/beta_format.md) holds methylated and covered counts per site, not patterns.
+
+### Querying overlapping patterns
+
+Use a matching CpG dictionary for the queried contigs. The CSI index records only pattern starts, so a query can miss a pattern that starts upstream and extends into the requested interval. In wgbstools revision `6f24bed`, the search range depends on the query.
+
+- [`view -r` and `view -s`](https://github.com/nloyfer/wgbs_tools/blob/6f24bed05ea3d5f0a2121a50e1abee2bf35edf9d/src/python/cview.py#L25-L38) search for starts up to [150 CpGs upstream by default](https://github.com/nloyfer/wgbs_tools/blob/6f24bed05ea3d5f0a2121a50e1abee2bf35edf9d/src/python/utils_wgbs.py#L38). With `--nanopore`, the search extends 100,000 CpGs upstream, enough to cover the longest CITLALI pattern (4,096 CpGs).
+- When [`view -L` uses the index](https://github.com/nloyfer/wgbs_tools/blob/6f24bed05ea3d5f0a2121a50e1abee2bf35edf9d/src/python/cview.py#L82-L96), it [extends each BED interval upstream by 100 CpGs](https://github.com/nloyfer/wgbs_tools/blob/6f24bed05ea3d5f0a2121a50e1abee2bf35edf9d/src/cview/extend_blocks.sh#L3-L12), even with `--nanopore`.
+
+For complete BED overlap results with long patterns, convert the intervals to CpG ordinals using the same reference and contig order. Scan every PAT row and intersect its span with the intervals on that contig. The half-open span is `[start, start + length(pattern))`, where `start` is column 2 and the length includes dots in column 3.
 
 ## CpG calls by fragment length
 
