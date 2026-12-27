@@ -15,10 +15,9 @@ const NO_KEY: u32 = u32::MAX;
 /// many steps before its use, and its postings once the entry is there.
 const DIRECTORY_LEAD: usize = 16;
 const POSTINGS_LEAD: usize = 6;
-/// Complete windows that make common words dispensable. A place that none of
-/// them reaches has a difference in each. Three mismatches cost more than the
-/// whole MAPQ scale, and the read may have one of its own.
-const COMPLETE_WINDOWS: usize = 4;
+/// With two disjoint complete windows, a single substitution still leaves
+/// an exact window whose postings are examined.
+const COMPLETE_WINDOWS: usize = 2;
 
 #[derive(Default)]
 pub(crate) struct SearchScratch {
@@ -467,7 +466,7 @@ impl SearchIndex {
         WordQuery::new(bases, limit, self.key_len(), self.stride())
     }
 
-    /// Four disjoint windows covered by uncapped words allow the caller to
+    /// Disjoint windows covered by uncapped words allow the caller to
     /// skip common ones. Counts refer to examined postings, not retained hits.
     fn has_complete_windows(
         &self,
