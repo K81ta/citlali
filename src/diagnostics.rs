@@ -217,6 +217,7 @@ pub(crate) enum AnchorOrigin {
     Primary,
     Rescue,
     Injected,
+    Tier1,
 }
 
 #[derive(Serialize)]
@@ -233,10 +234,10 @@ pub(crate) struct AnchorTrace {
     pub(crate) subsampled: bool,
 }
 
-/// Anchors arrive in retained order: primary, then rescue, then injected.
-pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize) {
+/// Anchors arrive in retained order: primary, rescue, injected, then verified Tier 1 arms.
+pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize, discovered: usize) {
     mapping(|trace| {
-        let found = anchors.len() - injected;
+        let found = discovered - injected;
         // Rescue counts add up over the searches of a fragment.
         let known = trace
             .anchors
@@ -248,8 +249,10 @@ pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize) {
                 AnchorOrigin::Primary
             } else if i < found {
                 AnchorOrigin::Rescue
-            } else {
+            } else if i < discovered {
                 AnchorOrigin::Injected
+            } else {
+                AnchorOrigin::Tier1
             };
         }
         trace.anchors.extend(anchors);

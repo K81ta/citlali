@@ -358,6 +358,7 @@ mod tests {
             AnalysisMode::Dna,
             crate::mapper::policy::SearchPolicy::default(),
             None,
+            None,
         )
         .unwrap();
         let domains = discover(&windows, &profiles, &reference, 3);

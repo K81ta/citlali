@@ -5,6 +5,24 @@ use crate::input::{FastqInput, InputReader};
 use crate::mapper::runtime::run_captured_records;
 use std::fs;
 
+impl Scratch {
+    fn probe(
+        &mut self,
+        evidence: FragmentEvidenceView<'_, '_>,
+        context: MapperRunContext<'_>,
+        config: RuntimeConfig,
+        memory: &MemoryBudget,
+        reserve: usize,
+    ) -> Result<Option<Hit>, MapperError> {
+        Ok(
+            match self.search(evidence, context, config, memory, reserve)? {
+                Probe::Accepted(hit) => Some(hit),
+                Probe::Fallback | Probe::Refine(_) => None,
+            },
+        )
+    }
+}
+
 fn config(context: MapperRunContext<'_>) -> RuntimeConfig {
     let policy =
         ProductionMappingPolicy::for_reference(context.mode, context.reference.base_count());
@@ -979,6 +997,50 @@ fn winner_fragment_trim_cannot_select_either_copy() {
 }
 
 #[test]
+fn shifted_clip_hands_off_the_original_reverse_arms() {
+    let bases = random(500);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let mut scratch = Scratch::default();
+    for end in [210, 330] {
+        let mut fragment = bases[50..end].to_vec();
+        fragment.drain(18..20);
+        let right = rc(&fragment[fragment.len() - 100..]);
+        let input = fixture.input(&[(&right, &fragment[..100])]);
+        let batch = InputReader::new(vec![input], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = context.interpreter.interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let Probe::Refine(Verified([Some(left), right])) = scratch
+            .search(evidence, context, config(context), &memory, 0)
+            .unwrap()
+        else {
+            panic!("expected the verified DNA placement");
+        };
+        assert_eq!(left.orientation, GenomicOrientation::Reverse);
+        assert_eq!(left.contig_id, 1);
+        assert_eq!(left.support_reference_start, 70);
+        if end == 210 {
+            assert_eq!(left.raw_role, None);
+            assert_eq!(left.physical, 0..140);
+            assert!(right.is_none());
+        } else {
+            assert_eq!(left.raw_role, Some(ReadRole::R2));
+            assert_eq!(left.physical, 100..182);
+            let right = right.unwrap();
+            assert_eq!(right.raw_role, Some(ReadRole::R1));
+            assert_eq!(right.physical, 0..100);
+            assert_eq!(right.support_reference_start, 230);
+        }
+    }
+}
+
+#[test]
 fn shifted_clip_preserves_dna_ties_in_either_reference_order() {
     // Both prefixes mismatch all 15 bases. At shift -1 the first matches
     // perfectly, while the second still has five mismatches at its best shift.
@@ -1129,4 +1191,53 @@ fn dna_clip_requires_a_nearly_exact_and_better_shift_on_the_same_contig() {
     assert_eq!(hit.best.arms.map(|arm| arm.clips), [[15, 0], [0, 15]]);
     right[84..].copy_from_slice(&bases[480..496]);
     assert!(probe(dna, &left, &right).is_none());
+}
+
+#[test]
+fn shifted_repeat_keeps_the_original_location_in_the_gapped_search() {
+    use crate::fragment_record::AlignedOp;
+
+    let mut bases = random(21_000);
+    let origin = 20_009;
+    let mut read = bases[origin..origin + 102].to_vec();
+    read.drain(18..20);
+    // Put both ends behind repeated partial matches in the word index.
+    bases[origin - 8..origin].fill(b'T');
+    bases[origin + 102..origin + 110].fill(b'T');
+    for i in 0..20 {
+        let left = 100 + i * 150;
+        let right = 10_000 + left;
+        bases[left - 8..left].fill(b'A');
+        bases[left..left + 65].copy_from_slice(&read[..65]);
+        bases[right + 35..right + 100].copy_from_slice(&read[35..]);
+        bases[right + 100..right + 108].fill(b'A');
+    }
+    // A competing copy matches through the middle but misses both end
+    // windows. Without the Tier 1 candidate, general search chooses it.
+    bases[100..200].copy_from_slice(&read);
+    for i in [4, 47, 88] {
+        bases[100 + i] = oriented_base(read[i], true);
+    }
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let input = fixture.input(&[(&read, &rc(&read))]);
+    let mut placements = Vec::new();
+    run_captured_records(vec![input], context, config(context), |captured| {
+        let record = captured.as_record();
+        assert_eq!(
+            record.physical.resolution,
+            PhysicalResolution::DirectOverlap
+        );
+        let source = &record.sources[0];
+        let intervals = &source.intervals;
+        placements.push((source.contig_id, intervals[0].reference_start));
+        let gap = intervals.iter().find(|i| i.op == AlignedOp::Deletion);
+        assert_eq!(
+            gap.map(|i| (i.reference_start, i.length)),
+            Some((20_027, 2))
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(placements, [(1, origin as u64)]);
 }

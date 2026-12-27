@@ -1,7 +1,9 @@
-//! Bounded ungapped search for concordant pairs. A failed attempt leaves the
-//! original interpretation and the full placement search untouched.
+//! Bounded ungapped search for concordant pairs. A shifted DNA clip can
+//! pass the original placement to the general search for refinement.
 use super::align::ComparisonPolicy;
-use super::discovery::{candidate::packed::definite, oriented_base, search_space};
+use super::discovery::{
+    candidate::packed::definite, oriented_base, search_space, Sampling, SeedAnchor,
+};
 use super::error::MapperError;
 use super::model::GenomicOrientation;
 use super::policy::ProductionMappingPolicy;
@@ -516,33 +518,94 @@ impl Hit {
     }
 }
 
+pub(super) enum Probe {
+    Accepted(Hit),
+    Fallback,
+    Refine(Verified),
+}
+
+/// Already checked against the same contig, in the original interpretation.
+/// The shifted clip is only a trigger and supplies no alignment evidence.
+pub(super) struct Verified(pub(super) [Option<SeedAnchor>; 2]);
+
+impl Verified {
+    pub(super) fn len(&self) -> usize {
+        self.0.iter().flatten().count()
+    }
+}
+
+impl Hit {
+    fn verified(&self, evidence: FragmentEvidenceView<'_, '_>) -> Verified {
+        let reverse = self.best.orientation == GenomicOrientation::Reverse;
+        let length: usize = ReadRole::ALL
+            .iter()
+            .map(|&r| evidence.template_offsets(r).len())
+            .sum();
+        Verified(std::array::from_fn(|i| {
+            let arm = self.best.arms[i];
+            if arm.len == 0 {
+                return None;
+            }
+            // Arms are ordered on the reference. Independent R2 runs from
+            // the right end of the separated template, even on reverse hits.
+            let (role, span) = if let Some(union) = &self.union {
+                (None, union.clone())
+            } else {
+                let block = self.blocks[if reverse { 1 - i } else { i }];
+                let span = match block.role {
+                    ReadRole::R1 => block.start..block.end,
+                    ReadRole::R2 => length - block.end..length - block.start,
+                };
+                (Some(block.role), span)
+            };
+            let [lo, hi] = if reverse {
+                [arm.clips[1], arm.clips[0]]
+            } else {
+                arm.clips
+            };
+            let reference = arm.reference();
+            Some(SeedAnchor {
+                physical: span.start + lo..span.end - hi,
+                raw_role: role,
+                mate: u8::from(role == Some(ReadRole::R2)),
+                orientation: self.best.orientation,
+                comparison: self.best.comparison,
+                contig_id: self.best.contig,
+                support_reference_start: reference.start,
+                support_reference_end: reference.end,
+                sampling: Sampling::NONE,
+            })
+        }))
+    }
+}
+
 impl Scratch {
-    pub(super) fn probe(
+    pub(super) fn search(
         &mut self,
         evidence: FragmentEvidenceView<'_, '_>,
         context: MapperRunContext<'_>,
         config: RuntimeConfig,
         memory: &MemoryBudget,
         reserve: usize,
-    ) -> Result<Option<Hit>, MapperError> {
+    ) -> Result<Probe, MapperError> {
         #[cfg(feature = "diagnostics")]
         if crate::diagnostics::overrides_search() {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         }
         let reference = context.reference;
         let policy = ProductionMappingPolicy::for_reference(context.mode, reference.base_count());
         if config.score_policy != policy.score
             || config.search_policy.validity_floor != policy.validity_floor
         {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         }
         let Some(query) = Query::new(evidence) else {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         };
         let arms = query.arms();
         let n = if query.union.is_some() { 1 } else { 2 };
         if arms[..n].iter().any(|arm| arm.len() < 50) {
-            return Ok(None);
+            return Ok(Probe::Fallback);
         }
 
         let mut routes = [None; 4];
@@ -591,7 +654,7 @@ impl Scratch {
                 for stream in &mut streams[route * n..(route + 1) * n] {
                     more |= stream.windows(index).1 > 2;
                     if !stream.extend(index, retry, reference.base_count())? {
-                        return Ok(None);
+                        return Ok(Probe::Fallback);
                     }
                     complete = complete.min(stream.complete);
                 }
@@ -611,7 +674,7 @@ impl Scratch {
                         &mut self.joins,
                         first + remaining,
                     ) {
-                        return Ok(None);
+                        return Ok(Probe::Fallback);
                     }
                     remaining -= self.joins.len() - first;
                     let mut valid = first;
@@ -631,7 +694,7 @@ impl Scratch {
                         for (i, stream) in group.iter().enumerate() {
                             let Some(mut arm) = stream.score(reference.packed_bases(), [x, y][i])
                             else {
-                                return Ok(None);
+                                return Ok(Probe::Fallback);
                             };
                             arm.start -= x - local;
                             if comparison != ComparisonPolicy::Dna {
@@ -664,14 +727,14 @@ impl Scratch {
                         if gap > config.search_policy.max_mate_gap
                             || hit.retained_ranges_change(evidence)
                         {
-                            return Ok(None);
+                            return Ok(Probe::Fallback);
                         }
                     }
                     if hit.best.comparison == ComparisonPolicy::Dna
                         && hit.margin != 0
                         && hit.best.has_shifted_clip(&arms[..n], reference)?
                     {
-                        return Ok(None);
+                        return Ok(Probe::Refine(hit.verified(evidence)));
                     }
                     if hit.rivals != 0
                         && hit.margin != 0
@@ -696,14 +759,14 @@ impl Scratch {
                             }
                         }
                     }
-                    return Ok(Some(hit));
+                    return Ok(Probe::Accepted(hit));
                 }
             }
             if !more {
                 break;
             }
         }
-        Ok(None)
+        Ok(Probe::Fallback)
     }
 }
 

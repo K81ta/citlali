@@ -46,26 +46,24 @@ impl DiscoveryAdmission {
     fn admit<'a>(
         &'a self,
         evidence: FragmentEvidenceView<'_, '_>,
-        mode: crate::mapper::model::AnalysisMode,
-        max_mate_gap: u64,
-        memory: &MemoryBudget,
-        progress_reserve_bytes: usize,
-        cancelled: &AtomicBool,
+        workers: &MappingWorkers<'_>,
+        verified: Option<&tier1::Verified>,
     ) -> Result<Option<(MemoryCredit, DiscoveryLease<'a>)>, RuntimeError> {
         let mut active = self
             .active
             .lock()
             .expect("discovery admission mutex poisoned");
         loop {
-            if cancelled.load(Ordering::Acquire) {
+            if workers.cancelled.load(Ordering::Acquire) {
                 return Ok(None);
             }
             match admit_candidate_discovery(
                 evidence,
-                mode,
-                max_mate_gap,
-                memory,
-                progress_reserve_bytes,
+                workers.context.mode,
+                workers.config.search_policy.max_mate_gap,
+                verified,
+                workers.memory,
+                workers.progress_reserve_bytes,
             ) {
                 Ok(credit) => {
                     *active += 1;
@@ -114,15 +112,11 @@ impl MappingWorkers<'_> {
     fn discover(
         &self,
         evidence: FragmentEvidenceView<'_, '_>,
+        verified: Option<tier1::Verified>,
     ) -> Result<Option<CandidateWindows>, RuntimeError> {
-        let Some((credit, _lease)) = self.discovery_admission.admit(
-            evidence,
-            self.context.mode,
-            self.config.search_policy.max_mate_gap,
-            self.memory,
-            self.progress_reserve_bytes,
-            self.cancelled,
-        )?
+        let Some((credit, _lease)) =
+            self.discovery_admission
+                .admit(evidence, self, verified.as_ref())?
         else {
             return Ok(None);
         };
@@ -133,6 +127,7 @@ impl MappingWorkers<'_> {
             self.context.mode,
             self.config.search_policy,
             credit,
+            verified,
         )?))
     }
 
@@ -154,23 +149,28 @@ impl MappingWorkers<'_> {
             self.context.interpreter.interpret(fragment)
         };
         let mut evidence = FragmentEvidenceView::new(fragment, &interpretation);
-        if let Some(hit) = scratch.fast.probe(
+        let mut verified = match scratch.fast.search(
             evidence,
             self.context,
             self.config,
             self.memory,
             self.progress_reserve_bytes,
         )? {
-            let mut record_memory = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
-            record_memory.ensure(record_memory_upper_bound(evidence)?)?;
-            let record = hit.capture(evidence);
-            #[cfg(feature = "diagnostics")]
-            crate::diagnostics::finish_mapping(evidence.ordinal());
-            return Ok(Some(MappedFragmentWork {
-                record,
-                record_memory,
-            }));
-        }
+            tier1::Probe::Fallback => None,
+            tier1::Probe::Refine(anchors) => Some(anchors),
+            tier1::Probe::Accepted(hit) => {
+                let mut record_memory =
+                    MemoryAccount::new(self.memory, self.progress_reserve_bytes);
+                record_memory.ensure(record_memory_upper_bound(evidence)?)?;
+                let record = hit.capture(evidence);
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::finish_mapping(evidence.ordinal());
+                return Ok(Some(MappedFragmentWork {
+                    record,
+                    record_memory,
+                }));
+            }
+        };
         // A homologous stretch at both ends can look like an overlap.
         let separated = interpretation.without_direct_overlap();
         let mut separated = separated
@@ -187,11 +187,12 @@ impl MappingWorkers<'_> {
             // mates still have enough evidence to try a separated placement.
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::separated_fallback();
+            verified = None;
             evidence = open;
             can_search = true;
         }
         let candidates = if can_search {
-            let Some(windows) = self.discover(evidence)? else {
+            let Some(windows) = self.discover(evidence, verified)? else {
                 return Ok(None);
             };
             Some(windows)
@@ -202,7 +203,7 @@ impl MappingWorkers<'_> {
             evidence,
             candidates,
             separated,
-            |evidence| self.discover(evidence),
+            |evidence| self.discover(evidence, None),
             self.context,
             self.config,
             &mut scratch.finalizer,
