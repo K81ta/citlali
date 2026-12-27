@@ -1551,7 +1551,7 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
 }
 
 // Use the same reference stream as the Tier 1 winner tests.
-fn winner_reference(root: &Path, copies: bool) -> Vec<u8> {
+fn winner_reference(root: &Path, difference: Option<usize>) -> Vec<u8> {
     let mut state = 7143183u64;
     let mut bases: Vec<_> = (0..900)
         .map(|_| {
@@ -1559,10 +1559,9 @@ fn winner_reference(root: &Path, copies: bool) -> Vec<u8> {
             b"ACGT"[(state >> 32) as usize % 4]
         })
         .collect();
-    if copies {
+    if let Some(offset) = difference {
         bases.copy_within(100..200, 600);
-        // Only offsets 90 and 91 distinguish the copies.
-        complement(&mut bases[690..692]);
+        complement(&mut bases[600 + offset..602 + offset]);
     }
     let fasta = root.join("ref.fa");
     fs::write(&fasta, [b">ref\n".as_slice(), &bases, b"\n"].concat()).unwrap();
@@ -1641,7 +1640,8 @@ fn run_winner_case(
         assert_eq!(start..end, first.reference_start..last.reference_end());
         spans[mate] = start..end;
         assert_eq!(read.flags().is_properly_segmented(), paired);
-        let offset = |raw: u32| if reverse { 99 - raw } else { raw };
+        let len = read.sequence().len() as u32;
+        let offset = |raw: u32| if reverse { len - 1 - raw } else { raw };
         let cigar = read.cigar().as_ref();
         let clips = [cigar.first(), cigar.last()].map(|op| {
             op.filter(|o| o.kind() == Kind::SoftClip)
@@ -1651,7 +1651,7 @@ fn run_winner_case(
             clips,
             [
                 offset(first.read_start[mate].unwrap()),
-                100 - offset(last.read_start[mate].unwrap()) - last.length
+                len - offset(last.read_start[mate].unwrap()) - last.length
             ]
         );
     }
@@ -1669,7 +1669,7 @@ fn run_winner_case(
 fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let bases = winner_reference(root, false);
+    let bases = winner_reference(root, None);
     let mut left = bases[100..200].to_vec();
     let mut right = reverse_complement(&bases[210..310]);
     complement(&mut left[96..]);
@@ -1696,7 +1696,7 @@ fn winner_fragment_trim_preserves_the_tie_when_excluded_bases_swap() {
     use citlali::fragment_record::PhysicalResolution;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let bases = winner_reference(root, true);
+    let bases = winner_reference(root, Some(90));
     for (first, second) in [(100, 600), (600, 100)] {
         write_pair(
             [&root.join("r1.fq"), &root.join("r2.fq")],
@@ -1728,6 +1728,28 @@ fn winner_fragment_trim_preserves_the_tie_when_excluded_bases_swap() {
             trimmed.equal_best_distinct_identity,
             "{first}: {:?}",
             trimmed.sources
+        );
+    }
+}
+
+#[test]
+fn winner_unequal_mates_preserve_the_tie_when_the_overhang_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bases = winner_reference(root, Some(96));
+    let mut right = reverse_complement(&bases[100..195]);
+    // Keep the pair open. Only the R1 overhang distinguishes the copies.
+    complement(&mut right[40..42]);
+    for first in [100, 600] {
+        write_pair(
+            [&root.join("r1.fq"), &root.join("r2.fq")],
+            [&bases[first..first + 100], &right],
+        );
+        let saved = run_winner_case(root, &first.to_string(), "dna", &[], 0);
+        assert!(
+            saved.equal_best_distinct_identity,
+            "{first}: {:?}",
+            saved.sources
         );
     }
 }

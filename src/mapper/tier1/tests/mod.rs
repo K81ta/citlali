@@ -860,13 +860,64 @@ fn winner_spacing_uses_reported_inner_ends() {
     }
 }
 
-#[test]
-fn winner_fragment_trim_cannot_select_either_copy() {
+fn two_copy_reference(offset: usize) -> Vec<u8> {
     let mut bases = random(900);
     bases.copy_within(100..200, 600);
-    for base in &mut bases[690..692] {
+    for base in &mut bases[600 + offset..602 + offset] {
         *base = oriented_base(*base, true);
     }
+    bases
+}
+
+#[test]
+fn winner_inferred_length_cannot_select_either_copy() {
+    let bases = two_copy_reference(96);
+    assert_eq!(&bases[100..195], &bases[600..695]);
+    let fixture = Fixture::new(&bases);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let context = fixture.context(AnalysisMode::Dna);
+    let mut config = config(context);
+    config.search_policy.max_mate_gap = 0;
+    let mut unexpected = Vec::new();
+    for start in [100, 600] {
+        let long = &bases[start..start + 100];
+        let mut short = rc(&long[..95]);
+        // Prevent direct overlap detection without distinguishing the copies.
+        for base in &mut short[40..42] {
+            *base = oriented_base(*base, true);
+        }
+        let input = fixture.input(&[(long, &short), (&short, long)]);
+        let batch = InputReader::new(vec![input], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        for (raw, orientation) in batch
+            .fragments()
+            .zip([GenomicOrientation::Forward, GenomicOrientation::Reverse])
+        {
+            let interpretation = context.interpreter.interpret(raw);
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert_eq!(evidence.extent(), FragmentExtent::Open);
+            let mask = evidence.trim_mask(Some(95));
+            assert_eq!(ReadRole::ALL.map(|role| mask.range(role)), [0..95, 0..95]);
+            let hit = Scratch::default()
+                .probe(evidence, context, config, &memory, 0)
+                .unwrap();
+            if hit.is_some() {
+                unexpected.push((start, orientation));
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "excluded bases selected {unexpected:?}"
+    );
+}
+
+#[test]
+fn winner_fragment_trim_cannot_select_either_copy() {
+    let bases = two_copy_reference(90);
     let fixture = Fixture::new(&bases);
     let memory = MemoryBudget::new(64 << 20).unwrap();
     for (first, second) in [(100, 600), (600, 100)] {

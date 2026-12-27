@@ -457,10 +457,8 @@ impl Hit {
         })
     }
 
-    fn trim_changes(&self, evidence: FragmentEvidenceView<'_, '_>) -> bool {
-        if !evidence.has_end_trim() {
-            return false;
-        }
+    fn retained_ranges_change(&self, evidence: FragmentEvidenceView<'_, '_>) -> bool {
+        // An inferred fragment end can shorten a read even without explicit trimming.
         self.inferred_length().is_some_and(|length| {
             let mask = evidence.trim_mask(Some(length));
             self.blocks
@@ -615,7 +613,9 @@ impl Scratch {
                     if hit.union.is_none() {
                         let [left, right] = hit.best.arms;
                         let gap = right.reference().start.saturating_sub(left.reference().end);
-                        if gap > config.search_policy.max_mate_gap || hit.trim_changes(evidence) {
+                        if gap > config.search_policy.max_mate_gap
+                            || hit.retained_ranges_change(evidence)
+                        {
                             return Ok(None);
                         }
                     }
