@@ -168,7 +168,13 @@ fn invalid_sam_reference_name_is_rejected() {
 
 #[test]
 fn invalid_fasta_is_rejected() {
-    for (name, fasta) in [("missing-prefix", "ACGT\n"), ("missing-name", ">\nACGT\n")] {
+    for (name, fasta) in [
+        ("missing-prefix", "ACGT\n"),
+        ("missing-name", ">\nACGT\n"),
+        ("embedded-header", ">a\nACGT>b\nTGCA\n"),
+        ("bare-cr", ">a\nACGT\rTGCA\n"),
+        ("trailing-cr", ">a\nACGT\r"),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join(format!("{name}.fa"));
         let output = root.path().join("artifact");

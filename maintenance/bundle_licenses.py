@@ -51,7 +51,6 @@ UPSTREAM_FALLBACK_NOTICES: dict[str, dict[str, str]] = {
         "noodles-bgzf",
         "noodles-core",
         "noodles-csi",
-        "noodles-fasta",
         "noodles-sam",
     )
 }

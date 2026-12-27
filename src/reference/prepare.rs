@@ -6,7 +6,6 @@ use super::packing::{base_code, GlobalBaseWriter};
 use super::resource::{PrepareResourceRequest, MIN_RESERVE_BYTES};
 use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
-use noodles_fasta as fasta;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read};
@@ -117,7 +116,7 @@ fn write_canonical_artifact(input: &Path, root: &Path, include_cpg_rank: bool) -
     let mut rank = include_cpg_rank
         .then(|| RankWriter::create(root))
         .transpose()?;
-    let contigs = parse_fasta_streaming(input, &mut bases, rank.as_mut())?;
+    let contigs = parse_fasta_streaming(open_fasta(input)?, &mut bases, rank.as_mut())?;
     bases.finish()?;
     if let Some(writer) = rank {
         writer.finish()?;
@@ -145,16 +144,15 @@ fn sync_artifact_directories(root: &Path) -> Result<()> {
 }
 
 fn parse_fasta_streaming(
-    input: &Path,
+    mut reader: impl BufRead,
     bases: &mut GlobalBaseWriter,
     mut rank: Option<&mut RankWriter>,
 ) -> Result<Vec<ContigRecord>> {
-    let mut reader = fasta::io::Reader::new(open_fasta(input)?);
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
     let mut until_check = 0;
 
-    while let Some(name) = read_contig_name(reader.get_mut())? {
+    while let Some(name) = read_contig_name(&mut reader)? {
         if !seen.insert(name.clone()) {
             return Err(invalid(format!("duplicate contig ID: {name}")));
         }
@@ -163,33 +161,45 @@ fn parse_fasta_streaming(
         if let Some(writer) = rank.as_mut() {
             writer.start_contig();
         }
-        {
-            let mut sequence_reader = reader.sequence_reader();
-            loop {
-                let chunk = sequence_reader.fill_buf()?;
-                if chunk.is_empty() {
+        let mut line_start = true;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() || (line_start && chunk[0] == b'>') {
+                break;
+            }
+            // A refill (including a new gzip member) need not start a line.
+            let mut len = 0;
+            for &base in chunk {
+                if matches!(base, b'\r' | b'\n') {
                     break;
                 }
-                let chunk_len = chunk.len();
-                // Count decoded bytes too: highly compressed FASTA can yield
-                // many sequence buffers between reads of the compressed file.
-                if chunk_len >= until_check {
-                    crate::runtime::cancel::check().map_err(invalid)?;
-                    until_check = 64 * 1024;
-                }
-                until_check = until_check.saturating_sub(chunk_len);
-                for &base in chunk {
-                    let uppercase = base.to_ascii_uppercase();
-                    let code = base_code(uppercase)
-                        .ok_or_else(|| invalid(format!("invalid FASTA base byte: 0x{base:02x}")))?;
-                    bases.push(code)?;
-                    contig.push(uppercase);
-                }
-                if let Some(writer) = rank.as_mut() {
-                    writer.push_sequence(chunk)?;
-                }
-                sequence_reader.consume(chunk_len);
+                let uppercase = base.to_ascii_uppercase();
+                let code = base_code(uppercase)
+                    .ok_or_else(|| invalid(format!("invalid FASTA base byte: 0x{base:02x}")))?;
+                bases.push(code)?;
+                contig.push(uppercase);
+                len += 1;
             }
+            if let Some(writer) = rank.as_mut() {
+                writer.push_sequence(&chunk[..len])?;
+            }
+            let terminator = chunk.get(len).copied();
+            line_start = terminator.is_some();
+            let consumed = len + usize::from(line_start);
+            reader.consume(consumed);
+            if terminator == Some(b'\r') {
+                // The LF may be in the next buffer.
+                if !reader.fill_buf()?.starts_with(b"\n") {
+                    return Err(invalid("expected LF after CR in FASTA sequence"));
+                }
+                reader.consume(1);
+            }
+            // Highly compressed FASTA can yield many buffers per file read.
+            if consumed >= until_check {
+                crate::runtime::cancel::check().map_err(invalid)?;
+                until_check = 64 * 1024;
+            }
+            until_check = until_check.saturating_sub(consumed);
         }
         let record = contig.finish(contigs.len() as u64, base_count(&contigs))?;
         if let Some(writer) = rank.as_mut() {
@@ -290,6 +300,33 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fasta_line_boundaries_are_independent_of_refills() {
+        fn parse(input: &[u8], split: usize) -> Result<Vec<ContigRecord>> {
+            let (first, second) = input.split_at(split);
+            let dir = tempfile::tempdir()?;
+            let mut bases = GlobalBaseWriter::new(&dir.path().join("bases"))?;
+            parse_fasta_streaming(first.chain(second), &mut bases, None)
+        }
+
+        for input in [
+            b">a\nACGT>b\nTGCA\n".as_slice(),
+            b">a\nACGT\r>b\nTGCA\n",
+            b">a\nACGT\rTGCA\n",
+            b">a\nACGT\r",
+        ] {
+            for split in 0..=input.len() {
+                assert!(parse(input, split).is_err(), "{input:?} split at {split}");
+            }
+        }
+
+        let input = b">a desc\r\nac\r\nGT\n\r\n>b\nryN";
+        let expected = parse(b">a\nACGT\n>b\nRYN\n", 0).unwrap();
+        for split in 0..=input.len() {
+            assert_eq!(parse(input, split).unwrap(), expected, "split at {split}");
+        }
+    }
 
     #[test]
     fn fasta_descriptions_do_not_have_to_fit_in_memory() {
