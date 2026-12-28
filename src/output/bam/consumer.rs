@@ -208,10 +208,12 @@ impl<'a> BamConsumer<'a> {
                 return Err(error);
             }
         };
-        if let Err(error) = self.coordinate_sorter.finish(|record| {
+        let mut record = BamRecord::default();
+        if let Err(error) = self.coordinate_sorter.finish_borrowed(|_, _, payload| {
+            record.decode_into(payload)?;
             let state = states.get(record.ordinal);
             writer
-                .write_record(record, state)
+                .write_record(&mut record, state)
                 .map_err(|error| error.to_string())
         }) {
             drop(writer);

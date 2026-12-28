@@ -3,7 +3,7 @@
 use crate::runtime::external_sort::{SortEncoder, SortRecordCodec};
 
 /// A binary BAM record without its length, duplicate flag and `ZD` tag.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BamRecord {
     /// The fragment, by which the duplicate state is found.
     pub(super) ordinal: u64,
@@ -15,6 +15,21 @@ pub(crate) struct BamRecord {
 impl BamRecord {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.bytes.capacity()
+    }
+
+    /// Replace the previous row, including any flag or tag added by the writer.
+    pub(super) fn decode_into(&mut self, encoded: &[u8]) -> Result<(), String> {
+        let (ordinal, rest) = encoded.split_first_chunk().ok_or("short BAM record")?;
+        let (end, bytes) = rest.split_first_chunk().ok_or("short BAM record")?;
+        if bytes.len() < 32 {
+            return Err("short BAM record".to_owned());
+        }
+        self.ordinal = u64::from_le_bytes(*ordinal);
+        self.end = u32::from_le_bytes(*end);
+        self.bytes.clear();
+        self.bytes.reserve(bytes.len() + STATE_TAG_BYTES);
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
     }
 
     pub(super) fn ref_id(&self) -> i32 {
@@ -75,18 +90,6 @@ impl SortRecordCodec<BamRecord> for BamRecordCodec {
         output.extend(&record.end.to_le_bytes())?;
         output.extend(&record.bytes)
     }
-
-    fn decode_record(&self, encoded: &[u8]) -> Result<BamRecord, String> {
-        let (ordinal, rest) = encoded.split_first_chunk().ok_or("short BAM record")?;
-        let (end, rest) = rest.split_first_chunk().ok_or("short BAM record")?;
-        let mut bytes = Vec::with_capacity(rest.len() + STATE_TAG_BYTES);
-        bytes.extend(rest);
-        Ok(BamRecord {
-            ordinal: u64::from_le_bytes(*ordinal),
-            end: u32::from_le_bytes(*end),
-            bytes,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -103,8 +106,17 @@ mod tests {
         let mut encoded = record.ordinal.to_le_bytes().to_vec();
         encoded.extend(record.end.to_le_bytes());
         encoded.extend(&record.bytes);
-        assert_eq!(BamRecordCodec.decode_record(&encoded).unwrap(), record);
-        assert!(BamRecordCodec.decode_record(&encoded[..11]).is_err());
+        let mut scratch = BamRecord::default();
+        scratch.decode_into(&encoded).unwrap();
+        assert_eq!(scratch, record);
+        let storage = scratch.bytes.as_ptr();
+        scratch.set_flag(0x0410);
+        scratch.bytes.extend_from_slice(b"ZDZresolved_group\0");
+        scratch.decode_into(&encoded).unwrap();
+        assert_eq!(scratch.bytes.as_ptr(), storage);
+        assert_eq!(scratch, record);
+        assert!(scratch.decode_into(&encoded[..11]).is_err());
+        assert!(scratch.decode_into(&encoded[..43]).is_err());
 
         record.set_flag(0x0410);
         assert_eq!(record.flag(), 0x0410);
