@@ -245,17 +245,15 @@ fn locate_with_mode(
             if !sym_pass && !ord_pass {
                 return Ok(());
             }
-            let run = if sym_pass {
+            if sym_pass {
                 sym_floor = sym_floor.max(sym.bits - COMPETITIVE_BITS);
-                sym.run
             } else {
                 sym = best_segment(sym_mate, corridor, shift, 0)?;
-                ord.run
-            };
+            }
             if ord_pass {
                 ord_floor = ord_floor.max(ord.bits - COMPETITIVE_BITS);
             }
-            segments.push((Reverse(sym.bits), Reverse(ord.bits), shift as i32, run));
+            segments.push((Reverse(sym.bits), Reverse(ord.bits), shift as i32, sym.run));
         } else {
             let seg = best_segment(ordinary, corridor, shift, ord_floor)?;
             if seg.bits >= ord_floor {

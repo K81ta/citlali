@@ -123,3 +123,43 @@ fn symmetric_rescue_applies_final_floors_in_either_copy_order() {
         );
     }
 }
+
+#[test]
+fn symmetric_rescue_keeps_the_same_runs_in_either_copy_order() {
+    let query = b"ACGATGATGACGACGATGACCACCGACC";
+    let ordinary = PackedQuery::new(SearchSpace::C2t, query);
+    let symmetric = PackedQuery::new_symmetric(SearchSpace::C2t, query);
+    let a = b"ACGATGATGACGATGACG";
+    let b = b"ATGATGATGATGATGATGATTATTGATT";
+    let pad = [b'G'; 40];
+    let locate_copies = |first: &[u8], second: &[u8]| {
+        let reference = [&pad[..], first, &pad, second, &pad].concat();
+        let mut packed: Vec<_> = reference
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| base_code(pair[0]).unwrap() << 4 | base_code(pair[1]).unwrap())
+            .collect();
+        packed.extend([0; 8]);
+        let corridor = Corridor {
+            packed: &packed,
+            origin: 0,
+            len: reference.len(),
+        };
+        let (placements, dropped) = locate_with_mode(
+            &mut Scratch::default(),
+            0,
+            &ordinary,
+            Some(&symmetric),
+            &corridor,
+            2,
+        )
+        .unwrap();
+        assert!(dropped);
+        placements
+            .iter()
+            .map(|p| (p.run.clone(), p.bits))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(locate_copies(a, b), locate_copies(b, a));
+}
