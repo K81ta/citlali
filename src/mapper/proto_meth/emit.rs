@@ -26,6 +26,41 @@ pub(crate) struct Hypothesis {
     /// move R1 and R2, respectively. A missing pair inherits the fragment
     /// bound. Splitting or joining sources never changes the mate order.
     pub(crate) unseen: Vec<Option<i32>>,
+    /// Additional competitors preserving the split, indexed by source.
+    /// A whole-read rival still applies to every piece of its mate.
+    pub(crate) split_bounds: Vec<[Option<i32>; 2]>,
+}
+
+impl Hypothesis {
+    /// Dropped pair combinations and unscoped fragment limits cannot be
+    /// discarded when a single arm has its own repeat bound.
+    pub(super) fn bounds(
+        &self,
+        index: usize,
+        source: &AlignedSource,
+        fragment: Option<i32>,
+    ) -> [Option<i32>; 2] {
+        if self.unseen.len() != 2
+            || fragment
+                > self
+                    .unseen
+                    .iter()
+                    .chain(self.split_bounds.iter().flatten())
+                    .copied()
+                    .flatten()
+                    .max()
+        {
+            return [fragment; 2];
+        }
+        ReadRole::ALL.map(|role| {
+            let m = role.index();
+            let split = self.split_bounds.get(index).and_then(|v| v[m]);
+            source
+                .read_ranges(role)
+                .next()
+                .and(self.unseen[m].max(split))
+        })
+    }
 }
 
 pub(crate) fn source(contig_id: u64, arm: Arm, intervals: Vec<AlignedInterval>) -> AlignedSource {
@@ -78,50 +113,74 @@ fn raw_at(source: &AlignedSource, run: &AlignedInterval, offset: u32) -> [Option
     })
 }
 
-/// A shifted junction retains the origin if the aligned runs overlap on
-/// the same diagonal. Their slopes are identical, so test one column of
-/// the overlap. A joined pair must retain an anchor on each observed mate.
+/// A shifted junction may shorten or extend an aligned diagonal. Require
+/// a majority of each mate's observations in both directions. A terminal
+/// overlap by itself is not evidence for the rest of an alignment.
 fn same_origin(a: &AlignedSource, b: &AlignedSource) -> bool {
     if a.contig_id != b.contig_id || a.orientation != b.orientation || a.chemistry != b.chemistry {
         return false;
     }
-    // Distinct affine starts in DNA compete even if both traces reach the
-    // same suffix. Only a change in the junction is immaterial here.
-    if a.chemistry == ChemistryComparison::Dna
-        && a.intervals
-            .iter()
-            .chain(&b.intervals)
-            .any(|i| !i.is_match())
+    if a.intervals
+        .iter()
+        .chain(&b.intervals)
+        .any(|i| !i.is_match())
     {
         return identity(a, b).is_eq();
     }
-    let mut observed = [false; 2];
-    let mut shared = [false; 2];
-    for x in a.intervals.iter().filter(|x| x.is_match()) {
-        for m in 0..2 {
-            observed[m] |= x.read_start[m].is_some();
-        }
-        for y in b.intervals.iter().filter(|y| y.is_match()) {
+    let mut shared = [0u64; 2];
+    for x in &a.intervals {
+        for y in &b.intervals {
             let pos = x.reference_start.max(y.reference_start);
-            if pos >= x.reference_end().min(y.reference_end()) {
+            let end = x.reference_end().min(y.reference_end());
+            if pos >= end {
                 continue;
             }
             let left = raw_at(a, x, (pos - x.reference_start) as u32);
             let right = raw_at(b, y, (pos - y.reference_start) as u32);
             for m in 0..2 {
-                shared[m] |= left[m].is_some() && left[m] == right[m];
+                if left[m].is_some() && left[m] == right[m] {
+                    shared[m] += end - pos;
+                }
             }
         }
     }
-    observed != [false; 2] && observed == shared
+    ReadRole::ALL.into_iter().all(|role| {
+        let observed = |s: &AlignedSource| {
+            s.read_ranges(role)
+                .map(|(_, r)| r.end - r.start)
+                .sum::<u64>()
+        };
+        let n = observed(a);
+        n == 0 || 2 * shared[role.index()] > n.max(observed(b))
+    })
 }
 
-fn ordinary_matches(
+/// Retaining one diagonal cannot excuse moving a whole split arm onto
+/// another one. Small changes at a breakpoint remain subject to agrees().
+fn retains_source(selected: &AlignedSource, rival: &Hypothesis) -> bool {
+    let Some(kept) = rival.sources.iter().position(|s| same_origin(selected, s)) else {
+        return false;
+    };
+    rival.sources.iter().enumerate().all(|(i, s)| {
+        i == kept
+            || ReadRole::ALL.into_iter().all(|role| {
+                let mut reassigned = 0;
+                for (_, x) in selected.read_ranges(role) {
+                    for (_, y) in s.read_ranges(role) {
+                        reassigned += x.end.min(y.end).saturating_sub(x.start.max(y.start));
+                    }
+                }
+                reassigned < super::residual::MIN_LOCAL_ARM as u64
+            })
+    })
+}
+
+fn conversion_violations(
     record: &FragmentRecord,
     reference: &CanonicalReference,
     placement: &Hypothesis,
 ) -> u64 {
-    let mut matches = 0;
+    let mut violations = 0;
     for source in &placement.sources {
         let base = reference.contigs()[source.contig_id as usize].base_offset;
         for run in source.intervals.iter().filter(|i| i.is_match()) {
@@ -139,15 +198,20 @@ fn ordinary_matches(
                     }
                     .to_ascii_uppercase();
                     let pos = base + run.reference_start + u64::from(offset);
-                    matches += u64::from(
-                        matches!(observed, b'A' | b'C' | b'G' | b'T')
-                            && reference.base_at(pos).ok() == Some(observed),
-                    );
+                    // A genomic T cannot produce a retained C (and A
+                    // cannot produce G on the other strand). A converted
+                    // T, however, agrees with either C or T.
+                    let forbidden = match (source.chemistry, observed) {
+                        (ChemistryComparison::C2T, b'C') => b'T',
+                        (ChemistryComparison::G2A, b'G') => b'A',
+                        _ => continue,
+                    };
+                    violations += u64::from(reference.base_at(pos).ok() == Some(forbidden));
                 }
             }
         }
     }
-    matches
+    violations
 }
 
 /// A display choice may move coordinates, but may not repartition the
@@ -175,7 +239,7 @@ fn display_copy<'a>(
                     })
             })
     };
-    let (other, matches) = close
+    let (other, violations) = close
         .iter()
         .filter(|r| {
             r.score == best.score
@@ -185,9 +249,9 @@ fn display_copy<'a>(
                     .zip(&best.sources)
                     .all(|(a, b)| same_layout(a, b))
         })
-        .map(|r| (r, ordinary_matches(record, reference, r)))
-        .max_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(b, a)))?;
-    (matches > ordinary_matches(record, reference, best)).then_some(other)
+        .map(|r| (r, conversion_violations(record, reference, r)))
+        .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(a, b)))?;
+    (violations < conversion_violations(record, reference, best)).then_some(other)
 }
 
 /// Require the same raw observations, even when a competitor puts another
@@ -397,6 +461,30 @@ fn mask_insertions(record: &FragmentRecord, source: &mut AlignedSource) {
     }
 }
 
+/// An exact short repeat is an alternative to a genomic origin when the
+/// literal motif plus its gamma-coded period is cheaper than the address.
+/// Require every observed mate to be periodic, so a unique flank suffices.
+pub(super) fn periodic_competitor<'a>(
+    source: &AlignedSource,
+    reference: &CanonicalReference,
+    mut sequence: impl FnMut(ReadRole) -> Option<&'a [u8]>,
+) -> bool {
+    if source.chemistry != ChemistryComparison::Dna {
+        return false;
+    }
+    let bits = reference.base_count().max(1).ilog2() as usize + 1;
+    ReadRole::ALL.into_iter().all(|role| {
+        if source.read_ranges(role).next().is_none() {
+            return true;
+        }
+        let Some(read) = sequence(role) else {
+            return false;
+        };
+        (1..=bits.min(read.len()) / 2)
+            .any(|k| 2 * k + 2 * (k.ilog2() as usize) < bits && read[k..] == read[..read.len() - k])
+    })
+}
+
 pub(crate) fn capture(
     reference: &CanonicalReference,
     evidence: FragmentEvidenceView<'_, '_>,
@@ -462,10 +550,6 @@ pub(crate) fn capture(
         {
             diagnostics.fragment = Some(ev);
         }
-        let per_mate = best.unseen.len() == 2;
-        // Skipped pairs are charged to the mates they can move. Only a
-        // stronger, unexplained fragment bound must cover both mates.
-        let unscoped = unseen_bound > best.unseen.iter().copied().flatten().max();
         let display = if record.equal_best_distinct_identity
             && best
                 .sources
@@ -476,27 +560,16 @@ pub(crate) fn capture(
         } else {
             None
         };
-        for (index, mut selected) in best.sources.drain(..).enumerate() {
-            let bounds = if unscoped {
-                [unseen_bound; 2]
-            } else if per_mate {
-                ReadRole::ALL.map(|role| {
-                    selected
-                        .read_ranges(role)
-                        .next()
-                        .and(best.unseen[role.index()])
-                })
-            } else {
-                [unseen_bound; 2]
-            };
+        for (index, mut selected) in std::mem::take(&mut best.sources).into_iter().enumerate() {
+            let bounds = best.bounds(index, &selected, unseen_bound);
             let competitor = rivals
                 .iter()
-                .filter(|r| !r.sources.iter().any(|s| same_origin(&selected, s)))
+                .filter(|r| !retains_source(&selected, r))
                 .map(|r| r.score)
                 .max();
             let bound = bounds[0].max(bounds[1]);
             record.search_limited |= bound.is_some();
-            let support = confidence(
+            let mut support = confidence(
                 best.score,
                 competitor,
                 bound,
@@ -504,6 +577,9 @@ pub(crate) fn capture(
                 margin,
                 count,
             );
+            support.unresolved_competitor |= periodic_competitor(&selected, reference, |role| {
+                record.raw_read(role).map(|r| r.sequence.as_slice())
+            });
             selected.tied = competitor == Some(best.score);
             selected.mapq = support.mapq(false, selected.tied);
             mask_insertions(&record, &mut selected);
@@ -614,6 +690,7 @@ mod tests {
                 ],
             )],
             unseen: vec![],
+            split_bounds: vec![],
         }
     }
 
@@ -680,6 +757,7 @@ mod tests {
                 ),
             ],
             unseen: vec![],
+            split_bounds: vec![],
         };
         let a = run(vec![split(3), split(0)], None).into_record();
         assert!(a.equal_best_distinct_identity);
@@ -694,7 +772,8 @@ mod tests {
     fn a_shared_diagonal_requires_a_common_reference_and_raw_column() {
         let reverse = |pos, raw| source(0, ARM, vec![interval(pos, None, Some(raw), 24)]);
         let a = reverse(100, 70);
-        assert!(same_origin(&a, &reverse(123, 47)));
+        assert!(same_origin(&a, &reverse(103, 67)));
+        assert!(!same_origin(&a, &reverse(123, 47)));
         assert!(!same_origin(&a, &reverse(124, 46)));
         assert!(!same_origin(&a, &reverse(123, 48)));
         assert!(!same_origin(
@@ -704,6 +783,46 @@ mod tests {
         let mut changed = reverse(100, 70);
         changed.chemistry = ChemistryComparison::G2A;
         assert!(!same_origin(&a, &changed));
+    }
+
+    #[test]
+    fn a_split_rival_reassigning_an_arm_competes_with_an_overextended_clip() {
+        let mut long = pair(100, 300);
+        long.sources[0].intervals.truncate(1);
+        let mut split = pair(100, 300);
+        split.sources[0].intervals.truncate(1);
+        split.sources[0].intervals[0].length = 52;
+        split
+            .sources
+            .push(source(0, ARM, vec![interval(500, Some(55), None, 25)]));
+        assert!(!retains_source(&long.sources[0], &split));
+        let mut gapped = long.sources[0].clone();
+        gapped.intervals[0].length = 52;
+        gapped.intervals.push(AlignedInterval {
+            op: AlignedOp::Insertion,
+            ..interval(152, Some(55), None, 1)
+        });
+        gapped.intervals.push(interval(152, Some(56), None, 24));
+        assert!(!same_origin(&long.sources[0], &gapped));
+        assert!(same_origin(&gapped, &gapped));
+    }
+
+    #[test]
+    fn split_limits_do_not_mask_a_clean_piece_but_whole_read_limits_do() {
+        for (whole, clean) in [(None, true), (Some(299), false)] {
+            let mut h = pair(100, 300);
+            h.sources[0].intervals[0].length = 40;
+            h.sources
+                .push(source(0, ARM, vec![interval(500, Some(43), None, 37)]));
+            h.unseen = vec![whole, None];
+            h.split_bounds = vec![[None, None], [Some(300), None]];
+            let r = run(vec![h], Some(300)).into_record();
+            assert_eq!(r.sources[0].accepts(110), clean);
+            assert_eq!(r.sources[0].mapq >= 20, clean);
+            assert!(r.sources[0].accepts(310));
+            assert!(!r.sources[1].accepts(510));
+            assert!(r.sources[1].mapq < 20);
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use super::candidates::{Candidate, State};
 use super::certificate::Model;
 use super::corridor::{Corridor, Hit};
 use super::emit::{self, Hypothesis};
+use super::keys::{Key, Status};
 use super::residual::{self, Diagonal};
 use super::ring::{Config, Decision, Ring, DNA_PAIR_SLACK};
 use super::stats::Events;
@@ -75,14 +76,13 @@ struct Search {
     arm: Arm,
     decision: Decision,
     candidates: Vec<Candidate>,
+    keys: Vec<Key>,
 }
 
 impl Search {
-    // A capped run occasionally suppresses a well-supported placement even
-    // when its entire continuation fits in a modest scratch buffer. Finish
-    // it only if we can examine *every* posting. Keep the ordinary cap for
-    // single reads, where there is no independent physical evidence.
-    fn complete_repeats(&mut self, query: &Prepared, ctx: MapperRunContext<'_>) {
+    // Only replay capped runs. Finishing a subset improves the bound but
+    // cannot clear it. Never spend more than the arm's continuation budget.
+    fn complete_repeats(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
         let index = ctx
             .index
             .iter()
@@ -90,32 +90,75 @@ impl Search {
             .unwrap()
             .meth()
             .unwrap();
-        let mut keys = super::keys::Keys::default();
-        keys.prepare(self.arm, query.bases(), query.quality());
-        let mut starts = Vec::new();
-        for key in keys.items() {
+        let query = q.prepare(self.arm);
+        let mut runs = Vec::new();
+        for (i, key) in self
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| key.status == Status::CappedRepeat)
+        {
             let run = index.isolate_tag_range(
                 index.bucket_range(key.permuted()),
                 index.tag(key.permuted()),
             );
-            if run.len() + starts.len() > 1024 {
-                return;
+            runs.push((i, run));
+        }
+        runs.sort_unstable_by_key(|(i, run)| (run.len(), *i));
+        let mut starts = Vec::new();
+        self.decision.repeat_count = 0;
+        for (i, run) in runs {
+            if starts.len() + run.len() > CONFIG.probe_budget {
+                self.decision.repeat_count = run.len();
+                break;
             }
+            let key = &mut self.keys[i];
             starts.extend(
                 index
                     .iter_coords(run)
                     .map(|x| x as i64 - key.start() as i64),
             );
+            key.status = Status::ExaminedComplete;
+        }
+        self.decision.capped = self.decision.repeat_count != 0;
+        if self.decision.capped {
+            self.decision.exhausted_cost =
+                super::certificate::disruption_cost(&self.keys, 0..q.raw.len(), query.penalties());
+        } else {
+            self.decision.rescue = Default::default();
         }
         starts.sort_unstable();
         starts.dedup();
         let mut extra = Vec::new();
-        let max_loss = 2 * query.bases().len() as u32 - 24;
+        let mut existing: Vec<_> = self.candidates.iter().map(|c| c.projected_start).collect();
+        existing.sort_unstable();
+        let max_loss = (q.perfect() - 24) as u32;
         for start in starts {
-            if self.candidates.iter().any(|c| c.projected_start == start) {
+            if existing.binary_search(&start).is_ok() {
                 continue;
             }
-            if let Outcome::Complete(ev) = query.verify(ctx.reference, start, max_loss, false) {
+            if ctx.mode == AnalysisMode::Meth {
+                // place() scores both chemistries in one pass, including
+                // raw flank penalties. Do not verify the same start twice.
+                extra.push(Candidate {
+                    projected_start: start,
+                    arm: self.arm,
+                    score: 0,
+                    state: State::Pending,
+                    trim: 0,
+                });
+            } else if let Outcome::Complete(ev) =
+                query.verify(ctx.reference, start, max_loss, false)
+            {
+                if self
+                    .decision
+                    .winner
+                    .is_none_or(|(_, prior)| prior.cost > ev.cost)
+                {
+                    // A newly discovered leader did not take part in the
+                    // ring's residual check. Revisit its nonzero loss.
+                    self.decision.residual |= ev.cost != 0;
+                }
                 extra.push(Candidate {
                     projected_start: start,
                     arm: self.arm,
@@ -128,13 +171,50 @@ impl Search {
         extra.sort_unstable_by_key(|c| (std::cmp::Reverse(c.score), c.projected_start));
         // The joint coordinate search must still see a late concordant copy.
         self.candidates.extend(extra);
-        self.decision.capped = false;
-        self.decision.overflow = false;
-        self.decision.rescue = Default::default();
     }
 }
 
 impl Query {
+    /// A split rival can move its distant arm without forfeiting mate
+    /// concordance. Only keys contained in that arm can seed this move.
+    /// Query coordinates are physical, key coordinates reference-facing.
+    fn split_bound(&self, source: &AlignedSource, role: ReadRole, ceiling: i32) -> Option<i32> {
+        let m = role.index();
+        let covered = |raw: &Raw| {
+            raw[m].is_some_and(|x| {
+                source
+                    .read_ranges(role)
+                    .any(|(_, r)| r.contains(&u64::from(x)))
+            })
+        };
+        let lo = self.raw.iter().position(covered)?;
+        let hi = self.raw.iter().rposition(covered)? + 1;
+        self.arms
+            .iter()
+            .filter(|a| a.decision.capped)
+            .filter_map(|a| {
+                let span = if a.arm.orientation == GenomicOrientation::Reverse {
+                    self.raw.len() - hi..self.raw.len() - lo
+                } else {
+                    lo..hi
+                };
+                if !a.keys.iter().any(|k| {
+                    k.status == Status::CappedRepeat
+                        && k.start() >= span.start
+                        && k.dependency_end() <= span.end
+                }) {
+                    return None;
+                }
+                let loss = super::certificate::disruption_cost(
+                    &a.keys,
+                    span,
+                    self.prepare(a.arm).penalties(),
+                );
+                Some(ceiling - loss)
+            })
+            .max()
+    }
+
     fn push(&mut self, evidence: FragmentEvidenceView<'_, '_>, raw: Raw) {
         let mut best = None;
         for role in ReadRole::ALL {
@@ -390,42 +470,51 @@ impl Pipeline {
                     &reads,
                     &incumbents,
                     config,
-                    |k, table, decision| {
+                    |k, table, decision, keys| {
                         let (i, m) = ids[k];
                         jobs[i].parts[m].arms.push(Search {
                             arm,
                             decision,
                             candidates: table.iter().copied().collect(),
+                            keys: if decision.capped {
+                                keys.to_vec()
+                            } else {
+                                Vec::new()
+                            },
                         });
                     },
                 );
             }
         }
-        if ctx.mode != AnalysisMode::Meth {
-            for job in jobs.iter_mut().filter(|j| j.raw.reads().len() == 2) {
-                for q in &mut job.parts {
-                    let loss = q
-                        .arms
-                        .iter()
-                        .flat_map(|s| s.candidates.iter())
-                        .filter(|c| c.state == State::Scored)
-                        .map(|c| -c.score)
-                        .min()
-                        .unwrap_or(q.perfect());
-                    for search in &mut q.arms {
-                        let d = search.decision;
-                        if d.capped
-                            && !d.overflow
-                            && (loss <= 8 || q.raw.len() < 48)
-                            && !d.certificate.certified
-                            && d.exhausted_cost <= loss + 8
-                        {
-                            let query = prepare_query(search.arm, &q.bases, &q.phred, &COSTS);
-                            search.complete_repeats(&query, ctx);
-                        }
-                    }
+        for q in jobs.iter_mut().flat_map(|job| &mut job.parts) {
+            if !q
+                .arms
+                .iter()
+                .any(|s| s.decision.capped && !s.decision.overflow)
+            {
+                continue;
+            }
+            let loss = q
+                .arms
+                .iter()
+                .flat_map(|s| &s.candidates)
+                .filter(|c| c.state == State::Scored)
+                .map(|c| -c.score)
+                .min()
+                .unwrap_or(q.perfect());
+            let mut arms = std::mem::take(&mut q.arms);
+            for search in &mut arms {
+                let d = search.decision;
+                if d.capped
+                    && !d.overflow
+                    && !d.certificate.certified
+                    && (d.exhausted_cost <= 8 || d.exhausted_cost - loss < MARGIN)
+                    && (ctx.mode != AnalysisMode::Dna || (loss <= 8 || q.raw.len() < 48))
+                {
+                    search.complete_repeats(q, ctx);
                 }
             }
+            q.arms = arms;
         }
     }
 }
@@ -454,6 +543,7 @@ impl Choices {
                 score,
                 sources,
                 unseen: vec![],
+                split_bounds: vec![],
             });
         }
     }
@@ -472,6 +562,14 @@ impl Choices {
                 .max(self.unseen)
                 .is_none_or(|s| first.score - s >= MARGIN)
         })
+    }
+}
+
+fn opposite(chemistry: ChemistryComparison) -> ChemistryComparison {
+    match chemistry {
+        ChemistryComparison::Dna => unreachable!(),
+        ChemistryComparison::C2T => ChemistryComparison::G2A,
+        ChemistryComparison::G2A => ChemistryComparison::C2T,
     }
 }
 
@@ -607,8 +705,13 @@ impl Pipeline {
                         neutral: ctx.mode == AnalysisMode::Meth,
                         ..CONFIG
                     };
-                    self.ring
-                        .run(index, ctx.reference, &[tile], &[], config, |_, table, d| {
+                    self.ring.run(
+                        index,
+                        ctx.reference,
+                        &[tile],
+                        &[],
+                        config,
+                        |_, table, d, _| {
                             loss += d.exhausted_cost;
                             limited |= d.overflow || d.capped;
                             events.exhausted |= d.overflow || d.rescue.exhausted;
@@ -624,7 +727,8 @@ impl Pipeline {
                                     }
                                 }
                             }
-                        });
+                        },
+                    );
                 }
                 if limited {
                     result.unseen = result
@@ -727,11 +831,14 @@ impl Pipeline {
                         score,
                         sources: vec![source],
                         unseen: vec![],
+                        split_bounds: vec![],
                     });
                     if out.hits.len() > 16 {
                         out.rank();
                         limit = (q.perfect() - out.hits[15].score) as u32;
                         if limit == 0 {
+                            // The unvisited suffix can contain further exact copies.
+                            out.unseen = Some(q.perfect());
                             return out;
                         }
                     }
@@ -819,33 +926,53 @@ impl Pipeline {
             let other = prepared.as_ref().map(|_| {
                 q.prepare(Arm {
                     orientation: search.arm.orientation,
-                    chemistry: match search.arm.chemistry {
-                        ChemistryComparison::Dna => unreachable!(),
-                        ChemistryComparison::C2T => ChemistryComparison::G2A,
-                        ChemistryComparison::G2A => ChemistryComparison::C2T,
-                    },
+                    chemistry: opposite(search.arm.chemistry),
                 })
             });
+            let profile = prepared
+                .as_ref()
+                .filter(|_| search.candidates.len() > 1)
+                .map(super::verify::NeutralProfile::new);
             for c in &search.candidates {
                 let mut flank_cost = None;
                 let mut score = i32::MIN;
                 if c.state == State::Scored {
                     score = q.perfect() + c.score;
                 }
-                if let Some(p) = &prepared
+                if let (Some(p), Some(other)) = (&prepared, &other)
                     && c.state != State::OutsideContig
-                    && let Outcome::Complete(e) =
-                        p.verify(reference, c.projected_start, u32::MAX, false)
                 {
-                    let left = e.prefix_cost(p, n / 2);
-                    flank_cost = Some((left, e.cost - left));
-                    score = residual::neutral_score(p, c.projected_start, &e, reference);
-                    if let Some(other) = &other
-                        && let Outcome::Complete(other_ev) =
-                            other.verify(reference, c.projected_start, u32::MAX, false)
-                    {
-                        let competing =
-                            residual::neutral_score(other, c.projected_start, &other_ev, reference);
+                    let ranked = profile
+                        .as_ref()
+                        .and_then(|profile| profile.score(reference, c.projected_start))
+                        .or_else(|| {
+                            let Outcome::Complete(e) =
+                                p.verify(reference, c.projected_start, u32::MAX, false)
+                            else {
+                                return None;
+                            };
+                            let Outcome::Complete(o) =
+                                other.verify(reference, c.projected_start, u32::MAX, false)
+                            else {
+                                return None;
+                            };
+                            let left = e.prefix_cost(p, n / 2);
+                            Some((
+                                [
+                                    residual::neutral_score(p, c.projected_start, &e, reference),
+                                    residual::neutral_score(
+                                        other,
+                                        c.projected_start,
+                                        &o,
+                                        reference,
+                                    ),
+                                ],
+                                (left, e.cost - left),
+                            ))
+                        });
+                    if let Some(([current, competing], costs)) = ranked {
+                        score = current;
+                        flank_cost = Some(costs);
                         if competing >= 24
                             && let Some(source) =
                                 q.source(reference, other.arm, c.projected_start as u64, 0..n, &[])
@@ -865,8 +992,10 @@ impl Pipeline {
                 {
                     result.offer(score, vec![source]);
                 }
-                if c.state == State::Scored && strongest.is_none_or(|(prior, _)| score > prior) {
-                    strongest = Some((score, d.residual));
+                if (c.state == State::Scored || (c.state == State::Pending && flank_cost.is_some()))
+                    && strongest.is_none_or(|(prior, _)| score > prior)
+                {
+                    strongest = Some((score, d.residual || c.state == State::Pending));
                     any_proof = d.certificate.certified;
                 }
                 if ctx.mode == AnalysisMode::Meth {
@@ -880,9 +1009,10 @@ impl Pipeline {
         // keys. Require evidence beyond a single edit before trusting an
         // incomplete search, even if the observed winner itself has errors.
         if let (Some(best), Some(bound)) = (result.hits.first(), result.unseen.as_mut())
-            && q.arms
-                .iter()
-                .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8)
+            && ((result.hits.get(1).is_some_and(|h| h.score == *bound) && best.score - *bound <= 8)
+                || q.arms
+                    .iter()
+                    .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8))
         {
             *bound = (*bound).max(best.score - MARGIN + 1);
         }
@@ -909,7 +1039,13 @@ impl Pipeline {
         if best == q.perfect() {
             return result;
         }
-        seeds.sort_by_key(|s| Reverse(s.2));
+        // Only the leading whole-read and flank candidates are traced.
+        // Preserve the old stable order using the discovery ordinal.
+        if seeds.len() > 8 {
+            seeds.select_nth_unstable_by_key(8, |s| (Reverse(s.2), s.3));
+        }
+        let top = seeds.len().min(8);
+        seeds[..top].sort_unstable_by_key(|s| (Reverse(s.2), s.3));
         let prepared: Vec<_> = q.arms.iter().map(|s| q.prepare(s.arm)).collect();
         let mut finalists = Vec::new();
         if seeds.len() > 8 {
@@ -939,7 +1075,13 @@ impl Pipeline {
             }
             let mut selected: Vec<_> = (0..8).collect();
             for side in 0..2 {
-                halves.sort_unstable_by_key(|&(cost, i)| (cost[side], i));
+                let key =
+                    |&(cost, i): &([u32; 2], usize)| (cost[side], Reverse(seeds[i].2), seeds[i].3);
+                if halves.len() > 4 {
+                    halves.select_nth_unstable_by_key(4, key);
+                }
+                let count = halves.len().min(4);
+                halves[..count].sort_unstable_by_key(key);
                 for &(_, i) in halves.iter().take(4) {
                     if !selected.contains(&i) {
                         selected.push(i);
@@ -981,7 +1123,16 @@ impl Pipeline {
                     &h.ops,
                 )
             {
-                result.offer(hit_score(ctx, query, h), vec![s]);
+                let score = hit_score(ctx, query, h);
+                if ctx.mode == AnalysisMode::Meth {
+                    let other = score + residual::opposite_delta(query, h, reference);
+                    if other >= 24 {
+                        let mut flipped = s.clone();
+                        flipped.chemistry = opposite(flipped.chemistry);
+                        result.offer(other, vec![flipped]);
+                    }
+                }
+                result.offer(score, vec![s]);
                 if let Some(other) = super::banded_sw::alternate_start(reference, query, h)
                     && let Some(s) = q.source(
                         reference,
@@ -1080,6 +1231,21 @@ impl Pipeline {
                     })
                     .collect();
                 if let Some(sources) = sources {
+                    if ctx.mode == AnalysisMode::Meth && !discordant {
+                        // Both arms must switch together to preserve XR.
+                        let mut score = r.score;
+                        for (arm, h) in &r.pieces {
+                            let d = diags.iter().find(|d| d.query.arm == *arm).unwrap();
+                            score += residual::opposite_delta(d.query, h, reference);
+                        }
+                        if score >= 24 {
+                            let mut flipped = sources.clone();
+                            for s in &mut flipped {
+                                s.chemistry = opposite(s.chemistry);
+                            }
+                            result.offer(score, flipped);
+                        }
+                    }
                     result.offer(r.score, sources);
                 }
             }
@@ -1166,37 +1332,50 @@ impl Pipeline {
         if diags.is_empty() {
             return false;
         }
-        // Reconstruct the selected diagonal directly. It need not be
-        // among the first candidates visited on a repetitive arm.
-        let Some((run, _)) = main.read_ranges(role).find(|(i, _)| i.is_match()) else {
-            return false;
-        };
-        let Some(offset) = q
-            .raw
-            .iter()
-            .position(|r| r[role.index()] == run.read_start[role.index()])
-        else {
-            return false;
-        };
-        let offset = if main.orientation == GenomicOrientation::Forward {
-            offset
-        } else {
-            n - 1 - offset
-        };
-        let c = &ctx.reference.contigs()[main.contig_id as usize];
-        let start = (c.base_offset + run.reference_start) as i64 - offset as i64;
-        let ev = primary.partial(
-            ctx.reference,
-            start,
-            c.base_offset..c.base_offset + c.base_length,
-        );
-        diags.push(Diagonal {
-            query: &primary,
-            projected_start: start,
-            evidence: ev,
-            local: false,
-            aligned: None,
-        });
+        // Re-use the same local arm for every competing outer copy.
+        // Discounting the junction for the leader alone would manufacture
+        // a margin equal to the difference in opening costs.
+        for other in &found.hits {
+            let outer = if first {
+                &other.sources[0]
+            } else {
+                other.sources.last().unwrap()
+            };
+            if source_arm(outer) != primary.arm {
+                continue;
+            }
+            let Some((run, _)) = outer.read_ranges(role).find(|(i, _)| i.is_match()) else {
+                continue;
+            };
+            let Some(offset) = q
+                .raw
+                .iter()
+                .position(|r| r[role.index()] == run.read_start[role.index()])
+            else {
+                continue;
+            };
+            let offset = if outer.orientation == GenomicOrientation::Forward {
+                offset
+            } else {
+                n - 1 - offset
+            };
+            let c = &ctx.reference.contigs()[outer.contig_id as usize];
+            let start = (c.base_offset + run.reference_start) as i64 - offset as i64;
+            if diags.iter().any(|d| !d.local && d.projected_start == start) {
+                continue;
+            }
+            diags.push(Diagonal {
+                query: &primary,
+                projected_start: start,
+                evidence: primary.partial(
+                    ctx.reference,
+                    start,
+                    c.base_offset..c.base_offset + c.base_length,
+                ),
+                local: false,
+                aligned: None,
+            });
+        }
         let mut local = Choices::default();
         Self::resolve_into(q, ctx, &diags, true, &mut local);
         let mut rescued = false;
@@ -1462,6 +1641,27 @@ impl Pipeline {
         }
         let mut a = self.place(q1, ctx, events);
         let Some(q2) = parts.next() else {
+            if ctx.mode != AnalysisMode::Dna
+                && q1.arms.iter().any(|s| s.decision.capped)
+                && let Some(top) = a.hits.first().map(|h| h.score)
+            {
+                let whole = a.unseen;
+                let ceiling =
+                    q1.perfect() - residual::global_split(ctx.mode, ctx.reference.base_count());
+                for h in a
+                    .hits
+                    .iter_mut()
+                    .take_while(|h| h.score == top)
+                    .filter(|h| h.sources.len() > 1)
+                {
+                    h.unseen = vec![whole; 2];
+                    for source in &h.sources {
+                        let local = ReadRole::ALL.map(|role| q1.split_bound(source, role, ceiling));
+                        a.unseen = a.unseen.max(local.into_iter().flatten().max());
+                        h.split_bounds.push(local);
+                    }
+                }
+            }
             return a;
         };
         let mut b = self.place(q2, ctx, events);
@@ -1582,7 +1782,7 @@ impl Pipeline {
             }
         }
         pairs.sort_unstable();
-        let (std::cmp::Reverse(best), _, _, joined) = pairs[0];
+        let (std::cmp::Reverse(best), li, ri, joined) = pairs[0];
         // A disjoint origin must explain enough of its mate to justify
         // adding a second source, even when no concordant pair was found.
         if !joined && best < a.hits[0].score.max(b.hits[0].score) {
@@ -1613,10 +1813,20 @@ impl Pipeline {
                 top
             }
         };
-        let bounds = [
+        let mut bounds = [
             a.unseen.map(|u| u + mate_bound(&b, anchored_a)),
             b.unseen.map(|u| u + mate_bound(&a, anchored_b)),
         ];
+        // A local repeat can win solely by avoiding the discordance
+        // penalty. The corridor is conditional on an anchor. It cannot
+        // independently refute a better alignment outside that corridor.
+        if joined && ctx.mode != AnalysisMode::Dna {
+            for (bound, (choices, index)) in bounds.iter_mut().zip([(&a, li), (&b, ri)]) {
+                if choices.hits[index].score < choices.hits[0].score {
+                    *bound = Some(best);
+                }
+            }
+        }
         result.unseen = bounds[0].max(bounds[1]);
         if let Some((std::cmp::Reverse(limit), ..)) = pairs.get(32) {
             #[cfg(feature = "diagnostics")]
@@ -1647,11 +1857,38 @@ impl Pipeline {
                 }
             }
             sources.extend(right.cloned());
+            let mut split_bounds = Vec::new();
+            if score == best && ctx.mode != AnalysisMode::Dna && sources.len() > 1 {
+                for (q, role, h, mate) in [
+                    (q1, ReadRole::R1, &a.hits[i], &b.hits[j]),
+                    (q2, ReadRole::R2, &b.hits[j], &a.hits[i]),
+                ] {
+                    if h.sources.len() < 2 || !q.arms.iter().any(|s| s.decision.capped) {
+                        continue;
+                    }
+                    // For an unsplit rival the whole-query bound above
+                    // remains in force. A local split pays a different
+                    // opening cost, but only on the mate that splits.
+                    let open = if join {
+                        residual::LOCAL_SPLIT
+                    } else {
+                        global - discordant
+                    };
+                    let ceiling = q.perfect() + mate.score - open;
+                    split_bounds.resize(sources.len(), [None; 2]);
+                    for (s, limit) in sources.iter().zip(&mut split_bounds) {
+                        let limit = &mut limit[role.index()];
+                        *limit = q.split_bound(s, role, ceiling);
+                        result.unseen = result.unseen.max(*limit);
+                    }
+                }
+            }
             result.hits.push(Hypothesis {
                 score,
                 sources,
                 // Keep these per mate even if a split source spans both.
                 unseen: scoped.to_vec(),
+                split_bounds,
             });
         }
         result.certified = concordant && a.certified && b.certified && result.clear_lead();
@@ -1720,6 +1957,16 @@ impl Pipeline {
             && !result.certified
             && job.interpretation.without_direct_overlap().is_some();
         let needs_reopen = needs_reopen
+            || (!dna
+                && !result.certified
+                && job.parts.len() == 1
+                && job.raw.reads().all(|r| {
+                    r.sequence().len() >= job.parts[0].raw.len() + residual::MIN_LOCAL_ARM
+                })
+                && result
+                    .hits
+                    .first()
+                    .is_some_and(|h| h.score + MARGIN < job.parts[0].perfect()))
             || (limited_overlap
                 && job
                     .raw
@@ -1888,24 +2135,36 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                 .enumerate()
                 .map(|(i, s)| {
                     let limited = best
-                        .unseen
-                        .get(i)
-                        .copied()
-                        .unwrap_or(result.unseen)
-                        .is_some_and(|u| best.score - u < MARGIN);
+                        .bounds(i, s, result.unseen)
+                        .into_iter()
+                        .flatten()
+                        .any(|u| best.score - u < MARGIN);
+                    let periodic = emit::periodic_competitor(s, reference, |role| {
+                        job.raw.read(role).map(|r| r.sequence())
+                    });
+                    let mut reasons = vec![];
+                    let sampled = job
+                        .parts
+                        .iter()
+                        .flat_map(|q| &q.arms)
+                        .any(|a| a.arm == source_arm(s) && a.decision.rescue.uncertain);
+                    if limited || sampled {
+                        reasons.push("word_occurrences_unexamined");
+                        if (sampled || result.unseen == Some(best.score))
+                            && result.hits.iter().skip(1).any(|h| h.score == best.score)
+                        {
+                            reasons.push("equally_good_word_hits_dropped");
+                        }
+                    }
                     ComponentTrace {
-                        unresolved_competitor: limited,
-                        periodic_competitor: false,
+                        unresolved_competitor: limited || periodic,
+                        periodic_competitor: periodic,
                         unmarked_anchor_support: job.parts.iter().flat_map(|q| &q.arms).any(|a| {
                             a.arm.orientation == s.orientation
                                 && !a.decision.rescue.uncertain
                                 && !a.candidates.is_empty()
                         }),
-                        marked_anchor_reasons: if limited {
-                            vec!["word_occurrences_unexamined"]
-                        } else {
-                            vec![]
-                        },
+                        marked_anchor_reasons: reasons,
                     }
                 })
                 .collect(),

@@ -426,7 +426,7 @@ fn ring_refill_agrees_with_sequential_exact_tag_enumeration() {
         &reads,
         &[],
         config(),
-        |i, table, decision| {
+        |i, table, decision, _| {
             assert!(!std::mem::replace(&mut seen[i], true));
             let query = &reads[i];
             let (expected, certificate) = sequential(&search, &seq, query);
@@ -529,7 +529,7 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
             std::slice::from_ref(&query),
             &[],
             config,
-            |_, table, d| {
+            |_, table, d, _| {
                 visited = true;
                 assert!(!d.certificate.certified);
                 assert_eq!(d.rescue.uncertain, cap < 40);
@@ -613,7 +613,7 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
             &reads,
             &[],
             config(),
-            |i, table, decision| {
+            |i, table, decision, _| {
                 seen += 1;
                 let query = &reads[i];
                 let mut scores = Vec::new();
@@ -667,13 +667,20 @@ fn long_clean_reads_certify_through_two_isolated_substitutions_and_a_terminal_cl
         ..config()
     };
     let mut seen = 0;
-    Ring::default().run(&search, &reference, &reads, &[], config, |i, table, d| {
-        let best = table.iter().find(|c| c.projected_start == 400).unwrap();
-        assert!(d.certificate.certified, "{i}: {d:?}");
-        assert_eq!(best.score, [0, -8, -16, -22][i]);
-        assert_eq!(best.trim, if i == 3 { 8 } else { 0 });
-        seen += 1;
-    });
+    Ring::default().run(
+        &search,
+        &reference,
+        &reads,
+        &[],
+        config,
+        |i, table, d, _| {
+            let best = table.iter().find(|c| c.projected_start == 400).unwrap();
+            assert!(d.certificate.certified, "{i}: {d:?}");
+            assert_eq!(best.score, [0, -8, -16, -22][i]);
+            assert_eq!(best.trim, if i == 3 { 8 } else { 0 });
+            seen += 1;
+        },
+    );
     assert_eq!(seen, 4);
 }
 
@@ -709,7 +716,7 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         &reads,
         &incumbents,
         config,
-        |i, table, d| {
+        |i, table, d, _| {
             if i < 2 {
                 assert!(d.certificate.certified);
                 assert_eq!(table.iter().count(), 0);
@@ -745,14 +752,21 @@ fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
         ..config()
     };
     let mut seen = false;
-    Ring::default().run(&search, &reference, &reads, &[], config, |_, table, d| {
-        assert!(d.capped && d.certificate.certified);
-        assert!(table
-            .iter()
-            .any(|c| c.projected_start == 0 && c.score == -8));
-        assert_eq!(d.exhausted_cost, 24);
-        seen = true;
-    });
+    Ring::default().run(
+        &search,
+        &reference,
+        &reads,
+        &[],
+        config,
+        |_, table, d, _| {
+            assert!(d.capped && d.certificate.certified);
+            assert!(table
+                .iter()
+                .any(|c| c.projected_start == 0 && c.score == -8));
+            assert_eq!(d.exhausted_cost, 24);
+            seen = true;
+        },
+    );
     assert!(seen);
 }
 
@@ -776,16 +790,97 @@ fn dna_pruning_keeps_late_near_best_copies_for_pairing() {
         ..config()
     };
     let mut seen = false;
-    Ring::default().run(&search, &reference, &reads, &[], config, |_, table, d| {
-        assert!(d.tied);
-        for (start, loss) in [(1800, 8), (1900, 16)] {
-            let c = table.iter().find(|c| c.projected_start == start).unwrap();
-            assert_eq!(c.state, candidates::State::Scored);
-            assert_eq!(c.score, MODEL.perfect_score - loss);
-        }
-        let far = table.iter().find(|c| c.projected_start == 2000).unwrap();
-        assert_eq!(far.state, candidates::State::Pruned);
-        seen = true;
-    });
+    Ring::default().run(
+        &search,
+        &reference,
+        &reads,
+        &[],
+        config,
+        |_, table, d, _| {
+            assert!(d.tied);
+            for (start, loss) in [(1800, 8), (1900, 16)] {
+                let c = table.iter().find(|c| c.projected_start == start).unwrap();
+                assert_eq!(c.state, candidates::State::Scored);
+                assert_eq!(c.score, MODEL.perfect_score - loss);
+            }
+            let far = table.iter().find(|c| c.projected_start == 2000).unwrap();
+            assert_eq!(far.state, candidates::State::Pruned);
+            seen = true;
+        },
+    );
     assert!(seen);
+}
+
+#[test]
+fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
+    let genome = dna(4096);
+    let (reference, _) = fixture(&genome, 2048, ARM);
+    let costs = std::array::from_fn(|i| 8.min(2 + i as u8 / 5));
+    let mut seed = 171;
+    for n in [17, 31, 32, 33, 75, 100, 151, MAX_BASES] {
+        let bases: Vec<_> = (0..n).map(|_| b"ACGTN"[random(&mut seed) % 5]).collect();
+        let quality: Vec<_> = (0..n).map(|_| (random(&mut seed) % 41) as u8).collect();
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let queries = [ChemistryComparison::C2T, ChemistryComparison::G2A].map(|chemistry| {
+                Prepared::new(
+                    Arm {
+                        orientation,
+                        chemistry,
+                    },
+                    &bases,
+                    &quality,
+                    &costs,
+                )
+            });
+            for (i, q) in queries.iter().enumerate() {
+                let profile = verify::NeutralProfile::new(q);
+                assert!(profile.score(&reference, 2040).is_none());
+                for x in 513..580 {
+                    let (scored, flanks) = profile.score(&reference, x).unwrap();
+                    let hit = corridor::Hit {
+                        score: 0,
+                        read: 0..n,
+                        reference: x as u64..x as u64 + n as u64,
+                        ops: vec![crate::fragment_record::AlignedOp::Match { certain: true }; n],
+                    };
+                    assert_eq!(
+                        scored[1] - scored[0],
+                        residual::opposite_delta(q, &hit, &reference)
+                    );
+                    for (j, tile) in queries.iter().enumerate() {
+                        let Outcome::Complete(ev) = tile.verify(&reference, x, u32::MAX, false)
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(
+                            scored[i ^ j],
+                            residual::neutral_score(tile, x, &ev, &reference)
+                        );
+                        if i == j {
+                            let left = ev.prefix_cost(tile, n / 2);
+                            assert_eq!(flanks, (left, ev.cost - left));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_keys_need_a_shared_edit_or_separate_edits() {
+    let mut keys = [
+        Key::interval(0, 20, Status::ExaminedComplete),
+        Key::interval(10, 30, Status::BrokenZeroHits),
+        Key::interval(30, 50, Status::CappedRepeat),
+    ];
+    let mut costs = [8; 50];
+    costs[2] = 3;
+    costs[24] = 4;
+    assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 7);
+    assert_eq!(certificate::disruption_cost(&keys, 10..50, &costs), 4);
+    costs[17] = 5;
+    assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 5);
+    keys[2].status = Status::ExaminedComplete;
+    assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 13);
 }

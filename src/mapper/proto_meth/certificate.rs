@@ -126,3 +126,37 @@ impl Model {
         }
     }
 }
+
+// The packing bound charges the cheapest base in each disjoint
+// interval. Overlapping keys need not share that cheap base. Compute
+// the minimum cost of hitting every examined key: the first edit is
+// in the earliest-ending key, then only keys starting after it remain.
+pub(super) fn disruption_cost(keys: &[Key], span: std::ops::Range<usize>, penalties: &[u8]) -> i32 {
+    let mut loss = [0; MAX_KEYS + 1];
+    for (i, key) in keys.iter().enumerate().rev() {
+        if !matches!(
+            key.status,
+            Status::BrokenZeroHits | Status::ExaminedComplete
+        ) || key.start() < span.start
+            || key.dependency_end() > span.end
+        {
+            loss[i] = loss[i + 1];
+            continue;
+        }
+        let mut next = i + 1;
+        let mut best = i32::MAX;
+        for (x, &penalty) in penalties
+            .iter()
+            .enumerate()
+            .take(key.dependency_end())
+            .skip(key.start())
+        {
+            while next < keys.len() && keys[next].start() <= x {
+                next += 1;
+            }
+            best = best.min(i32::from(penalty.min(8)) + loss[next]);
+        }
+        loss[i] = best;
+    }
+    loss[0]
+}

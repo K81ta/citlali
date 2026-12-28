@@ -262,3 +262,103 @@ impl Prepared {
         result
     }
 }
+
+/// Score both bisulfite alphabets from the same reference words. This is
+/// used for ranking, not traceback. A scalar verification still handles
+/// ambiguous reference blocks and contig boundaries.
+#[derive(Default, Clone, Copy)]
+struct ScoreWord {
+    accept: [u64; 2],
+    refund: [u64; 2],
+    weights: u64,
+    left: u64,
+}
+
+impl ScoreWord {
+    #[inline]
+    fn loss(&self, mask: u64) -> u32 {
+        // Expand each mismatch bit into a nibble, then sum adjacent
+        // penalties. Sixteen nibbles total at most 240, so the high
+        // byte of the product cannot overflow.
+        const LOW: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+        let penalties = ((mask & 0x1111_1111_1111_1111) * 15) & self.weights;
+        let pairs = (penalties & LOW) + ((penalties >> 4) & LOW);
+        (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
+    }
+}
+
+pub(super) struct NeutralProfile {
+    words: Vec<ScoreWord>,
+    first: usize,
+    len: usize,
+}
+
+impl NeutralProfile {
+    pub(super) fn new(query: &Prepared) -> Self {
+        let len = query.len;
+        let mut words = vec![ScoreWord::default(); len.div_ceil(16)];
+        for i in 0..len {
+            let w = &mut words[i / 16];
+            let shift = 4 * (15 - i % 16);
+            let base = query.bases[i];
+            for (k, chem) in [ChemistryComparison::C2T, ChemistryComparison::G2A]
+                .into_iter()
+                .enumerate()
+            {
+                w.accept[k] |= u64::from(masks(base, chem).0) << shift;
+            }
+            w.refund[0] |= u64::from(base == b'A') << shift;
+            w.refund[1] |= u64::from(base == b'T') << shift;
+            w.left |= u64::from(i < len / 2) << shift;
+            debug_assert!(query.penalties[i] < 16);
+            w.weights |= u64::from(query.penalties[i]) << shift;
+        }
+        Self {
+            words,
+            first: usize::from(query.arm.chemistry == ChemistryComparison::G2A),
+            len,
+        }
+    }
+
+    pub(super) fn score(
+        &self,
+        reference: &CanonicalReference,
+        start: i64,
+    ) -> Option<([i32; 2], (u32, u32))> {
+        let start = u64::try_from(start).ok()?;
+        let end = start + self.len as u64;
+        if start == 0
+            || end >= reference.base_count()
+            || reference.may_be_irregular(start - 1..end + 1)
+        {
+            return None;
+        }
+        let bytes = reference.packed_bases();
+        let mut previous = u64::from(packed_base_at(bytes, start - 1));
+        let mut score = [2 * self.len as i32; 2];
+        let mut left = 0;
+        let mut total = 0;
+        let mut packed = crate::reference::packed_word(bytes, start);
+        for (i, w) in self.words.iter().enumerate() {
+            let next = crate::reference::packed_word(bytes, start + (i as u64 + 1) * 16);
+            // C and G are encoded by bits 1 and 2 of each nibble.
+            let g = packed >> 2;
+            let c = packed >> 1;
+            let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
+            let at_c = c & ((g << 4) | (next >> 62));
+            let bad = w.accept.map(|a| !occupied(packed & a));
+            let raw = w.loss(bad[self.first]);
+            left += w.loss(bad[self.first] & w.left);
+            total += raw;
+            let refund = [at_g & w.refund[0], at_c & w.refund[1]];
+            score[0] -= w.loss(bad[0] & !refund[0]) as i32;
+            score[1] -= w.loss(bad[1] & !refund[1]) as i32;
+            previous = packed;
+            packed = next;
+        }
+        Some((
+            [score[self.first], score[1 - self.first]],
+            (left, total - left),
+        ))
+    }
+}

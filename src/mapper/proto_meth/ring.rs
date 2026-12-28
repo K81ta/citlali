@@ -359,7 +359,7 @@ impl Ring {
         reads: &[Prepared],
         incumbents: &[Option<(i32, ChemistryComparison)>],
         config: Config,
-        mut emit: impl FnMut(usize, &Table, Decision),
+        mut emit: impl FnMut(usize, &Table, Decision, &[super::keys::Key]),
     ) {
         let index = search.meth().expect("Format-5 index required");
         assert!(config.candidate_cap > 0);
@@ -378,7 +378,7 @@ impl Ring {
                 let Some(query) = reads.get(i) else { continue };
                 let incumbent = incumbents.get(i).copied().flatten();
                 if let Some(decision) = slot.step(index, reference, query, incumbent, config) {
-                    emit(i, &slot.table, decision);
+                    emit(i, &slot.table, decision, slot.keys.items());
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
                         slot.reset(next, new_read);

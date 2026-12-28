@@ -12,7 +12,7 @@ use std::ops::Range;
 const MARGIN: i32 = 6;
 pub(super) const MIN_LOCAL_ARM: usize = 20;
 const MIN_GLOBAL_ARM: usize = 24;
-const LOCAL_SPLIT: i32 = 20;
+pub(super) const LOCAL_SPLIT: i32 = 20;
 const SHORT_TAIL: usize = 48;
 const UNASSIGNED: i32 = 1;
 pub(super) const CLIP_OPEN: i32 = 6;
@@ -74,7 +74,16 @@ fn bit(mask: &[u64], i: usize) -> bool {
 /// Only refund a possible CpG conversion under the *other* chemistry.
 /// Unrelated substitutions at a CpG retain their quality penalty.
 fn neutral_at(query: &Prepared, i: usize, x: u64, reference: &CanonicalReference) -> bool {
-    let begin = match (query.arm.chemistry, query.bases()[i]) {
+    neutral_base(query.arm.chemistry, query.bases()[i], x, reference)
+}
+
+fn neutral_base(
+    chemistry: ChemistryComparison,
+    base: u8,
+    x: u64,
+    reference: &CanonicalReference,
+) -> bool {
+    let begin = match (chemistry, base) {
         (ChemistryComparison::G2A, b'T') => x,
         (ChemistryComparison::C2T, b'A') if x > 0 => x - 1,
         _ => return false,
@@ -123,6 +132,35 @@ pub(crate) fn neutral_hit(query: &Prepared, hit: &Hit, reference: &CanonicalRefe
         x += u64::from(*op != AlignedOp::Insertion);
     }
     score
+}
+
+/// Change only the chemistry of a fixed traceback. Gap and clipping costs
+/// cancel. At a CpG a converted base gets the same refund in either model.
+pub(super) fn opposite_delta(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> i32 {
+    let (mut i, mut x, mut delta) = (hit.read.start, hit.reference.start, 0);
+    let bytes = reference.packed_bases();
+    for op in &hit.ops {
+        if matches!(op, AlignedOp::Match { .. }) {
+            let base = crate::reference::packed_base_at(bytes, x);
+            let advantage = match (query.bases()[i], base) {
+                (b'C', 8) => 1,
+                (b'G', 1) => -1,
+                (b'T', 2) if neutral_base(ChemistryComparison::G2A, b'T', x, reference) => 0,
+                (b'A', 4) if neutral_base(ChemistryComparison::C2T, b'A', x, reference) => 0,
+                (b'T', 2) => 1,
+                (b'A', 4) => -1,
+                _ => 0,
+            };
+            delta += advantage * i32::from(query.penalties()[i]);
+        }
+        i += usize::from(*op != AlignedOp::Deletion);
+        x += u64::from(*op != AlignedOp::Insertion);
+    }
+    if query.arm.chemistry == ChemistryComparison::C2T {
+        -delta
+    } else {
+        delta
+    }
 }
 
 fn xr(arm: Arm) -> bool {
