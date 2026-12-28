@@ -110,8 +110,7 @@ pub(crate) struct WordMatches<'a> {
     /// Occurrences left by the exact right-flank filter, before scoring.
     pub(crate) available: usize,
     pub(crate) examined: usize,
-    /// Best ties for adaptive short words and DNA. Converted 16-mers
-    /// retain exact 20-base rescues after the strong 26-base hits.
+    /// All examined hits tied for the best score at or above the minimum.
     pub(crate) hits: &'a [WordHit],
 }
 
@@ -169,23 +168,18 @@ struct Flanks {
 
 impl Flanks {
     #[inline]
-    fn differences(self, context: u32) -> (u8, u8) {
+    fn score(self, context: u32, global: u64) -> WordHit {
         // Collapse each two-bit difference to one bit, preserving order.
         let diff = self.code ^ context;
         let diff = (diff | (diff >> 1)) & 0x5555_5555;
         let diff = (diff | (diff >> 1)) & 0x3333_3333;
         let diff = (diff | (diff >> 2)) & 0x0f0f_0f0f;
         let diff = (diff | (diff >> 4)) & 0x00ff_00ff;
-        (
+        WordHit::scored(
+            global,
             diff as u8 | self.left_unknown,
             (diff >> 16) as u8 | self.right_unknown,
         )
-    }
-
-    #[inline]
-    fn score(self, context: u32, global: u64) -> WordHit {
-        let (left, right) = self.differences(context);
-        WordHit::scored(global, left, right)
     }
 
     fn from_window(context: u64, gaps: u32, k: usize, flank_len: usize) -> Self {
@@ -203,57 +197,6 @@ impl Flanks {
             left_unknown,
             right_unknown,
         }
-    }
-
-    /// A right prefix is mandatory only where the left side cannot
-    /// supply four matches. With three available on the left, a 26-base
-    /// hit can already tolerate a substitution at the first right base.
-    fn rescue_prefix(mut self) -> Self {
-        let left = self.left_unknown.trailing_zeros();
-        let required = if left < 3 { 4 - left } else { 0 };
-        self.right_unknown |= u8::MAX >> required;
-        self
-    }
-
-    /// Compare every split of ten flanking bases. Missing bases and N
-    /// stop a flank even when the substitution allowance is unused.
-    fn converted_hit(self, context: u32, global: u64) -> Option<WordHit> {
-        let (left_errors, right_errors) = self.differences(context);
-        let left = left_errors.trailing_zeros() as u8;
-        let right = right_errors.leading_zeros() as u8;
-        let hit = |left, right, errors: u8| WordHit {
-            global,
-            left,
-            right,
-            score: left + right - 3 * errors,
-            left_errors,
-            right_errors,
-        };
-        if left + right >= 10 {
-            return Some(hit(left, 10 - left, 0));
-        }
-        // A reference digit of 3 denotes padding or an ambiguous base.
-        let missing = context & (context >> 1) & 0x5555_5555;
-        let valid_left = self
-            .left_unknown
-            .trailing_zeros()
-            .min(missing.trailing_zeros() / 2) as u8;
-        let valid_right = self
-            .right_unknown
-            .leading_zeros()
-            .min(missing.leading_zeros() / 2) as u8;
-        // Spend the one error on either side, taking as many exact
-        // bases as possible on the opposite side.
-        let extended_left = (left_errors & left_errors.wrapping_sub(1)).trailing_zeros() as u8;
-        if extended_left.min(valid_left) + right >= 10 {
-            return Some(hit(10 - right, right, 1));
-        }
-        let reversed = right_errors.reverse_bits();
-        let extended_right = (reversed & reversed.wrapping_sub(1)).trailing_zeros() as u8;
-        if extended_right.min(valid_right) + left >= 10 {
-            return Some(hit(left, 10 - left, 1));
-        }
-        (left + right >= 4).then(|| hit(left, right, 0))
     }
 }
 
@@ -355,14 +298,14 @@ impl PostingList<'_> {
         };
         let range = narrow(
             self.len(),
-            |i| self.context(i),
+            |i| self.right_context(i),
             |i| self.prefetch_at(i),
             flanks,
             limit,
         );
         if range.len() > limit
             && right > 0
-            && (self.context(range.start) ^ code).leading_zeros() < 2 * right as u32
+            && (self.right_context(range.start) ^ code).leading_zeros() < 2 * right as u32
         {
             return 0..0;
         }
@@ -479,20 +422,6 @@ impl Lookup<'_> {
         #[cfg(feature = "diagnostics")] tally: &mut crate::diagnostics::WordTally,
     ) -> Result<()> {
         hits.clear();
-        if self.k == 16 && self.space != SearchSpace::Dna {
-            self.occurrences(|context, global| {
-                if let Some(hit) = self.flanks.converted_hit(context, global) {
-                    hits.push(hit);
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    tally.dropped(0, 4);
-                }
-            });
-            // The caller may thin this list. Prefer full-length hits,
-            // then fewer substitutions. Sort in place in the scratch buffer.
-            hits.sort_unstable_by_key(|h| std::cmp::Reverse((h.left + h.right, h.score)));
-            return Ok(());
-        }
         // Sampling and the confirmed rerank must still visit individual postings.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if !CONFIRM
@@ -554,12 +483,18 @@ impl<'a> WordQuery<'a> {
         self
     }
 
-    fn new(bases: &'a [u8], limit: usize, k: usize, stride: usize, paired: bool) -> Self {
-        // Paired probes retain all tied hits for the join. Long mates can
-        // cover two disjoint windows at step four on every sparse index
-        // because its stride is odd. Independent probes thin ties, so
-        // keep their closer spacing for split alignments.
-        let step = if paired && stride > 1 && bases.len() >= 100 {
+    fn new(
+        bases: &'a [u8],
+        limit: usize,
+        k: usize,
+        stride: usize,
+        space: SearchSpace,
+        paired: bool,
+    ) -> Self {
+        // A converted 16-mer at stride five needs 25 intact bases at
+        // step two. Keep this spacing even on long mates so each 50-base
+        // piece has two disjoint chances to seed across a substitution.
+        let step = if space == SearchSpace::Dna && paired && stride > 1 && bases.len() >= 100 {
             4
         } else if bases.len() < 2 * seed_window(k, stride, 2) {
             1
@@ -590,7 +525,14 @@ impl SearchIndex {
         limit: usize,
         paired: bool,
     ) -> WordQuery<'a> {
-        WordQuery::new(bases, limit, self.key_len(), self.stride(), paired)
+        WordQuery::new(
+            bases,
+            limit,
+            self.key_len(),
+            self.stride(),
+            self.space(),
+            paired,
+        )
     }
 
     /// Disjoint windows covered by uncapped words allow the caller to
@@ -692,7 +634,10 @@ impl SearchIndex {
             }
         }
         let keys = scratch.keys.as_slice();
-        let skip_common = self.has_complete_windows(keys, step, query.len(), limit);
+        // Complete windows on one side of a split say nothing about the
+        // other side. Narrow each converted word before sampling it.
+        let skip_common =
+            space == SearchSpace::Dna && self.has_complete_windows(keys, step, query.len(), limit);
         // Warm up the posting lists that the lookahead below cannot reach.
         for &key in keys.iter().take(POSTINGS_LEAD) {
             self.prefetch_postings(key, limit, skip_common);
@@ -733,16 +678,11 @@ impl SearchIndex {
                 continue;
             }
             let flanks = Flanks::from_window(context, gaps, k, flank_len);
-            let prefix = if k == 16 && space != SearchSpace::Dna {
-                flanks.rescue_prefix()
-            } else {
-                flanks
-            };
             let range = narrow(
                 bucket.len(),
-                |i| bucket.context(i),
+                |i| bucket.right_context(i),
                 |i| bucket.prefetch_at(i),
-                prefix,
+                flanks,
                 limit,
             );
             let available = range.len();
@@ -972,10 +912,8 @@ mod tests {
             let g = Geometry::new(space, ref_len);
             assert_eq!(g.stride, stride);
             let boundary = 2 * (g.key_len + 2 * stride - 1);
-            let (step, floor) = if stride == 1 {
-                (2, 1)
-            } else if g.key_len == 16 {
-                (4, 4)
+            let (step, floor) = if stride == 1 || space != SearchSpace::Dna {
+                (2, sparse_floor)
             } else {
                 (4, 6)
             };
@@ -987,7 +925,7 @@ mod tests {
                 (100, false, 2, sparse_floor),
                 (150, false, 2, sparse_floor),
             ] {
-                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride, paired);
+                let q = WordQuery::new(&bases[..n], 256, g.key_len, stride, space, paired);
                 assert_eq!(
                     (q.step, q.min_flank_score),
                     (step, floor),
@@ -1059,7 +997,7 @@ mod tests {
                 (1, 2 * sparse_width - 1),
                 (2, 2 * sparse_width),
                 (2, 2 * sparse_width + 1),
-                (4, 100),
+                (if space == SearchSpace::Dna { 4 } else { 2 }, 100),
             ] {
                 let width = k + step * stride - 1;
                 let mut misses = [0usize; 2];

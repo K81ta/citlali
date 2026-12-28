@@ -149,16 +149,15 @@ impl MappingWorkers<'_> {
             self.context.interpreter.interpret(fragment)
         };
         let mut evidence = FragmentEvidenceView::new(fragment, &interpretation);
-        let (mut verified, mut limited) = match scratch.fast.search(
+        let mut verified = match scratch.fast.search(
             evidence,
             self.context,
             self.config,
             self.memory,
             self.progress_reserve_bytes,
         )? {
-            tier1::Probe::Fallback => (None, false),
-            tier1::Probe::Refine(anchors) => (Some(anchors), false),
-            tier1::Probe::Limited(anchors) => (Some(anchors), true),
+            tier1::Probe::Fallback => None,
+            tier1::Probe::Refine(anchors) => Some(anchors),
             tier1::Probe::Accepted(hit) => {
                 let mut record_memory =
                     MemoryAccount::new(self.memory, self.progress_reserve_bytes);
@@ -189,15 +188,13 @@ impl MappingWorkers<'_> {
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::separated_fallback();
             verified = None;
-            limited = false;
             evidence = open;
             can_search = true;
         }
         let candidates = if can_search {
-            let Some(mut windows) = self.discover(evidence, verified)? else {
+            let Some(windows) = self.discover(evidence, verified)? else {
                 return Ok(None);
             };
-            windows.search_limited |= limited;
             Some(windows)
         } else {
             None

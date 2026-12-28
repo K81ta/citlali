@@ -235,7 +235,9 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         + std::mem::size_of::<usize>()
         + std::mem::size_of::<bool>()
         + std::mem::size_of::<Option<i32>>();
-    let contexts = max_postings() * std::mem::size_of::<crate::search::batch::WordHit>();
+    let contexts = max_postings()
+        * (std::mem::size_of::<crate::search::batch::WordHit>()
+            + std::mem::size_of::<(Reverse<i32>, usize)>());
     // Query digits, keys, packed bases, covered positions and the best bits
     // at each position.
     contexts
@@ -254,6 +256,7 @@ enum Probe {
 struct DiscoverState {
     unexamined: bool,
     scratch: crate::search::batch::SearchScratch,
+    ties: Vec<(Reverse<i32>, usize)>,
 }
 
 fn collect(
@@ -269,6 +272,7 @@ fn collect(
     let limit = max_postings();
     let period = index.stride() + 1;
     let mut next_probe = 0;
+    let mut packed = None;
     let mut cursor = crate::search::batch::ContigCursor::new(reference);
 
     index
@@ -306,7 +310,29 @@ fn collect(
                     .union(Sampling::WORD_TIES_DROPPED.when(word.hits.len() > keep));
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::thinned(word.hits.len().saturating_sub(keep));
-                for hit in word.hits.iter().take(keep) {
+                // Conversion can make incompatible copies tie. When the
+                // independent probe budget would cut a tie, compare the
+                // original bases before dropping any of those copies.
+                let rerank = word.hits.len() > keep && index.space() != SearchSpace::Dna;
+                if rerank {
+                    let query =
+                        packed.get_or_insert_with(|| PackedQuery::new(index.space(), &query.bases));
+                    state.ties.clear();
+                    state.ties.reserve_exact(word.hits.len());
+                    for (i, hit) in word.hits.iter().enumerate() {
+                        let span = word.start - usize::from(hit.left)
+                            ..word.start + k + usize::from(hit.right);
+                        let bits = query.matched(
+                            reference.packed_bases(),
+                            span,
+                            hit.global - u64::from(hit.left),
+                        )?;
+                        state.ties.push((Reverse(bits), i));
+                    }
+                    state.ties.select_nth_unstable(keep);
+                }
+                for i in 0..keep.min(word.hits.len()) {
+                    let hit = word.hits[if rerank { state.ties[i].1 } else { i }];
                     let (contig, position) = cursor.locate(hit.global, k)?;
                     consume(CandidateWindow {
                         query: id,

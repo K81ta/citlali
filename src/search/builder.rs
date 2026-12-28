@@ -155,6 +155,35 @@ fn scan(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn converted_records(
+    reference: &CanonicalReference,
+    space: SearchSpace,
+    geometry: Geometry,
+) -> std::collections::BTreeMap<u32, Vec<[u8; 7]>> {
+    let digits = PackedDigits::new(reference.packed_bases(), space);
+    let mut buckets = std::collections::BTreeMap::<_, Vec<_>>::new();
+    scan(
+        reference,
+        space,
+        geometry,
+        &digits,
+        |key, pos, begin, end| {
+            let context =
+                digits.methylation_context(pos, pos + geometry.key_len as u64, begin, end);
+            let mut record = [0; 7];
+            put(&mut record, 4, pos);
+            put(&mut record[4..], 3, u64::from(context));
+            buckets.entry(key).or_default().push(record);
+        },
+    )
+    .unwrap();
+    for bucket in buckets.values_mut() {
+        bucket.sort_unstable_by_key(|r| posting(r, 4));
+    }
+    buckets
+}
+
 fn sort_buckets(
     directory: &[u8],
     postings: &mut [u8],

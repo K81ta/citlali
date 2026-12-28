@@ -679,6 +679,88 @@ fn converted_score_ties_use_each_hits_own_flanks() {
 }
 
 #[test]
+fn a_paired_split_keeps_its_shorter_piece_at_every_reference_phase() {
+    let bases = random(58319, 400);
+    let g = genome(std::slice::from_ref(&bases));
+    for conversion in [MethConversion::C2T, MethConversion::G2A] {
+        let comparison = ComparisonPolicy::Meth(conversion);
+        let index = SearchIndex::converted_for_test(&g.reference, search_space(comparison));
+        for start in 10..15 {
+            for short_first in [false, true] {
+                let mut short = bases[start..start + 50].to_vec();
+                short[24] = b'N';
+                let long = &bases[200..300];
+                let read = if short_first {
+                    [short.as_slice(), long].concat()
+                } else {
+                    [long, short.as_slice()].concat()
+                };
+                let mut query = route(ReadRole::R1, &read);
+                query.comparison = comparison;
+                let offset = if short_first { 0 } else { long.len() };
+                let mut found = false;
+                collect(
+                    &g.reference,
+                    &index,
+                    0,
+                    &query,
+                    Probe::Paired,
+                    &mut DiscoverState::default(),
+                    |hit| {
+                        found |= hit.diagonal() == start as i128 - offset as i128
+                            && hit.query_start >= offset
+                            && hit.query_end <= offset + 50;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(found, "{conversion:?} {start} {short_first}");
+            }
+        }
+    }
+}
+
+#[test]
+fn weaker_converted_hits_do_not_mark_or_displace_the_best_hit() {
+    let read = random(816, 106);
+    // The word at read offset four starts at position five on the first
+    // source. Its 20-base copies exceed the probe budget. In the larger
+    // case, two complete windows on the other source must not suppress
+    // right-prefix narrowing on this one.
+    for count in [64, 256] {
+        let mut copies = vec![read[4..24].to_vec(); count];
+        copies.push([b"N", &read[..26]].concat());
+        copies.push(read[26..].to_vec());
+        for conversion in [MethConversion::C2T, MethConversion::G2A] {
+            let mut query = route(ReadRole::R1, &read);
+            query.comparison = ComparisonPolicy::Meth(conversion);
+            let space = search_space(query.comparison);
+            let g = genome_in(&copies, space);
+            let index = SearchIndex::converted_for_test(&g.reference, space);
+            assert_eq!((index.key_len(), index.stride()), (16, 5));
+            let mut kept = Vec::new();
+            collect(
+                &g.reference,
+                &index,
+                0,
+                &query,
+                Probe::Independent,
+                &mut DiscoverState::default(),
+                |hit| {
+                    kept.push(hit);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(kept.contains(&exact(0, count as u64, 1, 26)));
+            assert!(kept
+                .iter()
+                .all(|hit| hit.contig_id >= count as u64 && !hit.sampling.marked()));
+        }
+    }
+}
+
+#[test]
 fn converted_ties_are_marked_before_full_chain_comparison() {
     for (space, conversion, base, counterpart) in [
         (SearchSpace::C2t, MethConversion::C2T, b'C', b'T'),
@@ -712,7 +794,9 @@ fn converted_ties_are_marked_before_full_chain_comparison() {
                 },
             )
             .unwrap();
-            assert!(!kept.is_empty());
+            assert!(kept
+                .iter()
+                .any(|hit| hit.contig_id == 20 && hit.query_start <= 26 && hit.query_end > 26));
             assert!(kept
                 .iter()
                 .all(|hit| hit.sampling == Sampling::WORD_TIES_DROPPED));

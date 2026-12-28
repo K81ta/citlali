@@ -10,6 +10,8 @@ pub struct SearchIndex {
     mapped: Mmap,
     space: SearchSpace,
     geometry: Geometry,
+    #[cfg(test)]
+    sparse_keys: Option<Vec<u32>>,
 }
 
 impl SearchIndex {
@@ -34,7 +36,36 @@ impl SearchIndex {
             mapped,
             space,
             geometry,
+            #[cfg(test)]
+            sparse_keys: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn converted_for_test(reference: &CanonicalReference, space: SearchSpace) -> Self {
+        assert_ne!(space, SearchSpace::Dna);
+        let mut geometry = Geometry::new(space, 3_u64.pow(17));
+        let buckets = super::builder::converted_records(reference, space, geometry);
+        // Keep the normal directory and posting layout, with bucket zero for absent keys.
+        let keys: Vec<_> = buckets.keys().copied().collect();
+        geometry.key_count = keys.len() as u32 + 1;
+        let count = buckets.values().map(Vec::len).sum::<usize>();
+        let mut mapped =
+            memmap2::MmapMut::map_anon(geometry.payload_size(count as u64).unwrap()).unwrap();
+        let (directory, postings) = mapped.split_at_mut(geometry.directory_bytes());
+        let mut offset = 0;
+        for (i, records) in buckets.values().enumerate() {
+            let bytes = records.as_flattened();
+            postings[offset..offset + bytes.len()].copy_from_slice(bytes);
+            offset += bytes.len();
+            super::format::put(&mut directory[(i + 2) * 4..], 4, (offset / 7) as u64);
+        }
+        Self {
+            mapped: mapped.make_read_only().unwrap(),
+            space,
+            geometry,
+            sparse_keys: Some(keys),
+        }
     }
 
     pub(crate) fn space(&self) -> SearchSpace {
@@ -71,6 +102,11 @@ impl SearchIndex {
     pub(crate) fn bucket(&self, key: u32) -> PostingList<'_> {
         let geometry = self.geometry;
         let directory = &self.mapped[..geometry.directory_bytes()];
+        #[cfg(test)]
+        let key = match &self.sparse_keys {
+            Some(keys) => keys.binary_search(&key).map_or(0, |i| i as u32 + 1),
+            None => key,
+        };
         let key = key as usize;
         let (start, end) = if geometry.offset_width == 4 {
             let offsets = number(&directory[key * 4..], 8);
@@ -136,14 +172,22 @@ impl<'a> PostingList<'a> {
         prefetch(self.bytes, index * self.width);
     }
 
-    pub(crate) fn context(self, index: usize) -> u32 {
-        decode_context(&self.record(index)[self.coordinate_width()..])
+    // Prefix searches compare only the high half. Keep the left-flank
+    // table lookup out of this path.
+    #[inline]
+    pub(super) fn right_context(self, index: usize) -> u32 {
+        decode_context(&self.record(index)[self.coordinate_width()..]) & 0xffff_0000
     }
 
     /// Visit consecutive postings.
     #[inline]
     pub(crate) fn scan(self, range: std::ops::Range<usize>, mut visit: impl FnMut(u32, u64)) {
-        if let Some(records) = self.compact() {
+        if self.width == 7 {
+            for record in &self.bytes.as_chunks::<7>().0[range] {
+                let (context, position) = posting(record, 4);
+                visit(context, position);
+            }
+        } else if let Some(records) = self.compact() {
             for record in &records[range] {
                 let (context, position) = posting(record, 4);
                 visit(context, position);
@@ -210,7 +254,7 @@ mod tests {
             };
             assert!(list.compact().is_none());
             assert_eq!(list.get(0), (u32::MAX, position));
-            assert_eq!(list.context(1), 0x3fff_fffe);
+            assert_eq!(list.right_context(1), 0x3fff_0000);
             let mut visited = Vec::new();
             list.scan(1..2, |context, pos| visited.push((context, pos)));
             assert_eq!(visited, [(0x3fff_fffe, position + 1)]);

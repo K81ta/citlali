@@ -1,31 +1,26 @@
-//! Bounded ungapped search for concordant pairs. Hand off shifted DNA clips
-//! and independently verified methylation ends for general refinement.
+//! Bounded ungapped search for concordant pairs. A shifted DNA clip can
+//! pass the original placement to the general search for refinement.
 use super::align::ComparisonPolicy;
-use super::discovery::{
-    candidate::packed::definite, oriented_base, search_space, Sampling, SeedAnchor,
-};
+use super::discovery::{candidate::packed::definite, oriented_base, Sampling, SeedAnchor};
 use super::error::MapperError;
 use super::model::GenomicOrientation;
 use super::policy::ProductionMappingPolicy;
 use super::runtime::{MapperRunContext, RuntimeConfig};
 use crate::fragment::{FragmentEvidenceView, FragmentExtent, ObservedBlock};
+use crate::fragment_record::AnalysisMode;
 use crate::input::ReadRole;
 use crate::reference::{base_code, occupied, packed_word, CanonicalReference};
 use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 use crate::search::{batch::ContigCursor, SearchError, SearchIndex, SearchSpace};
 
 mod capture;
-mod rescue;
-mod state;
 #[cfg(test)]
 mod tests;
 
-const CORE: usize = 20;
 const CAP: usize = 64;
 const LIMIT: usize = 1024;
 const MAX_READ: usize = 256;
 const CLIP: usize = 20;
-const METH_CLIP_GUARD: usize = 3;
 const HALF_NAT: i64 = 1 << 31;
 
 struct Query {
@@ -118,19 +113,6 @@ struct Stream {
     len: usize,
     complete: usize,
     starts: Vec<u64>,
-    // Bounded witnesses in oriented query order, before full-arm projection.
-    ends: [[(u64, u16, u8); CAP]; 2],
-    end_count: [usize; 2],
-    limited: bool,
-}
-
-// Retry immediately inward from each end. A lone odd window is centered.
-fn core_start(len: usize, i: usize, count: usize) -> usize {
-    match (2 * i + 1).cmp(&count) {
-        std::cmp::Ordering::Less => i * CORE,
-        std::cmp::Ordering::Greater => len - (count - i) * CORE,
-        std::cmp::Ordering::Equal => (len - CORE) / 2,
-    }
 }
 
 impl Stream {
@@ -141,28 +123,21 @@ impl Stream {
             len: 0,
             complete: 0,
             starts: Vec::with_capacity(LIMIT),
-            ends: [[(0, 0, 0); CAP]; 2],
-            end_count: [0; 2],
-            limited: false,
         }
     }
 
-    fn prepare(&mut self, bases: &[u8], reverse: bool, space: SearchSpace) {
+    fn prepare(&mut self, bases: &[u8], reverse: bool) {
         self.starts.clear();
-        self.end_count = [0; 2];
-        self.limited = false;
         self.complete = 0;
         self.len = bases.len();
         // Query construction admits only A, C, T and G. Bits 1 and 2 of
         // their ASCII codes index this table in either case.
         let table = (*b"ACTG").map(|raw| {
             let base = oriented_base(raw, reverse);
-            let mask = match (space, base) {
-                (SearchSpace::C2t, b'T') => 0xa,
-                (SearchSpace::G2a, b'A') => 0x5,
-                _ => base_code(base).unwrap(),
-            };
-            (space.digit(base).unwrap(), mask)
+            (
+                SearchSpace::Dna.digit(base).unwrap(),
+                base_code(base).unwrap(),
+            )
         });
         for (chunk, (digits, word)) in self.digits[..bases.len()]
             .chunks_mut(16)
@@ -183,9 +158,6 @@ impl Stream {
 
     // Reserve all right context used for narrowing inside the disjoint footprint.
     fn windows(&self, index: &SearchIndex) -> (usize, usize) {
-        if index.space() != SearchSpace::Dna {
-            return (CORE, (self.len / CORE).min(6));
-        }
         let width = index.key_len() + index.stride() - 1;
         let divisor = if self.len >= 3 * (width + 4) { 3 } else { 2 };
         let d = (width + 8).min(self.len / divisor);
@@ -201,9 +173,7 @@ impl Stream {
         let (d, count) = self.windows(index);
         let windows = if retry { 1..count - 1 } else { 0..2 };
         for i in windows {
-            let start = if retry && index.space() != SearchSpace::Dna {
-                core_start(self.len, i, count)
-            } else if retry {
+            let start = if retry {
                 (self.len - d) * i / (count - 1)
             } else {
                 (self.len - d) * i
@@ -217,8 +187,8 @@ impl Stream {
         Ok(true)
     }
 
-    // An over-cap phase invalidates the proof for this window. WGBS can
-    // still use the other phases as independent evidence for refinement.
+    // Stage every phase before scanning. A bucket over the cap invalidates
+    // this whole window, whereas overflowing the start buffer ends the probe.
     fn window(
         &mut self,
         index: &SearchIndex,
@@ -245,62 +215,34 @@ impl Stream {
             bucket.prefetch(CAP);
             lists[j] = Some(bucket);
         }
-        let meth = index.space() != SearchSpace::Dna;
-        let mut complete = true;
         let mut ranges = [const { 0..0 }; 7];
         let mut right = [0u32; 7];
         for j in 0..s {
-            let r = (d - j - k).min(index.flank_len());
+            let r = (d - j - k).min(8);
             for i in 0..r {
                 right[j] |= u32::from(q[j + k + i]) << (30 - 2 * i);
             }
             let bucket = lists[j].unwrap();
             ranges[j] = bucket.right_prefix(right[j], r, CAP);
             if ranges[j].len() > CAP {
-                if !meth {
-                    return Ok(true);
-                }
-                self.limited = true;
-                complete = false;
-                ranges[j] = 0..0;
+                return Ok(true);
             }
         }
-        self.complete += usize::from(complete);
-        let side = usize::from(2 * start + CORE > self.len);
-        let flanked = meth && start >= 3 && start + CORE + 3 <= self.len;
+        self.complete += 1;
         let mut left = 0;
         let mut overflow = false;
         let mut invalid = false;
         for j in 0..s {
-            let required = if index.space() == SearchSpace::Dna {
-                s - 1 - j
-            } else {
-                (d - j - k).min(index.flank_len())
-            };
             let mask = ((1u32 << (2 * j)) - 1)
-                | u32::MAX.checked_shl(32 - 2 * required as u32).unwrap_or(0);
+                | u32::MAX
+                    .checked_shl(32 - 2 * (s - 1 - j) as u32)
+                    .unwrap_or(0);
             let target = left | right[j];
-            // Narrowing preserves exact cores, but can omit substitutions.
-            self.limited |= flanked && ranges[j].len() < lists[j].unwrap().len();
             lists[j]
                 .unwrap()
                 .scan(ranges[j].clone(), |context, global| {
                     invalid |= global >= bases;
-                    let diff = (context ^ target) & mask;
-                    // Only exact cores enter the ungapped proof. Save possible
-                    // one-flank errors separately for original-base verification.
-                    if meth
-                        && (diff == 0
-                            || (flanked && ((diff | (diff >> 1)) & 0x5555_5555).is_power_of_two()))
-                    {
-                        if self.end_count[side] < CAP {
-                            self.ends[side][self.end_count[side]] = (global, start as u16, j as u8);
-                            self.end_count[side] += 1;
-                        } else {
-                            self.limited = true;
-                        }
-                    }
-                    if diff == 0
+                    if (context ^ target) & mask == 0
                         && let Some(x) = global.checked_sub((start + j) as u64)
                     {
                         if self.starts.len() == LIMIT {
@@ -423,7 +365,6 @@ impl Arm {
 #[derive(Clone, Copy)]
 struct Candidate {
     orientation: GenomicOrientation,
-    comparison: ComparisonPolicy,
     contig: u64,
     arms: [Arm; 2],
 }
@@ -519,8 +460,8 @@ struct Ranking {
 }
 
 impl Ranking {
-    // Starts have already been deduplicated within each route. Different
-    // chemistries at identical coordinates still compete, even on a tie.
+    // Starts are deduplicated within each orientation. Opposite orientations
+    // still compete at identical coordinates.
     fn observe(&mut self, candidate: Candidate) {
         self.count += 1;
         let mut other = candidate;
@@ -537,12 +478,7 @@ impl Ranking {
         let best = self.best?;
         let score = best.score();
         let lead = self.second.map_or(i32::MAX, |second| score - second);
-        // Close methylation rivals can change rank with the conversion state.
-        let threshold = match best.comparison {
-            ComparisonPolicy::Meth(_) => 30,
-            ComparisonPolicy::Dna => 14,
-        };
-        if (1..threshold).contains(&lead) {
+        if (1..14).contains(&lead) {
             return None;
         }
         if i64::from(score) * HALF_NAT <= floor {
@@ -559,7 +495,6 @@ impl Ranking {
             union: query.union.clone(),
             margin: lead.min(10 * complete as i32),
             rivals: self.count - 1,
-            shared_arms: [true; 2],
         })
     }
 }
@@ -570,7 +505,6 @@ pub(super) struct Hit {
     union: Option<std::ops::Range<usize>>,
     margin: i32,
     rivals: usize,
-    shared_arms: [bool; 2],
 }
 
 impl Hit {
@@ -604,12 +538,11 @@ pub(super) enum Probe {
     Accepted(Hit),
     Fallback,
     Refine(Verified),
-    Limited(Verified),
 }
 
 /// Already checked against the same contig, in the original interpretation.
 /// Clip shifts propose continuations without contributing seed evidence.
-pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 4]);
+pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 2]);
 
 impl Verified {
     pub(super) fn len(&self) -> usize {
@@ -629,7 +562,7 @@ impl Hit {
             .map(|&r| evidence.template_offsets(r).len())
             .sum();
         Verified(std::array::from_fn(|i| {
-            let arm = *self.best.arms.get(i)?;
+            let arm = self.best.arms[i];
             if arm.len == 0 {
                 return None;
             }
@@ -657,7 +590,7 @@ impl Hit {
                     raw_role: role,
                     mate: u8::from(role == Some(ReadRole::R2)),
                     orientation: self.best.orientation,
-                    comparison: self.best.comparison,
+                    comparison: ComparisonPolicy::Dna,
                     contig_id: self.best.contig,
                     support_reference_start: reference.start,
                     support_reference_end: reference.end,
@@ -678,6 +611,9 @@ impl Scratch {
         memory: &MemoryBudget,
         reserve: usize,
     ) -> Result<Probe, MapperError> {
+        if context.mode != AnalysisMode::Dna {
+            return Ok(Probe::Fallback);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::diagnostics::overrides_search() {
             return Ok(Probe::Fallback);
@@ -698,22 +634,13 @@ impl Scratch {
             return Ok(Probe::Fallback);
         }
 
-        let mut routes = [None; 4];
-        let mut count = 0;
-        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
-            for &comparison in context.mode.comparisons() {
-                if context.mode.allows(comparison, orientation) {
-                    let index = context
-                        .index
-                        .iter()
-                        .find(|ix| ix.space() == search_space(comparison))
-                        .ok_or("missing search index")?;
-                    routes[count] = Some((orientation, comparison, index));
-                    count += 1;
-                }
-            }
-        }
-        let needed = count * n;
+        let index = context
+            .index
+            .iter()
+            .find(|ix| ix.space() == SearchSpace::Dna)
+            .ok_or("missing search index")?;
+        let orientations = [GenomicOrientation::Forward, GenomicOrientation::Reverse];
+        let needed = orientations.len() * n;
         if self.streams.len() < needed {
             let bytes = needed * (size_of::<Stream>() + LIMIT * size_of::<u64>())
                 + LIMIT * size_of::<[u64; 2]>();
@@ -727,36 +654,26 @@ impl Scratch {
             }
         }
         let streams = &mut self.streams[..needed];
-        for (route, &(orientation, _, index)) in routes.iter().flatten().enumerate() {
+        for (route, orientation) in orientations.into_iter().enumerate() {
             let reverse = orientation == GenomicOrientation::Reverse;
             for i in 0..n {
-                streams[route * n + i].prepare(
-                    arms[if reverse { n - 1 - i } else { i }],
-                    reverse,
-                    index.space(),
-                );
+                streams[route * n + i].prepare(arms[if reverse { n - 1 - i } else { i }], reverse);
             }
         }
-        let mut limited = false;
-        'probe: for retry in [false, true] {
+        for retry in [false, true] {
             let mut complete = usize::MAX;
             let mut more = false;
-            for (route, &(_, _, index)) in routes.iter().flatten().enumerate() {
-                for stream in &mut streams[route * n..(route + 1) * n] {
-                    more |= stream.windows(index).1 > 2;
-                    if !stream.extend(index, retry, reference.base_count())? {
-                        limited = true;
-                        break 'probe;
-                    }
-                    complete = complete.min(stream.complete);
+            for stream in streams.iter_mut() {
+                more |= stream.windows(index).1 > 2;
+                if !stream.extend(index, retry, reference.base_count())? {
+                    return Ok(Probe::Fallback);
                 }
+                complete = complete.min(stream.complete);
             }
             if complete >= 2 {
                 let mut ranking = Ranking::default();
-                let mut remaining = LIMIT;
                 self.joins.clear();
-                let mut bounds = [0; 5];
-                for (route, &(orientation, comparison, _)) in routes.iter().flatten().enumerate() {
+                for (route, orientation) in orientations.into_iter().enumerate() {
                     let group = &streams[route * n..(route + 1) * n];
                     let first = self.joins.len();
                     if !append_joins(
@@ -764,16 +681,12 @@ impl Scratch {
                         config.search_policy.max_mate_gap,
                         reference,
                         &mut self.joins,
-                        first + remaining,
+                        LIMIT,
                     ) {
-                        limited = true;
-                        break 'probe;
+                        return Ok(Probe::Fallback);
                     }
-                    remaining -= self.joins.len() - first;
-                    let mut valid = first;
                     let mut cursor = ContigCursor::new(reference);
-                    for j in first..self.joins.len() {
-                        let [x, y] = self.joins[j];
+                    for &[x, y] in &self.joins[first..] {
                         let (contig, local) = cursor.locate(x, 1).map_err(MapperError::Search)?;
                         let end = reference.contigs()[contig as usize].base_length;
                         let mut arms = [Arm::default(); 2];
@@ -787,33 +700,19 @@ impl Scratch {
                         for (i, stream) in group.iter().enumerate() {
                             let Some(mut arm) = stream.score(reference.packed_bases(), [x, y][i])
                             else {
-                                limited = true;
-                                break 'probe;
+                                return Ok(Probe::Fallback);
                             };
                             arm.start -= x - local;
-                            if comparison != ComparisonPolicy::Dna {
-                                // Bases beside a clip can match by chance.
-                                for clip in arm.clips.iter_mut().filter(|c| **c > 0) {
-                                    *clip += METH_CLIP_GUARD;
-                                }
-                            }
                             arms[i] = arm;
                         }
-                        self.joins[valid] = [x, y];
-                        valid += 1;
                         ranking.observe(Candidate {
                             orientation,
-                            comparison,
                             contig,
                             arms,
                         });
                     }
-                    self.joins.truncate(valid);
-                    bounds[route + 1] = valid;
                 }
-                if let Some(mut hit) =
-                    ranking.winner(complete, policy.validity_floor.score(), &query)
-                {
+                if let Some(hit) = ranking.winner(complete, policy.validity_floor.score(), &query) {
                     // Validate only the winner so all scored rivals still count.
                     if hit.union.is_none() {
                         let [left, right] = hit.best.arms;
@@ -821,37 +720,13 @@ impl Scratch {
                         if gap > config.search_policy.max_mate_gap
                             || hit.retained_ranges_change(evidence)
                         {
-                            break 'probe;
+                            return Ok(Probe::Fallback);
                         }
                     }
-                    if hit.best.comparison == ComparisonPolicy::Dna
-                        && hit.margin != 0
+                    if hit.margin != 0
                         && let Some(shifts) = hit.best.clip_shifts(&arms[..n], reference)?
                     {
                         return Ok(Probe::Refine(hit.verified(evidence, shifts)));
-                    }
-                    if hit.rivals != 0
-                        && hit.margin != 0
-                        && hit.best.comparison != ComparisonPolicy::Dna
-                    {
-                        let mut converted = query;
-                        if hit.convert_retained(&mut converted, reference)? {
-                            for (route, &(orientation, comparison, _)) in
-                                routes.iter().flatten().enumerate()
-                            {
-                                let starts = &self.joins[bounds[route]..bounds[route + 1]];
-                                if !starts.is_empty() {
-                                    hit.check_rivals(
-                                        &converted,
-                                        reference,
-                                        orientation,
-                                        comparison,
-                                        &mut streams[route * n..(route + 1) * n],
-                                        starts,
-                                    );
-                                }
-                            }
-                        }
                     }
                     return Ok(Probe::Accepted(hit));
                 }
@@ -860,10 +735,7 @@ impl Scratch {
                 break;
             }
         }
-        if context.mode == super::model::AnalysisMode::Dna {
-            return Ok(Probe::Fallback);
-        }
-        rescue::ends(evidence, &query, reference, &routes, streams, limited)
+        Ok(Probe::Fallback)
     }
 }
 

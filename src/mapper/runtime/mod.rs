@@ -707,7 +707,7 @@ mod tests {
         bases.iter().rev().map(complement).collect()
     }
 
-    /// Maps DNA pairs against one contig.
+    /// Maps pairs against one contig.
     struct Pairs {
         dir: tempfile::TempDir,
         reference: CanonicalReference,
@@ -738,6 +738,23 @@ mod tests {
             r2: &[u8],
             budget: usize,
         ) -> Result<(FragmentRecord, usize), RuntimeError> {
+            self.run_with(
+                r1,
+                r2,
+                budget,
+                AnalysisMode::Dna,
+                std::slice::from_ref(&self.index),
+            )
+        }
+
+        fn run_with(
+            &self,
+            r1: &[u8],
+            r2: &[u8],
+            budget: usize,
+            mode: AnalysisMode,
+            index: &[SearchIndex],
+        ) -> Result<(FragmentRecord, usize), RuntimeError> {
             let [r1, r2] = [(r1, "r1.fq"), (r2, "r2.fq")].map(|(bases, name)| {
                 let path = self.dir.path().join(name);
                 let quality = vec![b'I'; bases.len()];
@@ -747,14 +764,14 @@ mod tests {
             let source = FastqInput::paired(r1, r2);
             let context = MapperRunContext {
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
-                mode: AnalysisMode::Dna,
+                mode,
                 reference: &self.reference,
-                index: std::slice::from_ref(&self.index),
+                index,
             };
             let mut runtime = config(budget);
             runtime.input_batch_byte_target = 4096;
             let policy = crate::mapper::policy::ProductionMappingPolicy::for_reference(
-                AnalysisMode::Dna,
+                mode,
                 self.reference.contigs()[0].base_length,
             );
             runtime.score_policy = policy.score;
@@ -767,6 +784,47 @@ mod tests {
             assert_eq!(stats.memory.current_bytes, 0);
             assert!(stats.memory.peak_bytes <= stats.memory.limit_bytes);
             Ok((records.remove(0), stats.memory.peak_bytes))
+        }
+    }
+
+    #[test]
+    fn converted_split_checks_each_source_against_its_own_copies() {
+        use crate::search::SearchSpace;
+        let mut genome = random_bases(72495)(2400);
+        // Different flanks make the breakpoint unique on both strands.
+        genome[99] = b'A';
+        genome[2069] = b'G';
+        genome[100] = b'G';
+        genome[2070] = b'A';
+        let read = [&genome[2000..2070], &genome[100..180]].concat();
+        // After conversion only the first piece has an indistinguishable copy.
+        for duplicate in [false, true] {
+            if duplicate {
+                let copy = read[..70].iter().map(|&b| if b == b'C' { b'T' } else { b });
+                genome.extend(copy);
+            }
+            let fixture = Pairs::new(&genome);
+            let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+                .map(|space| SearchIndex::converted_for_test(&fixture.reference, space));
+            let mate = reverse_complement(&read);
+            for (mode, pair) in [
+                (AnalysisMode::MethDirectional, [&read, &mate]),
+                (AnalysisMode::MethPbat, [&mate, &read]),
+            ] {
+                let (record, _) = fixture
+                    .run_with(pair[0], pair[1], 64 << 20, mode, &indexes)
+                    .unwrap();
+                let mut observed = Vec::new();
+                for source in &record.sources {
+                    assert!(source.mapq >= 20);
+                    observed.push((
+                        source.intervals[0].reference_start,
+                        source.acceptance.is_some(),
+                    ));
+                }
+                observed.sort_unstable();
+                assert_eq!(observed, [(100, true), (2000, !duplicate)], "{mode:?}");
+            }
         }
     }
 

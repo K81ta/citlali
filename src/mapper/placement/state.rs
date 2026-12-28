@@ -62,11 +62,10 @@ impl Mapper<'_> {
     ) -> Result<(), MapperError> {
         let (selected, competitors) = candidates.split_first().expect("a selected placement");
         result.state_dependent = vec![false; groups.len()];
-        if competitors.is_empty()
-            || !selected
-                .components
-                .iter()
-                .any(|c| matches!(c.comparison, ComparisonPolicy::Meth(_)))
+        if !selected
+            .components
+            .iter()
+            .any(|c| matches!(c.comparison, ComparisonPolicy::Meth(_)))
         {
             return Ok(());
         }
@@ -109,14 +108,27 @@ impl Mapper<'_> {
                 (GenomicOrientation::Reverse, MethConversion::C2T) => MethConversion::G2A,
                 (GenomicOrientation::Reverse, MethConversion::G2A) => MethConversion::C2T,
             };
-            let mut delta = |relation: &Relation, c: &Component| -> Result<i64, MapperError> {
-                Ok(self.rescore_component(relation, c, &methylated, conversion, scores)? - c.score)
-            };
             let mut source_deltas = Vec::with_capacity(source.len());
             for s in source {
-                source_deltas.push(delta(relation, s)?);
+                let score = self.rescore_component(relation, s, &methylated, conversion, scores)?;
+                source_deltas.push(score - s.score);
             }
             let source_gain: i64 = source_deltas.iter().sum();
+            // A copy can be many mismatches behind in the original state
+            // and miss the ranked list altogether. Reuse the emission rows
+            // just computed for a single piece and the discovery anchors.
+            if let [piece] = source
+                && self.converted_copy(
+                    relation,
+                    piece,
+                    &scores.rows,
+                    source_gain,
+                    result.search_limited,
+                )?
+            {
+                result.state_dependent[index] = true;
+                continue;
+            }
             let best = selected.score + source_gain;
             let mut tied = false;
             close.clear();
@@ -151,7 +163,10 @@ impl Mapper<'_> {
                 for c in &competitor.components {
                     gain += match preserved(c) {
                         Some(i) => source_deltas[i],
-                        None => delta(&other, c)?,
+                        None => {
+                            self.rescore_component(&other, c, &methylated, conversion, scores)?
+                                - c.score
+                        }
                     };
                 }
                 if matters(gain) {
@@ -216,6 +231,76 @@ impl Mapper<'_> {
 
     fn scratch_account(&self) -> MemoryAccount {
         MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes)
+    }
+
+    /// A different diagonal for the same piece changes every coordinate.
+    /// Test its full span, including bases outside the seed. A short shared
+    /// word alone is insufficient to veto methylation calls.
+    fn converted_copy(
+        &self,
+        relation: &Relation,
+        piece: &Component,
+        rows: &[Row],
+        gain: i64,
+        limited: bool,
+    ) -> Result<bool, MapperError> {
+        let (anchors, length) = self.confidence_anchors(relation);
+        for anchor in anchors {
+            if anchor.orientation != piece.span.orientation || anchor.comparison != piece.comparison
+            {
+                continue;
+            }
+            let shift = if anchor.mate == 1 {
+                length - relation.length
+            } else {
+                0
+            };
+            let first = piece.first + shift;
+            let end = piece.end + shift;
+            if anchor.physical.end <= first || anchor.physical.start >= end {
+                continue;
+            }
+            let before = match anchor.orientation {
+                GenomicOrientation::Forward => anchor.physical.start as i64 - first as i64,
+                GenomicOrientation::Reverse => end as i64 - anchor.physical.end as i64,
+            };
+            let Some(start) = anchor.support_reference_start.checked_add_signed(-before) else {
+                continue;
+            };
+            let contig = anchor.contig_id;
+            if (contig, start) == (piece.span.contig, piece.span.start)
+                || start + rows.len() as u64 > self.reference.contigs()[contig as usize].base_length
+            {
+                continue;
+            }
+            let offset = self.reference.contigs()[contig as usize].base_offset + start;
+            let mut converted = 0;
+            for (i, row) in rows.iter().enumerate() {
+                let base = prepare_reference_base(self.reference.base_at(offset + i as u64)?);
+                converted += row[usize::from(base.score_class())];
+            }
+            if sufficient(margin_phred(piece.score + gain, converted), limited) {
+                continue;
+            }
+            let mut original = 0;
+            for (i, q) in atoms_along_reference(piece).enumerate() {
+                let base = prepare_reference_base(self.reference.base_at(offset + i as u64)?);
+                original += base.score(
+                    self.profiles.genomic_likelihoods(
+                        relation,
+                        q,
+                        anchor.orientation,
+                        anchor.comparison,
+                    ),
+                    anchor.comparison,
+                    self.policy.substitution_cost,
+                );
+            }
+            if converted - original > gain {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Only change observations matching the winning reference C (G on the

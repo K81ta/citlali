@@ -82,7 +82,7 @@ Directional mapping searches OT and OB; PBAT mapping searches CTOT and CTOB. A z
 | Field in `counts` | Meaning |
 | --- | --- |
 | `equal_best_distinct_identity` | Mapped fragments with distinct equal-best identities |
-| `search_limited` | Number of fragments for which the [search was limited](placement.md#limits-of-the-search). Concordant hits from the ungapped fast path also increment `search_limited`. Each fragment counts once, even if more than one limit applied. |
+| `search_limited` | Number of fragments for which the [search was limited](placement.md#limits-of-the-search). Concordant DNA hits from the ungapped fast path also increment `search_limited`. Each fragment counts once, even if more than one limit applied. |
 
 `counts.component_confidence` reports `multi_source_fragments`, the fragments placed on more than one genomic source, and `components`, the number of sources in them.
 

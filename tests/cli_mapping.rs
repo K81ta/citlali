@@ -488,7 +488,7 @@ fn raising_mate_gap_does_not_merge_unrelated_contigs() {
 }
 
 #[test]
-fn a_perfect_bisulfite_overlap_ties_between_copies_despite_genomic_tails() {
+fn genomic_tails_resolve_an_apparent_bisulfite_overlap_between_copies() {
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("ref.fa");
     let reference = dir.path().join("index");
@@ -522,22 +522,24 @@ fn a_perfect_bisulfite_overlap_ties_between_copies_despite_genomic_tails() {
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(output.join("alignments.bam"))
         .unwrap();
-    // Tier 1 accepts the perfect overlap. Its two copies tie, so the
-    // genomic tails never enter a separate search to distinguish them.
+    // The apparent overlap alone ties. Searching the mates separately
+    // retains both distinct tails and places each read at its true end.
     let header = bam.read_header().unwrap();
     let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
     assert_eq!(records.len(), 2);
-    for record in records {
-        assert_eq!(record.mapping_quality().unwrap().get(), 0);
+    for (record, offset) in records.iter().zip([0, start]) {
+        assert!(record.mapping_quality().unwrap().get() >= 20);
+        assert_eq!(record.alignment_start().unwrap().get(), offset + 1);
+        assert!(record.flags().is_properly_segmented());
         assert_eq!(
             record.data().get(b"ZT"),
-            Some(&noodles_sam::alignment::record_buf::data::field::Value::from(1u8))
+            Some(&noodles_sam::alignment::record_buf::data::field::Value::from(0u8))
         );
     }
     let report = read_report(&output, "run");
     let counts = &report["mapping_summary"]["counts"];
-    assert_eq!(counts["equal_best_distinct_identity"], 1);
-    assert_eq!(counts["physical"]["short_insert"], 1);
+    assert_eq!(counts["equal_best_distinct_identity"], 0);
+    assert_eq!(counts["physical"]["short_insert"], 0);
 }
 
 #[test]
@@ -1748,16 +1750,30 @@ fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
         let options = [&["-d", "directional"][..], extra].concat();
         run_winner_case(root, name, "meth", &options, gap)
     };
-    // The 10 bp gap grows by 4 mismatches and 3 reporting bases per mate.
-    let equal = run("equal", 24, &[]);
+    // Four clipped mismatches on each mate extend the ten-base gap to 18.
+    let equal = run("equal", 18, &[]);
     assert_eq!(equal.sources.len(), 1);
     let intervals = &equal.sources[0].intervals;
-    assert_eq!(intervals.first().unwrap().reference_end(), 193);
-    assert_eq!(intervals.last().unwrap().reference_start, 217);
-    let ignored = run("ignored", 24, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
+    assert_eq!(
+        intervals
+            .iter()
+            .filter(|i| i.read_start[0].is_some())
+            .map(|i| i.reference_end())
+            .max(),
+        Some(196)
+    );
+    assert_eq!(
+        intervals
+            .iter()
+            .find(|i| i.read_start[1].is_some())
+            .unwrap()
+            .reference_start,
+        214
+    );
+    let ignored = run("ignored", 18, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
     assert_eq!(ignored.sources, equal.sources);
-    // General search may choose different clips or separate the sources.
-    run("over", 23, &[]);
+    // A tighter gap requires different endpoints or separate sources.
+    run("over", 17, &[]);
 }
 
 #[test]

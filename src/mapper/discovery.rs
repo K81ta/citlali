@@ -152,19 +152,14 @@ impl Verified {
     ) -> [Option<(SeedDiagonal, ClipShifts)>; 2] {
         // A verified arm supplies a missing diagonal, never extra seed bases.
         // Keep its shifts independent of which seeds survive a later overlap.
-        let mut clip_shifts = [None; 2];
-        for (index, entry) in self.0.into_iter().enumerate() {
-            let Some((arm, shifts)) = entry else { continue };
+        self.0.map(|entry| {
+            let (arm, shifts) = entry?;
             let key = arm.diagonal();
             if !anchors.iter().any(|a| a.diagonal() == key) {
                 anchors.push(arm);
             }
-            // Only the two DNA arms can propose clip shifts.
-            if shifts.len() > 0 {
-                clip_shifts[index] = Some((key, shifts));
-            }
-        }
-        clip_shifts
+            (shifts.len() > 0).then_some((key, shifts))
+        })
     }
 }
 
@@ -243,7 +238,7 @@ fn scratch_for_template(per_route: usize, mode: AnalysisMode, max_mate_gap: u64)
 /// scheduler uses this only to choose whether to run an expensive fragment
 /// without read-ahead. The mapper still admits its actual interpretation.
 pub(crate) fn discovery_bound(raw_bases: usize, mode: AnalysisMode, max_mate_gap: u64) -> usize {
-    retained_bytes_for_raw(raw_bases, if mode == AnalysisMode::Dna { 2 } else { 4 })
+    retained_bytes_for_raw(raw_bases, if mode == AnalysisMode::Dna { 2 } else { 0 })
         .saturating_add(scratch_for_template(raw_bases, mode, max_mate_gap))
 }
 
@@ -701,26 +696,21 @@ mod tests {
             support_reference_end: start + 10,
             sampling: Sampling::NONE,
         };
-        let mut anchors = Vec::with_capacity(capacity + 4);
+        let mut anchors = Vec::with_capacity(capacity + 2);
         anchors.extend((0..capacity).map(|i| anchor(i as u64, 100, 110)));
         let arm =
             |contig, start, offset| Some((anchor(contig, start, offset), ClipShifts::default()));
-        let verified = Verified([
-            arm(0, 101, 110),
-            arm(99, 100, 110),
-            arm(100, 100, 110),
-            arm(101, 100, 110),
-        ]);
+        let verified = Verified([arm(0, 101, 110), arm(99, 100, 110)]);
         assert_eq!(
             retained_bytes_for_raw(200, verified.len()),
             200 + anchors.capacity() * size_of::<SeedAnchor>()
         );
         verified.append_to(&mut anchors);
-        assert_eq!(anchors.len(), capacity + 4);
+        assert_eq!(anchors.len(), capacity + 2);
         assert_eq!(anchors[0].support_reference_start, 100);
-        Verified([arm(0, 90, 120), arm(99, 95, 115), None, None]).append_to(&mut anchors);
-        assert_eq!(anchors.len(), capacity + 4);
-        assert_eq!(anchors.capacity(), capacity + 4);
+        Verified([arm(0, 90, 120), arm(99, 95, 115)]).append_to(&mut anchors);
+        assert_eq!(anchors.len(), capacity + 2);
+        assert_eq!(anchors.capacity(), capacity + 2);
     }
 
     #[test]

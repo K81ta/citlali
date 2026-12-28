@@ -1,9 +1,9 @@
 //! Project verified columns back onto the original raw reads.
 use super::*;
 use crate::fragment_record::{
-    AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, CapturedFragmentRecord,
+    AlignedInterval, AlignedOp, AlignedSource, CapturedFragmentRecord, ChemistryComparison,
 };
-use crate::mapper::finalizer::{build_record_shell, chemistry_comparison};
+use crate::mapper::finalizer::build_record_shell;
 use crate::mapper::mapq::{
     ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence, FragmentConfidence,
     MapqEvidence,
@@ -16,7 +16,6 @@ impl Hit {
     ) -> CapturedFragmentRecord {
         let Candidate {
             orientation,
-            comparison,
             contig,
             arms: [left, right],
         } = self.best;
@@ -30,7 +29,7 @@ impl Hit {
             .as_ref()
             .map_or(evidence, |i| FragmentEvidenceView::new(evidence.raw(), i));
         let mut record = build_record_shell(evidence);
-        let chemistry = chemistry_comparison(comparison);
+        let chemistry = ChemistryComparison::Dna;
         let mut intervals = Vec::with_capacity(3);
         let mut pieces = Vec::with_capacity(2);
         if let Some(f) = length {
@@ -156,7 +155,7 @@ impl Hit {
         record.search_limited = true;
         record.equal_best_distinct_identity = self.margin == 0;
         record.mapq = confidence.mapq();
-        let mut source = AlignedSource {
+        let source = AlignedSource {
             contig_id: contig,
             orientation,
             chemistry,
@@ -167,26 +166,6 @@ impl Hit {
             acceptance: confidence.acceptance(&component),
             intervals,
         };
-        if self.shared_arms != [true; 2] && source.acceptance.is_some() {
-            // A coordinate covered by both mates requires both observations
-            // to stay fixed. Ordinary Tier 1 acceptance is always unrestricted
-            // when present, and its duplicate-key evidence stays unchanged.
-            let shared: Vec<_> = source
-                .intervals
-                .iter()
-                .filter(|interval| {
-                    ReadRole::ALL.into_iter().all(|role| {
-                        interval.read_start[role.index()].is_none()
-                            || self.shared_arms[usize::from(orientation.reverses(role))]
-                    })
-                })
-                .map(|interval| interval.reference_start..interval.reference_end())
-                .collect();
-            #[cfg(feature = "diagnostics")]
-            crate::diagnostics::trace_state_dependent(&source, &shared);
-            source.state_dependent = shared.is_empty();
-            source.acceptance = (!shared.is_empty()).then_some(BaseAcceptance::Shared(shared));
-        }
         record.sources = vec![source];
         CapturedFragmentRecord::from_mapper(
             record,

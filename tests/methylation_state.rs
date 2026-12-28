@@ -208,12 +208,12 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
     prepare_reference(root, &[("original", &original), ("copy", &copy)]);
     let reference = root.join("ref");
 
-    // The retained Cs give the ungapped winner a large lead on the original reads.
+    // The retained Cs support the BAM placement, but the converted copies still tie.
     let reads = [root.join("r1.fq"), root.join("r2.fq")];
     let paths = reads.each_ref().map(|p| p.as_path());
     for (name, molecule, mapq) in [
         ("converted", convert(&original, false), 0),
-        ("retained", retained, 33),
+        ("retained", retained, 60),
     ] {
         workflow::write_pair(
             paths,
