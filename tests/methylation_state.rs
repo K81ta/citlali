@@ -84,6 +84,10 @@ fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
             "directional",
         ],
     );
+    read_coverage(root)
+}
+
+fn read_coverage(root: &Path) -> Vec<Site> {
     let mut coverage = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(root.join("out/methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
@@ -476,4 +480,77 @@ fn a_single_end_conversion_rival_hidden_by_decoys_withholds_calls() {
     assert_eq!(coverage(&contigs, &read).len(), sites.len());
     contigs.push(("rival", &rival));
     assert!(coverage(&contigs, &read).is_empty());
+}
+
+fn paired_coverage(reference: &[u8], left: &[u8], right: &[u8]) -> Vec<(usize, u64, u64)> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    prepare_reference(root, &[("original", reference)]);
+    let reads = [root.join("r1.fq"), root.join("r2.fq")];
+    let paths = reads.each_ref().map(|p| p.as_path());
+    workflow::write_pair(
+        paths,
+        [
+            &convert(left, true)[..],
+            &sequence::reverse_complement(&convert(right, true)),
+        ],
+    );
+    cli::assert_success(&workflow::run_read(
+        "meth",
+        &root.join("ref"),
+        paths,
+        &root.join("out"),
+        &["-d", "directional", "-e", "bam,coverage"],
+    ));
+    on_original(read_coverage(root))
+}
+
+#[test]
+fn an_opposite_strand_conversion_rival_withholds_calls() {
+    let sites = [8, 14, 20, 26];
+    let origin = with_cpgs(98312345, 100, &sites);
+    let read = convert(&origin, true);
+    let mut copy = origin.clone();
+    for i in sites {
+        copy[i] = b'T';
+    }
+    let rival = sequence::reverse_complement(&copy);
+    assert_eq!(coverage(&[("original", &origin)], &read).len(), sites.len());
+    assert!(coverage(&[("original", &origin), ("reverse", &rival)], &read).is_empty());
+}
+
+#[test]
+fn a_conversion_rival_moving_only_r1_preserves_r2_calls() {
+    let sites = [21, 38, 56, 73];
+    let left = with_cpgs(98312345, 100, &sites);
+    let right = with_cpgs(716384, 100, &[47]);
+    let mut reference = bases(412376, 520);
+    reference[..100].copy_from_slice(&left);
+    reference[140..240].copy_from_slice(&left);
+    reference[280..380].copy_from_slice(&left);
+    reference[420..].copy_from_slice(&right);
+    for i in [37, 55] {
+        assert_eq!(left[i], b'A');
+        reference[280 + i] = unlike(left[i]);
+    }
+    for i in sites {
+        reference[140 + i] = b'T';
+    }
+    assert_eq!(paired_coverage(&reference, &left, &right), [(467, 1, 0)]);
+}
+
+#[test]
+fn mate_rescue_keeps_conversion_equivalent_r2_copies() {
+    let left = with_cpgs(98312345, 100, &[43]);
+    // Fewer than 32 Huffman bits, but enough matching bits for local rescue.
+    let right = b"AGTACGAGATCGGAGTA";
+    let mut reference = bases(201937, 340);
+    reference[..100].copy_from_slice(&left);
+    reference[160..160 + right.len()].copy_from_slice(right);
+    assert_eq!(
+        paired_coverage(&reference, &left, right),
+        [(43, 1, 0), (164, 1, 0), (170, 1, 0)]
+    );
+    reference[260..260 + right.len()].copy_from_slice(&convert(right, false));
+    assert_eq!(paired_coverage(&reference, &left, right), [(43, 1, 0)]);
 }

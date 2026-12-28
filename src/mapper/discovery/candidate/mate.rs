@@ -292,12 +292,29 @@ pub(in crate::mapper::discovery) fn rescue(
     ranking: &mut Ranking<'_>,
     max_mate_gap: u64,
 ) -> Result<Vec<CandidateWindow>, MapperError> {
+    rescue_with(ranking, None, max_mate_gap)
+}
+
+pub(in crate::mapper::discovery) fn rescue_symmetric(
+    ranking: &mut Ranking<'_>,
+    sym_packed: &[PackedQuery<'_>],
+    max_mate_gap: u64,
+) -> Result<Vec<CandidateWindow>, MapperError> {
+    rescue_with(ranking, Some(sym_packed), max_mate_gap)
+}
+
+fn rescue_with(
+    ranking: &mut Ranking<'_>,
+    sym_packed: Option<&[PackedQuery<'_>]>,
+    max_mate_gap: u64,
+) -> Result<Vec<CandidateWindow>, MapperError> {
     let (reference, queries) = (ranking.reference, ranking.queries);
     let per_mate = SearchPolicy::local_loci();
     let Some(&first) = ranking.order.first() else {
         return Ok(Vec::new());
     };
     let leader = ranking.paired_bits(first)?;
+    let mut conv_cache = Vec::new();
     let seeded = ranking.chains[first].paired_score(&ranking.chains);
     // The best loci of each mate, of which only the first half is searched.
     let mut loci = [const { Vec::<(usize, usize, i32)>::new() }; 2];
@@ -333,10 +350,39 @@ pub(in crate::mapper::discovery) fn rescue(
             continue;
         }
         let bits = ranking.bits(i)?;
-        if bits + ranking.packed[partner].perfect(0..mate.bases.len()) + COMPETITIVE_BITS < leader {
-            continue;
-        }
-        loci.push((i, partner, bits));
+        let locus_bits = if let Some(sym) = sym_packed {
+            conv_cache.resize(ranking.seeds.len(), None);
+            let mut symmetric_bits = |j| {
+                super::super::meth::paired_conv_bits(
+                    reference,
+                    sym,
+                    ranking.seeds,
+                    ranking,
+                    &mut conv_cache,
+                    j,
+                )
+            };
+            let conv_bits = symmetric_bits(i)?;
+            if bits + ranking.packed[partner].perfect(0..mate.bases.len()) + COMPETITIVE_BITS
+                < leader
+            {
+                let conv_leader = symmetric_bits(first)?;
+                if conv_bits + sym[partner].perfect(0..mate.bases.len()) + COMPETITIVE_BITS
+                    < conv_leader
+                {
+                    continue;
+                }
+            }
+            conv_bits
+        } else {
+            if bits + ranking.packed[partner].perfect(0..mate.bases.len()) + COMPETITIVE_BITS
+                < leader
+            {
+                continue;
+            }
+            bits
+        };
+        loci.push((i, partner, locus_bits));
     }
 
     let mut found = Vec::with_capacity(SearchPolicy::local_anchors());
@@ -363,7 +409,7 @@ pub(in crate::mapper::discovery) fn rescue(
             let (placements, dropped) = locate(
                 &mut scratch,
                 partner,
-                &ranking.packed[partner],
+                &sym_packed.unwrap_or(&ranking.packed)[partner],
                 &Corridor {
                     packed: reference.packed_bases(),
                     origin: reference.contigs()[seed.contig_id as usize].base_offset + start as u64,

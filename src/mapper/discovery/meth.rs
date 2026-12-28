@@ -105,24 +105,42 @@ impl Scan for CountMismatches {
 
 /// Working memory upper bound for WGBS discovery across one template.
 pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
+    let seed_limit = candidate::anchors_per_base().saturating_mul(symbols);
     let raw_cap = candidate::seed_capacity(symbols);
-    let per_seed = std::mem::size_of::<CandidateWindow>()
-        + std::mem::size_of::<Chain>()
-        + std::mem::size_of::<u128>()
-        + std::mem::size_of::<usize>()
-        + std::mem::size_of::<bool>()
-        + 2 * std::mem::size_of::<Option<i32>>();
-    let meth_scratch = symbols.saturating_mul(1 + 24 + 16 + 16)
-        + candidate::max_postings().max(scaled(SearchPolicy::COMMON_SAMPLE, 16))
-            * std::mem::size_of::<u64>();
-    let raw_bytes = raw_cap.saturating_mul(std::mem::size_of::<RawHit>());
-    // Query packed buffers, coverage, 4-letter best and symmetric best arrays.
-    let per_symbol = 16;
-    raw_bytes
+    // Each flush may append a full batch to the previous truncated output.
+    // The old and new windows coexist with the ordering keys during merging.
+    let merged_peak = seed_limit.saturating_add(raw_cap);
+    let merge = merged_peak.saturating_mul(2 * size_of::<CandidateWindow>() + size_of::<u128>());
+    // PairEnd and rank keys are u128. The active queue and order use usize.
+    // Allow for the leading-chain sort and its temporary buffer as well.
+    let per_seed = size_of::<CandidateWindow>()
+        + size_of::<Chain>()
+        + size_of::<u128>()
+        + size_of::<usize>()
+        + size_of::<bool>()
+        + 2 * size_of::<Option<i32>>()
+        + 2 * size_of::<(i32, usize)>();
+    let ranking = seed_limit
+        .saturating_mul(per_seed)
+        .saturating_add(symbols.saturating_mul(size_of::<u8>() + 2 * size_of::<i32>()))
+        .saturating_add(mate::workspace_bytes(symbols, max_mate_gap));
+    // MethScratch symbols, QueryKey, BucketRange and MatchRange, including
+    // capacity growth, plus the largest posting sample.
+    let meth_scratch = symbols
+        .saturating_mul(2 * (1 + 24 + 16 + 24))
+        .saturating_add(
+            candidate::max_postings()
+                .max(scaled(SearchPolicy::COMMON_SAMPLE, 16))
+                .saturating_mul(size_of::<u64>()),
+        );
+    // Each nonempty route has at least one symbol. Both packed representations
+    // store a nibble per base (rounded up per route) and eight padding bytes.
+    let packed = symbols.saturating_mul(2 * (size_of::<PackedQuery>() + 1 + 8));
+    raw_cap
+        .saturating_mul(size_of::<RawHit>())
         .saturating_add(meth_scratch)
-        .saturating_add(raw_cap.saturating_mul(per_seed))
-        .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
-        .saturating_add(symbols.saturating_mul(per_symbol))
+        .saturating_add(packed)
+        .saturating_add(merge.max(ranking))
 }
 
 fn extend_side(
@@ -190,6 +208,9 @@ fn flush_raw_hits(
     if raw_hits.is_empty() {
         return Ok(false);
     }
+    // Bound capacity by the retained windows plus one batch even when a
+    // normal Vec growth step would double the allocation.
+    seeds.reserve_exact(raw_hits.len());
     raw_hits.sort_unstable_by_key(|h| (h.query, h.contig_id, h.diagonal(), h.query_start));
     let mut current: Option<CandidateWindow> = None;
     for hit in raw_hits.drain(..) {
@@ -311,7 +332,7 @@ fn conv_bits(
     Ok(bits)
 }
 
-fn paired_conv_bits(
+pub(super) fn paired_conv_bits(
     reference: &CanonicalReference,
     sym_packed: &[PackedQuery<'_>],
     seeds: &[CandidateWindow],
@@ -566,7 +587,11 @@ pub(super) fn discover(
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
     if paired {
-        selected.extend(mate::rescue(&mut ranking, max_mate_gap)?);
+        selected.extend(mate::rescue_symmetric(
+            &mut ranking,
+            &sym_packed,
+            max_mate_gap,
+        )?);
     }
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::rescued(selected.len() - primary);

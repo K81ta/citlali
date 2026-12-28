@@ -28,6 +28,13 @@ fn atoms_along_reference(c: &Component) -> impl ExactSizeIterator<Item = usize> 
     })
 }
 
+#[derive(Default)]
+struct AnchorRival {
+    close: bool,
+    tied: bool,
+    moved: [bool; 2],
+}
+
 /// Storage shared by all exact comparisons of a fragment.
 struct StateScratch {
     rows: Vec<Row>,
@@ -163,21 +170,20 @@ impl Mapper<'_> {
             }
             // Replacing just this source leaves all other scores and joins unchanged.
             let source_best = source.iter().map(|c| c.score).sum::<i64>() + source_gain;
-            if self.converted_anchor_rival(
+            let anchor_rival = self.converted_anchor_rival(
                 relation,
                 source,
+                &source_deltas,
                 &methylated,
                 conversion,
                 source_best,
                 result.search_limited,
                 scores,
-            )? {
-                result.state_dependent[index] = true;
+            )?;
+            if close.is_empty() && !anchor_rival.close {
                 continue;
             }
-            if close.is_empty() {
-                continue;
-            }
+            tied |= anchor_rival.tied;
             result.state_dependent[index] = true;
             // A truncated witness list cannot certify coordinates for a
             // source that an omitted path could move. On a limited tie a
@@ -209,7 +215,10 @@ impl Mapper<'_> {
                 continue;
             }
             let mut ranges = Vec::with_capacity(source.len());
-            for c in source {
+            for (pos, c) in source.iter().enumerate() {
+                if anchor_rival.moved.get(pos).copied().unwrap_or(false) {
+                    continue;
+                }
                 if let Some(range) = self.shared_range(
                     relation,
                     c,
@@ -238,8 +247,9 @@ impl Mapper<'_> {
         relation: &Relation,
         s: &Component,
         anchor: &SeedAnchor,
+        allow_same: bool,
     ) -> Option<Component> {
-        if anchor.comparison != s.comparison
+        if !matches!(anchor.comparison, ComparisonPolicy::Meth(_))
             || !mate_range(relation, anchor.mate).contains(&s.first)
         {
             return None;
@@ -285,7 +295,8 @@ impl Mapper<'_> {
             comparison: anchor.comparison,
             score: -self.policy.clip_cost(prefix) - self.policy.clip_cost(suffix),
         };
-        (!same_component_assignment(&self.profiles, relation, s, relation, &cand)).then_some(cand)
+        (allow_same || !same_component_assignment(&self.profiles, relation, s, relation, &cand))
+            .then_some(cand)
     }
 
     /// A competitor can disappear during ordinary ranking before its retained
@@ -295,41 +306,55 @@ impl Mapper<'_> {
         &self,
         relation: &Relation,
         source: &[Component],
+        source_deltas: &[i64],
         methylated: &[bool],
         conversion: MethConversion,
         best: i64,
         limited: bool,
         scratch: &mut StateScratch,
-    ) -> Result<bool, MapperError> {
+    ) -> Result<AnchorRival, MapperError> {
+        let mut result = AnchorRival::default();
         let boundary = match (source, relation.boundary) {
             ([_], _) => None,
             ([left, right], Some(b)) if left.end <= b && right.first >= b => Some(b),
-            _ => return Ok(false),
+            _ => return Ok(result),
         };
         let basic = self.profiles.relation(self.profiles.basic_key());
         let (anchors, _) = self.confidence_anchors(relation);
         let mut memory = self.scratch_account();
-        memory.ensure(anchors.len() * size_of::<Component>())?;
-        let mut rivals = Vec::with_capacity(anchors.len());
+        let capacity = anchors.len() + if boundary.is_some() { 2 } else { 0 };
+        memory.ensure(capacity * size_of::<Component>())?;
+        let mut rivals = Vec::with_capacity(capacity);
+        if boundary.is_some() {
+            // A rescued or gapped winner may have no matching seed diagonal.
+            rivals.extend(source.iter().map(|&c| Component { score: 0, ..c }));
+        }
         for anchor in anchors {
             let s = &source[if boundary.is_some() {
                 usize::from(anchor.mate)
             } else {
                 0
             }];
-            if let Some(cand) = self.project_state_anchor(&basic, relation, s, anchor) {
+            if let Some(cand) =
+                self.project_state_anchor(&basic, relation, s, anchor, boundary.is_some())
+            {
                 rivals.push(cand);
             }
         }
         if rivals.is_empty() {
-            return Ok(false);
+            return Ok(result);
         }
         rivals.sort_unstable_by_key(|c| (c.span.contig, c.identity()));
         rivals.dedup_by_key(|c| c.identity());
-        let close = |score| !sufficient(margin_phred(best, score), limited);
-        // Eight natural-log units exceed even the limited-search acceptance margin.
-        let floor = best - (8_i64 << 32);
-        let mut score = |c: &Component, needed: i64| {
+        // Invert margin_phred's integer division, including the limited-search
+        // allowance in mapq::sufficient. The last insufficient gap is inclusive.
+        let need_phred = i128::from(crate::fragment_record::MIN_CORRESPONDENCE_QUALITY)
+            + if limited { 10 } else { 0 };
+        let max_gap = ((need_phred * (1000_i128 << 32) - 1) / 4343) as i64;
+        debug_assert!(!sufficient(margin_phred(max_gap, 0), limited));
+        debug_assert!(sufficient(margin_phred(max_gap + 1, 0), limited));
+        let target = best.saturating_sub(max_gap);
+        let mut score = |c: &Component, needed: i64, stop: Option<i64>| {
             scratch.rows.clear();
             for q in atoms_along_reference(c) {
                 scratch.rows.push(self.row(
@@ -343,16 +368,28 @@ impl Mapper<'_> {
                     c.comparison,
                 ));
             }
-            self.score_rows(c, needed - c.score - 1, true, scratch)
-                .map(|v| v + c.score)
+            self.score_rows(
+                c,
+                needed - c.score - 1,
+                true,
+                stop.map(|v| v - c.score),
+                scratch,
+            )
+            .map(|v| v + c.score)
         };
         let Some(boundary) = boundary else {
             for c in &rivals {
-                if close(score(c, floor)?) {
-                    return Ok(true);
+                let total = score(c, target, Some(best))?;
+                if total >= target {
+                    result.close = true;
+                    result.moved = [true; 2];
+                    result.tied = total >= best;
+                    if result.tied {
+                        break;
+                    }
                 }
             }
-            return Ok(false);
+            return Ok(result);
         };
         let right_upper: i64 = (source[1].first..source[1].end)
             .map(|q| self.profiles.upper(relation, q))
@@ -360,38 +397,57 @@ impl Mapper<'_> {
         for group in rivals.chunk_by(|a, b| a.span.contig == b.span.contig) {
             let split = group.partition_point(|c| c.first < boundary);
             for left in &group[..split] {
-                let mut left_score = None;
+                let same_left =
+                    same_component_assignment(&self.profiles, relation, &source[0], relation, left);
+                let mut left_score = same_left.then(|| source[0].score + source_deltas[0]);
                 for right in &group[split..] {
-                    if left.span.orientation != right.span.orientation
-                        || left.comparison != right.comparison
-                    {
+                    if !refine::same_separated_source(
+                        left,
+                        right,
+                        relation,
+                        self.windows.max_mate_gap,
+                    ) {
                         continue;
                     }
-                    let (a, b) = match left.span.orientation {
-                        GenomicOrientation::Forward => (left, right),
-                        GenomicOrientation::Reverse => (right, left),
-                    };
-                    if b.span
-                        .start
-                        .checked_sub(a.span.end)
-                        .is_none_or(|gap| gap > self.windows.max_mate_gap)
-                    {
+                    let same_right = same_component_assignment(
+                        &self.profiles,
+                        relation,
+                        &source[1],
+                        relation,
+                        right,
+                    );
+                    if same_left && same_right {
                         continue;
                     }
+                    // The left score is reused across partners. A diagonal that
+                    // suffices for one pair may underestimate another pair.
                     let first = *match &mut left_score {
                         Some(value) => value,
-                        None => left_score.insert(score(left, floor - right_upper)?),
+                        None => left_score.insert(score(left, target - right_upper, None)?),
                     };
-                    if first + right_upper < floor {
+                    if first + right_upper < target {
                         break;
                     }
-                    if close(first + score(right, floor - first)?) {
-                        return Ok(true);
+                    let second = if same_right {
+                        source[1].score + source_deltas[1]
+                    } else {
+                        let stop = if result.tied { target } else { best };
+                        score(right, target - first, Some(stop - first))?
+                    };
+                    let total = first + second;
+                    if total >= target {
+                        result.close = true;
+                        result.tied |= total >= best;
+                        result.moved[0] |= !same_left;
+                        result.moved[1] |= !same_right;
+                        if result.tied && result.moved == [true; 2] {
+                            return Ok(result);
+                        }
                     }
                 }
             }
         }
-        Ok(false)
+        Ok(result)
     }
 
     fn scratch_account(&self) -> MemoryAccount {
@@ -617,7 +673,7 @@ impl Mapper<'_> {
             }
             rows.push(row);
         }
-        self.score_rows(c, c.score - loss, false, scratch)
+        self.score_rows(c, c.score - loss, false, None, scratch)
     }
 
     /// A lower bound for a retained path, or one below the lowest score
@@ -627,6 +683,7 @@ impl Mapper<'_> {
         c: &Component,
         mut lower: i64,
         projected: bool,
+        short_circuit_at: Option<i64>,
         scratch: &mut StateScratch,
     ) -> Result<i64, MapperError> {
         let n = c.end - c.first;
@@ -648,7 +705,7 @@ impl Mapper<'_> {
                 .zip(classes.iter())
                 .map(|(row, &class)| row[usize::from(class)])
                 .sum();
-            if projected && diagonal > lower {
+            if short_circuit_at.is_some_and(|stop| diagonal >= stop) {
                 return Ok(diagonal);
             }
             lower = lower.max(diagonal);
