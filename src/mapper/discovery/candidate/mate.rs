@@ -236,21 +236,25 @@ fn locate_with_mode(
     });
     let mut score = |shift: isize| -> crate::search::Result<()> {
         if let Some(sym_mate) = symmetric {
-            let sym = best_segment(sym_mate, corridor, shift, sym_floor)?;
-            let mut ord = best_segment(ordinary, corridor, shift, ord_floor)?;
-            let run = if sym.bits >= sym_floor {
-                sym_floor = sym_floor.max(sym.bits - COMPETITIVE_BITS);
-                if ord.bits < ord_floor {
-                    // A pruned score cannot break symmetric ties reliably.
-                    ord = best_segment(ordinary, corridor, shift, 0)?;
-                }
-                sym.run
-            } else if ord.bits >= ord_floor {
-                ord.run
-            } else {
+            let mut sym = best_segment(sym_mate, corridor, shift, sym_floor)?;
+            let sym_pass = sym.bits >= sym_floor;
+            // Both scores must be exact for ranking any surviving diagonal.
+            let ord_min = if sym_pass { 0 } else { ord_floor };
+            let ord = best_segment(ordinary, corridor, shift, ord_min)?;
+            let ord_pass = ord.bits >= ord_floor;
+            if !sym_pass && !ord_pass {
                 return Ok(());
+            }
+            let run = if sym_pass {
+                sym_floor = sym_floor.max(sym.bits - COMPETITIVE_BITS);
+                sym.run
+            } else {
+                sym = best_segment(sym_mate, corridor, shift, 0)?;
+                ord.run
             };
-            ord_floor = ord_floor.max(ord.bits - COMPETITIVE_BITS);
+            if ord_pass {
+                ord_floor = ord_floor.max(ord.bits - COMPETITIVE_BITS);
+            }
             segments.push((Reverse(sym.bits), Reverse(ord.bits), shift as i32, run));
         } else {
             let seg = best_segment(ordinary, corridor, shift, ord_floor)?;
@@ -283,37 +287,23 @@ fn locate_with_mode(
     }
     result.map_err(MapperError::Search)?;
     let mut placements = Vec::<Placement>::with_capacity(limit);
-    let radius = if symmetric.is_some() {
-        let sym_best = segments
-            .iter()
-            .map(|&(Reverse(bits), _, _, _)| bits)
-            .max()
-            .unwrap_or(0);
-        let ord_best = segments
-            .iter()
-            .map(|&(_, Reverse(bits), _, _)| bits)
-            .max()
-            .unwrap_or(0);
-        segments.retain(|&(Reverse(sym), Reverse(ord), _, _)| {
-            (sym_best >= MIN_BITS && sym + COMPETITIVE_BITS >= sym_best)
-                || (ord_best >= MIN_BITS && ord + COMPETITIVE_BITS >= ord_best)
-        });
+    if symmetric.is_some() {
+        segments.retain(|&(Reverse(sym), Reverse(ord), _, _)| sym >= sym_floor || ord >= ord_floor);
         // Reserve a slot for the ordinary leader before ranking conversion rivals.
-        if ord_best >= MIN_BITS {
-            let &(Reverse(bits), _, shift, run) = segments
+        if limit > 0 {
+            if let Some(&(Reverse(bits), _, shift, run)) = segments
                 .iter()
+                .filter(|&&(_, Reverse(ord), _, _)| ord >= ord_floor)
                 .min_by_key(|&&(sym, ord, shift, _)| (ord, sym, shift))
-                .unwrap();
-            placements.push(Placement {
-                bits,
-                shift: shift as isize,
-                run: run.0 as usize..run.1 as usize,
-            });
+            {
+                placements.push(Placement {
+                    bits,
+                    shift: shift as isize,
+                    run: run.0 as usize..run.1 as usize,
+                });
+            }
         }
-        4
-    } else {
-        SearchPolicy::CORRIDOR_SLACK
-    };
+    }
     segments.sort_unstable();
     for (Reverse(bits), _, shift, run) in segments.drain(..) {
         let shift = shift as isize;
@@ -324,18 +314,33 @@ fn locate_with_mode(
         {
             break;
         }
-        // Neighbouring diagonals share a placement window.
-        if placements.iter().any(|p| p.shift.abs_diff(shift) <= radius) {
+        let run = run.0 as usize..run.1 as usize;
+        let duplicate = if symmetric.is_none() {
+            placements
+                .iter()
+                .any(|p| p.shift.abs_diff(shift) <= SearchPolicy::CORRIDOR_SLACK)
+        } else {
+            // Adjacent runs can flank an indel. Overlapping runs can instead
+            // explain the same query bases with different conversion copies.
+            placements.iter().any(|p| {
+                if p.shift == shift {
+                    return true;
+                }
+                let overlap = p
+                    .run
+                    .end
+                    .min(run.end)
+                    .saturating_sub(p.run.start.max(run.start));
+                p.shift.abs_diff(shift) <= 4 && overlap * 2 < p.run.len().min(run.len())
+            })
+        };
+        if duplicate {
             continue;
         }
         if placements.len() == limit {
             return Ok((placements, true));
         }
-        placements.push(Placement {
-            bits,
-            shift,
-            run: run.0 as usize..run.1 as usize,
-        });
+        placements.push(Placement { bits, shift, run });
     }
     Ok((placements, false))
 }

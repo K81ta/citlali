@@ -949,8 +949,6 @@ impl MethIndex {
         scratch: &mut MethScratch,
         mut consume: impl FnMut(MethWordMatches<'_>) -> Result<()>,
     ) -> Result<()> {
-        scratch.covered.clear();
-        scratch.covered.resize(query.len(), false);
         scratch.symbols.clear();
         scratch
             .symbols
@@ -997,23 +995,30 @@ impl MethIndex {
             scratch.matches.push(self.isolate(key, bucket));
         }
 
-        // Mark every fully examined span, even after finding enough anchors.
-        let mut disjoint_under_cap = 0usize;
-        let mut next_free = 0usize;
-        for (&key, &m) in scratch.keys.iter().zip(&scratch.matches) {
-            let available = m.hi - m.lo;
-            if available > 0 && available <= limit {
-                let end = (key.start + usize::from(key.matched_bp)).min(query.len());
-                scratch.covered[key.start..end].fill(true);
-                if key.start >= next_free {
-                    disjoint_under_cap += 1;
-                    // Reserve a base for a possibly split terminal symbol.
-                    next_free =
-                        key.start + (usize::from(key.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP);
+        let has_over_cap = scratch.matches.iter().any(|m| m.hi - m.lo > limit);
+        let skip_common = if has_over_cap {
+            scratch.covered.clear();
+            scratch.covered.resize(query.len(), false);
+            // Mark every fully examined span, even after finding enough anchors.
+            let mut disjoint_under_cap = 0usize;
+            let mut next_free = 0usize;
+            for (&key, &m) in scratch.keys.iter().zip(&scratch.matches) {
+                let available = m.hi - m.lo;
+                if available > 0 && available <= limit {
+                    let end = (key.start + usize::from(key.matched_bp)).min(query.len());
+                    scratch.covered[key.start..end].fill(true);
+                    if key.start >= next_free {
+                        disjoint_under_cap += 1;
+                        // Reserve a base for a possibly split terminal symbol.
+                        next_free =
+                            key.start + (usize::from(key.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP);
+                    }
                 }
             }
-        }
-        let skip_common = disjoint_under_cap >= COMPLETE_ANCHORS;
+            disjoint_under_cap >= COMPLETE_ANCHORS
+        } else {
+            false
+        };
 
         let globals = &mut scratch.globals;
         let max_buf = limit.max(sample);

@@ -78,3 +78,48 @@ fn packed_rescue_matches_exhaustive_diagonals() {
         }
     }
 }
+
+#[test]
+fn symmetric_rescue_applies_final_floors_in_either_copy_order() {
+    let bases = b"ACGAAGAGCGAAGCAGAG";
+    let ordinary = PackedQuery::new(SearchSpace::C2t, bases);
+    let symmetric = PackedQuery::new_symmetric(SearchSpace::C2t, bases);
+    let weak = &b"ACGAAGAGTGAAGC"[..];
+    let first = &b"ATGAAGAGTGAAGCAGAG"[..];
+    let second = &b"ATGAAGAGCGAAGTAGAG"[..];
+    for (copies, expected) in [
+        ([weak, first, second], [(54, 33), (112, 33)]),
+        ([first, second, weak], [(0, 33), (58, 33)]),
+    ] {
+        let reference = copies.join(&[b'N'; 40][..]);
+        let mut packed: Vec<_> = reference
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| base_code(pair[0]).unwrap() << 4 | base_code(pair[1]).unwrap())
+            .collect();
+        packed.extend([0; 8]);
+        let corridor = Corridor {
+            packed: &packed,
+            origin: 0,
+            len: reference.len(),
+        };
+        let (placements, dropped) = locate_with_mode(
+            &mut Scratch::default(),
+            0,
+            &ordinary,
+            Some(&symmetric),
+            &corridor,
+            2,
+        )
+        .unwrap();
+        assert!(!dropped);
+        assert_eq!(
+            placements
+                .iter()
+                .map(|p| (p.shift, p.bits))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}

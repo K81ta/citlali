@@ -733,3 +733,23 @@ fn symmetric_rescue_keeps_the_cpg_copy_but_withholds_ambiguous_calls() {
     assert!(rescued_r2(read, &[&decoy, &decoy, read], 2).is_empty());
     assert!(rescued_r2(read, &[read, &decoy, &decoy], 0).is_empty());
 }
+
+#[test]
+fn shifted_tandem_conversion_rivals_withhold_r2_calls_in_either_order() {
+    let left = with_cpgs(98312345, 100, &[]);
+    let right = b"ACGAATGAACGAATGA";
+    let mut reference = bases(201937, 340);
+    reference[..100].copy_from_slice(&left);
+    reference[160..176].copy_from_slice(right);
+    assert_eq!(
+        paired_coverage(&reference, &left, right),
+        [(161, 1, 0), (169, 1, 0)]
+    );
+    for tandem in [b"ACGAATGAACGAATGAATGA", b"ATGAACGAATGAACGAATGA"] {
+        reference[160..180].copy_from_slice(tandem);
+        assert!(
+            paired_coverage(&reference, &left, right).is_empty(),
+            "{tandem:?}"
+        );
+    }
+}
