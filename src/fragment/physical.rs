@@ -337,7 +337,10 @@ fn infer_pair<const METH: bool, const SIMD: bool>(
         [None, Some(0)] => return FragmentExtent::AdapterOnly(ReadRole::R2),
         [Some(length), _] | [None, Some(length)] => length,
     };
-    if scalar::<METH>(reads, length, i64::MIN).score < 0 {
+    // A lone adapter-like suffix needs positive paired support before it
+    // can lock the length. Agreeing tails can resolve a neutral score.
+    let score = scalar::<METH>(reads, length, i64::MIN).score;
+    if score < 0 || (score == 0 && ends.contains(&None)) {
         return FragmentExtent::Open;
     }
     FragmentExtent::Adapter(length)
@@ -602,6 +605,32 @@ mod tests {
         for adapters in [[source; 2], [source, MateAdapter::None]] {
             let interpretation = FragmentInterpreter::new(adapters).interpret(raw);
             assert_eq!(interpretation.extent, FragmentExtent::Adapter(8));
+        }
+    }
+
+    #[test]
+    fn unilateral_adapter_requires_positive_paired_evidence() {
+        let plain = [b'A'; 150];
+        let mut tail = plain;
+        tail[142..].copy_from_slice(b"ATGTGTAT");
+        let interpreter = FragmentInterpreter::new([MateAdapter::Known; 2]);
+        for (r1, r2, quality, expected) in [
+            (
+                plain.as_slice(),
+                tail.as_slice(),
+                b'!',
+                FragmentExtent::Open,
+            ),
+            (&tail, &plain, b'!', FragmentExtent::Open),
+            (&tail, &tail, b'!', FragmentExtent::Adapter(142)),
+            // At Q10 one match and one mismatch cancel out.
+            (b"AA", b"TAATGTGTAT", b'+', FragmentExtent::Open),
+            (b"AA", b"TTATGTGTAT", b'+', FragmentExtent::Adapter(2)),
+        ] {
+            let batch = input(r1, r2, quality);
+            let raw = batch.fragment(0).unwrap();
+            assert_eq!(interpreter.interpret(raw).extent, expected);
+            assert_eq!(interpreter.interpret_meth(raw).extent, expected);
         }
     }
 
