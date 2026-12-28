@@ -1,7 +1,7 @@
 //! Intra-sequence local affine alignment. The SIMD screen keeps only the
 //! preceding two anti-diagonals. Recompute a finalist row-wise, recording
 //! four predecessor bits per cell (2,475 bytes at 150 bases).
-use super::{verify::Prepared, MethConversion, MAX_BASES};
+use super::{verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
 use std::ops::Range;
 
@@ -15,15 +15,24 @@ const EXTEND: i16 = 2;
 // are from nonnegative values with at most a byte of penalty.
 const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
 
-/// One-based ternary digits. Zero denotes padding. Ambiguous query and
+/// One-based alphabet digits. Zero denotes padding. Ambiguous query and
 /// reference bases must mismatch even when both are ambiguous.
 #[inline]
-pub(super) fn convert(b: u8, conversion: MethConversion) -> u8 {
-    match (conversion, b) {
-        (_, b'A') | (MethConversion::G2A, b'G') => 1,
-        (MethConversion::C2T, b'G') | (MethConversion::G2A, b'C') => 2,
-        (_, b'T') | (MethConversion::C2T, b'C') => 3,
-        _ => 4,
+pub(super) fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
+    if chemistry == ChemistryComparison::Dna {
+        return match b {
+            b'A' => 1,
+            b'C' => 2,
+            b'G' => 3,
+            b'T' => 4,
+            _ => 5,
+        };
+    }
+    match (chemistry, b) {
+        (_, b'A') | (ChemistryComparison::G2A, b'G') => 1,
+        (ChemistryComparison::C2T, b'G') | (ChemistryComparison::G2A, b'C') => 2,
+        (_, b'T') | (ChemistryComparison::C2T, b'C') => 3,
+        _ => 5,
     }
 }
 
@@ -42,8 +51,8 @@ impl Profile {
             len,
         };
         for (dest, &b) in result.q[W..].iter_mut().zip(query.bases()) {
-            let code = convert(b, query.arm.conversion);
-            *dest = if code == 4 { 5 } else { code };
+            let code = convert(b, query.arm.chemistry);
+            *dest = if code == 5 { 6 } else { code };
         }
         result.costs[W..W + len].copy_from_slice(query.penalties());
         result
@@ -352,13 +361,13 @@ mod tests {
     fn check(raw: &[u8], reference: &[u8], shift: isize, costs: &[u8]) -> Option<Trace> {
         let arm = Arm {
             orientation: GenomicOrientation::Forward,
-            conversion: MethConversion::C2T,
+            chemistry: ChemistryComparison::C2T,
         };
         let query = Prepared::new(arm, raw, costs, &std::array::from_fn(|i| i as u8));
         let profile = Profile::new(&query);
         let reference: Vec<_> = reference
             .iter()
-            .map(|&b| convert(b, arm.conversion))
+            .map(|&b| convert(b, arm.chemistry))
             .collect();
         let band = Band::new(&profile, &reference, shift);
         let expected = band.scalar::<false>(&mut []).score;

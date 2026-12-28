@@ -1,5 +1,5 @@
 use super::{Arm, GenomicOrientation, MAX_BASES};
-use crate::search::meth::{for_each_syncmer_key, huff_sym_from_ascii, SyncmerKey};
+use crate::search::meth::{for_each_key, symbol, SyncmerKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -78,9 +78,9 @@ impl Keys {
         self.long.clear();
         let mut symbols = [0; MAX_BASES];
         for (dst, &base) in symbols.iter_mut().zip(bases) {
-            *dst = huff_sym_from_ascii(arm.space(), base);
+            *dst = symbol(arm.space(), base);
         }
-        for_each_syncmer_key(&symbols[..bases.len()], bases.len(), |key| {
+        for_each_key(arm.space(), &symbols[..bases.len()], bases.len(), |key| {
             let item = Key::new(key, quality);
             if self.len < INLINE {
                 self.inline[self.len] = item;

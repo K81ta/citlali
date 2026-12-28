@@ -8,7 +8,6 @@ pub(super) use sampling::Sampling;
 
 use self::candidate::CandidateWindow;
 use super::error::MapperError;
-use super::tier1::{ClipShifts, Verified};
 use crate::fragment::{FragmentEvidenceView, ObservedBlock};
 use crate::input::ReadRole;
 use crate::mapper::align::ComparisonPolicy;
@@ -146,7 +145,42 @@ impl SeedAnchor {
     }
 }
 
+/// Signed diagonal offsets in physical molecule order, one bit per displacement.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClipShifts(pub(super) u8);
+
+impl ClipShifts {
+    #[cfg(test)]
+    pub(super) fn all() -> Self {
+        Self(u8::MAX)
+    }
+    pub(super) const OFFSETS: [i64; 8] = [-4, -3, -2, -1, 1, 2, 3, 4];
+
+    pub(super) fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub(super) fn offsets(mut self) -> impl Iterator<Item = isize> {
+        std::iter::from_fn(move || {
+            if self.0 == 0 {
+                return None;
+            }
+            let bit = self.0.trailing_zeros();
+            self.0 &= self.0 - 1;
+            Some(Self::OFFSETS[bit as usize] as isize)
+        })
+    }
+}
+
+/// Already checked against the same contig, in the original interpretation.
+/// Clip shifts propose continuations without contributing seed evidence.
+pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 2]);
+
 impl Verified {
+    pub(super) fn len(&self) -> usize {
+        self.0.iter().flatten().count()
+    }
+
     pub(super) fn append_to(
         self,
         anchors: &mut Vec<SeedAnchor>,
@@ -230,11 +264,7 @@ fn scratch_for_template(per_route: usize, mode: AnalysisMode, max_mate_gap: u64)
     let projection = 3 * std::mem::size_of::<PhysicalSearchObservation>()
         + 2 * std::mem::size_of::<SearchRoute>()
         + std::mem::size_of::<PhysicalBlock>();
-    let discover = if mode != AnalysisMode::Dna {
-        meth::workspace_bytes(symbols, max_mate_gap)
-    } else {
-        candidate::workspace_bytes(symbols, max_mate_gap)
-    };
+    let discover = meth::workspace_bytes(symbols, max_mate_gap);
     discover
         .saturating_add(symbols.saturating_mul(projection))
         .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<CandidateWindow>())
@@ -426,11 +456,8 @@ pub(super) fn discover_one(
             }
         }
     }
-    let (anchors, search_limited) = if mode != AnalysisMode::Dna {
-        meth::discover(reference, indexes, &routes, policy.max_mate_gap)?
-    } else {
-        candidate::discover(reference, indexes, &routes, policy.max_mate_gap)?
-    };
+    let (anchors, search_limited) =
+        meth::discover(reference, indexes, &routes, policy.max_mate_gap)?;
     #[cfg(feature = "diagnostics")]
     let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
     result.search_limited = search_limited;

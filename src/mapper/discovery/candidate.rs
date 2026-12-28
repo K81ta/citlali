@@ -7,12 +7,15 @@ mod tests;
 
 use self::packed::PackedQuery;
 use super::{Sampling, SearchRoute};
+#[cfg(test)]
 use crate::input::ReadRole;
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::error::MapperError;
 use crate::mapper::policy::{scaled, SearchPolicy};
 use crate::reference::CanonicalReference;
-use crate::search::{SearchIndex, SearchSpace};
+#[cfg(test)]
+use crate::search::SearchIndex;
+use crate::search::SearchSpace;
 use std::cmp::Reverse;
 
 pub(crate) const fn search_space(comparison: ComparisonPolicy) -> SearchSpace {
@@ -70,6 +73,7 @@ impl Mismatches {
         mask & ((1 << n.min(31)) - 1)
     }
 
+    #[cfg(test)]
     fn append(
         self,
         other: Self,
@@ -223,6 +227,7 @@ pub(super) fn anchors_per_base() -> usize {
     scaled(ANCHORS_PER_BASE, 4)
 }
 
+#[cfg(test)]
 pub(super) fn seed_capacity(symbols: usize) -> usize {
     // After compaction, leave enough space for a full posting list and
     // amortize the sort over a number of hits proportional to query length.
@@ -233,6 +238,7 @@ pub(super) fn seed_capacity(symbols: usize) -> usize {
 
 /// Working storage is reused across fragments in a discovery group. Only
 /// the selected anchors and their raw observation IDs survive discovery.
+#[cfg(test)]
 pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     // While seeds are sorted, a copy of them and the keys take the place of
     // the chains and all that follows.
@@ -253,17 +259,20 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         .saturating_add(symbols.saturating_mul(11))
 }
 
+#[cfg(test)]
 enum Probe {
     Independent,
     Paired,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct DiscoverState {
     unexamined: bool,
     scratch: crate::search::batch::SearchScratch,
 }
 
+#[cfg(test)]
 fn collect(
     reference: &CanonicalReference,
     index: &SearchIndex,
@@ -359,6 +368,7 @@ pub(super) fn ordered(
     keys.into_iter().map(|key| seeds[key as u32 as usize])
 }
 
+#[cfg(test)]
 fn merge(
     reference: &CanonicalReference,
     queries: &[SearchRoute],
@@ -673,7 +683,7 @@ impl<'a> Ranking<'a> {
     }
 }
 
-fn select(
+pub(super) fn select(
     seeds: &[CandidateWindow],
     queries: &[SearchRoute],
     ranking: &mut Ranking<'_>,
@@ -783,6 +793,7 @@ pub(super) fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
     lengths
 }
 
+#[cfg(test)]
 pub(super) fn discover(
     reference: &CanonicalReference,
     indexes: &[SearchIndex],

@@ -47,11 +47,12 @@ impl Schedule {
     pub(crate) fn allow_cpg_refund(&mut self, keys: &[Key], query: &super::verify::Prepared) {
         for (item, key) in self.0.iter_mut().zip(keys) {
             let bases = &query.bases()[key.start()..key.dependency_end()];
-            let free = match query.arm.conversion {
-                super::MethConversion::C2T => {
+            let free = match query.arm.chemistry {
+                super::ChemistryComparison::Dna => false,
+                super::ChemistryComparison::C2T => {
                     bases[0] == b'A' || bases.windows(2).any(|b| matches!(b, b"CA" | b"TA"))
                 }
-                super::MethConversion::G2A => {
+                super::ChemistryComparison::G2A => {
                     bases.last() == Some(&b'T')
                         || bases.windows(2).any(|b| matches!(b, b"TG" | b"TA"))
                 }

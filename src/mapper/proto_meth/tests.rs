@@ -10,7 +10,7 @@ use crate::search::SearchIndex;
 
 const ARM: Arm = Arm {
     orientation: GenomicOrientation::Forward,
-    conversion: MethConversion::C2T,
+    chemistry: ChemistryComparison::C2T,
 };
 const MODEL: Model = Model {
     perfect_score: 100,
@@ -243,7 +243,7 @@ fn inline_dedup_preserves_neighboring_diagonals_and_arm_identity() {
     assert!(table.insert(
         0,
         Arm {
-            conversion: MethConversion::G2A,
+            chemistry: ChemistryComparison::G2A,
             ..ARM
         },
         18
@@ -266,18 +266,19 @@ fn inline_dedup_preserves_neighboring_diagonals_and_arm_identity() {
     assert_eq!(table.iter().count(), 0);
 }
 
-/// Independent ASCII oracle. No packed masks or index conversion helpers.
+/// Independent ASCII oracle. No packed masks or index chemistry helpers.
 fn oracle(
     reference: &[u8],
     oriented: &[u8],
     penalties: &[u8],
-    conversion: MethConversion,
+    chemistry: ChemistryComparison,
 ) -> Evidence {
     let mut evidence = Evidence::default();
     for (i, (&r, &q)) in reference.iter().zip(oriented).enumerate() {
-        let (source, product) = match conversion {
-            MethConversion::C2T => (b'C', b'T'),
-            MethConversion::G2A => (b'G', b'A'),
+        let (source, product) = match chemistry {
+            ChemistryComparison::Dna => (0, 0),
+            ChemistryComparison::C2T => (b'C', b'T'),
+            ChemistryComparison::G2A => (b'G', b'A'),
         };
         if q == source && r == product {
             evidence.veto[i / 64] |= 1 << (i % 64);
@@ -296,11 +297,15 @@ fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() 
     let boundary = 1153;
     let (reference, _) = fixture(&seq, boundary, ARM);
     let costs = std::array::from_fn(|i| (i % 13 + 1) as u8);
-    for conversion in [MethConversion::C2T, MethConversion::G2A] {
+    for chemistry in [
+        ChemistryComparison::Dna,
+        ChemistryComparison::C2T,
+        ChemistryComparison::G2A,
+    ] {
         for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
             let arm = Arm {
                 orientation,
-                conversion,
+                chemistry,
             };
             for start in [
                 0, 1, 256, 257, 382, 383, 784, 785, 800, 801, 1144, 1145, 1153, 1536, 1537,
@@ -345,7 +350,7 @@ fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() 
                             quality.reverse();
                         }
                         let p = Prepared::new(arm, &raw, &quality, &costs);
-                        let expected = oracle(window, &oriented, &penalties, conversion);
+                        let expected = oracle(window, &oriented, &penalties, chemistry);
                         for limit in [0, expected.cost.saturating_sub(1), expected.cost, u32::MAX] {
                             for veto in [true, false] {
                                 let want = if start < boundary && end > boundary {
@@ -484,7 +489,7 @@ fn sequential(
                 &sequence[start..start + query.bases().len()],
                 query.bases(),
                 query.penalties(),
-                query.arm.conversion,
+                query.arm.chemistry,
             );
             let score = MODEL.perfect_score - e.cost as i32;
             if candidates.iter().all(|&(_, s)| s < score) {
@@ -568,8 +573,8 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
 fn unseen_bound_covers_every_unprobed_contiguous_window() {
     // Near-identical copies exercise runner-up scoring and progressive pruning.
     // A lone four-letter difference does not invalidate a three-letter proof.
-    for conversion in [MethConversion::C2T, MethConversion::G2A] {
-        let arm = Arm { conversion, ..ARM };
+    for chemistry in [ChemistryComparison::C2T, ChemistryComparison::G2A] {
+        let arm = Arm { chemistry, ..ARM };
         let seed = dna(100);
         let mut seq = seed.clone();
         for changes in [2, 4, 8, 16] {
@@ -587,9 +592,10 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
         let boundary = seq.len();
         seq.extend(dna(64));
         let (reference, search) = fixture(&seq, boundary, arm);
-        let (source, product) = match conversion {
-            MethConversion::C2T => (b'C', b'T'),
-            MethConversion::G2A => (b'G', b'A'),
+        let (source, product) = match chemistry {
+            ChemistryComparison::Dna => (0, 0),
+            ChemistryComparison::C2T => (b'C', b'T'),
+            ChemistryComparison::G2A => (b'G', b'A'),
         };
         let mut veto = seed.clone();
         veto[seed.iter().position(|&b| b == product).unwrap()] = source;
@@ -609,7 +615,7 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
                 let query = &reads[i];
                 let mut scores = Vec::new();
                 for (start, window) in seq[..boundary].windows(100).enumerate() {
-                    let evidence = oracle(window, query.bases(), query.penalties(), conversion);
+                    let evidence = oracle(window, query.bases(), query.penalties(), chemistry);
                     let score = MODEL.perfect_score - evidence.cost as i32;
                     scores.push(score);
                     if !table.iter().any(|c| c.projected_start == start as i64) {

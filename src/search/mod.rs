@@ -1,5 +1,10 @@
+// The original q-gram solver and its in-memory fixtures are retained for
+// differential tests. All serialized components use the syncmer layout.
+#[cfg(test)]
 pub(crate) mod batch;
+#[cfg(test)]
 mod builder;
+mod cursor;
 mod format;
 pub(crate) mod meth;
 mod runtime;
@@ -56,6 +61,7 @@ impl SearchSpace {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn radix(self) -> u32 {
         match self {
             Self::Dna => 4,
@@ -91,6 +97,7 @@ pub(crate) fn index_file_error(
     io::Error::new(error.kind(), format!("{error}. Run `citlali prepare --indexes {indexes}` on the original FASTA in a new output directory."))
 }
 
-pub(crate) use builder::build_component;
+pub(crate) use cursor::ContigCursor;
 pub(crate) use format::{build_memory_bound, index_path};
+pub(crate) use meth::build_component;
 pub use runtime::SearchIndex;

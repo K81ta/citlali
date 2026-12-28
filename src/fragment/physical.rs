@@ -58,6 +58,59 @@ struct OverlapComparison {
     score: i64,
 }
 
+/// A DNA mismatch at Q25 or better loses at least 54 points against a
+/// perfect overlap. Count such differences in up to 64 aligned columns
+/// with three bit planes. Even awarding full credit to all other columns,
+/// including ambiguous and uninspected bases, no discarded length can win.
+/// If any winner is possible, run the ordinary comparison on *all* offsets
+/// so even a runner below the winning threshold can prevent a merge.
+fn dna_overlap_possible(reads: [&[OverlapBase]; 2]) -> bool {
+    const QUALITY: u8 = 25;
+    const LOSS: i64 = MATCH_SCORE + 2 * QUALITY as i64 - 8;
+    const WORDS: usize = 4;
+    let [left, right] = reads;
+    if left.len().min(right.len()) < MIN_OVERLAP_BASES {
+        return false;
+    }
+    if left.len().max(right.len()) > WORDS * 64 {
+        return true;
+    }
+    let mut packed = [[[0u64; 3]; WORDS + 1]; 2];
+    for (mate, bases) in reads.iter().enumerate() {
+        for (i, b) in bases.iter().enumerate() {
+            let pos = if mate == 0 { i } else { bases.len() - 1 - i };
+            let word = &mut packed[mate][pos / 64];
+            let shift = pos % 64;
+            // Bits one and two of canonical ASCII distinguish all four bases.
+            word[0] |= u64::from((b.base >> 1) & 1) << shift;
+            word[1] |= u64::from((b.base >> 2) & 1) << shift;
+            word[2] |= u64::from(b.phred >= QUALITY) << shift;
+        }
+    }
+    let last = left.len() + right.len() - MIN_OVERLAP_BASES;
+    for length in MIN_OVERLAP_BASES..=last {
+        let start = length.saturating_sub(right.len());
+        let overlap = length.min(left.len()) - start;
+        // One mate always begins at its first bit in this orientation.
+        let moving = usize::from(length < right.len());
+        let fixed = packed[1 - moving][0];
+        let offset = length.abs_diff(right.len());
+        let i = offset / 64;
+        let window = |p: usize| {
+            let a = packed[moving][i][p];
+            let b = packed[moving][i + 1][p];
+            ((u128::from(b) << 64 | u128::from(a)) >> (offset % 64)) as u64
+        };
+        let different = (fixed[0] ^ window(0)) | (fixed[1] ^ window(1));
+        let mask = u64::MAX >> 64usize.saturating_sub(overlap);
+        let errors = (mask & different & fixed[2] & window(2)).count_ones();
+        if overlap as i64 * MATCH_SCORE - i64::from(errors) * LOSS >= MIN_OVERLAP_SCORE {
+            return true;
+        }
+    }
+    false
+}
+
 fn compare<const METH: bool>(
     reads: [&[OverlapBase]; 2],
     length: usize,
@@ -136,7 +189,11 @@ fn infer_for<const METH: bool>(
     let reads = [first_bases.as_slice(), second_bases.as_slice()];
     let mut best = None::<(usize, OverlapComparison)>;
     let mut runner_score = i64::MIN;
-    let longest = (r1.length + r2.length).saturating_sub(MIN_OVERLAP_BASES);
+    let longest = if METH || dna_overlap_possible(reads) {
+        (r1.length + r2.length).saturating_sub(MIN_OVERLAP_BASES)
+    } else {
+        0
+    };
     for length in MIN_OVERLAP_BASES..=longest {
         // Even an offset too weak to win can prevent a decisive margin.
         // Retain every possible runner until this cannot happen.
@@ -587,6 +644,51 @@ mod tests {
                 assert!(!evidence.mapping_eligible(role, kept));
             }
         }
+    }
+
+    #[test]
+    fn dna_overlap_precheck_preserves_every_possible_winner() {
+        let mut state = 717_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        let mut rejected = 0;
+        for i in 0..500 {
+            let (a, b) = (12 + next() % 240, 12 + next() % 240);
+            let mut bases = |n| {
+                (0..n)
+                    .map(|_| OverlapBase {
+                        base: b"ACGT"[next() % 4],
+                        phred: if i % 3 == 0 {
+                            [0, 10, 24, 25, 40][next() % 5]
+                        } else {
+                            40
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let left = bases(a);
+            let mut right = bases(b);
+            if i % 2 == 0 {
+                let len = 12 + next() % (a + b - 23);
+                for j in len.saturating_sub(b)..len.min(a) {
+                    right[len - j - 1].base = left[j].base;
+                }
+            }
+            let reads = [&left[..], &right[..]];
+            if !dna_overlap_possible(reads) {
+                rejected += 1;
+                for len in 12..=a + b - 12 {
+                    let comparison = compare::<false>(reads, len, i64::MIN);
+                    assert!(
+                        comparison.informative < MIN_OVERLAP_BASES
+                            || comparison.score < MIN_OVERLAP_SCORE
+                    );
+                }
+            }
+        }
+        assert!(rejected > 100);
     }
 
     #[test]

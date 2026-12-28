@@ -118,9 +118,18 @@ fn contig_name_changes_identity() {
 fn base_case_does_not_change_the_prepared_reference_or_indexes() {
     let root = tempfile::tempdir().unwrap();
     // Include every IUPAC code, and a definite stretch long enough to populate all three indexes.
-    let mixed = "aCmGrSvTwYhKdBnaCgTtGgCaAcTaCg";
+    let mixed = "aCmGrSvTwYhKdBnaCgTtGgCaAcTaCgGTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCA";
     let prepare = |name, sequence| build(&root, name, &format!(">chr1\n{sequence}\n"));
     let upper = prepare("upper", mixed.to_ascii_uppercase());
+    for (space, magic) in [
+        ("dna", b"CTLDNA01"),
+        ("c2t", b"CTLMETH1"),
+        ("g2a", b"CTLMETH1"),
+    ] {
+        let component = fs::read(upper.join(format!("search/{space}/index.bin"))).unwrap();
+        assert_eq!(&component[..8], magic);
+        assert_ne!(&component[24..32], &[0; 8]);
+    }
     for (label, sequence) in [
         ("lower", mixed.to_ascii_lowercase()),
         ("mixed", mixed.to_owned()),

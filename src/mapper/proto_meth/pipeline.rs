@@ -1,4 +1,4 @@
-//! Search by conversion, then resolve in input order. Ring scores are
+//! Search by chemistry, then resolve in input order. Ring scores are
 //! relative to a perfect query so different lengths share a pass.
 use super::candidates::{Candidate, State};
 use super::certificate::Model;
@@ -8,14 +8,15 @@ use super::residual::{self, Diagonal};
 use super::ring::{Config, Decision, Ring};
 use super::stats::Events;
 use super::verify::{Outcome, Prepared};
-use super::{Arm, GenomicOrientation, MethConversion, Penalties, MAX_BASES};
+use super::{Arm, GenomicOrientation, Penalties, MAX_BASES};
 use crate::fragment::{FragmentEvidenceView, FragmentInterpretation};
 use crate::fragment_record::{
     AlignedInterval, AlignedOp, AlignedSource, AnalysisMode, CapturedFragmentRecord,
     ChemistryComparison,
 };
 use crate::input::{FragmentView, ReadRole};
-use crate::mapper::align::ComparisonPolicy;
+#[cfg(feature = "diagnostics")]
+use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
 use std::ops::Range;
@@ -293,17 +294,15 @@ impl Pipeline {
     pub(crate) fn search(&mut self, jobs: &mut [Job<'_>], ctx: MapperRunContext<'_>) {
         let mut reads = Vec::with_capacity(jobs.len() * 2);
         let mut ids = Vec::with_capacity(jobs.len() * 2);
-        for conversion in [MethConversion::C2T, MethConversion::G2A] {
+        for &comparison in ctx.mode.comparisons() {
+            let chemistry = crate::mapper::finalizer::chemistry_comparison(comparison);
             for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
-                if !ctx
-                    .mode
-                    .allows(ComparisonPolicy::Meth(conversion), orientation)
-                {
+                if !ctx.mode.allows(comparison, orientation) {
                     continue;
                 }
                 let arm = Arm {
                     orientation,
-                    conversion,
+                    chemistry,
                 };
                 let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
                 reads.clear();
@@ -316,6 +315,9 @@ impl Pipeline {
                 }
                 let mut config = CONFIG;
                 config.neutral = ctx.mode == AnalysisMode::Meth;
+                if ctx.mode == AnalysisMode::Dna {
+                    config.repeat_cap = config.candidate_cap;
+                }
                 self.ring.run(
                     index,
                     ctx.reference,
@@ -421,11 +423,7 @@ fn hit_score(ctx: MapperRunContext<'_>, query: &Prepared, hit: &Hit) -> i32 {
 fn source_arm(s: &AlignedSource) -> Arm {
     Arm {
         orientation: s.orientation,
-        conversion: match s.chemistry {
-            ChemistryComparison::C2T => MethConversion::C2T,
-            ChemistryComparison::G2A => MethConversion::G2A,
-            ChemistryComparison::Dna => unreachable!(),
-        },
+        chemistry: s.chemistry,
     }
 }
 
@@ -533,9 +531,10 @@ impl Pipeline {
             let other = prepared.as_ref().map(|_| {
                 q.prepare(Arm {
                     orientation: search.arm.orientation,
-                    conversion: match search.arm.conversion {
-                        MethConversion::C2T => MethConversion::G2A,
-                        MethConversion::G2A => MethConversion::C2T,
+                    chemistry: match search.arm.chemistry {
+                        ChemistryComparison::Dna => unreachable!(),
+                        ChemistryComparison::C2T => ChemistryComparison::G2A,
+                        ChemistryComparison::G2A => ChemistryComparison::C2T,
                     },
                 })
             });
@@ -940,6 +939,68 @@ impl Pipeline {
         rescued
     }
 
+    /// Resolve repeated exact ends jointly before truncating either list.
+    /// The ring bounds both lists. Avoid storing a Cartesian table.
+    fn repeated_pair(
+        q1: &Query,
+        q2: &Query,
+        reference: &CanonicalReference,
+        gap: u64,
+    ) -> Option<Choices> {
+        let exact = |q: &Query| {
+            q.arms
+                .iter()
+                .flat_map(|s| &s.candidates)
+                .filter(|c| c.state == State::Scored && c.score == 0)
+                .filter_map(|c| {
+                    q.source(
+                        reference,
+                        c.arm,
+                        c.projected_start as u64,
+                        0..q.raw.len(),
+                        &[],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if ![q1, q2]
+            .iter()
+            .any(|q| q.arms.iter().any(|s| s.candidates.len() > 16))
+            || [q1, q2].iter().any(|q| {
+                q.arms
+                    .iter()
+                    .any(|s| s.decision.capped || s.decision.overflow)
+            })
+        {
+            return None;
+        }
+        let (left, right) = (exact(q1), exact(q2));
+        let mut result = Choices::default();
+        let score = q1.perfect() + q2.perfect();
+        for l in &left {
+            for r in &right {
+                if !agreement(l, r, gap) {
+                    continue;
+                }
+                let (a, b) = if l.orientation == GenomicOrientation::Forward {
+                    (l, r)
+                } else {
+                    (r, l)
+                };
+                let mut joined = a.clone();
+                joined.intervals.extend_from_slice(&b.intervals);
+                result.offer(score, vec![joined]);
+                if result.hits.len() == 16 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::anchor_budget_reached();
+                    result.unseen = Some(score);
+                    return Some(result);
+                }
+            }
+        }
+        (!result.hits.is_empty()).then_some(result)
+    }
+
     fn solve(
         &mut self,
         job: &Job<'_>,
@@ -951,14 +1012,36 @@ impl Pipeline {
         let Some(q1) = parts.next() else {
             return Choices::default();
         };
+        if ctx.mode == AnalysisMode::Dna
+            && let Some(q2) = job.parts.get(1)
+            && let Some(pair) = Self::repeated_pair(q1, q2, ctx.reference, gap)
+        {
+            return pair;
+        }
         let mut a = self.place(q1, ctx, events);
         let Some(q2) = parts.next() else {
             return a;
         };
         let mut b = self.place(q2, ctx, events);
-        if a.clear_lead()
-            && b.clear_lead()
-            && let Some(length) = overlap_length(&a.hits[0], &b.hits[0])
+        if let Some((left, right)) = a.hits.first().zip(b.hits.first())
+            && let Some(length) = if ctx.mode == AnalysisMode::Dna {
+                // One clear mate suffices to nominate a length. Re-apply
+                // all masks before comparing the merged copies.
+                a.hits
+                    .iter()
+                    .take_while(|h| h.score == left.score)
+                    .flat_map(|l| {
+                        b.hits
+                            .iter()
+                            .take_while(|h| h.score == right.score)
+                            .filter_map(move |r| overlap_length(l, r))
+                    })
+                    .next()
+            } else if a.clear_lead() && b.clear_lead() {
+                overlap_length(left, right)
+            } else {
+                None
+            }
         {
             // A short overlap may have lacked enough raw positions to
             // establish a lead. Reapply fragment-relative masks at its
@@ -1086,6 +1169,8 @@ impl Pipeline {
         ];
         result.unseen = bounds[0].max(bounds[1]);
         if let Some((std::cmp::Reverse(limit), ..)) = pairs.get(32) {
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::anchor_budget_reached();
             result.unseen = result.unseen.max(Some(*limit));
         }
         for (std::cmp::Reverse(score), i, j, join) in pairs.into_iter().take(32) {
@@ -1122,13 +1207,45 @@ impl Pipeline {
         if job.unsupported {
             return None;
         }
+        let dna = ctx.mode == AnalysisMode::Dna;
+        // Partial IUPAC observations require the full likelihood model.
+        // A bounded shortlist cannot decide which pair of repeated mates
+        // joins if both ends lost copies before joint ranking.
+        if dna
+            && (job
+                .parts
+                .iter()
+                .any(|q| q.bases.iter().any(|b| !b"ACGTN".contains(b)))
+                || (job.parts.len() == 2
+                    && job.parts.iter().all(|q| {
+                        q.arms
+                            .iter()
+                            .any(|a| a.decision.capped || a.decision.overflow)
+                    })))
+        {
+            return None;
+        }
         let dp = self.corridor.dp_calls();
         let mut result = self.solve(&job, ctx, gap, events);
         let mut interpretation = job.interpretation;
         #[cfg(feature = "diagnostics")]
         let mut chosen = &job;
         let mut retry;
-        let needs_reopen = !result.certified
+        let aligned_overlap = dna
+            && result.clear_lead()
+            && result.hits.first().is_some_and(|best| {
+                best.sources.len() == 1
+                    && best.sources[0]
+                        .intervals
+                        .iter()
+                        .filter(|i| i.op != AlignedOp::Deletion)
+                        .map(|i| i.length as usize)
+                        .sum::<usize>()
+                        + residual::MIN_LOCAL_ARM
+                        > job.parts[0].raw.len()
+            });
+        let needs_reopen = !aligned_overlap
+            && !result.certified
             && (!result.clear_lead()
                 || result.hits.first().is_none_or(|best| {
                     best.sources.len() != 1
@@ -1185,6 +1302,34 @@ impl Pipeline {
         if result.hits.is_empty() && !job.parts.is_empty() {
             return None;
         }
+        if let Some(best) = result.hits.first() {
+            let paired = job.raw.reads().len() == 2;
+            let ambiguous = job
+                .raw
+                .reads()
+                .any(|r| r.sequence().iter().any(|b| b.eq_ignore_ascii_case(&b'N')));
+            let gapped = best
+                .sources
+                .iter()
+                .flat_map(|s| &s.intervals)
+                .any(|i| !i.is_match());
+            // An unassigned high-quality end may require more than one
+            // breakpoint. Ambiguity at a gap can hide co-optimal starts.
+            if (!paired && result.uncertain_tail) || (dna && ambiguous && gapped) {
+                return None;
+            }
+            if dna
+                && paired
+                && !ambiguous
+                && !gapped
+                && best.sources.len() == 1
+                && result.reference_length.is_none()
+            {
+                // Preserve the paired DNA confidence ceiling for a finite
+                // search with two independent probes (33 Phred).
+                result.unseen = result.unseen.max(Some(best.score - 10));
+            }
+        }
         if let Some(length) = result.reference_length {
             interpretation =
                 FragmentEvidenceView::new(job.raw, &interpretation).resolved_interpretation(length);
@@ -1211,6 +1356,11 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
         WitnessReadTrace, WitnessTrace,
     };
     use crate::mapper::placement::CanonicalSpan;
+    let comparison = |chemistry| match chemistry {
+        ChemistryComparison::C2T => ComparisonPolicy::Meth(MethConversion::C2T),
+        ChemistryComparison::G2A => ComparisonPolicy::Meth(MethConversion::G2A),
+        ChemistryComparison::Dna => ComparisonPolicy::Dna,
+    };
     let mut anchors = vec![];
     for part in &job.parts {
         for search in &part.arms {
@@ -1237,7 +1387,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                     physical_end: part.raw.len(),
                     mate: if part.raw[0][0].is_some() { 1 } else { 2 },
                     orientation: diag::strand(c.arm.orientation),
-                    comparison: diag::comparison_name(ComparisonPolicy::Meth(c.arm.conversion)),
+                    comparison: diag::comparison_name(comparison(c.arm.chemistry)),
                     subsampled: search.decision.rescue.uncertain,
                 });
             }
@@ -1272,11 +1422,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                             end: s.intervals.last().unwrap().reference_end(),
                             orientation: s.orientation,
                         };
-                        let comparison = match s.chemistry {
-                            ChemistryComparison::C2T => ComparisonPolicy::Meth(MethConversion::C2T),
-                            ChemistryComparison::G2A => ComparisonPolicy::Meth(MethConversion::G2A),
-                            ChemistryComparison::Dna => unreachable!(),
-                        };
+                        let comparison = comparison(s.chemistry);
                         let reads = ReadRole::ALL.map(|role| {
                             let start = s.read_ranges(role).map(|(_, r)| r.start).min()? as usize;
                             let end = s.read_ranges(role).map(|(_, r)| r.end).max()? as usize;

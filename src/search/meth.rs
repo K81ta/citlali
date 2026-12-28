@@ -1,7 +1,5 @@
-//! Centered Open Syncmer + 34-bit Huffman + sorted compact radix index for WGBS.
-//!
-//! Used exclusively for `SearchSpace::C2t` and `SearchSpace::G2a`.
-//! `SearchSpace::Dna` stays on the existing q-gram layout unchanged.
+//! Format-5 centered Open Syncmers with a shared compact 34-bit radix index.
+//! DNA encodes 17 bases exactly. Converted spaces encode a Huffman prefix.
 
 use super::format::{index_path, invalid, number, put, AMBIGUOUS};
 use super::{Result, SearchError, SearchSpace};
@@ -15,6 +13,15 @@ use std::path::Path;
 
 pub(crate) const HEADER_BYTES: usize = 32;
 pub(crate) const MAGIC: &[u8; 8] = b"CTLMETH1";
+const DNA_MAGIC: &[u8; 8] = b"CTLDNA01";
+const DNA_KEY_LEN: usize = 17;
+
+fn magic(space: SearchSpace) -> &'static [u8; 8] {
+    match space {
+        SearchSpace::Dna => DNA_MAGIC,
+        SearchSpace::C2t | SearchSpace::G2a => MAGIC,
+    }
+}
 
 pub(crate) const SYNCMER_K: usize = 13;
 pub(crate) const SYNCMER_S: usize = 7;
@@ -305,21 +312,32 @@ fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8, bool)> {
 ///
 /// `symbols` must contain Huffman symbols `0, 1, 2` or `AMBIGUOUS`.
 /// Only syncmer starts strictly less than `emit_end` are emitted.
-pub(crate) fn for_each_syncmer_key(
+pub(crate) fn for_each_syncmer_key(symbols: &[u8], emit_end: usize, visit: impl FnMut(SyncmerKey)) {
+    selected::<false>(symbols, emit_end, visit);
+}
+
+/// DNA symbols are two-bit digits in A, C, G, T order. Every selected
+/// 13-mer needs four further definite bases for its exact 34-bit key.
+pub(crate) fn for_each_dna_syncmer_key(
     symbols: &[u8],
     emit_end: usize,
-    mut visit: impl FnMut(SyncmerKey),
+    visit: impl FnMut(SyncmerKey),
 ) {
+    selected::<true>(symbols, emit_end, visit);
+}
+
+fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl FnMut(SyncmerKey)) {
     if symbols.len() < SYNCMER_K || emit_end == 0 {
         return;
     }
+    let radix = if DNA { 4 } else { 3 };
     let mut s_win = 0u32;
     let mut run = 0usize;
     let mut hashes = [0u64; SYNCMER_M];
     let s_mask = (1u32 << (2 * SYNCMER_S)) - 1;
 
     for (pos, &sym) in symbols.iter().enumerate() {
-        if sym >= 3 {
+        if sym >= radix {
             s_win = 0;
             run = 0;
             continue;
@@ -347,7 +365,22 @@ pub(crate) fn for_each_syncmer_key(
             && hashes[(base + 5) % SYNCMER_M] >= center
             && hashes[(base + 6) % SYNCMER_M] >= center
         {
-            if let Some((permuted, matched_bp, split_terminal)) =
+            if DNA {
+                let Some(word) = symbols.get(start..start + DNA_KEY_LEN) else {
+                    break;
+                };
+                // The first k symbols have already passed the run check.
+                if word[SYNCMER_K..].iter().any(|&b| b >= 4) {
+                    continue;
+                }
+                let key = word.iter().fold(0u64, |x, &b| (x << 2) | u64::from(b));
+                visit(SyncmerKey {
+                    start,
+                    permuted: permute34(key),
+                    matched_bp: DNA_KEY_LEN as u8,
+                    split_terminal: false,
+                });
+            } else if let Some((permuted, matched_bp, split_terminal)) =
                 extract_huffman_key(&symbols[start..])
             {
                 visit(SyncmerKey {
@@ -361,18 +394,43 @@ pub(crate) fn for_each_syncmer_key(
     }
 }
 
-struct PackedHuffDigits<'a> {
+#[inline]
+pub(crate) fn symbol(space: SearchSpace, raw: u8) -> u8 {
+    match space {
+        SearchSpace::Dna => space.digit(raw).unwrap_or(AMBIGUOUS),
+        _ => huff_sym_from_ascii(space, raw),
+    }
+}
+
+pub(crate) fn for_each_key(
+    space: SearchSpace,
+    symbols: &[u8],
+    emit_end: usize,
+    visit: impl FnMut(SyncmerKey),
+) {
+    match space {
+        SearchSpace::Dna => for_each_dna_syncmer_key(symbols, emit_end, visit),
+        _ => for_each_syncmer_key(symbols, emit_end, visit),
+    }
+}
+
+struct PackedSymbols<'a> {
+    space: SearchSpace,
     packed: &'a [u8],
     digits: [u8; 16],
 }
 
-impl<'a> PackedHuffDigits<'a> {
+impl<'a> PackedSymbols<'a> {
     fn new(packed: &'a [u8], space: SearchSpace) -> Self {
         let mut digits = [AMBIGUOUS; 16];
         for (code, base) in [(1, b'A'), (2, b'C'), (4, b'G'), (8, b'T')] {
-            digits[code] = huff_sym_from_ascii(space, base);
+            digits[code] = symbol(space, base);
         }
-        Self { packed, digits }
+        Self {
+            space,
+            packed,
+            digits,
+        }
     }
 
     #[inline]
@@ -408,7 +466,7 @@ fn zeroed(size: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|error| {
         SearchError::Resource(format!(
-            "could not allocate {size} bytes for the WGBS search index: {error}"
+            "could not allocate {size} bytes for the Format-5 search index: {error}"
         ))
     })?;
     while bytes.len() < size {
@@ -433,7 +491,7 @@ fn encode_header(
     posting_count: u64,
 ) -> [u8; HEADER_BYTES] {
     let mut header = [0u8; HEADER_BYTES];
-    header[..8].copy_from_slice(MAGIC);
+    header[..8].copy_from_slice(magic(space));
     header[8] = space_code(space);
     header[9] = geometry.dir_bits;
     header[10] = geometry.tag_width;
@@ -446,7 +504,7 @@ fn encode_header(
 
 fn scan_reference(
     reference: &CanonicalReference,
-    digits: &PackedHuffDigits<'_>,
+    digits: &PackedSymbols<'_>,
     buf: &mut Vec<u8>,
     mut visit: impl FnMut(SyncmerKey, u64),
 ) -> Result<()> {
@@ -463,7 +521,7 @@ fn scan_reference(
             let emit_len = (BATCH as u64).min(contig.base_length - local_start);
             let fill_end = (begin + local_start + emit_len + KEY_LOOKAHEAD as u64).min(end);
             digits.fill(begin + local_start, fill_end, buf);
-            for_each_syncmer_key(buf, emit_len as usize, |key| {
+            for_each_key(digits.space, buf, emit_len as usize, |key| {
                 visit(key, begin + local_start + key.start as u64);
             });
             local_start += emit_len;
@@ -498,16 +556,15 @@ fn read_coord(record: &[u8], tag_width: usize, coord_width: usize) -> u64 {
     read_uint(&record[tag_width..], coord_width)
 }
 
-pub(super) fn build_component(
+pub(crate) fn build_component(
     root: &Path,
     reference: &CanonicalReference,
     space: SearchSpace,
     workers: usize,
 ) -> Result<()> {
-    debug_assert!(matches!(space, SearchSpace::C2t | SearchSpace::G2a));
     let base_count = reference.base_count();
     let geometry = MethGeometry::new(base_count);
-    let digits = PackedHuffDigits::new(reference.packed_bases(), space);
+    let digits = PackedSymbols::new(reference.packed_bases(), space);
     let mut directory = zeroed(geometry.directory_bytes())?;
     let offset_width = usize::from(geometry.offset_width);
     let tag_width = usize::from(geometry.tag_width);
@@ -533,11 +590,11 @@ pub(super) fn build_component(
         }
     }
     if posting_count > geometry.posting_bound {
-        return Err(invalid("WGBS syncmer posting count exceeds hard bound"));
+        return Err(invalid("syncmer posting count exceeds hard bound"));
     }
 
     let payload = geometry.payload_size(posting_count).ok_or_else(|| {
-        SearchError::Resource("WGBS search index exceeds platform address space".into())
+        SearchError::Resource("Format-5 search index exceeds platform address space".into())
     })?;
     let postings_bytes = payload - HEADER_BYTES - geometry.directory_bytes();
     let mut postings = zeroed(postings_bytes)?;
@@ -799,22 +856,24 @@ impl MethIndex {
         let file = File::open(&path).map_err(file_error)?;
         let mapped = unsafe { MmapOptions::new().map(&file) }.map_err(file_error)?;
         if mapped.len() < HEADER_BYTES {
-            return Err(invalid("truncated WGBS search index header"));
+            return Err(invalid("truncated Format-5 search index header"));
         }
         let header = &mapped[..HEADER_BYTES];
-        if &header[..8] != MAGIC {
-            return Err(invalid("unsupported or corrupt WGBS search index magic"));
+        if &header[..8] != magic(space) {
+            return Err(invalid(
+                "unsupported or corrupt Format-5 search index magic",
+            ));
         }
         if header[8] != space_code(space) {
-            return Err(invalid("WGBS search index space mismatch"));
+            return Err(invalid("Format-5 search index space mismatch"));
         }
         if header[13..16] != [0, 0, 0] {
-            return Err(invalid("invalid WGBS search index header padding"));
+            return Err(invalid("invalid Format-5 search index header padding"));
         }
         let base_count = u64::from_le_bytes(header[16..24].try_into().unwrap());
         let posting_count = u64::from_le_bytes(header[24..32].try_into().unwrap());
         if base_count != reference.base_count() {
-            return Err(invalid("WGBS search index reference length mismatch"));
+            return Err(invalid("Format-5 search index reference length mismatch"));
         }
         let geometry = MethGeometry::new(base_count);
         if header[9] != geometry.dir_bits
@@ -822,16 +881,16 @@ impl MethIndex {
             || header[11] != geometry.offset_width
             || header[12] != geometry.coord_width
         {
-            return Err(invalid("WGBS search index geometry mismatch"));
+            return Err(invalid("Format-5 search index geometry mismatch"));
         }
         if posting_count > geometry.posting_bound {
-            return Err(invalid("WGBS search index posting count out of bounds"));
+            return Err(invalid("Format-5 search index posting count out of bounds"));
         }
         let expected_len = geometry
             .payload_size(posting_count)
-            .ok_or_else(|| invalid("WGBS search index size overflow"))?;
+            .ok_or_else(|| invalid("Format-5 search index size overflow"))?;
         if mapped.len() != expected_len {
-            return Err(invalid("WGBS search index file length mismatch"));
+            return Err(invalid("Format-5 search index file length mismatch"));
         }
         let dir_end = HEADER_BYTES + geometry.directory_bytes();
         validate_directory(
@@ -1058,7 +1117,7 @@ impl MethIndex {
         (written, false)
     }
 
-    /// Look up all centered Open Syncmer 34-bit Huffman keys in `query`.
+    /// Look up all centered Open Syncmer 34-bit keys in `query`.
     /// Uses two-stage batched prefetching and exact tag isolation within sorted buckets.
     pub(crate) fn matching_seeds(
         &self,
@@ -1071,9 +1130,9 @@ impl MethIndex {
         scratch.symbols.clear();
         scratch
             .symbols
-            .extend(query.iter().map(|&b| huff_sym_from_ascii(self.space, b)));
+            .extend(query.iter().map(|&b| symbol(self.space, b)));
         scratch.keys.clear();
-        for_each_syncmer_key(&scratch.symbols, scratch.symbols.len(), |k| {
+        for_each_key(self.space, &scratch.symbols, scratch.symbols.len(), |k| {
             scratch.keys.push(k)
         });
         if scratch.keys.is_empty() {
@@ -1122,9 +1181,14 @@ impl MethIndex {
                     scratch.covered[key.start..end].fill(true);
                     if key.start >= next_free {
                         disjoint_under_cap += 1;
-                        // Reserve a base for a possibly split terminal symbol.
-                        next_free =
-                            key.start + (usize::from(key.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP);
+                        next_free = match self.space {
+                            SearchSpace::Dna => key.dependency_end(),
+                            // Keep the converted search's existing spacing policy.
+                            _ => {
+                                key.start
+                                    + (usize::from(key.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP)
+                            }
+                        };
                     }
                 }
             }
@@ -1206,14 +1270,14 @@ fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> 
         let offset = number(cell, width);
         if offset < previous || offset > count {
             return Err(invalid(
-                "WGBS search index bucket offsets are out of order or range",
+                "Format-5 search index bucket offsets are out of order or range",
             ));
         }
         previous = offset;
     }
     if number(directory, width) != 0 || previous != count {
         return Err(invalid(
-            "WGBS search index directory endpoints do not delimit postings",
+            "Format-5 search index directory endpoints do not delimit postings",
         ));
     }
     Ok(())
@@ -1347,6 +1411,70 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(hits, expected, "suffix {suffix}");
+        }
+    }
+
+    #[test]
+    fn dna_keys_end_on_the_seventeenth_base_and_distinguish_every_terminal_digit() {
+        let symbols: Vec<_> = UNIQUE
+            .bytes()
+            .map(|b| symbol(SearchSpace::Dna, b))
+            .collect();
+        let mut keys = Vec::new();
+        for_each_dna_syncmer_key(&symbols, symbols.len(), |k| keys.push(k));
+        assert!(keys.len() > 2);
+        assert!(keys
+            .windows(2)
+            .all(|pair| pair[0].start + 4 <= pair[1].start));
+        let first = keys[0].start;
+        let core = &UNIQUE[first..first + 16];
+        let mut sequence = String::new();
+        for terminal in ['A', 'C', 'G', 'T', 'N'] {
+            sequence.push_str(core);
+            sequence.push(terminal);
+            sequence.push('N');
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let root = dir.path().join("ref");
+        fs::write(&fasta, format!(">chr1\n{sequence}\n")).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let index = MethIndex::open(&root, SearchSpace::Dna, &reference).unwrap();
+        assert_eq!(index.posting_count(), 4);
+        for (digit, suffix) in ["A", "C", "G", "T", "N", ""].into_iter().enumerate() {
+            let query = format!("{core}{suffix}");
+            let digits: Vec<_> = query.bytes().map(|b| symbol(SearchSpace::Dna, b)).collect();
+            let mut exact = Vec::new();
+            for_each_dna_syncmer_key(&digits, digits.len(), |k| {
+                assert_eq!(
+                    (k.start, k.dependency_end(), k.split_terminal),
+                    (0, 17, false)
+                );
+                let encoding = digits.iter().fold(0u64, |n, &b| 4 * n + u64::from(b));
+                assert_eq!(unpermute34(k.permuted), encoding);
+                exact.push(k);
+            });
+            assert_eq!(exact.len(), usize::from(digit < 4));
+            let mut hits = Vec::new();
+            index
+                .matching_seeds(
+                    query.as_bytes(),
+                    5,
+                    0,
+                    &mut MethScratch::default(),
+                    |word| {
+                        assert_eq!((word.start, word.matched_bp), (0, 17));
+                        hits.extend_from_slice(word.globals);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let expected: Vec<_> = (digit < 4)
+                .then_some((digit * 18) as u64)
+                .into_iter()
+                .collect();
+            assert_eq!(hits, expected);
         }
     }
 

@@ -166,12 +166,13 @@ fn run_with_window<P: ChunkPreparation>(
     )?;
     let workers = MappingWorkers {
         context,
-        config,
+        config: RuntimeConfig {
+            worker_count: active_workers,
+            ..config
+        },
         progress_reserve_bytes: progress,
         memory: &memory,
-        proto_stats: (context.mode != AnalysisMode::Dna)
-            .then(crate::mapper::proto_meth::stats::Stats::enabled)
-            .flatten(),
+        proto_stats: crate::mapper::proto_meth::stats::Stats::enabled(),
         discovery_admission: DiscoveryAdmission::new(),
         cancelled: &cancelled,
     };
@@ -179,7 +180,7 @@ fn run_with_window<P: ChunkPreparation>(
         loop {
             let (batch, error, _) = reader.next_mapping_batch(BatchMode::Serial);
             let mut scratch = WorkerScratch::default();
-            map_chunk(&workers, &batch, &mut scratch, |mapped| {
+            workers.map_batch(&batch, &mut scratch, |mapped| {
                 sink.one(mapped.record).map_err(RuntimeError::Sink)
             })?;
             if let Some(error) = error {
@@ -244,30 +245,6 @@ fn parallel_discovery_limit(
         }
     }
     fit
-}
-
-fn map_chunk(
-    workers: &MappingWorkers<'_>,
-    batch: &InputBatch,
-    scratch: &mut WorkerScratch,
-    mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
-) -> Result<(), RuntimeError> {
-    if workers.context.mode != AnalysisMode::Dna {
-        return workers.map_meth_batch(batch, scratch, emit);
-    }
-    for fragment in batch.fragments() {
-        if workers.cancelled.load(Ordering::Acquire) {
-            return Err(RuntimeError::Cancelled);
-        }
-        let Some(mut mapped) = workers.map_record(fragment, scratch)? else {
-            return Err(RuntimeError::Cancelled);
-        };
-        mapped
-            .record_memory
-            .ensure(mapped.record.as_record().owned_heap_bytes())?;
-        emit(mapped)?;
-    }
-    Ok(())
 }
 
 /// The reader assigns consecutive chunk numbers. An issued chunk occupies its
@@ -403,25 +380,26 @@ fn map_chunks<P: ChunkPreparation>(
         // Drop mapper scratch before this worker asks for the next chunk.
         let mut scratch = WorkerScratch::default();
         let mut output = None;
-        let error = map_chunk(workers, &batch, &mut scratch, |mapped| {
-            if output.is_none() {
-                let credit = MemoryAccount::new(workers.memory, workers.progress_reserve_bytes);
-                output = Some(preparation.start(
-                    mapped.record.as_record().ordinal,
-                    batch.len(),
-                    credit,
-                )?);
-            }
-            let chunk = output.as_mut().expect("chunk initialized");
-            preparation
-                .add(chunk, mapped.record, mapped.record_memory)
-                .inspect_err(|_| {
-                    // An incompletely prepared record must not reach the writer.
-                    output = None;
-                })
-        })
-        .err()
-        .or_else(|| parse_error.map(RuntimeError::from));
+        let error = workers
+            .map_batch(&batch, &mut scratch, |mapped| {
+                if output.is_none() {
+                    let credit = MemoryAccount::new(workers.memory, workers.progress_reserve_bytes);
+                    output = Some(preparation.start(
+                        mapped.record.as_record().ordinal,
+                        batch.len(),
+                        credit,
+                    )?);
+                }
+                let chunk = output.as_mut().expect("chunk initialized");
+                preparation
+                    .add(chunk, mapped.record, mapped.record_memory)
+                    .inspect_err(|_| {
+                        // An incompletely prepared record must not reach the writer.
+                        output = None;
+                    })
+            })
+            .err()
+            .or_else(|| parse_error.map(RuntimeError::from));
         drop(scratch);
         let result = ChunkResult { output, error };
         drop(batch);

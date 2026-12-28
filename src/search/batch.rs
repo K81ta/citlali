@@ -1,10 +1,10 @@
 //! Stream the best matching contexts for each oriented query word. Packed
 //! flanks are a filtering hint; in particular DNA padding and T use the same
 //! two bits.
-use super::format::{invalid, AMBIGUOUS};
+use super::format::AMBIGUOUS;
 use super::runtime::PostingList;
 use super::{Result, SearchIndex, SearchSpace};
-use crate::reference::{base_code, packed_base_at, CanonicalReference, ContigRecord};
+use crate::reference::{base_code, packed_base_at, CanonicalReference};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod simd;
@@ -73,35 +73,7 @@ impl WordHit {
     }
 }
 
-/// Resolve reference coordinates, starting from the contig found last.
-pub(crate) struct ContigCursor<'a> {
-    contigs: &'a [ContigRecord],
-    last: usize,
-}
-
-impl<'a> ContigCursor<'a> {
-    pub(crate) fn new(reference: &'a CanonicalReference) -> Self {
-        Self {
-            contigs: reference.contigs(),
-            last: 0,
-        }
-    }
-
-    /// The contig of a word of `k` bases and its position there.
-    pub(crate) fn locate(&mut self, global: u64, k: usize) -> Result<(u64, u64)> {
-        let previous = &self.contigs[self.last];
-        if !(previous.base_offset..previous.base_offset + previous.base_length).contains(&global) {
-            self.last = self.contigs.partition_point(|c| c.base_offset <= global) - 1;
-        }
-        let contig = &self.contigs[self.last];
-        let position = global - contig.base_offset;
-        position
-            .checked_add(k as u64)
-            .filter(|&end| end <= contig.base_length)
-            .ok_or_else(|| invalid("search word crosses its contig"))?;
-        Ok((self.last as u64, position))
-    }
-}
+pub(crate) use super::ContigCursor;
 
 pub(crate) struct WordMatches<'a> {
     pub(crate) start: usize,

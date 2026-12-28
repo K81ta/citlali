@@ -1,93 +1,46 @@
-use super::format::{index_path, invalid, number, posting, Geometry};
 use super::meth::{MethIndex, MethScratch, MethWordMatches};
 use super::{Result, SearchSpace};
 use crate::reference::CanonicalReference;
-use crate::runtime::prefetch::prefetch;
-use memmap2::{Mmap, MmapOptions};
-use std::fs::File;
 use std::path::Path;
 
 pub struct SearchIndex {
-    inner: IndexKind,
-}
-
-enum IndexKind {
-    Dna(DnaIndex),
-    Meth(MethIndex),
-}
-
-struct DnaIndex {
-    mapped: Mmap,
-    space: SearchSpace,
-    geometry: Geometry,
+    inner: MethIndex,
+    #[cfg(test)]
+    old_words: Option<OldWords>,
 }
 
 impl SearchIndex {
     pub fn open(root: &Path, space: SearchSpace, reference: &CanonicalReference) -> Result<Self> {
-        let inner = if matches!(space, SearchSpace::C2t | SearchSpace::G2a) {
-            IndexKind::Meth(MethIndex::open(root, space, reference)?)
-        } else {
-            let path = index_path(root, space);
-            let file_error = |e| super::index_file_error(space, &path, e);
-            let file = File::open(&path).map_err(file_error)?;
-            let geometry = Geometry::new(space, reference.base_count());
-            // Completed reference artifacts are immutable for the lifetime of the mapping.
-            let mapped = unsafe { MmapOptions::new().map(&file) }.map_err(file_error)?;
-            if mapped.len() < geometry.directory_bytes() {
-                return Err(invalid("truncated search index"));
-            }
-            let (directory, postings) = mapped.split_at(geometry.directory_bytes());
-            let width = geometry.posting_width();
-            let count = (postings.len() / width) as u64;
-            if !postings.len().is_multiple_of(width) || count > geometry.posting_bound {
-                return Err(invalid("search index posting size mismatch"));
-            }
-            validate_directory(directory, geometry.offset_width, count)?;
-            IndexKind::Dna(DnaIndex {
-                mapped,
-                space,
-                geometry,
-            })
-        };
-        Ok(Self { inner })
+        let inner = MethIndex::open(root, space, reference)?;
+        Ok(Self {
+            inner,
+            #[cfg(test)]
+            old_words: if space == SearchSpace::Dna {
+                let (geometry, directory, postings) = super::builder::fixture(reference)?;
+                Some(OldWords {
+                    geometry,
+                    directory,
+                    postings,
+                })
+            } else {
+                None
+            },
+        })
     }
 
     pub(crate) fn space(&self) -> SearchSpace {
-        match &self.inner {
-            IndexKind::Dna(index) => index.space,
-            IndexKind::Meth(index) => index.space(),
-        }
-    }
-
-    pub(crate) fn key_len(&self) -> usize {
-        match &self.inner {
-            IndexKind::Dna(index) => index.geometry.key_len,
-            IndexKind::Meth(_) => panic!("key_len called on WGBS syncmer index"),
-        }
-    }
-
-    pub(crate) fn stride(&self) -> usize {
-        match &self.inner {
-            IndexKind::Dna(index) => index.geometry.stride,
-            IndexKind::Meth(_) => panic!("stride called on WGBS syncmer index"),
-        }
+        self.inner.space()
     }
 
     #[cfg(test)]
     pub(crate) fn into_memory_meth(mut self) -> Self {
-        let IndexKind::Meth(index) = &mut self.inner else {
-            panic!("expected Format-5 index")
-        };
-        index.copy_to_memory();
+        self.inner.copy_to_memory();
         self
     }
 
-    /// Borrow the read-only Format-5 query interface, if present.
+    /// Borrow the common Format-5 query interface for DNA or either conversion.
     pub(crate) fn meth(&self) -> Option<&MethIndex> {
-        match &self.inner {
-            IndexKind::Meth(index) => Some(index),
-            IndexKind::Dna(_) => None,
-        }
+        Some(&self.inner)
     }
 
     pub(crate) fn matching_meth_seeds(
@@ -98,32 +51,46 @@ impl SearchIndex {
         scratch: &mut MethScratch,
         consume: impl FnMut(MethWordMatches<'_>) -> Result<()>,
     ) -> Result<()> {
-        match &self.inner {
-            IndexKind::Meth(index) => index.matching_seeds(query, limit, sample, scratch, consume),
-            IndexKind::Dna(_) => panic!("matching_meth_seeds called on DNA index"),
-        }
+        self.inner
+            .matching_seeds(query, limit, sample, scratch, consume)
+    }
+}
+
+#[cfg(test)]
+use super::format::{number, posting, Geometry};
+#[cfg(test)]
+use crate::runtime::prefetch::prefetch;
+
+#[cfg(test)]
+struct OldWords {
+    geometry: Geometry,
+    directory: Vec<u8>,
+    postings: Vec<u8>,
+}
+
+#[cfg(test)]
+impl SearchIndex {
+    pub(crate) fn key_len(&self) -> usize {
+        self.old_words.as_ref().unwrap().geometry.key_len
+    }
+
+    pub(crate) fn stride(&self) -> usize {
+        self.old_words.as_ref().unwrap().geometry.stride
     }
 
     /// Announce a later `bucket` call with this key.
     #[inline]
     pub(crate) fn prefetch(&self, key: u32) {
-        let IndexKind::Dna(index) = &self.inner else {
-            panic!("prefetch called on WGBS syncmer index");
-        };
+        let index = self.old_words.as_ref().unwrap();
         let geometry = index.geometry;
-        prefetch(
-            &index.mapped[..geometry.directory_bytes()],
-            key as usize * geometry.offset_width,
-        );
+        prefetch(&index.directory, key as usize * geometry.offset_width);
     }
 
     #[inline]
     pub(crate) fn bucket(&self, key: u32) -> PostingList<'_> {
-        let IndexKind::Dna(index) = &self.inner else {
-            panic!("bucket called on WGBS syncmer index");
-        };
+        let index = self.old_words.as_ref().unwrap();
         let geometry = index.geometry;
-        let directory = &index.mapped[..geometry.directory_bytes()];
+        let directory = &index.directory;
         let key = key as usize;
         let (start, end) = if geometry.offset_width == 4 {
             let offsets = number(&directory[key * 4..], 8);
@@ -135,7 +102,7 @@ impl SearchIndex {
             )
         };
         let width = geometry.posting_width();
-        let postings = &index.mapped[geometry.directory_bytes()..];
+        let postings = &index.postings;
         PostingList {
             bytes: &postings[start * width..end * width],
             coordinate_width: geometry.coordinate_width,
@@ -144,6 +111,7 @@ impl SearchIndex {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct PostingList<'a> {
     bytes: &'a [u8],
@@ -151,6 +119,7 @@ pub(crate) struct PostingList<'a> {
     len: usize,
 }
 
+#[cfg(test)]
 impl<'a> PostingList<'a> {
     pub(super) fn compact(self) -> Option<&'a [[u8; 8]]> {
         (self.coordinate_width == 4).then_some(self.bytes.as_chunks::<8>().0)
@@ -208,23 +177,4 @@ impl<'a> PostingList<'a> {
             self.coordinate_width,
         )
     }
-}
-
-fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> {
-    let mut previous = 0;
-    for cell in directory.chunks_exact(width) {
-        let offset = number(cell, width);
-        if offset < previous || offset > count {
-            return Err(invalid(
-                "search index bucket offsets are out of order or range",
-            ));
-        }
-        previous = offset;
-    }
-    if number(directory, width) != 0 || previous != count {
-        return Err(invalid(
-            "search index directory endpoints do not delimit postings",
-        ));
-    }
-    Ok(())
 }

@@ -1,9 +1,8 @@
-use super::format::{index_path, number, posting, put, Geometry, PackedDigits, AMBIGUOUS};
+//! In-memory q-gram fixture for tests of the original discovery algorithm.
+use super::format::{number, posting, put, Geometry, PackedDigits, AMBIGUOUS};
 use super::{Result, SearchError, SearchSpace};
 use crate::reference::CanonicalReference;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io;
 
 const IO_CHUNK: usize = 1024 * 1024;
 const BATCH: usize = 64 * 1024;
@@ -12,15 +11,8 @@ fn check_cancelled() -> Result<()> {
     crate::runtime::cancel::check().map_err(|e| io::Error::other(e).into())
 }
 
-pub(crate) fn build_component(
-    root: &Path,
-    reference: &CanonicalReference,
-    space: SearchSpace,
-    workers: usize,
-) -> Result<()> {
-    if matches!(space, SearchSpace::C2t | SearchSpace::G2a) {
-        return super::meth::build_component(root, reference, space, workers);
-    }
+pub(super) fn fixture(reference: &CanonicalReference) -> Result<(Geometry, Vec<u8>, Vec<u8>)> {
+    let space = SearchSpace::Dna;
     let geometry = Geometry::new(space, reference.base_count());
     let digits = PackedDigits::new(reference.packed_bases(), space);
     let mut directory = zeroed(geometry.directory_bytes())?;
@@ -38,6 +30,7 @@ pub(crate) fn build_component(
             put(cell, width, posting_count);
         }
     }
+    assert!(posting_count <= geometry.posting_bound);
     let size = geometry.payload_size(posting_count).ok_or_else(|| {
         SearchError::Resource("search index exceeds platform address space".into())
     })?;
@@ -64,19 +57,8 @@ pub(crate) fn build_component(
     directory.copy_within(width.., 0);
     let last = directory.len() - width;
     put(&mut directory[last..], width, posting_count);
-    sort_buckets(&directory, &mut postings, geometry, workers)?;
-    let path = index_path(root, space);
-    fs::create_dir_all(path.parent().unwrap())?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    for part in [&directory[..], &postings] {
-        for bytes in part.chunks(IO_CHUNK) {
-            check_cancelled()?;
-            file.write_all(bytes)?;
-        }
-    }
-    check_cancelled()?;
-    file.sync_all()?;
-    Ok(())
+    sort_buckets(&directory, &mut postings, geometry, 1)?;
+    Ok((geometry, directory, postings))
 }
 
 fn zeroed(size: usize) -> Result<Vec<u8>> {

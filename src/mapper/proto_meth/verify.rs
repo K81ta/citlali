@@ -1,4 +1,4 @@
-use super::{Arm, GenomicOrientation, MethConversion, Penalties, MAX_BASES};
+use super::{Arm, ChemistryComparison, GenomicOrientation, Penalties, MAX_BASES};
 use crate::reference::{base_code, occupied, packed_base_at, CanonicalReference};
 
 const WORDS: usize = (MAX_BASES + 1).div_ceil(16);
@@ -37,12 +37,12 @@ pub(crate) enum Outcome {
     OutsideContig,
 }
 
-fn masks(base: u8, conversion: MethConversion) -> (u8, u8) {
-    match (conversion, base) {
-        (MethConversion::C2T, b'C') => (10, 8),
-        (MethConversion::C2T, b'T') => (10, 0),
-        (MethConversion::G2A, b'G') => (5, 1),
-        (MethConversion::G2A, b'A') => (5, 0),
+fn masks(base: u8, chemistry: ChemistryComparison) -> (u8, u8) {
+    match (chemistry, base) {
+        (ChemistryComparison::C2T, b'C') => (10, 8),
+        (ChemistryComparison::C2T, b'T') => (10, 0),
+        (ChemistryComparison::G2A, b'G') => (5, 1),
+        (ChemistryComparison::G2A, b'A') => (5, 0),
         _ => (
             base_code(base).filter(|b| b.is_power_of_two()).unwrap_or(0),
             0,
@@ -92,7 +92,7 @@ impl Prepared {
             let penalty = costs[usize::from(q)];
             prepared.penalties[i] = penalty;
             prepared.min_penalty = prepared.min_penalty.min(penalty);
-            let (accept, veto) = masks(base, arm.conversion);
+            let (accept, veto) = masks(base, arm.chemistry);
             for (phase, words) in prepared.phases.iter_mut().enumerate() {
                 let pos = i + phase;
                 let shift = 4 * lane(pos % 16);
@@ -186,7 +186,7 @@ impl Prepared {
         let mut result = Evidence::default();
         for i in 0..self.len {
             let code = packed_base_at(reference.packed_bases(), start + i as u64);
-            let (accept, veto) = masks(self.bases[i], self.arm.conversion);
+            let (accept, veto) = masks(self.bases[i], self.arm.chemistry);
             // Ambiguity breaks index keys, so it must incur the same edit
             // penalty here even if its IUPAC set contains a compatible base.
             if !code.is_power_of_two() || code & accept == 0 {
@@ -222,7 +222,7 @@ impl Prepared {
                 continue;
             }
             let code = packed_base_at(reference.packed_bases(), x);
-            let (accept, veto) = masks(self.bases[i], self.arm.conversion);
+            let (accept, veto) = masks(self.bases[i], self.arm.chemistry);
             if !code.is_power_of_two() || code & accept == 0 {
                 result.cost += u32::from(self.penalties[i]);
                 mark(&mut result.mismatches, i);

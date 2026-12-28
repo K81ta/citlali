@@ -82,6 +82,7 @@ impl MapqEvidence {
     }
 
     /// Tier 1 limits support by aligned columns, including on a retry.
+    #[cfg(test)]
     pub fn tier1(best: i64, competing: i64, atoms: u64, _rivals: usize) -> Self {
         let cap = atoms.min(u64::from(MAX_MAPQ)) as u8;
         Self {

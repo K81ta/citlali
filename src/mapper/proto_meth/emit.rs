@@ -1,6 +1,6 @@
 //! Project the selected placement onto the original FASTQ observations.
 //! Reference offsets here are local to the contig. The search uses global offsets.
-use super::{Arm, MethConversion};
+use super::Arm;
 use crate::fragment::FragmentEvidenceView;
 use crate::fragment_record::{
     AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, CapturedFragmentRecord,
@@ -31,10 +31,7 @@ pub(crate) fn source(contig_id: u64, arm: Arm, intervals: Vec<AlignedInterval>) 
     AlignedSource {
         contig_id,
         orientation: arm.orientation,
-        chemistry: match arm.conversion {
-            MethConversion::C2T => ChemistryComparison::C2T,
-            MethConversion::G2A => ChemistryComparison::G2A,
-        },
+        chemistry: arm.chemistry,
         intervals,
         mapq: 0,
         tied: false,
@@ -430,7 +427,7 @@ mod tests {
 
     const ARM: Arm = Arm {
         orientation: GenomicOrientation::Forward,
-        conversion: MethConversion::C2T,
+        chemistry: ChemistryComparison::C2T,
     };
 
     fn run(mut queries: Vec<Hypothesis>, unseen: Option<i32>) -> CapturedFragmentRecord {

@@ -33,9 +33,11 @@ Rebuild older prepared references from the original FASTA in a new directory. To
 
 ## Sampling and coordinates
 
-Format 5 keeps the DNA q-gram index unchanged. DNA sampling begins at position zero of each contig. The word length is the floor of the base-four logarithm of the total reference length minus one, clamped to 8–12 bases. Word lengths 8–9, 10–11 and 12 use strides 1, 3 and 5, respectively.
+All three Format 5 search spaces use canonical coordinates and centered open syncmers (`k=13, s=7, t=3`). A 13-mer qualifies when the leftmost minimum SplitMix64 hash among its seven internal 7-mers occurs at zero-based offset 3. Selected starts are at least four bases apart. A homopolymer cannot qualify. Keys stop at ambiguous bases and contig ends.
 
-C2T and G2A preserve canonical coordinates. Each uses centered open syncmers (`k=13, s=7, t=3`). A 13-mer qualifies when the leftmost minimum SplitMix64 hash of its seven internal 7-mers occurs at zero-based offset 3. A reference key needs 34 Huffman bits starting there. Words and keys stop at ambiguous bases and contig ends.
+The DNA key covers exactly 17 bases starting at the selected position. A, C, G and T contribute `00`, `01`, `10` and `11`, respectively, with the first base in the most significant pair of bits. All 17 bases must be definite. In the converted spaces the key covers the first 34 Huffman bits starting at the same kind of anchor.
+
+If a reference has a headerless DNA q-gram index, prepare a new reference from the original FASTA before running DNA mapping, even when the manifest reports format 5. The WGBS format remains compatible.
 
 ## Components
 
@@ -59,12 +61,22 @@ When Meth is selected, preparation writes one little-endian u64 cumulative CpG c
 
 ## Search component layout
 
-Each index has a directory followed by a packed array of postings. Opening an index checks its byte length and requires nondecreasing directory offsets from zero to the exact posting count.
+Each index begins with a 32-byte header. Integers are little-endian.
 
-The DNA index has no header or footer. Each DNA word is a radix-encoded key with its first digit most significant. The directory stores the start index of each key's bucket and the end index of the final bucket. Empty buckets have equal start and end indices. Directory entries occupy four bytes when the upper bound on the count fits in an unsigned 32-bit integer and eight bytes otherwise.
+| Byte offsets | Field |
+| --- | --- |
+| 0–7 | Magic `CTLDNA01` for DNA or `CTLMETH1` for WGBS |
+| 8 | Search space code, 0 for DNA, 1 for C2T or 2 for G2A |
+| 9 | Number of directory bits |
+| 10–12 | Widths of a tag, directory offset and coordinate in bytes, in that order |
+| 13–15 | Three zero bytes |
+| 16–23 | Number of reference bases as a u64 |
+| 24–31 | Number of postings as a u64 |
 
-A DNA posting contains a zero-based canonical global coordinate followed by a four-byte context. Coordinates occupy four bytes when the last reference position fits in an unsigned 32-bit integer and eight bytes otherwise. The context carries up to eight transformed bases on each side of the word, using two bits per base. The first base to the right of the word occupies the highest two bits, and the first base to the left occupies the lowest two bits. Ambiguous bases and positions outside the contig use digit three. Within each bucket, postings are sorted by context and then by coordinate.
+In C2T, the Huffman codes for C/T, A and G are `0`, `10` and `11`. In G2A the same codes represent A/G, C and T. A partially encoded terminal symbol contributes to the key but falls outside the fully matched span. DNA keys always end on a whole base.
 
-Each WGBS index begins with a 32-byte header containing `CTLMETH1`, the space (1 for C2T, 2 for G2A), the directory bit count, tag, offset and coordinate widths in bytes, three zero bytes and the base and posting counts as little-endian u64 values.
+The `permute34` bijection mixes all 34 bits of the key. The high `dir_bits` bits select the radix bucket and the remaining `34 - dir_bits` bits form the tag. The directory can grow to 18 or 26 bits to reduce the tag width to two bytes or one byte, respectively, when this keeps the estimated combined size of the directory and postings the same or smaller.
 
-In C2T, the Huffman codes for C/T, A and G are `0`, `10` and `11`. In G2A the same codes represent A/G, C and T. The `permute34` bijection mixes all 34 bits of the Huffman prefix. The high `dir_bits` bits select the radix bucket and the remaining `34 - dir_bits` bits form the tag. Queries must match all 34 bits. The directory can grow to 18 or 26 bits to reduce the tag width to two bytes or one byte, respectively, when the estimated combined size of the directory and postings does not increase. Each bucket stores compact little-endian `[tag, coordinate]` records sorted by tag and then by zero-based global coordinate.
+The directory follows the header. Each entry gives the start of a bucket in the posting array. A final sentinel gives the total posting count. Opening an index checks its byte length and requires nondecreasing directory offsets from zero through the sentinel. An offset occupies four bytes when the upper bound on the posting count fits in a u32 and eight bytes otherwise.
+
+Each bucket contains little-endian `[tag, coordinate]` records sorted by tag and then by zero-based global coordinate. A coordinate occupies four bytes when the last reference position fits in a u32 and eight bytes otherwise. With a 26-bit directory and four-byte coordinates, each posting occupies five bytes. Queries must match all 34 bits.

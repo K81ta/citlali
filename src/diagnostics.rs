@@ -171,11 +171,13 @@ pub(crate) struct WordTally {
 }
 
 impl WordTally {
+    #[cfg(test)]
     pub(crate) fn dropped(&mut self, score: usize, minimum: usize) {
         self.dropped += 1;
         self.below_minimum += u64::from(score < minimum);
     }
 
+    #[cfg(test)]
     pub(crate) fn displaced(&mut self, hits: usize) {
         self.dropped += hits as u64;
     }
@@ -194,6 +196,7 @@ impl WordTally {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn thinned(hits: usize) {
     mapping(|trace| trace.thinned_hits += hits as u64);
 }

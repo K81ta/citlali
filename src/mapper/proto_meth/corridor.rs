@@ -1,7 +1,7 @@
 //! Rescue an arm near a known mate. Each worker owns its scratch buffers.
-//! Short ternary words rank diagonals, never certify a placement or absence.
+//! Short words rank diagonals, never certify a placement or absence.
 use super::banded_sw::{convert, Band, Profile, Trace, W};
-use super::{keys::Keys, verify::Prepared, MethConversion, MAX_BASES};
+use super::{keys::Keys, verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
 use crate::reference::CanonicalReference;
 use crate::search::SearchIndex;
@@ -59,17 +59,17 @@ fn contig(reference: &CanonicalReference, pos: u64) -> Option<(usize, Range<u64>
 }
 
 #[inline]
-fn words<const K: usize>(sequence: &[u8], mut visit: impl FnMut(usize, usize)) {
-    let modulus = 3usize.pow(K as u32);
+fn words<const K: usize, const RADIX: usize>(sequence: &[u8], mut visit: impl FnMut(usize, usize)) {
+    let modulus = RADIX.pow(K as u32);
     let mut key = 0;
     let mut length = 0;
     for (i, &symbol) in sequence.iter().enumerate() {
-        if symbol > 3 {
+        if usize::from(symbol) > RADIX {
             length = 0;
             key = 0;
             continue;
         }
-        key = (key * 3 + usize::from(symbol - 1)) % modulus;
+        key = (key * RADIX + usize::from(symbol - 1)) % modulus;
         length += 1;
         if length >= K {
             visit(i + 1 - K, key);
@@ -87,7 +87,7 @@ impl Corridor {
         reference: &CanonicalReference,
         id: usize,
         window: Range<u64>,
-        conversion: MethConversion,
+        chemistry: ChemistryComparison,
     ) -> bool {
         self.canonical.clear();
         let start = window.start - reference.contigs()[id].base_offset;
@@ -105,7 +105,7 @@ impl Corridor {
         }
         self.converted.clear();
         self.converted
-            .extend(self.canonical.iter().map(|&b| convert(b, conversion)));
+            .extend(self.canonical.iter().map(|&b| convert(b, chemistry)));
         true
     }
 
@@ -130,7 +130,7 @@ impl Corridor {
             reference,
             id,
             origin..bounds.end.min(end as u64),
-            query.arm.conversion,
+            query.arm.chemistry,
         ) {
             return None;
         }
@@ -145,17 +145,22 @@ impl Corridor {
             .map(|t| Hit::new(t, origin))
     }
 
-    // Direct-address ternary words, with linked lists of all occurrences
+    // Direct-address local words, with linked lists of all occurrences
     // in the query. Clear only the touched slots between fragments.
-    fn vote<const K: usize>(&mut self, profile: &Profile, first: u64, count: usize) -> u16 {
-        let size = 3usize.pow(K as u32);
+    fn vote<const K: usize, const RADIX: usize>(
+        &mut self,
+        profile: &Profile,
+        first: u64,
+        count: usize,
+    ) -> u16 {
+        let size = RADIX.pow(K as u32);
         if self.heads.len() < size {
             self.heads.resize(size, 0);
         }
         let mut next = [0u16; MAX_BASES];
         let mut touched = [0u16; MAX_BASES];
         let mut used = 0;
-        words::<K>(profile.bases(), |i, key| {
+        words::<K, RADIX>(profile.bases(), |i, key| {
             next[i] = self.heads[key];
             if next[i] == 0 {
                 touched[used] = key as u16;
@@ -165,7 +170,7 @@ impl Corridor {
         });
         self.votes.clear();
         self.votes.resize(count, 0);
-        words::<K>(&self.converted, |j, key| {
+        words::<K, RADIX>(&self.converted, |j, key| {
             let mut link = self.heads[key];
             while link != 0 {
                 let i = usize::from(link - 1);
@@ -260,20 +265,26 @@ impl Corridor {
         }
         if !distant {
             let window = starts.start..(starts.end - 1 + n as u64).min(bounds.end);
-            if !self.decode(reference, id, window, query.arm.conversion) {
+            if !self.decode(reference, id, window, query.arm.chemistry) {
                 return &self.hits;
             }
             let count = (starts.end - starts.start) as usize;
-            let mut best = if n >= 96 {
-                self.vote::<10>(&profile, starts.start, count)
+            let mut best = if query.arm.chemistry == ChemistryComparison::Dna {
+                self.vote::<8, 4>(&profile, starts.start, count)
+            } else if n >= 96 {
+                self.vote::<10, 3>(&profile, starts.start, count)
             } else {
                 0
             };
-            if best < 2 {
-                best = self.vote::<8>(&profile, starts.start, count);
+            if best < 2 && query.arm.chemistry != ChemistryComparison::Dna {
+                best = self.vote::<8, 3>(&profile, starts.start, count);
             }
             if best < 2 {
-                best = self.vote::<4>(&profile, starts.start, count);
+                best = if query.arm.chemistry == ChemistryComparison::Dna {
+                    self.vote::<4, 4>(&profile, starts.start, count)
+                } else {
+                    self.vote::<4, 3>(&profile, starts.start, count)
+                };
             }
             if best == 0 {
                 // With no exact word, tile the corridor with overlapping bands.
@@ -355,7 +366,7 @@ impl Corridor {
         }
         let lo = start.saturating_sub(W as u64).max(bounds.start);
         let hi = (start + (query.bases().len() + W) as u64).min(bounds.end);
-        self.decode(reference, id, lo..hi, query.arm.conversion)
+        self.decode(reference, id, lo..hi, query.arm.chemistry)
             .then_some(lo)
     }
 }
@@ -368,7 +379,7 @@ mod tests {
 
     const ARM: Arm = Arm {
         orientation: GenomicOrientation::Forward,
-        conversion: MethConversion::G2A,
+        chemistry: ChemistryComparison::G2A,
     };
 
     struct Fixture {

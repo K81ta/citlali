@@ -1,6 +1,7 @@
 use super::{SearchError, SearchSpace, INDEX_FILE_NAME};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 const CONTEXT_BASES: u64 = 8;
 pub(super) const AMBIGUOUS: u8 = u8::MAX;
 
@@ -14,6 +15,7 @@ pub(crate) fn index_path(root: &Path, space: SearchSpace) -> PathBuf {
         .join(INDEX_FILE_NAME)
 }
 
+#[cfg(test)]
 fn width(maximum: u64) -> usize {
     if maximum <= u64::from(u32::MAX) {
         4
@@ -34,6 +36,7 @@ pub(super) fn put(bytes: &mut [u8], width: usize, value: u64) {
     bytes[..width].copy_from_slice(&value.to_le_bytes()[..width]);
 }
 
+#[cfg(test)]
 pub(super) fn posting(bytes: &[u8], coordinate_width: usize) -> (u32, u64) {
     if coordinate_width == 4 {
         let pair = number(bytes, 8);
@@ -43,6 +46,7 @@ pub(super) fn posting(bytes: &[u8], coordinate_width: usize) -> (u32, u64) {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct Geometry {
     pub key_len: usize,
@@ -53,6 +57,7 @@ pub(super) struct Geometry {
     pub posting_bound: u64,
 }
 
+#[cfg(test)]
 impl Geometry {
     pub(super) fn new(space: SearchSpace, base_count: u64) -> Self {
         let radix = space.radix();
@@ -97,20 +102,18 @@ impl Geometry {
     }
 }
 
-pub(crate) fn build_memory_bound(space: SearchSpace, base_count: u64) -> Option<u64> {
-    if matches!(space, SearchSpace::C2t | SearchSpace::G2a) {
-        return super::meth::build_memory_bound(base_count);
-    }
-    let geometry = Geometry::new(space, base_count);
-    Some(geometry.payload_size(geometry.posting_bound)? as u64)
+pub(crate) fn build_memory_bound(_space: SearchSpace, base_count: u64) -> Option<u64> {
+    super::meth::build_memory_bound(base_count)
 }
 
+#[cfg(test)]
 pub(super) struct PackedDigits<'a> {
     packed: &'a [u8],
     digits: [u8; 16],
     pairs: [u8; 256],
 }
 
+#[cfg(test)]
 impl<'a> PackedDigits<'a> {
     pub(super) fn new(packed: &'a [u8], space: SearchSpace) -> Self {
         let mut digits = [AMBIGUOUS; 16];

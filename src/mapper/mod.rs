@@ -13,4 +13,6 @@ pub(crate) mod production;
 pub(crate) mod proto_meth;
 pub mod runtime;
 pub mod score;
+// Keep the previous search as a differential oracle for its contract tests.
+#[cfg(test)]
 mod tier1;

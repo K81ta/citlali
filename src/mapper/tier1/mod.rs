@@ -4,6 +4,7 @@ use super::align::ComparisonPolicy;
 use super::discovery::{
     candidate::packed::definite, oriented_base, search_space, Sampling, SeedAnchor,
 };
+pub(super) use super::discovery::{ClipShifts, Verified};
 use super::error::MapperError;
 use super::model::GenomicOrientation;
 use super::policy::ProductionMappingPolicy;
@@ -375,33 +376,6 @@ struct Candidate {
     arms: [Arm; 2],
 }
 
-/// Signed diagonal offsets in physical molecule order, one bit per displacement.
-#[derive(Clone, Copy, Default)]
-pub(super) struct ClipShifts(u8);
-
-impl ClipShifts {
-    #[cfg(test)]
-    pub(super) fn all() -> Self {
-        Self(u8::MAX)
-    }
-    const OFFSETS: [i64; 8] = [-4, -3, -2, -1, 1, 2, 3, 4];
-
-    pub(super) fn len(self) -> usize {
-        self.0.count_ones() as usize
-    }
-
-    pub(super) fn offsets(mut self) -> impl Iterator<Item = isize> {
-        std::iter::from_fn(move || {
-            if self.0 == 0 {
-                return None;
-            }
-            let bit = self.0.trailing_zeros();
-            self.0 &= self.0 - 1;
-            Some(Self::OFFSETS[bit as usize] as isize)
-        })
-    }
-}
-
 impl Candidate {
     fn score(self) -> i32 {
         self.arms[0].score + self.arms[1].score
@@ -551,16 +525,6 @@ pub(super) enum Probe {
     Accepted(Hit),
     Fallback,
     Refine(Verified),
-}
-
-/// Already checked against the same contig, in the original interpretation.
-/// Clip shifts propose continuations without contributing seed evidence.
-pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 2]);
-
-impl Verified {
-    pub(super) fn len(&self) -> usize {
-        self.0.iter().flatten().count()
-    }
 }
 
 impl Hit {

@@ -3,7 +3,7 @@
 //! physical query order, even when the two arms switch genomic strand.
 use super::corridor::Hit;
 use super::verify::{Evidence, Prepared};
-use super::{Arm, GenomicOrientation, MethConversion, MAX_BASES};
+use super::{Arm, ChemistryComparison, GenomicOrientation, MAX_BASES};
 use crate::fragment_record::{AlignedOp, AnalysisMode};
 use crate::mapper::policy::ProductionMappingPolicy;
 use crate::reference::CanonicalReference;
@@ -74,9 +74,9 @@ fn bit(mask: &[u64], i: usize) -> bool {
 /// Only refund a possible CpG conversion under the *other* chemistry.
 /// Unrelated substitutions at a CpG retain their quality penalty.
 fn neutral_at(query: &Prepared, i: usize, x: u64, reference: &CanonicalReference) -> bool {
-    let begin = match (query.arm.conversion, query.bases()[i]) {
-        (MethConversion::G2A, b'T') => x,
-        (MethConversion::C2T, b'A') if x > 0 => x - 1,
+    let begin = match (query.arm.chemistry, query.bases()[i]) {
+        (ChemistryComparison::G2A, b'T') => x,
+        (ChemistryComparison::C2T, b'A') if x > 0 => x - 1,
         _ => return false,
     };
     if begin >= reference.base_count().saturating_sub(1)
@@ -123,7 +123,7 @@ pub(crate) fn neutral_hit(query: &Prepared, hit: &Hit, reference: &CanonicalRefe
 }
 
 fn xr(arm: Arm) -> bool {
-    (arm.orientation == GenomicOrientation::Reverse) ^ (arm.conversion == MethConversion::G2A)
+    (arm.orientation == GenomicOrientation::Reverse) ^ (arm.chemistry == ChemistryComparison::G2A)
 }
 
 fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
@@ -137,7 +137,9 @@ fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
 // Do not use retained cytosines to disambiguate paralogs. Only a dense
 // cluster of impossible transitions in a short tail suggests an artifact.
 fn artifact(len: usize, impossible: usize) -> bool {
-    len <= SHORT_TAIL && impossible >= 3 && impossible * 4 >= len
+    len <= SHORT_TAIL
+        && ((impossible >= 3 && impossible * 4 >= len)
+            || (impossible >= 5 && impossible * 6 >= len))
 }
 
 struct Profile {
@@ -219,7 +221,7 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
     let mut best: Option<Junction> = None;
     let mut prefix = None;
     for j in min_arm..=n.saturating_sub(min_arm) {
-        if a.valid(0..j) && a.score[j] >= min_arm as i32 {
+        if a.span.start == 0 && j <= a.span.end && a.score[j] >= min_arm as i32 {
             let value = a.score[j] + j as i32 * UNASSIGNED;
             if prefix.is_none_or(|(v, _)| value > v) {
                 prefix = Some((value, j));
@@ -227,7 +229,7 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
         }
         let Some((value, i)) = prefix else { continue };
         let suffix = b.score[n] - b.score[j];
-        if !b.valid(j..n) || suffix < min_arm as i32 {
+        if j < b.span.start || n > b.span.end || suffix < min_arm as i32 {
             continue;
         }
         let score = value + suffix - penalty - j as i32 * UNASSIGNED;
@@ -248,7 +250,9 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
             }
         }
     }
-    best
+    // Test the best-supported breakpoint itself. Moving it until the
+    // artifact rate falls below threshold would hide the terminal cluster.
+    best.filter(|j| a.valid(0..j.left) && b.valid(j.right..n))
 }
 
 fn piece(d: &Diagonal<'_>, p: &Profile, range: Range<usize>, fixed: Range<usize>) -> (Arm, Hit) {
@@ -287,9 +291,9 @@ pub(crate) fn valid_hit(query: &Prepared, hit: &Hit, reference: &CanonicalRefere
     let (mut i, mut x) = (hit.read.start, hit.reference.start);
     for op in &hit.ops {
         if matches!(op, AlignedOp::Match { .. }) {
-            let impossible = match (query.arm.conversion, query.bases()[i]) {
-                (MethConversion::C2T, b'C') => Some(b'T'),
-                (MethConversion::G2A, b'G') => Some(b'A'),
+            let impossible = match (query.arm.chemistry, query.bases()[i]) {
+                (ChemistryComparison::C2T, b'C') => Some(b'T'),
+                (ChemistryComparison::G2A, b'G') => Some(b'A'),
                 _ => None,
             };
             if let Some(base) = impossible
@@ -374,7 +378,7 @@ pub(crate) fn resolve(
     let global = global_split(mode, reference.base_count());
     for (a, pa) in arms.iter().zip(&profiles) {
         for (b, pb) in arms.iter().zip(&profiles) {
-            if xr(a.query.arm) != xr(b.query.arm)
+            if (mode != AnalysisMode::Dna && xr(a.query.arm) != xr(b.query.arm))
                 || (a.query.arm == b.query.arm
                     && a.projected_start == b.projected_start
                     && a.evidence == b.evidence)
@@ -423,19 +427,19 @@ mod tests {
 
     const OT: Arm = Arm {
         orientation: GenomicOrientation::Forward,
-        conversion: MethConversion::C2T,
+        chemistry: ChemistryComparison::C2T,
     };
     const OB: Arm = Arm {
         orientation: GenomicOrientation::Reverse,
-        conversion: MethConversion::G2A,
+        chemistry: ChemistryComparison::G2A,
     };
     const CTOB: Arm = Arm {
         orientation: GenomicOrientation::Forward,
-        conversion: MethConversion::G2A,
+        chemistry: ChemistryComparison::G2A,
     };
     const CTOT: Arm = Arm {
         orientation: GenomicOrientation::Reverse,
-        conversion: MethConversion::C2T,
+        chemistry: ChemistryComparison::C2T,
     };
 
     fn reference(seq: &[u8]) -> CanonicalReference {

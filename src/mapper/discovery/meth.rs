@@ -1,4 +1,4 @@
-//! Zero-based WGBS candidate discovery using centered Open Syncmer + 34-bit Huffman seeds.
+//! Unrestricted placement fallback using the shared Format-5 syncmer index.
 //!
 //! Keeps 4-letter placement and conversion-rival rescoring authoritative downstream,
 //! while extending deduplicated diagonals symmetrically in 3-letter space and retaining
@@ -16,8 +16,8 @@ use crate::input::ReadRole;
 use crate::mapper::error::MapperError;
 use crate::mapper::policy::{scaled, SearchPolicy};
 use crate::reference::CanonicalReference;
-use crate::search::batch::ContigCursor;
 use crate::search::meth::MethScratch;
+use crate::search::ContigCursor;
 use crate::search::SearchIndex;
 
 /// Lost bits that end symmetric ungapped extension (matches `assess.rs`).
@@ -103,10 +103,16 @@ impl Scan for CountMismatches {
     }
 }
 
-/// Working memory upper bound for WGBS discovery across one template.
+// Raw hits live in a separate buffer from the retained, merged windows.
+// Keep room for one full posting list, including diagnostic overrides.
+fn raw_capacity(symbols: usize) -> usize {
+    (candidate::anchors_per_base().saturating_mul(symbols)).max(candidate::max_postings())
+}
+
+/// Working memory upper bound for shared discovery across one template.
 pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let seed_limit = candidate::anchors_per_base().saturating_mul(symbols);
-    let raw_cap = candidate::seed_capacity(symbols);
+    let raw_cap = raw_capacity(symbols);
     // Each flush may append a full batch to the previous truncated output.
     // The old and new windows coexist with the ordering keys during merging.
     let merged_peak = seed_limit.saturating_add(raw_cap);
@@ -479,6 +485,118 @@ fn select_meth(
     Ok((selected, false))
 }
 
+/// A short template or periodic sequence may have no 17-base syncmer.
+/// Scan a bounded reference directly for shorter exact support. This path
+/// uses the canonical packed bases, never a second on-disk index.
+fn rescue_short_support(
+    reference: &CanonicalReference,
+    queries: &[SearchRoute],
+    hits: &mut Vec<CandidateWindow>,
+) -> bool {
+    use crate::reference::packed_base_at;
+    const MAX_SCAN: u64 = 2 << 20;
+    // On very small references we can also afford to cover internal
+    // periodic intervals that lack syncmers but have seeded flanks.
+    const MAX_SUPPLEMENT: u64 = 4096;
+    if !hits.is_empty() && reference.base_count() > MAX_SUPPLEMENT {
+        return false;
+    }
+    if reference.base_count() > MAX_SCAN {
+        return true;
+    }
+    // Require one more base than the information needed to locate a
+    // reference position. Random 8-mers flood larger references and can
+    // crowd a genuine mate out of the corridor search.
+    let position_bits = u64::BITS - reference.base_count().saturating_sub(1).leading_zeros();
+    let k = (position_bits.div_ceil(2) as usize + 1).max(SearchPolicy::MIN_SEED);
+    let mask = (1_u32 << (2 * k)) - 1;
+    hits.reserve_exact(
+        queries
+            .iter()
+            .map(|q| q.bases.len() * candidate::anchors_per_base())
+            .sum(),
+    );
+    let mut limited = false;
+    for (query, route) in queries.iter().enumerate() {
+        // Link offsets by low bits of the exact word. The full-word comparison
+        // below disambiguates collisions before any hit can be emitted.
+        let mut first = [usize::MAX; 1024];
+        let mut entries = Vec::with_capacity(route.bases.len());
+        for (start, bases) in route.bases.windows(k).enumerate() {
+            let Some(key) = bases.iter().try_fold(0_u32, |word, &base| {
+                route
+                    .space()
+                    .digit(base)
+                    .map(|d| (word << 2) | u32::from(d))
+            }) else {
+                continue;
+            };
+            let head = &mut first[key as usize & 1023];
+            entries.push((key, start, *head));
+            *head = entries.len() - 1;
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        let from = hits.len();
+        let limit = from + route.bases.len() * candidate::anchors_per_base();
+        #[cfg(feature = "diagnostics")]
+        let mut examined = vec![(0_usize, 0_usize); route.bases.len()];
+        'contigs: for (id, contig) in reference.contigs().iter().enumerate() {
+            let mut word = 0_u32;
+            let mut valid = 0;
+            for i in 0..contig.base_length {
+                let code = packed_base_at(reference.packed_bases(), contig.base_offset + i);
+                if !code.is_power_of_two() {
+                    valid = 0;
+                    continue;
+                }
+                word = ((word << 2) | code.trailing_zeros()) & mask;
+                valid += 1;
+                if valid < k {
+                    continue;
+                }
+                let mut link = first[word as usize & 1023];
+                while let Some(&(key, offset, next)) = entries.get(link) {
+                    link = next;
+                    if key != word {
+                        continue;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        examined[offset].0 += 1;
+                        examined[offset].1 += usize::from(hits.len() < limit);
+                    }
+                    if hits.len() == limit {
+                        for hit in &mut hits[from..] {
+                            hit.sampling =
+                                Sampling::WORD_UNEXAMINED.union(Sampling::WORD_TIES_DROPPED);
+                        }
+                        limited = true;
+                        break 'contigs;
+                    }
+                    hits.push(CandidateWindow {
+                        query,
+                        contig_id: id as u64,
+                        query_start: offset,
+                        query_end: offset + k,
+                        support_reference_start: i + 1 - k as u64,
+                        support_reference_end: i + 1,
+                        mismatches: Mismatches::default(),
+                        sampling: Sampling::NONE,
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        for (_, offset, _) in entries {
+            let (seen, kept) = examined[offset];
+            crate::diagnostics::WordTally::default().finish(seen, seen, kept);
+        }
+    }
+    limited
+}
+
 pub(super) fn discover(
     reference: &CanonicalReference,
     indexes: &[SearchIndex],
@@ -492,7 +610,7 @@ pub(super) fn discover(
     let paired = queries.iter().any(|q| q.role() == Some(ReadRole::R1))
         && queries.iter().any(|q| q.role() == Some(ReadRole::R2));
     let seed_limit = candidate::anchors_per_base() * count;
-    let raw_cap = candidate::seed_capacity(count);
+    let raw_cap = raw_capacity(count);
     let post_limit = candidate::max_postings();
     let sample = scaled(SearchPolicy::COMMON_SAMPLE, 16);
 
@@ -511,7 +629,7 @@ pub(super) fn discover(
         let index = indexes
             .iter()
             .find(|index| index.space() == query.space())
-            .expect("validated WGBS search component");
+            .expect("validated Format-5 search component");
         index
             .matching_meth_seeds(
                 &query.bases,
@@ -557,6 +675,17 @@ pub(super) fn discover(
         &mut seeds,
         seed_limit,
     )?;
+    let dna = queries[0].space() == crate::search::SearchSpace::Dna;
+    if dna {
+        let previous = seeds.len();
+        unexamined |= rescue_short_support(reference, queries, &mut seeds);
+        if previous != seeds.len() {
+            // Short rescues provide only exact support. Let the placement
+            // solver extend them without treating flanking Ns as seeds.
+            merge_windows(reference, &sym_packed, &mut seeds)?;
+            truncated |= candidate::truncate(&mut seeds, seed_limit);
+        }
+    }
     if truncated {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::seed_limit_reached();
@@ -575,18 +704,24 @@ pub(super) fn discover(
     let lengths = candidate::observed_lengths(queries);
     let limits = Selection::default();
     let mut ranking = Ranking::new(reference, queries, &seeds, lengths, max_mate_gap, limits)?;
-    let (mut selected, anchor_budget_reached) = select_meth(
-        reference,
-        &seeds,
-        queries,
-        &sym_packed,
-        &mut ranking,
-        lengths,
-        limits,
-    )?;
+    let (mut selected, anchor_budget_reached) = if dna {
+        candidate::select(&seeds, queries, &mut ranking, lengths, limits)?
+    } else {
+        select_meth(
+            reference,
+            &seeds,
+            queries,
+            &sym_packed,
+            &mut ranking,
+            lengths,
+            limits,
+        )?
+    };
     #[cfg(feature = "diagnostics")]
     let primary = selected.len();
-    if paired {
+    if paired && dna {
+        selected.extend(mate::rescue(&mut ranking, max_mate_gap)?);
+    } else if paired {
         selected.extend(mate::rescue_symmetric(
             &mut ranking,
             &sym_packed,

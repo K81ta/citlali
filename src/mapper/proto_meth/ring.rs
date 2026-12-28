@@ -194,7 +194,10 @@ impl Slot {
             Stage::Verify => {
                 for candidate in self.table.pending() {
                     // Worse than the current runner-up cannot change either rank.
-                    let clip = !config.neutral && config.isolated_errors != 0 && len >= 100;
+                    let clip = !config.neutral
+                        && query.arm.chemistry != super::ChemistryComparison::Dna
+                        && config.isolated_errors != 0
+                        && len >= 100;
                     let limit = h
                         .second
                         .map_or(u32::MAX, |s| config.model.perfect_score.abs_diff(s));

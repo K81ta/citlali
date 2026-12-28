@@ -1,4 +1,4 @@
-//! Certified-margin bisulfite mapping. Each arm searches one oriented conversion.
+//! Certified-margin DNA and bisulfite mapping. Each arm searches one oriented alphabet.
 //! The pipeline compares them in physical fragment order before assigning confidence.
 pub(crate) mod pipeline;
 pub(crate) mod stats;
@@ -13,8 +13,8 @@ pub(crate) mod residual;
 pub(crate) mod ring;
 pub(crate) mod verify;
 
-use super::align::MethConversion;
 use super::model::GenomicOrientation;
+use crate::fragment_record::ChemistryComparison;
 use crate::search::SearchSpace;
 
 const MAX_BASES: usize = 384;
@@ -22,14 +22,15 @@ const MAX_BASES: usize = 384;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Arm {
     pub(crate) orientation: GenomicOrientation,
-    pub(crate) conversion: MethConversion,
+    pub(crate) chemistry: ChemistryComparison,
 }
 
 impl Arm {
     fn space(self) -> SearchSpace {
-        match self.conversion {
-            MethConversion::C2T => SearchSpace::C2t,
-            MethConversion::G2A => SearchSpace::G2a,
+        match self.chemistry {
+            ChemistryComparison::Dna => SearchSpace::Dna,
+            ChemistryComparison::C2T => SearchSpace::C2t,
+            ChemistryComparison::G2A => SearchSpace::G2a,
         }
     }
 }
