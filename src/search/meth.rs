@@ -1,4 +1,4 @@
-//! Centered Open Syncmer + 34→32-bit Huffman + sorted compact radix index for WGBS.
+//! Centered Open Syncmer + 34-bit Huffman + sorted compact radix index for WGBS.
 //!
 //! Used exclusively for `SearchSpace::C2t` and `SearchSpace::G2a`.
 //! `SearchSpace::Dna` stays on the existing q-gram layout unchanged.
@@ -102,25 +102,35 @@ fn hash_smer(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Reversible Murmur3 fmix32 bijection on `u32`.
+const KEY34_MASK: u64 = (1u64 << 34) - 1;
+const PERMUTE34_C1: u64 = 0x1_1ce4_e5b9;
+const PERMUTE34_C2: u64 = 0x3_1331_11eb;
+#[cfg(test)]
+const PERMUTE34_C1_INV: u64 = 0x3_3f11_9089;
+#[cfg(test)]
+const PERMUTE34_C2_INV: u64 = 0x2_d24d_8ec3;
+
+/// Mix all 34 Huffman bits bijectively before splitting the bucket and tag.
 #[inline]
-pub(crate) fn permute32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85eb_ca6b);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xc2b2_ae35);
-    x ^= x >> 16;
+pub(crate) fn permute34(mut x: u64) -> u64 {
+    x &= KEY34_MASK;
+    x ^= x >> 17;
+    x = x.wrapping_mul(PERMUTE34_C1) & KEY34_MASK;
+    x ^= x >> 15;
+    x = x.wrapping_mul(PERMUTE34_C2) & KEY34_MASK;
+    x ^= x >> 17;
     x
 }
 
-/// Exact inverse of `permute32` (used in tests to verify bijection).
 #[cfg(test)]
-pub(crate) fn unpermute32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7ed1_b41d);
-    x ^= (x >> 13) ^ (x >> 26);
-    x = x.wrapping_mul(0xa5cb_9243);
-    x ^= x >> 16;
+pub(crate) fn unpermute34(mut x: u64) -> u64 {
+    x &= KEY34_MASK;
+    x ^= x >> 17;
+    x = x.wrapping_mul(PERMUTE34_C2_INV) & KEY34_MASK;
+    x ^= x >> 15;
+    x ^= x >> 30;
+    x = x.wrapping_mul(PERMUTE34_C1_INV) & KEY34_MASK;
+    x ^= x >> 17;
     x
 }
 
@@ -138,19 +148,6 @@ impl MethGeometry {
         // Hard minimum gap between centered Open Syncmers is 4 bp.
         let posting_bound = base_count / 4;
         let expected = (base_count / 7).max(1);
-        let dir_bits = (expected / 6)
-            .max(1)
-            .ilog2()
-            .clamp(u32::from(MIN_DIR_BITS), u32::from(MAX_DIR_BITS)) as u8;
-        let core_rem_bits = 32 - dir_bits;
-        let full_tag_bits = core_rem_bits + 2;
-        let tag_width = if full_tag_bits <= 8 {
-            1
-        } else if full_tag_bits <= 16 {
-            2
-        } else {
-            4
-        };
         let coord_width = if base_count.saturating_sub(1) <= u64::from(u32::MAX) {
             4
         } else {
@@ -161,6 +158,29 @@ impl MethGeometry {
         } else {
             8
         };
+        let mut dir_bits = (expected / 6)
+            .max(1)
+            .ilog2()
+            .clamp(u32::from(MIN_DIR_BITS), u32::from(MAX_DIR_BITS))
+            as u8;
+        let tag_width_for = |d: u8| -> u8 {
+            match 34 - d {
+                0..=8 => 1,
+                9..=16 => 2,
+                _ => 4,
+            }
+        };
+        let est_bytes = |d: u8| -> u128 {
+            ((1u128 << d) + 1) * u128::from(offset_width)
+                + u128::from(expected) * u128::from(tag_width_for(d) + coord_width)
+        };
+        // Expand the directory if narrower tags cover the extra bytes.
+        for cand in [18u8, 26u8] {
+            if cand > dir_bits && est_bytes(cand) <= est_bytes(dir_bits) {
+                dir_bits = cand;
+            }
+        }
+        let tag_width = tag_width_for(dir_bits);
         Self {
             dir_bits,
             tag_width,
@@ -195,12 +215,11 @@ impl MethGeometry {
     }
 
     #[inline]
-    pub(crate) fn split_key(self, permuted32: u32, ext2: u8) -> (usize, u32) {
-        let rem_bits = 32 - self.dir_bits;
-        let bucket = (permuted32 >> rem_bits) as usize;
-        let core_rem = permuted32 & ((1u32 << rem_bits) - 1);
-        let tag34 = (core_rem << 2) | u32::from(ext2 & 3);
-        (bucket, tag34)
+    pub(crate) fn split_key(self, permuted34: u64) -> (usize, u32) {
+        let tag_bits = 34 - self.dir_bits;
+        let bucket = (permuted34 >> tag_bits) as usize;
+        let tag = (permuted34 & ((1u64 << tag_bits) - 1)) as u32;
+        (bucket, tag)
     }
 
     #[inline]
@@ -220,24 +239,18 @@ pub(super) fn build_memory_bound(base_count: u64) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SyncmerKey {
     pub(crate) start: usize,
-    pub(crate) permuted: u32,
-    pub(crate) ext2: u8,
-    pub(crate) has_ext2: bool,
-    pub(crate) bp32: u8,
-    pub(crate) bp34: u8,
+    pub(crate) permuted: u64,
+    pub(crate) matched_bp: u8,
 }
 
 #[inline]
-fn extract_huffman_key(symbols: &[u8], require_full_34: bool) -> Option<(u32, u8, bool, u8, u8)> {
+fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8)> {
     let mut acc = 0u64;
     let mut nbits = 0u32;
     let mut consumed = 0usize;
-    let mut bp32 = 0u8;
-    let mut bp34 = 0u8;
 
-    // Fast path: encode 4 definite symbols at a time while strictly below 24 bits
-    // so every consumed symbol is guaranteed completely inside top32 (and top34).
-    while nbits <= 24 && consumed + 4 <= symbols.len() {
+    // Four symbols add at most eight bits, so all four fit in the key.
+    while nbits <= 26 && consumed + 4 <= symbols.len() {
         let s0 = symbols[consumed];
         let s1 = symbols[consumed + 1];
         let s2 = symbols[consumed + 2];
@@ -253,10 +266,9 @@ fn extract_huffman_key(symbols: &[u8], require_full_34: bool) -> Option<(u32, u8
         acc = (acc << len) | u64::from(bits);
         nbits += u32::from(len);
         consumed += 4;
-        bp32 = consumed as u8;
-        bp34 = consumed as u8;
     }
 
+    let mut matched_bp = consumed as u8;
     while nbits < 34 && consumed < symbols.len() {
         let sym = symbols[consumed];
         if sym >= 3 {
@@ -266,33 +278,20 @@ fn extract_huffman_key(symbols: &[u8], require_full_34: bool) -> Option<(u32, u8
         let next = nbits + clen;
         acc = (acc << clen) | HUFF_CODE[usize::from(sym)];
         consumed += 1;
-        if next <= 32 {
-            bp32 = consumed as u8;
-        }
         if next <= 34 {
-            bp34 = consumed as u8;
+            matched_bp += 1;
         }
         nbits = next;
     }
 
-    if require_full_34 {
-        if nbits < 34 {
-            return None;
-        }
-    } else if nbits < 32 {
+    if nbits < 34 {
         return None;
     }
-
-    let top32 = (acc >> (nbits - 32)) as u32;
-    let (ext2, has_ext2, bp34) = if nbits >= 34 {
-        (((acc >> (nbits - 34)) & 3) as u8, true, bp34)
-    } else {
-        (0, false, bp32)
-    };
-    Some((permute32(top32), ext2, has_ext2, bp32, bp34))
+    let key34 = (acc >> (nbits - 34)) & KEY34_MASK;
+    Some((permute34(key34), matched_bp))
 }
 
-/// Shared anchor selection and 34→32-bit Huffman key extraction used identically
+/// Shared anchor selection and 34-bit Huffman key extraction used identically
 /// by both reference index construction and read discovery.
 ///
 /// `symbols` must contain Huffman symbols `0, 1, 2` or `AMBIGUOUS`.
@@ -300,7 +299,6 @@ fn extract_huffman_key(symbols: &[u8], require_full_34: bool) -> Option<(u32, u8
 pub(crate) fn for_each_syncmer_key(
     symbols: &[u8],
     emit_end: usize,
-    require_full_34: bool,
     mut visit: impl FnMut(SyncmerKey),
 ) {
     if symbols.len() < SYNCMER_K || emit_end == 0 {
@@ -340,16 +338,11 @@ pub(crate) fn for_each_syncmer_key(
             && hashes[(base + 5) % SYNCMER_M] >= center
             && hashes[(base + 6) % SYNCMER_M] >= center
         {
-            if let Some((permuted, ext2, has_ext2, bp32, bp34)) =
-                extract_huffman_key(&symbols[start..], require_full_34)
-            {
+            if let Some((permuted, matched_bp)) = extract_huffman_key(&symbols[start..]) {
                 visit(SyncmerKey {
                     start,
                     permuted,
-                    ext2,
-                    has_ext2,
-                    bp32,
-                    bp34,
+                    matched_bp,
                 });
             }
         }
@@ -458,7 +451,7 @@ fn scan_reference(
             let emit_len = (BATCH as u64).min(contig.base_length - local_start);
             let fill_end = (begin + local_start + emit_len + KEY_LOOKAHEAD as u64).min(end);
             digits.fill(begin + local_start, fill_end, buf);
-            for_each_syncmer_key(buf, emit_len as usize, true, |key| {
+            for_each_syncmer_key(buf, emit_len as usize, |key| {
                 visit(key, begin + local_start + key.start as u64);
             });
             local_start += emit_len;
@@ -512,7 +505,7 @@ pub(super) fn build_component(
 
     // Pass 1: count anchors per radix bucket.
     scan_reference(reference, &digits, &mut buf, |key, _| {
-        let (bucket, _) = geometry.split_key(key.permuted, key.ext2);
+        let (bucket, _) = geometry.split_key(key.permuted);
         let cell = &mut directory[(bucket + 1) * offset_width..];
         let count = number(cell, offset_width);
         put(cell, offset_width, count + 1);
@@ -539,12 +532,12 @@ pub(super) fn build_component(
 
     // Pass 2: scatter into final posting ranges using directory ends as cursors.
     scan_reference(reference, &digits, &mut buf, |key, global_pos| {
-        let (bucket, tag34) = geometry.split_key(key.permuted, key.ext2);
+        let (bucket, tag) = geometry.split_key(key.permuted);
         let cell = &mut directory[(bucket + 1) * offset_width..];
         let offset = number(cell, offset_width) - 1;
         put(cell, offset_width, offset);
         let record = &mut postings[offset as usize * posting_width..];
-        write_uint(record, tag_width, u64::from(tag34));
+        write_uint(record, tag_width, u64::from(tag));
         write_uint(&mut record[tag_width..], coord_width, global_pos);
     })?;
 
@@ -718,10 +711,8 @@ pub(super) struct MethIndex {
 struct QueryKey {
     start: usize,
     bucket: usize,
-    tag34: u32,
-    has_ext2: bool,
-    bp32: u8,
-    bp34: u8,
+    tag: u32,
+    matched_bp: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -734,7 +725,6 @@ struct BucketRange {
 struct MatchRange {
     lo: usize,
     hi: usize,
-    matched_bp: u8,
 }
 
 #[derive(Default)]
@@ -907,59 +897,23 @@ impl MethIndex {
     fn isolate(&self, key: QueryKey, range: BucketRange) -> MatchRange {
         let len = range.end - range.start;
         if len == 0 {
-            return MatchRange {
-                lo: 0,
-                hi: 0,
-                matched_bp: key.bp32,
-            };
+            return MatchRange { lo: 0, hi: 0 };
         }
-        let base_tag = key.tag34 & !3;
-        let end_tag32 = base_tag + 4;
         if len <= LINEAR_BUCKET_LIMIT {
-            let mut lo34 = usize::MAX;
-            let mut hi34 = 0usize;
-            let mut lo32 = usize::MAX;
-            let mut hi32 = 0usize;
-            let pw = self.geometry.posting_width();
-            let tw = usize::from(self.geometry.tag_width);
-            let postings = self.postings();
+            let mut matches = MatchRange { lo: 0, hi: 0 };
             for idx in range.start..range.end {
-                let tag = read_tag(&postings[idx * pw..idx * pw + tw], tw);
-                if tag >= end_tag32 {
+                let tag = self.tag_at(idx);
+                if tag > key.tag {
                     break;
                 }
-                if tag >= base_tag {
-                    if lo32 == usize::MAX {
-                        lo32 = idx;
+                if tag == key.tag {
+                    if matches.hi == 0 {
+                        matches.lo = idx;
                     }
-                    hi32 = idx + 1;
-                    if key.has_ext2 && tag == key.tag34 {
-                        if lo34 == usize::MAX {
-                            lo34 = idx;
-                        }
-                        hi34 = idx + 1;
-                    }
+                    matches.hi = idx + 1;
                 }
             }
-            if lo34 != usize::MAX {
-                MatchRange {
-                    lo: lo34,
-                    hi: hi34,
-                    matched_bp: key.bp34,
-                }
-            } else if lo32 != usize::MAX {
-                MatchRange {
-                    lo: lo32,
-                    hi: hi32,
-                    matched_bp: key.bp32,
-                }
-            } else {
-                MatchRange {
-                    lo: 0,
-                    hi: 0,
-                    matched_bp: key.bp32,
-                }
-            }
+            matches
         } else {
             // Binary search directly on the sorted tag column in the bucket.
             let lower_bound = |lo: usize, hi: usize, target: u32| -> usize {
@@ -974,36 +928,17 @@ impl MethIndex {
                 }
                 a
             };
-            if key.has_ext2 {
-                let lo34 = lower_bound(range.start, range.end, key.tag34);
-                let hi34 = lower_bound(lo34, range.end, key.tag34 + 1);
-                if lo34 < hi34 {
-                    return MatchRange {
-                        lo: lo34,
-                        hi: hi34,
-                        matched_bp: key.bp34,
-                    };
-                }
-            }
-            let lo32 = lower_bound(range.start, range.end, base_tag);
-            let hi32 = lower_bound(lo32, range.end, end_tag32);
-            if lo32 < hi32 {
-                MatchRange {
-                    lo: lo32,
-                    hi: hi32,
-                    matched_bp: key.bp32,
-                }
+            let lo = lower_bound(range.start, range.end, key.tag);
+            let hi = lower_bound(lo, range.end, key.tag + 1);
+            if lo < hi {
+                MatchRange { lo, hi }
             } else {
-                MatchRange {
-                    lo: 0,
-                    hi: 0,
-                    matched_bp: key.bp32,
-                }
+                MatchRange { lo: 0, hi: 0 }
             }
         }
     }
 
-    /// Look up all centered Open Syncmer 34→32-bit Huffman keys in `query`.
+    /// Look up all centered Open Syncmer 34-bit Huffman keys in `query`.
     /// Uses two-stage batched prefetching and exact tag isolation within sorted buckets.
     pub(crate) fn matching_seeds(
         &self,
@@ -1020,15 +955,13 @@ impl MethIndex {
         scratch.keys.clear();
         let geometry = self.geometry;
         let keys = &mut scratch.keys;
-        for_each_syncmer_key(&scratch.symbols, scratch.symbols.len(), false, |k| {
-            let (bucket, tag34) = geometry.split_key(k.permuted, k.ext2);
+        for_each_syncmer_key(&scratch.symbols, scratch.symbols.len(), |k| {
+            let (bucket, tag) = geometry.split_key(k.permuted);
             keys.push(QueryKey {
                 start: k.start,
                 bucket,
-                tag34,
-                has_ext2: k.has_ext2,
-                bp32: k.bp32,
-                bp34: k.bp34,
+                tag,
+                matched_bp: k.matched_bp,
             });
         });
         if scratch.keys.is_empty() {
@@ -1048,7 +981,7 @@ impl MethIndex {
             scratch.buckets.push(self.bucket_range(key.bucket));
         }
 
-        // Stage 2: prefetch postings and isolate exact 34-bit / 32-bit tag ranges.
+        // Stage 2: prefetch postings and isolate exact 34-bit tag ranges.
         scratch.matches.clear();
         scratch.matches.reserve(scratch.keys.len());
         for &bucket in scratch.buckets.iter().take(POSTINGS_LEAD) {
@@ -1108,7 +1041,7 @@ impl MethIndex {
                 }
                 consume(MethWordMatches {
                     start: key.start,
-                    matched_bp: m.matched_bp,
+                    matched_bp: key.matched_bp,
                     available,
                     examined,
                     globals,
@@ -1122,7 +1055,7 @@ impl MethIndex {
                 }
                 consume(MethWordMatches {
                     start: key.start,
-                    matched_bp: m.matched_bp,
+                    matched_bp: key.matched_bp,
                     available,
                     examined: available,
                     globals,
@@ -1169,13 +1102,13 @@ mod tests {
 
     #[test]
     fn a_repeat_in_the_same_large_bucket_does_not_cap_a_unique_key() {
-        // Different cores with the same high byte after permute32.
-        let repeats = "GGAAAGAGGAGAAGGAAN".repeat(40);
-        let unique = "GAGGAGGGGGGAAAAAA";
+        // Distinct keys with the same high byte after permute34.
+        let repeats = "GAGGAGGGGGGAAGAGAN".repeat(40);
+        let unique = "GAGGAGGGGGGAAGAGG";
         let index = c2t_index(&format!("{repeats}{unique}"));
         assert_eq!(index.geometry().dir_bits, 8);
         assert_eq!(index.posting_count(), 41);
-        let range = index.bucket_range(244);
+        let range = index.bucket_range(64);
         assert_eq!(range.end - range.start, 41);
         let mut hits = Vec::new();
         index
@@ -1195,16 +1128,16 @@ mod tests {
     }
 
     #[test]
-    fn exact_extension_precedes_core_fallback_on_mutation_or_read_end() {
+    fn only_complete_exact_34_bit_keys_match() {
         // Sixteen A/G bases encode exactly 32 bits. A and G add 10 and 11.
         let core = "GGAAAGAGGAGAAGGA";
         let index = c2t_index(&format!("{core}AN{core}G"));
-        for (suffix, span, expected) in [
-            ("A", 17, &[0_u64][..]),
-            ("G", 17, &[18][..]),
-            ("TT", 16, &[0, 18][..]),
-            ("T", 16, &[0, 18][..]),
-            ("", 16, &[0, 18][..]),
+        for (suffix, expected) in [
+            ("A", &[0_u64][..]),
+            ("G", &[18][..]),
+            ("TT", &[][..]),
+            ("T", &[][..]),
+            ("", &[][..]),
         ] {
             let mut hits = Vec::new();
             index
@@ -1214,7 +1147,7 @@ mod tests {
                     0,
                     &mut MethScratch::default(),
                     |word| {
-                        assert_eq!((word.start, word.matched_bp), (0, span));
+                        assert_eq!((word.start, word.matched_bp), (0, 17));
                         assert_eq!(word.available, expected.len());
                         hits.extend_from_slice(word.globals);
                         Ok(())
@@ -1226,16 +1159,16 @@ mod tests {
     }
 
     #[test]
-    fn permute32_is_bijective_and_invertible() {
+    fn permute34_is_bijective_and_invertible() {
         let mut state = 0x1234_5678_9abc_def0_u64;
-        for sample in (0..1024u32)
-            .chain([u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7fff_ffff])
-            .chain((0..50_000).map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                (state >> 32) as u32
-            }))
-        {
-            assert_eq!(unpermute32(permute32(sample)), sample);
+        let corners = [0, 1, KEY34_MASK, KEY34_MASK - 1, 1 << 33, (1 << 33) - 1];
+        for sample in corners.into_iter().chain((0..50_000).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state >> 30
+        })) {
+            let permuted = permute34(sample);
+            assert!(permuted <= KEY34_MASK);
+            assert_eq!(unpermute34(permuted), sample);
         }
     }
 
@@ -1244,7 +1177,7 @@ mod tests {
         for sym in 0..3u8 {
             let seq = vec![sym; 200];
             let mut count = 0usize;
-            for_each_syncmer_key(&seq, seq.len(), false, |_| count += 1);
+            for_each_syncmer_key(&seq, seq.len(), |_| count += 1);
             assert_eq!(count, 0, "sym={sym}");
         }
     }
@@ -1276,26 +1209,34 @@ mod tests {
     }
 
     #[test]
-    fn split_terminal_huffman_symbol_is_excluded_from_matched_bp() {
-        // 31 bits of Y (0) followed by A (10): bit 32 is the leading 1 of A,
-        // so bp32 must stay 31 (not 32), while bp34 reaches 32 (33 bits total).
-        let mut seq = vec![0u8; 31];
-        seq.push(1); // A -> 10
-        seq.push(0); // Y -> 0 (bit 34)
-        let (perm, ext2, has_ext2, bp32, bp34) = extract_huffman_key(&seq, false).unwrap();
-        assert_eq!(unpermute32(perm), 1); // 31 zeros followed by leading 1
-        assert!(has_ext2);
-        assert_eq!(ext2, 0b00); // second bit of A (0) followed by Y (0)
-        assert_eq!(bp32, 31);
-        assert_eq!(bp34, 33);
+    fn mouse_scale_geometry_uses_one_byte_tags() {
+        let g = MethGeometry::new(2_730_871_774);
+        assert_eq!((g.dir_bits, g.tag_width, g.posting_width()), (26, 1, 5));
+    }
 
-        // If the trailing Y is absent, total bits = 33 -> has_ext2 is false, bp32 = 31.
-        let (perm2, ext2_b, has_ext2_b, bp32_b, bp34_b) =
-            extract_huffman_key(&seq[..32], false).unwrap();
-        assert_eq!(perm2, perm);
-        assert!(!has_ext2_b);
-        assert_eq!(ext2_b, 0);
-        assert_eq!(bp32_b, 31);
-        assert_eq!(bp34_b, 31);
+    #[test]
+    fn ten_megabase_geometry_uses_two_byte_tags() {
+        let g = MethGeometry::new(10_000_000);
+        assert_eq!((g.dir_bits, g.tag_width, g.posting_width()), (18, 2, 6));
+    }
+
+    #[test]
+    fn small_fixtures_keep_the_minimum_directory() {
+        for bases in [0, 1, 10_000] {
+            let g = MethGeometry::new(bases);
+            assert_eq!((g.dir_bits, g.tag_width, g.posting_width()), (8, 4, 8));
+        }
+    }
+
+    #[test]
+    fn split_terminal_huffman_symbol_is_excluded_from_matched_bp() {
+        let mut seq = vec![0u8; 31];
+        seq.extend([1, 0]); // 31 Y followed by A (10) and Y (0).
+        assert_eq!(extract_huffman_key(&seq), Some((permute34(0b100), 33)));
+        assert_eq!(extract_huffman_key(&seq[..32]), None);
+
+        let mut split = vec![0u8; 33];
+        split.push(1); // Only the leading bit of A fits.
+        assert_eq!(extract_huffman_key(&split), Some((permute34(1), 33)));
     }
 }

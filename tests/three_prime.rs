@@ -254,7 +254,7 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
     let root = dir.path();
     let reference = root.join("ref");
     let fasta = root.join("copies.fa");
-    // R1 covers [8,40); R2 covers [24,54). Both read the three
+    // R1 covers [0,40); R2 covers [24,54). Both read the three
     // distinguishing sites in [34,40), the ordinary R1 3′ interval.
     let mut decoy = REFERENCE.to_vec();
     for i in [34, 36, 39] {
@@ -285,7 +285,7 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
     let converted = converted_reference();
     let [r1, r2] = write_pair(
         root,
-        &converted[8..40],
+        &converted[0..40],
         &reverse_complement(&converted[24..54]),
     );
     // R2 keeps its evidence when only R1 is trimmed.

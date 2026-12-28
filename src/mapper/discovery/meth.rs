@@ -1,4 +1,4 @@
-//! Zero-based WGBS candidate discovery using centered Open Syncmer + 34→32-bit Huffman seeds.
+//! Zero-based WGBS candidate discovery using centered Open Syncmer + 34-bit Huffman seeds.
 //!
 //! Keeps 4-letter placement and conversion-rival rescoring authoritative downstream,
 //! while extending deduplicated diagonals symmetrically in 3-letter space and retaining
@@ -127,7 +127,7 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     // MethScratch symbols, QueryKey, BucketRange and MatchRange, including
     // capacity growth, plus the largest posting sample.
     let meth_scratch = symbols
-        .saturating_mul(2 * (1 + 24 + 16 + 24))
+        .saturating_mul(2 * (1 + 24 + 16 + 16))
         .saturating_add(
             candidate::max_postings()
                 .max(scaled(SearchPolicy::COMMON_SAMPLE, 16))

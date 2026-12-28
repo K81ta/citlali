@@ -74,9 +74,9 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
     ] {
         for layout in 0..3 {
             let length = match layout {
-                0 => 24,
-                1 => 36,
-                _ => 72,
+                0 => 32,
+                1 => 48,
+                _ => 96,
             };
             let mut fragment = reference_bases[64..64 + length].to_vec();
             for b in &mut fragment {
@@ -92,11 +92,11 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
             }
             let r1 = temp.path().join("r1.fq");
             let r2 = temp.path().join("r2.fq");
-            fastq(&r1, &fragment[..24]);
+            fastq(&r1, &fragment[..32]);
             let source = if layout == 0 {
                 FastqInput::single(r1)
             } else {
-                fastq(&r2, &reverse_complement(&fragment[length - 24..]));
+                fastq(&r2, &reverse_complement(&fragment[length - 32..]));
                 FastqInput::paired(r1, r2)
             };
             let mut reader = InputReader::new(vec![source], 4096).unwrap();
@@ -121,16 +121,16 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
             let key = match layout {
                 0 => FragmentRelation::SingleEnd,
                 1 => FragmentRelation::Overlap {
-                    r2_start_r1_index: 12,
+                    r2_start_r1_index: 16,
                 },
                 _ => FragmentRelation::Separated,
             };
             let expected = if layout < 2 {
                 vec![(0, length, 64, 64 + length)]
             } else if orientation == Forward {
-                vec![(0, 24, 64, 88), (24, 48, 112, 136)]
+                vec![(0, 32, 64, 96), (32, 64, 128, 160)]
             } else {
-                vec![(0, 24, 112, 136), (24, 48, 64, 88)]
+                vec![(0, 32, 128, 160), (32, 64, 64, 96)]
             };
             let result = mapper.map().unwrap();
             let placement = result.best.unwrap();

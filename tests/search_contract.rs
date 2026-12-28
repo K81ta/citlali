@@ -206,26 +206,47 @@ fn meth_key(run: &[u8]) -> Option<u64> {
         return None;
     }
     let mut bits = run.iter().flat_map(|&sym| match sym {
-        0 => &[0_u32][..],
+        0 => &[0_u64][..],
         1 => &[1, 0],
         2 => &[1, 1],
         _ => unreachable!(),
     });
-    let mut take = |n| (0..n).try_fold(0_u32, |x, _| Some((x << 1) | *bits.next()?));
-    let x = take(32)?;
-    let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
-    let x = (x ^ (x >> 13)).wrapping_mul(0xc2b2ae35);
-    Some((u64::from(x ^ (x >> 16)) << 2) | u64::from(take(2)?))
+    const KEY34_MASK: u64 = (1u64 << 34) - 1;
+    const PERMUTE34_C1: u64 = 0x1_1ce4_e5b9;
+    const PERMUTE34_C2: u64 = 0x3_1331_11eb;
+    let mut take = |n| (0..n).try_fold(0_u64, |x, _| Some((x << 1) | *bits.next()?));
+    let x = take(34)? & KEY34_MASK;
+    let x = (x ^ (x >> 17)).wrapping_mul(PERMUTE34_C1) & KEY34_MASK;
+    let x = (x ^ (x >> 15)).wrapping_mul(PERMUTE34_C2) & KEY34_MASK;
+    Some(x ^ (x >> 17))
 }
 
 fn check_meth(bytes: &[u8], contigs: &[&[u8]], space: SearchSpace) {
     let bases = contigs.iter().map(|c| c.len() as u64).sum::<u64>();
-    let dir_bits = ((bases / 7).max(1) / 6).max(1).ilog2().clamp(8, 26) as u8;
-    let tag_bits = 34 - dir_bits;
-    let tag_width = tag_bits.div_ceil(8).next_power_of_two();
+    let expected = (bases / 7).max(1);
     let width = |n| if n <= u64::from(u32::MAX) { 4_u8 } else { 8 };
     let offset_width = width(bases / 4);
     let coord_width = width(bases.saturating_sub(1));
+    let mut dir_bits = (expected / 6).max(1).ilog2().clamp(8, 26) as u8;
+    let tag_width_for = |d: u8| -> u8 {
+        match 34 - d {
+            0..=8 => 1,
+            9..=16 => 2,
+            _ => 4,
+        }
+    };
+    let est_bytes = |d: u8| -> u128 {
+        ((1u128 << d) + 1) * u128::from(offset_width)
+            + u128::from(expected) * u128::from(tag_width_for(d) + coord_width)
+    };
+    // Expand the directory if narrower tags cover the extra bytes.
+    for cand in [18u8, 26u8] {
+        if cand > dir_bits && est_bytes(cand) <= est_bytes(dir_bits) {
+            dir_bits = cand;
+        }
+    }
+    let tag_width = tag_width_for(dir_bits);
+    let tag_bits = 34 - dir_bits;
     let (code, alphabet) = match space {
         SearchSpace::C2t => (1, [b"CT".as_slice(), b"A", b"G"]),
         SearchSpace::G2a => (2, [b"AG".as_slice(), b"C", b"T"]),
