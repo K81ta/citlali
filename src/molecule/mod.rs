@@ -1,7 +1,7 @@
 //! One transient physical-template sort. BAM takes its duplicate states from it,
 //! and methylation its molecules.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 use crate::fragment_record::{
@@ -30,13 +30,15 @@ pub struct MoleculeSummary {
     pub key_counts: Option<MoleculeKeyCounts>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
 struct Candidate {
     key: Vec<u8>,
     payload: CandidatePayload,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
 enum CandidatePayload {
     Fragment {
         has_confident_source: bool,
@@ -56,8 +58,7 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.extend(&candidate.key)?;
-        Ok(())
+        out.extend(&candidate.key)
     }
     fn encode_tie_key(
         &self,
@@ -71,7 +72,7 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
             ..
         } = &candidate.payload
         {
-            out.extend(&[u8::from(!has_confident_source)])?;
+            out.push(u8::from(!has_confident_source))?;
             out.extend(&(u64::MAX - phred_total).to_be_bytes())?;
             out.extend(&ordinal.to_be_bytes())?;
         }
@@ -82,10 +83,31 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.postcard(candidate)
+        match &candidate.payload {
+            CandidatePayload::Fragment { evidence, .. } => out.postcard(evidence),
+            CandidatePayload::EndpointBlocked => Ok(()),
+        }
     }
-    fn decode_record(&self, encoded: &[u8]) -> Result<Candidate, String> {
-        postcard::from_bytes(encoded).map_err(|error| error.to_string())
+}
+
+impl CandidatePayload {
+    fn decode(tie: &[u8], payload: &[u8]) -> Result<Self, String> {
+        // The marker sorts before any fragment and needs no payload.
+        if tie.is_empty() && payload.is_empty() {
+            return Ok(Self::EndpointBlocked);
+        }
+        let [confidence @ 0..=1, rank @ ..] = tie else {
+            return Err("invalid molecule confidence".into());
+        };
+        let (quality, ordinal) = rank.split_first_chunk().ok_or("short molecule rank")?;
+        Ok(Self::Fragment {
+            has_confident_source: *confidence == 0,
+            phred_total: u64::MAX - u64::from_be_bytes(*quality),
+            ordinal: u64::from_be_bytes(
+                ordinal.try_into().map_err(|_| "invalid molecule ordinal")?,
+            ),
+            evidence: postcard::from_bytes(payload).map_err(|error| error.to_string())?,
+        })
     }
 }
 
@@ -271,23 +293,25 @@ impl<'a> MoleculeConsumer<'a> {
         };
         let mut group_ordinal = 0_u64;
         let mut pending = None::<PendingGroup>;
+        // Only the current group's key must survive past a merge callback.
+        let mut group_key = Vec::new();
         // The end that the last pair or marker occupies.
         let mut paired_end = None::<[u8; MoleculeKey::END_BYTES]>;
-        let mut consume = |candidate: Option<Candidate>| {
+        let mut consume = |candidate: Option<(&[u8], CandidatePayload)>| {
             // Copies follow their representative: a confident source comes
             // first, then the greatest quality, then the first ordinal.
-            if let (Some(group), Some(next)) = (&mut pending, &candidate)
-                && group.key == next.key
+            if let (Some(group), Some((key, _))) = (&mut pending, &candidate)
+                && group_key == *key
             {
                 group.size += 1;
-                let copy = candidate.unwrap().payload;
+                let (_, copy) = candidate.unwrap();
                 return emit(
                     copy,
                     group_ordinal,
                     DuplicateState::Duplicate,
                     states.as_mut(),
                     meth.as_deref_mut(),
-                    Some(&group.key),
+                    Some(&group_key),
                 );
             }
             if let Some(group) = pending.take() {
@@ -301,7 +325,7 @@ impl<'a> MoleculeConsumer<'a> {
                     },
                     states.as_mut(),
                     meth.as_deref_mut(),
-                    Some(&group.key),
+                    Some(&group_key),
                 )?;
                 *summary
                     .class_size_histogram
@@ -312,11 +336,11 @@ impl<'a> MoleculeConsumer<'a> {
                 summary.groups += 1;
                 group_ordinal += 1;
             }
-            let Some(Candidate { key, payload }) = candidate else {
+            let Some((key, payload)) = candidate else {
                 return Ok(());
             };
             let end = *key.first_chunk().expect("a key starts with an end");
-            if !MoleculeKey::is_one_mate(&key) {
+            if !MoleculeKey::is_one_mate(key) {
                 paired_end = Some(end);
             } else if paired_end == Some(end) {
                 // A pair with this end represents the molecule. Several can
@@ -331,8 +355,9 @@ impl<'a> MoleculeConsumer<'a> {
                 );
             }
             if matches!(payload, CandidatePayload::Fragment { .. }) {
+                group_key.clear();
+                group_key.extend_from_slice(key);
                 pending = Some(PendingGroup {
-                    key,
                     best: payload,
                     size: 1,
                 });
@@ -340,7 +365,9 @@ impl<'a> MoleculeConsumer<'a> {
             Ok::<(), String>(())
         };
         sorter
-            .finish(|candidate| consume(Some(candidate)))
+            .finish_borrowed(|key, tie, payload| {
+                consume(Some((key, CandidatePayload::decode(tie, payload)?)))
+            })
             .map_err(|error| error.to_string())?;
         consume(None)?;
         // Every group contains at least one eligible fragment.
@@ -350,7 +377,6 @@ impl<'a> MoleculeConsumer<'a> {
 }
 
 struct PendingGroup {
-    key: Vec<u8>,
     best: CandidatePayload,
     size: u64,
 }
@@ -396,6 +422,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pair_and_blocking_marker_only_store_evidence_in_the_payload() {
+        let mut key = vec![0; 1 + 2 * MoleculeKey::END_BYTES];
+        key[MoleculeKey::END_BYTES + 1..].fill(1);
+        let mut marker = key[MoleculeKey::END_BYTES + 1..].to_vec();
+        marker.push(1);
+        let pair = |confident, quality, ordinal| Candidate {
+            key: key.clone(),
+            payload: CandidatePayload::Fragment {
+                has_confident_source: confident,
+                phred_total: quality,
+                ordinal,
+                evidence: MolecularEvidence::default(),
+            },
+        };
+        let best = pair(true, 12000, 99_999_999);
+        let marker = Candidate {
+            key: marker,
+            payload: CandidatePayload::EndpointBlocked,
+        };
+        // Use the previous postcard representation as the byte-count baseline.
+        let old_payload = [&best, &marker]
+            .into_iter()
+            .map(|row| postcard::to_allocvec(row).unwrap().len())
+            .sum::<usize>();
+        let input = [
+            pair(false, u64::MAX, 0),
+            marker,
+            pair(true, 11999, 1),
+            pair(true, 12000, 100_000_000),
+            best,
+        ];
+        let sort = |spill| {
+            let tmp = tempfile::tempdir().unwrap();
+            let memory = MemoryBudget::new(4096).unwrap();
+            let config = ExternalSortConfig {
+                temp_root: tmp.path().to_owned(),
+                run_budget_divisor: if spill { 128 } else { 1 },
+                merge_fan_in: 2,
+            };
+            let tracker = SpillDiskTracker::new();
+            let mut sorter =
+                ExternalSorter::new(CandidateCodec, &config, &memory, &tracker).unwrap();
+            for row in &input {
+                sorter.push(row.clone()).unwrap();
+            }
+            assert_eq!(sorter.is_in_memory(), !spill);
+            let mut output = Vec::new();
+            let mut pair_bytes = 0;
+            sorter
+                .finish_borrowed(|key, tie, bytes| {
+                    let payload = CandidatePayload::decode(tie, bytes)?;
+                    match &payload {
+                        CandidatePayload::EndpointBlocked => {
+                            assert!(tie.is_empty() && bytes.is_empty())
+                        }
+                        CandidatePayload::Fragment { evidence, .. } => {
+                            assert_eq!(bytes, postcard::to_allocvec(evidence).unwrap());
+                        }
+                    }
+                    let row = Candidate {
+                        key: key.to_vec(),
+                        payload,
+                    };
+                    if row == input[4] || row == input[1] {
+                        pair_bytes += bytes.len();
+                    }
+                    output.push(row);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!((old_payload, pair_bytes), (74, 4));
+            output
+        };
+        let expected = [4, 3, 2, 0, 1].map(|i| input[i].clone());
+        assert_eq!(sort(false), expected);
+        assert_eq!(sort(true), expected);
+    }
+
+    #[test]
     fn a_fragment_length_category_survives_candidate_spill() {
         let candidate = |ordinal, evidence| Candidate {
             key: vec![0],
@@ -412,7 +517,7 @@ mod tests {
         let memory = MemoryBudget::new(4096).unwrap();
         let config = ExternalSortConfig {
             temp_root: tmp.path().to_path_buf(),
-            run_budget_divisor: 32,
+            run_budget_divisor: 64,
             merge_fan_in: 2,
         };
         let tracker = SpillDiskTracker::new();
@@ -427,8 +532,11 @@ mod tests {
         assert!(!sorter.is_in_memory());
         let mut read = Vec::new();
         sorter
-            .finish(|row| {
-                read.push(row);
+            .finish_borrowed(|key, tie, payload| {
+                read.push(Candidate {
+                    key: key.to_vec(),
+                    payload: CandidatePayload::decode(tie, payload)?,
+                });
                 Ok(())
             })
             .unwrap();
