@@ -248,18 +248,26 @@ impl Mapper<'_> {
         s: &Component,
         anchor: &SeedAnchor,
         allow_same: bool,
-    ) -> Option<Component> {
+        out: &mut Vec<Component>,
+    ) {
         if !matches!(anchor.comparison, ComparisonPolicy::Meth(_))
             || !mate_range(relation, anchor.mate).contains(&s.first)
         {
-            return None;
+            return;
         }
         // Confirmed overlap anchors are already in physical coordinates.
         let q0 = if anchor.raw_role.is_none() {
             anchor.physical.start
         } else {
-            self.profiles
-                .seed_position(basic, relation, anchor.physical.start, anchor.raw_role)?
+            let Some(position) = self.profiles.seed_position(
+                basic,
+                relation,
+                anchor.physical.start,
+                anchor.raw_role,
+            ) else {
+                return;
+            };
+            position
         };
         let contig = anchor.contig_id;
         let length = i128::from(self.reference.contigs()[contig as usize].base_length);
@@ -275,7 +283,7 @@ impl Mapper<'_> {
             }
         };
         if start >= length || end <= 0 {
-            return None;
+            return;
         }
         let low = (-start).max(0) as usize;
         let high = (end - length).max(0) as usize;
@@ -295,8 +303,32 @@ impl Mapper<'_> {
             comparison: anchor.comparison,
             score: -self.policy.clip_cost(prefix) - self.policy.clip_cost(suffix),
         };
-        (allow_same || !same_component_assignment(&self.profiles, relation, s, relation, &cand))
-            .then_some(cand)
+        let mut emit = |candidate: Component| {
+            if allow_same
+                || !same_component_assignment(&self.profiles, relation, s, relation, &candidate)
+            {
+                out.push(candidate);
+            }
+        };
+        emit(cand);
+        // A seed on either side of a net indel fixes only one end of the span.
+        let m = span_length(s);
+        if s.end - s.first != m && prefix == 0 && suffix == 0 {
+            let m = m as i128;
+            for (lo, hi) in [(start, start + m), (end - m, end)] {
+                if lo >= 0 && hi <= length {
+                    emit(Component {
+                        span: CanonicalSpan {
+                            start: lo as u64,
+                            end: hi as u64,
+                            ..cand.span
+                        },
+                        score: 0,
+                        ..cand
+                    });
+                }
+            }
+        }
     }
 
     /// A competitor can disappear during ordinary ranking before its retained
@@ -322,7 +354,7 @@ impl Mapper<'_> {
         let basic = self.profiles.relation(self.profiles.basic_key());
         let (anchors, _) = self.confidence_anchors(relation);
         let mut memory = self.scratch_account();
-        let capacity = anchors.len() + if boundary.is_some() { 2 } else { 0 };
+        let capacity = 3 * anchors.len() + if boundary.is_some() { 2 } else { 0 };
         memory.ensure(capacity * size_of::<Component>())?;
         let mut rivals = Vec::with_capacity(capacity);
         if boundary.is_some() {
@@ -335,11 +367,7 @@ impl Mapper<'_> {
             } else {
                 0
             }];
-            if let Some(cand) =
-                self.project_state_anchor(&basic, relation, s, anchor, boundary.is_some())
-            {
-                rivals.push(cand);
-            }
+            self.project_state_anchor(&basic, relation, s, anchor, boundary.is_some(), &mut rivals);
         }
         if rivals.is_empty() {
             return Ok(result);

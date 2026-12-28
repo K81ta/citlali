@@ -554,3 +554,85 @@ fn mate_rescue_keeps_conversion_equivalent_r2_copies() {
     reference[260..260 + right.len()].copy_from_slice(&convert(right, false));
     assert_eq!(paired_coverage(&reference, &left, right), [(43, 1, 0)]);
 }
+
+#[test]
+fn paired_conversion_rival_with_a_net_indel_withholds_r1_calls() {
+    let sites = [21, 38, 56, 73];
+    let left = with_cpgs(98312345, 100, &sites);
+    let right = with_cpgs(716384, 100, &[]);
+    let mut control = bases(412376, 380);
+    control[..100].copy_from_slice(&left);
+    control[280..].copy_from_slice(&right);
+    let mut rival = control.clone();
+    rival[140..240].copy_from_slice(&left);
+    for i in sites {
+        rival[140 + i] = b'T';
+    }
+    for bottom in [false, true] {
+        let orient = |s: &[u8]| {
+            if bottom {
+                sequence::reverse_complement(s)
+            } else {
+                s.to_vec()
+            }
+        };
+        let (control, rival) = (orient(&control), orient(&rival));
+        let mut expected = sites.map(|i| (if bottom { control.len() - 1 - i } else { i }, 1, 0));
+        expected.sort_unstable();
+        for at in [15, 85, 48] {
+            let mut read = convert(&left, true);
+            if at == 85 {
+                read.insert(at, b'A');
+            } else {
+                read.remove(at);
+            }
+            assert_eq!(
+                paired_coverage(&control, &read, &right),
+                expected,
+                "control at {at}, bottom {bottom}"
+            );
+            assert!(
+                paired_coverage(&rival, &read, &right).is_empty(),
+                "rival at {at}, bottom {bottom}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_end_conversion_rival_with_a_net_indel_withholds_calls() {
+    let sites = [21, 38, 56, 73];
+    let original = with_cpgs(98312345, 100, &sites);
+    let mut copy = original.clone();
+    for i in sites {
+        copy[i] = b'T';
+    }
+    let mut read = convert(&original, true);
+    read.remove(48);
+    assert_eq!(
+        on_original(coverage(&[("original", &original)], &read)),
+        sites.map(|i| (i, 1, 0))
+    );
+    assert!(coverage(&[("original", &original), ("copy", &copy)], &read).is_empty());
+}
+
+#[test]
+fn mate_rescue_keeps_nearby_conversion_equivalent_r2_copies() {
+    let left = with_cpgs(98312345, 100, &[43]);
+    let right = b"AGTACGAGATCGGAGTA";
+    for (original, copy) in [(160, 180), (180, 160)] {
+        let mut reference = bases(201937, 340);
+        reference[..100].copy_from_slice(&left);
+        reference[original..original + right.len()].copy_from_slice(right);
+        assert_eq!(
+            paired_coverage(&reference, &left, right),
+            [(43, 1, 0), (original + 4, 1, 0), (original + 10, 1, 0)]
+        );
+        reference[copy..copy + right.len()].copy_from_slice(&convert(right, false));
+        assert_eq!(
+            paired_coverage(&reference, &left, right),
+            [(43, 1, 0)],
+            "original at {original}"
+        );
+    }
+}

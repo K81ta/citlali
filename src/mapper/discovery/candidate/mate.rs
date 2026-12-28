@@ -187,12 +187,13 @@ struct Placement {
 
 /// Distinct placements of a mate in a corridor that compete with the best
 /// one, best first, and whether there are more than the limit.
-fn locate(
+fn locate_with_mode(
     scratch: &mut Scratch,
     partner: usize,
     mate: &PackedQuery<'_>,
     corridor: &Corridor<'_>,
     limit: usize,
+    symmetric: bool,
 ) -> Result<(Vec<Placement>, bool), MapperError> {
     let (space, bases) = (mate.space(), mate.bases());
     let Scratch {
@@ -260,6 +261,12 @@ fn locate(
     result.map_err(MapperError::Search)?;
     segments.sort_unstable();
     let mut placements = Vec::<Placement>::with_capacity(limit);
+    // Symmetric rescue must keep copies outside the proposal shift radius distinct.
+    let radius = if symmetric {
+        4
+    } else {
+        SearchPolicy::CORRIDOR_SLACK
+    };
     for (Reverse(bits), shift, run) in segments.drain(..) {
         let shift = shift as isize;
         if placements
@@ -269,10 +276,7 @@ fn locate(
             break;
         }
         // Neighbouring diagonals share a placement window.
-        if placements
-            .iter()
-            .any(|p| p.shift.abs_diff(shift) <= SearchPolicy::CORRIDOR_SLACK)
-        {
+        if placements.iter().any(|p| p.shift.abs_diff(shift) <= radius) {
             continue;
         }
         if placements.len() == limit {
@@ -316,9 +320,16 @@ fn rescue_with(
     let leader = ranking.paired_bits(first)?;
     let mut conv_cache = Vec::new();
     let seeded = ranking.chains[first].paired_score(&ranking.chains);
-    // The best loci of each mate, of which only the first half is searched.
+    let symmetric = sym_packed.is_some();
+    // Symmetric scores can reorder the entire set of compared chains.
+    let mut unsearched_max = [None::<i32>; 2];
     let mut loci = [const { Vec::<(usize, usize, i32)>::new() }; 2];
-    for n in 0..ranking.order.len() {
+    let compared = if symmetric {
+        ranking.order.len().min(super::COMPARED_CHAINS)
+    } else {
+        ranking.order.len()
+    };
+    for n in 0..compared {
         let i = ranking.order[n];
         let seed = &ranking.seeds[i];
         let query = &queries[seed.query];
@@ -332,7 +343,7 @@ fn rescue_with(
                 && (other.diagonal() - seed.diagonal()).unsigned_abs()
                     <= SearchPolicy::CORRIDOR_SLACK as u128
         };
-        if loci.len() == 2 * per_mate || loci.iter().any(near) {
+        if (!symmetric && loci.len() == 2 * per_mate) || loci.iter().any(near) {
             continue;
         }
         let same_route = |other: &SearchRoute| {
@@ -382,13 +393,22 @@ fn rescue_with(
             }
             bits
         };
-        loci.push((i, partner, locus_bits));
+        if symmetric && loci.len() == per_mate {
+            let best = &mut unsearched_max[owner.index()];
+            *best = (*best).max(Some(locus_bits));
+        } else {
+            loci.push((i, partner, locus_bits));
+        }
     }
 
     let mut found = Vec::with_capacity(SearchPolicy::local_anchors());
     let mut scratch = Scratch::default();
-    for loci in &loci {
-        let unsearched = loci.iter().skip(per_mate).map(|&(_, _, bits)| bits).max();
+    for (owner, loci) in loci.iter().enumerate() {
+        let unsearched = if symmetric {
+            unsearched_max[owner]
+        } else {
+            loci.iter().skip(per_mate).map(|&(_, _, bits)| bits).max()
+        };
         for &(i, partner, bits) in loci.iter().take(per_mate) {
             let seed = &ranking.seeds[i];
             let (query, mate) = (&queries[seed.query], &queries[partner]);
@@ -406,7 +426,7 @@ fn rescue_with(
             };
             let length = i128::from(reference.contigs()[seed.contig_id as usize].base_length);
             let (start, end) = (start.clamp(0, length), end.clamp(0, length));
-            let (placements, dropped) = locate(
+            let (placements, dropped) = locate_with_mode(
                 &mut scratch,
                 partner,
                 &sym_packed.unwrap_or(&ranking.packed)[partner],
@@ -416,6 +436,7 @@ fn rescue_with(
                     len: (end - start) as usize,
                 },
                 SearchPolicy::LOCAL_COPIES,
+                symmetric,
             )?;
             let unsearched_competitor =
                 unsearched.is_some_and(|other| other + COMPETITIVE_BITS >= bits);
@@ -438,6 +459,17 @@ fn rescue_with(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+fn locate(
+    scratch: &mut Scratch,
+    partner: usize,
+    mate: &PackedQuery<'_>,
+    corridor: &Corridor<'_>,
+    limit: usize,
+) -> Result<(Vec<Placement>, bool), MapperError> {
+    locate_with_mode(scratch, partner, mate, corridor, limit, false)
 }
 
 #[cfg(test)]
