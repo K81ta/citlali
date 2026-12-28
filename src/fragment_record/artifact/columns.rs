@@ -255,7 +255,8 @@ impl Columns {
         account: &mut MemoryAccount,
         other: usize,
     ) -> Result<()> {
-        let bounds = encoded_bounds(record);
+        let reads = [Some(&record.r1), record.r2.as_ref()].map(|read| read.map(ReadEncoding::new));
+        let bounds = encoded_bounds(record, &reads);
         let bytes = (bounds.iter()).fold(self.len(), |sum, &bytes| sum.saturating_add(bytes));
         if bytes > MAX_BLOCK {
             return Err("FragmentRecord exceeds block limit".into());
@@ -264,7 +265,7 @@ impl Columns {
 
         self.push_varint(Column::Lengths, record.qname.len() as u64);
         self.column(Column::Names).extend_from_slice(&record.qname);
-        for read in [Some(&record.r1), record.r2.as_ref()].into_iter().flatten() {
+        for read in reads.into_iter().flatten() {
             self.push_read(read);
         }
         let sources = record.sources.len();
@@ -298,9 +299,10 @@ impl Columns {
         push_varint(self.column(column), value);
     }
 
-    fn push_read(&mut self, read: &RawTemplateRead) {
+    fn push_read(&mut self, encoding: ReadEncoding<'_>) {
+        let read = encoding.read;
         let length = read.sequence.len() as u64;
-        let exceptions = has_exceptions(&read.sequence);
+        let exceptions = encoding.exception_runs != 0;
         self.push_varint(Column::Lengths, length << 1 | u64::from(exceptions));
         self.push_varint(Column::Lengths, length - read.template_end);
         self.column(Column::Quality)
@@ -310,13 +312,11 @@ impl Columns {
         });
         self.column(Column::Sequence).extend(packed);
         if exceptions {
-            let is_exception = |run: &&[u8]| CODES[usize::from(run[0])] == EXCEPTION;
-            let runs = || read.sequence.chunk_by(|a, b| a == b);
             let column = self.column(Column::SequenceExceptions);
-            push_varint(column, runs().filter(is_exception).count() as u64);
+            push_varint(column, encoding.exception_runs as u64);
             let mut gap = 0;
-            for run in runs() {
-                if is_exception(&run) {
+            for run in read.sequence.chunk_by(|a, b| a == b) {
+                if CODES[usize::from(run[0])] == EXCEPTION {
                     push_varint(column, gap);
                     push_varint(column, run.len() as u64);
                     column.push(run[0]);
@@ -404,25 +404,53 @@ fn unzigzag(value: u64) -> u64 {
     value >> 1 ^ (value & 1).wrapping_neg()
 }
 
-fn has_exceptions(sequence: &[u8]) -> bool {
-    let codes = sequence.iter().map(|&base| CODES[usize::from(base)]);
-    codes.fold(0, |all, code| all | code) & EXCEPTION != 0
+/// Count run starts once for both the reservation and the v9 run-count prefix.
+/// Adjacent exceptional bases with different byte values start separate runs.
+struct ReadEncoding<'a> {
+    read: &'a RawTemplateRead,
+    exception_runs: usize,
+}
+
+impl<'a> ReadEncoding<'a> {
+    fn new(read: &'a RawTemplateRead) -> Self {
+        let mut previous = b'A';
+        let mut exception_runs = 0;
+        for &base in &read.sequence {
+            exception_runs +=
+                usize::from((base != previous) & (CODES[usize::from(base)] == EXCEPTION));
+            previous = base;
+        }
+        Self {
+            read,
+            exception_runs,
+        }
+    }
 }
 
 /// How many bytes a record can add to each column at most.
-fn encoded_bounds(record: &FragmentRecord) -> [usize; COLUMNS] {
-    let reads = [Some(&record.r1), record.r2.as_ref()];
-    let reads = || reads.into_iter().flatten().map(|read| &read.sequence);
+fn encoded_bounds(
+    record: &FragmentRecord,
+    reads: &[Option<ReadEncoding<'_>>; 2],
+) -> [usize; COLUMNS] {
+    let reads = || reads.iter().flatten();
     let sources = record.sources.len();
     let intervals: usize = record.sources.iter().map(|s| s.intervals.len()).sum();
     let mut bounds = [0; COLUMNS];
     let mut set = |column: Column, bytes| bounds[column as usize] = bytes;
-    set(Column::Quality, reads().map(Vec::len).sum());
-    set(Column::Sequence, reads().map(|s| s.len().div_ceil(4)).sum());
-    let exceptional = reads().filter(|sequence| has_exceptions(sequence));
+    set(
+        Column::Quality,
+        reads().map(|r| r.read.sequence.len()).sum(),
+    );
+    set(
+        Column::Sequence,
+        reads().map(|r| r.read.sequence.len().div_ceil(4)).sum(),
+    );
+    let exceptional = reads().filter(|r| r.exception_runs != 0);
     set(
         Column::SequenceExceptions,
-        exceptional.map(|s| VARINT_BYTES + 3 * s.len()).sum(),
+        exceptional
+            .map(|r| VARINT_BYTES + 3 * r.read.sequence.len())
+            .sum(),
     );
     set(Column::Names, record.qname.len());
     set(Column::Lengths, 6 * VARINT_BYTES);
@@ -740,6 +768,25 @@ struct ReadLengths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exception_runs_preserve_the_v9_columns() {
+        let mut columns = Columns::default();
+        for sequence in [b"ACGT".as_slice(), b"NNACnnRGTN", b"NA"] {
+            let read = RawTemplateRead {
+                sequence: sequence.to_vec(),
+                quality: vec![b'I'; sequence.len()],
+                template_end: sequence.len() as u64,
+            };
+            columns.push_read(ReadEncoding::new(&read));
+        }
+        assert_eq!(columns.column(Column::Lengths), &[8, 0, 21, 0, 5, 0]);
+        assert_eq!(columns.column(Column::Sequence), &[0xe4, 0x40, 0x80, 3, 0]);
+        assert_eq!(
+            columns.column(Column::SequenceExceptions),
+            &[4, 0, 2, b'N', 2, 2, b'n', 0, 1, b'R', 2, 1, b'N', 1, 0, 1, b'N']
+        );
+    }
 
     #[test]
     fn numbers_round_trip_and_reject_overflow() {
