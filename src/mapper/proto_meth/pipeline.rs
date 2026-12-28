@@ -1980,9 +1980,13 @@ impl Pipeline {
             || (!dna
                 && !result.certified
                 && job.parts.len() == 1
-                && job.raw.reads().all(|r| {
-                    r.sequence().len() >= job.parts[0].raw.len() + residual::MIN_LOCAL_ARM
-                })
+                // The bound for a repeated consensus is conditional on
+                // its insert length. Even an exhaustive replay cannot rule
+                // out a different overlap of the same tandem repeat.
+                && (job.parts[0].arms.iter().any(|s| !s.keys.is_empty())
+                    || job.raw.reads().all(|r| {
+                        r.sequence().len() >= job.parts[0].raw.len() + residual::MIN_LOCAL_ARM
+                    }))
                 && result
                     .hits
                     .first()
