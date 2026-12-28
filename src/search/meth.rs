@@ -1324,19 +1324,34 @@ impl MethIndex {
 }
 
 fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> {
-    let mut previous = 0;
-    for cell in directory.chunks_exact(width) {
-        let offset = number(cell, width);
-        if offset < previous || offset > count {
-            return Err(invalid(
-                "Format-5 search index bucket offsets are out of order or range",
-            ));
-        }
-        previous = offset;
-    }
-    if number(directory, width) != 0 || previous != count {
+    // The caller has already checked the geometry and exact file length.
+    // With both endpoints fixed, monotonicity also proves every offset is in range.
+    if number(directory, width) != 0
+        || number(&directory[directory.len() - width..], width) != count
+    {
         return Err(invalid(
             "Format-5 search index directory endpoints do not delimit postings",
+        ));
+    }
+    let ordered = if width == 4 {
+        let cells = directory.as_chunks::<4>().0;
+        // Include the comparison across each block boundary. A bitwise reduction
+        // lets LLVM compare multiple adjacent pairs per vector without branches.
+        cells[1..].chunks(256).enumerate().all(|(i, right)| {
+            let left = &cells[i * 256..i * 256 + right.len()];
+            left.iter().zip(right).fold(true, |ok, (&a, &b)| {
+                ok & (u32::from_le_bytes(a) <= u32::from_le_bytes(b))
+            })
+        })
+    } else {
+        directory
+            .chunks_exact(width)
+            .map(|cell| number(cell, width))
+            .is_sorted()
+    };
+    if !ordered {
+        return Err(invalid(
+            "Format-5 search index bucket offsets are out of order or range",
         ));
     }
     Ok(())
@@ -1345,6 +1360,24 @@ fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_rejects_inversions_across_blocks_and_in_the_tail() {
+        for width in [4, 8] {
+            let mut bytes = vec![0; 520 * width];
+            for (i, cell) in bytes.chunks_exact_mut(width).enumerate() {
+                put(cell, width, i as u64);
+            }
+            validate_directory(&bytes, width, 519).unwrap();
+            for i in 0..520 {
+                put(&mut bytes[i * width..], width, i as u64 + 2);
+                assert!(validate_directory(&bytes, width, 519).is_err(), "{i}");
+                put(&mut bytes[i * width..], width, i as u64);
+            }
+            bytes.fill(0);
+            validate_directory(&bytes, width, 0).unwrap();
+        }
+    }
 
     fn c2t_index(sequence: &str) -> MethIndex {
         let dir = tempfile::tempdir().unwrap();
