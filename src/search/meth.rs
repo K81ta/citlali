@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
 
 pub(crate) const HEADER_BYTES: usize = 32;
@@ -518,29 +519,40 @@ fn encode_header(
     header
 }
 
+/// Only starts in `owned` are emitted. A key may read past the batch and
+/// segment boundaries, but never past the end of its contig.
 fn scan_reference(
     reference: &CanonicalReference,
     digits: &PackedSymbols<'_>,
     buf: &mut Vec<u8>,
-    mut visit: impl FnMut(SyncmerKey, u64),
+    owned: Range<u64>,
+    mut visit: impl FnMut(SyncmerKey, u64) -> Result<()>,
 ) -> Result<()> {
-    for contig in reference.contigs() {
+    let contigs = reference.contigs();
+    let first = contigs.partition_point(|c| c.base_offset + c.base_length <= owned.start);
+    for contig in &contigs[first..] {
+        if contig.base_offset >= owned.end {
+            break;
+        }
         check_cancelled()?;
-        if contig.base_length < 17 {
+        if contig.base_length < DNA_KEY_LEN as u64 {
             continue;
         }
-        let begin = contig.base_offset;
-        let end = begin + contig.base_length;
-        let mut local_start = 0u64;
-        while local_start < contig.base_length {
+        let contig_end = contig.base_offset + contig.base_length;
+        let stop = owned.end.min(contig_end);
+        let mut pos = owned.start.max(contig.base_offset);
+        while pos < stop {
             check_cancelled()?;
-            let emit_len = (BATCH as u64).min(contig.base_length - local_start);
-            let fill_end = (begin + local_start + emit_len + KEY_LOOKAHEAD as u64).min(end);
-            digits.fill(begin + local_start, fill_end, buf);
-            for_each_key(digits.space, buf, emit_len as usize, |key| {
-                visit(key, begin + local_start + key.start as u64);
+            let emit_end = (pos + BATCH as u64).min(stop);
+            digits.fill(pos, (emit_end + KEY_LOOKAHEAD as u64).min(contig_end), buf);
+            let mut result = Ok(());
+            for_each_key(digits.space, buf, (emit_end - pos) as usize, |key| {
+                if result.is_ok() {
+                    result = visit(key, pos + key.start as u64);
+                }
             });
-            local_start += emit_len;
+            result?;
+            pos = emit_end;
         }
     }
     Ok(())
@@ -572,15 +584,248 @@ fn read_coord(record: &[u8], tag_width: usize, coord_width: usize) -> u64 {
     read_uint(&record[tag_width..], coord_width)
 }
 
+const SEGMENT: u64 = 1 << 20;
+const SHARD_BITS: u8 = 10;
+const SHARDS: usize = 1 << SHARD_BITS;
+const LOCAL_BITS: u8 = 34 - SHARD_BITS;
+const PAGE_BYTES: usize = 4096;
+const PAGE_WORDS: usize = PAGE_BYTES / size_of::<u64>();
+const SHARD_CREDIT: usize = 8 << 20;
+
+pub(crate) fn sharded_memory_bound(bases: u64, workers: usize) -> Option<u64> {
+    let geometry = MethGeometry::new(bases);
+    if geometry.coord_width != 4 || geometry.dir_bits < SHARD_BITS {
+        return None;
+    }
+    // Each worker has at most one partial page per shard. Allow two page
+    // descriptors per page (Vec growth), allocator metadata, the shard table,
+    // decode buffer, worker stack and both forms of the local directory.
+    let pages = geometry
+        .posting_bound
+        .div_ceil(PAGE_WORDS as u64)
+        .checked_add((workers as u64).checked_mul(SHARDS as u64)?)?;
+    let page_bytes = pages.checked_mul((PAGE_BYTES + 128) as u64)?;
+    let per_worker = SHARD_CREDIT
+        + 2 * (1 << 20)
+        + BATCH
+        + KEY_LOOKAHEAD
+        + SHARDS * 128
+        + (geometry.bucket_count() / SHARDS + 1) * 8;
+    let bytes = page_bytes.checked_add((workers as u64).checked_mul(per_worker as u64)?)?;
+    (bytes <= isize::MAX as u64).then_some(bytes)
+}
+
+#[derive(Default)]
+struct PageChain {
+    pages: Vec<Vec<u64>>,
+    len: usize,
+}
+
+impl PageChain {
+    #[inline]
+    fn push(&mut self, word: u64) -> Result<()> {
+        if self.len.is_multiple_of(PAGE_WORDS) {
+            self.add_page()?;
+        }
+        self.pages.last_mut().unwrap().push(word);
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn add_page(&mut self) -> Result<()> {
+        let mut page = Vec::new();
+        let oom = |e| SearchError::Resource(format!("allocating Format-5 shard page: {e}"));
+        page.try_reserve_exact(PAGE_WORDS).map_err(oom)?;
+        self.pages.try_reserve(1).map_err(oom)?;
+        self.pages.push(page);
+        Ok(())
+    }
+}
+
+fn extract_shards(
+    reference: &CanonicalReference,
+    digits: &PackedSymbols<'_>,
+    next: &AtomicUsize,
+) -> Result<Vec<PageChain>> {
+    let mut shards: Vec<_> = (0..SHARDS).map(|_| PageChain::default()).collect();
+    let mut buf = Vec::with_capacity(BATCH + KEY_LOOKAHEAD);
+    loop {
+        // One ticket per segment. Every posting goes to a worker-private page.
+        let begin = next.fetch_add(1, Ordering::Relaxed) as u64 * SEGMENT;
+        if begin >= reference.base_count() {
+            break;
+        }
+        scan_reference(
+            reference,
+            digits,
+            &mut buf,
+            begin..begin + SEGMENT,
+            |key, position| {
+                let shard = (key.permuted >> LOCAL_BITS) as usize;
+                let local = key.permuted & ((1 << LOCAL_BITS) - 1);
+                shards[shard].push((local << 32) | position)
+            },
+        )?;
+    }
+    Ok(shards)
+}
+
+/// Count, prefix, then scatter using ends as descending cursors. The resulting
+/// starts and sentinel can be passed straight to the common bucket sorter.
+fn assemble_shard(
+    chains: &[Vec<PageChain>],
+    shard: usize,
+    geometry: MethGeometry,
+    first: u32,
+    end: u32,
+    write_at: &impl Fn(&[u8], u64) -> io::Result<()>,
+) -> Result<()> {
+    check_cancelled()?;
+    let buckets = geometry.bucket_count() / SHARDS;
+    let shift = 34 - geometry.dir_bits;
+    let width = geometry.posting_width();
+    let words = || {
+        chains
+            .iter()
+            .flat_map(|worker| worker[shard].pages.iter().flatten().copied())
+    };
+    let mut offsets = vec![0u32; buckets + 1];
+    for word in words() {
+        offsets[(word >> (32 + shift)) as usize] += 1;
+    }
+    let mut running = 0;
+    for offset in &mut offsets {
+        running += *offset;
+        *offset = running;
+    }
+    debug_assert_eq!(running, end - first);
+    let mut postings = zeroed(running as usize * width)?;
+    let mask = (1 << shift) - 1;
+    for word in words() {
+        let key = (word >> 32) as u32;
+        let cursor = &mut offsets[(key >> shift) as usize];
+        *cursor -= 1;
+        let record = &mut postings[*cursor as usize * width..][..width];
+        let tag = key & mask;
+        if width == 5 {
+            record[0] = tag as u8;
+            record[1..5].copy_from_slice(&(word as u32).to_le_bytes());
+        } else {
+            record[..width - 4].copy_from_slice(&tag.to_le_bytes()[..width - 4]);
+            record[width - 4..].copy_from_slice(&(word as u32).to_le_bytes());
+        }
+    }
+    let mut directory = zeroed(4 * (buckets + 1))?;
+    for (cell, offset) in directory.as_chunks_mut::<4>().0.iter_mut().zip(offsets) {
+        cell.copy_from_slice(&(first + offset).to_le_bytes());
+    }
+    sort_buckets(&directory, &mut postings, geometry, 1)?;
+    write_at(
+        &directory[..buckets * 4],
+        (HEADER_BYTES + shard * buckets * 4) as u64,
+    )?;
+    write_at(
+        &postings,
+        (HEADER_BYTES + geometry.directory_bytes()) as u64 + u64::from(first) * width as u64,
+    )?;
+    Ok(())
+}
+
+fn shard_prefix(chains: &[Vec<PageChain>], geometry: MethGeometry) -> Option<[u32; SHARDS + 1]> {
+    let mut prefix = [0u32; SHARDS + 1];
+    for shard in 0..SHARDS {
+        let count: usize = chains.iter().map(|worker| worker[shard].len).sum();
+        if count > SHARD_CREDIT / geometry.posting_width() {
+            return None;
+        }
+        prefix[shard + 1] = prefix[shard] + count as u32;
+    }
+    Some(prefix)
+}
+
+fn build_sharded(
+    root: &Path,
+    reference: &CanonicalReference,
+    digits: &PackedSymbols<'_>,
+    geometry: MethGeometry,
+    workers: usize,
+) -> Result<bool> {
+    use rayon::prelude::*;
+    let next = AtomicUsize::new(0);
+    let chains = (0..workers)
+        .into_par_iter()
+        .map(|_| extract_shards(reference, digits, &next))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(prefix) = shard_prefix(&chains, geometry) else {
+        // Release every page before reverting to the general builder. No file
+        // exists yet, and no shard can take another worker's scratch credit.
+        return Ok(false);
+    };
+    let count = u64::from(prefix[SHARDS]);
+    if count > geometry.posting_bound {
+        return Err(invalid("syncmer posting count exceeds hard bound"));
+    }
+    let size = geometry.payload_size(count).ok_or_else(|| {
+        SearchError::Resource("Format-5 search index exceeds platform address space".into())
+    })?;
+    let path = index_path(root, digits.space);
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.set_len(size as u64)?;
+    file.write_all(&encode_header(
+        digits.space,
+        geometry,
+        reference.base_count(),
+        count,
+    ))?;
+    #[cfg(unix)]
+    let write_at = |bytes: &[u8], offset: u64| {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(bytes, offset)
+    };
+    #[cfg(not(unix))]
+    let write_at = {
+        use std::io::{Seek, SeekFrom};
+        let writer = std::sync::Mutex::new(&file);
+        move |bytes: &[u8], offset: u64| {
+            let mut guard = writer.lock().unwrap();
+            guard.seek(SeekFrom::Start(offset))?;
+            guard.write_all(bytes)
+        }
+    };
+    write_at(
+        &prefix[SHARDS].to_le_bytes(),
+        (HEADER_BYTES + geometry.directory_bytes() - 4) as u64,
+    )?;
+    (0..SHARDS).into_par_iter().try_for_each(|shard| {
+        assemble_shard(
+            &chains,
+            shard,
+            geometry,
+            prefix[shard],
+            prefix[shard + 1],
+            &write_at,
+        )
+    })?;
+    check_cancelled()?;
+    file.sync_all()?;
+    Ok(true)
+}
+
 pub(crate) fn build_component(
     root: &Path,
     reference: &CanonicalReference,
     space: SearchSpace,
     workers: usize,
+    sharded: bool,
 ) -> Result<()> {
     let base_count = reference.base_count();
     let geometry = MethGeometry::new(base_count);
     let digits = PackedSymbols::new(reference.packed_bases(), space);
+    if sharded && build_sharded(root, reference, &digits, geometry, workers)? {
+        return Ok(());
+    }
     let mut directory = zeroed(geometry.directory_bytes())?;
     let offset_width = usize::from(geometry.offset_width);
     let tag_width = usize::from(geometry.tag_width);
@@ -589,11 +834,12 @@ pub(crate) fn build_component(
     let mut buf = Vec::with_capacity(BATCH + KEY_LOOKAHEAD);
 
     // Pass 1: count anchors per radix bucket.
-    scan_reference(reference, &digits, &mut buf, |key, _| {
+    scan_reference(reference, &digits, &mut buf, 0..base_count, |key, _| {
         let (bucket, _) = geometry.split_key(key.permuted);
         let cell = &mut directory[(bucket + 1) * offset_width..];
         let count = number(cell, offset_width);
         put(cell, offset_width, count + 1);
+        Ok(())
     })?;
 
     // Prefix sum to cumulative exclusive end offsets.
@@ -616,15 +862,22 @@ pub(crate) fn build_component(
     let mut postings = zeroed(postings_bytes)?;
 
     // Pass 2: scatter into final posting ranges using directory ends as cursors.
-    scan_reference(reference, &digits, &mut buf, |key, global_pos| {
-        let (bucket, tag) = geometry.split_key(key.permuted);
-        let cell = &mut directory[(bucket + 1) * offset_width..];
-        let offset = number(cell, offset_width) - 1;
-        put(cell, offset_width, offset);
-        let record = &mut postings[offset as usize * posting_width..];
-        write_uint(record, tag_width, u64::from(tag));
-        write_uint(&mut record[tag_width..], coord_width, global_pos);
-    })?;
+    scan_reference(
+        reference,
+        &digits,
+        &mut buf,
+        0..base_count,
+        |key, global_pos| {
+            let (bucket, tag) = geometry.split_key(key.permuted);
+            let cell = &mut directory[(bucket + 1) * offset_width..];
+            let offset = number(cell, offset_width) - 1;
+            put(cell, offset_width, offset);
+            let record = &mut postings[offset as usize * posting_width..];
+            write_uint(record, tag_width, u64::from(tag));
+            write_uint(&mut record[tag_width..], coord_width, global_pos);
+            Ok(())
+        },
+    )?;
 
     // Shifting completed end cursors restores bucket start offsets.
     directory.copy_within(offset_width.., 0);
@@ -1360,6 +1613,62 @@ fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharded_segments_match_general_builder_with_odd_contigs_and_ambiguities() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let root = dir.path().join("canonical");
+        let motif = "GTCTTAAGTGACGTAGCCAAGTAACGTGAGACCGGTCACGT";
+        let sequence = format!(
+            ">first\nacgTN\n>second\n{}{}N{}N\n>third\n{}N",
+            "N".repeat(SEGMENT as usize - 8192),
+            motif.repeat(500),
+            "GAGGAGGGGGGAAGAGAN".repeat(2000),
+            motif.repeat(40)
+        );
+        fs::write(&fasta, sequence).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let general = dir.path().join("general");
+        for space in SearchSpace::ALL {
+            build_component(&general, &reference, space, 1, false).unwrap();
+        }
+        for workers in [1, 4, 16] {
+            let out = dir.path().join(workers.to_string());
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            for space in SearchSpace::ALL {
+                pool.install(|| build_component(&out, &reference, space, workers, true))
+                    .unwrap();
+                assert!(
+                    fs::read(index_path(&general, space)).unwrap()
+                        == fs::read(index_path(&out, space)).unwrap(),
+                    "{space:?}, {workers} workers"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skew_checks_the_combined_shard_against_one_workers_credit() {
+        let geometry = MethGeometry::new(3_000_000_000);
+        let mut workers: Vec<Vec<PageChain>> = (0..2)
+            .map(|_| (0..SHARDS).map(|_| PageChain::default()).collect())
+            .collect();
+        let max = SHARD_CREDIT / geometry.posting_width();
+        workers[0][23].len = max - 1;
+        workers[1][23].len = 1;
+        workers[1][24].len = 42;
+        let prefix = shard_prefix(&workers, geometry).unwrap();
+        assert_eq!(prefix[23], 0);
+        assert_eq!(prefix[24], max as u32);
+        assert_eq!(prefix[SHARDS], max as u32 + 42);
+        workers[1][23].len += 1;
+        assert!(shard_prefix(&workers, geometry).is_none());
+    }
 
     #[test]
     fn directory_rejects_inversions_across_blocks_and_in_the_tail() {
