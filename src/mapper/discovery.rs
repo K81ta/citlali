@@ -1,6 +1,7 @@
 //! Build one search problem per fragment. Raw and shared queries use the
 //! same discovery and retain their raw provenance through the selected seeds.
 pub(super) mod candidate;
+mod meth;
 mod sampling;
 pub(crate) use candidate::search_space;
 pub(super) use sampling::Sampling;
@@ -229,7 +230,12 @@ fn scratch_for_template(per_route: usize, mode: AnalysisMode, max_mate_gap: u64)
     let projection = 3 * std::mem::size_of::<PhysicalSearchObservation>()
         + 2 * std::mem::size_of::<SearchRoute>()
         + std::mem::size_of::<PhysicalBlock>();
-    candidate::workspace_bytes(symbols, max_mate_gap)
+    let discover = if mode != AnalysisMode::Dna {
+        meth::workspace_bytes(symbols, max_mate_gap)
+    } else {
+        candidate::workspace_bytes(symbols, max_mate_gap)
+    };
+    discover
         .saturating_add(symbols.saturating_mul(projection))
         .saturating_add(SearchPolicy::anchors() * std::mem::size_of::<CandidateWindow>())
 }
@@ -420,8 +426,11 @@ pub(super) fn discover_one(
             }
         }
     }
-    let (anchors, search_limited) =
-        candidate::discover(reference, indexes, &routes, policy.max_mate_gap)?;
+    let (anchors, search_limited) = if mode != AnalysisMode::Dna {
+        meth::discover(reference, indexes, &routes, policy.max_mate_gap)?
+    } else {
+        candidate::discover(reference, indexes, &routes, policy.max_mate_gap)?
+    };
     #[cfg(feature = "diagnostics")]
     let (anchors, injected) = inject_truth(evidence, reference, &routes, anchors)?;
     result.search_limited = search_limited;

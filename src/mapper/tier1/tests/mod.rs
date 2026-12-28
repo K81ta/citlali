@@ -292,18 +292,33 @@ fn route_fixture() -> (Fixture, crate::input::InputBatch) {
 fn close_rivals_defer_by_policy_but_ties_settle_at_zero_mapq() {
     let (fixture, batch) = route_fixture();
     let raw = batch.fragment(0).unwrap();
-    let context = fixture.context(AnalysisMode::Meth);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    for mode in [
+        AnalysisMode::Meth,
+        AnalysisMode::MethDirectional,
+        AnalysisMode::MethPbat,
+    ] {
+        let context = fixture.context(mode);
+        let interpretation = context.interpreter.interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        assert!(matches!(
+            Scratch::default()
+                .search(evidence, context, config(context), &memory, 0)
+                .unwrap(),
+            Probe::Fallback
+        ));
+    }
+    let context = fixture.context(AnalysisMode::Dna);
     let interpretation = context.interpreter.interpret(raw);
     let evidence = FragmentEvidenceView::new(raw, &interpretation);
     let query = Query::new(evidence).unwrap();
-    let memory = MemoryBudget::new(64 << 20).unwrap();
     let hit = Scratch::default()
         .probe(evidence, context, config(context), &memory, 0)
         .unwrap()
         .unwrap();
-    for (comparison, threshold) in [(hit.best.comparison, 30), (ComparisonPolicy::Dna, 14)] {
-        let mut best = hit.best;
-        best.comparison = comparison;
+    {
+        let best = hit.best;
+        let threshold = 14;
         let mut ranking = Ranking::default();
         ranking.observe(best);
         assert!(ranking.winner(2, 0, &query).is_some());
@@ -341,19 +356,23 @@ fn every_allowed_route_competes_even_at_identical_coordinates() {
         let context = fixture.context(mode);
         let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        if mode != AnalysisMode::Dna {
+            assert!(matches!(
+                scratch
+                    .search(evidence, context, config(context), &memory, 0)
+                    .unwrap(),
+                Probe::Fallback
+            ));
+            continue;
+        }
         let hit = scratch
             .probe(evidence, context, config(context), &memory, 0)
             .unwrap()
             .unwrap();
-        let tied = mode == AnalysisMode::Meth;
-        if tied {
-            assert_eq!(hit.margin, 0);
-        } else {
-            assert_eq!(hit.best.orientation, GenomicOrientation::Forward);
-            assert_eq!(hit.best.arms[0].start, 50);
-            assert_eq!(hit.best.arms[1].start, 300);
-            assert_eq!(hit.margin, 20);
-        }
+        assert_eq!(hit.best.orientation, GenomicOrientation::Forward);
+        assert_eq!(hit.best.arms[0].start, 50);
+        assert_eq!(hit.best.arms[1].start, 300);
+        assert_eq!(hit.margin, 20);
         let captured = hit.capture(evidence);
         let record = captured.as_record();
         let source = &record.sources[0];
@@ -361,14 +380,11 @@ fn every_allowed_route_competes_even_at_identical_coordinates() {
         assert_eq!(scores.source_score, None);
         assert_eq!(scores.validity_floor, None);
         assert_eq!(scores.support_cap, scores.aligned_atoms.min(60) as u8);
-        assert_eq!(
-            scores.best_competitor_score == Some(scores.best_score),
-            tied
-        );
+        assert_ne!(scores.best_competitor_score, Some(scores.best_score));
         assert!(record.search_limited);
-        assert_eq!(record.equal_best_distinct_identity, tied);
-        assert_eq!(source.tied, tied);
-        assert_eq!(record.mapq, if tied { 0 } else { 33 });
+        assert!(!record.equal_best_distinct_identity);
+        assert!(!source.tied);
+        assert_eq!(record.mapq, 33);
         assert_eq!(source.mapq, record.mapq);
     }
 }
@@ -640,122 +656,35 @@ fn clipping_matches_every_end_mismatch_pattern() {
     }
 }
 
-fn directional_hit(
-    reference: &[u8],
-    fragment: &[u8],
-) -> crate::fragment_record::CapturedFragmentRecord {
-    let fixture = Fixture::new(reference);
-    let mate = rc(&fragment[fragment.len() - 100..]);
-    let batch = InputReader::new(vec![fixture.input(&[(&fragment[..100], &mate)])], 4096)
+#[test]
+fn wgbs_pairs_bypass_tier_one() {
+    let bases = random(450);
+    let fixture = Fixture::new(&bases);
+    let mate = rc(&bases[300..400]);
+    let input = fixture.input(&[(&bases[50..150], &mate), (&mate, &bases[50..150])]);
+    let batch = InputReader::new(vec![input], 4096)
         .unwrap()
         .next_batch()
         .unwrap()
         .unwrap();
-    let raw = batch.fragment(0).unwrap();
-    let context = fixture.context(AnalysisMode::MethDirectional);
-    let interpretation = context.interpreter.interpret(raw);
-    let evidence = FragmentEvidenceView::new(raw, &interpretation);
-    let hit = Scratch::default()
-        .probe(
-            evidence,
-            context,
-            config(context),
-            &MemoryBudget::new(64 << 20).unwrap(),
-            0,
-        )
-        .unwrap()
-        .unwrap();
-    assert!(hit.rivals > 0);
-    hit.capture(evidence)
-}
-
-#[test]
-fn converted_pair_veto_preserves_ordinary_placement_on_both_strands() {
-    for reverse in [false, true] {
-        let mut fragment = random(260);
-        let mut other = fragment.clone();
-        for p in [30, 45, 60] {
-            fragment[p] = b'C';
-            other[p] = b'T';
-        }
-        let orient = |bases: &[u8]| if reverse { rc(bases) } else { bases.to_vec() };
-        for opposite in [false, true] {
-            let rival = if opposite {
-                rc(&orient(&other))
-            } else {
-                orient(&other)
-            };
-            let reference = [orient(&fragment), vec![b'N'; 1200], rival].concat();
-            let captured = directional_hit(&reference, &fragment);
-            let record = captured.as_record();
-            let source = &record.sources[0];
-            assert_eq!(record.mapq, 33);
-            assert_eq!(source.mapq, 33);
-            assert_eq!(source.orientation == GenomicOrientation::Reverse, reverse);
-            assert_eq!(
-                source.intervals.iter().map(|i| i.reference_start).min(),
-                Some(0)
-            );
-            assert!(source.state_dependent);
-            assert!(source.acceptance.is_none());
-            assert!(!source.has_shared_coordinates);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    for mode in [
+        AnalysisMode::Meth,
+        AnalysisMode::MethDirectional,
+        AnalysisMode::MethPbat,
+    ] {
+        let context = fixture.context(mode);
+        for raw in batch.fragments() {
+            let interpretation = context.interpreter.interpret(raw);
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert!(matches!(
+                Scratch::default()
+                    .search(evidence, context, config(context), &memory, 0)
+                    .unwrap(),
+                Probe::Fallback
+            ));
         }
     }
-}
-
-#[test]
-fn scored_bases_beside_a_clip_can_make_placement_state_dependent() {
-    for right in [false, true] {
-        let mut winner = random(260);
-        winner[16..20].fill(b'A');
-        winner[20..23].fill(b'C');
-        let mut rival = winner.clone();
-        rival[20..23].fill(b'T');
-        let mut read = winner.clone();
-        read[16..20].fill(b'G');
-        if right {
-            winner.reverse();
-            rival.reverse();
-            read.reverse();
-        }
-        for reverse in [false, true] {
-            let orient = |bases: &[u8]| if reverse { rc(bases) } else { bases.to_vec() };
-            let reference = [orient(&winner), vec![b'N'; 1200], orient(&rival)].concat();
-            let captured = directional_hit(&reference, &read);
-            let record = captured.as_record();
-            let source = &record.sources[0];
-            assert_eq!(record.mapq, 33);
-            assert_eq!(source.mapq, 33);
-            assert_eq!(source.orientation == GenomicOrientation::Reverse, reverse);
-            // Scoring clips 20 bases. Reporting also drops all three markers.
-            let clipped = source.intervals.iter().find(|i| i.length == 77).unwrap();
-            assert_eq!(
-                clipped.reference_start,
-                if right ^ reverse { 160 } else { 23 }
-            );
-            assert!(source.state_dependent);
-            assert!(source.acceptance.is_none());
-        }
-    }
-}
-
-#[test]
-fn converted_pair_preserves_only_the_mate_fixed_across_close_rivals() {
-    use crate::fragment_record::BaseAcceptance;
-    let mut fragment = random(260);
-    let mut other = fragment[..100].to_vec();
-    for p in [30, 45, 60] {
-        fragment[p] = b'C';
-        other[p] = b'T';
-    }
-    let reference = [other, fragment.clone()].concat();
-    let captured = directional_hit(&reference, &fragment);
-    let source = &captured.as_record().sources[0];
-    assert!(!source.state_dependent);
-    assert!(!source.has_shared_coordinates);
-    assert!(
-        matches!(&source.acceptance,Some(BaseAcceptance::Shared(ranges)) if ranges.len()==1 && ranges[0]==(260..360))
-    );
 }
 
 #[test]
@@ -800,32 +729,17 @@ fn merged_query_keeps_clipped_bases_and_reference_t_variants() {
 }
 
 #[test]
-fn converted_rival_reoptimizes_clipping_before_testing_the_margin() {
-    let mut fragment = random(260);
-    fragment[..4].copy_from_slice(b"AACC");
-    fragment[30] = b'C';
-    fragment[45] = b'C';
-    for (prefix, veto) in [(b"GATT", true), (b"GGTT", false)] {
-        let mut other = fragment.clone();
-        other[..4].copy_from_slice(prefix);
-        other[30] = b'T';
-        other[45] = b'T';
-        // The original rival clips its left end. After conversion it either
-        // pays one mismatch (11 half-nats) or clips two bases (16 half-nats).
-        let reference = [fragment.clone(), vec![b'N'; 1200], other].concat();
-        let captured = directional_hit(&reference, &fragment);
-        let source = &captured.as_record().sources[0];
-        assert_eq!(source.state_dependent, veto);
-        assert_eq!(source.acceptance.is_none(), veto);
-    }
-}
-
-#[test]
 fn winner_spacing_uses_reported_inner_ends() {
     let bases = random(450);
     let fixture = Fixture::new(&bases);
     let memory = MemoryBudget::new(64 << 20).unwrap();
-    for (mode, clip) in [(AnalysisMode::Dna, 4), (AnalysisMode::MethDirectional, 7)] {
+    for mode in [
+        AnalysisMode::Dna,
+        AnalysisMode::Meth,
+        AnalysisMode::MethDirectional,
+        AnalysisMode::MethPbat,
+    ] {
+        let clip = if mode == AnalysisMode::Dna { 4 } else { 7 };
         let mut context = fixture.context(mode);
         // The inferred fragments extend past both reads, so this trim has no effect.
         context.interpreter = context
@@ -854,6 +768,15 @@ fn winner_spacing_uses_reported_inner_ends() {
                 let gap = (start + clip).saturating_sub(200 - clip) as u64;
                 config.search_policy.max_mate_gap = gap;
                 let mut scratch = Scratch::default();
+                if mode != AnalysisMode::Dna {
+                    assert!(matches!(
+                        scratch
+                            .search(evidence, context, config, &memory, 0)
+                            .unwrap(),
+                        Probe::Fallback
+                    ));
+                    continue;
+                }
                 let hit = scratch
                     .probe(evidence, context, config, &memory, 0)
                     .unwrap()
@@ -1245,7 +1168,7 @@ fn dna_clip_requires_a_nearly_exact_and_better_shift_on_the_same_contig() {
 
     let mut left = bases[..100].to_vec();
     left[..15].copy_from_slice(&bases[4..19]);
-    assert!(probe(AnalysisMode::MethDirectional, &left, right).is_some());
+    assert!(probe(AnalysisMode::MethDirectional, &left, right).is_none());
     for base in &mut left[..2] {
         *base = oriented_base(*base, true);
     }

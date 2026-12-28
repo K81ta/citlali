@@ -98,6 +98,9 @@ impl Geometry {
 }
 
 pub(crate) fn build_memory_bound(space: SearchSpace, base_count: u64) -> Option<u64> {
+    if matches!(space, SearchSpace::C2t | SearchSpace::G2a) {
+        return super::meth::build_memory_bound(base_count);
+    }
     let geometry = Geometry::new(space, base_count);
     Some(geometry.payload_size(geometry.posting_bound)? as u64)
 }

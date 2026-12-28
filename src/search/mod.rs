@@ -1,6 +1,7 @@
 pub(crate) mod batch;
 mod builder;
 mod format;
+pub(crate) mod meth;
 mod runtime;
 
 use std::fmt;

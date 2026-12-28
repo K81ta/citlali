@@ -194,7 +194,8 @@ pub(super) fn refine_path(
     prep: &PreparedRelation,
     windows: &[PreparedWindow<'_>],
     policy: WholeFragmentScorePolicy,
-) {
+) -> i64 {
+    let coarse = path.score;
     for component in &mut path.components {
         let window = covering_window(component, windows)
             .expect("a diagonal stays inside its prepared window");
@@ -216,7 +217,7 @@ pub(super) fn refine_path(
         .windows(2)
         .any(|v| linked(&prep.relation, &v[0], &v[1]))
     {
-        return;
+        return path.score - coarse;
     }
 
     // Each prefix remembers its best score improvement over the original
@@ -273,4 +274,5 @@ pub(super) fn refine_path(
         }
         path.components.reverse();
     }
+    path.score - coarse
 }

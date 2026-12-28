@@ -664,18 +664,26 @@ pub(in crate::mapper::placement) fn solve(
                         memory: &mut MemoryAccount,
                         bytes: usize| {
         let (mut paths, dropped) = lattice.paths(mapper, excluded, memory, bytes)?;
+        let mut max_gain = 0_i64;
         for p in &mut paths {
-            refine_path(&mut scratch, &mut scores, p, prep, windows, mapper.policy);
+            max_gain = max_gain.max(refine_path(
+                &mut scratch,
+                &mut scores,
+                p,
+                prep,
+                windows,
+                mapper.policy,
+            ));
         }
         let checked_score = mapper.rank_witnesses(&mut paths);
         let overflow = Overflow {
             checked_score,
             ..dropped.map_or_else(Overflow::default, |dropped| dropped.overflow(&paths))
         };
-        Ok::<_, MapperError>((paths, overflow))
+        Ok::<_, MapperError>((paths, overflow, max_gain))
     };
     let mut witnesses = |lattice: &Lattice<'_>, memory: &mut MemoryAccount, bytes: usize| {
-        let (mut paths, mut overflow) = evaluate(lattice, None, memory, bytes)?;
+        let (mut paths, mut overflow, mut max_gain) = evaluate(lattice, None, memory, bytes)?;
         if let Some(primary) = paths.first().filter(|p| p.components.len() > 1).cloned() {
             // At a source change only one prefix survives. Exclude its exit
             // diagonal from the join, leaving cells reachable on the way to
@@ -700,11 +708,17 @@ pub(in crate::mapper::placement) fn solve(
                 let merge = (paths.len() + 2 * lattice.lines.len()) * size_of::<Ranked>();
                 let next = bytes + retained + merge;
                 memory.ensure(memory.accounted_bytes.max(next))?;
-                let others = evaluate(lattice, Some(c), memory, next)?;
-                mapper.merge_witnesses((&mut paths, &mut overflow), others, 0);
+                let (other_paths, other_overflow, other_gain) =
+                    evaluate(lattice, Some(c), memory, next)?;
+                max_gain = max_gain.max(other_gain);
+                mapper.merge_witnesses(
+                    (&mut paths, &mut overflow),
+                    (other_paths, other_overflow),
+                    0,
+                );
             }
         }
-        Ok::<_, MapperError>((paths, overflow))
+        Ok::<_, MapperError>((paths, overflow, max_gain))
     };
     if let Some(mut estimate) = estimate {
         let mut best = estimate.best;
@@ -715,7 +729,7 @@ pub(in crate::mapper::placement) fn solve(
             let bytes = base + estimate.bytes(&pruned) + search(&kept);
             memory.ensure(full.max(again + kept.witness_bytes()).max(bytes))?;
             let lattice = Lattice::new(prep, windows, &pruned.diagonals, mapper.policy);
-            let (paths, overflow) = witnesses(&lattice, &mut memory, bytes)?;
+            let (paths, overflow, max_gain) = witnesses(&lattice, &mut memory, bytes)?;
             memory.ensure(memory.accounted_bytes.max(again + witness_bytes(&paths)))?;
             let Some(first) = paths.first() else { break };
             let sources = first.components.iter();
@@ -724,16 +738,22 @@ pub(in crate::mapper::placement) fn solve(
                 sources.map(|c| (c.span.orientation, c.comparison)),
             );
             let bound = estimate.bound(&pruned);
-            if mapper.negligible(first.score, bound) {
+            // The estimate bounds coarse paths, before exact refinement.
+            let coarse_first = first.score.saturating_sub(max_gain);
+            if mapper.negligible(coarse_first, bound) {
                 let unsolved = estimate.unsolved(&pruned, bound);
                 return Ok(Solution::funded(&mut memory, paths, overflow, unsolved));
             }
             // Other domains can come close if the solution has retained cytosines.
             // Keep the domains that could compete with it.
-            best = best.min(first.score);
+            let next_best = best.min(coarse_first);
+            if next_best == best {
+                break;
+            }
+            best = next_best;
         }
     }
-    let (paths, overflow) = witnesses(&all, &mut memory, shared + search(&size))?;
+    let (paths, overflow, _) = witnesses(&all, &mut memory, shared + search(&size))?;
     Ok(Solution::funded(
         &mut memory,
         paths,

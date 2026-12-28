@@ -1353,8 +1353,9 @@ fn single_end_confidence_tracks_the_floor_at_short_and_full_lengths() {
     let reference = Random(73).bases(400);
     let mode = AnalysisMode::MethDirectional;
     let policy = ProductionMappingPolicy::for_reference(mode, 3_100_000_000);
-    let cases = [23, 50].map(|len| {
-        let mut read = reference[100..100 + len].to_vec();
+    // The short slice starts at a centered open syncmer and encodes 34 bits.
+    let cases = [133..153, 100..150].map(|range| {
+        let mut read = reference[range].to_vec();
         for base in &mut read {
             if *base == b'C' {
                 *base = b'T';

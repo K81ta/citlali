@@ -29,7 +29,7 @@ fn corridor(template_bases: usize, max_mate_gap: u64) -> usize {
         + 2 * SearchPolicy::CORRIDOR_SLACK
 }
 
-pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
+pub(in crate::mapper::discovery) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let width = corridor(symbols, max_mate_gap);
     // An exact word filter, one mark and one score per diagonal, the words of the
     // mate, and the rescued anchors.
@@ -288,7 +288,7 @@ fn locate(
 }
 
 /// Search the leading unpaired loci of each mate for the other mate.
-pub(super) fn rescue(
+pub(in crate::mapper::discovery) fn rescue(
     ranking: &mut Ranking<'_>,
     max_mate_gap: u64,
 ) -> Result<Vec<CandidateWindow>, MapperError> {

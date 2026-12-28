@@ -213,7 +213,7 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
     let paths = reads.each_ref().map(|p| p.as_path());
     for (name, molecule, mapq) in [
         ("converted", convert(&original, false), 0),
-        ("retained", retained, 33),
+        ("retained", retained, 60),
     ] {
         workflow::write_pair(
             paths,
@@ -384,4 +384,96 @@ fn compensating_gaps_shift_the_compared_bases() {
         &[160],
         "TpG and another difference",
     );
+}
+
+#[test]
+fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
+    let sites = [24, 73, 185, 231];
+    let origin = with_cpgs(98312345, 260, &sites);
+    let read = convert(&origin, true);
+    let mut rival = origin.clone();
+    for i in sites {
+        rival[i] = b'T';
+    }
+    let decoys = [30, 39, 56, 67].map(|pos| {
+        let mut decoy = origin.clone();
+        for i in [pos, pos + 150] {
+            decoy[i] = unlike(origin[i]);
+        }
+        decoy
+    });
+    let mut contigs = vec![("original", origin.as_slice())];
+    for (name, decoy) in ["a", "b", "c", "d"].into_iter().zip(&decoys) {
+        contigs.push((name, decoy));
+    }
+    for with_rival in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        if with_rival {
+            contigs.push(("rival", &rival));
+        }
+        prepare_reference(root, &contigs);
+        let reads = [root.join("r1.fq"), root.join("r2.fq")];
+        let paths = reads.each_ref().map(|p| p.as_path());
+        workflow::write_pair(
+            paths,
+            [&read[..100], &sequence::reverse_complement(&read[160..])],
+        );
+        cli::assert_success(&workflow::run_read(
+            "meth",
+            &root.join("ref"),
+            paths,
+            &root.join("out"),
+            &["-d", "directional", "-e", "bam,coverage,cx-report"],
+        ));
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(root.join("out/alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let mut records = bam.records();
+        for _ in 0..2 {
+            let record = records.next().unwrap().unwrap();
+            assert_eq!(record.reference_sequence_id().unwrap().unwrap(), 0);
+            assert!(record.mapping_quality().unwrap().get() >= 20);
+        }
+        assert!(records.next().is_none());
+        for file in ["methylation.cov.gz", "methylation.CX_report.txt.gz"] {
+            let mut report = String::new();
+            flate2::read::MultiGzDecoder::new(fs::File::open(root.join("out").join(file)).unwrap())
+                .read_to_string(&mut report)
+                .unwrap();
+            if with_rival {
+                assert!(report.is_empty(), "{file}: {report}");
+            } else if file == "methylation.cov.gz" {
+                assert_eq!(report.lines().count(), sites.len(), "{report}");
+            } else {
+                assert!(!report.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_end_conversion_rival_hidden_by_decoys_withholds_calls() {
+    let sites = [43, 55, 67, 79];
+    let origin = with_cpgs(98312345, 120, &sites);
+    let read = convert(&origin, true);
+    let mut rival = origin.clone();
+    for i in sites {
+        rival[i] = b'T';
+    }
+    let decoys = [26, 39, 56, 71, 82].map(|pos| {
+        let mut decoy = origin.clone();
+        for i in [pos, pos + 16] {
+            decoy[i] = unlike(origin[i]);
+        }
+        decoy
+    });
+    let mut contigs = vec![("original", origin.as_slice())];
+    for (name, decoy) in ["a", "b", "c", "d", "e"].into_iter().zip(&decoys) {
+        contigs.push((name, decoy));
+    }
+    assert_eq!(coverage(&contigs, &read).len(), sites.len());
+    contigs.push(("rival", &rival));
+    assert!(coverage(&contigs, &read).is_empty());
 }

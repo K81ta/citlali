@@ -18,6 +18,9 @@ pub(crate) fn build_component(
     space: SearchSpace,
     workers: usize,
 ) -> Result<()> {
+    if matches!(space, SearchSpace::C2t | SearchSpace::G2a) {
+        return super::meth::build_component(root, reference, space, workers);
+    }
     let geometry = Geometry::new(space, reference.base_count());
     let digits = PackedDigits::new(reference.packed_bases(), space);
     let mut directory = zeroed(geometry.directory_bytes())?;

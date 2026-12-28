@@ -7,6 +7,7 @@ use crate::mapper::alignment_semantics::{
     emission_upper, gap_band, genomic_likelihoods, iupac_mask, orient_mask, prepare_reference_base,
     EmissionUpper,
 };
+use crate::mapper::discovery::SeedAnchor;
 #[cfg(test)]
 use crate::mapper::evidence::RawObservationId;
 use crate::mapper::mapq::{margin_phred, sufficient};
@@ -62,11 +63,12 @@ impl Mapper<'_> {
     ) -> Result<(), MapperError> {
         let (selected, competitors) = candidates.split_first().expect("a selected placement");
         result.state_dependent = vec![false; groups.len()];
-        if competitors.is_empty()
-            || !selected
-                .components
-                .iter()
-                .any(|c| matches!(c.comparison, ComparisonPolicy::Meth(_)))
+        if !selected
+            .components
+            .iter()
+            .any(|c| matches!(c.comparison, ComparisonPolicy::Meth(_)))
+            || (competitors.is_empty()
+                && self.confidence_anchors(relation).0.len() <= selected.components.len())
         {
             return Ok(());
         }
@@ -101,7 +103,7 @@ impl Mapper<'_> {
                         .fold((0usize, 0usize), |(n, m), c| {
                             (n.max(c.end - c.first), m.max(span_length(c)))
                         });
-                    scores.insert(StateScratch::new(self, n, m)?)
+                    scores.insert(StateScratch::new(self, n, m.max(n))?)
                 }
             };
             let conversion = match (source[0].span.orientation, conversion) {
@@ -159,6 +161,20 @@ impl Mapper<'_> {
                     close.push(competitor);
                 }
             }
+            // Replacing just this source leaves all other scores and joins unchanged.
+            let source_best = source.iter().map(|c| c.score).sum::<i64>() + source_gain;
+            if self.converted_anchor_rival(
+                relation,
+                source,
+                &methylated,
+                conversion,
+                source_best,
+                result.search_limited,
+                scores,
+            )? {
+                result.state_dependent[index] = true;
+                continue;
+            }
             if close.is_empty() {
                 continue;
             }
@@ -212,6 +228,170 @@ impl Mapper<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Extend the seed to the source's query interval. The candidate score
+    /// initially carries only the cost of clipping at contig boundaries.
+    fn project_state_anchor(
+        &self,
+        basic: &Relation,
+        relation: &Relation,
+        s: &Component,
+        anchor: &SeedAnchor,
+    ) -> Option<Component> {
+        if anchor.comparison != s.comparison
+            || !mate_range(relation, anchor.mate).contains(&s.first)
+        {
+            return None;
+        }
+        // Confirmed overlap anchors are already in physical coordinates.
+        let q0 = if anchor.raw_role.is_none() {
+            anchor.physical.start
+        } else {
+            self.profiles
+                .seed_position(basic, relation, anchor.physical.start, anchor.raw_role)?
+        };
+        let contig = anchor.contig_id;
+        let length = i128::from(self.reference.contigs()[contig as usize].base_length);
+        let orientation = anchor.orientation;
+        let (start, end) = match orientation {
+            GenomicOrientation::Forward => {
+                let diag = i128::from(anchor.support_reference_start) - q0 as i128;
+                (diag + s.first as i128, diag + s.end as i128)
+            }
+            GenomicOrientation::Reverse => {
+                let diag = i128::from(anchor.support_reference_end) + q0 as i128;
+                (diag - s.end as i128, diag - s.first as i128)
+            }
+        };
+        if start >= length || end <= 0 {
+            return None;
+        }
+        let low = (-start).max(0) as usize;
+        let high = (end - length).max(0) as usize;
+        let (prefix, suffix) = match orientation {
+            GenomicOrientation::Forward => (low, high),
+            GenomicOrientation::Reverse => (high, low),
+        };
+        let cand = Component {
+            first: s.first + prefix,
+            end: s.end - suffix,
+            span: CanonicalSpan {
+                contig,
+                orientation,
+                start: start.max(0) as u64,
+                end: end.min(length) as u64,
+            },
+            comparison: anchor.comparison,
+            score: -self.policy.clip_cost(prefix) - self.policy.clip_cost(suffix),
+        };
+        (!same_component_assignment(&self.profiles, relation, s, relation, &cand)).then_some(cand)
+    }
+
+    /// A competitor can disappear during ordinary ranking before its retained
+    /// cytosines are converted. Revisit complete seed diagonals for this source.
+    #[allow(clippy::too_many_arguments)]
+    fn converted_anchor_rival(
+        &self,
+        relation: &Relation,
+        source: &[Component],
+        methylated: &[bool],
+        conversion: MethConversion,
+        best: i64,
+        limited: bool,
+        scratch: &mut StateScratch,
+    ) -> Result<bool, MapperError> {
+        let boundary = match (source, relation.boundary) {
+            ([_], _) => None,
+            ([left, right], Some(b)) if left.end <= b && right.first >= b => Some(b),
+            _ => return Ok(false),
+        };
+        let basic = self.profiles.relation(self.profiles.basic_key());
+        let (anchors, _) = self.confidence_anchors(relation);
+        let mut memory = self.scratch_account();
+        memory.ensure(anchors.len() * size_of::<Component>())?;
+        let mut rivals = Vec::with_capacity(anchors.len());
+        for anchor in anchors {
+            let s = &source[if boundary.is_some() {
+                usize::from(anchor.mate)
+            } else {
+                0
+            }];
+            if let Some(cand) = self.project_state_anchor(&basic, relation, s, anchor) {
+                rivals.push(cand);
+            }
+        }
+        if rivals.is_empty() {
+            return Ok(false);
+        }
+        rivals.sort_unstable_by_key(|c| (c.span.contig, c.identity()));
+        rivals.dedup_by_key(|c| c.identity());
+        let close = |score| !sufficient(margin_phred(best, score), limited);
+        // Eight natural-log units exceed even the limited-search acceptance margin.
+        let floor = best - (8_i64 << 32);
+        let mut score = |c: &Component, needed: i64| {
+            scratch.rows.clear();
+            for q in atoms_along_reference(c) {
+                scratch.rows.push(self.row(
+                    self.profiles.likelihood_swapping(
+                        relation,
+                        q,
+                        c.span.orientation,
+                        conversion,
+                        methylated,
+                    ),
+                    c.comparison,
+                ));
+            }
+            self.score_rows(c, needed - c.score - 1, true, scratch)
+                .map(|v| v + c.score)
+        };
+        let Some(boundary) = boundary else {
+            for c in &rivals {
+                if close(score(c, floor)?) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        };
+        let right_upper: i64 = (source[1].first..source[1].end)
+            .map(|q| self.profiles.upper(relation, q))
+            .sum();
+        for group in rivals.chunk_by(|a, b| a.span.contig == b.span.contig) {
+            let split = group.partition_point(|c| c.first < boundary);
+            for left in &group[..split] {
+                let mut left_score = None;
+                for right in &group[split..] {
+                    if left.span.orientation != right.span.orientation
+                        || left.comparison != right.comparison
+                    {
+                        continue;
+                    }
+                    let (a, b) = match left.span.orientation {
+                        GenomicOrientation::Forward => (left, right),
+                        GenomicOrientation::Reverse => (right, left),
+                    };
+                    if b.span
+                        .start
+                        .checked_sub(a.span.end)
+                        .is_none_or(|gap| gap > self.windows.max_mate_gap)
+                    {
+                        continue;
+                    }
+                    let first = *match &mut left_score {
+                        Some(value) => value,
+                        None => left_score.insert(score(left, floor - right_upper)?),
+                    };
+                    if first + right_upper < floor {
+                        break;
+                    }
+                    if close(first + score(right, floor - first)?) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn scratch_account(&self) -> MemoryAccount {
@@ -406,14 +586,7 @@ impl Mapper<'_> {
         if !(c.first..c.end).any(changed) {
             return Ok(c.score);
         }
-        let n = c.end - c.first;
-        let m = span_length(c);
-        let StateScratch {
-            rows,
-            classes,
-            affine,
-            memory,
-        } = scratch;
+        let rows = &mut scratch.rows;
         rows.clear();
         // The present path loses at most this much, which bounds the optimum
         // from below.
@@ -444,23 +617,48 @@ impl Mapper<'_> {
             }
             rows.push(row);
         }
+        self.score_rows(c, c.score - loss, false, scratch)
+    }
+
+    /// A lower bound for a retained path, or one below the lowest score
+    /// of interest for a projected rival. Scores below that floor may tie it.
+    fn score_rows(
+        &self,
+        c: &Component,
+        mut lower: i64,
+        projected: bool,
+        scratch: &mut StateScratch,
+    ) -> Result<i64, MapperError> {
+        let n = c.end - c.first;
+        let m = span_length(c);
+        let StateScratch {
+            rows,
+            classes,
+            affine,
+            memory,
+        } = scratch;
         classes.clear();
         self.reference
             .append_sequence(c.span.contig, c.span.start, m as u64, classes, |base| {
                 prepare_reference_base(base).score_class()
             })?;
-        let mut lower = c.score - loss;
         if n == m {
             let diagonal = rows
                 .iter()
                 .zip(classes.iter())
                 .map(|(row, &class)| row[usize::from(class)])
                 .sum();
+            if projected && diagonal > lower {
+                return Ok(diagonal);
+            }
             lower = lower.max(diagonal);
         }
         let mut upper = EmissionUpper::default();
         for row in rows.iter() {
             upper.include(row.iter().copied().max().unwrap());
+        }
+        if projected && upper.score <= lower {
+            return Ok(lower);
         }
         let band = gap_band(
             n,

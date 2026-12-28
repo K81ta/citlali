@@ -778,10 +778,14 @@ mod tests {
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
         let reads = dir.path().join("reads.fq");
-        fs::write(&fasta, b">chr1\nCCCCNNACGTACGT\n").unwrap();
+        let informative = "GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCA";
+        fs::write(&fasta, format!(">chr1\nCCCCNNACGTACGTNN{informative}\n")).unwrap();
         fs::write(
             &reads,
-            b"@short\nACGTACGT\n+\n!!!!!!!!\n@informative\nACGTACGT\n+\nIIIIIIII\n",
+            format!(
+                "@short\nACGTACGT\n+\n!!!!!!!!\n@informative\n{informative}\n+\n{}\n",
+                "I".repeat(informative.len())
+            ),
         )
         .unwrap();
         prepare_reference(&fasta, &artifact).unwrap();

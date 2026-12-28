@@ -1,6 +1,6 @@
 //! Seed discovery for one physical fragment, across all legal orientations.
-mod assess;
-mod mate;
+pub(super) mod assess;
+pub(super) mod mate;
 pub(in crate::mapper) mod packed;
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ pub(super) struct CandidateWindow {
     pub support_reference_start: u64,
     pub support_reference_end: u64,
     pub sampling: Sampling,
-    mismatches: Mismatches,
+    pub(super) mismatches: Mismatches,
 }
 
 /// Bit zero is the last base in the window. Exact windows need no positions,
@@ -41,12 +41,20 @@ pub(super) struct CandidateWindow {
 /// dropped. The total remains exact, and a partial count can still be read
 /// from the query and reference as before.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Mismatches(u32);
+pub(super) struct Mismatches(u32);
 
 impl Mismatches {
     const COUNT_ONLY: u32 = 1 << 31;
 
-    fn total(self) -> u32 {
+    pub(super) fn from_total(total: u32) -> Self {
+        if total == 0 {
+            Self(0)
+        } else {
+            Self(Self::COUNT_ONLY | total)
+        }
+    }
+
+    pub(super) fn total(self) -> u32 {
         if self.0 < Self::COUNT_ONLY {
             self.0.count_ones()
         } else {
@@ -79,11 +87,11 @@ impl Mismatches {
 }
 
 impl CandidateWindow {
-    fn diagonal(&self) -> i128 {
+    pub(super) fn diagonal(&self) -> i128 {
         i128::from(self.support_reference_start) - self.query_start as i128
     }
 
-    fn score(&self) -> i64 {
+    pub(super) fn score(&self) -> i64 {
         (self.query_end - self.query_start) as i64 - 3 * i64::from(self.mismatches.total())
     }
 
@@ -162,15 +170,15 @@ impl CandidateWindow {
 }
 
 #[derive(Clone, Copy)]
-struct Chain {
-    first: usize,
-    parent: usize,
-    score: i64,
-    partner: Option<usize>,
+pub(super) struct Chain {
+    pub(super) first: usize,
+    pub(super) parent: usize,
+    pub(super) score: i64,
+    pub(super) partner: Option<usize>,
 }
 
 impl Chain {
-    fn paired_score(self, chains: &[Chain]) -> i64 {
+    pub(super) fn paired_score(self, chains: &[Chain]) -> i64 {
         self.score + self.partner.map_or(0, |i| chains[i].score)
     }
 }
@@ -186,14 +194,14 @@ const COMPARED_CHAINS: usize = 256;
 
 /// How many chains a search retains.
 #[derive(Clone, Copy)]
-struct Selection {
-    anchors: usize,
+pub(super) struct Selection {
+    pub(super) anchors: usize,
     /// Leading chains compared base by base.
-    compared: usize,
+    pub(super) compared: usize,
     /// Bits that a competitor may lack to the best chain on the same bases.
-    gate: i32,
+    pub(super) gate: i32,
     /// Competitors retained before the gate applies.
-    ungated: usize,
+    pub(super) ungated: usize,
 }
 
 impl Default for Selection {
@@ -207,15 +215,15 @@ impl Default for Selection {
     }
 }
 
-fn max_postings() -> usize {
+pub(super) fn max_postings() -> usize {
     scaled(MAX_POSTINGS, 16)
 }
 
-fn anchors_per_base() -> usize {
+pub(super) fn anchors_per_base() -> usize {
     scaled(ANCHORS_PER_BASE, 4)
 }
 
-fn seed_capacity(symbols: usize) -> usize {
+pub(super) fn seed_capacity(symbols: usize) -> usize {
     // After compaction, leave enough space for a full posting list and
     // amortize the sort over a number of hits proportional to query length.
     symbols
@@ -327,7 +335,7 @@ fn collect(
 
 /// Seeds by query, position in the whole reference and offset in the query.
 /// Small integers with the index of their seed sort faster than the seeds.
-fn ordered(
+pub(super) fn ordered(
     reference: &CanonicalReference,
     seeds: &[CandidateWindow],
     place: impl Fn(&CandidateWindow) -> (i128, usize),
@@ -390,7 +398,7 @@ fn merge(
 }
 
 /// Keep the best merged seeds, and return whether any were dropped.
-fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
+pub(super) fn truncate(seeds: &mut Vec<CandidateWindow>, limit: usize) -> bool {
     if seeds.len() <= limit {
         return false;
     }
@@ -556,18 +564,18 @@ fn pair_support(
 }
 
 /// Every seed as the end of its best chain, best first.
-struct Ranking<'a> {
-    reference: &'a CanonicalReference,
-    queries: &'a [SearchRoute],
-    packed: Vec<PackedQuery<'a>>,
-    seeds: &'a [CandidateWindow],
-    chains: Vec<Chain>,
-    order: Vec<usize>,
-    bits: Vec<Option<i32>>,
+pub(super) struct Ranking<'a> {
+    pub(super) reference: &'a CanonicalReference,
+    pub(super) queries: &'a [SearchRoute],
+    pub(super) packed: Vec<PackedQuery<'a>>,
+    pub(super) seeds: &'a [CandidateWindow],
+    pub(super) chains: Vec<Chain>,
+    pub(super) order: Vec<usize>,
+    pub(super) bits: Vec<Option<i32>>,
 }
 
 impl<'a> Ranking<'a> {
-    fn new(
+    pub(super) fn new(
         reference: &'a CanonicalReference,
         queries: &'a [SearchRoute],
         seeds: &'a [CandidateWindow],
@@ -617,7 +625,7 @@ impl<'a> Ranking<'a> {
     }
 
     /// Matched bits of the chain that ends in this seed, base by base.
-    fn bits(&mut self, i: usize) -> Result<i32, MapperError> {
+    pub(super) fn bits(&mut self, i: usize) -> Result<i32, MapperError> {
         if let Some(bits) = self.bits[i] {
             return Ok(bits);
         }
@@ -641,7 +649,7 @@ impl<'a> Ranking<'a> {
         }
     }
 
-    fn paired_bits(&mut self, i: usize) -> Result<i32, MapperError> {
+    pub(super) fn paired_bits(&mut self, i: usize) -> Result<i32, MapperError> {
         let partner = self.chains[i].partner.map_or(Ok(0), |j| self.bits(j))?;
         Ok(self.bits(i)? + partner)
     }
@@ -766,7 +774,7 @@ fn select(
 }
 
 /// Observed positions of each mate and of a resolved fragment.
-fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
+pub(super) fn observed_lengths(queries: &[SearchRoute]) -> [usize; 3] {
     let mut lengths = [0; 3];
     for query in queries {
         let length = &mut lengths[query.owner()];

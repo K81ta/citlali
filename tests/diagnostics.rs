@@ -293,7 +293,8 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);
-    assert!(some(&|f| f["mapping"]["placement"].is_null()));
+    // WGBS Tier 1 is disabled, so every fragment uses general placement.
+    assert!(trace.iter().all(|f| !f["mapping"]["placement"].is_null()));
     assert!(some(&|f| f["quantification"]["duplicate_of"].is_u64()));
     assert!(some(
         &|f| f["report"]["equal_best_distinct_identity"] == true
@@ -320,10 +321,9 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
                         && s["marked_anchor_reasons"] == serde_json::json!([])
                 })
     }));
-    // A perfect tie can finish on the ungapped path without discovery.
+    // With WGBS Tier 1 disabled, a perfect tie is resolved by general placement.
     assert!(some(&|f| {
-        f["mapping"]["separated_fallback"] == false
-            && f["mapping"]["placement"].is_null()
+        !f["mapping"]["placement"].is_null()
             && f["report"]["physical_resolution"] == "direct_overlap"
             && f["report"]["equal_best_distinct_identity"] == true
             && f["report"]["segments"][0]["mapq"] == 0

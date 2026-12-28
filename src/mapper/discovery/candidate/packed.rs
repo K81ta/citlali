@@ -14,7 +14,7 @@ pub(in crate::mapper) fn definite(word: u64, expected: u64) -> bool {
 }
 
 /// Bits lost by a mismatch.
-pub(super) const MISMATCH: i32 = 5;
+pub(in crate::mapper::discovery) const MISMATCH: i32 = 5;
 
 /// Two bits for a match, one for either state of a convertible base.
 pub(super) fn base_score(space: SearchSpace, x: u8, y: u8) -> i32 {
@@ -23,6 +23,18 @@ pub(super) fn base_score(space: SearchSpace, x: u8, y: u8) -> i32 {
         | (SearchSpace::C2t, b'C', b'C')
         | (SearchSpace::G2a, b'A', b'G' | b'A')
         | (SearchSpace::G2a, b'G', b'G') => 1,
+        (_, b'N', _) | (_, _, b'N') => 0,
+        _ if x == y => 2,
+        _ => -MISMATCH,
+    }
+}
+
+/// Symmetric 3-letter score where conversion-equivalent bases (`C`/`T` in C2T,
+/// `A`/`G` in G2A) match each other for 1 bit.
+pub(super) fn base_score_symmetric(space: SearchSpace, x: u8, y: u8) -> i32 {
+    match (space, x, y) {
+        (SearchSpace::C2t, b'C' | b'T', b'C' | b'T')
+        | (SearchSpace::G2a, b'A' | b'G', b'A' | b'G') => 1,
         (_, b'N', _) | (_, _, b'N') => 0,
         _ if x == y => 2,
         _ => -MISMATCH,
@@ -51,7 +63,7 @@ fn decoded(reference: &[u8], position: u64) -> Result<u8> {
 }
 
 /// What a scan along a diagonal does with the bases that it passes.
-pub(super) trait Scan {
+pub(in crate::mapper::discovery) trait Scan {
     /// Consecutive matches from an offset, and their bits.
     fn matches(&mut self, at: usize, count: usize, bits: i32);
     /// Consecutive mismatches. Return true to end the scan.
@@ -63,7 +75,7 @@ pub(super) trait Scan {
 }
 
 /// A query with the reference bases that match each of its bases.
-pub(super) struct PackedQuery<'a> {
+pub(in crate::mapper::discovery) struct PackedQuery<'a> {
     space: SearchSpace,
     bases: &'a [u8],
     /// One nibble per base, zero for an ambiguous base. The reference codes
@@ -71,18 +83,30 @@ pub(super) struct PackedQuery<'a> {
     accepted: Vec<u8>,
     /// Reference bases whose match is worth one bit only, in every nibble.
     convertible: u64,
+    symmetric: bool,
     perfect: i32,
 }
 
 impl<'a> PackedQuery<'a> {
     pub(super) fn new(space: SearchSpace, bases: &'a [u8]) -> Self {
-        let code = |base: u8| match (space, base) {
-            (SearchSpace::C2t, b'T') => 0xa,
-            (SearchSpace::G2a, b'A') => 0x5,
-            (_, b'A') => 0x1,
-            (_, b'C') => 0x2,
-            (_, b'G') => 0x4,
-            (_, b'T') => 0x8,
+        Self::build(space, bases, false)
+    }
+
+    /// Symmetric 3-letter query for WGBS extension and conversion-rival retention.
+    pub(in crate::mapper::discovery) fn new_symmetric(space: SearchSpace, bases: &'a [u8]) -> Self {
+        Self::build(space, bases, true)
+    }
+
+    fn build(space: SearchSpace, bases: &'a [u8], symmetric: bool) -> Self {
+        let code = |base: u8| match (space, symmetric, base) {
+            (SearchSpace::C2t, true, b'C' | b'T') => 0xa,
+            (SearchSpace::G2a, true, b'A' | b'G') => 0x5,
+            (SearchSpace::C2t, false, b'T') => 0xa,
+            (SearchSpace::G2a, false, b'A') => 0x5,
+            (_, _, b'A') => 0x1,
+            (_, _, b'C') => 0x2,
+            (_, _, b'G') => 0x4,
+            (_, _, b'T') => 0x8,
             _ => 0,
         };
         // Whole words can be read from any base.
@@ -93,11 +117,17 @@ impl<'a> PackedQuery<'a> {
                 .map(|pair| (code(pair[0]) << 4) | pair.get(1).map_or(0, |&b| code(b))),
         );
         accepted.extend([0; 8]);
+        let score_fn = if symmetric {
+            base_score_symmetric
+        } else {
+            base_score
+        };
         Self {
             space,
             bases,
             accepted,
-            perfect: bases.iter().map(|&x| base_score(space, x, x)).sum(),
+            symmetric,
+            perfect: bases.iter().map(|&x| score_fn(space, x, x)).sum(),
             convertible: match space {
                 SearchSpace::Dna => 0,
                 SearchSpace::C2t => 0xaaaa_aaaa_aaaa_aaaa,
@@ -110,7 +140,7 @@ impl<'a> PackedQuery<'a> {
         self.space
     }
 
-    pub(super) fn bases(&self) -> &'a [u8] {
+    pub(in crate::mapper::discovery) fn bases(&self) -> &'a [u8] {
         self.bases
     }
 
@@ -131,23 +161,29 @@ impl<'a> PackedQuery<'a> {
     }
 
     /// Both selection and mate rescue ask for the same whole-query bound.
-    pub(super) fn perfect(&self, span: std::ops::Range<usize>) -> i32 {
+    pub(in crate::mapper::discovery) fn perfect(&self, span: std::ops::Range<usize>) -> i32 {
         if span == (0..self.bases.len()) {
             self.perfect
         } else {
+            let score_fn = if self.symmetric {
+                base_score_symmetric
+            } else {
+                base_score
+            };
             self.bases[span]
                 .iter()
-                .map(|&x| base_score(self.space, x, x))
+                .map(|&x| score_fn(self.space, x, x))
                 .sum()
         }
     }
 
     fn score_at(&self, reference: &[u8], q: usize, r: u64) -> Result<i32> {
-        Ok(base_score(
-            self.space,
-            self.bases[q],
-            decoded(reference, r)?,
-        ))
+        let score_fn = if self.symmetric {
+            base_score_symmetric
+        } else {
+            base_score
+        };
+        Ok(score_fn(self.space, self.bases[q], decoded(reference, r)?))
     }
 
     /// Matched information of a range of the query on one diagonal.
@@ -176,7 +212,7 @@ impl<'a> PackedQuery<'a> {
     /// Pass over `n` bases from here on, or in reverse over the `n` bases
     /// before. Offsets count from here. Bases without a score are skipped.
     #[inline]
-    pub(super) fn scan(
+    pub(in crate::mapper::discovery) fn scan(
         &self,
         reference: &[u8],
         (q, r): (usize, u64),

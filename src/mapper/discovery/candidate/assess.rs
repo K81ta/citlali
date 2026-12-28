@@ -24,7 +24,7 @@ const ASSESSED_DROP: i32 = 24;
 /// Matched information of a whole chain, with the bases between its seeds
 /// and an ungapped continuation at both ends. Seeds alone cannot tell copies
 /// of a repeat apart that differ at a base no seed covers.
-pub(super) fn assess(
+pub(in crate::mapper::discovery) fn assess(
     reference: &CanonicalReference,
     query: &PackedQuery<'_>,
     seeds: &[CandidateWindow],

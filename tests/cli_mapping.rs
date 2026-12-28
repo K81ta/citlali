@@ -488,7 +488,7 @@ fn raising_mate_gap_does_not_merge_unrelated_contigs() {
 }
 
 #[test]
-fn a_perfect_bisulfite_overlap_ties_between_copies_despite_genomic_tails() {
+fn genomic_tails_distinguish_copies_with_a_perfect_bisulfite_overlap() {
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("ref.fa");
     let reference = dir.path().join("index");
@@ -522,22 +522,17 @@ fn a_perfect_bisulfite_overlap_ties_between_copies_despite_genomic_tails() {
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(output.join("alignments.bam"))
         .unwrap();
-    // Tier 1 accepts the perfect overlap. Its two copies tie, so the
-    // genomic tails never enter a separate search to distinguish them.
-    let header = bam.read_header().unwrap();
-    let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
-    assert_eq!(records.len(), 2);
-    for record in records {
-        assert_eq!(record.mapping_quality().unwrap().get(), 0);
-        assert_eq!(
-            record.data().get(b"ZT"),
-            Some(&noodles_sam::alignment::record_buf::data::field::Value::from(1u8))
-        );
-    }
+    bam.read_header().unwrap();
+    let starts: Vec<_> = bam
+        .records()
+        .map(|record| usize::from(record.unwrap().alignment_start().unwrap().unwrap()))
+        .collect();
+    assert_eq!(starts, [1, start + 1]);
     let report = read_report(&output, "run");
-    let counts = &report["mapping_summary"]["counts"];
-    assert_eq!(counts["equal_best_distinct_identity"], 1);
-    assert_eq!(counts["physical"]["short_insert"], 1);
+    assert_eq!(
+        report["mapping_summary"]["counts"]["physical"]["short_insert"],
+        0
+    );
 }
 
 #[test]
@@ -594,16 +589,16 @@ fn copied_primers_cannot_establish_a_genomic_insert() {
     let r2 = dir.path().join("r2.fq");
     let paths = [r1.as_path(), r2.as_path()];
     let adapter = b"AGATCGGAAGAGC";
-    let template = &PAIRED_REFERENCE[9..34];
+    let template = &PAIRED_REFERENCE[9..59];
     let first = [template, adapter].concat();
     let second = [reverse_complement(template).as_slice(), adapter].concat();
     write_pair(paths, [&first, &second]);
     // The adapters establish the same physical length in both runs.
     // Without both copies of both primers, the last case has no base left.
     for (name, lengths, three, expected_mapped) in [
-        ("short", "4,5", "5,4", true),
-        ("5p-only", "9,16", "0", true),
-        ("both-copies", "9,16", "16,9", false),
+        ("short", "8,10", "10,8", true),
+        ("5p-only", "18,32", "0", true),
+        ("both-copies", "18,32", "32,18", false),
     ] {
         let output = dir.path().join(name);
         cli::assert_success(&run_read(
@@ -1411,9 +1406,12 @@ fn a_clipped_tail_that_matches_elsewhere_does_not_lower_the_mapq_of_the_main_bod
     use std::io::Read;
 
     let body = "TTTCCTCATGCAATTCAAAACCATGTCCGTAATGTAGGCGAAATAGTAAACCATTTTACGGAGGATACCAAATTCCTCCTTATTCAGGACCTAACCTGAGGTAAACCAGGTCTCTCCGCCCCCTTATAAA";
-    // Two differences keep the tail from being placed as a second source, but
-    // the placement that includes it is still close to the clipped one.
-    let (tail, elsewhere) = ("AGCGGTTGCACATAGCCAA", "AGCTGTTGCACCTAGCCAA");
+    // The tail seeds after conversion. Retained Cs opposite reference Ts
+    // make the split placement narrowly lose to clipping.
+    let (tail, elsewhere) = (
+        "AGTGGCTGCATACAGTTAACTGCAGTTCATGGCAGTAA",
+        "AGTGGTTGTATATAGTTAATTGTAGTTTATGGTAGTAA",
+    );
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let fasta = root.join("genome.fa");
@@ -1500,7 +1498,7 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
     // one. They hold a CpG in both places.
     assert_eq!(&contigs[0][125..128], &contigs[1][100..103]);
     assert_eq!(&contigs[1][101..103], "CG");
-    let fragment = [&contigs[0][100..128], &contigs[1][103..323]].concat();
+    let fragment = [&contigs[0][90..128], &contigs[1][103..323]].concat();
     let mut read: Vec<_> = (fragment.bytes().enumerate())
         .map(|(i, base)| match base {
             b'C' if fragment.as_bytes().get(i + 1) != Some(&b'G') => b'T',
@@ -1508,7 +1506,7 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
         })
         .collect();
     // Errors bring the weak piece close to the placement without it.
-    for i in [5, 11, 17] {
+    for i in [1, 4, 7, 10, 13, 16] {
         read[i] = if read[i] == b'A' { b'T' } else { b'A' };
     }
     let path = dir.path().join("r1.fq");
@@ -1552,7 +1550,10 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
 
 // Use the same reference stream as the Tier 1 winner tests.
 fn winner_reference(root: &Path, difference: Option<usize>) -> Vec<u8> {
-    let mut state = 7143183u64;
+    winner_reference_with_seed(root, difference, 7143183)
+}
+
+fn winner_reference_with_seed(root: &Path, difference: Option<usize>, mut state: u64) -> Vec<u8> {
     let mut bases: Vec<_> = (0..900)
         .map(|_| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1669,7 +1670,7 @@ fn run_winner_case(
 fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let bases = winner_reference(root, None);
+    let bases = winner_reference_with_seed(root, None, 7143184);
     let mut left = bases[100..200].to_vec();
     let mut right = reverse_complement(&bases[210..310]);
     complement(&mut left[96..]);
@@ -1679,16 +1680,16 @@ fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
         let options = [&["-d", "directional"][..], extra].concat();
         run_winner_case(root, name, "meth", &options, gap)
     };
-    // The 10 bp gap grows by 4 mismatches and 3 reporting bases per mate.
-    let equal = run("equal", 24, &[]);
+    // Reporting clips extend the inner gap to 22 bp.
+    let equal = run("equal", 22, &[]);
     assert_eq!(equal.sources.len(), 1);
     let intervals = &equal.sources[0].intervals;
-    assert_eq!(intervals.first().unwrap().reference_end(), 193);
-    assert_eq!(intervals.last().unwrap().reference_start, 217);
-    let ignored = run("ignored", 24, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
+    assert_eq!(intervals.first().unwrap().reference_end(), 194);
+    assert_eq!(intervals.last().unwrap().reference_start, 216);
+    let ignored = run("ignored", 22, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
     assert_eq!(ignored.sources, equal.sources);
     // General search may choose different clips or separate the sources.
-    run("over", 23, &[]);
+    run("over", 21, &[]);
 }
 
 #[test]
@@ -1751,5 +1752,88 @@ fn winner_unequal_mates_preserve_the_tie_when_the_overhang_swaps() {
             "{first}: {:?}",
             saved.sources
         );
+    }
+}
+
+#[test]
+fn directional_and_pbat_chimeras_recover_cpgs_on_both_arms() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let genome = include_str!("fixtures/shifted-junction.fa");
+    let contigs: Vec<_> = genome
+        .lines()
+        .filter(|line| !line.starts_with('>'))
+        .collect();
+    let fasta = root.join("ref.fa");
+    let reference = root.join("reference");
+    fs::write(&fasta, genome).unwrap();
+    prepare(&fasta, &reference);
+    for (left, right) in [(50, 100), (70, 80)] {
+        let arms = [&contigs[0][80..80 + left], &contigs[1][110..110 + right]];
+        let fragment = arms.concat().replace('C', "T");
+        for mode in ["directional", "pbat"] {
+            let read = if mode == "pbat" {
+                String::from_utf8(reverse_complement(fragment.as_bytes())).unwrap()
+            } else {
+                fragment.clone()
+            };
+            let path = root.join("r.fq");
+            fs::write(
+                &path,
+                format!("@chimera\n{read}\n+\n{}\n", "I".repeat(read.len())),
+            )
+            .unwrap();
+            let out = root.join(format!("{mode}-{left}"));
+            cli::assert_success(
+                &Command::new(binary())
+                    .args(["run", "meth", "-d", mode, "-r"])
+                    .arg(&reference)
+                    .arg("-1")
+                    .arg(&path)
+                    .arg("-o")
+                    .arg(&out)
+                    .args(["-t", "1", "-m", "256MiB"])
+                    .output()
+                    .unwrap(),
+            );
+            let mut bam = noodles_bam::io::reader::Builder
+                .build_from_path(out.join("alignments.bam"))
+                .unwrap();
+            bam.read_header().unwrap();
+            let mut placed: Vec<_> = bam
+                .records()
+                .map(|record| {
+                    let record = record.unwrap();
+                    assert!(record.mapping_quality().unwrap().get() >= 20);
+                    record.reference_sequence_id().unwrap().unwrap()
+                })
+                .collect();
+            placed.sort_unstable();
+            assert_eq!(placed, [0, 1], "{mode} {left}");
+            let mut coverage = String::new();
+            flate2::read::MultiGzDecoder::new(
+                fs::File::open(out.join("methylation.cov.gz")).unwrap(),
+            )
+            .read_to_string(&mut coverage)
+            .unwrap();
+            for (name, offset, arm) in [("weak", 80, arms[0]), ("unique", 110, arms[1])] {
+                let expected: Vec<_> = arm
+                    .match_indices("CG")
+                    .filter(|(i, _)| *i >= 4 && *i + 5 < arm.len())
+                    .map(|(i, _)| offset + i + 1)
+                    .collect();
+                assert!(!expected.is_empty());
+                for p in expected {
+                    assert!(
+                        coverage
+                            .lines()
+                            .any(|line| line == format!("{name}\t{p}\t{p}\t0.000000\t0\t1")),
+                        "{mode} {left} {name} {p}: {coverage}"
+                    );
+                }
+            }
+        }
     }
 }

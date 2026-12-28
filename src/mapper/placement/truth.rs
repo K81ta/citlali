@@ -824,8 +824,8 @@ fn trimmed_physical_ends_cannot_break_an_interior_placement_tie() {
     let repeat = b"GGCCGATATAGCAGTAGGTGCCAAAAGATCATAACCGTCGTACAGTGG";
     // The bisulfite-converted interior is identical on the reverse decoy.
     // Only observations inside the trimmed physical ends distinguish them.
-    let meth = b"GAGATTTGGCTCCACTGTCTGTCCT";
-    let decoy = b"GTCTGCGGCAATAGAGCCACACACA";
+    let meth = b"GAGATTTCTAATCTCTGCACAGTGCACACTGTCTGTCAGCGTATTGTCCT";
+    let decoy = b"GTCTGCATACGCTGACAGACAGTGTGCACTGTGCAGAGATTAGACACACA";
     std::fs::write(
         &fasta,
         [

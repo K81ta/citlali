@@ -747,16 +747,12 @@ mod tests {
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let query = b"AAAANTTTAGTACGTTTTNATACGCAACTACGCTTTTAGTACGTTTTTTGTT";
-        for space in SearchSpace::ALL {
+        {
+            let space = SearchSpace::Dna;
             let index = SearchIndex::open(&artifact, space, &reference).unwrap();
-            let transform = |base| match (space, base) {
-                (SearchSpace::C2t, b'C') => b'T',
-                (SearchSpace::G2a, b'G') => b'A',
-                _ => base,
-            };
-            let same = |a, b| b"ACGT".contains(&a) && transform(a) == transform(b);
+            let same = |a, b| b"ACGT".contains(&a) && a == b;
             let k = index.key_len();
-            let digits = |seq: &[u8]| seq.iter().copied().map(transform).collect::<Vec<_>>();
+            let digits = |seq: &[u8]| seq.to_vec();
             for query in [query.as_slice(), &query[..17]] {
                 let mut expected = BTreeMap::new();
                 let step = if query.len() < 2 * (k + 2 * index.stride() - 1) {
@@ -897,18 +893,15 @@ mod tests {
             })
             .collect();
         let mut fasta = [b">origin\n".as_slice(), &origin, b"\n>padding\n"].concat();
-        // Set realistic non-unit strides (3 for DNA, 5 for converted) without
+        // Set a DNA stride of three without
         // filling the posting lists with millions of uninteresting locations.
         fasta.resize(fasta.len() + 4_usize.pow(11), b'N');
         fasta.push(b'\n');
         std::fs::write(&path, &fasta).unwrap();
         crate::reference::prepare_reference(&path, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        for (space, k, stride) in [
-            (SearchSpace::Dna, 10, 3),
-            (SearchSpace::C2t, 12, 5),
-            (SearchSpace::G2a, 12, 5),
-        ] {
+        {
+            let (space, k, stride) = (SearchSpace::Dna, 10, 3);
             let index = SearchIndex::open(&artifact, space, &reference).unwrap();
             assert_eq!((index.key_len(), index.stride()), (k, stride));
             let sparse_width = k + 2 * stride - 1;

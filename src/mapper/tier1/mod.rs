@@ -624,6 +624,9 @@ impl Scratch {
         memory: &MemoryBudget,
         reserve: usize,
     ) -> Result<Probe, MapperError> {
+        if context.mode != crate::mapper::model::AnalysisMode::Dna {
+            return Ok(Probe::Fallback);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::diagnostics::overrides_search() {
             return Ok(Probe::Fallback);

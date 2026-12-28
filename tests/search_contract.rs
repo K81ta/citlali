@@ -130,17 +130,17 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
     });
     let reference = CanonicalReference::open(&artifact).unwrap();
 
-    for (space, key_len, stride, radix) in [
-        (SearchSpace::Dna, 8, 1, 4_u32),
-        (SearchSpace::C2t, 9, 1, 3_u32),
-        (SearchSpace::G2a, 9, 1, 3_u32),
-    ] {
+    for space in SearchSpace::ALL {
         let bytes = fs::read(index_path(&artifact, space)).unwrap();
         for other in &limited {
             assert_eq!(bytes, fs::read(index_path(other, space)).unwrap());
         }
         SearchIndex::open(&artifact, space, &reference).unwrap();
-        check_postings(&bytes, &contigs, space, key_len, stride, radix);
+        if space == SearchSpace::Dna {
+            check_postings(&bytes, &contigs, space, 8, 1, 4);
+        } else {
+            check_meth(&bytes, &contigs, space);
+        }
     }
     check_artifact(&artifact).unwrap();
     for other in &limited {
@@ -187,16 +187,177 @@ fn check_postings(
     assert!(expected.is_empty());
 }
 
+// Enumerate each start independently, without rolling hashes or packed reference data.
+fn smer_hash(word: &[u8]) -> u64 {
+    let packed = word.iter().fold(0_u64, |n, &sym| 4 * n + u64::from(sym));
+    let x = packed.wrapping_add(0x9e3779b97f4a7c15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn meth_key(run: &[u8]) -> Option<u64> {
+    let (offset, _) = run
+        .get(..13)?
+        .windows(7)
+        .enumerate()
+        .min_by_key(|(_, word)| smer_hash(word))?;
+    if offset != 3 {
+        return None;
+    }
+    let mut bits = run.iter().flat_map(|&sym| match sym {
+        0 => &[0_u32][..],
+        1 => &[1, 0],
+        2 => &[1, 1],
+        _ => unreachable!(),
+    });
+    let mut take = |n| (0..n).try_fold(0_u32, |x, _| Some((x << 1) | *bits.next()?));
+    let x = take(32)?;
+    let x = (x ^ (x >> 16)).wrapping_mul(0x85ebca6b);
+    let x = (x ^ (x >> 13)).wrapping_mul(0xc2b2ae35);
+    Some((u64::from(x ^ (x >> 16)) << 2) | u64::from(take(2)?))
+}
+
+fn check_meth(bytes: &[u8], contigs: &[&[u8]], space: SearchSpace) {
+    let bases = contigs.iter().map(|c| c.len() as u64).sum::<u64>();
+    let dir_bits = ((bases / 7).max(1) / 6).max(1).ilog2().clamp(8, 26) as u8;
+    let tag_bits = 34 - dir_bits;
+    let tag_width = tag_bits.div_ceil(8).next_power_of_two();
+    let width = |n| if n <= u64::from(u32::MAX) { 4_u8 } else { 8 };
+    let offset_width = width(bases / 4);
+    let coord_width = width(bases.saturating_sub(1));
+    let (code, alphabet) = match space {
+        SearchSpace::C2t => (1, [b"CT".as_slice(), b"A", b"G"]),
+        SearchSpace::G2a => (2, [b"AG".as_slice(), b"C", b"T"]),
+        SearchSpace::Dna => unreachable!(),
+    };
+    let mut buckets = vec![Vec::new(); 1 << dir_bits];
+    let mut global = 0_u64;
+    for contig in contigs {
+        let symbols: Vec<_> = contig
+            .iter()
+            .map(|base| {
+                alphabet
+                    .iter()
+                    .position(|group| group.contains(&base.to_ascii_uppercase()))
+                    .unwrap_or(3) as u8
+            })
+            .collect();
+        for run in symbols.split(|&sym| sym == 3) {
+            for start in 0..run.len() {
+                if let Some(key) = meth_key(&run[start..]) {
+                    let bucket = (key >> tag_bits) as usize;
+                    buckets[bucket].push((key & ((1 << tag_bits) - 1), global + start as u64));
+                }
+            }
+            global += run.len() as u64 + 1;
+        }
+        global -= 1; // No separator after the final run.
+    }
+    assert_eq!(global, bases);
+    let mut directory = Vec::new();
+    let mut postings = Vec::new();
+    let mut count = 0_u64;
+    directory.extend_from_slice(&count.to_le_bytes()[..offset_width as usize]);
+    for bucket in &mut buckets {
+        bucket.sort_unstable();
+        count += bucket.len() as u64;
+        directory.extend_from_slice(&count.to_le_bytes()[..offset_width as usize]);
+        for (tag, coord) in bucket {
+            postings.extend_from_slice(&tag.to_le_bytes()[..tag_width as usize]);
+            postings.extend_from_slice(&coord.to_le_bytes()[..coord_width as usize]);
+        }
+    }
+    assert_eq!(&bytes[..8], b"CTLMETH1");
+    assert_eq!(
+        bytes[8..16],
+        [
+            code,
+            dir_bits,
+            tag_width,
+            offset_width,
+            coord_width,
+            0,
+            0,
+            0
+        ]
+    );
+    assert_eq!(bytes[16..24], bases.to_le_bytes());
+    assert_eq!(bytes[24..32], count.to_le_bytes());
+    let (actual_directory, actual_postings) = bytes[32..].split_at(directory.len());
+    assert_eq!(actual_directory, directory);
+    assert_eq!(actual_postings, postings);
+}
+
 #[test]
-fn converted_index_samples_every_third_position_for_ten_base_words() {
+fn converted_syncmers_cross_batches_but_stop_at_ambiguities_and_contig_ends() {
     let tmp = tempdir().unwrap();
-    // Contig lengths and ambiguous runs have different phases modulo three.
-    let repeat = b"ACGTTCAACNGTGACTTACCTT".repeat(8_500);
-    let contigs = [b"TGCCAACGTAGTAT".as_slice(), repeat.as_slice()];
+    let sequence = b"GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCA".repeat(1400);
+    let split = b"GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCANNR".repeat(50);
+    let contigs = [
+        b"TGCCAACGTAGTATG".as_slice(),
+        &sequence,
+        &split,
+        &sequence[..35],
+    ];
     let artifact = build(tmp.path(), &contigs);
     for space in [SearchSpace::C2t, SearchSpace::G2a] {
         let bytes = fs::read(index_path(&artifact, space)).unwrap();
-        check_postings(&bytes, &contigs, space, 10, 3, 3);
+        assert_ne!(&bytes[24..32], &[0; 8]);
+        check_meth(&bytes, &contigs, space);
+    }
+}
+
+#[test]
+fn converted_homopolymers_have_no_postings() {
+    let tmp = tempdir().unwrap();
+    let sequences = b"ACGT".map(|base| [base; 100]);
+    let contigs = sequences.each_ref().map(|s| s.as_slice());
+    let artifact = build(tmp.path(), &contigs);
+    for space in [SearchSpace::C2t, SearchSpace::G2a] {
+        let bytes = fs::read(index_path(&artifact, space)).unwrap();
+        assert_eq!(&bytes[24..32], &[0; 8]);
+        check_meth(&bytes, &contigs, space);
+    }
+}
+
+#[test]
+fn converted_indexes_reject_invalid_headers_lengths_and_directories() {
+    let tmp = tempdir().unwrap();
+    let artifact = build(
+        tmp.path(),
+        &[&b"GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCA".repeat(10)],
+    );
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    for space in [SearchSpace::C2t, SearchSpace::G2a] {
+        let path = index_path(&artifact, space);
+        let original = fs::read(&path).unwrap();
+        SearchIndex::open(&artifact, space, &reference).unwrap();
+        let reject = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            assert!(SearchIndex::open(&artifact, space, &reference).is_err());
+        };
+        for len in [0, 7, 31, 32, original.len() - 1] {
+            reject(&original[..len]);
+        }
+        for at in [0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 31] {
+            let mut bytes = original.clone();
+            bytes[at] ^= 3;
+            reject(&bytes);
+        }
+        assert_eq!(original[9], 8);
+        let count = u32::from_le_bytes(original[24..28].try_into().unwrap());
+        assert!(count > 0);
+        for (cell, value) in [(0, 1), (1, count + 1), (256, 0)] {
+            let mut bytes = original.clone();
+            let at = 32 + cell * 4;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            reject(&bytes);
+        }
+        let mut bytes = original.clone();
+        bytes[36..40].copy_from_slice(&count.to_le_bytes());
+        bytes[40..44].fill(0);
+        reject(&bytes);
     }
 }
 
