@@ -52,9 +52,11 @@ pub(super) struct CigarOp {
     pub(super) code: CigarCode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProjectedRecord {
-    pub(super) qname: Vec<u8>,
+// Projection borrows the name until encoding. Owned names remain useful for
+// independently constructed records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ProjectedRecord<Q = Vec<u8>> {
+    pub(super) qname: Q,
     pub(super) flag: u16,
     pub(super) ref_id: i32,
     pub(super) pos: i32,
@@ -73,7 +75,7 @@ pub(super) struct ProjectedRecord {
     pub(super) segment_rank: u32,
 }
 
-impl ProjectedRecord {
+impl<Q> ProjectedRecord<Q> {
     pub(super) fn mapped(&self) -> bool {
         self.flag & Flags::UNMAPPED.bits() == 0
     }
@@ -98,9 +100,9 @@ impl ProjectedRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BamProjectedRecord {
-    pub(super) record: ProjectedRecord,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct BamProjectedRecord<Q = Vec<u8>> {
+    pub(super) record: ProjectedRecord<Q>,
     pub(super) conversion: Option<ChemistryComparison>,
     pub(super) multi_source: bool,
     pub(super) equal_best: bool,
@@ -109,29 +111,23 @@ pub(super) struct BamProjectedRecord {
 /// Encodes a record without its duplicate flag and `ZD` tag. Grouping supplies
 /// both later, so the tag comes last.
 pub(super) fn encode(
-    projected: &BamProjectedRecord,
+    projected: &BamProjectedRecord<impl AsRef<[u8]>>,
     read_group: &str,
 ) -> Result<BamRecord, BamOutputError> {
     let error = |message: &str| BamOutputError::Projection(message.to_owned());
     let record = &projected.record;
+    let qname = record.qname.as_ref();
     let end = record.index_end()?;
     let read_length =
         u32::try_from(record.seq.len()).map_err(|_| error("read length exceeds BAM u32"))?;
     if record.qual.len() != record.seq.len() || record.qual.iter().any(|&q| q > MAX_QUALITY) {
         return Err(error("invalid BAM base qualities"));
     }
-    let name_length = u8::try_from(record.qname.len() + 1)
-        .map_err(|_| error("read name exceeds the BAM limit"))?;
+    let name_length =
+        u8::try_from(qname.len() + 1).map_err(|_| error("read name exceeds the BAM limit"))?;
     // The fixed fields count at most 65,535 operations. A longer CIGAR moves to
     // the CG tag, and two operations with the same spans take its place.
     let short_cigar = u16::try_from(record.cigar.len()).ok();
-    let cigar: Vec<u8> = record.cigar.iter().flat_map(|op| op.packed()).collect();
-    let span = (end - i64::from(record.pos)) as u32;
-    let placeholder = [read_length << 4 | SOFT_CLIP, span << 4 | SKIP].map(u32::to_le_bytes);
-    let (cigar, long_cigar) = match short_cigar {
-        Some(_) => (cigar.as_slice(), None),
-        None => (placeholder.as_flattened(), Some(cigar.as_slice())),
-    };
     let bin = if record.placed() {
         region_bin(record.pos as u32, (end - 1) as u32)
     } else {
@@ -142,10 +138,10 @@ pub(super) fn encode(
     let text_bytes: usize = texts.into_iter().flatten().map(|text| text.len() + 4).sum();
     let mut out = Vec::with_capacity(
         // The fixed fields, then the sequence and qualities, then the other tags.
-        32 + record.qname.len()
+        32 + qname.len()
             + 1
-            + cigar.len()
-            + long_cigar.map_or(0, <[u8]>::len)
+            + record.cigar.len() * 4
+            + if short_cigar.is_some() { 0 } else { 16 }
             + 2 * record.seq.len()
             + text_bytes
             + read_group.len()
@@ -162,14 +158,20 @@ pub(super) fn encode(
     out.extend(record.next_ref_id.to_le_bytes());
     out.extend(record.next_pos.to_le_bytes());
     out.extend(record.tlen.to_le_bytes());
-    out.extend(&record.qname);
+    out.extend_from_slice(qname);
     out.push(0);
-    out.extend(cigar);
+    if short_cigar.is_some() {
+        push_cigar(&mut out, &record.cigar);
+    } else {
+        let span = (end - i64::from(record.pos)) as u32;
+        out.extend((read_length << 4 | SOFT_CLIP).to_le_bytes());
+        out.extend((span << 4 | SKIP).to_le_bytes());
+    }
     out.extend(record.seq.chunks(2).map(|pair| {
         let second = pair.get(1).map_or(0, |&base| base_code(base));
         base_code(pair[0]) << 4 | second
     }));
-    out.extend(&record.qual);
+    out.extend_from_slice(&record.qual);
 
     if let Some(nm) = record.nm {
         let nm = i32::try_from(nm).map_err(|_| error("NM exceeds BAM i32"))?;
@@ -192,16 +194,13 @@ pub(super) fn encode(
     out.extend(b"ZTC");
     out.push(projected.equal_best.into());
     if projected.multi_source {
-        push_text(
-            &mut out,
-            b"ZK",
-            &format!("component={}", record.segment_rank),
-        );
+        use std::io::Write as _;
+        write!(out, "ZKZcomponent={}\0", record.segment_rank).expect("writing to a Vec");
     }
-    if let Some(cigar) = long_cigar {
+    if short_cigar.is_none() {
         out.extend(b"CGBI");
         out.extend((record.cigar.len() as u32).to_le_bytes());
-        out.extend(cigar);
+        push_cigar(&mut out, &record.cigar);
     }
     Ok(BamRecord {
         ordinal: record.ordinal,
@@ -210,9 +209,9 @@ pub(super) fn encode(
     })
 }
 
-impl CigarOp {
-    fn packed(self) -> [u8; 4] {
-        (self.len << 4 | self.code.number()).to_le_bytes()
+fn push_cigar(out: &mut Vec<u8>, cigar: &[CigarOp]) {
+    for op in cigar {
+        out.extend_from_slice(&(op.len << 4 | op.code.number()).to_le_bytes());
     }
 }
 
