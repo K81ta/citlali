@@ -36,49 +36,45 @@ impl ByteBatch {
     }
 }
 
-#[derive(Default)]
-struct NibblePacker {
-    pending_high: Option<u8>,
-}
-
-impl NibblePacker {
-    fn push(&mut self, code: u8) -> Option<u8> {
-        if let Some(high) = self.pending_high.take() {
-            Some((high << 4) | code)
-        } else {
-            self.pending_high = Some(code);
-            None
-        }
-    }
-
-    fn finish(&mut self) -> Option<u8> {
-        self.pending_high.take().map(|high| high << 4)
-    }
-}
+pub(super) const SEQUENCE_BLOCK: usize = 8192;
 
 pub(super) struct GlobalBaseWriter {
     file: BufWriter<File>,
-    packer: NibblePacker,
+    pending_high: Option<u8>,
+    packed: [u8; SEQUENCE_BLOCK / 2],
 }
 
 impl GlobalBaseWriter {
     pub(super) fn new(path: &Path) -> Result<Self> {
         Ok(Self {
-            file: BufWriter::new(File::create_new(path)?),
-            packer: NibblePacker::default(),
+            file: BufWriter::with_capacity(128 * 1024, File::create_new(path)?),
+            pending_high: None,
+            packed: [0; SEQUENCE_BLOCK / 2],
         })
     }
 
-    pub(super) fn push(&mut self, code: u8) -> Result<()> {
-        if let Some(byte) = self.packer.push(code) {
-            self.file.write_all(&[byte])?;
+    /// Pair across input blocks and contigs. Only the final low nibble is padded.
+    pub(super) fn push_codes(&mut self, mut codes: &[u8]) -> Result<()> {
+        if codes.is_empty() {
+            return Ok(());
         }
+        if let Some(high) = self.pending_high.take() {
+            self.file.write_all(&[(high << 4) | codes[0]])?;
+            codes = &codes[1..];
+        }
+        let (pairs, tail) = codes.as_chunks::<2>();
+        let packed = &mut self.packed[..pairs.len()];
+        for (out, &[high, low]) in packed.iter_mut().zip(pairs) {
+            *out = (high << 4) | low;
+        }
+        self.file.write_all(packed)?;
+        self.pending_high = tail.first().copied();
         Ok(())
     }
 
     pub(super) fn finish(mut self) -> Result<()> {
-        if let Some(byte) = self.packer.finish() {
-            self.file.write_all(&[byte])?;
+        if let Some(high) = self.pending_high {
+            self.file.write_all(&[high << 4])?;
         }
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
@@ -86,7 +82,7 @@ impl GlobalBaseWriter {
     }
 }
 
-pub(crate) fn base_code(base: u8) -> Option<u8> {
+pub(crate) const fn base_code(base: u8) -> Option<u8> {
     Some(match base {
         b'A' => 0x1,
         b'C' => 0x2,

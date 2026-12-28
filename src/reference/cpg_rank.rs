@@ -46,38 +46,12 @@ pub(super) fn cpg_positions(bases: &[u8], range: Range<u64>) -> impl Iterator<It
     })
 }
 
-#[derive(Default)]
-struct CpgScan {
-    offset: u64,
-    previous_c: bool,
-    total: u64,
-}
-
-impl CpgScan {
-    fn start_contig(&mut self) {
-        self.offset = 0;
-        self.previous_c = false;
-    }
-
-    fn push(&mut self, base: u8) -> Option<u64> {
-        self.total += u64::from(self.previous_c && base == b'G');
-        self.previous_c = base == b'C';
-        // A CG straddling a block boundary belongs to the preceding block.
-        let checkpoint = self.offset.is_multiple_of(RANK_BLOCK).then_some(self.total);
-        self.offset += 1;
-        checkpoint
-    }
-
-    fn total(&self) -> u64 {
-        self.total
-    }
-}
-
 pub(super) struct RankWriter {
     out: BufWriter<File>,
     dictionary: BufWriter<File>,
     previous_total: u64,
-    scan: CpgScan,
+    total: u64,
+    previous_c: bool,
 }
 
 impl RankWriter {
@@ -90,25 +64,32 @@ impl RankWriter {
             out,
             dictionary,
             previous_total: 0,
-            scan: CpgScan::default(),
+            total: 0,
+            previous_c: false,
         })
     }
 
-    pub(super) fn start_contig(&mut self) {
-        self.scan.start_contig();
-    }
-
-    pub(super) fn push_sequence(&mut self, seq: &[u8]) -> Result<()> {
-        for &base in seq {
-            if let Some(rank) = self.scan.push(base.to_ascii_uppercase()) {
-                self.out.write_all(&rank.to_le_bytes())?;
-            }
+    /// Input starts on a checkpoint boundary. The last block of a contig
+    /// may be short. Count a CG spanning a boundary before writing that rank.
+    pub(super) fn push_codes(&mut self, codes: &[u8]) -> Result<()> {
+        const C: u8 = base_code(b'C').unwrap();
+        const G: u8 = base_code(b'G').unwrap();
+        for block in codes.chunks(RANK_BLOCK as usize) {
+            self.total += u64::from(self.previous_c && block[0] == G);
+            self.out.write_all(&self.total.to_le_bytes())?;
+            self.total += block
+                .iter()
+                .zip(&block[1..])
+                .map(|(&a, &b)| u64::from((a == C) & (b == G)))
+                .sum::<u64>();
+            self.previous_c = block.last() == Some(&C);
         }
         Ok(())
     }
 
     pub(super) fn finish_contig(&mut self, name: &str) -> Result<()> {
-        let total = self.scan.total();
+        self.previous_c = false;
+        let total = self.total;
         let count = total - self.previous_total;
         if count == 0 {
             writeln!(self.dictionary, "{name}\t0\t.")?;
@@ -126,7 +107,7 @@ impl RankWriter {
     pub(super) fn finish(mut self) -> Result<()> {
         self.dictionary.flush()?;
         self.dictionary.get_ref().sync_all()?;
-        self.out.write_all(&self.scan.total().to_le_bytes())?;
+        self.out.write_all(&self.total.to_le_bytes())?;
         self.out.flush()?;
         self.out.get_ref().sync_all()?;
         Ok(())
