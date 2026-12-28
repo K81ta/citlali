@@ -438,14 +438,19 @@ impl Pipeline {
                 result.copies = result.copies.saturating_add(d.repeat_count);
             }
             if d.overflow || d.capped {
-                result.unseen = result.unseen.max(Some(
-                    q.perfect()
-                        - if d.capped && d.exhausted_cost < 2 * MARGIN {
-                            0
-                        } else {
-                            d.exhausted_cost
-                        },
-                ));
+                // Capped keys already contribute zero to the disjoint cost.
+                // In a directional search each fully examined span still
+                // bounds unseen diagonals even if it pays only one margin.
+                // Keep the extra guard for cross-chemistry score refunds.
+                let cost = if ctx.mode == AnalysisMode::Meth
+                    && d.capped
+                    && d.exhausted_cost < 2 * MARGIN
+                {
+                    0
+                } else {
+                    d.exhausted_cost
+                };
+                result.unseen = result.unseen.max(Some(q.perfect() - cost));
             }
             let prepared = (ctx.mode == AnalysisMode::Meth && !search.candidates.is_empty())
                 .then(|| q.prepare(search.arm));
