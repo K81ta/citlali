@@ -5,15 +5,17 @@ use super::corridor::Hit;
 use super::verify::{Evidence, Prepared};
 use super::{Arm, GenomicOrientation, MethConversion, MAX_BASES};
 use crate::fragment_record::{AlignedOp, AnalysisMode};
+use crate::mapper::policy::ProductionMappingPolicy;
 use crate::reference::CanonicalReference;
 use std::ops::Range;
 
 const MARGIN: i32 = 6;
-const MIN_ARM: usize = 12;
-const LOCAL_SPLIT: i32 = 10;
-const GLOBAL_SPLIT: i32 = 32;
+pub(super) const MIN_LOCAL_ARM: usize = 20;
+const MIN_GLOBAL_ARM: usize = 28;
+const LOCAL_SPLIT: i32 = 20;
+const SHORT_TAIL: usize = 48;
 const UNASSIGNED: i32 = 1;
-const CLIP_OPEN: i32 = 6;
+pub(super) const CLIP_OPEN: i32 = 6;
 
 fn ends(range: Range<usize>, len: usize) -> i32 {
     CLIP_OPEN * (i32::from(range.start > 0) + i32::from(range.end < len))
@@ -46,17 +48,26 @@ pub(crate) struct Resolution {
     pub(crate) alternatives: Vec<Resolution>,
 }
 
-/// The extra origin pays its genome-wide search cost plus ceil(log2(n+1))
-/// for the representative and its unexamined copies.
-pub(crate) fn mate_score(concordant: i32, discordant: i32, unexamined_copies: usize) -> (i32, i32) {
-    let bits = usize::BITS - unexamined_copies.leading_zeros();
-    (
-        concordant,
-        discordant.saturating_sub(GLOBAL_SPLIT + bits as i32),
-    )
+/// The production policy includes a reference-dependent validity floor,
+/// gap open and junction cost. Convert its Q32 scores to +2/match units.
+pub(super) fn global_split(mode: AnalysisMode, bases: u64) -> i32 {
+    let policy = ProductionMappingPolicy::for_reference(mode, bases);
+    policy.score.segment_open_cost.div_ceil(1 << 31) as i32
 }
 
-fn bit(mask: &[u64; 4], i: usize) -> bool {
+/// The extra origin pays its genome-wide search cost plus ceil(log2(n+1))
+/// for the representative and its unexamined copies.
+pub(crate) fn mate_score(
+    concordant: i32,
+    discordant: i32,
+    unexamined_copies: usize,
+    global: i32,
+) -> (i32, i32) {
+    let bits = usize::BITS - unexamined_copies.leading_zeros();
+    (concordant, discordant.saturating_sub(global + bits as i32))
+}
+
+fn bit(mask: &[u64], i: usize) -> bool {
     mask[i / 64] & (1 << (i % 64)) != 0
 }
 
@@ -123,7 +134,14 @@ fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
     }
 }
 
+// Do not use retained cytosines to disambiguate paralogs. Only a dense
+// cluster of impossible transitions in a short tail suggests an artifact.
+fn artifact(len: usize, impossible: usize) -> bool {
+    len <= SHORT_TAIL && impossible >= 3 && impossible * 4 >= len
+}
+
 struct Profile {
+    span: Range<usize>,
     score: [i32; MAX_BASES + 1],
     veto: [u16; MAX_BASES + 1],
 }
@@ -131,12 +149,19 @@ struct Profile {
 impl Profile {
     fn new(d: &Diagonal<'_>, mode: AnalysisMode, reference: &CanonicalReference) -> Self {
         let mut p = Self {
+            span: d.query.bases().len()..0,
             score: [0; MAX_BASES + 1],
             veto: [0; MAX_BASES + 1],
         };
         let len = d.query.bases().len();
         for j in 0..len {
             let i = orient(d.query.arm, len, j..j + 1).start;
+            // A partial diagonal marks out-of-contig columns in *both*
+            // masks. Unlike an impossible conversion, these are forbidden.
+            if !(bit(&d.evidence.mismatches, i) && bit(&d.evidence.veto, i)) {
+                p.span.start = p.span.start.min(j);
+                p.span.end = j + 1;
+            }
             let mismatch = bit(&d.evidence.mismatches, i)
                 && !(mode == AnalysisMode::Meth
                     && neutral_at(d.query, i, (d.projected_start + i as i64) as u64, reference));
@@ -152,18 +177,19 @@ impl Profile {
     }
 
     fn valid(&self, r: Range<usize>) -> bool {
-        self.veto[r.start] == self.veto[r.end]
+        self.span.start <= r.start
+            && self.span.end >= r.end
+            && !artifact(r.len(), usize::from(self.veto[r.end] - self.veto[r.start]))
     }
 
-    // Linear local alignment on one diagonal, requiring at least MIN_ARM
-    // bases. A veto ends the run, but it need not invalidate the next one.
+    // Linear local alignment over the portion within the contig.
     fn clip(&self, end: usize) -> Option<(i32, Range<usize>)> {
         let mut best = None;
-        let mut left = 0;
-        for right in MIN_ARM..=end {
-            let start = right - MIN_ARM;
+        let mut left = self.span.start;
+        for right in left + MIN_LOCAL_ARM..=end.min(self.span.end) {
+            let start = right - MIN_LOCAL_ARM;
             let cost = |i: usize| self.score[i] + CLIP_OPEN * i32::from(i > 0);
-            if !self.valid(left..start) || cost(start) < cost(left) {
+            if cost(start) < cost(left) {
                 left = start;
             }
             if self.valid(left..right) {
@@ -189,11 +215,11 @@ struct Junction {
 /// max_{i<=j} A[i] + B[n] - B[j] - split - (j-i)*unassigned.
 /// Retaining the best A[i]+i*unassigned makes this linear in read length.
 /// The extrema of equally good breakpoints delimit the uncertain overlap.
-fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32) -> Option<Junction> {
+fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) -> Option<Junction> {
     let mut best: Option<Junction> = None;
     let mut prefix = None;
-    for j in MIN_ARM..=n.saturating_sub(MIN_ARM) {
-        if a.valid(0..j) && a.score[j] >= MIN_ARM as i32 {
+    for j in min_arm..=n.saturating_sub(min_arm) {
+        if a.valid(0..j) && a.score[j] >= min_arm as i32 {
             let value = a.score[j] + j as i32 * UNASSIGNED;
             if prefix.is_none_or(|(v, _)| value > v) {
                 prefix = Some((value, j));
@@ -201,7 +227,7 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32) -> Option<Junction
         }
         let Some((value, i)) = prefix else { continue };
         let suffix = b.score[n] - b.score[j];
-        if !b.valid(j..n) || suffix < MIN_ARM as i32 {
+        if !b.valid(j..n) || suffix < min_arm as i32 {
             continue;
         }
         let score = value + suffix - penalty - j as i32 * UNASSIGNED;
@@ -253,6 +279,11 @@ fn piece(d: &Diagonal<'_>, p: &Profile, range: Range<usize>, fixed: Range<usize>
 /// A gapped SW result may leave the verified diagonal. Recheck its aligned
 /// columns. Collinear clips and splits use the original veto mask instead.
 pub(crate) fn valid_hit(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> bool {
+    let len = hit.read.len();
+    if len > SHORT_TAIL || len == query.bases().len() {
+        return true;
+    }
+    let mut impossible_count = 0;
     let (mut i, mut x) = (hit.read.start, hit.reference.start);
     for op in &hit.ops {
         if matches!(op, AlignedOp::Match { .. }) {
@@ -264,13 +295,13 @@ pub(crate) fn valid_hit(query: &Prepared, hit: &Hit, reference: &CanonicalRefere
             if let Some(base) = impossible
                 && reference.base_at(x).ok() == Some(base)
             {
-                return false;
+                impossible_count += 1;
             }
         }
         i += usize::from(*op != AlignedOp::Deletion);
         x += u64::from(*op != AlignedOp::Insertion);
     }
-    true
+    !artifact(len, impossible_count)
 }
 
 pub(crate) fn resolve(
@@ -284,9 +315,12 @@ pub(crate) fn resolve(
     let n = lead.query.bases().len();
     let end = technical_end.unwrap_or(n).min(n);
     if !discordant
-        && !lead.query.quality().iter().enumerate().any(|(i, &q)| {
-            q >= 20 && (bit(&lead.evidence.mismatches, i) || bit(&lead.evidence.veto, i))
-        })
+        && !lead
+            .query
+            .quality()
+            .iter()
+            .enumerate()
+            .any(|(i, &q)| q >= 20 && bit(&lead.evidence.mismatches, i))
     {
         return None;
     }
@@ -337,6 +371,7 @@ pub(crate) fn resolve(
             offer(score, Class::Indel, &|| vec![(d.query.arm, hit.clone())]);
         }
     }
+    let global = global_split(mode, reference.base_count());
     for (a, pa) in arms.iter().zip(&profiles) {
         for (b, pb) in arms.iter().zip(&profiles) {
             if xr(a.query.arm) != xr(b.query.arm)
@@ -346,16 +381,23 @@ pub(crate) fn resolve(
             {
                 continue;
             }
-            let penalty = if a.local || b.local {
-                LOCAL_SPLIT
+            let (penalty, min_arm) = if a.local || b.local {
+                (LOCAL_SPLIT, MIN_LOCAL_ARM)
             } else {
-                GLOBAL_SPLIT
+                (global, MIN_GLOBAL_ARM)
             };
-            if let Some(j) = junction(pa, pb, end, penalty) {
+            if let Some(j) = junction(pa, pb, end, penalty, min_arm) {
+                // Guard the two bases beside each extremal breakpoint:
+                // chance matches can extend a bisulfite arm across a CpG.
+                // A contig boundary constrains how far the opposite arm
+                // could extend. Keep the representative CIGAR unchanged.
+                let guard = if mode == AnalysisMode::Dna { 0 } else { 2 };
+                let left = j.fixed_left - guard.min(j.fixed_left.saturating_sub(pb.span.start));
+                let right = j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
                 offer(j.score, Class::Split, &|| {
                     vec![
-                        piece(a, pa, 0..j.left, 0..j.fixed_left),
-                        piece(b, pb, j.right..end, j.fixed_right..end),
+                        piece(a, pa, 0..j.left, 0..left),
+                        piece(b, pb, j.right..end, right..end),
                     ]
                 });
             }
@@ -496,7 +538,14 @@ mod tests {
                 arms[1].local = local;
                 let result = resolve(&reference, mode, &arms, None, false).unwrap();
                 assert_eq!(result.class, Class::Split);
-                assert_eq!(result.score, 128 - if local { 10 } else { 32 });
+                assert_eq!(
+                    result.score,
+                    128 - if local {
+                        LOCAL_SPLIT
+                    } else {
+                        global_split(mode, reference.base_count())
+                    }
+                );
                 assert_eq!(result.pieces[0].0, a);
                 assert_eq!(result.pieces[1].0, b);
                 assert_eq!(result.pieces[0].1.read, 0..32);
@@ -524,7 +573,7 @@ mod tests {
             let find =
                 |arms: &[Diagonal<'_>]| resolve(&reference, mode, arms, None, false).unwrap();
             assert_eq!(find(&arms).class, Class::Clip);
-            arms[1].evidence.veto = [0; 4];
+            arms[1].evidence.veto.fill(0);
             assert_eq!(find(&arms).class, Class::Split);
         }
     }
@@ -573,7 +622,7 @@ mod tests {
             .flat_map(|(_, hit)| hit.read.clone().zip(&hit.ops))
             .filter_map(|(i, op)| (*op == AlignedOp::Match { certain: false }).then_some(i))
             .collect();
-        assert_eq!(uncertain, [32, 33, 34, 35]);
+        assert_eq!(uncertain, [30, 31, 32, 33, 34, 35, 36, 37]);
     }
 
     #[test]
@@ -591,15 +640,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.class, Class::Split);
-        assert_eq!(result.score, (29 + 30) * 2 - 32 - 5);
+        assert_eq!(
+            result.score,
+            (29 + 30) * 2 - global_split(AnalysisMode::MethDirectional, reference.base_count()) - 5
+        );
         assert_eq!(result.pieces[0].1.read, 0..29);
         assert_eq!(result.pieces[1].1.read, 34..64);
     }
 
     #[test]
+    fn split_cost_tracks_reference_size_in_match_units() {
+        let mode = AnalysisMode::MethPbat;
+        assert_eq!(global_split(mode, 50_818_468), 53);
+        assert_eq!(global_split(mode, 3_100_000_000), 62);
+    }
+
+    #[test]
+    fn sparse_impossible_transitions_do_not_reopen_or_exclude_an_arm() {
+        let mut raw = [b'A'; 64];
+        raw[32..].fill(b'C');
+        let mut dna = raw;
+        dna[34..36].fill(b'T');
+        let reference = reference(&dna);
+        let q = query(OT, &raw);
+        let d = verify(&reference, &q, 0);
+        let mode = AnalysisMode::MethDirectional;
+        assert_eq!(d.evidence.veto[0].count_ones(), 2);
+        assert!(Profile::new(&d, mode, &reference).valid(32..64));
+        assert!(resolve(&reference, mode, &[d], None, false).is_none());
+        assert!(!artifact(8, 2));
+        assert!(artifact(20, 5));
+        assert!(!artifact(20, 4));
+    }
+
+    #[test]
     fn repeat_multiplicity_can_make_concordant_rescue_preferable() {
-        assert_eq!(mate_score(100, 134, 0), (100, 102));
-        assert_eq!(mate_score(100, 134, 7), (100, 99));
-        assert_eq!(mate_score(100, i32::MIN, usize::MAX), (100, i32::MIN));
+        assert_eq!(mate_score(100, 134, 0, 32), (100, 102));
+        assert_eq!(mate_score(100, 134, 7, 32), (100, 99));
+        assert_eq!(mate_score(100, i32::MIN, usize::MAX, 32), (100, i32::MIN));
     }
 }

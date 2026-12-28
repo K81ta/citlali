@@ -17,7 +17,7 @@ use super::align::MethConversion;
 use super::model::GenomicOrientation;
 use crate::search::SearchSpace;
 
-const MAX_BASES: usize = 256;
+const MAX_BASES: usize = 384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Arm {

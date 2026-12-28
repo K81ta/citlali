@@ -450,7 +450,7 @@ mod tests {
             check(&[b'G'; MAX_BASES], &[b'G'; MAX_BASES], 0, &[255; MAX_BASES])
                 .unwrap()
                 .score,
-            512
+            MAX_BASES as i32 * i32::from(MATCH)
         );
         let mut state = 41u64;
         let mut next = || {

@@ -16,6 +16,8 @@ pub(crate) struct Config {
     pub(crate) probe_budget: usize,
     pub(crate) candidate_cap: usize,
     pub(crate) high_q: u8,
+    pub(crate) neutral: bool,
+    pub(crate) isolated_errors: usize,
 }
 
 #[derive(Default)]
@@ -80,8 +82,32 @@ fn prefetch_window(reference: &CanonicalReference, start: i64, len: usize) {
     }
 }
 
+// Score short terminal clips before opening affine alignment. A tail
+// long enough to support another origin still needs the split resolver.
+const MAX_CLIP: usize = super::residual::MIN_LOCAL_ARM - 1;
+fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
+    let mut best = (0, 0);
+    let n = query.bases().len();
+    for side in 0..2 {
+        let mut gain = -super::residual::CLIP_OPEN;
+        for offset in 0..MAX_CLIP {
+            let i = if side == 0 { offset } else { n - 1 - offset };
+            gain -= 2;
+            if ev.mismatches[i / 64] & (1 << (i % 64)) != 0 {
+                gain += i32::from(query.penalties()[i]);
+                if gain > best.0 {
+                    let k = (offset + 1) as i8;
+                    let trim = if side == 0 { k } else { -k };
+                    best = (gain, trim);
+                }
+            }
+        }
+    }
+    best
+}
+
 impl Slot {
-    fn reset(&mut self, read: usize, query: &Prepared) {
+    fn reset(&mut self, read: usize, query: &Prepared, neutral: bool) {
         self.header = Header {
             read,
             ..Header::default()
@@ -95,6 +121,9 @@ impl Slot {
         self.repeats = Repeats::default();
         self.keys.prepare(query.arm, query.bases(), query.quality());
         self.schedule.prepare(self.keys.items(), query.penalties());
+        if neutral {
+            self.schedule.allow_cpg_refund(self.keys.items(), query);
+        }
     }
 
     fn step(
@@ -165,25 +194,50 @@ impl Slot {
             Stage::Verify => {
                 for candidate in self.table.pending() {
                     // Worse than the current runner-up cannot change either rank.
+                    let clip = !config.neutral && config.isolated_errors != 0 && len >= 100;
                     let limit = h
                         .second
                         .map_or(u32::MAX, |s| config.model.perfect_score.abs_diff(s));
+                    let limit = if clip {
+                        limit.saturating_add(6 * MAX_CLIP as u32)
+                    } else {
+                        limit
+                    };
                     match query.verify(reference, candidate.projected_start, limit, true) {
                         Outcome::OutsideContig => candidate.state = State::OutsideContig,
                         Outcome::OverLimit => candidate.state = State::Pruned,
                         Outcome::Complete(evidence) => {
-                            let score = config.model.perfect_score - evidence.cost as i32;
+                            let (gain, trim) = if clip && evidence.cost > 8 {
+                                terminal_clip(query, &evidence)
+                            } else {
+                                (0, 0)
+                            };
+                            candidate.trim = trim;
+                            let score = config.model.perfect_score - evidence.cost as i32 + gain;
                             candidate.score = score;
                             candidate.state = State::Scored;
                             if h.best.is_none_or(|best| score > best) {
                                 self.winner = Some((candidate.projected_start, evidence));
                                 h.second = h.best;
                                 h.best = Some(score);
+                                let mut errors = 0;
+                                let mut last = None;
                                 h.high_residual =
                                     query.quality().iter().enumerate().any(|(i, &q)| {
-                                        let bad =
-                                            evidence.mismatches[i / 64] | evidence.veto[i / 64];
-                                        q >= config.high_q && bad & (1 << (i % 64)) != 0
+                                        if i < usize::from(trim.max(0) as u8)
+                                            || i >= len - usize::from((-trim).max(0) as u8)
+                                            || q < config.high_q
+                                            || evidence.mismatches[i / 64] & (1 << (i % 64)) == 0
+                                        {
+                                            return false;
+                                        }
+                                        errors += 1;
+                                        let adjacent = last.is_some_and(|j| i - j < 8);
+                                        last = Some(i);
+                                        errors > config.isolated_errors
+                                            || adjacent
+                                            || i == 0
+                                            || i + 1 == len
                                     });
                             } else if h.second.is_none_or(|second| score > second) {
                                 h.second = Some(score);
@@ -202,33 +256,29 @@ impl Slot {
                 Stage::Decide
             }
             Stage::Decide => {
+                let losses = self.schedule.losses(self.keys.items(), config.model);
                 let certificate = config.model.decide(
-                    self.schedule.disjoint_cost(self.keys.items()),
+                    losses,
                     h.best,
                     h.second,
-                    h.high_residual || h.rescue.uncertain,
+                    h.high_residual
+                        || h.rescue.uncertain
+                        || (config.isolated_errors != 0 && losses.1 <= 8),
                     self.table.unresolved,
                 );
                 if certificate.certified || h.finished_keys || self.table.unresolved {
-                    // An empty run cannot seed a candidate. Once the arm is done,
-                    // its absence still proves an edit on any unvisited full diagonal.
                     let capped = self
                         .keys
                         .items()
                         .iter()
                         .any(|k| k.status == Status::CappedRepeat);
                     #[cfg(feature = "diagnostics")]
-                    let mut probed = 0;
-                    for i in 0..self.keys.items().len() {
-                        let status = self.keys.items()[i].status;
-                        #[cfg(feature = "diagnostics")]
-                        if status != Status::Pending {
-                            probed += 1;
-                        }
-                        if status == Status::BrokenZeroHits {
-                            self.keys.mark(i, Status::ExaminedComplete);
-                        }
-                    }
+                    let probed = self
+                        .keys
+                        .items()
+                        .iter()
+                        .filter(|k| k.status != Status::Pending)
+                        .count();
                     return Some(Decision {
                         residual: h.high_residual,
                         winner: self.winner,
@@ -237,11 +287,7 @@ impl Slot {
                         #[cfg(feature = "diagnostics")]
                         words: [probed, self.occurrences[0], self.occurrences[1]],
                         intersected: h.rescue.uncertain && self.repeats.has_pair(),
-                        exhausted_cost: if self.table.unresolved {
-                            0
-                        } else {
-                            self.schedule.disjoint_cost(self.keys.items())
-                        },
+                        exhausted_cost: if self.table.unresolved { 0 } else { losses.1 },
                         certificate,
                         rescue: h.rescue,
                         overflow: self.table.unresolved,
@@ -285,7 +331,7 @@ impl Ring {
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {
-            self.slots[i].reset(i, read);
+            self.slots[i].reset(i, read, config.neutral);
         }
         let mut remaining = reads.len();
         while remaining > 0 {
@@ -296,7 +342,7 @@ impl Ring {
                     emit(i, &slot.table, decision);
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
-                        slot.reset(next, new_read);
+                        slot.reset(next, new_read, config.neutral);
                         next += 1;
                     } else {
                         slot.header.read = reads.len();

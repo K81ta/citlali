@@ -1,7 +1,8 @@
 use super::{Arm, GenomicOrientation, MethConversion, Penalties, MAX_BASES};
 use crate::reference::{base_code, occupied, packed_base_at, CanonicalReference};
 
-const WORDS: usize = MAX_BASES / 16 + 1;
+const WORDS: usize = (MAX_BASES + 1).div_ceil(16);
+type Mask = [u64; MAX_BASES.div_ceil(64)];
 
 #[derive(Clone, Copy, Default)]
 struct Word {
@@ -25,8 +26,8 @@ pub(crate) struct Prepared {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Evidence {
     pub(crate) cost: u32,
-    pub(crate) mismatches: [u64; 4],
-    pub(crate) veto: [u64; 4],
+    pub(crate) mismatches: Mask,
+    pub(crate) veto: Mask,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,7 +61,7 @@ fn lane(i: usize) -> usize {
     }
 }
 
-fn mark(bits: &mut [u64; 4], i: usize) {
+fn mark(bits: &mut Mask, i: usize) {
     bits[i / 64] |= 1 << (i % 64);
 }
 

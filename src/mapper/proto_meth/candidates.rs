@@ -16,6 +16,8 @@ pub(crate) struct Candidate {
     pub(crate) projected_start: i64,
     pub(crate) arm: Arm,
     pub(crate) score: i32,
+    // Positive removes a prefix, negative removes a suffix.
+    pub(crate) trim: i8,
     pub(crate) state: State,
 }
 
@@ -25,6 +27,7 @@ impl Candidate {
             projected_start,
             arm,
             score: 0,
+            trim: 0,
             state: State::Pending,
         }
     }

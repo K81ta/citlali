@@ -21,9 +21,9 @@ use std::ops::Range;
 pub(crate) struct Hypothesis {
     pub(crate) score: i32,
     pub(crate) sources: Vec<AlignedSource>,
-    /// Upper bounds on the whole score of unseen competitors that could move
-    /// each source. A single paired source may instead supply one per mate.
-    /// An omitted entry inherits the fragment bound.
+    /// Upper bounds on the whole score of unseen competitors that could
+    /// move R1 and R2, respectively. A missing pair inherits the fragment
+    /// bound. Splitting or joining sources never changes the mate order.
     pub(crate) unseen: Vec<Option<i32>>,
 }
 
@@ -350,18 +350,23 @@ pub(crate) fn capture(
         {
             diagnostics.fragment = Some(ev);
         }
-        let per_mate = best.sources.len() == 1 && best.unseen.len() == 2;
+        let per_mate = best.unseen.len() == 2;
         // Pair construction can truncate a Cartesian product independently
         // of either mate's search. A stronger fragment bound is then not
         // explained by the supplied component bounds and must cover both.
         let unscoped = unseen_bound > best.unseen.iter().copied().flatten().max();
-        for (i, mut selected) in best.sources.drain(..).enumerate() {
+        for mut selected in best.sources.drain(..) {
             let bounds = if unscoped {
                 [unseen_bound; 2]
             } else if per_mate {
-                [best.unseen[0], best.unseen[1]]
+                ReadRole::ALL.map(|role| {
+                    selected
+                        .read_ranges(role)
+                        .next()
+                        .and(best.unseen[role.index()])
+                })
             } else {
-                [best.unseen.get(i).copied().unwrap_or(unseen_bound); 2]
+                [unseen_bound; 2]
             };
             let competitor = rivals
                 .iter()
@@ -557,6 +562,28 @@ mod tests {
         assert!(!a.sources[1].accepts(300));
         assert_eq!(a.sources[0].mapq, 60);
         assert!(a.sources[1].mapq < 20);
+    }
+
+    #[test]
+    fn split_source_preserves_independent_support_for_the_joined_mate() {
+        let mut q = pair(100, 300);
+        q.sources = vec![
+            source(0, ARM, vec![interval(100, Some(3), None, 40)]),
+            source(
+                1,
+                ARM,
+                vec![
+                    interval(500, Some(43), None, 37),
+                    interval(600, None, Some(79), 77),
+                ],
+            ),
+        ];
+        q.unseen = vec![Some(300), None];
+        let a = run(vec![q], Some(300)).into_record();
+        assert!(!a.sources[0].accepts(110));
+        assert!(!a.sources[1].accepts(510));
+        assert!(a.sources[1].accepts(610));
+        assert_eq!(a.validate(), Ok(()));
     }
 
     #[test]

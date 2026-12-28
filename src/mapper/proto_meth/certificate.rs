@@ -40,18 +40,62 @@ impl Schedule {
         }
     }
 
-    /// Only status changes between probes. Incomplete keys carry zero weight.
-    pub(crate) fn disjoint_cost(&self, keys: &[Key]) -> i32 {
+    /// In non-directional competition a C:G in the reference can refund
+    /// a mismatch at the other chemistry's converted base. If the partner
+    /// must mismatch within the key, its penalty still pays for this key.
+    /// Do not assume anything about a partner beyond a dependency edge.
+    pub(crate) fn allow_cpg_refund(&mut self, keys: &[Key], query: &super::verify::Prepared) {
+        for (item, key) in self.0.iter_mut().zip(keys) {
+            let bases = &query.bases()[key.start()..key.dependency_end()];
+            let free = match query.arm.conversion {
+                super::MethConversion::C2T => {
+                    bases[0] == b'A' || bases.windows(2).any(|b| matches!(b, b"CA" | b"TA"))
+                }
+                super::MethConversion::G2A => {
+                    bases.last() == Some(&b'T')
+                        || bases.windows(2).any(|b| matches!(b, b"TG" | b"TA"))
+                }
+            };
+            if free {
+                item.min_edit_cost = 0;
+            }
+        }
+    }
+
+    /// Empty runs cannot seed a candidate, but they prove an edit on
+    /// every diagonal. Pending and capped runs carry no weight.
+    fn disjoint_cost(&self, keys: &[Key], cap: u8) -> i32 {
         let mut dp = [0; MAX_KEYS + 1];
         for (i, key) in keys.iter().enumerate() {
             let interval = self.0[i];
-            dp[i + 1] = if key.status == Status::ExaminedComplete {
-                dp[i].max(dp[usize::from(interval.predecessor)] + i32::from(interval.min_edit_cost))
+            dp[i + 1] = if matches!(
+                key.status,
+                Status::ExaminedComplete | Status::BrokenZeroHits
+            ) {
+                dp[i].max(
+                    dp[usize::from(interval.predecessor)]
+                        + i32::from(interval.min_edit_cost.min(cap)),
+                )
             } else {
                 dp[i]
             };
         }
         dp[keys.len()]
+    }
+
+    /// A substitution, gap opening or breakpoint can disrupt one of a set
+    /// of disjoint keys. Extending across a whole intervening key forfeits
+    /// at least 17 matches. Cap the weights *before* maximizing, since the
+    /// maximizing set can differ between the two scoring models.
+    pub(crate) fn losses(&self, keys: &[Key], model: Model) -> (i32, i32) {
+        let cap = model.min_open_cost.min(2 * 17) as u8;
+        let edits = self.disjoint_cost(keys, u8::MAX);
+        let gapped = if self.0[..keys.len()].iter().all(|i| i.min_edit_cost <= cap) {
+            edits
+        } else {
+            self.disjoint_cost(keys, cap)
+        };
+        (edits, gapped)
     }
 }
 
@@ -77,7 +121,7 @@ impl Model {
     /// for competitors. No mate evidence is assumed for the winner.
     pub(crate) fn decide(
         self,
-        disjoint_cost: i32,
+        (disjoint_cost, gapped_cost): (i32, i32),
         best: Option<i32>,
         runner_up: Option<i32>,
         unexplained_high_q: bool,
@@ -91,8 +135,7 @@ impl Model {
             } else {
                 i64::from(disjoint_cost)
             };
-        // One opening can break many keys. Never subtract their DP sum here.
-        let gapped_or_split = maximum - i64::from(self.min_open_cost);
+        let gapped_or_split = maximum - if overflow { 0 } else { i64::from(gapped_cost) };
         let second = runner_up.map_or(i64::MIN, |s| i64::from(s) + bonus);
         let competitor = second.max(ungapped).max(gapped_or_split);
         let certified = !unexplained_high_q

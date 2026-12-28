@@ -63,9 +63,9 @@ fn fixture(sequence: &[u8], boundary: usize, arm: Arm) -> (CanonicalReference, S
 
 #[test]
 fn key_order_is_adaptive_and_never_drops_short_read_ends() {
-    let seq = dna(256);
+    let seq = dna(MAX_BASES);
     let mut keys = Keys::default();
-    for n in [256, 100, 70] {
+    for n in [MAX_BASES, 300, 256, 100, 70] {
         let raw = &seq[..n];
         let mut quality = vec![40; n];
         let symbols: Vec<_> = raw
@@ -76,6 +76,9 @@ fn key_order_is_adaptive_and_never_drops_short_read_ends() {
         for_each_syncmer_key(&symbols, n, |k| expected.push(k));
         if n == 256 {
             assert!(expected.len() > 32);
+        }
+        if n == MAX_BASES {
+            assert!(expected.last().unwrap().start > 255);
         }
         keys.prepare(ARM, raw, &quality);
         assert_eq!(keys.items().len(), expected.len());
@@ -115,7 +118,7 @@ fn key_order_is_adaptive_and_never_drops_short_read_ends() {
 fn disjoint_cost(keys: &[Key], penalties: &[u8]) -> i32 {
     let mut schedule = Schedule::default();
     schedule.prepare(keys, penalties);
-    schedule.disjoint_cost(keys)
+    schedule.losses(keys, MODEL).0
 }
 
 #[test]
@@ -151,7 +154,7 @@ fn interval_dp_equals_all_disjoint_subsets() {
                 if mask & (1 << i) == 0 {
                     continue;
                 }
-                if k.status != ExaminedComplete {
+                if !matches!(k.status, ExaminedComplete | BrokenZeroHits) {
                     continue 'subset;
                 }
                 let mut cost = u8::MAX;
@@ -178,7 +181,7 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
         Key::interval(17, 35, ExaminedComplete),
         Key::interval(35, 55, ExaminedComplete),
         Key::interval(55, 75, CappedRepeat),
-        Key::interval(75, 95, BrokenZeroHits),
+        Key::interval(75, 95, CappedRepeat),
         Key::interval(95, 115, Pending),
     ];
     let mut penalties = [9; 115];
@@ -186,9 +189,11 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
     assert_eq!(disjoint_cost(&keys, &penalties), 10);
     keys[0] = Key::interval(0, 17, ExaminedComplete);
     assert_eq!(disjoint_cost(&keys, &penalties), 19);
+    let mut schedule = Schedule::default();
+    schedule.prepare(&keys, &penalties);
     let decide = |model: Model, second, residual, overflow| {
         model.decide(
-            disjoint_cost(&keys, &penalties),
+            schedule.losses(&keys, model),
             Some(100),
             second,
             residual,
@@ -196,14 +201,14 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
         )
     };
     let c = decide(MODEL, Some(92), false, false);
-    assert_eq!((c.ungapped, c.gapped_or_split, c.certified), (83, 87, true));
+    assert_eq!((c.ungapped, c.gapped_or_split, c.certified), (83, 83, true));
     assert!(!decide(MODEL, Some(93), false, false).certified);
     assert!(!decide(MODEL, None, true, false).certified);
     assert!(!decide(MODEL, None, false, true).certified);
     assert!(
         !decide(
             Model {
-                min_open_cost: 7,
+                min_open_cost: 3,
                 ..MODEL
             },
             None,
@@ -286,7 +291,7 @@ fn oracle(
 
 #[test]
 fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() {
-    let mut seq = dna(1793);
+    let mut seq = dna(1537 + MAX_BASES);
     seq[801..812].copy_from_slice(b"NMRYSWKVHDB");
     let boundary = 1153;
     let (reference, _) = fixture(&seq, boundary, ARM);
@@ -300,7 +305,10 @@ fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() 
             for start in [
                 0, 1, 256, 257, 382, 383, 784, 785, 800, 801, 1144, 1145, 1153, 1536, 1537,
             ] {
-                for len in [1, 2, 15, 16, 17, 31, 32, 63, 64, 65, 100, 150, 255, 256] {
+                for len in [
+                    1, 2, 15, 16, 17, 31, 32, 63, 64, 65, 100, 150, 255, 256, 257, 300, 321,
+                    MAX_BASES,
+                ] {
                     let end = start + len;
                     let window = &seq[start..end];
                     if (256..=383).contains(&start) {
@@ -347,7 +355,7 @@ fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() 
                                 } else {
                                     let mut e = expected;
                                     if !veto {
-                                        e.veto = [0; 4];
+                                        e.veto.fill(0);
                                     }
                                     Outcome::Complete(e)
                                 };
@@ -359,7 +367,7 @@ fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() 
                 }
             }
             let p = Prepared::new(arm, b"ACGT", &[1; 4], &costs);
-            for pos in [-1, 1790, i64::MAX] {
+            for pos in [-1, seq.len() as i64 - 3, i64::MAX] {
                 assert_eq!(p.verify(&reference, pos, 0, true), Outcome::OutsideContig);
             }
         }
@@ -373,6 +381,8 @@ fn config() -> Config {
         probe_budget: 4096,
         candidate_cap: 64,
         high_q: 30,
+        neutral: false,
+        isolated_errors: 0,
     }
 }
 
@@ -441,8 +451,10 @@ fn sequential(
     loop {
         let mut scores: Vec<i32> = candidates.iter().map(|&(_, score)| score).collect();
         scores.sort_unstable_by(|a, b| b.cmp(a));
+        let mut schedule = Schedule::default();
+        schedule.prepare(keys.items(), query.penalties());
         let certificate = MODEL.decide(
-            disjoint_cost(keys.items(), query.penalties()),
+            schedule.losses(keys.items(), MODEL),
             scores.first().copied(),
             scores.get(1).copied(),
             high,
@@ -476,7 +488,7 @@ fn sequential(
             );
             let score = MODEL.perfect_score - e.cost as i32;
             if candidates.iter().all(|&(_, s)| s < score) {
-                high = e.cost > 0 || e.veto != [0; 4];
+                high = e.cost > 0;
             }
             candidates.push((start as i64, score));
         }
@@ -555,7 +567,7 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
 #[test]
 fn unseen_bound_covers_every_unprobed_contiguous_window() {
     // Near-identical copies exercise runner-up scoring and progressive pruning.
-    // A high-quality impossible transition must still block a perfect 3-letter score.
+    // A lone four-letter difference does not invalidate a three-letter proof.
     for conversion in [MethConversion::C2T, MethConversion::G2A] {
         let arm = Arm { conversion, ..ARM };
         let seed = dna(100);
@@ -613,9 +625,45 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
                         scores[0] - scores[1] >= (MODEL.threshold + MODEL.max_mate_bonus) as i32
                     );
                 }
-                assert_eq!(decision.certificate.certified, i == 0);
+                assert_eq!(decision.certificate.certified, i < 2);
             },
         );
         assert_eq!(seen, reads.len());
     }
+}
+
+#[test]
+fn long_clean_reads_certify_through_two_isolated_substitutions_and_a_terminal_clip() {
+    let seq = dna(2048);
+    let (reference, search) = fixture(&seq, 1800, ARM);
+    let reads: Vec<_> = [0, 1, 2, 8]
+        .into_iter()
+        .map(|changes| {
+            let mut bases = seq[400..650].to_vec();
+            for j in 0..changes {
+                let i = if changes == 8 { j } else { 50 + j * 100 };
+                bases[i] = if bases[i] == b'A' { b'G' } else { b'A' };
+            }
+            Prepared::new(ARM, &bases, &[40; 250], &[8; 256])
+        })
+        .collect();
+    let config = Config {
+        model: Model {
+            perfect_score: 0,
+            max_mate_bonus: 0,
+            min_open_cost: 8,
+            threshold: 6,
+        },
+        isolated_errors: 2,
+        ..config()
+    };
+    let mut seen = 0;
+    Ring::default().run(&search, &reference, &reads, config, |i, table, d| {
+        let best = table.iter().find(|c| c.projected_start == 400).unwrap();
+        assert!(d.certificate.certified, "{i}: {d:?}");
+        assert_eq!(best.score, [0, -8, -16, -22][i]);
+        assert_eq!(best.trim, if i == 3 { 8 } else { 0 });
+        seen += 1;
+    });
+    assert_eq!(seen, 4);
 }

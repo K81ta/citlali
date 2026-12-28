@@ -13,42 +13,46 @@ pub(crate) enum Status {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Key {
     low: u32,
-    start: u8,
-    // Two high key bits followed by the dependency length (17..=34).
-    high_span: u8,
+    // From high to low: two key bits, five for (span - 17), nine for start.
+    metadata: u16,
     min_quality: u8,
     pub(crate) status: Status,
 }
 
+const _: () = assert!(MAX_BASES <= 512);
+
 impl Key {
+    fn metadata(start: usize, end: usize, permuted: u64) -> u16 {
+        debug_assert!(end <= MAX_BASES && (17..=34).contains(&(end - start)));
+        ((permuted >> 32) as u16) << 14 | ((end - start - 17) as u16) << 9 | start as u16
+    }
+
     fn new(key: SyncmerKey, quality: &[u8]) -> Self {
         let end = key.dependency_end();
         Self {
             low: key.permuted as u32,
-            start: key.start as u8,
-            high_span: ((key.permuted >> 32) as u8) << 6 | (end - key.start) as u8,
+            metadata: Self::metadata(key.start, end, key.permuted),
             min_quality: *quality[key.start..end].iter().min().unwrap(),
             status: Status::Pending,
         }
     }
 
     pub(crate) fn permuted(self) -> u64 {
-        u64::from(self.low) | (u64::from(self.high_span >> 6) << 32)
+        u64::from(self.low) | (u64::from(self.metadata >> 14) << 32)
     }
 
     pub(crate) fn start(self) -> usize {
-        usize::from(self.start)
+        usize::from(self.metadata & 0x1ff)
     }
 
     pub(crate) fn dependency_end(self) -> usize {
-        self.start() + usize::from(self.high_span & 63)
+        self.start() + 17 + usize::from((self.metadata >> 9) & 31)
     }
 
     #[cfg(test)]
     pub(super) fn interval(start: usize, end: usize, status: Status) -> Self {
         Self {
-            start: start as u8,
-            high_span: (end - start) as u8,
+            metadata: Self::metadata(start, end, 0),
             status,
             ..Self::default()
         }

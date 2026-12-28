@@ -231,20 +231,19 @@ impl IrregularBlocks {
         Self { marks }
     }
 
-    /// Whether a window of at most one block touches a marked block. Only
-    /// flanks beyond the first or the last contig can leave the reference.
-    /// They cross a boundary, and the boundary marks the block before them.
+    /// Long merged reads can cover a complete block between their endpoints.
+    /// Check every intersected block before reading packed words.
     #[inline]
     pub(super) fn touch(&self, window: std::ops::Range<u64>) -> bool {
-        debug_assert!(!window.is_empty() && window.end - window.start <= Self::BASES);
-        let marked = |position: u64| {
-            let block = position / Self::BASES;
+        debug_assert!(!window.is_empty());
+        let first = window.start / Self::BASES;
+        let last = (window.end - 1) / Self::BASES;
+        (first..last + 1).any(|block| {
             // Only a corrupt index points further. Its hits need a check.
             self.marks
                 .get((block / 64) as usize)
                 .is_none_or(|&word| (word >> (block % 64)) & 1 != 0)
-        };
-        marked(window.start) || marked(window.end - 1)
+        })
     }
 }
 
@@ -276,6 +275,16 @@ mod tests {
             .chunks(2)
             .map(|pair| (pair[0] << 4) | pair.get(1).copied().unwrap_or(0))
             .collect()
+    }
+
+    #[test]
+    fn long_window_detects_a_mark_between_two_clear_blocks() {
+        let mut codes = [8; 768];
+        codes[350] = 15;
+        let blocks = IrregularBlocks::new(&pack(&codes), 768, std::iter::empty());
+        assert!(!blocks.touch(224..256));
+        assert!(!blocks.touch(512..608));
+        assert!(blocks.touch(224..608));
     }
 
     #[test]
