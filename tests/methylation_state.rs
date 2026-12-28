@@ -58,6 +58,14 @@ type Site = (String, usize, u64, u64);
 
 /// Sites counted for one read as (contig, position, methylated, unmethylated).
 fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
+    coverage_with_bam(contigs, read, |_| {})
+}
+
+fn coverage_with_bam(
+    contigs: &[(&str, &[u8])],
+    read: &[u8],
+    check: impl FnOnce(&Path),
+) -> Vec<Site> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
@@ -84,6 +92,7 @@ fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
             "directional",
         ],
     );
+    check(&root.join("out/alignments.bam"));
     let mut coverage = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(root.join("out/methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
@@ -188,6 +197,40 @@ fn unlike(base: u8) -> u8 {
     } else {
         b'A'
     }
+}
+
+#[test]
+fn ordinary_competitors_do_not_hide_a_converted_tie() {
+    let sites = [112, 136, 164, 188, 209];
+    let original = with_cpgs(98312345, 320, &sites);
+    let read = convert(&original[100..220], true);
+    let ordinary = [120, 145, 170, 195].map(|start| {
+        let mut copy = original.clone();
+        for i in [start, start + 7] {
+            copy[i] = unlike(original[i]);
+        }
+        copy
+    });
+    let mut twin = original.clone();
+    for i in sites {
+        twin[i] = b'T';
+    }
+    let mut contigs = vec![("original", original.as_slice())];
+    for (name, copy) in ["a", "b", "c", "d"].into_iter().zip(&ordinary) {
+        contigs.push((name, copy));
+    }
+    contigs.push(("twin", &twin));
+    let calls = coverage_with_bam(&contigs, &read, |path| {
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(path)
+            .unwrap();
+        bam.read_header().unwrap();
+        let record = bam.records().next().unwrap().unwrap();
+        assert_eq!(record.reference_sequence_id().unwrap().unwrap(), 0);
+        assert_eq!(record.alignment_start().unwrap().unwrap().get(), 101);
+        assert!(record.mapping_quality().unwrap().get() >= 20);
+    });
+    assert!(calls.is_empty(), "{calls:?}");
 }
 
 #[test]

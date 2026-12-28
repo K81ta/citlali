@@ -2,11 +2,12 @@
 use super::confidence::same_component_assignment;
 use super::refine::{affine_score, RefinementScratch};
 use super::*;
-use crate::mapper::align::{AlignmentPolicy, MethConversion};
+use crate::mapper::align::AlignmentPolicy;
 use crate::mapper::alignment_semantics::{
     emission_upper, gap_band, genomic_likelihoods, iupac_mask, orient_mask, prepare_reference_base,
     EmissionUpper,
 };
+use crate::mapper::discovery::SeedAnchor;
 #[cfg(test)]
 use crate::mapper::evidence::RawObservationId;
 use crate::mapper::mapq::{margin_phred, sufficient};
@@ -70,19 +71,32 @@ impl Mapper<'_> {
             return Ok(());
         }
         let mut memory = self.scratch_account();
-        memory.ensure(competitors.len() * size_of::<&Ranked>())?;
+        let (anchors, length) = self.confidence_anchors(relation);
+        memory.ensure(
+            competitors.len() * size_of::<&Ranked>() + anchors.len() * size_of::<CanonicalSpan>(),
+        )?;
+        let mut copies = Vec::new();
         let mut close = Vec::with_capacity(competitors.len());
         let mut scores = None;
         for (index, group) in groups.iter().enumerate() {
             let source = &selected.components[group.clone()];
-            let ComparisonPolicy::Meth(conversion) = source[0].comparison else {
+            let ComparisonPolicy::Meth(reference_conversion) = source[0].comparison else {
                 continue;
             };
+            let conversion =
+                fragment_conversion((source[0].span.orientation, source[0].comparison)).unwrap();
+            copies.clear();
+            if let [piece] = source {
+                self.project_copies(relation, piece, conversion, anchors, length, &mut copies);
+            }
+            if competitors.is_empty() && copies.is_empty() {
+                continue;
+            }
             let mut source_memory = self.scratch_account();
             let methylated = self.retained_cytosines(
                 relation,
                 source,
-                conversion,
+                reference_conversion,
                 &mut source_memory,
                 group.start,
                 scratch,
@@ -103,11 +117,6 @@ impl Mapper<'_> {
                     scores.insert(StateScratch::new(self, n, m)?)
                 }
             };
-            let conversion = match (source[0].span.orientation, conversion) {
-                (GenomicOrientation::Forward, same) => same,
-                (GenomicOrientation::Reverse, MethConversion::C2T) => MethConversion::G2A,
-                (GenomicOrientation::Reverse, MethConversion::G2A) => MethConversion::C2T,
-            };
             let mut source_deltas = Vec::with_capacity(source.len());
             for s in source {
                 let score = self.rescore_component(relation, s, &methylated, conversion, scores)?;
@@ -117,10 +126,11 @@ impl Mapper<'_> {
             // A copy can be many mismatches behind in the original state
             // and miss the ranked list altogether. Reuse the emission rows
             // just computed for a single piece and the discovery anchors.
-            if let [piece] = source
+            if !copies.is_empty()
                 && self.converted_copy(
                     relation,
-                    piece,
+                    &source[0],
+                    &copies,
                     &scores.rows,
                     source_gain,
                     result.search_limited,
@@ -233,21 +243,20 @@ impl Mapper<'_> {
         MemoryAccount::new(&self.memory.budget, self.memory.progress_reserve_bytes)
     }
 
-    /// A different diagonal for the same piece changes every coordinate.
-    /// Test its full span, including bases outside the seed. A short shared
-    /// word alone is insufficient to veto methylation calls.
-    fn converted_copy(
+    /// A different diagonal moves every base only if the winner cannot
+    /// contain gaps. Gapped placements need the ranked comparison
+    /// with its shared-coordinate checks.
+    fn project_copies(
         &self,
         relation: &Relation,
         piece: &Component,
-        rows: &[Row],
-        gain: i64,
-        limited: bool,
-    ) -> Result<bool, MapperError> {
-        let (anchors, length) = self.confidence_anchors(relation);
+        strand: MethConversion,
+        anchors: &[SeedAnchor],
+        length: usize,
+        copies: &mut Vec<CanonicalSpan>,
+    ) {
         for anchor in anchors {
-            if anchor.orientation != piece.span.orientation || anchor.comparison != piece.comparison
-            {
+            if fragment_conversion((anchor.orientation, anchor.comparison)) != Some(strand) {
                 continue;
             }
             let shift = if anchor.mate == 1 {
@@ -268,15 +277,57 @@ impl Mapper<'_> {
                 continue;
             };
             let contig = anchor.contig_id;
-            if (contig, start) == (piece.span.contig, piece.span.start)
-                || start + rows.len() as u64 > self.reference.contigs()[contig as usize].base_length
+            let span = CanonicalSpan {
+                contig,
+                start,
+                end: start + (piece.end - piece.first) as u64,
+                orientation: anchor.orientation,
+            };
+            if span == piece.span
+                || span.end > self.reference.contigs()[contig as usize].base_length
             {
                 continue;
             }
-            let offset = self.reference.contigs()[contig as usize].base_offset + start;
+            if copies.is_empty() {
+                if !self.ungapped(relation, piece) {
+                    return;
+                }
+                copies.reserve_exact(anchors.len());
+            }
+            if !copies.contains(&span) {
+                copies.push(span);
+            }
+        }
+    }
+
+    /// Score the entire projected copy in the winner's orientation, so
+    /// even a reverse complement can reuse the same emission rows.
+    fn converted_copy(
+        &self,
+        relation: &Relation,
+        piece: &Component,
+        copies: &[CanonicalSpan],
+        rows: &[Row],
+        gain: i64,
+        limited: bool,
+    ) -> Result<bool, MapperError> {
+        for span in copies {
+            let offset = self.reference.contigs()[span.contig as usize].base_offset;
+            let reverse = span.orientation != piece.span.orientation;
+            let at = |i: usize| -> Result<_, MapperError> {
+                let pos = if reverse {
+                    span.end - 1 - i as u64
+                } else {
+                    span.start + i as u64
+                };
+                let base = self.reference.base_at(offset + pos)?;
+                Ok(prepare_reference_base(
+                    crate::mapper::discovery::oriented_base(base, reverse),
+                ))
+            };
             let mut converted = 0;
             for (i, row) in rows.iter().enumerate() {
-                let base = prepare_reference_base(self.reference.base_at(offset + i as u64)?);
+                let base = at(i)?;
                 converted += row[usize::from(base.score_class())];
             }
             if sufficient(margin_phred(piece.score + gain, converted), limited) {
@@ -284,15 +335,15 @@ impl Mapper<'_> {
             }
             let mut original = 0;
             for (i, q) in atoms_along_reference(piece).enumerate() {
-                let base = prepare_reference_base(self.reference.base_at(offset + i as u64)?);
+                let base = at(i)?;
                 original += base.score(
                     self.profiles.genomic_likelihoods(
                         relation,
                         q,
-                        anchor.orientation,
-                        anchor.comparison,
+                        piece.span.orientation,
+                        piece.comparison,
                     ),
-                    anchor.comparison,
+                    piece.comparison,
                     self.policy.substitution_cost,
                 );
             }
@@ -1450,6 +1501,74 @@ mod tests {
             )
             .unwrap();
         result.state_dependent[0]
+    }
+
+    #[test]
+    fn projected_copies_require_a_fixed_diagonal_and_score_each_strand_once() {
+        // Retained ACGTAC becomes ATGTAT, whose reverse complement is ATACAT.
+        let reference = open_reference(&[b"ACGTTAC", b"ATACAT", b"ACGTAC"]);
+        let reads = [(b"ACGTAC".to_vec(), vec![b'I'; 6])];
+        with_mapper(&reference, &reads, CHEAP_GAPS, &budget(), |mapper| {
+            let relation = mapper.profiles.relation(mapper.profiles.basic_key());
+            let mut piece = ungapped(mapper, &relation, 0, 0..6, 0);
+            let anchor = |q| SeedAnchor {
+                physical: q..q + 3,
+                raw_role: Some(ReadRole::R1),
+                mate: 0,
+                orientation: Reverse,
+                comparison: ComparisonPolicy::Meth(G2A),
+                contig_id: 1,
+                support_reference_start: (3 - q) as u64,
+                support_reference_end: (6 - q) as u64,
+                sampling: crate::mapper::discovery::Sampling::NONE,
+            };
+            mapper.windows.anchors = [anchor(0), anchor(3)].into();
+            let project = |piece: &Component| {
+                let mut copies = Vec::new();
+                mapper.project_copies(
+                    &relation,
+                    piece,
+                    C2T,
+                    &mapper.windows.anchors,
+                    6,
+                    &mut copies,
+                );
+                copies
+            };
+            piece.span.end = 7;
+            assert!(project(&piece).is_empty());
+            piece.span.end = 6;
+            // Even equal lengths do not prove the absence of compensating gaps.
+            piece.score = -100 << 32;
+            assert!(project(&piece).is_empty());
+            piece = ungapped(mapper, &relation, 2, 0..6, 0);
+            assert_eq!(
+                project(&piece),
+                [CanonicalSpan {
+                    contig: 1,
+                    start: 0,
+                    end: 6,
+                    orientation: Reverse,
+                }]
+            );
+            let ranked = Ranked {
+                relation: relation.identity,
+                score: piece.score,
+                components: vec![piece],
+            };
+            let mut result = MappingResult::unmapped(false);
+            mapper
+                .state_dependent(
+                    &[ranked],
+                    &relation,
+                    std::slice::from_ref(&(0..1)),
+                    Overflow::default(),
+                    &mut FinalizerScratch::new(),
+                    &mut result,
+                )
+                .unwrap();
+            assert_eq!(result.state_dependent, [true]);
+        });
     }
 
     #[test]

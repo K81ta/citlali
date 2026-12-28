@@ -13,6 +13,7 @@ use crate::mapper::error::MapperError;
 use crate::mapper::policy::{scaled, SearchPolicy};
 use crate::reference::CanonicalReference;
 use crate::search::{SearchIndex, SearchSpace};
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 
 pub(crate) const fn search_space(comparison: ComparisonPolicy) -> SearchSpace {
@@ -238,13 +239,13 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
     let contexts = max_postings()
         * (std::mem::size_of::<crate::search::batch::WordHit>()
             + std::mem::size_of::<(Reverse<i32>, usize)>());
-    // Query digits, keys, packed bases, covered positions and the best bits
+    // Query digits, keys, packed bases, converted copies, coverage and best bits
     // at each position.
     contexts
         .saturating_add(COMPARED_CHAINS * std::mem::size_of::<(Reverse<i32>, usize)>())
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap))
         .saturating_add(seed_capacity(symbols).saturating_mul(per_seed))
-        .saturating_add(symbols.saturating_mul(11))
+        .saturating_add(symbols.saturating_mul(13))
 }
 
 enum Probe {
@@ -318,7 +319,7 @@ fn collect(
                     let query =
                         packed.get_or_insert_with(|| PackedQuery::new(index.space(), &query.bases));
                     state.ties.clear();
-                    state.ties.reserve_exact(word.hits.len());
+                    state.ties.reserve_exact(limit);
                     for (i, hit) in word.hits.iter().enumerate() {
                         let span = word.start - usize::from(hit.left)
                             ..word.start + k + usize::from(hit.right);
@@ -672,6 +673,38 @@ impl<'a> Ranking<'a> {
         Ok(self.bits(i)? + partner)
     }
 
+    /// Reassess only rejected competitors. The original scores still decide
+    /// the order and the best evidence on each observed interval.
+    fn converted_gain(
+        &mut self,
+        i: usize,
+        converted: &mut Vec<OnceCell<Option<PackedQuery<'a>>>>,
+    ) -> Result<i32, MapperError> {
+        converted.resize_with(self.queries.len(), OnceCell::new);
+        let q = self.seeds[i].query;
+        let Some(query) = converted[q].get_or_init(|| self.packed[q].converted()) else {
+            return Ok(0);
+        };
+        let parent = |j: usize| self.chains[j].parent;
+        let optimistic = assess::assess(self.reference, query, self.seeds, parent, i)
+            .map_err(MapperError::Search)?;
+        Ok(optimistic - self.bits(i)?)
+    }
+
+    /// Only overlapping evidence on the omitted route is uncertain.
+    /// A separate piece of a split read stays clean.
+    fn mark_missing(&self, selected: &mut [CandidateWindow], end: usize) {
+        let missing = self.seeds[end];
+        for anchor in selected {
+            if anchor.query == missing.query
+                && anchor.query_start < missing.query_end
+                && self.chains[end].first < anchor.query_end
+            {
+                anchor.sampling = anchor.sampling.union(Sampling::HIT_LIMIT);
+            }
+        }
+    }
+
     /// Rank the leading chains by their whole-sequence support.
     fn compare(&mut self, limit: usize) -> Result<(), MapperError> {
         let count = self.order.len().min(limit);
@@ -698,7 +731,7 @@ fn select(
     lengths: [usize; 3],
     limits: Selection,
 ) -> Result<(Vec<CandidateWindow>, bool), MapperError> {
-    let mut selected = Vec::with_capacity(SearchPolicy::anchors());
+    let mut selected: Vec<CandidateWindow> = Vec::with_capacity(SearchPolicy::anchors());
     let mut chosen = vec![false; seeds.len()];
     let mut coverage = lengths.map(|length| vec![0_u8; length]);
     let covered = |chain: Chain, i: usize| {
@@ -717,6 +750,7 @@ fn select(
         let whole = &mut perfect[query.owner()];
         *whole = packed.perfect(0..query.bases.len()).max(*whole);
     }
+    let mut converted = Vec::new();
     let mut competitors = 0;
     // Reserve the first pass for still unexplained physical intervals.
     // The second admits competing origins and longer redundant evidence, if
@@ -744,6 +778,7 @@ fn select(
                 continue;
             }
             let bits = ranking.paired_bits(i)?;
+            let mut conversion_rival = false;
             if pass == 1 {
                 // The other mate may still be found beside this chain.
                 let reach = match (chain.partner, owner) {
@@ -751,13 +786,26 @@ fn select(
                     (None, 1) => bits + perfect[0],
                     _ => bits,
                 };
-                let close = best[owner][span]
-                    .iter()
-                    .filter(|&&best| best - reach <= limits.gate)
-                    .take(SearchPolicy::MIN_SEED)
-                    .count();
-                if close < SearchPolicy::MIN_SEED && competitors >= limits.ungated {
-                    continue;
+                let enough = |reach: i32| {
+                    best[owner][span.clone()]
+                        .iter()
+                        .filter(|&&best| best - reach <= limits.gate)
+                        .take(SearchPolicy::MIN_SEED)
+                        .count()
+                        == SearchPolicy::MIN_SEED
+                };
+                if competitors >= limits.ungated && !enough(reach) {
+                    if queries[seeds[i].query].space() == SearchSpace::Dna {
+                        continue;
+                    }
+                    let mut gain = ranking.converted_gain(i, &mut converted)?;
+                    if let Some(j) = chain.partner {
+                        gain += ranking.converted_gain(j, &mut converted)?;
+                    }
+                    if gain == 0 || !enough(reach + gain) {
+                        continue;
+                    }
+                    conversion_rival = true;
                 }
                 competitors += 1;
             }
@@ -776,6 +824,14 @@ fn select(
                 }
                 while !chosen[j] {
                     if selected.len() == limits.anchors {
+                        if conversion_rival {
+                            ranking.mark_missing(&mut selected, j);
+                            if let Some(k) = chain.partner {
+                                if k != j && !chosen[k] {
+                                    ranking.mark_missing(&mut selected, k);
+                                }
+                            }
+                        }
                         return Ok((selected, true));
                     }
                     chosen[j] = true;

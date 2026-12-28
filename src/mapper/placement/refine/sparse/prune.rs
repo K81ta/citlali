@@ -55,21 +55,6 @@ fn widen(score: Score) -> i64 {
     i64::from(score) << SHIFT
 }
 
-/// The conversion of the fragment strand that aligns on this route.
-fn fragment_conversion(
-    (orientation, comparison): (GenomicOrientation, ComparisonPolicy),
-) -> Option<MethConversion> {
-    let ComparisonPolicy::Meth(conversion) = comparison else {
-        return None;
-    };
-    let forward = orientation == GenomicOrientation::Forward;
-    Some(if forward == (conversion == MethConversion::C2T) {
-        MethConversion::C2T
-    } else {
-        MethConversion::G2A
-    })
-}
-
 /// For each emission class, the class that would score the same if the
 /// methylated cytosines of the fragment had been read as unmethylated.
 fn other_state(conversions: &[MethConversion], orientation: GenomicOrientation) -> [usize; 5] {

@@ -923,3 +923,84 @@ fn thinned_hits_are_counted_without_resolving_them() {
     assert_eq!(crate::diagnostics::search_counts().thinned, thinned as u64);
     assert_eq!(emitted, found);
 }
+
+#[test]
+fn retained_bases_affect_rank_but_do_not_hide_a_converted_copy() {
+    for (conversion, from, to) in [
+        (MethConversion::C2T, b'C', b'T'),
+        (MethConversion::G2A, b'G', b'A'),
+    ] {
+        let mut read = random(205, 90);
+        read[40..44].fill(from);
+        let mut rival = read.clone();
+        rival[40..44].fill(to);
+        let mut copies = vec![read.clone()];
+        // Four ordinary substitutions on different copies outrank the rival.
+        for at in 25..29 {
+            let mut copy = read.clone();
+            copy[at] = complement(read[at]);
+            copies.push(copy);
+        }
+        copies.push(rival);
+        let mut distant = read.clone();
+        mutate(&mut distant, 30..34, 1);
+        copies.push(distant);
+        for comparison in [ComparisonPolicy::Meth(conversion), ComparisonPolicy::Dna] {
+            let mut query = route(ReadRole::R1, &read);
+            query.comparison = comparison;
+            let g = genome_in(&copies, query.space());
+            let (kept, limited) = search(&g, &[query]);
+            assert!(!limited);
+            assert_eq!(kept[0].contig_id, 0);
+            for c in 1..=4 {
+                assert!(on(&kept, 0, c, 0).is_some());
+            }
+            assert_eq!(
+                on(&kept, 0, 5, 0).is_some(),
+                comparison != ComparisonPolicy::Dna
+            );
+            assert!(on(&kept, 0, 6, 0).is_none());
+            assert!(kept.iter().all(|a| !a.sampling.marked()));
+        }
+    }
+}
+
+#[test]
+fn paired_gate_combines_conversion_support_and_observes_the_anchor_limit() {
+    let mut read = random(206, 120);
+    for at in [24, 84] {
+        read[at..at + 2].fill(b'C');
+    }
+    let mut queries = pair(&read[..60], &read[60..]);
+    for query in &mut queries {
+        query.comparison = ComparisonPolicy::Meth(MethConversion::C2T);
+    }
+    let mut rival = read.clone();
+    for at in [24, 84] {
+        rival[at..at + 2].fill(b'T');
+    }
+    let genome = genome_in(&[read, rival], SearchSpace::C2t);
+    let seeds = [
+        exact(0, 0, 0, 60),
+        exact(1, 0, 60, 60),
+        exact(0, 1, 0, 60),
+        exact(1, 1, 60, 60),
+    ];
+    let lengths = observed_lengths(&queries);
+    for anchors in [2, 3, 4] {
+        let limits = Selection {
+            anchors,
+            ungated: 0,
+            gate: 0,
+            ..Selection::default()
+        };
+        let mut ranking =
+            Ranking::new(&genome.reference, &queries, &seeds, lengths, 0, limits).unwrap();
+        let (kept, limited) = select(&seeds, &queries, &mut ranking, lengths, limits).unwrap();
+        assert_eq!(kept.len(), anchors);
+        assert_eq!(limited, anchors < 4);
+        assert_eq!(kept[0].contig_id, 0);
+        assert_eq!(kept[0].sampling.marked(), anchors == 2);
+        assert_eq!(kept[1].sampling.marked(), limited);
+    }
+}

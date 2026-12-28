@@ -63,3 +63,68 @@ fn converted_narrowing_uses_the_entire_known_right_prefix() {
         assert_eq!(range, expected);
     }
 }
+
+#[test]
+fn converted_common_word_keeps_left_supported_hits_outside_the_right_prefix() {
+    use super::{CanonicalReference, SearchIndex, SearchScratch};
+
+    let word = "ACGTTGCAAGCTTAGC";
+    for (space, middle) in [(SearchSpace::C2t, 'G'), (SearchSpace::G2a, 'C')] {
+        // A and T sort on opposite sides of the requested right base.
+        // The intact 20-base target ends just before that base.
+        let query = format!("AAAA{word}{middle}");
+        for (copies, sample, other, examined, unexamined, expected) in [
+            // With one spare slot, the sampled copy ties the missed one.
+            (7, 1, "AAAA", 8, 1, Some(27)),
+            (8, 4, "TTTT", 8, 2, Some(5)),
+            (10, 4, "TTTT", 4, 8, Some(5)),
+            // The sole outside sample lands after the prefix.
+            (10, 2, "TTTT", 2, 10, None),
+        ] {
+            let mut fasta = format!(">target\nNAAAA{word}A\n>other\nN{other}{word}T\n");
+            for i in 0..copies {
+                fasta.push_str(&format!(">r{i}\nNTTTT{word}{middle}\n"));
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("r.fa");
+            let artifact = temp.path().join("ref");
+            std::fs::write(&path, fasta).unwrap();
+            crate::reference::prepare_reference(&path, &artifact).unwrap();
+            let reference = CanonicalReference::open(&artifact).unwrap();
+            let index = SearchIndex::converted_for_test(&reference, space);
+            assert_eq!((index.key_len(), index.stride()), (16, 5));
+            let mut seen = false;
+            index
+                .matching_words(
+                    &reference,
+                    index
+                        .word_query(query.as_bytes(), 8, false)
+                        .with_sample(sample),
+                    &mut SearchScratch::default(),
+                    |matches| {
+                        if matches.start == 4 {
+                            seen = true;
+                            assert_eq!(matches.occurrences, copies + 2);
+                            assert_eq!(
+                                (matches.examined, matches.unexamined()),
+                                (examined, unexamined)
+                            );
+                            if let Some(global) = expected {
+                                assert_eq!(matches.hits.len(), 1);
+                                let hit = matches.hits[0];
+                                assert_eq!(
+                                    (hit.global, hit.left, hit.right, hit.score),
+                                    (global, 4, 0, 4)
+                                );
+                            } else {
+                                assert!(matches.hits.is_empty());
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(seen);
+        }
+    }
+}

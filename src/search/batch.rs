@@ -107,7 +107,7 @@ pub(crate) struct WordMatches<'a> {
     pub(crate) start: usize,
     #[cfg(test)]
     pub(crate) occurrences: usize,
-    /// Occurrences left by the exact right-flank filter, before scoring.
+    /// Examined occurrences plus those not ruled out by flank scores.
     pub(crate) available: usize,
     pub(crate) examined: usize,
     /// All examined hits tied for the best score at or above the minimum.
@@ -325,23 +325,84 @@ struct Lookup<'a> {
     bucket: PostingList<'a>,
     range: std::ops::Range<usize>,
     examined: usize,
+    outside: usize,
 }
 
 impl Lookup<'_> {
-    /// Visit the occurrences to examine, evenly spread if there are more.
-    #[inline]
-    fn occurrences(&self, mut visit: impl FnMut(u32, u64)) {
-        let available = self.range.len();
-        if self.examined == available {
-            return self.bucket.scan(self.range.clone(), visit);
+    /// A converted posting outside the prefix can still win on the left.
+    /// The two neighbours bound the exact right match. Extending through
+    /// a mismatch costs three relative to a fully matching right flank.
+    fn available(&self, hits: &[WordHit]) -> usize {
+        let len = self.bucket.len();
+        let inside = self.range.len();
+        if self.space == SearchSpace::Dna || inside + self.outside == len {
+            return inside + self.outside;
         }
-        let index = |i| self.range.start + (2 * i + 1) * available / (2 * self.examined);
-        for i in 0..self.examined {
-            // The samples of a long list lie on different cache lines.
-            self.bucket.prefetch_at(index(i + 16));
+        let left = self.flanks.left_unknown.trailing_zeros();
+        let right = self.flanks.right_unknown.leading_zeros();
+        let prefix = |i| (self.bucket.right_context(i) ^ self.flanks.code).leading_zeros() / 2;
+        let before = self.range.start.checked_sub(1).map_or(0, prefix);
+        let after = if self.range.end < len {
+            prefix(self.range.end)
+        } else {
+            0
+        };
+        let upper = left + before.max(after).min(right).max(right.saturating_sub(3));
+        let best = hits
+            .first()
+            .map_or(self.min_flank_score, |h| usize::from(h.score));
+        if upper < best as u32 {
+            inside + self.outside
+        } else {
+            len
+        }
+    }
+
+    /// Spread samples over a logical list, mapping each index back to its posting.
+    #[inline]
+    fn sample(
+        &self,
+        count: usize,
+        len: usize,
+        posting: impl Fn(usize) -> usize,
+        mut visit: impl FnMut(u32, u64),
+    ) {
+        let index = |i| posting((2 * i + 1) * len / (2 * count));
+        for i in 0..count {
+            if i + 16 < count {
+                self.bucket.prefetch_at(index(i + 16));
+            }
             let (context, global) = self.bucket.get(index(i));
             visit(context, global);
         }
+    }
+
+    #[inline]
+    fn occurrences(&self, mut visit: impl FnMut(u32, u64)) {
+        let inside = self.examined - self.outside;
+        if inside == self.range.len() {
+            self.bucket.scan(self.range.clone(), &mut visit);
+        } else {
+            self.sample(
+                inside,
+                self.range.len(),
+                |i| self.range.start + i,
+                &mut visit,
+            );
+        }
+        // Join both sides of the prefix range without sampling it twice.
+        self.sample(
+            self.outside,
+            self.bucket.len() - self.range.len(),
+            |i| {
+                if i < self.range.start {
+                    i
+                } else {
+                    i + self.range.len()
+                }
+            },
+            visit,
+        );
     }
 
     /// Packed DNA contexts can mistake padding or an ambiguous base for T.
@@ -425,6 +486,7 @@ impl Lookup<'_> {
         // Sampling and the confirmed rerank must still visit individual postings.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if !CONFIRM
+            && self.outside == 0
             && self.examined >= 16
             && self.examined == self.range.len()
             && let Some(records) = self.bucket.compact()
@@ -685,9 +747,18 @@ impl SearchIndex {
                 flanks,
                 limit,
             );
-            let available = range.len();
-            // Keep complete windows and flank narrowing independent of sampling.
-            let examined = if available > limit { sample } else { available };
+            // Keep the common-list sample budget when even the prefix is too
+            // frequent. Otherwise use spare capacity first, reserving at most
+            // half the sample when the prefix itself fills the limit.
+            let budget = if range.len() > limit { sample } else { limit };
+            let outside = if space == SearchSpace::Dna {
+                0
+            } else {
+                (bucket.len() - range.len())
+                    .min(sample)
+                    .min(budget.saturating_sub(range.len()).max(sample / 2))
+            };
+            let examined = range.len().min(budget - outside) + outside;
             let lookup = Lookup {
                 reference,
                 space,
@@ -699,8 +770,10 @@ impl SearchIndex {
                 bucket,
                 range,
                 examined,
+                outside,
             };
             lookup.best_hits(&mut cursor, hits)?;
+            let available = lookup.available(hits);
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 // The shortcuts change no hit. What became of the other

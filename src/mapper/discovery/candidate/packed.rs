@@ -4,6 +4,7 @@
 use super::SearchSpace;
 use crate::reference::{decode_base, occupied, packed_word};
 use crate::search::{Result, SearchError};
+use std::borrow::Cow;
 
 const BLOCK: usize = 16;
 
@@ -65,7 +66,7 @@ pub(super) trait Scan {
 /// A query with the reference bases that match each of its bases.
 pub(super) struct PackedQuery<'a> {
     space: SearchSpace,
-    bases: &'a [u8],
+    bases: Cow<'a, [u8]>,
     /// One nibble per base, zero for an ambiguous base. The reference codes
     /// have one bit per base, so an intersection finds the matches.
     accepted: Vec<u8>,
@@ -76,6 +77,28 @@ pub(super) struct PackedQuery<'a> {
 
 impl<'a> PackedQuery<'a> {
     pub(super) fn new(space: SearchSpace, bases: &'a [u8]) -> Self {
+        Self::pack(space, Cow::Borrowed(bases))
+    }
+
+    /// Allow retained bases to convert, leaving every other comparison intact.
+    pub(super) fn converted(&self) -> Option<Self> {
+        let (from, to) = match self.space {
+            SearchSpace::Dna => return None,
+            SearchSpace::C2t => (b'C', b'T'),
+            SearchSpace::G2a => (b'G', b'A'),
+        };
+        if !self.bases.contains(&from) {
+            return None;
+        }
+        let bases = self
+            .bases
+            .iter()
+            .map(|&x| if x == from { to } else { x })
+            .collect();
+        Some(Self::pack(self.space, Cow::Owned(bases)))
+    }
+
+    fn pack(space: SearchSpace, bases: Cow<'a, [u8]>) -> Self {
         let code = |base: u8| match (space, base) {
             (SearchSpace::C2t, b'T') => 0xa,
             (SearchSpace::G2a, b'A') => 0x5,
@@ -95,9 +118,9 @@ impl<'a> PackedQuery<'a> {
         accepted.extend([0; 8]);
         Self {
             space,
-            bases,
             accepted,
             perfect: bases.iter().map(|&x| base_score(space, x, x)).sum(),
+            bases,
             convertible: match space {
                 SearchSpace::Dna => 0,
                 SearchSpace::C2t => 0xaaaa_aaaa_aaaa_aaaa,
@@ -110,8 +133,8 @@ impl<'a> PackedQuery<'a> {
         self.space
     }
 
-    pub(super) fn bases(&self) -> &'a [u8] {
-        self.bases
+    pub(super) fn bases(&self) -> &[u8] {
+        &self.bases
     }
 
     /// The matches of `n` bases as one bit in their nibble, or nothing if any

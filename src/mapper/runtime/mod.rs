@@ -787,6 +787,100 @@ mod tests {
         }
     }
 
+    fn cpg_counts(fixture: &Pairs, record: &FragmentRecord) -> Vec<(usize, u64, u64)> {
+        use crate::fragment_record::End3p;
+        use crate::methylation::aggregation::{
+            BismarkCoverageConfig, MolecularMethylationConsumer,
+        };
+        use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
+        use crate::runtime::memory::MemoryBudget;
+        use std::io::Read;
+
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("cov.gz");
+        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let spill = SpillDiskTracker::new();
+        let sort = ExternalSortConfig {
+            temp_root: output.path().join("sort"),
+            run_budget_divisor: 8,
+            merge_fan_in: 8,
+        };
+        let mut consumer = MolecularMethylationConsumer::new(
+            &fixture.reference,
+            BismarkCoverageConfig::cpg(Some(path.clone())),
+            Default::default(),
+            End3p::Read,
+            &sort,
+            &memory,
+            &spill,
+        )
+        .unwrap();
+        let evidence = consumer.builder().prepare(record).unwrap();
+        consumer.push_group(evidence, 0).unwrap();
+        consumer.finish().unwrap();
+        let mut coverage = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(path).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        coverage
+            .lines()
+            .map(|line| {
+                let fields: Vec<_> = line.split('\t').collect();
+                (
+                    fields[1].parse::<usize>().unwrap() - 1,
+                    fields[4].parse().unwrap(),
+                    fields[5].parse().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn converted_long_splits_count_each_cpg_once_despite_substitutions() {
+        use crate::search::SearchSpace;
+
+        for split in [50, 70] {
+            let mut genome = random_bases(72495)(2400);
+            // Keep the junction unambiguous and put one retained CpG in each piece.
+            for i in 1..genome.len() {
+                if genome[i - 1] == b'C' && genome[i] == b'G' {
+                    genome[i] = b'A';
+                }
+            }
+            genome[99..101].copy_from_slice(b"AA");
+            genome[2000 + split - 1..=2000 + split].copy_from_slice(b"GG");
+            for i in [134, 2015] {
+                genome[i..i + 2].copy_from_slice(b"CG");
+            }
+            let mut read = [&genome[2000..2000 + split], &genome[100..250 - split]].concat();
+            for i in 0..read.len() {
+                if read[i] == b'C' && read.get(i + 1) != Some(&b'G') {
+                    read[i] = b'T';
+                }
+            }
+            for i in [32, split + 53] {
+                read[i] = if read[i] == b'A' { b'G' } else { b'A' };
+            }
+            let mate = reverse_complement(&read);
+            let fixture = Pairs::new(&genome);
+            let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+                .map(|space| SearchIndex::converted_for_test(&fixture.reference, space));
+            for (mode, pair) in [
+                (AnalysisMode::MethDirectional, [&read, &mate]),
+                (AnalysisMode::MethPbat, [&mate, &read]),
+            ] {
+                let (record, _) = fixture
+                    .run_with(pair[0], pair[1], 64 << 20, mode, &indexes)
+                    .unwrap();
+                assert_eq!(
+                    cpg_counts(&fixture, &record),
+                    [(134, 1, 0), (2015, 1, 0)],
+                    "{mode:?} split {split}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn converted_split_checks_each_source_against_its_own_copies() {
         use crate::search::SearchSpace;

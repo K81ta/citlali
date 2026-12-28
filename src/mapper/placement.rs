@@ -1,7 +1,7 @@
 //! Finite candidate comparison and fragment-wide physical placement.
 use crate::fragment::FragmentEvidenceView;
 use crate::input::ReadRole;
-use crate::mapper::align::{ComparisonPolicy, UNREACHABLE};
+use crate::mapper::align::{ComparisonPolicy, MethConversion, UNREACHABLE};
 use crate::mapper::error::MapperError;
 use crate::mapper::evidence::EvidenceAtom;
 use crate::mapper::finalizer::{FinalizerScratch, SelectedPaths};
@@ -31,6 +31,21 @@ pub(crate) use super::discovery::discover_candidate_windows;
 use super::discovery::CandidateWindows;
 use profiles::{Profiles, Relation, RelationKey};
 type Cost = i64;
+
+/// The conversion of the fragment strand that aligns on this route.
+fn fragment_conversion(
+    (orientation, comparison): (GenomicOrientation, ComparisonPolicy),
+) -> Option<MethConversion> {
+    let ComparisonPolicy::Meth(conversion) = comparison else {
+        return None;
+    };
+    let forward = orientation == GenomicOrientation::Forward;
+    Some(if forward == (conversion == MethConversion::C2T) {
+        MethConversion::C2T
+    } else {
+        MethConversion::G2A
+    })
+}
 
 pub(crate) use crate::mapper::model::FragmentRelation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
