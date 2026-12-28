@@ -253,16 +253,23 @@ fn artifact_contigs(reference: &CanonicalReference) -> Vec<ArtifactContig> {
 /// The stored and the decoded length of each column of a block.
 type ColumnLengths = [[u32; 2]; COLUMNS];
 
-fn block_header(count: u32, first: u64, lengths: &ColumnLengths, payload: &[u8]) -> Vec<u8> {
-    let mut header = Vec::with_capacity(BLOCK_HEADER);
-    header.extend(BLOCK);
-    header.extend(count.to_le_bytes());
-    header.extend(first.to_le_bytes());
-    for length in lengths.as_flattened() {
-        header.extend(length.to_le_bytes());
+fn block_header(
+    count: u32,
+    first: u64,
+    lengths: &ColumnLengths,
+    payload: &[u8],
+) -> [u8; BLOCK_HEADER] {
+    let mut header = [0; BLOCK_HEADER];
+    header[..4].copy_from_slice(BLOCK);
+    header[4..8].copy_from_slice(&count.to_le_bytes());
+    header[8..16].copy_from_slice(&first.to_le_bytes());
+    let fields = header[16..].as_chunks_mut::<4>().0;
+    for (field, length) in fields.iter_mut().zip(lengths.as_flattened()) {
+        *field = length.to_le_bytes();
     }
-    header.extend(crc32fast::hash(payload).to_le_bytes());
-    header.extend(crc32fast::hash(&header).to_le_bytes());
+    fields[2 * COLUMNS] = crc32fast::hash(payload).to_le_bytes();
+    let (body, checksum) = header.split_at_mut(BLOCK_HEADER - 4);
+    checksum.copy_from_slice(&crc32fast::hash(body).to_le_bytes());
     header
 }
 
@@ -347,6 +354,143 @@ fn encoded_size(ends: &[u32; COLUMNS]) -> usize {
     ends.iter().map(|&end| end as usize).sum()
 }
 
+/// Separate credit keeps the codec's high-water mark independent of column
+/// growth. One context serves each disjoint part of the payload.
+struct BlockEncoder {
+    payload: Vec<u8>,
+    main: Option<zstd_safe::CCtx<'static>>,
+    helper: Option<zstd_safe::CCtx<'static>>,
+    account: MemoryAccount,
+}
+
+impl BlockEncoder {
+    fn new(memory: &MemoryBudget) -> Self {
+        Self {
+            payload: Vec::new(),
+            main: None,
+            helper: None,
+            account: MemoryAccount::new(memory, 0),
+        }
+    }
+
+    fn prepare(&mut self, bytes: usize, largest: usize, other: Option<usize>) -> Result<()> {
+        let workspace = |ctx: &Option<zstd_safe::CCtx<'_>>, size| {
+            compression_workspace(size).max(ctx.as_ref().map_or(0, zstd_safe::CCtx::sizeof))
+        };
+        let mut reserved = workspace(&self.main, largest);
+        if let Some(other) = other {
+            reserved += workspace(&self.helper, other);
+        } else {
+            self.helper = None;
+        }
+        grow_buffer(&mut self.payload, bytes, &mut self.account, reserved)?;
+        self.main.get_or_insert_with(zstd_safe::CCtx::create);
+        if other.is_some() {
+            self.helper.get_or_insert_with(zstd_safe::CCtx::create);
+        }
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        block: &Columns,
+        parallel: bool,
+        lengths: &mut ColumnLengths,
+    ) -> Result<&[u8]> {
+        const STACK: usize = 1024 * 1024;
+        let mut iter = block.iter();
+        let columns: [_; COLUMNS] = std::array::from_fn(|_| iter.next().unwrap());
+        let decoded = block.len();
+        let first = columns[0].len();
+        let other = columns[1..].iter().map(|c| c.len()).max().unwrap_or(0);
+        let slack = |size| zstd_safe::compress_bound(size) - size;
+        // The first column holds the qualities of both mates. It typically
+        // takes longer to compress than all remaining columns combined.
+        if parallel
+            && first >= 64 * 1024
+            && other >= 32 * 1024
+            && let Ok(_stack) = self.account.budget.reserve_now(STACK)
+            && self
+                .prepare(decoded + slack(first) + slack(other), first, Some(other))
+                .is_ok()
+        {
+            let split = zstd_safe::compress_bound(first);
+            let (left, right) = self.payload.split_at_mut(split);
+            let (head, tail) = lengths.split_at_mut(1);
+            let main = self.main.as_mut().unwrap();
+            let helper = self.helper.as_mut().unwrap();
+            let (a, b) = std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, || {
+                        compress_columns(helper, &columns[1..], tail, right)
+                    });
+                let a = compress_columns(main, &columns[..1], head, left)?;
+                let b = worker
+                    .ok()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .map_err(|_| err("artifact compression worker panicked"))?
+                    })
+                    .transpose()?;
+                Ok::<_, ArtifactError>((a, b))
+            })?;
+            let b = match b {
+                Some(bytes) => bytes,
+                None => compress_columns(helper, &columns[1..], tail, right)?,
+            };
+            self.payload.copy_within(split..split + b, a);
+            return Ok(&self.payload[..a + b]);
+        }
+        // In serial order an incompressible frame is replaced by its input,
+        // so just one frame's slack is needed for the entire block.
+        let largest = first.max(other);
+        let bytes = decoded + slack(largest);
+        if let Err(error) = self.prepare(bytes, largest, None) {
+            if !matches!(error, ArtifactError::Resource(_)) || self.main.is_none() {
+                return Err(error);
+            }
+            // A previous, larger block may have left spare capacity in both
+            // the context and payload. Retry with only this block's footprint.
+            *self = Self::new(&self.account.budget);
+            self.prepare(bytes, largest, None)?;
+        }
+        let end = compress_columns(
+            self.main.as_mut().unwrap(),
+            &columns,
+            lengths,
+            &mut self.payload,
+        )?;
+        Ok(&self.payload[..end])
+    }
+}
+
+fn compress_columns(
+    context: &mut zstd_safe::CCtx<'_>,
+    columns: &[&[u8]],
+    lengths: &mut [[u32; 2]],
+    output: &mut [u8],
+) -> Result<usize> {
+    let mut end = 0;
+    for (&column, lengths) in columns.iter().zip(lengths) {
+        let output = &mut output[end..];
+        let mut stored = column.len();
+        if !column.is_empty() {
+            stored = context
+                .compress(output, column, COMPRESSION_LEVEL)
+                .map_err(|e| err(zstd_safe::get_error_name(e)))?;
+            if stored >= column.len() {
+                stored = column.len();
+                output[..stored].copy_from_slice(column);
+            }
+        }
+        *lengths = [stored as u32, column.len() as u32];
+        end += stored;
+    }
+    Ok(end)
+}
+
 pub struct ArtifactWriter {
     out: BufWriter<File>,
     tally: MappingSummary,
@@ -356,7 +500,8 @@ pub struct ArtifactWriter {
     block_first: u64,
     catalog: RunSemanticCatalog,
     target_bytes: usize,
-    memory: MemoryBudget,
+    encoder: BlockEncoder,
+    parallel: bool,
     account: MemoryAccount,
     metadata_bytes: usize,
 }
@@ -426,7 +571,8 @@ impl ArtifactWriter {
             block_first: 0,
             catalog: metadata.catalog.clone(),
             target_bytes,
-            memory: memory.clone(),
+            encoder: BlockEncoder::new(memory),
+            parallel: false,
             account,
             metadata_bytes,
         })
@@ -468,6 +614,10 @@ impl ArtifactWriter {
         encoded: &EncodedRecords,
         tally: MappingSummary,
     ) -> Result<()> {
+        // Only the parallel mapping path delivers prepared chunks.
+        if first == 0 {
+            self.parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+        }
         self.push_chunk_with_extra(first, encoded, tally, 0)
     }
 
@@ -516,45 +666,26 @@ impl ArtifactWriter {
         if self.block_count == 0 {
             return Ok(());
         }
-        let decoded = self.block.len();
-        let largest = self.block.iter().map(<[u8]>::len).max().unwrap_or(0);
-        // A frame that is not smaller than its column is replaced by it, so the
-        // payload never exceeds the columns by more than the slack of one frame.
-        let slack = zstd_safe::compress_bound(largest) - largest;
-        let (mut payload, _credit) = codec_buffer(
-            &self.memory,
-            decoded + slack,
-            compression_workspace(largest),
-        )?;
-        let mut context = zstd_safe::CCtx::create();
         let mut lengths = ColumnLengths::default();
-        let mut end = 0;
-        for (column, lengths) in self.block.iter().zip(&mut lengths) {
-            let output = &mut payload[end..];
-            let mut stored = column.len();
-            if !column.is_empty() {
-                stored = context
-                    .compress(output, column, COMPRESSION_LEVEL)
-                    .map_err(|e| err(zstd_safe::get_error_name(e)))?;
-            }
-            if stored >= column.len() {
-                stored = column.len();
-                output[..stored].copy_from_slice(column);
-            }
-            *lengths = [stored as u32, column.len() as u32];
-            end += stored;
-        }
-        let payload = &payload[..end];
+        let payload = self
+            .encoder
+            .encode(&self.block, self.parallel, &mut lengths)?;
         let header = block_header(self.block_count, self.block_first, &lengths, payload);
         self.out.write_all(&header).map_err(err)?;
         self.out.write_all(payload).map_err(err)?;
         self.block.clear();
         self.block_count = 0;
+        // Leave room for the next batch and column growth on tight budgets.
+        let memory = self.account.budget.snapshot();
+        if memory.limit_bytes - memory.current_bytes < self.encoder.account.accounted_bytes {
+            self.encoder = BlockEncoder::new(&self.account.budget);
+        }
         Ok(())
     }
 
     pub fn complete(mut self) -> Result<MappingSummary> {
         self.flush_block()?;
+        drop(self.encoder);
         self.block = Columns::default();
         self.record_buffer = EncodedRecords::default();
         self.account
@@ -1384,6 +1515,42 @@ mod tests {
                 assert_eq!(end.unwrap_err().to_string(), "artifact summary mismatch");
             }
         }
+    }
+
+    #[test]
+    fn retained_parallel_and_tight_serial_encoders_match_fresh_frames() {
+        let mut record = unmapped(0);
+        record.r1 = read(&b"ACGT".repeat(48 * 1024), 0);
+        let large = encode(&[record]);
+        let small = encode(&varied_records(true));
+        let memory = MemoryBudget::new(32 << 20).unwrap();
+        let mut encoder = BlockEncoder::new(&memory);
+        for block in [
+            &large.columns,
+            &large.columns,
+            &small.columns,
+            &large.columns,
+        ] {
+            let mut fresh = BlockEncoder::new(&memory);
+            let mut expected = ColumnLengths::default();
+            let payload = fresh.encode(block, false, &mut expected).unwrap().to_vec();
+            let mut actual = ColumnLengths::default();
+            assert_eq!(encoder.encode(block, true, &mut actual).unwrap(), payload);
+            assert_eq!(actual, expected);
+            assert_eq!(encoder.helper.is_some(), block.len() > 128 * 1024);
+            let retained = encoder.payload.capacity()
+                + encoder.main.as_ref().unwrap().sizeof()
+                + encoder.helper.as_ref().map_or(0, zstd_safe::CCtx::sizeof);
+            assert!(encoder.account.accounted_bytes >= retained);
+
+            let tight = MemoryBudget::new(fresh.account.accounted_bytes).unwrap();
+            let mut serial = BlockEncoder::new(&tight);
+            assert_eq!(serial.encode(block, true, &mut actual).unwrap(), payload);
+            assert_eq!(actual, expected);
+            assert!(serial.helper.is_none());
+        }
+        drop(encoder);
+        assert_eq!(memory.snapshot().current_bytes, 0);
     }
 
     #[test]
