@@ -3,6 +3,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::ResolvedProducts;
 use crate::fragment::adapters::MateAdapter;
 use crate::fragment::{FragmentInterpreter, ADAPTER_MIN_ALIGNED_BASES};
 use crate::fragment_record::AnalysisMode;
@@ -344,16 +345,19 @@ fn execute_run_inner(
         threads,
         request.outputs,
         request.save_fragments,
-        |config, spill_tracker, archive_complete| {
+        |config, spill_tracker, completed_archive| {
             let reference = &reference;
             super::run(
                 reference,
                 &catalog,
-                config,
-                products,
+                ResolvedProducts {
+                    config,
+                    output: &request.output,
+                    kinds: products,
+                },
                 spill_tracker,
                 streaming_bytes,
-                archive_complete,
+                completed_archive,
                 move |sink| {
                     let context = MapperRunContext {
                         interpreter,
@@ -383,7 +387,7 @@ fn publish(
     produce: impl FnOnce(
         &super::WorkflowOutputConfig,
         &SpillDiskTracker,
-        &mut bool,
+        &mut Option<PathBuf>,
     ) -> Result<super::WorkflowSummary, String>,
 ) -> Result<super::WorkflowSummary, String> {
     let mut staged = stage_output(output)?;
@@ -403,12 +407,11 @@ fn publish(
         outputs,
         save_fragments,
     };
-    let mut archive_complete = false;
-    let result = produce(&config, &SpillDiskTracker::new(), &mut archive_complete).and_then(
+    let mut completed_archive = None;
+    let result = produce(&config, &SpillDiskTracker::new(), &mut completed_archive).and_then(
         |mut summary| {
             scratch.close().map_err(|e| e.to_string())?;
             summary.execution_summary.memory = Some(memory);
-            set_published_paths(&mut summary.execution_summary, output, save_fragments);
             crate::report::write_reports(staged.path(), &summary)
                 .map_err(|error| error.to_string())?;
             publish_stage(&mut staged, output)?;
@@ -416,13 +419,8 @@ fn publish(
         },
     );
     result.map_err(|error| {
-        if archive_complete {
-            recover_completed_archive(
-                error,
-                &super::archive_path(staged.path()),
-                output,
-                staged.parent(),
-            )
+        if let Some(archive) = completed_archive {
+            recover_completed_archive(error, &archive, output, staged.parent())
         } else {
             error
         }
@@ -443,44 +441,6 @@ pub(super) fn publish_stage(staged: &mut StagedDir, output: &Path) -> Result<(),
     staged
         .try_publish()
         .map_err(|e| format!("publish output {}: {e}", output.display()))
-}
-
-pub(super) fn set_published_paths(
-    execution: &mut super::ExecutionReport,
-    output: &Path,
-    save_fragments: bool,
-) {
-    let fragment_length_methylation = execution.fragment_length_methylation.as_mut();
-    let paths = [
-        &mut execution.bam,
-        &mut execution.bam_index,
-        &mut execution.coverage,
-    ];
-    let saved_artifact = save_fragments.then_some(&mut execution.artifact);
-    for path in paths
-        .into_iter()
-        .chain(saved_artifact)
-        .flatten()
-        .chain(fragment_length_methylation.map(|table| &mut table.path))
-    {
-        // These products are named files directly inside the stage. An export's
-        // input artifact is not a product and retains its original path.
-        *path = output.join(path.file_name().expect("staged output has a filename"));
-    }
-    if let Some(pat) = &mut execution.pat {
-        pat.path = output.join(pat.path.file_name().expect("staged PAT filename"));
-        pat.index_path = output.join(pat.index_path.file_name().expect("staged CSI filename"));
-    }
-    for table in [
-        &mut execution.cx_report,
-        &mut execution.cpg_report,
-        &mut execution.merged_coverage,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        table.path = output.join(table.path.file_name().expect("staged cytosine filename"));
-    }
 }
 
 fn recover_completed_archive(
@@ -549,7 +509,14 @@ pub fn execute_export(
         outputs,
         false,
         |config, spill_tracker, _| {
-            super::export_staged(artifact, &reference, config, read_group, spill_tracker)
+            super::export_staged(
+                artifact,
+                &reference,
+                config,
+                &output,
+                read_group,
+                spill_tracker,
+            )
         },
     )
     .map_err(AnalysisRunError::new)
@@ -589,8 +556,11 @@ mod tests {
                 crate::workflow::run(
                     &mapping.reference,
                     &catalog,
-                    config,
-                    Outputs::default(),
+                    ResolvedProducts {
+                        config,
+                        output: &at("out"),
+                        kinds: Outputs::default(),
+                    },
                     tracker,
                     mapping.streaming_bytes,
                     complete,

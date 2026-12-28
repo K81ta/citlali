@@ -48,40 +48,74 @@ pub struct WorkflowOutputConfig {
 
 pub use crate::report::{ExecutionReport, MappingReport, SampleLibraryReport, WorkflowSummary};
 
-fn bam_config(config: &WorkflowOutputConfig) -> BamOutputConfig {
-    BamOutputConfig {
-        bam_path: config.root.join("alignments.bam"),
-        external_sort: config.bam_sort.clone(),
-        compression_level: config.compression_level,
-        output_threads: config.output_threads.max(1),
+/// Both commands write under the stage, but all product reports name the
+/// published files. An export's input archive never goes through this registry.
+struct ResolvedProducts<'a> {
+    config: &'a WorkflowOutputConfig,
+    output: &'a Path,
+    kinds: Outputs,
+}
+
+impl ResolvedProducts<'_> {
+    fn archive(&self) -> Option<PathBuf> {
+        self.config
+            .save_fragments
+            .then(|| self.config.root.join(format!("mapping.{EXTENSION}")))
+    }
+
+    /// PAT resolves its own data and index names under the supplied root.
+    fn staged(&self, kind: OutputKind) -> Option<PathBuf> {
+        if !self.kinds.contains(kind) {
+            return None;
+        }
+        let root = &self.config.root;
+        let name = match kind {
+            OutputKind::Bam => "alignments.bam",
+            OutputKind::Coverage => "methylation.cov.gz",
+            OutputKind::Pat => return Some(root.clone()),
+            OutputKind::CxReport => "methylation.CX_report.txt.gz",
+            OutputKind::CpgReport => "methylation.CpG_report.txt.gz",
+            OutputKind::MergedCoverage => "methylation.merged_CpG.cov.gz",
+            OutputKind::FragmentLengthMethylation => "methylation.fragment-length.tsv",
+        };
+        Some(root.join(name))
+    }
+
+    fn published(&self, staged: &Path) -> PathBuf {
+        self.output.join(
+            staged
+                .strip_prefix(&self.config.root)
+                .expect("product is inside the stage"),
+        )
+    }
+
+    fn bam_config(&self) -> Option<BamOutputConfig> {
+        Some(BamOutputConfig {
+            bam_path: self.staged(OutputKind::Bam)?,
+            external_sort: self.config.bam_sort.clone(),
+            compression_level: self.config.compression_level,
+            output_threads: self.config.output_threads.max(1),
+        })
+    }
+
+    fn coverage_config(&self) -> Option<BismarkCoverageConfig> {
+        if !self.kinds.has_methylation() {
+            return None;
+        }
+        let mut coverage = BismarkCoverageConfig::cpg(self.staged(OutputKind::Coverage));
+        coverage.pat_root = self.staged(OutputKind::Pat);
+        coverage.cx_report_path = self.staged(OutputKind::CxReport);
+        coverage.cpg_report_path = self.staged(OutputKind::CpgReport);
+        coverage.merged_coverage_path = self.staged(OutputKind::MergedCoverage);
+        coverage.fragment_length_methylation_path =
+            self.staged(OutputKind::FragmentLengthMethylation);
+        coverage.mbias_report = self.config.outputs.mbias_report;
+        coverage.compression_level = self.config.compression_level;
+        coverage.output_threads = self.config.output_threads.max(1);
+        Some(coverage)
     }
 }
-fn coverage_config(config: &WorkflowOutputConfig, products: Outputs) -> BismarkCoverageConfig {
-    let mut coverage = BismarkCoverageConfig::cpg(
-        products
-            .contains(OutputKind::Coverage)
-            .then(|| config.root.join("methylation.cov.gz")),
-    );
-    coverage.pat_root = products
-        .contains(OutputKind::Pat)
-        .then(|| config.root.clone());
-    coverage.cx_report_path = products
-        .contains(OutputKind::CxReport)
-        .then(|| config.root.join("methylation.CX_report.txt.gz"));
-    coverage.cpg_report_path = products
-        .contains(OutputKind::CpgReport)
-        .then(|| config.root.join("methylation.CpG_report.txt.gz"));
-    coverage.merged_coverage_path = products
-        .contains(OutputKind::MergedCoverage)
-        .then(|| config.root.join("methylation.merged_CpG.cov.gz"));
-    coverage.fragment_length_methylation_path = products
-        .contains(OutputKind::FragmentLengthMethylation)
-        .then(|| config.root.join("methylation.fragment-length.tsv"));
-    coverage.mbias_report = config.outputs.mbias_report;
-    coverage.compression_level = config.compression_level;
-    coverage.output_threads = config.output_threads.max(1);
-    coverage
-}
+
 struct DownstreamConsumers<'a> {
     fragment_lengths: BTreeMap<u64, u64>,
     fragment_qc: fragment_qc::Counts,
@@ -190,12 +224,12 @@ impl<'a> DownstreamConsumers<'a> {
 fn make_consumers<'a>(
     reference: &'a CanonicalReference,
     catalog: &'a RunSemanticCatalog,
-    config: &WorkflowOutputConfig,
-    products: Outputs,
+    products: &ResolvedProducts<'_>,
     bam_input: BamInput,
     memory: &'a MemoryBudget,
     spill_tracker: &'a SpillDiskTracker,
 ) -> Result<DownstreamConsumers<'a>, String> {
+    let config = products.config;
     let requested = &config.outputs;
     let source = catalog.library();
     let saved = source.end_intervals;
@@ -210,25 +244,13 @@ fn make_consumers<'a>(
         ignore_3p: apply("--ignore-3p", requested.ignore_3p, saved.ignore_3p)?,
         ..saved
     };
-    let meth = products.has_methylation();
     let contigs = ContigTally::new(reference, memory)?;
-    let bam = if !products.contains(OutputKind::Bam) {
-        None
-    } else {
-        Some(
-            BamConsumer::new(
-                reference,
-                catalog,
-                bam_input,
-                bam_config(config),
-                memory,
-                spill_tracker,
-            )
-            .map_err(|error| error.to_string())?,
-        )
-    };
-    let meth = if meth {
-        let coverage = coverage_config(config, products);
+    let bam = products
+        .bam_config()
+        .map(|bam| BamConsumer::new(reference, catalog, bam_input, bam, memory, spill_tracker))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let meth = if let Some(coverage) = products.coverage_config() {
         Some(MolecularMethylationConsumer::new(
             reference,
             coverage,
@@ -282,7 +304,7 @@ fn finalize(
     consumers: DownstreamConsumers<'_>,
     memory: &MemoryBudget,
     spill_tracker: &SpillDiskTracker,
-    output_threads: usize,
+    products: &ResolvedProducts<'_>,
     started: Instant,
 ) -> Result<WorkflowSummary, String> {
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -310,7 +332,7 @@ fn finalize(
     let methylation_settings = meth.as_ref().map(MolecularMethylationConsumer::settings);
     const OUTPUT_STACK_BYTES: usize = 1024 * 1024;
     // Mapping workers have joined; reuse the whole requested budget for output.
-    let output_threads = output_threads.max(1);
+    let output_threads = products.config.output_threads.max(1);
     let parallel = output_threads > 1;
     // With both sorts in memory, only the BAM sink can still request
     // additional credit. Leave it room when admitting the extra stack.
@@ -368,6 +390,18 @@ fn finalize(
     let mbias = meth.as_mut().and_then(|m| m.mbias.take());
     let (bam_stats, bam_finish_wall_time_ms) = bam_stats.unzip();
     let wall_time_ms = elapsed_ms();
+    let [cx_report, cpg_report, merged_coverage] = meth
+        .as_ref()
+        .map(|m| {
+            [&m.cx_report, &m.cpg_report, &m.merged_coverage].map(|table| {
+                table.as_ref().map(|report| crate::report::CytosineReport {
+                    path: products.published(&report.path),
+                    sha256: hex_lower(&report.sha256),
+                    sites: report.rows,
+                })
+            })
+        })
+        .unwrap_or_default();
     let execution_summary = ExecutionReport {
         invocation: if run.is_some() { "run" } else { "export" },
         citlali_version: crate::version(),
@@ -397,51 +431,35 @@ fn finalize(
         molecule_summary,
         per_contig: contigs.finish(meth.as_ref().and_then(|m| m.contig_calls.as_ref())),
         artifact,
-        bam: bam_stats.as_ref().map(|bam| bam.path.clone()),
-        bam_index: bam_stats.as_ref().map(|bam| bam.index_path.clone()),
-        coverage: meth.as_ref().and_then(|m| m.path.clone()),
+        bam: bam_stats.as_ref().map(|bam| products.published(&bam.path)),
+        bam_index: bam_stats
+            .as_ref()
+            .map(|bam| products.published(&bam.index_path)),
+        coverage: meth
+            .as_ref()
+            .and_then(|m| m.path.as_deref())
+            .map(|path| products.published(path)),
         pat: meth
             .as_ref()
             .and_then(|m| m.pat.as_ref())
             .map(|pat| crate::report::PatReport {
-                path: pat.path.clone(),
-                index_path: pat.index_path.clone(),
+                path: products.published(&pat.path),
+                index_path: products.published(&pat.index_path),
                 sha256: hex_lower(&pat.path_sha256),
                 index_sha256: hex_lower(&pat.index_sha256),
                 molecules: pat.molecules,
                 patterns: pat.patterns,
                 overlong: pat.skipped_long,
             }),
-        cx_report: meth
-            .as_ref()
-            .and_then(|m| m.cx_report.as_ref())
-            .map(|report| crate::report::CytosineReport {
-                path: report.path.clone(),
-                sha256: hex_lower(&report.sha256),
-                sites: report.rows,
-            }),
-        merged_coverage: meth
-            .as_ref()
-            .and_then(|m| m.merged_coverage.as_ref())
-            .map(|report| crate::report::CytosineReport {
-                path: report.path.clone(),
-                sha256: hex_lower(&report.sha256),
-                sites: report.rows,
-            }),
-        cpg_report: meth
-            .as_ref()
-            .and_then(|m| m.cpg_report.as_ref())
-            .map(|report| crate::report::CytosineReport {
-                path: report.path.clone(),
-                sha256: hex_lower(&report.sha256),
-                sites: report.rows,
-            }),
+        cx_report,
+        merged_coverage,
+        cpg_report,
         fragment_length_methylation: meth
-            .as_mut()
-            .and_then(|m| m.fragment_length_methylation.take())
+            .as_ref()
+            .and_then(|m| m.fragment_length_methylation.as_ref())
             .map(|(path, digest)| crate::report::OutputFileReport {
-                path,
-                sha256: hex_lower(&digest),
+                path: products.published(path),
+                sha256: hex_lower(digest),
             }),
         bam_sha256: bam_stats.as_ref().map(|bam| hex_lower(&bam.bam_sha256)),
         bam_index_sha256: bam_stats.map(|bam| hex_lower(&bam.index_sha256)),
@@ -499,29 +517,22 @@ impl MappingReport {
     }
 }
 
-fn archive_path(root: &Path) -> PathBuf {
-    root.join(format!("mapping.{EXTENSION}"))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run(
     reference: &CanonicalReference,
     catalog: &RunSemanticCatalog,
-    config: &WorkflowOutputConfig,
-    products: Outputs,
+    products: ResolvedProducts<'_>,
     spill_tracker: &SpillDiskTracker,
     streaming_bytes: usize,
-    archive_complete: &mut bool,
+    completed_archive: &mut Option<PathBuf>,
     map: impl FnOnce(&mut prepared_run::RunOutput<'_>) -> Result<RuntimeStats, String>,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
     let memory = MemoryBudget::new(streaming_bytes).map_err(|error| error.to_string())?;
-    let path = config.save_fragments.then(|| archive_path(&config.root));
+    let path = products.archive();
     let downstream = make_consumers(
         reference,
         catalog,
-        config,
-        products,
+        &products,
         BamInput::Fastq,
         &memory,
         spill_tracker,
@@ -543,21 +554,23 @@ fn run(
     let mapping = if let Some(writer) = run.archive {
         let summary = writer.complete()?;
         // The trailer and file sync succeeded; later failures may retain it.
-        *archive_complete = true;
+        *completed_archive = path;
         MappingReport::new(catalog, summary)
     } else {
         MappingReport::new(catalog, run.tally)
     };
     // The mapping job owned the search indexes and joined its workers.
-    memory.grow_to(config.memory_bytes);
+    memory.grow_to(products.config.memory_bytes);
     finalize(
         Some(&stats),
-        path,
+        completed_archive
+            .as_deref()
+            .map(|path| products.published(path)),
         mapping,
         run.downstream,
         &memory,
         spill_tracker,
-        config.output_threads,
+        &products,
         started,
     )
 }
@@ -588,8 +601,14 @@ pub fn export(
         }
     }
     config.root = staged.path().to_owned();
-    let mut summary = export_staged(artifact, reference, &config, read_group, spill_tracker)?;
-    command::set_published_paths(&mut summary.execution_summary, output, false);
+    let summary = export_staged(
+        artifact,
+        reference,
+        &config,
+        output,
+        read_group,
+        spill_tracker,
+    )?;
     command::publish_stage(&mut staged, output)?;
     Ok(summary)
 }
@@ -598,6 +617,7 @@ fn export_staged(
     artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
+    output: &Path,
     read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
@@ -612,12 +632,15 @@ fn export_staged(
     let _catalog_credit = memory
         .reserve_now(catalog.owned_bytes())
         .map_err(|error| error.to_string())?;
-    let products = config.outputs.resolve(catalog.analysis_mode())?;
+    let products = ResolvedProducts {
+        config,
+        output,
+        kinds: config.outputs.resolve(catalog.analysis_mode())?,
+    };
     let mut downstream = make_consumers(
         reference,
         &catalog,
-        config,
-        products,
+        &products,
         BamInput::Archive,
         &memory,
         spill_tracker,
@@ -631,7 +654,7 @@ fn export_staged(
         downstream,
         &memory,
         spill_tracker,
-        config.output_threads,
+        &products,
         started,
     )
 }
