@@ -313,11 +313,13 @@ impl Mapper<'_> {
         emit(cand);
         // A seed on either side of a net indel fixes only one end of the span.
         let m = span_length(s);
-        if s.end - s.first != m && prefix == 0 && suffix == 0 {
+        if s.end - s.first != m {
             let m = m as i128;
             for (lo, hi) in [(start, start + m), (end - m, end)] {
                 if lo >= 0 && hi <= length {
                     emit(Component {
+                        first: s.first,
+                        end: s.end,
                         span: CanonicalSpan {
                             start: lo as u64,
                             end: hi as u64,

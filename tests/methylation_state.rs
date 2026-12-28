@@ -607,13 +607,21 @@ fn single_end_conversion_rival_with_a_net_indel_withholds_calls() {
     for i in sites {
         copy[i] = b'T';
     }
-    let mut read = convert(&original, true);
-    read.remove(48);
-    assert_eq!(
-        on_original(coverage(&[("original", &original)], &read)),
-        sites.map(|i| (i, 1, 0))
-    );
-    assert!(coverage(&[("original", &original), ("copy", &copy)], &read).is_empty());
+    let mut deleted = convert(&original, true);
+    deleted.remove(48);
+    let mut inserted = convert(&original, true);
+    inserted.insert(15, b'A');
+    for (label, read) in [("deletion", deleted), ("insertion", inserted)] {
+        assert_eq!(
+            on_original(coverage(&[("original", &original)], &read)),
+            sites.map(|i| (i, 1, 0)),
+            "{label} control"
+        );
+        assert!(
+            coverage(&[("original", &original), ("copy", &copy)], &read).is_empty(),
+            "{label} rival"
+        );
+    }
 }
 
 #[test]
