@@ -1,8 +1,9 @@
 //! Intra-sequence local affine alignment. The SIMD screen keeps only the
 //! preceding two anti-diagonals. Recompute a finalist row-wise, recording
 //! four predecessor bits per cell (2,475 bytes at 150 bases).
-use super::{verify::Prepared, ChemistryComparison, MAX_BASES};
+use super::{corridor::Hit, verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
+use crate::reference::CanonicalReference;
 use std::ops::Range;
 
 pub(super) const W: usize = 16;
@@ -91,6 +92,60 @@ const LEFT: u8 = 3;
 const UP_EXT: u8 = 4;
 const LEFT_EXT: u8 = 8;
 
+/// One traceback can conceal another affine alignment with an identical
+/// end but a different start. Fix the query span and reference end, forbid
+/// the reported start and look for a second witness of the same score.
+pub(super) fn alternate_start(
+    reference: &CanonicalReference,
+    query: &Prepared,
+    hit: &Hit,
+) -> Option<Hit> {
+    if query.arm.chemistry != ChemistryComparison::Dna
+        || hit
+            .ops
+            .iter()
+            .all(|op| matches!(op, AlignedOp::Match { .. }))
+    {
+        return None;
+    }
+    let reference_len = usize::try_from(hit.reference.end - hit.reference.start).ok()?;
+    let last = (W + reference_len).checked_sub(hit.read.len())?;
+    if last >= WIDTH {
+        return None;
+    }
+    let contigs = reference.contigs();
+    let id = contigs
+        .partition_point(|c| c.base_offset <= hit.reference.start)
+        .checked_sub(1)?;
+    let first = hit
+        .reference
+        .start
+        .saturating_sub(W as u64)
+        .max(contigs[id].base_offset);
+    let mut window = [0; PADDED];
+    for (base, pos) in window.iter_mut().zip(first..hit.reference.end) {
+        *base = convert(reference.base_at(pos).ok()?, ChemistryComparison::Dna);
+    }
+    let profile = Profile::new(query);
+    let projected = (hit.reference.start - first) as isize - hit.read.start as isize;
+    let band = Band::new(&profile, &window, projected);
+    let mut scratch = vec![0; (profile.len * WIDTH).div_ceil(2)];
+    let end = band.fill::<true, true>(&mut scratch, hit.read.clone(), last);
+    if i32::from(end.score) != hit.score {
+        return None;
+    }
+    let trace = band.trace_from(&scratch, end)?;
+    let start = first + trace.reference.start as u64;
+    debug_assert_eq!(trace.read, hit.read);
+    debug_assert_ne!(start, hit.reference.start);
+    Some(Hit {
+        score: trace.score,
+        read: trace.read,
+        reference: start..hit.reference.end,
+        ops: trace.ops,
+    })
+}
+
 impl<'a> Band<'a> {
     /// The projection is the zero-based start of an ungapped query relative
     /// to the supplied (already converted) reference. It may be negative.
@@ -129,17 +184,32 @@ impl<'a> Band<'a> {
     // d = reference offset - query offset - projected + W. Column WIDTH
     // is a permanent zero sentinel for an up transition at the right edge.
     fn scalar<const TRACE: bool>(&self, trace: &mut [u8]) -> End {
+        self.fill::<TRACE, false>(trace, 0..self.profile.len, 0)
+    }
+
+    fn fill<const TRACE: bool, const ALTERNATE: bool>(
+        &self,
+        trace: &mut [u8],
+        rows: Range<usize>,
+        last: usize,
+    ) -> End {
         let mut h = [0i16; WIDTH + 1];
         let mut up = [0i16; WIDTH + 1];
         let mut best = End::default();
-        for i in 0..self.profile.len {
+        for i in rows.clone() {
             let q = self.profile.q[W + i];
             let cost = i16::from(self.profile.costs[W + i]);
             let mut prev = 0;
             let mut left = 0;
             for d in 0..WIDTH {
                 let r = self.reverse[self.profile.len + 2 * W - 1 - i - d];
-                let diag = h[d] + MATCH - if r == q { 0 } else { cost };
+                // In the second pass a path may start only in the first
+                // row, on any diagonal except the original start (W).
+                let diag = if ALTERNATE && h[d] == 0 && (i != rows.start || d == W) {
+                    0
+                } else {
+                    h[d] + MATCH - if r == q { 0 } else { cost }
+                };
                 let u = h[d + 1] - OPEN;
                 let ue = up[d + 1] - EXTEND;
                 let l = prev - OPEN;
@@ -172,7 +242,7 @@ impl<'a> Band<'a> {
                     }
                     trace[index / 2] |= code << ((index & 1) * 4);
                 }
-                if prev > best.score {
+                if prev > best.score && (!ALTERNATE || (i + 1 == rows.end && d == last)) {
                     best = End {
                         score: prev,
                         i: i + 1,
@@ -221,11 +291,16 @@ impl<'a> Band<'a> {
     fn traceback(&self, scratch: &mut Vec<u8>) -> Option<Trace> {
         scratch.clear();
         scratch.resize((self.profile.len * WIDTH).div_ceil(2), 0);
+        let end = self.scalar::<true>(scratch);
+        self.trace_from(scratch, end)
+    }
+
+    fn trace_from(&self, scratch: &[u8], end: End) -> Option<Trace> {
         let End {
             score,
             mut i,
             mut d,
-        } = self.scalar::<true>(scratch);
+        } = end;
         if score == 0 {
             return None;
         }
@@ -415,6 +490,53 @@ mod tests {
             assert_eq!(total, expected);
         }
         trace
+    }
+
+    #[test]
+    fn affine_ties_with_a_shared_end_recover_both_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("test.fa");
+        let root = dir.path().join("ref");
+        let prefix = b"CT".repeat(10);
+        let suffix = b"AATGTCGGCGGGGGCATCTTTCCCGAGA";
+        let mut genome = b">padding\nACGG\n>repeat\nCT".to_vec();
+        genome.extend_from_slice(&prefix);
+        genome.extend_from_slice(suffix);
+        genome.extend_from_slice(b"\n>unique\nAA");
+        genome.extend_from_slice(&prefix);
+        genome.extend_from_slice(suffix);
+        std::fs::write(&fasta, genome).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let raw = [prefix.as_slice(), b"N", suffix].concat();
+        let mut costs = vec![8; raw.len()];
+        costs[prefix.len()] = 2;
+        let query = Prepared::new(
+            Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::Dna,
+            },
+            &raw,
+            &costs,
+            &std::array::from_fn(|i| i as u8),
+        );
+        let mut ops = vec![AlignedOp::Match { certain: true }; raw.len()];
+        ops[prefix.len()] = AlignedOp::Insertion;
+        let mut insertion = Hit {
+            score: 2 * (raw.len() as i32 - 1) - i32::from(OPEN),
+            read: 0..raw.len(),
+            reference: 6..6 + (raw.len() - 1) as u64,
+            ops,
+        };
+        let deletion = alternate_start(&reference, &query, &insertion).unwrap();
+        assert_eq!(deletion.reference, 4..insertion.reference.end);
+        assert!(deletion.ops.contains(&AlignedOp::Deletion));
+        let recovered = alternate_start(&reference, &query, &deletion).unwrap();
+        assert_eq!(recovered, insertion);
+        let length = (raw.len() + 1) as u64;
+        insertion.reference.start += length;
+        insertion.reference.end += length;
+        assert!(alternate_start(&reference, &query, &insertion).is_none());
     }
 
     #[test]

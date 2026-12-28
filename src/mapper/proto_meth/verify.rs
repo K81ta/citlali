@@ -20,6 +20,7 @@ pub(crate) struct Prepared {
     quality: [u8; MAX_BASES],
     penalties: [u8; MAX_BASES],
     min_penalty: u8,
+    pub(super) refundable: Mask,
     phases: [[Word; WORDS]; 2],
 }
 
@@ -28,6 +29,24 @@ pub(crate) struct Evidence {
     pub(crate) cost: u32,
     pub(crate) mismatches: Mask,
     pub(crate) veto: Mask,
+}
+
+impl Evidence {
+    pub(super) fn prefix_cost(&self, query: &Prepared, end: usize) -> u32 {
+        let mut cost = 0;
+        for (word, &bits) in self.mismatches[..end.div_ceil(64)].iter().enumerate() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                let i = word * 64 + remaining.trailing_zeros() as usize;
+                if i >= end {
+                    break;
+                }
+                cost += u32::from(query.penalties[i]);
+                remaining &= remaining - 1;
+            }
+        }
+        cost
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +58,9 @@ pub(crate) enum Outcome {
 
 fn masks(base: u8, chemistry: ChemistryComparison) -> (u8, u8) {
     match (chemistry, base) {
+        // Partial DNA observations support members of their IUPAC set.
+        // N is uninformative and breaks every seed, as before.
+        (ChemistryComparison::Dna, b) if b != b'N' => (base_code(b).unwrap_or(0), 0),
         (ChemistryComparison::C2T, b'C') => (10, 8),
         (ChemistryComparison::C2T, b'T') => (10, 0),
         (ChemistryComparison::G2A, b'G') => (5, 1),
@@ -76,6 +98,7 @@ impl Prepared {
             quality: [0; MAX_BASES],
             penalties: [0; MAX_BASES],
             min_penalty: u8::MAX,
+            refundable: [0; MAX_BASES.div_ceil(64)],
             phases: [[Word::default(); WORDS]; 2],
         };
         for i in 0..len {
@@ -92,6 +115,12 @@ impl Prepared {
             let penalty = costs[usize::from(q)];
             prepared.penalties[i] = penalty;
             prepared.min_penalty = prepared.min_penalty.min(penalty);
+            if matches!(
+                (arm.chemistry, base),
+                (ChemistryComparison::C2T, b'A') | (ChemistryComparison::G2A, b'T')
+            ) {
+                mark(&mut prepared.refundable, i);
+            }
             let (accept, veto) = masks(base, arm.chemistry);
             for (phase, words) in prepared.phases.iter_mut().enumerate() {
                 let pos = i + phase;

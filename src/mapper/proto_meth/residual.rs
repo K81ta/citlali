@@ -11,7 +11,7 @@ use std::ops::Range;
 
 const MARGIN: i32 = 6;
 pub(super) const MIN_LOCAL_ARM: usize = 20;
-const MIN_GLOBAL_ARM: usize = 28;
+const MIN_GLOBAL_ARM: usize = 24;
 const LOCAL_SPLIT: i32 = 20;
 const SHORT_TAIL: usize = 48;
 const UNASSIGNED: i32 = 1;
@@ -80,10 +80,13 @@ fn neutral_at(query: &Prepared, i: usize, x: u64, reference: &CanonicalReference
         _ => return false,
     };
     if begin >= reference.base_count().saturating_sub(1)
-        || reference.base_at(begin).ok() != Some(b'C')
-        || reference.base_at(begin + 1).ok() != Some(b'G')
+        || crate::reference::packed_base_at(reference.packed_bases(), begin) != 2
+        || crate::reference::packed_base_at(reference.packed_bases(), begin + 1) != 4
     {
         return false;
+    }
+    if !reference.may_be_irregular(begin..begin + 2) {
+        return true;
     }
     let contigs = reference.contigs();
     let end = contigs.partition_point(|c| c.base_offset <= begin);
@@ -98,7 +101,7 @@ pub(crate) fn neutral_score(
 ) -> i32 {
     let mut score = query.bases().len() as i32 * 2 - evidence.cost as i32;
     for (word, &bits) in evidence.mismatches.iter().enumerate() {
-        let mut remaining = bits;
+        let mut remaining = bits & query.refundable[word];
         while remaining != 0 {
             let i = word * 64 + remaining.trailing_zeros() as usize;
             if neutral_at(query, i, (projected_start + i as i64) as u64, reference) {
@@ -404,6 +407,38 @@ pub(crate) fn resolve(
                         piece(b, pb, j.right..end, right..end),
                     ]
                 });
+            }
+        }
+    }
+    // A strong internal DNA segment can leave two independently seeded
+    // flanks. A two-way breakpoint cannot represent that placement. Extend
+    // each end of the internal clip, paying for both additional origins.
+    if mode == AnalysisMode::Dna && end >= 3 * MIN_GLOBAL_ARM {
+        for (mid, pm) in arms.iter().zip(&profiles) {
+            let Some((_, r)) = pm.clip(end) else { continue };
+            if r.start < MIN_GLOBAL_ARM || end - r.end < MIN_GLOBAL_ARM || r.len() < MIN_GLOBAL_ARM
+            {
+                continue;
+            }
+            let middle = pm.score[r.end] - pm.score[r.start];
+            for (a, pa) in arms.iter().zip(&profiles) {
+                if !pa.valid(0..r.start) || pa.score[r.start] <= global {
+                    continue;
+                }
+                for (b, pb) in arms.iter().zip(&profiles) {
+                    let tail = pb.score[end] - pb.score[r.end];
+                    if !pb.valid(r.end..end) || tail <= global {
+                        continue;
+                    }
+                    let score = pa.score[r.start] + middle + tail - 2 * global;
+                    offer(score, Class::Split, &|| {
+                        vec![
+                            piece(a, pa, 0..r.start, 0..r.start),
+                            piece(mid, pm, r.clone(), r.clone()),
+                            piece(b, pb, r.end..end, r.end..end),
+                        ]
+                    });
+                }
             }
         }
     }

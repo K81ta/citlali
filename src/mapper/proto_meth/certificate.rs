@@ -40,29 +40,6 @@ impl Schedule {
         }
     }
 
-    /// In non-directional competition a C:G in the reference can refund
-    /// a mismatch at the other chemistry's converted base. If the partner
-    /// must mismatch within the key, its penalty still pays for this key.
-    /// Do not assume anything about a partner beyond a dependency edge.
-    pub(crate) fn allow_cpg_refund(&mut self, keys: &[Key], query: &super::verify::Prepared) {
-        for (item, key) in self.0.iter_mut().zip(keys) {
-            let bases = &query.bases()[key.start()..key.dependency_end()];
-            let free = match query.arm.chemistry {
-                super::ChemistryComparison::Dna => false,
-                super::ChemistryComparison::C2T => {
-                    bases[0] == b'A' || bases.windows(2).any(|b| matches!(b, b"CA" | b"TA"))
-                }
-                super::ChemistryComparison::G2A => {
-                    bases.last() == Some(&b'T')
-                        || bases.windows(2).any(|b| matches!(b, b"TG" | b"TA"))
-                }
-            };
-            if free {
-                item.min_edit_cost = 0;
-            }
-        }
-    }
-
     /// Empty runs cannot seed a candidate, but they prove an edit on
     /// every diagonal. Pending and capped runs carry no weight.
     fn disjoint_cost(&self, keys: &[Key], cap: u8) -> i32 {

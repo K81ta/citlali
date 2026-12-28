@@ -424,6 +424,7 @@ fn ring_refill_agrees_with_sequential_exact_tag_enumeration() {
         &search,
         &reference,
         &reads,
+        &[],
         config(),
         |i, table, decision| {
             assert!(!std::mem::replace(&mut seen[i], true));
@@ -526,6 +527,7 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
             &search,
             &reference,
             std::slice::from_ref(&query),
+            &[],
             config,
             |_, table, d| {
                 visited = true;
@@ -609,6 +611,7 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
             &search,
             &reference,
             &reads,
+            &[],
             config(),
             |i, table, decision| {
                 seen += 1;
@@ -664,7 +667,7 @@ fn long_clean_reads_certify_through_two_isolated_substitutions_and_a_terminal_cl
         ..config()
     };
     let mut seen = 0;
-    Ring::default().run(&search, &reference, &reads, config, |i, table, d| {
+    Ring::default().run(&search, &reference, &reads, &[], config, |i, table, d| {
         let best = table.iter().find(|c| c.projected_start == 400).unwrap();
         assert!(d.certificate.certified, "{i}: {d:?}");
         assert_eq!(best.score, [0, -8, -16, -22][i]);
@@ -672,4 +675,117 @@ fn long_clean_reads_certify_through_two_isolated_substitutions_and_a_terminal_cl
         seen += 1;
     });
     assert_eq!(seen, 4);
+}
+
+#[test]
+fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
+    let seq = dna(2048);
+    let (reference, search) = fixture(&seq, 1800, ARM);
+    let matching = &seq[200..450];
+    let absent = reverse_complement(matching);
+    let reads = [absent.as_slice(), &absent, matching, matching]
+        .map(|raw| Prepared::new(ARM, raw, &[40; 250], &[8; 256]));
+    let incumbents = [
+        Some((0, ARM.chemistry)),
+        Some((0, ChemistryComparison::G2A)),
+        Some((0, ARM.chemistry)),
+        Some((-4, ARM.chemistry)),
+    ];
+    let config = Config {
+        neutral: true,
+        isolated_errors: 2,
+        model: Model {
+            perfect_score: 0,
+            max_mate_bonus: 0,
+            min_open_cost: 8,
+            threshold: 6,
+        },
+        ..config()
+    };
+    let mut seen = 0;
+    Ring::default().run(
+        &search,
+        &reference,
+        &reads,
+        &incumbents,
+        config,
+        |i, table, d| {
+            if i < 2 {
+                assert!(d.certificate.certified);
+                assert_eq!(table.iter().count(), 0);
+                assert_eq!(d.exhausted_cost, [16, 24][i]);
+            } else {
+                assert!(!d.certificate.certified);
+                assert!(table
+                    .iter()
+                    .any(|c| c.projected_start == 200 && c.score == 0));
+            }
+            seen += 1;
+        },
+    );
+    assert_eq!(seen, reads.len());
+}
+
+#[test]
+fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
+    let mut bases = dna(250);
+    let sequence = [bases.clone(), bases[180..].repeat(10)].concat();
+    let (reference, search) = fixture(&sequence, 250, ARM);
+    bases[80] = if bases[80] == b'A' { b'G' } else { b'A' };
+    let reads = [Prepared::new(ARM, &bases, &[40; 250], &[8; 256])];
+    let config = Config {
+        repeat_cap: 2,
+        isolated_errors: 2,
+        model: Model {
+            perfect_score: 0,
+            max_mate_bonus: 0,
+            min_open_cost: 8,
+            threshold: 6,
+        },
+        ..config()
+    };
+    let mut seen = false;
+    Ring::default().run(&search, &reference, &reads, &[], config, |_, table, d| {
+        assert!(d.capped && d.certificate.certified);
+        assert!(table
+            .iter()
+            .any(|c| c.projected_start == 0 && c.score == -8));
+        assert_eq!(d.exhausted_cost, 24);
+        seen = true;
+    });
+    assert!(seen);
+}
+
+#[test]
+fn dna_pruning_keeps_late_near_best_copies_for_pairing() {
+    let arm = Arm {
+        chemistry: ChemistryComparison::Dna,
+        ..ARM
+    };
+    let bases = dna(100);
+    let mut seq = bases.repeat(18);
+    let mut copy = bases.clone();
+    for pos in [2, 9, 17] {
+        copy[pos] = if copy[pos] == b'A' { b'G' } else { b'A' };
+        seq.extend_from_slice(&copy);
+    }
+    let (reference, search) = fixture(&seq, 1800, arm);
+    let reads = [Prepared::new(arm, &bases, &[40; 100], &[8; 256])];
+    let config = Config {
+        repeat_cap: 64,
+        ..config()
+    };
+    let mut seen = false;
+    Ring::default().run(&search, &reference, &reads, &[], config, |_, table, d| {
+        assert!(d.tied);
+        for (start, loss) in [(1800, 8), (1900, 16)] {
+            let c = table.iter().find(|c| c.projected_start == start).unwrap();
+            assert_eq!(c.state, candidates::State::Scored);
+            assert_eq!(c.score, MODEL.perfect_score - loss);
+        }
+        let far = table.iter().find(|c| c.projected_start == 2000).unwrap();
+        assert_eq!(far.state, candidates::State::Pruned);
+        seen = true;
+    });
+    assert!(seen);
 }

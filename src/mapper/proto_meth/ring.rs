@@ -2,12 +2,15 @@ use super::candidates::{Repeats, Rescue, State, Table};
 use super::certificate::{Certificate, Model, Schedule};
 use super::keys::{Keys, Status};
 use super::verify::{Evidence, Outcome, Prepared};
+use super::ChemistryComparison;
 use crate::reference::CanonicalReference;
 use crate::search::meth::{MethIndex, TagRun};
 use crate::search::SearchIndex;
 use std::ops::Range;
 
 pub(crate) const RING_SLOTS: usize = 64;
+/// A mate can make an otherwise lower-ranking DNA copy concordant.
+pub(super) const DNA_PAIR_SLACK: i32 = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Config {
@@ -107,7 +110,7 @@ fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
 }
 
 impl Slot {
-    fn reset(&mut self, read: usize, query: &Prepared, neutral: bool) {
+    fn reset(&mut self, read: usize, query: &Prepared) {
         self.header = Header {
             read,
             ..Header::default()
@@ -121,9 +124,6 @@ impl Slot {
         self.repeats = Repeats::default();
         self.keys.prepare(query.arm, query.bases(), query.quality());
         self.schedule.prepare(self.keys.items(), query.penalties());
-        if neutral {
-            self.schedule.allow_cpg_refund(self.keys.items(), query);
-        }
     }
 
     fn step(
@@ -131,10 +131,12 @@ impl Slot {
         index: &MethIndex,
         reference: &CanonicalReference,
         query: &Prepared,
+        incumbent: Option<(i32, ChemistryComparison)>,
         config: Config,
     ) -> Option<Decision> {
         let h = &mut self.header;
         let len = query.bases().len();
+        let used = self.table.len();
         let mut add = |start| {
             if self.table.insert(start, query.arm, config.candidate_cap) {
                 prefetch_window(reference, start, len);
@@ -177,7 +179,11 @@ impl Slot {
                 if range.is_empty() {
                     self.keys.mark(h.key, Status::BrokenZeroHits);
                     Stage::Decide
-                } else if range.len() > config.repeat_cap {
+                } else if range.len() > config.repeat_cap
+                    || (used != 0 && range.len() > config.candidate_cap - used)
+                {
+                    // Preserve room for a later, rarer run. A partially
+                    // inserted bucket would end the entire arm as overflow.
                     self.repeats.consider(TagRun {
                         range,
                         read_offset: key.start(),
@@ -193,7 +199,8 @@ impl Slot {
             }
             Stage::Verify => {
                 for candidate in self.table.pending() {
-                    // Worse than the current runner-up cannot change either rank.
+                    // The second-best score suffices for a single arm. DNA
+                    // pairing also needs the near-best coordinate list.
                     let clip = !config.neutral
                         && query.arm.chemistry != super::ChemistryComparison::Dna
                         && config.isolated_errors != 0
@@ -203,6 +210,16 @@ impl Slot {
                         .map_or(u32::MAX, |s| config.model.perfect_score.abs_diff(s));
                     let limit = if clip {
                         limit.saturating_add(6 * MAX_CLIP as u32)
+                    } else if query.arm.chemistry == ChemistryComparison::Dna
+                        && let Some(best) = h.best
+                    {
+                        limit.max(
+                            config
+                                .model
+                                .perfect_score
+                                .abs_diff(best)
+                                .saturating_add(DNA_PAIR_SLACK as u32),
+                        )
                     } else {
                         limit
                     };
@@ -260,21 +277,37 @@ impl Slot {
             }
             Stage::Decide => {
                 let losses = self.schedule.losses(self.keys.items(), config.model);
-                let certificate = config.model.decide(
+                let capped = self.table.unresolved || self.repeats.rarest_count() != 0;
+                let prior = incumbent.map(|(score, _)| score);
+                let cross_chemistry = config.neutral
+                    && incumbent.is_some_and(|(_, chemistry)| query.arm.chemistry != chemistry);
+                let best = h.best.max(prior);
+                let second = if h.best > prior {
+                    h.second.max(prior)
+                } else {
+                    h.best
+                };
+                // A poor alignment on a losing arm does not invalidate the
+                // incumbent. A tied or close hit still blocks certification.
+                let mut certificate = config.model.decide(
                     losses,
-                    h.best,
-                    h.second,
-                    h.high_residual
+                    best,
+                    second,
+                    (h.best >= prior && h.high_residual)
                         || h.rescue.uncertain
-                        || (config.isolated_errors != 0 && losses.1 <= 8),
+                        || (config.isolated_errors != 0 && losses.1 <= 8)
+                        || (cross_chemistry && losses.1 < 24),
                     self.table.unresolved,
                 );
+                // Keep probing through the one-edit margin when a capped
+                // repeat could still be resolved by independent keys.
+                if certificate.certified && capped && self.keys.has_pending() {
+                    certificate.certified = best.is_some_and(|score| {
+                        i64::from(score) - certificate.gapped_or_split
+                            >= i64::from(config.model.threshold.max(16))
+                    });
+                }
                 if certificate.certified || h.finished_keys || self.table.unresolved {
-                    let capped = self
-                        .keys
-                        .items()
-                        .iter()
-                        .any(|k| k.status == Status::CappedRepeat);
                     #[cfg(feature = "diagnostics")]
                     let probed = self
                         .keys
@@ -324,28 +357,31 @@ impl Ring {
         search: &SearchIndex,
         reference: &CanonicalReference,
         reads: &[Prepared],
+        incumbents: &[Option<(i32, ChemistryComparison)>],
         config: Config,
         mut emit: impl FnMut(usize, &Table, Decision),
     ) {
         let index = search.meth().expect("Format-5 index required");
         assert!(config.candidate_cap > 0);
+        assert!(incumbents.is_empty() || incumbents.len() == reads.len());
         // Every possible penalized score must fit the compact candidate.
         assert!(config.model.perfect_score >= i32::MIN + super::MAX_BASES as i32 * 255);
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {
-            self.slots[i].reset(i, read, config.neutral);
+            self.slots[i].reset(i, read);
         }
         let mut remaining = reads.len();
         while remaining > 0 {
             for slot in &mut self.slots[..reads.len().min(RING_SLOTS)] {
                 let i = slot.header.read;
                 let Some(query) = reads.get(i) else { continue };
-                if let Some(decision) = slot.step(index, reference, query, config) {
+                let incumbent = incumbents.get(i).copied().flatten();
+                if let Some(decision) = slot.step(index, reference, query, incumbent, config) {
                     emit(i, &slot.table, decision);
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
-                        slot.reset(next, new_read, config.neutral);
+                        slot.reset(next, new_read);
                         next += 1;
                     } else {
                         slot.header.read = reads.len();

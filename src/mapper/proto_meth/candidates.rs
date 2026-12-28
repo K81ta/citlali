@@ -48,6 +48,10 @@ impl Table {
         self.unresolved = false;
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.used + self.overflow.len()
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Candidate> {
         self.inline[..self.used]
             .iter()

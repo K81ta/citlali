@@ -66,6 +66,9 @@ pub(crate) struct Keys {
     inline: [Key; INLINE],
     len: usize,
     long: Vec<Key>,
+    // At most one key starts per four bases. One bit per key records
+    // overlap with any interval already contributing to the certificate.
+    covered: u128,
 }
 
 impl Keys {
@@ -75,6 +78,7 @@ impl Keys {
     pub(crate) fn prepare(&mut self, arm: Arm, bases: &[u8], quality: &[u8]) {
         assert!(bases.len() <= MAX_BASES && bases.len() == quality.len());
         self.len = 0;
+        self.covered = 0;
         self.long.clear();
         let mut symbols = [0; MAX_BASES];
         for (dst, &base) in symbols.iter_mut().zip(bases) {
@@ -102,7 +106,18 @@ impl Keys {
         }
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        self.items().iter().any(|k| k.status == Status::Pending)
+    }
+
     pub(crate) fn mark(&mut self, i: usize, status: Status) {
+        if matches!(status, Status::ExaminedComplete | Status::BrokenZeroHits) {
+            let keys = self.items();
+            let key = keys[i];
+            let left = keys.partition_point(|k| k.dependency_end() <= key.start());
+            let right = keys.partition_point(|k| k.start() < key.dependency_end());
+            self.covered |= (u128::MAX << left) & (u128::MAX >> (128 - right));
+        }
         if self.len > INLINE {
             self.long[i].status = status;
         } else {
@@ -113,20 +128,12 @@ impl Keys {
     /// Prefer independent evidence among equally reliable keys. Distance
     /// from the physical 5' end breaks ties, never excludes a key.
     pub(crate) fn next(&self, arm: Arm, len: usize) -> Option<usize> {
-        let mut covered = [false; MAX_BASES];
-        for k in self
-            .items()
-            .iter()
-            .filter(|k| k.status == Status::ExaminedComplete)
-        {
-            covered[k.start()..k.dependency_end()].fill(true);
-        }
         self.items()
             .iter()
             .enumerate()
             .filter(|(_, k)| k.status == Status::Pending)
-            .max_by_key(|(_, k)| {
-                let disjoint = !covered[k.start()..k.dependency_end()].contains(&true);
+            .max_by_key(|&(i, k)| {
+                let disjoint = self.covered & (1 << i) == 0;
                 let distance = match arm.orientation {
                     GenomicOrientation::Forward => k.start(),
                     GenomicOrientation::Reverse => len - k.dependency_end(),

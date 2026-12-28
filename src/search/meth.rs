@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub(crate) const HEADER_BYTES: usize = 32;
 pub(crate) const MAGIC: &[u8; 8] = b"CTLMETH1";
@@ -109,6 +110,20 @@ fn hash_smer(mut x: u64) -> u64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
+
+// Precompute the order of all packed 7-mers once. The hash is a permutation,
+// so a 16-bit rank preserves every comparison, including leftmost ties.
+// Both alphabets share this 32 KiB table.
+const SMER_COUNT: usize = 1 << (2 * SYNCMER_S);
+static SMER_RANKS: LazyLock<[u16; SMER_COUNT]> = LazyLock::new(|| {
+    let mut words: Vec<_> = (0..SMER_COUNT).map(|i| (hash_smer(i as u64), i)).collect();
+    words.sort_unstable();
+    let mut ranks = [0; SMER_COUNT];
+    for (rank, (_, word)) in words.into_iter().enumerate() {
+        ranks[word] = rank as u16;
+    }
+    ranks
+});
 
 const KEY34_MASK: u64 = (1u64 << 34) - 1;
 const PERMUTE34_C1: u64 = 0x1_1ce4_e5b9;
@@ -333,7 +348,8 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
     let radix = if DNA { 4 } else { 3 };
     let mut s_win = 0u32;
     let mut run = 0usize;
-    let mut hashes = [0u64; SYNCMER_M];
+    let table = &*SMER_RANKS;
+    let mut ranks = [0u16; SYNCMER_M];
     let s_mask = (1u32 << (2 * SYNCMER_S)) - 1;
 
     for (pos, &sym) in symbols.iter().enumerate() {
@@ -345,7 +361,7 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
         s_win = ((s_win << 2) | u32::from(sym)) & s_mask;
         run += 1;
         if run >= SYNCMER_S {
-            hashes[pos % SYNCMER_M] = hash_smer(u64::from(s_win));
+            ranks[pos % SYNCMER_M] = table[s_win as usize];
         }
         if run < SYNCMER_K {
             continue;
@@ -355,15 +371,15 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
             break;
         }
         let base = pos + 1 - SYNCMER_M;
-        let center = hashes[(base + SYNCMER_OFFSET) % SYNCMER_M];
+        let center = ranks[(base + SYNCMER_OFFSET) % SYNCMER_M];
         // Strict leftmost tie-breaking: left neighbors must be strictly greater,
         // right neighbors greater or equal. Homopolymers never select center.
-        if hashes[base % SYNCMER_M] > center
-            && hashes[(base + 1) % SYNCMER_M] > center
-            && hashes[(base + 2) % SYNCMER_M] > center
-            && hashes[(base + 4) % SYNCMER_M] >= center
-            && hashes[(base + 5) % SYNCMER_M] >= center
-            && hashes[(base + 6) % SYNCMER_M] >= center
+        if ranks[base % SYNCMER_M] > center
+            && ranks[(base + 1) % SYNCMER_M] > center
+            && ranks[(base + 2) % SYNCMER_M] > center
+            && ranks[(base + 4) % SYNCMER_M] >= center
+            && ranks[(base + 5) % SYNCMER_M] >= center
+            && ranks[(base + 6) % SYNCMER_M] >= center
         {
             if DNA {
                 let Some(word) = symbols.get(start..start + DNA_KEY_LEN) else {
@@ -808,6 +824,42 @@ fn gallop(
     Some(lo)
 }
 
+/// Search four sorted compact postings per load. Preserve the scalar
+/// insertion point even when there is no matching tag.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+fn compact_run_sse2(rows: &[[u8; 5]], tag: u8) -> Range<usize> {
+    use std::arch::x86_64::*;
+
+    let needle = _mm_set1_epi8(tag as i8);
+    let mut lo = 0;
+    while let Some(block) = rows[lo..].first_chunk::<4>() {
+        if block[3][0] < tag {
+            lo += 4;
+            continue;
+        }
+        // SAFETY: four complete records contain 20 bytes. The unaligned
+        // load touches only the first 16, including tags at 0, 5, 10, 15.
+        let bytes = unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
+        let equal = _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, needle)) & 0x8421;
+        if equal == 0 {
+            let ge = _mm_cmpeq_epi8(_mm_min_epu8(bytes, needle), needle);
+            let at = lo + (_mm_movemask_epi8(ge) & 0x8421).trailing_zeros() as usize / 5;
+            return at..at;
+        }
+        lo += equal.trailing_zeros() as usize / 5;
+        break;
+    }
+    while lo < rows.len() && rows[lo][0] < tag {
+        lo += 1;
+    }
+    let mut hi = lo;
+    while hi < rows.len() && rows[hi][0] == tag {
+        hi += 1;
+    }
+    lo..hi
+}
+
 pub(crate) struct MethIndex {
     mapped: Mmap,
     space: SearchSpace,
@@ -1037,6 +1089,13 @@ impl MethIndex {
     pub(crate) fn isolate_tag_range(&self, range: Range<usize>, tag: u32) -> Range<usize> {
         let mut lo = range.start;
         if range.len() <= LINEAR_BUCKET_LIMIT {
+            #[cfg(target_arch = "x86_64")]
+            if self.compact() && tag <= 255 && is_x86_feature_detected!("sse2") {
+                let rows = &self.postings().as_chunks::<5>().0[range];
+                // SAFETY: SSE2 support was checked above.
+                let run = unsafe { compact_run_sse2(rows, tag as u8) };
+                return lo + run.start..lo + run.end;
+            }
             while lo < range.end && self.tag_at(lo) < tag {
                 lo += 1;
             }
@@ -1493,6 +1552,16 @@ mod tests {
     }
 
     #[test]
+    fn every_smer_rank_preserves_the_full_hash_order() {
+        assert_eq!(std::mem::size_of_val(&*SMER_RANKS), 32 * 1024);
+        let mut ordered: Vec<_> = (0..SMER_COUNT).collect();
+        ordered.sort_unstable_by_key(|&word| SMER_RANKS[word]);
+        assert!(ordered
+            .windows(2)
+            .all(|w| hash_smer(w[0] as u64) < hash_smer(w[1] as u64)));
+    }
+
+    #[test]
     fn homopolymers_never_produce_centered_open_syncmers() {
         for sym in 0..3u8 {
             let seq = vec![sym; 200];
@@ -1607,6 +1676,39 @@ mod tests {
             space: SearchSpace::C2t,
             geometry: g,
             posting_count: rows.len() as u64,
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn compact_simd_matches_scalar_at_unaligned_bucket_edges() {
+        if !is_x86_feature_detected!("sse2") {
+            return;
+        }
+        // Deliberately put matching bytes in coordinates, and repeat tags
+        // across both SIMD groups and cache lines. No padding at the end.
+        for offset in [0, 1, 7, 15] {
+            for count in 0..=64 {
+                let mut storage = vec![0u8; offset + count * 5];
+                let rows = storage[offset..].as_chunks_mut::<5>().0;
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let tag = match i {
+                        0 => 0,
+                        1..=2 => 17,
+                        3..=16 => 128,
+                        17..=52 => 129 + (i - 17) as u8 * 3,
+                        _ => 255,
+                    };
+                    *row = [tag, 0, 128, 255, i as u8];
+                }
+                for target in 0..=u8::MAX {
+                    let lo = rows.partition_point(|r| r[0] < target);
+                    let hi = rows.partition_point(|r| r[0] <= target);
+                    // SAFETY: SSE2 support was checked above.
+                    let run = unsafe { compact_run_sse2(rows, target) };
+                    assert_eq!(run, lo..hi, "offset={offset} count={count} target={target}");
+                }
+            }
         }
     }
 

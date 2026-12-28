@@ -8,7 +8,7 @@ use crate::search::SearchIndex;
 use std::cmp::Reverse;
 use std::ops::Range;
 
-const LOCAL: u64 = 4096;
+const LOCAL: u64 = crate::mapper::policy::SearchPolicy::MAX_LOCAL_GAP;
 const MAX_PEAKS: usize = 16;
 const MAX_HITS: usize = 8;
 const KEEP_WITHIN: i32 = 12;
@@ -235,6 +235,102 @@ impl Corridor {
         }
     }
 
+    /// Check every full-length diagonal in the inclusive local corridor.
+    /// The sparse SW vote below cannot rule out an unvoted repeat.
+    /// Return only the best two distinct coordinates on each side, which
+    /// suffice to establish the winning score and the closest competitor.
+    pub(super) fn local_copies(
+        reference: &CanonicalReference,
+        query: &Prepared,
+        anchor: u64,
+        gap: u64,
+        neutral: bool,
+        before: bool,
+        floor: i32,
+    ) -> Vec<(i32, u64)> {
+        let Some((_, bounds)) = contig(reference, anchor) else {
+            return vec![];
+        };
+        let n = query.bases().len() as u64;
+        if gap > LOCAL || bounds.end - bounds.start < n {
+            return vec![];
+        }
+        let lo = anchor.saturating_sub(gap).max(bounds.start);
+        let hi = (anchor + gap).min(bounds.end - n);
+        let perfect = 2 * n as i32;
+        // Screen packed words before constructing full mismatch masks.
+        // Even on the opposite chemistry a refund is only possible at
+        // A/G or T/C. Allow those for free here and verify survivors.
+        let mut blocks = Vec::with_capacity((n as usize).div_ceil(16));
+        for (w, bases) in query.bases().chunks(16).enumerate() {
+            let mut accept = 0;
+            let mut active = 0;
+            let mut costs = [0u64; 4];
+            for (i, &b) in bases.iter().enumerate() {
+                let shift = 4 * (15 - i);
+                let mask = match (query.arm.chemistry, b) {
+                    (ChemistryComparison::C2T, b'C' | b'T') => 10,
+                    (ChemistryComparison::G2A, b'G' | b'A') => 5,
+                    (ChemistryComparison::C2T, b'A') if neutral => 5,
+                    (ChemistryComparison::G2A, b'T') if neutral => 10,
+                    _ => crate::reference::base_code(b).unwrap_or(0),
+                };
+                accept |= u64::from(mask) << shift;
+                active |= 1u64 << shift;
+                let penalty = query.penalties()[16 * w + i];
+                for (k, plane) in costs.iter_mut().enumerate() {
+                    *plane |= u64::from((penalty >> k) & 1) << shift;
+                }
+            }
+            blocks.push((accept, active, costs));
+        }
+        let mut copies = Vec::with_capacity(4);
+        let split = (anchor + u64::from(before)).min(hi + 1);
+        for range in [lo..split, split..hi + 1] {
+            let mut hits = [(23, 0); 2];
+            'starts: for pos in range {
+                let ceiling = (perfect - hits[1].0.max(floor - 1)).max(0) as u32;
+                let mut cost = 0;
+                for (w, &(accept, active, costs)) in blocks.iter().enumerate() {
+                    let packed = crate::reference::packed_word(
+                        reference.packed_bases(),
+                        pos + 16 * w as u64,
+                    );
+                    let bad = active & !crate::reference::occupied(packed & accept);
+                    cost += (bad & costs[3]).count_ones() * 8;
+                    if cost > ceiling {
+                        continue 'starts;
+                    }
+                    cost += (bad & costs[2]).count_ones() * 4
+                        + (bad & costs[1]).count_ones() * 2
+                        + (bad & costs[0]).count_ones();
+                    if cost > ceiling {
+                        continue 'starts;
+                    }
+                }
+                let limit = if neutral { u32::MAX } else { ceiling };
+                let super::verify::Outcome::Complete(ev) =
+                    query.verify(reference, pos as i64, limit, false)
+                else {
+                    continue;
+                };
+                let score = if neutral {
+                    super::residual::neutral_score(query, pos as i64, &ev, reference)
+                } else {
+                    perfect - ev.cost as i32
+                };
+                if score > hits[1].0 {
+                    hits[1] = (score, pos);
+                    if hits[1].0 > hits[0].0 {
+                        hits.swap(0, 1);
+                    }
+                }
+            }
+            copies.extend(hits.into_iter().filter(|&(score, _)| score >= 24));
+        }
+        copies
+    }
+
     pub(crate) fn rescue(
         &mut self,
         reference: &CanonicalReference,
@@ -430,6 +526,42 @@ mod tests {
 
     fn prepared(raw: &[u8]) -> Prepared {
         Prepared::new(ARM, raw, &vec![35; raw.len()], &[7; 256])
+    }
+
+    #[test]
+    fn packed_corridor_covers_both_inclusive_edges_and_the_anchor() {
+        let f = fixture();
+        for chemistry in [
+            ChemistryComparison::Dna,
+            ChemistryComparison::C2T,
+            ChemistryComparison::G2A,
+        ] {
+            let arm = Arm { chemistry, ..ARM };
+            for before in [false, true] {
+                for target in [301, 501, 701] {
+                    let mut raw = f.dna[target..target + 75].to_vec();
+                    raw[16] = if raw[16] == b'A' { b'T' } else { b'A' };
+                    let q = Prepared::new(arm, &raw, &[30; 75], &[7; 256]);
+                    let neutral = chemistry != ChemistryComparison::Dna;
+                    let hits =
+                        Corridor::local_copies(&f.reference, &q, 501, 200, neutral, before, 120);
+                    assert!(hits
+                        .iter()
+                        .any(|&(score, pos)| pos == target as u64 && score >= 143));
+                    assert!(hits.iter().all(|&(_, pos)| (301..=701).contains(&pos)));
+                }
+            }
+        }
+        let copies = Corridor::local_copies(
+            &f.reference,
+            &prepared(&f.dna[701..781]),
+            877,
+            176,
+            false,
+            true,
+            150,
+        );
+        assert_eq!(copies, [(160, 701), (160, 1053)]);
     }
 
     #[test]
