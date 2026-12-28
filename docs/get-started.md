@@ -15,7 +15,7 @@ Both commands together take a few seconds. Open **`results/example/citlali.html`
 
 | Result | Value | Meaning |
 | --- | --- | --- |
-| Mapped | 99.9% | Almost every read pair was placed, because the reads come from this very sequence (only a few low-complexity homopolymer or dinucleotide-repeat pairs stay unplaced). Real libraries map less completely. |
+| Mapped | 99.9% | Almost every read pair was placed, because the reads come from this very sequence (6 of 8,000 pairs remain unplaced). Real libraries map less completely. |
 | Duplicates | 14.3% | Pairs that are further copies of a molecule. They do not count again at a CpG. About 15% of the simulated pairs are copies. |
 | CpG methylation | 67.9% | Methylated share of the CpG calls. The simulation methylated 70%. |
 | CHH methylation | 0.55% | Cytosines outside CpG that stayed unconverted. The simulation left 0.5% unconverted. |

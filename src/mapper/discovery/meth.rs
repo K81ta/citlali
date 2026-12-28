@@ -124,10 +124,10 @@ pub(super) fn workspace_bytes(symbols: usize, max_mate_gap: u64) -> usize {
         .saturating_mul(per_seed)
         .saturating_add(symbols.saturating_mul(size_of::<u8>() + 2 * size_of::<i32>()))
         .saturating_add(mate::workspace_bytes(symbols, max_mate_gap));
-    // MethScratch symbols, QueryKey, BucketRange and MatchRange, including
+    // MethScratch symbols, coverage, QueryKey, BucketRange and MatchRange, including
     // capacity growth, plus the largest posting sample.
     let meth_scratch = symbols
-        .saturating_mul(2 * (1 + 24 + 16 + 16))
+        .saturating_mul(2 * (1 + 1 + 24 + 16 + 16))
         .saturating_add(
             candidate::max_postings()
                 .max(scaled(SearchPolicy::COMMON_SAMPLE, 16))

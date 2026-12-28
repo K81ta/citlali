@@ -60,6 +60,11 @@ type Site = (String, usize, u64, u64);
 fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    run_single(root, contigs, read);
+    read_coverage(root)
+}
+
+fn run_single(root: &Path, contigs: &[(&str, &[u8])], read: &[u8]) {
     let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
     prepare_reference(root, contigs);
     fs::write(
@@ -84,7 +89,6 @@ fn coverage(contigs: &[(&str, &[u8])], read: &[u8]) -> Vec<Site> {
             "directional",
         ],
     );
-    read_coverage(root)
 }
 
 fn read_coverage(root: &Path) -> Vec<Site> {
@@ -485,6 +489,11 @@ fn a_single_end_conversion_rival_hidden_by_decoys_withholds_calls() {
 fn paired_coverage(reference: &[u8], left: &[u8], right: &[u8]) -> Vec<(usize, u64, u64)> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    run_pair(root, reference, left, &convert(right, true));
+    on_original(read_coverage(root))
+}
+
+fn run_pair(root: &Path, reference: &[u8], left: &[u8], right_read: &[u8]) {
     prepare_reference(root, &[("original", reference)]);
     let reads = [root.join("r1.fq"), root.join("r2.fq")];
     let paths = reads.each_ref().map(|p| p.as_path());
@@ -492,7 +501,7 @@ fn paired_coverage(reference: &[u8], left: &[u8], right: &[u8]) -> Vec<(usize, u
         paths,
         [
             &convert(left, true)[..],
-            &sequence::reverse_complement(&convert(right, true)),
+            &sequence::reverse_complement(right_read),
         ],
     );
     cli::assert_success(&workflow::run_read(
@@ -502,7 +511,6 @@ fn paired_coverage(reference: &[u8], left: &[u8], right: &[u8]) -> Vec<(usize, u
         &root.join("out"),
         &["-d", "directional", "-e", "bam,coverage"],
     ));
-    on_original(read_coverage(root))
 }
 
 #[test]
@@ -643,4 +651,85 @@ fn mate_rescue_keeps_nearby_conversion_equivalent_r2_copies() {
             "original at {original}"
         );
     }
+}
+
+#[test]
+fn single_snp_in_a_large_repeat_leaves_search_limited() {
+    use citlali::{
+        fragment_record::artifact::ArtifactReader, reference::CanonicalReference,
+        runtime::memory::MemoryBudget,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // Keys starting at offsets 30 and 50 both span the SNP at offset 50.
+    let mut repeat = with_cpgs(98312351, 100, &[23, 72]);
+    repeat[50] = b'A';
+    let mut target = repeat.clone();
+    target[50] = b'G';
+    let names: Vec<_> = (0..300).map(|i| format!("repeat{i}")).collect();
+    let mut contigs: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), repeat.as_slice()))
+        .collect();
+    contigs.push(("T", &target));
+    run_single(root, &contigs, &convert(&target, true));
+    let reference = CanonicalReference::open(&root.join("ref")).unwrap();
+    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let mut reader = ArtifactReader::open(
+        &root.join("out/mapping.citlali-fragments"),
+        &reference,
+        &memory,
+    )
+    .unwrap();
+    let record = reader.next_record().unwrap().unwrap();
+    assert!(!record.sources.is_empty());
+    assert!(record.mapq < 20, "MAPQ {}", record.mapq);
+    assert!(record.search_limited);
+    assert!(read_coverage(root).is_empty());
+}
+
+fn rescued_r2(read: &[u8], copies: &[&[u8]], expected: usize) -> Vec<(usize, u64, u64)> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // Only the rescued mate can contribute CpG calls.
+    let left = with_cpgs(98312345, 100, &[]);
+    let mut reference = bases(201937, 380);
+    reference[..100].copy_from_slice(&left);
+    for (i, copy) in copies.iter().enumerate() {
+        let start = 160 + i * 70;
+        reference[start..start + copy.len()].copy_from_slice(copy);
+    }
+    run_pair(root, &reference, &left, read);
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(root.join("out/alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    let r2 = bam
+        .records()
+        .map(Result::unwrap)
+        .find(|r| r.flags().is_last_segment())
+        .unwrap();
+    assert_eq!(
+        r2.alignment_start().unwrap().unwrap().get(),
+        161 + expected * 70
+    );
+    on_original(read_coverage(root))
+}
+
+#[test]
+fn symmetric_rescue_floor_preserves_the_ordinary_leader_in_either_order() {
+    let read = b"GTTGTCGTTGACGAAGACGTAGACGGAATA";
+    let decoy = b"GTTGTTGTTGATGAAGATGTAGATGGAATA";
+    let rival = b"GTTGTCGTTGGCGAAGACGAAGACGGAATA";
+    rescued_r2(read, &[decoy, rival], 1);
+    rescued_r2(read, &[rival, decoy], 0);
+}
+
+#[test]
+fn symmetric_rescue_keeps_the_cpg_copy_but_withholds_ambiguous_calls() {
+    let read = b"AGTACGAGATCGGAGTA";
+    let decoy = convert(read, false);
+    assert!(rescued_r2(read, &[&decoy, &decoy, read], 2).is_empty());
+    assert!(rescued_r2(read, &[read, &decoy, &decoy], 0).is_empty());
 }

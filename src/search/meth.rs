@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub(crate) const HEADER_BYTES: usize = 32;
-pub(crate) const MAGIC: &[u8; 8] = b"CTLMETH1";
+pub(crate) const MAGIC: &[u8; 8] = b"CTLMETH2";
 
 pub(crate) const SYNCMER_K: usize = 13;
 pub(crate) const SYNCMER_S: usize = 7;
@@ -255,7 +255,7 @@ fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8)> {
         let s1 = symbols[consumed + 1];
         let s2 = symbols[consumed + 2];
         let s3 = symbols[consumed + 3];
-        if (s0 | s1 | s2 | s3) >= 3 {
+        if s0.max(s1).max(s2).max(s3) >= 3 {
             break;
         }
         let packed = (usize::from(s0) << 6)
@@ -729,6 +729,7 @@ struct MatchRange {
 
 #[derive(Default)]
 pub(crate) struct MethScratch {
+    covered: Vec<bool>,
     symbols: Vec<u8>,
     keys: Vec<QueryKey>,
     buckets: Vec<BucketRange>,
@@ -948,6 +949,8 @@ impl MethIndex {
         scratch: &mut MethScratch,
         mut consume: impl FnMut(MethWordMatches<'_>) -> Result<()>,
     ) -> Result<()> {
+        scratch.covered.clear();
+        scratch.covered.resize(query.len(), false);
         scratch.symbols.clear();
         scratch
             .symbols
@@ -994,17 +997,19 @@ impl MethIndex {
             scratch.matches.push(self.isolate(key, bucket));
         }
 
-        // Clean over-cap rule: skip over-cap keys only when the route already has
-        // enough disjoint under-cap anchors.
+        // Mark every fully examined span, even after finding enough anchors.
         let mut disjoint_under_cap = 0usize;
         let mut next_free = 0usize;
         for (&key, &m) in scratch.keys.iter().zip(&scratch.matches) {
             let available = m.hi - m.lo;
-            if available > 0 && available <= limit && key.start >= next_free {
-                disjoint_under_cap += 1;
-                next_free = key.start + DISJOINT_ANCHOR_GAP;
-                if disjoint_under_cap >= COMPLETE_ANCHORS {
-                    break;
+            if available > 0 && available <= limit {
+                let end = (key.start + usize::from(key.matched_bp)).min(query.len());
+                scratch.covered[key.start..end].fill(true);
+                if key.start >= next_free {
+                    disjoint_under_cap += 1;
+                    // Reserve a base for a possibly split terminal symbol.
+                    next_free =
+                        key.start + (usize::from(key.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP);
                 }
             }
         }
@@ -1022,9 +1027,21 @@ impl MethIndex {
                 continue;
             }
             if available > limit {
-                if skip_common {
+                let end = (key.start + usize::from(key.matched_bp)).min(query.len());
+                let uncovered = scratch.covered[key.start..end]
+                    .iter()
+                    .filter(|&&c| !c)
+                    .count();
+                if skip_common && uncovered < 8 {
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::WordTally::default().finish(available, available, 0);
+                    consume(MethWordMatches {
+                        start: key.start,
+                        matched_bp: key.matched_bp,
+                        available,
+                        examined: 0,
+                        globals: &[],
+                    })?;
                     continue;
                 }
                 let examined = sample.min(available);
@@ -1125,6 +1142,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hits, [repeats.len() as u64]);
+    }
+
+    const UNIQUE: &str = "GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCAGATTAGCGAGCTGATTCAAGGTTGTACATCGAGGACATCGGATGATTACGATAGTCTAGC";
+
+    #[test]
+    fn skipped_common_keys_report_all_occurrences_as_unexamined() {
+        let index = c2t_index(&format!("{UNIQUE}N{}", &UNIQUE[40..65]));
+        let mut skipped = 0;
+        index
+            .matching_seeds(
+                UNIQUE.as_bytes(),
+                1,
+                1,
+                &mut MethScratch::default(),
+                |word| {
+                    if word.examined == 0 {
+                        assert_eq!(word.available, 2);
+                        assert_eq!(word.unexamined(), word.available);
+                        assert!(word.globals.is_empty());
+                        skipped += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(skipped > 0);
+    }
+
+    #[test]
+    fn uncovered_repeat_arm_is_sampled_despite_disjoint_unique_anchors() {
+        let repeat = "GAGGAGGGGGGAAGAGG";
+        let query = format!("{UNIQUE}N{repeat}");
+        let index = c2t_index(&format!("{query}N{repeat}"));
+        let mut next_free = 0;
+        let mut anchors = 0;
+        let mut sampled = false;
+        index
+            .matching_seeds(
+                query.as_bytes(),
+                1,
+                1,
+                &mut MethScratch::default(),
+                |word| {
+                    if word.start > UNIQUE.len() {
+                        assert_eq!(
+                            (word.available, word.examined, word.globals.len()),
+                            (2, 1, 1)
+                        );
+                        sampled = true;
+                    } else if word.available == 1 && word.start >= next_free {
+                        anchors += 1;
+                        next_free = word.start
+                            + (usize::from(word.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(anchors >= COMPLETE_ANCHORS && sampled);
     }
 
     #[test]
