@@ -1,0 +1,605 @@
+//! Selective competition between a known technical tail, local clipping,
+//! affine alignment and a second genomic origin. Endpoint scores are in
+//! physical query order, even when the two arms switch genomic strand.
+use super::corridor::Hit;
+use super::verify::{Evidence, Prepared};
+use super::{Arm, GenomicOrientation, MethConversion, MAX_BASES};
+use crate::fragment_record::{AlignedOp, AnalysisMode};
+use crate::reference::CanonicalReference;
+use std::ops::Range;
+
+const MARGIN: i32 = 6;
+const MIN_ARM: usize = 12;
+const LOCAL_SPLIT: i32 = 10;
+const GLOBAL_SPLIT: i32 = 32;
+const UNASSIGNED: i32 = 1;
+const CLIP_OPEN: i32 = 6;
+
+fn ends(range: Range<usize>, len: usize) -> i32 {
+    CLIP_OPEN * (i32::from(range.start > 0) + i32::from(range.end < len))
+}
+
+pub(crate) fn clip_cost(hit: &Hit, len: usize) -> i32 {
+    ends(hit.read.clone(), len)
+}
+
+pub(crate) struct Diagonal<'a> {
+    pub(crate) query: &'a Prepared,
+    pub(crate) projected_start: i64,
+    pub(crate) evidence: Evidence,
+    pub(crate) local: bool,
+    pub(crate) aligned: Option<&'a Hit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Class {
+    Technical,
+    Clip,
+    Indel,
+    Split,
+}
+
+pub(crate) struct Resolution {
+    pub(crate) score: i32,
+    pub(crate) class: Class,
+    pub(crate) pieces: Vec<(Arm, Hit)>,
+    pub(crate) alternatives: Vec<Resolution>,
+}
+
+/// The extra origin pays its genome-wide search cost plus ceil(log2(n+1))
+/// for the representative and its unexamined copies.
+pub(crate) fn mate_score(concordant: i32, discordant: i32, unexamined_copies: usize) -> (i32, i32) {
+    let bits = usize::BITS - unexamined_copies.leading_zeros();
+    (
+        concordant,
+        discordant.saturating_sub(GLOBAL_SPLIT + bits as i32),
+    )
+}
+
+fn bit(mask: &[u64; 4], i: usize) -> bool {
+    mask[i / 64] & (1 << (i % 64)) != 0
+}
+
+/// Only refund a possible CpG conversion under the *other* chemistry.
+/// Unrelated substitutions at a CpG retain their quality penalty.
+fn neutral_at(query: &Prepared, i: usize, x: u64, reference: &CanonicalReference) -> bool {
+    let begin = match (query.arm.conversion, query.bases()[i]) {
+        (MethConversion::G2A, b'T') => x,
+        (MethConversion::C2T, b'A') if x > 0 => x - 1,
+        _ => return false,
+    };
+    if begin >= reference.base_count().saturating_sub(1)
+        || reference.base_at(begin).ok() != Some(b'C')
+        || reference.base_at(begin + 1).ok() != Some(b'G')
+    {
+        return false;
+    }
+    let contigs = reference.contigs();
+    let end = contigs.partition_point(|c| c.base_offset <= begin);
+    end > 0 && begin + 1 < contigs[end - 1].base_offset + contigs[end - 1].base_length
+}
+
+pub(crate) fn neutral_score(
+    query: &Prepared,
+    projected_start: i64,
+    evidence: &Evidence,
+    reference: &CanonicalReference,
+) -> i32 {
+    let mut score = query.bases().len() as i32 * 2 - evidence.cost as i32;
+    for (word, &bits) in evidence.mismatches.iter().enumerate() {
+        let mut remaining = bits;
+        while remaining != 0 {
+            let i = word * 64 + remaining.trailing_zeros() as usize;
+            if neutral_at(query, i, (projected_start + i as i64) as u64, reference) {
+                score += i32::from(query.penalties()[i]);
+            }
+            remaining &= remaining - 1;
+        }
+    }
+    score
+}
+
+pub(crate) fn neutral_hit(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> i32 {
+    let (mut i, mut x, mut score) = (hit.read.start, hit.reference.start, hit.score);
+    for op in &hit.ops {
+        if matches!(op, AlignedOp::Match { .. }) && neutral_at(query, i, x, reference) {
+            score += i32::from(query.penalties()[i]);
+        }
+        i += usize::from(*op != AlignedOp::Deletion);
+        x += u64::from(*op != AlignedOp::Insertion);
+    }
+    score
+}
+
+fn xr(arm: Arm) -> bool {
+    (arm.orientation == GenomicOrientation::Reverse) ^ (arm.conversion == MethConversion::G2A)
+}
+
+fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
+    if arm.orientation == GenomicOrientation::Reverse {
+        len - range.end..len - range.start
+    } else {
+        range
+    }
+}
+
+struct Profile {
+    score: [i32; MAX_BASES + 1],
+    veto: [u16; MAX_BASES + 1],
+}
+
+impl Profile {
+    fn new(d: &Diagonal<'_>, mode: AnalysisMode, reference: &CanonicalReference) -> Self {
+        let mut p = Self {
+            score: [0; MAX_BASES + 1],
+            veto: [0; MAX_BASES + 1],
+        };
+        let len = d.query.bases().len();
+        for j in 0..len {
+            let i = orient(d.query.arm, len, j..j + 1).start;
+            let mismatch = bit(&d.evidence.mismatches, i)
+                && !(mode == AnalysisMode::Meth
+                    && neutral_at(d.query, i, (d.projected_start + i as i64) as u64, reference));
+            p.score[j + 1] = p.score[j] + 2
+                - if mismatch {
+                    i32::from(d.query.penalties()[i])
+                } else {
+                    0
+                };
+            p.veto[j + 1] = p.veto[j] + u16::from(bit(&d.evidence.veto, i));
+        }
+        p
+    }
+
+    fn valid(&self, r: Range<usize>) -> bool {
+        self.veto[r.start] == self.veto[r.end]
+    }
+
+    // Linear local alignment on one diagonal, requiring at least MIN_ARM
+    // bases. A veto ends the run, but it need not invalidate the next one.
+    fn clip(&self, end: usize) -> Option<(i32, Range<usize>)> {
+        let mut best = None;
+        let mut left = 0;
+        for right in MIN_ARM..=end {
+            let start = right - MIN_ARM;
+            let cost = |i: usize| self.score[i] + CLIP_OPEN * i32::from(i > 0);
+            if !self.valid(left..start) || cost(start) < cost(left) {
+                left = start;
+            }
+            if self.valid(left..right) {
+                let score = self.score[right] - self.score[left] - ends(left..right, end);
+                if score > 0 && best.as_ref().is_none_or(|(s, _)| *s < score) {
+                    best = Some((score, left..right));
+                }
+            }
+        }
+        best
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Junction {
+    score: i32,
+    left: usize,
+    right: usize,
+    fixed_left: usize,
+    fixed_right: usize,
+}
+
+/// max_{i<=j} A[i] + B[n] - B[j] - split - (j-i)*unassigned.
+/// Retaining the best A[i]+i*unassigned makes this linear in read length.
+/// The extrema of equally good breakpoints delimit the uncertain overlap.
+fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32) -> Option<Junction> {
+    let mut best: Option<Junction> = None;
+    let mut prefix = None;
+    for j in MIN_ARM..=n.saturating_sub(MIN_ARM) {
+        if a.valid(0..j) && a.score[j] >= MIN_ARM as i32 {
+            let value = a.score[j] + j as i32 * UNASSIGNED;
+            if prefix.is_none_or(|(v, _)| value > v) {
+                prefix = Some((value, j));
+            }
+        }
+        let Some((value, i)) = prefix else { continue };
+        let suffix = b.score[n] - b.score[j];
+        if !b.valid(j..n) || suffix < MIN_ARM as i32 {
+            continue;
+        }
+        let score = value + suffix - penalty - j as i32 * UNASSIGNED;
+        match &mut best {
+            Some(found) if found.score == score => {
+                found.fixed_left = found.fixed_left.min(i);
+                found.fixed_right = found.fixed_right.max(j);
+            }
+            Some(found) if found.score > score => {}
+            _ => {
+                best = Some(Junction {
+                    score,
+                    left: i,
+                    right: j,
+                    fixed_left: i,
+                    fixed_right: j,
+                })
+            }
+        }
+    }
+    best
+}
+
+fn piece(d: &Diagonal<'_>, p: &Profile, range: Range<usize>, fixed: Range<usize>) -> (Arm, Hit) {
+    let arm = d.query.arm;
+    let len = d.query.bases().len();
+    let score = p.score[range.end] - p.score[range.start];
+    let read = orient(arm, len, range);
+    let fixed = orient(arm, len, fixed);
+    let ops = read
+        .clone()
+        .map(|i| AlignedOp::Match {
+            certain: fixed.contains(&i),
+        })
+        .collect();
+    let reference = (d.projected_start + read.start as i64) as u64
+        ..(d.projected_start + read.end as i64) as u64;
+    (
+        arm,
+        Hit {
+            score,
+            read,
+            reference,
+            ops,
+        },
+    )
+}
+
+/// A gapped SW result may leave the verified diagonal. Recheck its aligned
+/// columns. Collinear clips and splits use the original veto mask instead.
+pub(crate) fn valid_hit(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> bool {
+    let (mut i, mut x) = (hit.read.start, hit.reference.start);
+    for op in &hit.ops {
+        if matches!(op, AlignedOp::Match { .. }) {
+            let impossible = match (query.arm.conversion, query.bases()[i]) {
+                (MethConversion::C2T, b'C') => Some(b'T'),
+                (MethConversion::G2A, b'G') => Some(b'A'),
+                _ => None,
+            };
+            if let Some(base) = impossible
+                && reference.base_at(x).ok() == Some(base)
+            {
+                return false;
+            }
+        }
+        i += usize::from(*op != AlignedOp::Deletion);
+        x += u64::from(*op != AlignedOp::Insertion);
+    }
+    true
+}
+
+pub(crate) fn resolve(
+    reference: &CanonicalReference,
+    mode: AnalysisMode,
+    arms: &[Diagonal<'_>],
+    technical_end: Option<usize>,
+    discordant: bool,
+) -> Option<Resolution> {
+    let lead = arms.iter().min_by_key(|d| d.evidence.cost)?;
+    let n = lead.query.bases().len();
+    let end = technical_end.unwrap_or(n).min(n);
+    if !discordant
+        && !lead.query.quality().iter().enumerate().any(|(i, &q)| {
+            q >= 20 && (bit(&lead.evidence.mismatches, i) || bit(&lead.evidence.veto, i))
+        })
+    {
+        return None;
+    }
+    debug_assert!(arms.iter().all(|d| d.query.bases().len() == n));
+    let profiles: Vec<_> = arms
+        .iter()
+        .map(|d| Profile::new(d, mode, reference))
+        .collect();
+    let mut choices = Vec::new();
+    let mut top = i32::MIN;
+    let mut offer = |score: i32, class: Class, make: &dyn Fn() -> Vec<(Arm, Hit)>| {
+        if score < top.saturating_sub(MARGIN) {
+            return;
+        }
+        top = top.max(score);
+        choices.push(Resolution {
+            score,
+            class,
+            pieces: make(),
+            alternatives: Vec::new(),
+        });
+    };
+    for (d, p) in arms.iter().zip(&profiles) {
+        if let Some((score, r)) = p.clip(end)
+            && r.len() < n
+        {
+            let class = if r.start == 0 && r.end == end && end < n {
+                Class::Technical
+            } else {
+                Class::Clip
+            };
+            offer(score, class, &|| vec![piece(d, p, r.clone(), r.clone())]);
+        }
+        if let Some(hit) = d.aligned
+            && hit
+                .ops
+                .iter()
+                .any(|op| !matches!(op, AlignedOp::Match { .. }))
+            && orient(d.query.arm, n, hit.read.clone()).end <= end
+            && (hit.read.len() == n || valid_hit(d.query, hit, reference))
+        {
+            let score = if mode == AnalysisMode::Meth {
+                neutral_hit(d.query, hit, reference)
+            } else {
+                hit.score
+            };
+            let score = score - ends(orient(d.query.arm, n, hit.read.clone()), end);
+            offer(score, Class::Indel, &|| vec![(d.query.arm, hit.clone())]);
+        }
+    }
+    for (a, pa) in arms.iter().zip(&profiles) {
+        for (b, pb) in arms.iter().zip(&profiles) {
+            if xr(a.query.arm) != xr(b.query.arm)
+                || (a.query.arm == b.query.arm
+                    && a.projected_start == b.projected_start
+                    && a.evidence == b.evidence)
+            {
+                continue;
+            }
+            let penalty = if a.local || b.local {
+                LOCAL_SPLIT
+            } else {
+                GLOBAL_SPLIT
+            };
+            if let Some(j) = junction(pa, pb, end, penalty) {
+                offer(j.score, Class::Split, &|| {
+                    vec![
+                        piece(a, pa, 0..j.left, 0..j.fixed_left),
+                        piece(b, pb, j.right..end, j.fixed_right..end),
+                    ]
+                });
+            }
+        }
+    }
+    choices.retain(|r| r.score >= top.saturating_sub(MARGIN));
+    // Prefer the simpler explanation for display only. The other tied
+    // origins stay in competition when determining accepted coordinates.
+    let (index, _) = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.score == top)
+        .min_by_key(|(_, r)| r.class)?;
+    let mut result = choices.swap_remove(index);
+    result.alternatives = choices;
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapper::proto_meth::{corridor::Corridor, verify::Outcome};
+
+    const OT: Arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        conversion: MethConversion::C2T,
+    };
+    const OB: Arm = Arm {
+        orientation: GenomicOrientation::Reverse,
+        conversion: MethConversion::G2A,
+    };
+    const CTOB: Arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        conversion: MethConversion::G2A,
+    };
+    const CTOT: Arm = Arm {
+        orientation: GenomicOrientation::Reverse,
+        conversion: MethConversion::C2T,
+    };
+
+    fn reference(seq: &[u8]) -> CanonicalReference {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("test.fa");
+        let path = dir.path().join("ref");
+        std::fs::write(&fasta, [b">chr\n".as_slice(), seq, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &path).unwrap();
+        CanonicalReference::open(&path).unwrap()
+    }
+    fn query(arm: Arm, seq: &[u8]) -> Prepared {
+        Prepared::new(arm, seq, &vec![35; seq.len()], &[8; 256])
+    }
+    fn verify<'a>(
+        reference: &CanonicalReference,
+        query: &'a Prepared,
+        projected_start: i64,
+    ) -> Diagonal<'a> {
+        let Outcome::Complete(evidence) = query.verify(reference, projected_start, u32::MAX, true)
+        else {
+            panic!("outside fixture")
+        };
+        Diagonal {
+            query,
+            projected_start,
+            evidence,
+            local: false,
+            aligned: None,
+        }
+    }
+
+    #[test]
+    fn only_high_quality_residual_or_discordance_opens_the_resolver() {
+        let reference = reference(&[b'A'; 64]);
+        let seq = [[b'A'; 32], [b'G'; 32]].concat();
+        for q in [15, 35] {
+            let query = Prepared::new(OT, &seq, &[q; 64], &[8; 256]);
+            let arms = [verify(&reference, &query, 0)];
+            let find = |technical, discordant| {
+                resolve(
+                    &reference,
+                    AnalysisMode::MethDirectional,
+                    &arms,
+                    technical,
+                    discordant,
+                )
+            };
+            if q == 15 {
+                assert!(find(None, false).is_none());
+            }
+            let clip = find(None, q == 15).unwrap();
+            assert_eq!((clip.class, clip.score), (Class::Clip, 58));
+            assert_eq!(clip.pieces[0].1.read, 0..32);
+            assert_eq!(clip_cost(&clip.pieces[0].1, 64), 6);
+            let tech = find(Some(32), q == 15).unwrap();
+            assert_eq!((tech.class, tech.score), (Class::Technical, 64));
+        }
+    }
+
+    #[test]
+    fn affine_indel_beats_clipping_and_genomic_split() {
+        let seq = b"AGTAGCGAAAGGTACGAAGTTGGAAGTACCCGATAGGGGATCTGTACTACTGACAGCCGTAAGG";
+        let reference = reference(&[seq.as_slice(), b"GG"].concat());
+        let raw = [&seq[..30], b"A", &seq[30..]].concat();
+        let q = query(OT, &raw);
+        let hit = Corridor::default().align(&reference, &q, 0).unwrap();
+        let mut a = verify(&reference, &q, 0);
+        a.aligned = Some(&hit);
+        let b = verify(&reference, &q, 1);
+        let result = resolve(
+            &reference,
+            AnalysisMode::MethDirectional,
+            &[a, b],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.class, Class::Indel);
+        assert!(result.pieces[0].1.ops.contains(&AlignedOp::Insertion));
+        assert_eq!(result.score, (seq.len() * 2) as i32 - 8);
+    }
+
+    #[test]
+    fn strand_switches_preserve_xr_and_pay_the_searched_space() {
+        for (mode, a, b, suffix, second) in [
+            (AnalysisMode::MethDirectional, OT, OB, b'G', b'C'),
+            (AnalysisMode::MethPbat, CTOB, CTOT, b'C', b'G'),
+        ] {
+            let raw = [[b'A'; 32], [suffix; 32]].concat();
+            let reference = reference(&[[b'A'; 64], [second; 64], [second; 64]].concat());
+            let left = query(a, &raw);
+            let right = query(b, &raw);
+            assert_eq!(xr(a), xr(b));
+            let mut arms = [
+                verify(&reference, &left, 0),
+                verify(&reference, &right, 64),
+                verify(&reference, &right, 128),
+            ];
+            for local in [false, true] {
+                arms[1].local = local;
+                let result = resolve(&reference, mode, &arms, None, false).unwrap();
+                assert_eq!(result.class, Class::Split);
+                assert_eq!(result.score, 128 - if local { 10 } else { 32 });
+                assert_eq!(result.pieces[0].0, a);
+                assert_eq!(result.pieces[1].0, b);
+                assert_eq!(result.pieces[0].1.read, 0..32);
+                assert_eq!(result.pieces[1].1.read, 0..32);
+                assert_eq!(result.alternatives.len(), usize::from(!local));
+            }
+        }
+        assert_ne!(xr(OT), xr(CTOT));
+        assert_ne!(xr(OB), xr(CTOB));
+    }
+
+    #[test]
+    fn impossible_primer_or_adapter_bases_cannot_support_a_false_split() {
+        for (arm, base, primer, wrong) in [(OT, b'A', b'C', b'T'), (CTOB, b'C', b'G', b'A')] {
+            let raw = [[base; 32], [primer; 32]].concat();
+            let reference = reference(&[[base; 64], [wrong; 64]].concat());
+            let q = query(arm, &raw);
+            let mut arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
+            assert_eq!(arms[1].evidence.veto[0].count_ones(), 32);
+            let mode = if arm == OT {
+                AnalysisMode::MethDirectional
+            } else {
+                AnalysisMode::MethPbat
+            };
+            let find =
+                |arms: &[Diagonal<'_>]| resolve(&reference, mode, arms, None, false).unwrap();
+            assert_eq!(find(&arms).class, Class::Clip);
+            arms[1].evidence.veto = [0; 4];
+            assert_eq!(find(&arms).class, Class::Split);
+        }
+    }
+
+    #[test]
+    fn non_directional_cpg_flips_do_not_change_chemistry_ranking() {
+        let reference = reference(b"ACGACGACGACGACGACGACGACG");
+        for motif in [b"ACG", b"ATG", b"ACA"] {
+            let seq = motif.repeat(8);
+            for arm in [OT, CTOB] {
+                let q = query(arm, &seq);
+                let evidence = verify(&reference, &q, 0).evidence;
+                assert_eq!(neutral_score(&q, 0, &evidence, &reference), 48);
+                let hit = Hit {
+                    score: 48 - evidence.cost as i32,
+                    read: 0..24,
+                    reference: 0..24,
+                    ops: vec![AlignedOp::Match { certain: true }; 24],
+                };
+                assert_eq!(neutral_hit(&q, &hit, &reference), 48);
+            }
+        }
+        let q = query(OT, &b"AAG".repeat(8));
+        let evidence = verify(&reference, &q, 0).evidence;
+        assert!(neutral_score(&q, 0, &evidence, &reference) < 48);
+    }
+
+    #[test]
+    fn equal_junction_shifts_withhold_the_shared_microhomology() {
+        let raw = [[b'A'; 32], [b'G'; 32]].concat();
+        let reference = reference(&[&raw[..36], &[b'A'; 28], &[b'G'; 64]].concat());
+        let q = query(OT, &raw);
+        let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
+        let result = resolve(
+            &reference,
+            AnalysisMode::MethDirectional,
+            &arms,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.class, Class::Split);
+        let uncertain: Vec<_> = result
+            .pieces
+            .iter()
+            .flat_map(|(_, hit)| hit.read.clone().zip(&hit.ops))
+            .filter_map(|(i, op)| (*op == AlignedOp::Match { certain: false }).then_some(i))
+            .collect();
+        assert_eq!(uncertain, [32, 33, 34, 35]);
+    }
+
+    #[test]
+    fn internal_unassigned_run_is_charged_once_in_physical_order() {
+        let raw = [&[b'A'; 29][..], &[b'T'; 5], &[b'G'; 30]].concat();
+        let reference = reference(&[[b'A'; 64], [b'G'; 64]].concat());
+        let q = query(OT, &raw);
+        let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
+        let result = resolve(
+            &reference,
+            AnalysisMode::MethDirectional,
+            &arms,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.class, Class::Split);
+        assert_eq!(result.score, (29 + 30) * 2 - 32 - 5);
+        assert_eq!(result.pieces[0].1.read, 0..29);
+        assert_eq!(result.pieces[1].1.read, 34..64);
+    }
+
+    #[test]
+    fn repeat_multiplicity_can_make_concordant_rescue_preferable() {
+        assert_eq!(mate_score(100, 134, 0), (100, 102));
+        assert_eq!(mate_score(100, 134, 7), (100, 99));
+        assert_eq!(mate_score(100, i32::MIN, usize::MAX), (100, i32::MIN));
+    }
+}

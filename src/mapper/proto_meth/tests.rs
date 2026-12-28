@@ -1,0 +1,621 @@
+use super::candidates::{Candidate, Repeats, Table};
+use super::certificate::{Model, Schedule};
+use super::keys::{Key, Keys, Status};
+use super::ring::{Config, Ring};
+use super::verify::{Evidence, Outcome, Prepared};
+use super::*;
+use crate::reference::CanonicalReference;
+use crate::search::meth::{for_each_syncmer_key, huff_sym_from_ascii, TagRun};
+use crate::search::SearchIndex;
+
+const ARM: Arm = Arm {
+    orientation: GenomicOrientation::Forward,
+    conversion: MethConversion::C2T,
+};
+const MODEL: Model = Model {
+    perfect_score: 100,
+    max_mate_bonus: 2,
+    min_open_cost: 15,
+    threshold: 6,
+};
+
+fn random(state: &mut u64) -> usize {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    (*state >> 32) as usize
+}
+
+fn dna(n: usize) -> Vec<u8> {
+    let mut seed = 541;
+    (0..n).map(|_| b"ACGT"[random(&mut seed) % 4]).collect()
+}
+
+fn reverse_complement(x: &[u8]) -> Vec<u8> {
+    x.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            _ => b'N',
+        })
+        .collect()
+}
+
+fn fixture(sequence: &[u8], boundary: usize, arm: Arm) -> (CanonicalReference, SearchIndex) {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("test.fa");
+    let root = dir.path().join("ref");
+    let (a, b) = sequence.split_at(boundary);
+    std::fs::write(
+        &fasta,
+        [b">chr1\n".as_slice(), a, b"\n>chr2\n", b, b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let search = SearchIndex::open(&root, arm.space(), &reference)
+        .unwrap()
+        .into_memory_meth();
+    // Only immutable mappings survive the temporary fixture.
+    (reference, search)
+}
+
+#[test]
+fn key_order_is_adaptive_and_never_drops_short_read_ends() {
+    let seq = dna(256);
+    let mut keys = Keys::default();
+    for n in [256, 100, 70] {
+        let raw = &seq[..n];
+        let mut quality = vec![40; n];
+        let symbols: Vec<_> = raw
+            .iter()
+            .map(|&b| huff_sym_from_ascii(ARM.space(), b))
+            .collect();
+        let mut expected = vec![];
+        for_each_syncmer_key(&symbols, n, |k| expected.push(k));
+        if n == 256 {
+            assert!(expected.len() > 32);
+        }
+        keys.prepare(ARM, raw, &quality);
+        assert_eq!(keys.items().len(), expected.len());
+        for (&actual, key) in keys.items().iter().zip(&expected) {
+            assert_eq!(
+                (actual.start(), actual.permuted(), actual.dependency_end()),
+                (key.start, key.permuted, key.dependency_end())
+            );
+        }
+        let reverse = Arm {
+            orientation: GenomicOrientation::Reverse,
+            ..ARM
+        };
+        assert_eq!(keys.next(reverse, n), Some(0));
+        let last = expected.len() - 1;
+        assert_eq!(keys.next(ARM, n), Some(last));
+        keys.mark(last, Status::ExaminedComplete);
+        let next = keys.next(ARM, n).unwrap();
+        assert!(keys.items()[next].dependency_end() <= keys.items()[last].start());
+        quality[expected[last].dependency_end() - 1] = 0;
+        keys.prepare(ARM, raw, &quality);
+        assert_ne!(keys.next(ARM, n), Some(last));
+        for _ in 0..expected.len() {
+            let i = keys.next(ARM, n).unwrap();
+            keys.mark(i, Status::BrokenZeroHits);
+        }
+        assert!(keys.next(ARM, n).is_none());
+    }
+    keys.prepare(ARM, b"GGAAAGAGGAGAAGGATA", &[35; 18]);
+    assert_eq!(keys.next(ARM, 18), Some(0));
+    assert_eq!(
+        (keys.items()[0].start(), keys.items()[0].dependency_end()),
+        (0, 18)
+    );
+}
+
+fn disjoint_cost(keys: &[Key], penalties: &[u8]) -> i32 {
+    let mut schedule = Schedule::default();
+    schedule.prepare(keys, penalties);
+    schedule.disjoint_cost(keys)
+}
+
+#[test]
+fn interval_dp_equals_all_disjoint_subsets() {
+    use Status::*;
+    let mut seed = 175;
+    for _ in 0..1000 {
+        let mut penalties = [0; MAX_BASES];
+        for p in &mut penalties {
+            *p = (random(&mut seed) % 40) as u8;
+        }
+        let mut keys = vec![];
+        let mut start = 0;
+        for _ in 0..random(&mut seed) % 12 {
+            start += 4 + random(&mut seed) % 15;
+            let end = start + 17 + random(&mut seed) % 18;
+            let state = [
+                ExaminedComplete,
+                ExaminedComplete,
+                ExaminedComplete,
+                Pending,
+                CappedRepeat,
+                BrokenZeroHits,
+            ][random(&mut seed) % 6];
+            keys.push(Key::interval(start, end, state));
+        }
+        keys.sort_by_key(|key| key.dependency_end());
+        let mut maximum = 0;
+        'subset: for mask in 0..1 << keys.len() {
+            let mut sum = 0;
+            let mut occupied = [false; MAX_BASES];
+            for (i, k) in keys.iter().enumerate() {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                if k.status != ExaminedComplete {
+                    continue 'subset;
+                }
+                let mut cost = u8::MAX;
+                for j in k.start()..k.dependency_end() {
+                    if occupied[j] {
+                        continue 'subset;
+                    }
+                    occupied[j] = true;
+                    cost = cost.min(penalties[j]);
+                }
+                sum += i32::from(cost);
+            }
+            maximum = maximum.max(sum);
+        }
+        assert_eq!(disjoint_cost(&keys, &penalties), maximum, "{keys:?}");
+    }
+}
+
+#[test]
+fn split_terminal_overlap_and_model_ceilings_are_conservative() {
+    use Status::*;
+    let mut keys = [
+        Key::interval(0, 18, ExaminedComplete),
+        Key::interval(17, 35, ExaminedComplete),
+        Key::interval(35, 55, ExaminedComplete),
+        Key::interval(55, 75, CappedRepeat),
+        Key::interval(75, 95, BrokenZeroHits),
+        Key::interval(95, 115, Pending),
+    ];
+    let mut penalties = [9; 115];
+    penalties[17] = 1;
+    assert_eq!(disjoint_cost(&keys, &penalties), 10);
+    keys[0] = Key::interval(0, 17, ExaminedComplete);
+    assert_eq!(disjoint_cost(&keys, &penalties), 19);
+    let decide = |model: Model, second, residual, overflow| {
+        model.decide(
+            disjoint_cost(&keys, &penalties),
+            Some(100),
+            second,
+            residual,
+            overflow,
+        )
+    };
+    let c = decide(MODEL, Some(92), false, false);
+    assert_eq!((c.ungapped, c.gapped_or_split, c.certified), (83, 87, true));
+    assert!(!decide(MODEL, Some(93), false, false).certified);
+    assert!(!decide(MODEL, None, true, false).certified);
+    assert!(!decide(MODEL, None, false, true).certified);
+    assert!(
+        !decide(
+            Model {
+                min_open_cost: 7,
+                ..MODEL
+            },
+            None,
+            false,
+            false
+        )
+        .certified
+    );
+    assert!(
+        !decide(
+            Model {
+                max_mate_bonus: 14,
+                ..MODEL
+            },
+            None,
+            false,
+            false
+        )
+        .certified
+    );
+}
+
+#[test]
+fn inline_dedup_preserves_neighboring_diagonals_and_arm_identity() {
+    assert_eq!(size_of::<Candidate>(), 16);
+    assert_eq!(size_of::<Option<Candidate>>(), 16);
+    let mut table = Table::default();
+    for i in -8..8 {
+        assert!(table.insert(i, ARM, 18));
+        assert!(!table.insert(i, ARM, 18));
+    }
+    assert!(table.insert(
+        0,
+        Arm {
+            conversion: MethConversion::G2A,
+            ..ARM
+        },
+        18
+    ));
+    assert!(table.insert(
+        0,
+        Arm {
+            orientation: GenomicOrientation::Reverse,
+            ..ARM
+        },
+        18
+    ));
+    assert!(!table.insert(0, ARM, 18));
+    assert!(!table.unresolved);
+    assert!(!table.insert(8, ARM, 18));
+    assert!(table.unresolved);
+    assert_eq!(table.iter().count(), 18);
+    table.clear();
+    assert!(!table.unresolved);
+    assert_eq!(table.iter().count(), 0);
+}
+
+/// Independent ASCII oracle. No packed masks or index conversion helpers.
+fn oracle(
+    reference: &[u8],
+    oriented: &[u8],
+    penalties: &[u8],
+    conversion: MethConversion,
+) -> Evidence {
+    let mut evidence = Evidence::default();
+    for (i, (&r, &q)) in reference.iter().zip(oriented).enumerate() {
+        let (source, product) = match conversion {
+            MethConversion::C2T => (b'C', b'T'),
+            MethConversion::G2A => (b'G', b'A'),
+        };
+        if q == source && r == product {
+            evidence.veto[i / 64] |= 1 << (i % 64);
+        } else if !(r == q && b"ACGT".contains(&r) || r == source && q == product) {
+            evidence.cost += u32::from(penalties[i]);
+            evidence.mismatches[i / 64] |= 1 << (i % 64);
+        }
+    }
+    evidence
+}
+
+#[test]
+fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() {
+    let mut seq = dna(1793);
+    seq[801..812].copy_from_slice(b"NMRYSWKVHDB");
+    let boundary = 1153;
+    let (reference, _) = fixture(&seq, boundary, ARM);
+    let costs = std::array::from_fn(|i| (i % 13 + 1) as u8);
+    for conversion in [MethConversion::C2T, MethConversion::G2A] {
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm {
+                orientation,
+                conversion,
+            };
+            for start in [
+                0, 1, 256, 257, 382, 383, 784, 785, 800, 801, 1144, 1145, 1153, 1536, 1537,
+            ] {
+                for len in [1, 2, 15, 16, 17, 31, 32, 63, 64, 65, 100, 150, 255, 256] {
+                    let end = start + len;
+                    let window = &seq[start..end];
+                    if (256..=383).contains(&start) {
+                        assert!(!reference.may_be_irregular(start as u64..end as u64));
+                    }
+                    for mode in 0..8 {
+                        let mut oriented = window.to_vec();
+                        for (i, b) in oriented.iter_mut().enumerate() {
+                            *b = match mode {
+                                0 if b"ACGT".contains(b) => *b,
+                                0 => b'N',
+                                1 if i == 0 || i == len - 1 || i == 15 || i == 64 => match *b {
+                                    b'A' | b'G' => b'T',
+                                    _ => b'A',
+                                },
+                                1 if b"ACGT".contains(b) => *b,
+                                1 => b'N',
+                                2 => {
+                                    if matches!(*b, b'C' | b'T') {
+                                        b'G'
+                                    } else {
+                                        b'C'
+                                    }
+                                }
+                                _ => b"ACGTN"[mode - 3],
+                            };
+                        }
+                        let mut raw = oriented.clone();
+                        let mut quality: Vec<_> = (0..len).map(|i| (i % 41) as u8).collect();
+                        let penalties: Vec<_> =
+                            quality.iter().map(|&q| costs[q as usize]).collect();
+                        if orientation == GenomicOrientation::Reverse {
+                            raw = reverse_complement(&oriented);
+                            quality.reverse();
+                        }
+                        let p = Prepared::new(arm, &raw, &quality, &costs);
+                        let expected = oracle(window, &oriented, &penalties, conversion);
+                        for limit in [0, expected.cost.saturating_sub(1), expected.cost, u32::MAX] {
+                            for veto in [true, false] {
+                                let want = if start < boundary && end > boundary {
+                                    Outcome::OutsideContig
+                                } else if expected.cost > limit {
+                                    Outcome::OverLimit
+                                } else {
+                                    let mut e = expected;
+                                    if !veto {
+                                        e.veto = [0; 4];
+                                    }
+                                    Outcome::Complete(e)
+                                };
+                                assert_eq!(p.verify(&reference,start as i64,limit,veto),want,
+                                    "{arm:?}, {start}+{len}, mode {mode}, limit {limit}, veto {veto}");
+                            }
+                        }
+                    }
+                }
+            }
+            let p = Prepared::new(arm, b"ACGT", &[1; 4], &costs);
+            for pos in [-1, 1790, i64::MAX] {
+                assert_eq!(p.verify(&reference, pos, 0, true), Outcome::OutsideContig);
+            }
+        }
+    }
+}
+
+fn config() -> Config {
+    Config {
+        model: MODEL,
+        repeat_cap: 8,
+        probe_budget: 4096,
+        candidate_cap: 64,
+        high_q: 30,
+    }
+}
+
+#[test]
+fn ring_refill_agrees_with_sequential_exact_tag_enumeration() {
+    let seq = dna(4096);
+    let (reference, search) = fixture(&seq, 3072, ARM);
+    let mut reads = Vec::new();
+    let costs = [5; 256];
+    for i in 0..145 {
+        let start = 256 + i * 17;
+        let mut read = seq[start..start + 100].to_vec();
+        if i % 5 == 1 {
+            read[40] = b'N';
+        }
+        if i % 5 == 2 {
+            read.fill(b'T');
+        }
+        if i % 5 == 3 {
+            read[0] = if read[0] == b'A' { b'T' } else { b'A' };
+        }
+        let mut arm = ARM;
+        if i % 2 == 1 {
+            arm.orientation = GenomicOrientation::Reverse;
+            read = reverse_complement(&read);
+        }
+        reads.push(Prepared::new(arm, &read, &[35; 100], &costs));
+    }
+
+    let mut seen = vec![false; reads.len()];
+    let mut certified = 0;
+    let mut ring = Ring::default();
+    ring.run(
+        &search,
+        &reference,
+        &reads,
+        config(),
+        |i, table, decision| {
+            assert!(!std::mem::replace(&mut seen[i], true));
+            let query = &reads[i];
+            let (expected, certificate) = sequential(&search, &seq, query);
+            let candidates: Vec<_> = table.iter().map(|c| (c.projected_start, c.score)).collect();
+            assert_eq!(expected, candidates, "read {i}");
+            assert_eq!(certificate, decision.certificate, "read {i}");
+            assert!(!decision.overflow && !decision.tied && !decision.rescue.uncertain);
+            if certificate.certified {
+                assert_eq!(expected, [(256 + i as i64 * 17, 100)]);
+                certified += 1;
+            }
+        },
+    );
+    assert!(seen.iter().all(|&s| s));
+    assert!(certified > 40);
+}
+
+fn sequential(
+    search: &SearchIndex,
+    sequence: &[u8],
+    query: &Prepared,
+) -> (Vec<(i64, i32)>, certificate::Certificate) {
+    let index = search.meth().unwrap();
+    let mut keys = Keys::default();
+    keys.prepare(query.arm, query.bases(), query.quality());
+    let mut candidates = vec![];
+    let mut high = false;
+    loop {
+        let mut scores: Vec<i32> = candidates.iter().map(|&(_, score)| score).collect();
+        scores.sort_unstable_by(|a, b| b.cmp(a));
+        let certificate = MODEL.decide(
+            disjoint_cost(keys.items(), query.penalties()),
+            scores.first().copied(),
+            scores.get(1).copied(),
+            high,
+            false,
+        );
+        let next = keys.next(query.arm, query.bases().len());
+        if certificate.certified || next.is_none() {
+            return (candidates, certificate);
+        }
+        let i = next.unwrap();
+        let key = keys.items()[i];
+        let range = index.isolate_tag_range(
+            index.bucket_range(key.permuted()),
+            index.tag(key.permuted()),
+        );
+        if range.is_empty() {
+            keys.mark(i, Status::BrokenZeroHits);
+            continue;
+        }
+        assert!(range.len() <= config().repeat_cap);
+        for coord in index.iter_coords(range) {
+            let start = coord as usize - key.start();
+            if candidates.iter().any(|&(d, _)| d == start as i64) {
+                continue;
+            }
+            let e = oracle(
+                &sequence[start..start + query.bases().len()],
+                query.bases(),
+                query.penalties(),
+                query.arm.conversion,
+            );
+            let score = MODEL.perfect_score - e.cost as i32;
+            if candidates.iter().all(|&(_, s)| s < score) {
+                high = e.cost > 0 || e.veto != [0; 4];
+            }
+            candidates.push((start as i64, score));
+        }
+        keys.mark(i, Status::ExaminedComplete);
+    }
+}
+
+#[test]
+fn repeats_and_overflow_never_certify_or_lose_the_representative() {
+    let fragment = dna(96);
+    let sequence = fragment.repeat(40);
+    let (reference, search) = fixture(&sequence, 96 * 20, ARM);
+    let query = Prepared::new(ARM, &fragment, &[40; 96], &[10; 256]);
+    let mut ring = Ring::default();
+    for (cap, budget, capacity) in [
+        (8, 4096, 64),
+        (8, 1, 64),
+        (8, 4096, 3),
+        (41, 4096, 18),
+        (41, 4096, 64),
+    ] {
+        let config = Config {
+            repeat_cap: cap,
+            probe_budget: budget,
+            candidate_cap: capacity,
+            ..config()
+        };
+        let mut visited = false;
+        ring.run(
+            &search,
+            &reference,
+            std::slice::from_ref(&query),
+            config,
+            |_, table, d| {
+                visited = true;
+                assert!(!d.certificate.certified);
+                assert_eq!(d.rescue.uncertain, cap < 40);
+                assert_eq!(
+                    d.rescue.exhausted,
+                    cap < 40 && (budget == 1 || capacity < 40)
+                );
+                assert_eq!(d.overflow, cap >= 40 && capacity < 40);
+                assert_eq!(d.tied, budget > 1);
+                assert_eq!(
+                    table.iter().count(),
+                    if budget == 1 { 1 } else { capacity.min(40) }
+                );
+                assert!(table
+                    .iter()
+                    .all(|c| c.projected_start % 96 == 0 && c.score == 100));
+            },
+        );
+        assert!(visited);
+    }
+    // Only the exact run lengths should select which two tags to intersect.
+    let index = search.meth().unwrap();
+    let mut keys = Keys::default();
+    keys.prepare(ARM, query.bases(), query.quality());
+    let mut repeats = Repeats::default();
+    for (key, n) in keys.items().iter().zip([32, 7, 26, 0, 4, 12]) {
+        let run = index.isolate_tag_range(
+            index.bucket_range(key.permuted()),
+            index.tag(key.permuted()),
+        );
+        repeats.consider(TagRun {
+            range: run.start..run.start + n,
+            read_offset: key.start(),
+        });
+    }
+    let mut starts = vec![];
+    let flags = repeats.rescue(index, 4096, 64, |x| starts.push(x));
+    assert!(flags.uncertain && !flags.exhausted);
+    assert_eq!(starts, [0, 96, 192, 288]);
+}
+
+#[test]
+fn unseen_bound_covers_every_unprobed_contiguous_window() {
+    // Near-identical copies exercise runner-up scoring and progressive pruning.
+    // A high-quality impossible transition must still block a perfect 3-letter score.
+    for conversion in [MethConversion::C2T, MethConversion::G2A] {
+        let arm = Arm { conversion, ..ARM };
+        let seed = dna(100);
+        let mut seq = seed.clone();
+        for changes in [2, 4, 8, 16] {
+            let mut copy = seed.clone();
+            for j in 0..changes {
+                let i = (j * 31 + 3) % copy.len();
+                copy[i] = if matches!(copy[i], b'A' | b'G') {
+                    b'T'
+                } else {
+                    b'A'
+                };
+            }
+            seq.extend(copy);
+        }
+        let boundary = seq.len();
+        seq.extend(dna(64));
+        let (reference, search) = fixture(&seq, boundary, arm);
+        let (source, product) = match conversion {
+            MethConversion::C2T => (b'C', b'T'),
+            MethConversion::G2A => (b'G', b'A'),
+        };
+        let mut veto = seed.clone();
+        veto[seed.iter().position(|&b| b == product).unwrap()] = source;
+        let reads = [
+            Prepared::new(arm, &seed, &[40; 100], &[5; 256]),
+            Prepared::new(arm, &veto, &[40; 100], &[5; 256]),
+            Prepared::new(arm, &reverse_complement(&seed), &[40; 100], &[5; 256]),
+        ];
+        let mut seen = 0;
+        Ring::default().run(
+            &search,
+            &reference,
+            &reads,
+            config(),
+            |i, table, decision| {
+                seen += 1;
+                let query = &reads[i];
+                let mut scores = Vec::new();
+                for (start, window) in seq[..boundary].windows(100).enumerate() {
+                    let evidence = oracle(window, query.bases(), query.penalties(), conversion);
+                    let score = MODEL.perfect_score - evidence.cost as i32;
+                    scores.push(score);
+                    if !table.iter().any(|c| c.projected_start == start as i64) {
+                        assert!(
+                            i64::from(score) + i64::from(MODEL.max_mate_bonus)
+                                <= decision.certificate.ungapped
+                        );
+                    }
+                }
+                scores.sort_unstable_by(|a, b| b.cmp(a));
+                if decision.certificate.certified {
+                    assert!(
+                        scores[0] - scores[1] >= (MODEL.threshold + MODEL.max_mate_bonus) as i32
+                    );
+                }
+                assert_eq!(decision.certificate.certified, i == 0);
+            },
+        );
+        assert_eq!(seen, reads.len());
+    }
+}

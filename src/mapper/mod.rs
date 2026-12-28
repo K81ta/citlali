@@ -10,6 +10,7 @@ pub mod model;
 pub(crate) mod placement;
 pub mod policy;
 pub(crate) mod production;
+pub(crate) mod proto_meth;
 pub mod runtime;
 pub mod score;
 mod tier1;

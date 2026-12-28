@@ -10,6 +10,11 @@ use crate::mapper::discovery::{
 use crate::mapper::evidence::can_exceed_floor;
 use crate::mapper::finalizer::{finalize_fragment, FinalizerScratch};
 use crate::mapper::placement::{Mapper, MappingResult};
+use crate::mapper::proto_meth::{
+    pipeline::{Job, Pipeline},
+    ring::RING_SLOTS,
+    stats::{Counts, Events, Stats},
+};
 use crate::mapper::tier1;
 use crate::runtime::memory::MemoryCredit;
 
@@ -103,10 +108,101 @@ pub(super) struct MappingWorkers<'a> {
     pub(super) progress_reserve_bytes: usize,
     pub(super) memory: &'a MemoryBudget,
     pub(super) discovery_admission: DiscoveryAdmission,
+    pub(super) proto_stats: Option<Stats>,
     pub(super) cancelled: &'a AtomicBool,
 }
 
 impl MappingWorkers<'_> {
+    pub(super) fn map_meth_batch(
+        &self,
+        batch: &InputBatch,
+        scratch: &mut WorkerScratch,
+        mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // Bound the live set of profiles, posting overflow, SW buffers and
+        // fragment hypotheses independently of the FASTQ chunk size.
+        let mut account = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
+        let slots = batch.len().min(RING_SLOTS);
+        let bytes = 768 * 1024 + slots * 40 * 1024;
+        #[cfg(feature = "diagnostics")]
+        let override_search = crate::diagnostics::overrides_search();
+        #[cfg(not(feature = "diagnostics"))]
+        let override_search = false;
+        let mut pipeline = if override_search
+            || self.config.memory_budget_bytes < bytes + self.progress_reserve_bytes + 1024 * 1024
+        {
+            None
+        } else {
+            account.ensure(bytes)?;
+            Some(Box::<Pipeline>::default())
+        };
+        let mut counts = Counts::default();
+        for begin in (0..batch.len()).step_by(slots) {
+            let range = begin..batch.len().min(begin + slots);
+            crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
+            let mut jobs = Vec::with_capacity(range.len());
+            if let Some(mapper) = &mut pipeline {
+                for i in range.clone() {
+                    let raw = batch.fragment(i).unwrap();
+                    let mut workspace =
+                        MemoryAccount::new(self.memory, self.progress_reserve_bytes);
+                    workspace.ensure(FragmentInterpreter::workspace_bytes(raw))?;
+                    jobs.push(Job::new(raw, self.context.interpreter.interpret_meth(raw)));
+                }
+                mapper.search(&mut jobs, self.context);
+            }
+            let mut jobs = jobs.into_iter();
+            for i in range {
+                if self.cancelled.load(Ordering::Acquire) {
+                    return Err(RuntimeError::Cancelled);
+                }
+                let raw = batch.fragment(i).unwrap();
+                let mut flags = Events::default();
+                let proto = if let Some(mapper) = &mut pipeline {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::begin_mapping();
+                    mapper.finish(
+                        jobs.next().unwrap(),
+                        self.context,
+                        self.config.search_policy.max_mate_gap,
+                        &mut flags,
+                    )
+                } else {
+                    None
+                };
+                let mut mapped = if let Some(record) = proto {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::finish_mapping(raw.ordinal());
+                    MappedFragmentWork {
+                        record,
+                        record_memory: MemoryAccount::new(self.memory, self.progress_reserve_bytes),
+                    }
+                } else {
+                    // Unbounded reads, discontinuous trim masks, and no usable
+                    // seed or mate require the unrestricted fragment solver.
+                    flags.fallback = true;
+                    self.map_record(raw, scratch)?
+                        .ok_or(RuntimeError::Cancelled)?
+                };
+                if self.proto_stats.is_some() {
+                    flags.split = mapped.record.as_record().sources.len() > 1;
+                    counts.add(flags);
+                }
+                mapped
+                    .record_memory
+                    .ensure(mapped.record.as_record().owned_heap_bytes())?;
+                emit(mapped)?;
+            }
+        }
+        if let Some(stats) = &self.proto_stats {
+            stats.record(counts);
+        }
+        Ok(())
+    }
+
     /// Search one interpretation of the fragment ends. `None` if the run was
     /// cancelled while waiting for memory.
     fn discover(
@@ -640,6 +736,7 @@ mod tests {
                 config,
                 memory: &memory,
                 progress_reserve_bytes: 0,
+                proto_stats: None,
                 discovery_admission: DiscoveryAdmission::new(),
                 cancelled: &AtomicBool::new(false),
             };

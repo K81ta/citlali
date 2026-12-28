@@ -1,0 +1,234 @@
+use super::{Arm, GenomicOrientation, MethConversion, Penalties, MAX_BASES};
+use crate::reference::{base_code, occupied, packed_base_at, CanonicalReference};
+
+const WORDS: usize = MAX_BASES / 16 + 1;
+
+#[derive(Clone, Copy, Default)]
+struct Word {
+    accept: u64,
+    active: u64,
+    veto: u64,
+}
+
+/// Immutable read-side data, borrowed by a worker while an arm is in flight.
+/// Offsets in the result are in reference-facing order, including on reverse.
+pub(crate) struct Prepared {
+    pub(crate) arm: Arm,
+    len: usize,
+    bases: [u8; MAX_BASES],
+    quality: [u8; MAX_BASES],
+    penalties: [u8; MAX_BASES],
+    min_penalty: u8,
+    phases: [[Word; WORDS]; 2],
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Evidence {
+    pub(crate) cost: u32,
+    pub(crate) mismatches: [u64; 4],
+    pub(crate) veto: [u64; 4],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Complete(Evidence),
+    OverLimit,
+    OutsideContig,
+}
+
+fn masks(base: u8, conversion: MethConversion) -> (u8, u8) {
+    match (conversion, base) {
+        (MethConversion::C2T, b'C') => (10, 8),
+        (MethConversion::C2T, b'T') => (10, 0),
+        (MethConversion::G2A, b'G') => (5, 1),
+        (MethConversion::G2A, b'A') => (5, 0),
+        _ => (
+            base_code(base).filter(|b| b.is_power_of_two()).unwrap_or(0),
+            0,
+        ),
+    }
+}
+
+// bases.bin puts the earlier base in the HIGH nibble of each byte.
+// This permutation is its own inverse on either native byte order.
+#[inline]
+fn lane(i: usize) -> usize {
+    if cfg!(target_endian = "little") {
+        i ^ 1
+    } else {
+        15 - i
+    }
+}
+
+fn mark(bits: &mut [u64; 4], i: usize) {
+    bits[i / 64] |= 1 << (i % 64);
+}
+
+impl Prepared {
+    pub(crate) fn new(arm: Arm, raw: &[u8], phred: &[u8], costs: &Penalties) -> Self {
+        let len = raw.len();
+        assert!((1..=MAX_BASES).contains(&len) && len == phred.len());
+        let mut prepared = Self {
+            arm,
+            len,
+            bases: [0; MAX_BASES],
+            quality: [0; MAX_BASES],
+            penalties: [0; MAX_BASES],
+            min_penalty: u8::MAX,
+            phases: [[Word::default(); WORDS]; 2],
+        };
+        for i in 0..len {
+            let (base, q) = match arm.orientation {
+                GenomicOrientation::Forward => (raw[i], phred[i]),
+                GenomicOrientation::Reverse => {
+                    let j = len - 1 - i;
+                    (crate::output::complement_base(raw[j]), phred[j])
+                }
+            };
+            let base = base.to_ascii_uppercase();
+            prepared.bases[i] = base;
+            prepared.quality[i] = q;
+            let penalty = costs[usize::from(q)];
+            prepared.penalties[i] = penalty;
+            prepared.min_penalty = prepared.min_penalty.min(penalty);
+            let (accept, veto) = masks(base, arm.conversion);
+            for (phase, words) in prepared.phases.iter_mut().enumerate() {
+                let pos = i + phase;
+                let shift = 4 * lane(pos % 16);
+                let word = &mut words[pos / 16];
+                word.active |= 1 << shift;
+                word.accept |= u64::from(accept) << shift;
+                word.veto |= u64::from(veto) << shift;
+            }
+        }
+        prepared
+    }
+
+    pub(crate) fn bases(&self) -> &[u8] {
+        &self.bases[..self.len]
+    }
+    pub(crate) fn quality(&self) -> &[u8] {
+        &self.quality[..self.len]
+    }
+    pub(crate) fn penalties(&self) -> &[u8] {
+        &self.penalties[..self.len]
+    }
+
+    /// Limit is an inclusive penalty ceiling. A pruned arm has no exact score.
+    pub(crate) fn verify(
+        &self,
+        reference: &CanonicalReference,
+        projected: i64,
+        score_limit: u32,
+        with_veto: bool,
+    ) -> Outcome {
+        let Ok(start) = u64::try_from(projected) else {
+            return Outcome::OutsideContig;
+        };
+        let end = start + self.len as u64;
+        if end > reference.base_count() {
+            return Outcome::OutsideContig;
+        }
+        if reference.may_be_irregular(start..end) {
+            return self.scalar(reference, start, score_limit, with_veto);
+        }
+        let phase = (start & 1) as usize;
+        let bytes = &reference.packed_bases()[(start / 2) as usize..];
+        let mut result = Evidence::default();
+        for (w, word) in self.phases[phase][..(phase + self.len).div_ceil(16)]
+            .iter()
+            .enumerate()
+        {
+            // A regular block contains complete words, including the last one.
+            let at = w * 8;
+            let packed = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+            let mut bad = word.active & !occupied(packed & word.accept);
+            if bad != 0 {
+                if result.cost + bad.count_ones() * u32::from(self.min_penalty) > score_limit {
+                    return Outcome::OverLimit;
+                }
+                while bad != 0 {
+                    let i = w * 16 + lane(bad.trailing_zeros() as usize / 4) - phase;
+                    result.cost += u32::from(self.penalties[i]);
+                    mark(&mut result.mismatches, i);
+                    bad &= bad - 1;
+                }
+                if result.cost > score_limit {
+                    return Outcome::OverLimit;
+                }
+            }
+            if with_veto {
+                let mut veto = occupied(packed & word.veto);
+                while veto != 0 {
+                    let i = w * 16 + lane(veto.trailing_zeros() as usize / 4) - phase;
+                    mark(&mut result.veto, i);
+                    veto &= veto - 1;
+                }
+            }
+        }
+        Outcome::Complete(result)
+    }
+
+    fn scalar(
+        &self,
+        reference: &CanonicalReference,
+        start: u64,
+        limit: u32,
+        with_veto: bool,
+    ) -> Outcome {
+        let contigs = reference.contigs();
+        let idx = contigs.partition_point(|c| c.base_offset <= start);
+        let contig = &contigs[idx - 1];
+        if start + self.len as u64 > contig.base_offset + contig.base_length {
+            return Outcome::OutsideContig;
+        }
+        let mut result = Evidence::default();
+        for i in 0..self.len {
+            let code = packed_base_at(reference.packed_bases(), start + i as u64);
+            let (accept, veto) = masks(self.bases[i], self.arm.conversion);
+            // Ambiguity breaks index keys, so it must incur the same edit
+            // penalty here even if its IUPAC set contains a compatible base.
+            if !code.is_power_of_two() || code & accept == 0 {
+                result.cost += u32::from(self.penalties[i]);
+                if result.cost > limit {
+                    return Outcome::OverLimit;
+                }
+                mark(&mut result.mismatches, i);
+            } else if with_veto && code == veto {
+                mark(&mut result.veto, i);
+            }
+        }
+        Outcome::Complete(result)
+    }
+}
+
+impl Prepared {
+    /// Retain an overhanging seed as a potential arm. Outside this contig
+    /// all columns are forbidden, even where packed neighbours would match.
+    pub(super) fn partial(
+        &self,
+        reference: &CanonicalReference,
+        start: i64,
+        span: std::ops::Range<u64>,
+    ) -> Evidence {
+        let mut result = Evidence::default();
+        for i in 0..self.len {
+            let x = (start + i as i64) as u64;
+            if !span.contains(&x) {
+                mark(&mut result.veto, i);
+                mark(&mut result.mismatches, i);
+                result.cost += u32::from(self.penalties[i]);
+                continue;
+            }
+            let code = packed_base_at(reference.packed_bases(), x);
+            let (accept, veto) = masks(self.bases[i], self.arm.conversion);
+            if !code.is_power_of_two() || code & accept == 0 {
+                result.cost += u32::from(self.penalties[i]);
+                mark(&mut result.mismatches, i);
+            } else if code == veto {
+                mark(&mut result.veto, i);
+            }
+        }
+        result
+    }
+}

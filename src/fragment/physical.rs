@@ -58,7 +58,11 @@ struct OverlapComparison {
     score: i64,
 }
 
-fn compare(reads: [&[OverlapBase]; 2], length: usize, competitive_floor: i64) -> OverlapComparison {
+fn compare<const METH: bool>(
+    reads: [&[OverlapBase]; 2],
+    length: usize,
+    competitive_floor: i64,
+) -> OverlapComparison {
     let start = length.saturating_sub(reads[1].len());
     let end = length.min(reads[0].len());
     let mut result = OverlapComparison::default();
@@ -73,6 +77,13 @@ fn compare(reads: [&[OverlapBase]; 2], length: usize, competitive_floor: i64) ->
             result.informative += 1;
             if left.base == right.base {
                 result.score += MATCH_SCORE;
+            } else if METH
+                && matches!(
+                    (left.base, right.base),
+                    (b'C', b'T') | (b'T', b'C') | (b'G', b'A') | (b'A', b'G')
+                )
+            {
+                result.score += MATCH_SCORE / 2;
             } else {
                 // Integer approximation to the paired-error evidence
                 // ratio: low-Q disagreement costs less than high-Q.
@@ -99,6 +110,20 @@ const fn complement(base: u8) -> u8 {
 }
 
 pub(super) fn infer(fragment: FragmentView<'_>, adapters: [MateAdapter<'_>; 2]) -> FragmentExtent {
+    infer_for::<false>(fragment, adapters)
+}
+
+pub(super) fn infer_meth(
+    fragment: FragmentView<'_>,
+    adapters: [MateAdapter<'_>; 2],
+) -> FragmentExtent {
+    infer_for::<true>(fragment, adapters)
+}
+
+fn infer_for<const METH: bool>(
+    fragment: FragmentView<'_>,
+    adapters: [MateAdapter<'_>; 2],
+) -> FragmentExtent {
     let r1 = MateEvidence::new(fragment.r1(), ReadRole::R1);
     let Some(read) = fragment.read(ReadRole::R2) else {
         return adapters[0]
@@ -119,7 +144,7 @@ pub(super) fn infer(fragment: FragmentView<'_>, adapters: [MateAdapter<'_>; 2]) 
             best.score.max(MIN_OVERLAP_SCORE)
         });
         let threshold = winning_floor - MIN_OVERLAP_MARGIN + 1;
-        let comparison = compare(reads, length, threshold);
+        let comparison = compare::<METH>(reads, length, threshold);
         if comparison.informative < MIN_OVERLAP_BASES || comparison.score < threshold {
             continue;
         }
@@ -163,7 +188,7 @@ pub(super) fn infer(fragment: FragmentView<'_>, adapters: [MateAdapter<'_>; 2]) 
         [None, Some(0)] => return FragmentExtent::AdapterOnly(ReadRole::R2),
         [Some(length), _] | [None, Some(length)] => length,
     };
-    if compare(reads, length, i64::MIN).score < 0 {
+    if compare::<METH>(reads, length, i64::MIN).score < 0 {
         return FragmentExtent::Open;
     }
     FragmentExtent::Adapter(length)

@@ -10,6 +10,7 @@ use crate::runtime::prefetch::prefetch;
 use memmap2::{Mmap, MmapOptions};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 
 pub(crate) const HEADER_BYTES: usize = 32;
@@ -241,10 +242,18 @@ pub(crate) struct SyncmerKey {
     pub(crate) start: usize,
     pub(crate) permuted: u64,
     pub(crate) matched_bp: u8,
+    pub(crate) split_terminal: bool,
+}
+
+impl SyncmerKey {
+    /// Includes the partially encoded last symbol, unlike the matched span.
+    pub(crate) fn dependency_end(self) -> usize {
+        self.start + usize::from(self.matched_bp) + usize::from(self.split_terminal)
+    }
 }
 
 #[inline]
-fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8)> {
+fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8, bool)> {
     let mut acc = 0u64;
     let mut nbits = 0u32;
     let mut consumed = 0usize;
@@ -288,7 +297,7 @@ fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8)> {
         return None;
     }
     let key34 = (acc >> (nbits - 34)) & KEY34_MASK;
-    Some((permute34(key34), matched_bp))
+    Some((permute34(key34), matched_bp, nbits > 34))
 }
 
 /// Shared anchor selection and 34-bit Huffman key extraction used identically
@@ -338,11 +347,14 @@ pub(crate) fn for_each_syncmer_key(
             && hashes[(base + 5) % SYNCMER_M] >= center
             && hashes[(base + 6) % SYNCMER_M] >= center
         {
-            if let Some((permuted, matched_bp)) = extract_huffman_key(&symbols[start..]) {
+            if let Some((permuted, matched_bp, split_terminal)) =
+                extract_huffman_key(&symbols[start..])
+            {
                 visit(SyncmerKey {
                     start,
                     permuted,
                     matched_bp,
+                    split_terminal,
                 });
             }
         }
@@ -700,40 +712,65 @@ fn insertion_sort<T: Copy, K: Ord>(slice: &mut [T], key: impl Fn(&T) -> K) {
     }
 }
 
-pub(super) struct MethIndex {
+#[inline]
+fn prefetch_ends(bytes: &[u8], first: usize, last: usize) {
+    let base = bytes.as_ptr() as usize;
+    prefetch(bytes, first);
+    if (base + first) >> 6 != (base + last) >> 6 {
+        prefetch(bytes, last);
+    }
+}
+
+/// The first element is known to be below target. Find the lower bound
+/// without inspecting the intervening long prefix of a repetitive run.
+fn gallop(
+    range: &Range<usize>,
+    target: i64,
+    mut probe: impl FnMut(usize) -> Option<i64>,
+) -> Option<usize> {
+    let mut lo = range.start + 1;
+    let mut hi = range.end;
+    let mut step = 1;
+    while step < range.len() {
+        let i = range.start + step;
+        if probe(i)? >= target {
+            hi = i;
+            break;
+        }
+        lo = i + 1;
+        step *= 2;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if probe(mid)? < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+pub(crate) struct MethIndex {
     mapped: Mmap,
     space: SearchSpace,
     geometry: MethGeometry,
     posting_count: u64,
 }
 
-#[derive(Clone, Copy)]
-struct QueryKey {
-    start: usize,
-    bucket: usize,
-    tag: u32,
-    matched_bp: u8,
-}
-
-#[derive(Clone, Copy)]
-struct BucketRange {
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone, Copy)]
-struct MatchRange {
-    lo: usize,
-    hi: usize,
+#[derive(Clone, Debug)]
+pub(crate) struct TagRun {
+    pub(crate) range: Range<usize>,
+    pub(crate) read_offset: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct MethScratch {
     covered: Vec<bool>,
     symbols: Vec<u8>,
-    keys: Vec<QueryKey>,
-    buckets: Vec<BucketRange>,
-    matches: Vec<MatchRange>,
+    keys: Vec<SyncmerKey>,
+    buckets: Vec<Range<usize>>,
+    matches: Vec<Range<usize>>,
     globals: Vec<u64>,
 }
 
@@ -816,6 +853,16 @@ impl MethIndex {
     }
 
     #[cfg(test)]
+    pub(super) fn copy_to_memory(&mut self) {
+        let mut bytes = MmapOptions::new()
+            .len(self.mapped.len())
+            .map_anon()
+            .unwrap();
+        bytes.copy_from_slice(&self.mapped);
+        self.mapped = bytes.make_read_only().unwrap();
+    }
+
+    #[cfg(test)]
     pub(super) fn geometry(&self) -> MethGeometry {
         self.geometry
     }
@@ -836,107 +883,179 @@ impl MethIndex {
     }
 
     #[inline]
-    fn prefetch_dir(&self, bucket: usize) {
-        let dir = self.directory();
-        prefetch(dir, bucket * usize::from(self.geometry.offset_width));
+    pub(crate) fn prefetch_dir(&self, permuted: u64) {
+        let (bucket, _) = self.geometry.split_key(permuted);
+        let width = usize::from(self.geometry.offset_width);
+        let first = bucket * width;
+        prefetch_ends(self.directory(), first, first + 2 * width - 1);
     }
 
     #[inline]
-    fn bucket_range(&self, bucket: usize) -> BucketRange {
+    pub(crate) fn bucket_range(&self, permuted: u64) -> Range<usize> {
+        let (bucket, _) = self.geometry.split_key(permuted);
         let dir = self.directory();
-        let ow = usize::from(self.geometry.offset_width);
-        let (start, end) = if ow == 4 {
+        if self.geometry.offset_width == 4 {
+            // An unaligned LE load of two consecutive offsets, including the sentinel.
             let pair = number(&dir[bucket * 4..], 8);
-            (pair as u32 as usize, (pair >> 32) as usize)
+            pair as u32 as usize..(pair >> 32) as usize
         } else {
-            (
-                self.geometry.offset(dir, bucket),
-                self.geometry.offset(dir, bucket + 1),
-            )
-        };
-        BucketRange { start, end }
+            self.geometry.offset(dir, bucket)..self.geometry.offset(dir, bucket + 1)
+        }
     }
 
     #[inline]
-    fn prefetch_bucket(&self, range: BucketRange) {
-        let len = range.end - range.start;
-        if len == 0 {
+    pub(crate) fn prefetch_bucket(&self, range: &Range<usize>) {
+        if range.is_empty() {
             return;
         }
-        let pw = self.geometry.posting_width();
+        let width = self.geometry.posting_width();
         let postings = self.postings();
-        let base = range.start * pw;
-        if len <= LINEAR_BUCKET_LIMIT {
-            prefetch(postings, base);
-            if len * pw > 64 {
-                prefetch(postings, base + 64);
+        let first = range.start * width;
+        let last = range.end * width - 1;
+        prefetch_ends(postings, first, last);
+        if range.len() > LINEAR_BUCKET_LIMIT {
+            for fraction in [2, 1, 3] {
+                prefetch(postings, first + (range.len() * fraction / 4) * width);
             }
         } else {
-            for probe in [1, 2, 3, 4, 5, 6, 7] {
-                prefetch(postings, base + (len * probe / 8) * pw);
+            // Also cover interior lines of a short linear scan.
+            let base = postings.as_ptr() as usize;
+            for line in ((base + first) / 64 + 1)..((base + last) / 64) {
+                prefetch(postings, line * 64 - base);
             }
         }
+    }
+
+    #[inline]
+    fn compact(&self) -> bool {
+        matches!(
+            self.geometry,
+            MethGeometry {
+                dir_bits: 26,
+                tag_width: 1,
+                offset_width: 4,
+                coord_width: 4,
+                ..
+            }
+        )
     }
 
     #[inline]
     fn tag_at(&self, index: usize) -> u32 {
-        let pw = self.geometry.posting_width();
-        let tw = usize::from(self.geometry.tag_width);
-        let base = index * pw;
-        read_tag(&self.postings()[base..base + tw], tw)
+        let bytes = self.postings();
+        if self.compact() {
+            return u32::from(bytes[index * 5]);
+        }
+        read_tag(
+            &bytes[index * self.geometry.posting_width()..],
+            usize::from(self.geometry.tag_width),
+        )
     }
 
     #[inline]
-    fn coord_at(&self, index: usize) -> u64 {
-        let pw = self.geometry.posting_width();
-        let tw = usize::from(self.geometry.tag_width);
-        let cw = usize::from(self.geometry.coord_width);
-        let base = index * pw;
-        read_coord(&self.postings()[base..base + pw], tw, cw)
+    pub(crate) fn coord_at(&self, index: usize) -> u64 {
+        let bytes = self.postings();
+        if self.compact() {
+            return number(&bytes[index * 5 + 1..], 4);
+        }
+        read_coord(
+            &bytes[index * self.geometry.posting_width()..],
+            usize::from(self.geometry.tag_width),
+            usize::from(self.geometry.coord_width),
+        )
     }
 
-    fn isolate(&self, key: QueryKey, range: BucketRange) -> MatchRange {
-        let len = range.end - range.start;
-        if len == 0 {
-            return MatchRange { lo: 0, hi: 0 };
+    pub(crate) fn iter_coords(&self, range: Range<usize>) -> impl Iterator<Item = u64> + '_ {
+        range.map(|i| self.coord_at(i))
+    }
+
+    pub(crate) fn tag(&self, permuted: u64) -> u32 {
+        self.geometry.split_key(permuted).1
+    }
+
+    /// Only the exact range length counts copies. An empty run means a
+    /// missing/broken key and must never win a rare-key ranking.
+    pub(crate) fn isolate_tag_range(&self, range: Range<usize>, tag: u32) -> Range<usize> {
+        let mut lo = range.start;
+        if range.len() <= LINEAR_BUCKET_LIMIT {
+            while lo < range.end && self.tag_at(lo) < tag {
+                lo += 1;
+            }
+            let mut hi = lo;
+            while hi < range.end && self.tag_at(hi) == tag {
+                hi += 1;
+            }
+            return lo..hi;
         }
-        if len <= LINEAR_BUCKET_LIMIT {
-            let mut matches = MatchRange { lo: 0, hi: 0 };
-            for idx in range.start..range.end {
-                let tag = self.tag_at(idx);
-                if tag > key.tag {
-                    break;
-                }
-                if tag == key.tag {
-                    if matches.hi == 0 {
-                        matches.lo = idx;
-                    }
-                    matches.hi = idx + 1;
+        let partition = |mut left: usize, upper: bool| {
+            let mut right = range.end;
+            while left < right {
+                let mid = left + (right - left) / 2;
+                let value = self.tag_at(mid);
+                if value < tag || (upper && value == tag) {
+                    left = mid + 1;
+                } else {
+                    right = mid;
                 }
             }
-            matches
-        } else {
-            // Binary search directly on the sorted tag column in the bucket.
-            let lower_bound = |lo: usize, hi: usize, target: u32| -> usize {
-                let (mut a, mut b) = (lo, hi);
-                while a < b {
-                    let mid = a + (b - a) / 2;
-                    if self.tag_at(mid) < target {
-                        a = mid + 1;
-                    } else {
-                        b = mid;
-                    }
-                }
-                a
+            left
+        };
+        lo = partition(lo, false);
+        lo..partition(lo, true)
+    }
+
+    /// Emit distinct projected starts. Every coordinate load (including
+    /// gallop and refinement probes) is charged. True means incomplete.
+    pub(crate) fn intersect_tag_runs(
+        &self,
+        mut a: TagRun,
+        mut b: TagRun,
+        mut probe_budget: usize,
+        candidate_cap: usize,
+        mut emit: impl FnMut(i64),
+    ) -> (usize, bool) {
+        if a.range.len() > b.range.len() {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let skewed = b.range.len() / 8 >= a.range.len();
+        let mut probe = |i: usize, offset: usize| {
+            probe_budget = probe_budget.checked_sub(1)?;
+            i64::try_from(self.coord_at(i))
+                .ok()?
+                .checked_sub(i64::try_from(offset).ok()?)
+        };
+        let mut written = 0;
+        let mut previous = None;
+        while !a.range.is_empty() && !b.range.is_empty() {
+            if written == candidate_cap {
+                return (written, true);
+            }
+            let Some(x) = probe(a.range.start, a.read_offset) else {
+                return (written, true);
             };
-            let lo = lower_bound(range.start, range.end, key.tag);
-            let hi = lower_bound(lo, range.end, key.tag + 1);
-            if lo < hi {
-                MatchRange { lo, hi }
+            let Some(y) = probe(b.range.start, b.read_offset) else {
+                return (written, true);
+            };
+            if x == y {
+                if previous != Some(x) {
+                    emit(x);
+                    written += 1;
+                    previous = Some(x);
+                }
+                a.range.start += 1;
+                b.range.start += 1;
+            } else if x < y {
+                a.range.start += 1;
+            } else if skewed {
+                let Some(next) = gallop(&b.range, x, |i| probe(i, b.read_offset)) else {
+                    return (written, true);
+                };
+                b.range.start = next;
             } else {
-                MatchRange { lo: 0, hi: 0 }
+                b.range.start += 1;
             }
         }
+        (written, false)
     }
 
     /// Look up all centered Open Syncmer 34-bit Huffman keys in `query`.
@@ -954,16 +1073,8 @@ impl MethIndex {
             .symbols
             .extend(query.iter().map(|&b| huff_sym_from_ascii(self.space, b)));
         scratch.keys.clear();
-        let geometry = self.geometry;
-        let keys = &mut scratch.keys;
         for_each_syncmer_key(&scratch.symbols, scratch.symbols.len(), |k| {
-            let (bucket, tag) = geometry.split_key(k.permuted);
-            keys.push(QueryKey {
-                start: k.start,
-                bucket,
-                tag,
-                matched_bp: k.matched_bp,
-            });
+            scratch.keys.push(k)
         });
         if scratch.keys.is_empty() {
             return Ok(());
@@ -973,37 +1084,39 @@ impl MethIndex {
         scratch.buckets.clear();
         scratch.buckets.reserve(scratch.keys.len());
         for key in scratch.keys.iter().take(DIRECTORY_LEAD) {
-            self.prefetch_dir(key.bucket);
+            self.prefetch_dir(key.permuted);
         }
         for (i, key) in scratch.keys.iter().enumerate() {
             if let Some(later) = scratch.keys.get(i + DIRECTORY_LEAD) {
-                self.prefetch_dir(later.bucket);
+                self.prefetch_dir(later.permuted);
             }
-            scratch.buckets.push(self.bucket_range(key.bucket));
+            scratch.buckets.push(self.bucket_range(key.permuted));
         }
 
         // Stage 2: prefetch postings and isolate exact 34-bit tag ranges.
         scratch.matches.clear();
         scratch.matches.reserve(scratch.keys.len());
-        for &bucket in scratch.buckets.iter().take(POSTINGS_LEAD) {
+        for bucket in scratch.buckets.iter().take(POSTINGS_LEAD) {
             self.prefetch_bucket(bucket);
         }
-        for (i, (&key, &bucket)) in scratch.keys.iter().zip(&scratch.buckets).enumerate() {
-            if let Some(&later) = scratch.buckets.get(i + POSTINGS_LEAD) {
+        for (i, (&key, bucket)) in scratch.keys.iter().zip(&scratch.buckets).enumerate() {
+            if let Some(later) = scratch.buckets.get(i + POSTINGS_LEAD) {
                 self.prefetch_bucket(later);
             }
-            scratch.matches.push(self.isolate(key, bucket));
+            scratch
+                .matches
+                .push(self.isolate_tag_range(bucket.clone(), self.tag(key.permuted)));
         }
 
-        let has_over_cap = scratch.matches.iter().any(|m| m.hi - m.lo > limit);
+        let has_over_cap = scratch.matches.iter().any(|m| m.len() > limit);
         let skip_common = if has_over_cap {
             scratch.covered.clear();
             scratch.covered.resize(query.len(), false);
             // Mark every fully examined span, even after finding enough anchors.
             let mut disjoint_under_cap = 0usize;
             let mut next_free = 0usize;
-            for (&key, &m) in scratch.keys.iter().zip(&scratch.matches) {
-                let available = m.hi - m.lo;
+            for (&key, m) in scratch.keys.iter().zip(&scratch.matches) {
+                let available = m.len();
                 if available > 0 && available <= limit {
                     let end = (key.start + usize::from(key.matched_bp)).min(query.len());
                     scratch.covered[key.start..end].fill(true);
@@ -1026,8 +1139,8 @@ impl MethIndex {
         if globals.capacity() < max_buf {
             globals.reserve(max_buf);
         }
-        for (&key, &m) in scratch.keys.iter().zip(&scratch.matches) {
-            let available = m.hi - m.lo;
+        for (&key, m) in scratch.keys.iter().zip(&scratch.matches) {
+            let available = m.len();
             if available == 0 {
                 continue;
             }
@@ -1059,7 +1172,7 @@ impl MethIndex {
                     } else {
                         0
                     };
-                    globals.push(self.coord_at(m.lo + offset));
+                    globals.push(self.coord_at(m.start + offset));
                 }
                 consume(MethWordMatches {
                     start: key.start,
@@ -1072,9 +1185,7 @@ impl MethIndex {
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::WordTally::default().finish(available, available, available);
                 globals.clear();
-                for idx in m.lo..m.hi {
-                    globals.push(self.coord_at(idx));
-                }
+                globals.extend(self.iter_coords(m.clone()));
                 consume(MethWordMatches {
                     start: key.start,
                     matched_bp: key.matched_bp,
@@ -1130,7 +1241,7 @@ mod tests {
         let index = c2t_index(&format!("{repeats}{unique}"));
         assert_eq!(index.geometry().dir_bits, 8);
         assert_eq!(index.posting_count(), 41);
-        let range = index.bucket_range(64);
+        let range = index.bucket_range(64 << 26);
         assert_eq!(range.end - range.start, 41);
         let mut hits = Vec::new();
         index
@@ -1313,11 +1424,157 @@ mod tests {
     fn split_terminal_huffman_symbol_is_excluded_from_matched_bp() {
         let mut seq = vec![0u8; 31];
         seq.extend([1, 0]); // 31 Y followed by A (10) and Y (0).
-        assert_eq!(extract_huffman_key(&seq), Some((permute34(0b100), 33)));
+        assert_eq!(
+            extract_huffman_key(&seq),
+            Some((permute34(0b100), 33, false))
+        );
         assert_eq!(extract_huffman_key(&seq[..32]), None);
 
         let mut split = vec![0u8; 33];
         split.push(1); // Only the leading bit of A fits.
-        assert_eq!(extract_huffman_key(&split), Some((permute34(1), 33)));
+        assert_eq!(extract_huffman_key(&split), Some((permute34(1), 33, true)));
+    }
+    #[test]
+    fn split_terminal_dependency_changes_lookup_beyond_the_matched_span() {
+        let first = |raw: &[u8]| {
+            let symbols: Vec<_> = raw
+                .iter()
+                .map(|&b| huff_sym_from_ascii(SearchSpace::C2t, b))
+                .collect();
+            let mut keys = Vec::new();
+            for_each_syncmer_key(&symbols, symbols.len(), |k| keys.push(k));
+            keys[0]
+        };
+        // Sixteen A/G symbols, then T: 33 bits. Only the first bit of A fits.
+        let mut raw = *b"GGAAAGAGGAGAAGGATA";
+        let key = first(&raw);
+        assert_eq!(
+            (key.start, key.matched_bp, key.dependency_end()),
+            (0, 17, 18)
+        );
+        raw[key.start + usize::from(key.matched_bp)] = b'T';
+        let changed = first(&raw);
+        assert_ne!(key.permuted, changed.permuted);
+        assert_eq!((changed.matched_bp, changed.dependency_end()), (18, 18));
+    }
+
+    // Only the pages for the tested directory pair and postings are touched.
+    fn synthetic(g: MethGeometry, rows: &[(u32, u64)]) -> MethIndex {
+        let mut bytes = MmapOptions::new()
+            .len(g.payload_size(rows.len() as u64).unwrap())
+            .map_anon()
+            .unwrap();
+        let ow = usize::from(g.offset_width);
+        let tw = usize::from(g.tag_width);
+        let cw = usize::from(g.coord_width);
+        // Bucket 1 starts at an unaligned directory pair for 32-bit offsets.
+        put(&mut bytes[HEADER_BYTES + 2 * ow..], ow, rows.len() as u64);
+        let postings = &mut bytes[HEADER_BYTES + g.directory_bytes()..];
+        for (&(tag, coord), record) in rows.iter().zip(postings.chunks_exact_mut(tw + cw)) {
+            write_uint(record, tw, tag.into());
+            write_uint(&mut record[tw..], cw, coord);
+        }
+        MethIndex {
+            mapped: bytes.make_read_only().unwrap(),
+            space: SearchSpace::C2t,
+            geometry: g,
+            posting_count: rows.len() as u64,
+        }
+    }
+
+    #[test]
+    fn compact_and_generic_tag_runs_equal_a_brute_force_scan() {
+        for size in [0, 1, 2, 12, 32, 33, 257] {
+            let rows: Vec<_> = (0..size)
+                .map(|i| {
+                    let tag = if i == size - 1 {
+                        255
+                    } else if i == 0 {
+                        1
+                    } else {
+                        73
+                    };
+                    (tag, 0x8123_0000 + i as u64)
+                })
+                .collect();
+            for bases in [10_000, 10_000_000, 3_100_000_000, 20_000_000_000] {
+                let g = MethGeometry::new(bases);
+                let index = synthetic(g, &rows);
+                let key = 1 << (34 - g.dir_bits);
+                index.prefetch_dir(key);
+                let bucket = index.bucket_range(key);
+                assert_eq!(bucket, 0..rows.len());
+                index.prefetch_bucket(&bucket);
+                for tag in 0..=255 {
+                    let expected: Vec<_> =
+                        rows.iter().filter(|r| r.0 == tag).map(|r| r.1).collect();
+                    let exact = index.isolate_tag_range(bucket.clone(), tag);
+                    assert_eq!(exact.len(), expected.len());
+                    assert_eq!(index.iter_coords(exact).collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+        let wide = synthetic(MethGeometry::new(20_000_000_000), &[(42, 1 << 33)]);
+        assert_eq!(wide.coord_at(0), 1 << 33);
+    }
+
+    #[test]
+    fn bounded_intersections_match_cartesian_pairs_and_signal_truncation() {
+        let cases = [
+            (vec![1, 1, 3, 8, 12, 40], vec![0, 0, 2, 4, 7, 11, 39]),
+            (vec![5, 111, 300, 4001, 6000], (0..5000).collect()),
+            ((0..5000).collect(), vec![0, 220, 4998]),
+            (vec![3, 5, 7], vec![1, 3, 5]),
+            (vec![], vec![3]),
+        ];
+        for (a, b) in cases {
+            let rows: Vec<_> = a
+                .iter()
+                .map(|&x| (1, x))
+                .chain(b.iter().map(|&x| (2, x)))
+                .collect();
+            let index = synthetic(MethGeometry::new(100_000), &rows);
+            let left = TagRun {
+                range: 0..a.len(),
+                read_offset: 8,
+            };
+            let right = TagRun {
+                range: a.len()..rows.len(),
+                read_offset: 7,
+            };
+            let mut oracle = Vec::new();
+            for &x in &a {
+                for &y in &b {
+                    if x as i64 - 8 == y as i64 - 7 {
+                        oracle.push(x as i64 - 8);
+                    }
+                }
+            }
+            oracle.dedup();
+            let run = |budget, cap| {
+                let mut hits = vec![];
+                let (n, exhausted) =
+                    index.intersect_tag_runs(left.clone(), right.clone(), budget, cap, |x| {
+                        hits.push(x)
+                    });
+                assert_eq!(n, hits.len());
+                assert!(oracle.starts_with(&hits));
+                if !exhausted {
+                    assert_eq!(hits, oracle);
+                }
+                exhausted
+            };
+            assert!(!run(256, usize::MAX)); // A linear scan cannot reach the late skewed hits.
+            if !a.is_empty() && !b.is_empty() {
+                assert!(run(1, usize::MAX));
+                assert!(run(256, 0));
+            }
+            if oracle.len() > 1 {
+                assert!(run(256, 1));
+            }
+            for budget in 0..80 {
+                run(budget, 2);
+            }
+        }
     }
 }

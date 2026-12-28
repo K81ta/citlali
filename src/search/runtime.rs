@@ -73,6 +73,23 @@ impl SearchIndex {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn into_memory_meth(mut self) -> Self {
+        let IndexKind::Meth(index) = &mut self.inner else {
+            panic!("expected Format-5 index")
+        };
+        index.copy_to_memory();
+        self
+    }
+
+    /// Borrow the read-only Format-5 query interface, if present.
+    pub(crate) fn meth(&self) -> Option<&MethIndex> {
+        match &self.inner {
+            IndexKind::Meth(index) => Some(index),
+            IndexKind::Dna(_) => None,
+        }
+    }
+
     pub(crate) fn matching_meth_seeds(
         &self,
         query: &[u8],

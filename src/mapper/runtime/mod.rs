@@ -169,6 +169,9 @@ fn run_with_window<P: ChunkPreparation>(
         config,
         progress_reserve_bytes: progress,
         memory: &memory,
+        proto_stats: (context.mode != AnalysisMode::Dna)
+            .then(crate::mapper::proto_meth::stats::Stats::enabled)
+            .flatten(),
         discovery_admission: DiscoveryAdmission::new(),
         cancelled: &cancelled,
     };
@@ -206,6 +209,9 @@ fn run_with_window<P: ChunkPreparation>(
             preparation,
             &mut |chunk| sink.chunk(chunk).map_err(RuntimeError::Sink),
         )?;
+    }
+    if let Some(stats) = &workers.proto_stats {
+        stats.report();
     }
     let memory = memory.snapshot();
     debug_assert_eq!(memory.current_bytes, 0);
@@ -246,6 +252,9 @@ fn map_chunk(
     scratch: &mut WorkerScratch,
     mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
+    if workers.context.mode != AnalysisMode::Dna {
+        return workers.map_meth_batch(batch, scratch, emit);
+    }
     for fragment in batch.fragments() {
         if workers.cancelled.load(Ordering::Acquire) {
             return Err(RuntimeError::Cancelled);
@@ -1119,6 +1128,7 @@ mod tests {
             config: config(64 << 20),
             progress_reserve_bytes: 0,
             memory: &memory,
+            proto_stats: None,
             discovery_admission: super::DiscoveryAdmission::new(),
             cancelled: &stop,
         };
