@@ -1,7 +1,7 @@
 //! Reference-free physical geometry; coordinates precede provenance masking.
 
 use super::{definite_base, FragmentExtent, MateAdapter, ADAPTER_MIN_ALIGNED_BASES};
-use crate::input::{FragmentView, ReadRole, ReadView};
+use crate::input::{FragmentView, ReadRole};
 
 // Ungapped raw evidence requires informative pairs and a decisive competing-offset margin.
 pub(crate) const MIN_OVERLAP_BASES: usize = 12;
@@ -9,199 +9,224 @@ const MIN_OVERLAP_PHRED: u8 = 10;
 const MIN_OVERLAP_SCORE: i64 = 120;
 const MIN_OVERLAP_MARGIN: i64 = 60;
 const MATCH_SCORE: i64 = 12;
+const LANES: usize = 32;
+const PAD: usize = LANES - 1;
 
-struct MateEvidence<'a> {
-    read: ReadView<'a>,
-    length: usize,
-    role: ReadRole,
+/// Reused by one worker. A single allocation holds both oriented sequences,
+/// their Phreds (zero marks invalid columns), and one mismatch bit per lane.
+#[derive(Default)]
+pub struct OverlapScratch {
+    bytes: Vec<u8>,
 }
 
-impl<'a> MateEvidence<'a> {
-    fn new(read: ReadView<'a>, role: ReadRole) -> Self {
+impl OverlapScratch {
+    pub fn capacity_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    pub(super) fn required_bytes(a: usize, b: usize) -> usize {
+        a.saturating_add(b)
+            .saturating_add(2 * PAD)
+            .saturating_mul(2)
+            .saturating_add(a.min(b).div_ceil(LANES) * 4)
+    }
+
+    fn prepare(
+        &mut self,
+        sequences: [&[u8]; 2],
+        qualities: [&[u8]; 2],
+    ) -> ([Profile<'_>; 2], &mut [[u8; 4]]) {
+        let [a, b] = sequences.map(<[u8]>::len);
+        let needed = Self::required_bytes(a, b);
+        if needed > self.capacity_bytes() {
+            self.bytes.reserve_exact(needed - self.bytes.len());
+        }
+        if needed > self.bytes.len() {
+            self.bytes.resize(needed, 0);
+        }
+        let (left, rest) = self.bytes[..needed].split_at_mut(2 * (a + PAD));
+        let (right, masks) = rest.split_at_mut(2 * (b + PAD));
+        let reads = [
+            Profile::new::<false>(left, sequences[0], qualities[0]),
+            Profile::new::<true>(right, sequences[1], qualities[1]),
+        ];
+        (reads, masks.as_chunks_mut::<4>().0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Profile<'a> {
+    bases: &'a [u8],
+    phred: &'a [u8],
+    #[cfg(target_arch = "x86_64")]
+    high: bool,
+}
+
+impl<'a> Profile<'a> {
+    fn new<const REVERSE: bool>(bytes: &'a mut [u8], sequence: &[u8], quality: &[u8]) -> Self {
+        let n = sequence.len();
+        let (bases, phred) = bytes.split_at_mut(n + PAD);
+        debug_assert_eq!(n, quality.len());
+        for (i, (&raw, &q)) in sequence.iter().zip(quality).enumerate() {
+            let j = if REVERSE { n - 1 - i } else { i };
+            let base = definite_base(raw);
+            let q = q.saturating_sub(b'!');
+            phred[j] = if q >= MIN_OVERLAP_PHRED && base.is_some() {
+                q
+            } else {
+                0
+            };
+            bases[j] = if REVERSE { base.map(complement) } else { base }.unwrap_or(0);
+        }
         Self {
-            read,
-            length: read.sequence().len(),
-            role,
+            bases,
+            phred,
+            #[cfg(target_arch = "x86_64")]
+            high: phred[..n].iter().all(|&q| q >= 30),
         }
     }
 
-    fn overlap_bases(&self) -> Vec<OverlapBase> {
-        self.read
-            .sequence()
-            .iter()
-            .zip(self.read.quality())
-            .map(|(&base, &quality)| {
-                let phred = quality.saturating_sub(b'!');
-                if phred >= MIN_OVERLAP_PHRED {
-                    if let Some(base) = definite_base(base) {
-                        let base = match self.role {
-                            ReadRole::R1 => base,
-                            ReadRole::R2 => complement(base),
-                        };
-                        return OverlapBase { base, phred };
-                    }
-                }
-                OverlapBase { base: 0, phred: 0 }
-            })
-            .collect()
+    fn len(self) -> usize {
+        self.bases.len() - PAD
     }
 }
 
-pub(super) struct OverlapBase {
-    base: u8,
-    phred: u8,
-}
-
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct OverlapComparison {
     informative: usize,
     score: i64,
 }
 
-/// A DNA mismatch at Q25 or better loses at least 54 points against a
-/// perfect overlap. Count such differences in up to 64 aligned columns
-/// with three bit planes. Even awarding full credit to all other columns,
-/// including ambiguous and uninspected bases, no discarded length can win.
-/// If any winner is possible, run the ordinary comparison on *all* offsets
-/// so even a runner below the winning threshold can prevent a merge.
-fn dna_overlap_possible(reads: [&[OverlapBase]; 2]) -> bool {
-    const QUALITY: u8 = 25;
-    const LOSS: i64 = MATCH_SCORE + 2 * QUALITY as i64 - 8;
-    const WORDS: usize = 4;
-    let [left, right] = reads;
-    if left.len().min(right.len()) < MIN_OVERLAP_BASES {
-        return false;
-    }
-    if left.len().max(right.len()) > WORDS * 64 {
-        return true;
-    }
-    let mut packed = [[[0u64; 3]; WORDS + 1]; 2];
-    for (mate, bases) in reads.iter().enumerate() {
-        for (i, b) in bases.iter().enumerate() {
-            let pos = if mate == 0 { i } else { bases.len() - 1 - i };
-            let word = &mut packed[mate][pos / 64];
-            let shift = pos % 64;
-            // Bits one and two of canonical ASCII distinguish all four bases.
-            word[0] |= u64::from((b.base >> 1) & 1) << shift;
-            word[1] |= u64::from((b.base >> 2) & 1) << shift;
-            word[2] |= u64::from(b.phred >= QUALITY) << shift;
-        }
-    }
-    let last = left.len() + right.len() - MIN_OVERLAP_BASES;
-    for length in MIN_OVERLAP_BASES..=last {
-        let start = length.saturating_sub(right.len());
-        let overlap = length.min(left.len()) - start;
-        // One mate always begins at its first bit in this orientation.
-        let moving = usize::from(length < right.len());
-        let fixed = packed[1 - moving][0];
-        let offset = length.abs_diff(right.len());
-        let i = offset / 64;
-        let window = |p: usize| {
-            let a = packed[moving][i][p];
-            let b = packed[moving][i + 1][p];
-            ((u128::from(b) << 64 | u128::from(a)) >> (offset % 64)) as u64
-        };
-        let different = (fixed[0] ^ window(0)) | (fixed[1] ^ window(1));
-        let mask = u64::MAX >> 64usize.saturating_sub(overlap);
-        let errors = (mask & different & fixed[2] & window(2)).count_ones();
-        if overlap as i64 * MATCH_SCORE - i64::from(errors) * LOSS >= MIN_OVERLAP_SCORE {
-            return true;
-        }
-    }
-    false
+fn window([left, right]: [Profile<'_>; 2], length: usize) -> (usize, usize, usize) {
+    let i = length.saturating_sub(right.len());
+    let j = right.len().saturating_sub(length);
+    (i, j, length.min(left.len()).saturating_sub(i))
 }
 
-fn compare<const METH: bool>(
-    reads: [&[OverlapBase]; 2],
+fn scalar<const METH: bool>(
+    reads: [Profile<'_>; 2],
     length: usize,
     competitive_floor: i64,
 ) -> OverlapComparison {
-    let start = length.saturating_sub(reads[1].len());
-    let end = length.min(reads[0].len());
+    let (i, j, n) = window(reads, length);
+    let [left, right] = reads;
     let mut result = OverlapComparison::default();
-    if start >= end {
-        return result;
-    }
-    let opposed = reads[1][length - end..length - start].iter().rev();
-    let mut remaining = (end - start) as i64 * MATCH_SCORE;
-    for (left, right) in reads[0][start..end].iter().zip(opposed) {
-        let phred = left.phred.min(right.phred);
+    for k in 0..n {
+        let phred = left.phred[i + k].min(right.phred[j + k]);
         if phred != 0 {
             result.informative += 1;
-            if left.base == right.base {
+            let pair = (left.bases[i + k], right.bases[j + k]);
+            if pair.0 == pair.1 {
                 result.score += MATCH_SCORE;
             } else if METH
                 && matches!(
-                    (left.base, right.base),
+                    pair,
                     (b'C', b'T') | (b'T', b'C') | (b'G', b'A') | (b'A', b'G')
                 )
             {
                 result.score += MATCH_SCORE / 2;
             } else {
-                // Integer approximation to the paired-error evidence
-                // ratio: low-Q disagreement costs less than high-Q.
                 result.score -= i64::from(phred) * 2 - 8;
             }
         }
-        // Even an all-matching suffix cannot revive this offset.
-        remaining -= MATCH_SCORE;
-        if result.score + remaining < competitive_floor {
+        if result.score + ((n - k - 1) as i64) * MATCH_SCORE < competitive_floor {
             break;
         }
     }
     result
 }
 
-const fn complement(base: u8) -> u8 {
-    match base {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' => b'A',
-        _ => unreachable!(),
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn avx2<const METH: bool, const HIGH: bool>(
+    reads: [Profile<'_>; 2],
+    masks: &mut [[u8; 4]],
+    length: usize,
+    floor: i64,
+) -> OverlapComparison {
+    use std::arch::x86_64::*;
+    let (i, j, n) = window(reads, length);
+    let [left, right] = reads;
+    let mut informative = n;
+    let mut score = n as i64 * MATCH_SCORE;
+    let mut min_loss = 0;
+    let masks = &mut masks[..n.div_ceil(LANES)];
+    for (block, mask) in masks.iter_mut().enumerate() {
+        let k = block * LANES;
+        // Only the low n-k lanes contribute. Padding permits a full, checked
+        // load even at the last base and is never interpreted as evidence.
+        let active = u32::MAX >> LANES.saturating_sub(n - k);
+        let load = |bytes: &[u8], start: usize| {
+            let chunk = bytes[start..].first_chunk::<LANES>().unwrap();
+            // SAFETY: chunk is exactly 32 initialized bytes. No alignment required.
+            unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) }
+        };
+        let a = load(left.bases, i + k);
+        let b = load(right.bases, j + k);
+        let mut different = active & !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32);
+        let mut low = 0;
+        if !HIGH {
+            let q = _mm256_min_epu8(load(left.phred, i + k), load(right.phred, j + k));
+            let invalid =
+                active & _mm256_movemask_epi8(_mm256_cmpeq_epi8(q, _mm256_setzero_si256())) as u32;
+            let missing = invalid.count_ones();
+            informative -= missing as usize;
+            score -= MATCH_SCORE * i64::from(missing);
+            different &= !invalid;
+            low = _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_set1_epi8(30), q)) as u32;
+        }
+        if METH {
+            // On definite ASCII bases these two XORs uniquely identify the
+            // unordered conversion pairs, each worth half a match.
+            let delta = _mm256_xor_si256(a, b);
+            let transitions = _mm256_or_si256(
+                _mm256_cmpeq_epi8(delta, _mm256_set1_epi8((b'C' ^ b'T') as i8)),
+                _mm256_cmpeq_epi8(delta, _mm256_set1_epi8((b'G' ^ b'A') as i8)),
+            );
+            let converted = different & _mm256_movemask_epi8(transitions) as u32;
+            score -= (MATCH_SCORE / 2) * i64::from(converted.count_ones());
+            different &= !converted;
+        }
+        // Relative to a match, a mismatch loses 4 + 2Q. Assume Q30
+        // (64 points) or Q10 (24 points) until exact scoring is necessary.
+        min_loss +=
+            64 * i64::from(different.count_ones()) - 40 * i64::from((different & low).count_ones());
+        if score - min_loss < floor || informative < MIN_OVERLAP_BASES {
+            return OverlapComparison::default();
+        }
+        *mask = different.to_ne_bytes();
     }
+    for (block, &mask) in masks.iter().enumerate() {
+        let mut bits = u32::from_ne_bytes(mask);
+        while bits != 0 {
+            let k = block * LANES + bits.trailing_zeros() as usize;
+            score -= 4 + 2 * i64::from(left.phred[i + k].min(right.phred[j + k]));
+            bits &= bits - 1;
+        }
+    }
+    OverlapComparison { informative, score }
 }
 
-pub(super) fn infer(fragment: FragmentView<'_>, adapters: [MateAdapter<'_>; 2]) -> FragmentExtent {
-    infer_for::<false>(fragment, adapters)
-}
+type Winner = Option<(usize, OverlapComparison)>;
 
-pub(super) fn infer_meth(
-    fragment: FragmentView<'_>,
-    adapters: [MateAdapter<'_>; 2],
-) -> FragmentExtent {
-    infer_for::<true>(fragment, adapters)
-}
-
-fn infer_for<const METH: bool>(
-    fragment: FragmentView<'_>,
-    adapters: [MateAdapter<'_>; 2],
-) -> FragmentExtent {
-    let r1 = MateEvidence::new(fragment.r1(), ReadRole::R1);
-    let Some(read) = fragment.read(ReadRole::R2) else {
-        return adapters[0]
-            .first_match(r1.read.sequence(), ReadRole::R1)
-            .map_or(FragmentExtent::Open, FragmentExtent::Adapter);
-    };
-    let r2 = MateEvidence::new(read, ReadRole::R2);
-    let first_bases = r1.overlap_bases();
-    let second_bases = r2.overlap_bases();
-    let reads = [first_bases.as_slice(), second_bases.as_slice()];
+#[inline(always)]
+fn select(
+    reads: [Profile<'_>; 2],
+    mut compare: impl FnMut(usize, i64) -> OverlapComparison,
+) -> Winner {
+    let [a, b] = reads.map(Profile::len);
+    if a.min(b) < MIN_OVERLAP_BASES {
+        return None;
+    }
     let mut best = None::<(usize, OverlapComparison)>;
     let mut runner_score = i64::MIN;
-    let longest = if METH || dna_overlap_possible(reads) {
-        (r1.length + r2.length).saturating_sub(MIN_OVERLAP_BASES)
-    } else {
-        0
-    };
-    for length in MIN_OVERLAP_BASES..=longest {
+    for length in MIN_OVERLAP_BASES..=a + b - MIN_OVERLAP_BASES {
         // Even an offset too weak to win can prevent a decisive margin.
-        // Retain every possible runner until this cannot happen.
         let winning_floor = best.map_or(MIN_OVERLAP_SCORE, |(_, best)| {
             best.score.max(MIN_OVERLAP_SCORE)
         });
         let threshold = winning_floor - MIN_OVERLAP_MARGIN + 1;
-        let comparison = compare::<METH>(reads, length, threshold);
+        let comparison = compare(length, threshold);
         if comparison.informative < MIN_OVERLAP_BASES || comparison.score < threshold {
             continue;
         }
@@ -214,15 +239,84 @@ fn infer_for<const METH: bool>(
             runner_score = runner_score.max(comparison.score);
         }
     }
-    if let Some((length, best)) = best.filter(|(_, best)| {
+    best.filter(|(_, best)| {
         best.score >= MIN_OVERLAP_SCORE && runner_score <= best.score - MIN_OVERLAP_MARGIN
-    }) {
-        let supported = [&r1, &r2].into_iter().any(|mate| {
-            adapters[mate.role.index()].matches_at(mate.read.sequence(), mate.role, length)
-        });
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn select_avx2<const METH: bool, const HIGH: bool>(
+    reads: [Profile<'_>; 2],
+    masks: &mut [[u8; 4]],
+) -> Winner {
+    select(reads, |length, floor| {
+        avx2::<METH, HIGH>(reads, masks, length, floor)
+    })
+}
+
+fn winner<const METH: bool, const SIMD: bool>(
+    reads: [Profile<'_>; 2],
+    _masks: &mut [[u8; 4]],
+) -> Winner {
+    #[cfg(target_arch = "x86_64")]
+    if SIMD && is_x86_feature_detected!("avx2") {
+        // SAFETY: dispatch once per pair, after checking CPU support.
+        return unsafe {
+            if reads[0].high && reads[1].high {
+                select_avx2::<METH, true>(reads, _masks)
+            } else {
+                select_avx2::<METH, false>(reads, _masks)
+            }
+        };
+    }
+    select(reads, |length, floor| scalar::<METH>(reads, length, floor))
+}
+
+const fn complement(base: u8) -> u8 {
+    match base {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn infer<const METH: bool>(
+    fragment: FragmentView<'_>,
+    adapters: [MateAdapter<'_>; 2],
+    scratch: &mut OverlapScratch,
+) -> FragmentExtent {
+    let r1 = fragment.r1();
+    let Some(r2) = fragment.read(ReadRole::R2) else {
+        return adapters[0]
+            .first_match(r1.sequence(), ReadRole::R1)
+            .map_or(FragmentExtent::Open, FragmentExtent::Adapter);
+    };
+    infer_pair::<METH, true>(
+        [r1.sequence(), r2.sequence()],
+        [r1.quality(), r2.quality()],
+        adapters,
+        scratch,
+    )
+}
+
+fn infer_pair<const METH: bool, const SIMD: bool>(
+    sequences: [&[u8]; 2],
+    qualities: [&[u8]; 2],
+    adapters: [MateAdapter<'_>; 2],
+    scratch: &mut OverlapScratch,
+) -> FragmentExtent {
+    let (reads, masks) = scratch.prepare(sequences, qualities);
+    if let Some((length, best)) = winner::<METH, SIMD>(reads, masks) {
+        let supported = ReadRole::ALL
+            .into_iter()
+            .any(|role| adapters[role.index()].matches_at(sequences[role.index()], role, length));
         return if supported {
             FragmentExtent::Adapter(length)
-        } else if r1.length.max(r2.length).saturating_sub(length) < ADAPTER_MIN_ALIGNED_BASES
+        } else if reads[0].len().max(reads[1].len()).saturating_sub(length)
+            < ADAPTER_MIN_ALIGNED_BASES
             && best.informative as i64 * MATCH_SCORE - best.score >= MIN_OVERLAP_SCORE
         {
             // Neither mate has a testable tail to trim. Resolve a discordant
@@ -233,10 +327,8 @@ fn infer_for<const METH: bool>(
         };
     }
 
-    let ends = [
-        adapters[0].first_match(r1.read.sequence(), ReadRole::R1),
-        adapters[1].first_match(r2.read.sequence(), ReadRole::R2),
-    ];
+    let ends =
+        ReadRole::ALL.map(|role| adapters[role.index()].first_match(sequences[role.index()], role));
     let length = match ends {
         [None, None] => return FragmentExtent::Open,
         [Some(first), Some(second)] if first != second => return FragmentExtent::Open,
@@ -245,7 +337,7 @@ fn infer_for<const METH: bool>(
         [None, Some(0)] => return FragmentExtent::AdapterOnly(ReadRole::R2),
         [Some(length), _] | [None, Some(length)] => length,
     };
-    if compare::<METH>(reads, length, i64::MIN).score < 0 {
+    if scalar::<METH>(reads, length, i64::MIN).score < 0 {
         return FragmentExtent::Open;
     }
     FragmentExtent::Adapter(length)
@@ -646,49 +738,127 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn check_score<const METH: bool>(
+        reads: [Profile<'_>; 2],
+        masks: &mut [[u8; 4]],
+        length: usize,
+    ) {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let expected = scalar::<METH>(reads, length, i64::MIN);
+        if expected.informative >= MIN_OVERLAP_BASES {
+            // SAFETY: AVX2 was checked above. Disable the score cut-off so
+            // even losing offsets must reproduce the exact Phred penalties.
+            let actual = unsafe {
+                if reads[0].high && reads[1].high {
+                    avx2::<METH, true>(reads, masks, length, i64::MIN)
+                } else {
+                    avx2::<METH, false>(reads, masks, length, i64::MIN)
+                }
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
-    fn dna_overlap_precheck_preserves_every_possible_winner() {
+    fn randomized_overlap_matches_scalar_geometry() {
         let mut state = 717_u64;
         let mut next = || {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 32) as usize
         };
-        let mut rejected = 0;
-        for i in 0..500 {
-            let (a, b) = (12 + next() % 240, 12 + next() % 240);
-            let mut bases = |n| {
-                (0..n)
-                    .map(|_| OverlapBase {
-                        base: b"ACGT"[next() % 4],
-                        phred: if i % 3 == 0 {
-                            [0, 10, 24, 25, 40][next() % 5]
-                        } else {
-                            40
+        let mut scratch = OverlapScratch::default();
+        let mut oracle = OverlapScratch::default();
+        for case in 0..50_000 {
+            let limit = [16, 35, 65, 100, 175, 320][next() % 6];
+            let [a, b] = [next() % limit, next() % limit];
+            let length = next() % (a + b + 1);
+            let high = next() % 2 == 0;
+            let repeat = next() % 7 == 0;
+            let mut seq =
+                [a, b].map(|n| (0..n).map(|_| b"ACGTacgt"[next() % 8]).collect::<Vec<_>>());
+            if repeat {
+                let period = 1 + next() % 7;
+                for i in period..a {
+                    seq[0][i] = seq[0][i % period];
+                }
+            }
+            if next() % 4 != 0 {
+                for i in length.saturating_sub(b)..length.min(a) {
+                    let base = complement(seq[0][i].to_ascii_uppercase());
+                    seq[1][length - 1 - i] = match next() % 20 {
+                        0 => b"ACGT"[next() % 4],
+                        1 => match base {
+                            b'C' => b'T',
+                            b'T' => b'C',
+                            b'G' => b'A',
+                            _ => b'G',
                         },
-                    })
+                        _ => base,
+                    };
+                }
+            }
+            let custom = b"ATGTGTATAAGAGACA";
+            let adapters = [a, b].map(|_| match next() % 3 {
+                0 => MateAdapter::None,
+                1 => MateAdapter::Known,
+                _ => MateAdapter::Sequence(custom),
+            });
+            for read in &mut seq {
+                if length < read.len() && next() % 3 == 0 {
+                    let n = (read.len() - length).min(custom.len());
+                    read[length..length + n].copy_from_slice(&custom[..n]);
+                }
+                if !high {
+                    for base in read {
+                        if next() % 17 == 0 {
+                            *base = b"NRYSwkmBDHVn"[next() % 12];
+                        }
+                    }
+                }
+            }
+            let quality = [a, b].map(|n| {
+                (0..n)
+                    .map(|_| b'!' + if high { 30 + next() % 12 } else { next() % 42 } as u8)
                     .collect::<Vec<_>>()
+            });
+            let s = seq.each_ref().map(Vec::as_slice);
+            let q = quality.each_ref().map(Vec::as_slice);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (reads, masks) = scratch.prepare(s, q);
+                check_score::<false>(reads, masks, length);
+                check_score::<true>(reads, masks, length);
+            }
+            let (actual, expected) = if next() % 2 == 0 {
+                (
+                    infer_pair::<true, true>(s, q, adapters, &mut scratch),
+                    infer_pair::<true, false>(s, q, adapters, &mut oracle),
+                )
+            } else {
+                (
+                    infer_pair::<false, true>(s, q, adapters, &mut scratch),
+                    infer_pair::<false, false>(s, q, adapters, &mut oracle),
+                )
             };
-            let left = bases(a);
-            let mut right = bases(b);
-            if i % 2 == 0 {
-                let len = 12 + next() % (a + b - 23);
-                for j in len.saturating_sub(b)..len.min(a) {
-                    right[len - j - 1].base = left[j].base;
-                }
-            }
-            let reads = [&left[..], &right[..]];
-            if !dna_overlap_possible(reads) {
-                rejected += 1;
-                for len in 12..=a + b - 12 {
-                    let comparison = compare::<false>(reads, len, i64::MIN);
-                    assert!(
-                        comparison.informative < MIN_OVERLAP_BASES
-                            || comparison.score < MIN_OVERLAP_SCORE
-                    );
-                }
-            }
+            assert_eq!(actual, expected, "case {case}, lengths {a}/{b}, F={length}");
         }
-        assert!(rejected > 100);
+    }
+
+    #[test]
+    fn scratch_capacity_is_bounded_by_the_largest_pair() {
+        let mut scratch = OverlapScratch::default();
+        let mut bound = 0;
+        for (a, b) in [(150, 150), (32, 31), (350, 12), (9, 315), (0, 0)] {
+            bound = bound.max(OverlapScratch::required_bytes(a, b));
+            scratch.prepare(
+                [&vec![b'A'; a], &vec![b'T'; b]],
+                [&vec![b'I'; a], &vec![b'I'; b]],
+            );
+            assert_eq!(scratch.capacity_bytes(), bound);
+        }
     }
 
     #[test]

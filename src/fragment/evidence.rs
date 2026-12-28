@@ -1,6 +1,6 @@
 //! Borrowed raw observations and the currently selected fragment interpretation.
 
-use super::{FragmentExtent, FragmentInterpretation};
+use super::{FragmentEndMask, FragmentExtent, FragmentInterpretation};
 use crate::input::{FragmentView, ReadRole, ReadView};
 
 #[derive(Clone, Copy)]
@@ -20,17 +20,18 @@ impl ObservedBlock {
 pub(crate) struct FragmentEvidenceView<'a, 'i> {
     raw: FragmentView<'a>,
     interpretation: &'i FragmentInterpretation,
+    mapping_mask: FragmentEndMask,
 }
 
 impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
-    pub(crate) const fn new(
-        raw: FragmentView<'a>,
-        interpretation: &'i FragmentInterpretation,
-    ) -> Self {
-        Self {
+    pub(crate) fn new(raw: FragmentView<'a>, interpretation: &'i FragmentInterpretation) -> Self {
+        let mut view = Self {
             raw,
             interpretation,
-        }
+            mapping_mask: FragmentEndMask::default(),
+        };
+        view.mapping_mask = view.compute_mask(view.physical_overlap());
+        view
     }
 
     pub(crate) const fn raw(self) -> FragmentView<'a> {
@@ -86,11 +87,15 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         }
     }
 
-    pub(crate) fn trim_mask(self, length: Option<usize>) -> super::FragmentEndMask {
-        super::FragmentEndMask::new(
+    fn compute_mask(self, length: Option<usize>) -> FragmentEndMask {
+        FragmentEndMask::new(
             ReadRole::ALL.map(|role| self.template_offsets(role).end as u64),
             // An adapter shows the fragment end of a single read as well.
-            ReadRole::ALL.map(|role| length.or(self.terminal_start(role)).map(|n| n as u64)),
+            ReadRole::ALL.map(|role| {
+                length
+                    .or_else(|| self.terminal_start(role))
+                    .map(|n| n as u64)
+            }),
             self.interpretation.primer_lengths.map(|n| n as u64),
             &[(
                 self.interpretation.trim_lengths_3p.map(|n| n as u64),
@@ -99,13 +104,16 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         )
     }
 
-    pub(crate) fn mapping_eligible(self, role: ReadRole, raw_offset: usize) -> bool {
-        if self.has_end_trim() {
-            self.trim_mask(self.physical_overlap())
-                .retains(role, raw_offset as u64)
+    pub(crate) fn trim_mask(self, length: Option<usize>) -> FragmentEndMask {
+        if length == self.physical_overlap() {
+            self.mapping_mask
         } else {
-            raw_offset < self.template_offsets(role).end
+            self.compute_mask(length)
         }
+    }
+
+    pub(crate) fn mapping_eligible(self, role: ReadRole, raw_offset: usize) -> bool {
+        self.mapping_mask.retains(role, raw_offset as u64)
     }
 
     /// Project raw physical R1/R2 observations into fragment query positions.
@@ -152,7 +160,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
 
     pub(crate) fn mapping_blocks(self, role: ReadRole) -> std::option::IntoIter<ObservedBlock> {
         // Used only before overlap is resolved; each mate supplies its own search interval.
-        let range = self.trim_mask(self.physical_overlap()).range(role);
+        let range = self.mapping_mask.range(role);
         let (start, end) = (range.start as usize, range.end as usize);
         (start < end)
             .then_some(ObservedBlock { role, start, end })

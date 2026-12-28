@@ -93,10 +93,28 @@ impl MateAdapter<'_> {
         let end = read.len().checked_sub(ADAPTER_MIN_ALIGNED_BASES)? + 1;
         let mut first = None;
         self.for_each_candidate(role, |_, adapter| {
-            if let Some(start) =
-                (0..first.unwrap_or(end)).find(|&start| matches(&read[start..], adapter))
-            {
-                first = Some(start);
+            let limit = first.unwrap_or(end);
+            let mut start = 0;
+            if let Some(prefix) = adapter.first_chunk::<8>() {
+                let expected = u64::from_ne_bytes(*prefix);
+                for window in read.windows(8).take(limit) {
+                    let observed = u64::from_ne_bytes(window.try_into().unwrap());
+                    // Ignore case. Adding 0x7f to each seven-bit lane sets
+                    // its high bit exactly for nonzero differences. Full
+                    // verification still rejects ambiguous bases.
+                    let diff = (observed ^ expected) & 0x5f5f_5f5f_5f5f_5f5f;
+                    let errors = (diff + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080;
+                    let budget = adapter.len().min(read.len() - start) / 10;
+                    if errors.count_ones() as usize <= budget && matches(&read[start..], adapter) {
+                        first = Some(start);
+                        return;
+                    }
+                    start += 1;
+                }
+            }
+            // Six- and seven-base suffixes (and short custom adapters).
+            if let Some(hit) = (start..limit).find(|&i| matches(&read[i..], adapter)) {
+                first = Some(hit);
             }
         });
         first
@@ -130,6 +148,47 @@ fn matches(tail: &[u8], adapter: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_filter_agrees_with_scalar_search() {
+        let mut state = 0x8794c050u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for case in 0..10_000 {
+            let role = ReadRole::ALL[next() % 2];
+            let known = if role == ReadRole::R1 {
+                R1_KNOWN
+            } else {
+                R2_KNOWN
+            };
+            let custom: Vec<_> = (0..next() % 97).map(|_| b"ACGTacgt"[next() % 8]).collect();
+            let (source, adapter) = if case % 2 == 0 {
+                (MateAdapter::Known, known[next() % known.len()].sequence)
+            } else {
+                (MateAdapter::Sequence(&custom), custom.as_slice())
+            };
+            let mut read: Vec<_> = (0..next() % 175)
+                .map(|_| b"ACGTNacgt"[next() % 9])
+                .collect();
+            let n = next() % (adapter.len() + 1);
+            let mut tail = adapter[..n].to_vec();
+            for _ in 0..next() % (n / 10 + 3) {
+                if n != 0 {
+                    tail[next() % n] = b"ACGTNRacgt"[next() % 10];
+                }
+            }
+            read.extend(tail);
+            let expected = (0..read.len()).find(|&i| {
+                let mut hit = false;
+                source
+                    .for_each_candidate(role, |_, candidate| hit |= matches(&read[i..], candidate));
+                hit
+            });
+            assert_eq!(source.first_match(&read, role), expected, "case {case}");
+        }
+    }
 
     #[test]
     fn allows_ten_percent_mismatches_over_the_whole_compared_span() {
