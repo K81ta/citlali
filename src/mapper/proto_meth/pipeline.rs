@@ -127,14 +127,21 @@ impl Search {
         } else {
             self.decision.rescue = Default::default();
         }
+        if starts.is_empty() {
+            return;
+        }
         starts.sort_unstable();
         starts.dedup();
         let mut extra = Vec::new();
         let mut existing: Vec<_> = self.candidates.iter().map(|c| c.projected_start).collect();
         existing.sort_unstable();
         let max_loss = (q.perfect() - 24) as u32;
+        let mut present = existing.into_iter().peekable();
         for start in starts {
-            if existing.binary_search(&start).is_ok() {
+            while present.peek().is_some_and(|&seen| seen < start) {
+                present.next();
+            }
+            if present.peek() == Some(&start) {
                 continue;
             }
             if ctx.mode == AnalysisMode::Meth {
@@ -168,7 +175,9 @@ impl Search {
                 });
             }
         }
-        extra.sort_unstable_by_key(|c| (std::cmp::Reverse(c.score), c.projected_start));
+        if ctx.mode != AnalysisMode::Meth {
+            extra.sort_unstable_by_key(|c| (std::cmp::Reverse(c.score), c.projected_start));
+        }
         // The joint coordinate search must still see a late concordant copy.
         self.candidates.extend(extra);
     }
@@ -903,6 +912,7 @@ impl Pipeline {
         }
         let mut seeds = Vec::new();
         let mut flank_scores = Vec::new();
+        let mut projections = Vec::new();
         let mut strongest = None;
         let mut any_proof = false;
         let mut min_loss = i32::MAX;
@@ -973,24 +983,13 @@ impl Pipeline {
                     if let Some(([current, competing], costs)) = ranked {
                         score = current;
                         flank_cost = Some(costs);
-                        if competing >= 24
-                            && let Some(source) =
-                                q.source(reference, other.arm, c.projected_start as u64, 0..n, &[])
-                        {
-                            result.offer(competing, vec![source]);
+                        if competing >= 24 {
+                            projections.push((competing, other.arm, c.projected_start, 0));
                         }
                     }
                 }
-                if score >= 24
-                    && let Some(source) = q.source(
-                        reference,
-                        search.arm,
-                        c.projected_start as u64 + u64::from(c.trim.max(0) as u8),
-                        usize::from(c.trim.max(0) as u8)..n - usize::from((-c.trim).max(0) as u8),
-                        &[],
-                    )
-                {
-                    result.offer(score, vec![source]);
+                if score >= 24 {
+                    projections.push((score, search.arm, c.projected_start, c.trim));
                 }
                 if (c.state == State::Scored || (c.state == State::Pending && flank_cost.is_some()))
                     && strongest.is_none_or(|(prior, _)| score > prior)
@@ -1002,6 +1001,27 @@ impl Pipeline {
                     flank_scores.push(flank_cost);
                 }
                 seeds.push((index, c.projected_start, score, seeds.len()));
+            }
+        }
+        // The first omitted distinct coordinate determines the rank
+        // bound. Avoid constructing intervals for the remaining copies.
+        // A diagonal can be nominated under both alphabets, so deduplicate
+        // through offer() before counting it against the shortlist.
+        if projections.len() > 16 {
+            projections.sort_by_key(|p| Reverse(p.0));
+        }
+        for (score, arm, start, trim) in projections {
+            if let Some(source) = q.source(
+                reference,
+                arm,
+                start as u64 + u64::from(trim.max(0) as u8),
+                usize::from(trim.max(0) as u8)..n - usize::from((-trim).max(0) as u8),
+                &[],
+            ) {
+                result.offer(score, vec![source]);
+                if result.hits.len() > 16 {
+                    break;
+                }
             }
         }
         result.rank();
