@@ -61,19 +61,28 @@ fn oracle(
                 continue;
             };
             let after = start + key_len;
-            let left = (0..8).rev().map(|distance| {
-                start
-                    .checked_sub(distance + 1)
-                    .and_then(|pos| digit(space, contig[pos]))
-                    .unwrap_or(3)
-            });
-            let right = (after..after + 8).map(|pos| {
-                contig
-                    .get(pos)
-                    .and_then(|&base| digit(space, base))
-                    .unwrap_or(3)
-            });
-            let context = right.chain(left).fold(0, |value, b| (value << 2) | b);
+            let flank = |bases: &[u8], reverse: bool| {
+                let mut digits = [3; 8];
+                for (i, slot) in digits.iter_mut().enumerate().take(bases.len()) {
+                    let base = if reverse {
+                        bases[bases.len() - 1 - i]
+                    } else {
+                        bases[i]
+                    };
+                    let d = digit(space, base);
+                    if space != SearchSpace::Dna && (i == 7 || d.is_none()) {
+                        break;
+                    }
+                    *slot = d.unwrap_or(3);
+                }
+                digits
+            };
+            let left = flank(&contig[..start], true);
+            let right = flank(&contig[after..], false);
+            let context = right
+                .into_iter()
+                .chain(left.into_iter().rev())
+                .fold(0, |value, b| (value << 2) | b);
             buckets
                 .entry(key)
                 .or_default()
@@ -148,6 +157,18 @@ fn dense_directory_and_postings_match_an_independent_canonical_enumeration() {
     }
 }
 
+// A converted flank stores a length-specific range of ternary words.
+// Recover nearest-first digits and pad the missing positions with 3.
+fn converted_flank(code: u32) -> [u32; 8] {
+    let len = (0..=7).find(|&n| code < (3u32.pow(n + 1) - 1) / 2).unwrap();
+    let word = code - (3u32.pow(len) - 1) / 2;
+    let mut digits = [3; 8];
+    for i in 0..len {
+        digits[i as usize] = word / 3u32.pow(len - 1 - i) % 3;
+    }
+    digits
+}
+
 fn check_postings(
     bytes: &[u8],
     contigs: &[&[u8]],
@@ -164,17 +185,26 @@ fn check_postings(
     let directory = directory.as_chunks::<4>().0;
     assert_eq!(directory[0], [0; 4]);
     let read_offset = |i: usize| u32::from_le_bytes(directory[i]) as usize;
-    assert_eq!(read_offset(keys) * 8, positions.len());
+    let width = if space == SearchSpace::Dna { 8 } else { 7 };
+    assert_eq!(read_offset(keys) * width, positions.len());
     for key in 0..keys {
         let start = read_offset(key);
         let end = read_offset(key + 1);
-        let actual = positions[8 * start..8 * end]
-            .as_chunks::<8>()
-            .0
-            .iter()
+        let actual = positions[width * start..width * end]
+            .chunks_exact(width)
             .map(|pair| {
                 let position = u32::from_le_bytes(pair[..4].try_into().unwrap());
-                let context = u32::from_le_bytes(pair[4..].try_into().unwrap());
+                let context = if space == SearchSpace::Dna {
+                    u32::from_le_bytes(pair[4..].try_into().unwrap())
+                } else {
+                    let packed = u32::from_le_bytes([pair[4], pair[5], pair[6], 0]);
+                    let left = converted_flank(packed & 0xfff);
+                    let right = converted_flank(packed >> 12);
+                    right
+                        .into_iter()
+                        .chain(left.into_iter().rev())
+                        .fold(0, |value, b| (value << 2) | b)
+                };
                 (context, u64::from(position))
             })
             .collect::<Vec<_>>();

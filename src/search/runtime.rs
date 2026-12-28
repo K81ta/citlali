@@ -1,4 +1,4 @@
-use super::format::{index_path, invalid, number, posting, Geometry};
+use super::format::{decode_context, index_path, invalid, number, posting, Geometry};
 use super::{Result, SearchSpace};
 use crate::reference::CanonicalReference;
 use crate::runtime::prefetch::prefetch;
@@ -45,6 +45,14 @@ impl SearchIndex {
         self.geometry.key_len
     }
 
+    pub(crate) fn flank_len(&self) -> usize {
+        if self.space == SearchSpace::Dna {
+            8
+        } else {
+            7
+        }
+    }
+
     pub(crate) fn stride(&self) -> usize {
         self.geometry.stride
     }
@@ -77,7 +85,7 @@ impl SearchIndex {
         let postings = &self.mapped[geometry.directory_bytes()..];
         PostingList {
             bytes: &postings[start * width..end * width],
-            coordinate_width: geometry.coordinate_width,
+            width,
             len: end - start,
         }
     }
@@ -86,13 +94,22 @@ impl SearchIndex {
 #[derive(Clone, Copy)]
 pub(crate) struct PostingList<'a> {
     bytes: &'a [u8],
-    coordinate_width: usize,
+    width: usize,
     len: usize,
 }
 
 impl<'a> PostingList<'a> {
+    #[inline]
+    fn coordinate_width(self) -> usize {
+        match self.width {
+            7 | 8 => 4,
+            11 | 12 => 8,
+            _ => unreachable!(),
+        }
+    }
+
     pub(super) fn compact(self) -> Option<&'a [[u8; 8]]> {
-        (self.coordinate_width == 4).then_some(self.bytes.as_chunks::<8>().0)
+        (self.width == 8).then_some(self.bytes.as_chunks::<8>().0)
     }
 
     pub(crate) fn len(self) -> usize {
@@ -116,12 +133,11 @@ impl<'a> PostingList<'a> {
 
     #[inline]
     pub(crate) fn prefetch_at(self, index: usize) {
-        prefetch(self.bytes, index * (self.coordinate_width + 4));
+        prefetch(self.bytes, index * self.width);
     }
 
     pub(crate) fn context(self, index: usize) -> u32 {
-        let offset = index * (self.coordinate_width + 4) + self.coordinate_width;
-        number(&self.bytes[offset..], 4) as u32
+        decode_context(&self.record(index)[self.coordinate_width()..])
     }
 
     /// Visit consecutive postings.
@@ -142,10 +158,13 @@ impl<'a> PostingList<'a> {
 
     #[inline]
     pub(crate) fn get(self, index: usize) -> (u32, u64) {
-        posting(
-            &self.bytes[index * (self.coordinate_width + 4)..],
-            self.coordinate_width,
-        )
+        posting(self.record(index), self.coordinate_width())
+    }
+
+    #[inline]
+    fn record(self, index: usize) -> &'a [u8] {
+        let start = index * self.width;
+        &self.bytes[start..start + self.width]
     }
 }
 
@@ -166,4 +185,35 @@ fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::format::put;
+
+    #[test]
+    fn methylation_records_decode_through_all_access_paths() {
+        for coordinate_width in [4, 8] {
+            let width = coordinate_width + 3;
+            let mut bytes = vec![0; width * 2];
+            let position = if coordinate_width == 4 { 42 } else { 1 << 40 };
+            for (i, record) in bytes.chunks_exact_mut(width).enumerate() {
+                put(record, coordinate_width, position + i as u64);
+                // First record is empty. Second has left G and right A.
+                put(&mut record[coordinate_width..], 3, i as u64 * 0x1003);
+            }
+            let list = PostingList {
+                bytes: &bytes,
+                width,
+                len: 2,
+            };
+            assert!(list.compact().is_none());
+            assert_eq!(list.get(0), (u32::MAX, position));
+            assert_eq!(list.context(1), 0x3fff_fffe);
+            let mut visited = Vec::new();
+            list.scan(1..2, |context, pos| visited.push((context, pos)));
+            assert_eq!(visited, [(0x3fff_fffe, position + 1)]);
+        }
+    }
 }

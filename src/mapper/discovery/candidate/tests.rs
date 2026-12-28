@@ -632,9 +632,9 @@ fn converted_score_ties_use_each_hits_own_flanks() {
                 })
                 .collect::<Vec<_>>()
         };
-        let contigs = [with_flank(b"ACGAGGCC"), with_flank(b"TCGTATGT")];
+        let contigs = [with_flank(b"ACGAGGCC"), with_flank(b"TTTTAGAT")];
         let genome = genome_in(&contigs, space);
-        let mut query = route(ReadRole::R1, &with_flank(b"ACNTACGT"));
+        let mut query = route(ReadRole::R1, &with_flank(b"ACTTACGN"));
         query.comparison = ComparisonPolicy::Meth(conversion);
         let queries = [query];
         let mut found = Vec::new();
@@ -647,8 +647,8 @@ fn converted_score_ties_use_each_hits_own_flanks() {
             &mut DiscoverState::default(),
             |window| {
                 if window.query_start == 0 && window.support_reference_start == 0 {
-                    // In the long window, the N and the ordinary mismatch are
-                    // penalized, but the C/T (or G/A) at offset 13 is not.
+                    // In the longer hit the first flank base is a mismatch,
+                    // but C/T (or G/A) at offset 9 is equivalent.
                     for start in 0..window.query_end {
                         let expected = (start..window.query_end)
                             .filter(|&q| {
@@ -672,10 +672,9 @@ fn converted_score_ties_use_each_hits_own_flanks() {
             },
         )
         .unwrap();
-        // The lengths differ by six; the same eight-base word plus two points
-        // of flank evidence gives both seeds ten points.
+        // Two matches tie five bases with one mismatch.
         assert!(found.contains(&(0, 10, 10)));
-        assert!(found.contains(&(1, 16, 10)));
+        assert!(found.contains(&(1, 13, 10)));
     }
 }
 

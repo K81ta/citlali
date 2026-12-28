@@ -131,6 +131,20 @@ mod tests {
     }
 
     #[test]
+    fn converted_index_budget_includes_both_directories_and_all_sampled_coordinates() {
+        let bases = 3_100_000_000;
+        let directory = (3_u64.pow(16) + 1) * 4;
+        let postings = (bases / 5) * 7;
+        for space in [C2t, G2a] {
+            assert_eq!(build_memory_bound(space, bases), Some(directory + postings));
+        }
+        let memory = 16_000_000_000;
+        let genome = canonical_memory_bytes(&contigs(bases)).unwrap();
+        assert!(with_reserve(genome + 2 * (directory + postings)) < memory);
+        plan(bases, memory, 4).unwrap();
+    }
+
+    #[test]
     fn indexes_share_a_group_while_the_budget_holds_them() {
         if std::thread::available_parallelism().map_or(1, usize::from) == 1 {
             return;

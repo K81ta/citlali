@@ -1927,7 +1927,7 @@ fn verified_shifts_follow_any_surviving_seed_after_overlap_reprojection() {
             mapper.windows.anchors = starts.map(|s| anchor(s, s + 10)).into();
             // A leading clip precedes both seeds on the verified arm.
             mapper.windows.clip_shifts =
-                Verified([Some((anchor(10, 100), ClipShifts::all())), None])
+                Verified([Some((anchor(10, 100), ClipShifts::all())), None, None, None])
                     .append_to(&mut mapper.windows.anchors);
             assert_eq!(mapper.windows.anchors.len(), 2);
             for length in [75, 100, 25] {

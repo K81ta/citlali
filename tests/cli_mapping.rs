@@ -766,6 +766,75 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
 }
 
 #[test]
+fn directional_wgbs_preserves_cpg_calls_across_a_split_and_internal_edits() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let left = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
+    let continuation =
+        "ATTAAGGAGCATGTTTAGCATGATACCTTAACCAGGGGGCACACTCAGAGGTGTTCCAGATAATGACGGTAACAGCCGGT";
+    let right = "AGGTGGATAGAGTGCGAACGGGTATGTTATCGGTCTTAACTAATCTCCAGCTGGTACTACTCACGGTTCGTTTGTCTTAG";
+    let fasta = root.join("ref.fa");
+    fs::write(
+        &fasta,
+        format!(">left\n{left}{continuation}\n>right\n{right}\n"),
+    )
+    .unwrap();
+    let reference = root.join("ref");
+    prepare(&fasta, &reference);
+    let paths = [root.join("r1.fq"), root.join("r2.fq")];
+    let reads = paths.each_ref().map(|p| p.as_path());
+
+    for (case, tail, contig, start, multi) in [
+        ("split", right, "right", 0, 1),
+        ("split_insertion", right, "right", 0, 1),
+        ("unsplit", continuation, "left", left.len(), 0),
+    ] {
+        // Fully overlapping mates share a non-CpG substitution in each
+        // of the 70 bp and 80 bp arms, so overlap cannot correct either.
+        let mut read = format!("{left}{tail}").replace('C', "T");
+        read.replace_range(34..35, "A");
+        read.replace_range(109..110, "G");
+        if case == "split_insertion" {
+            read.insert(49, 'A');
+        }
+        let mate = reverse_complement(read.as_bytes());
+        write_pair(reads, [read.as_bytes(), &mate]);
+        let out = root.join(case);
+        cli::assert_success(&run_read(
+            "meth",
+            &reference,
+            reads,
+            &out,
+            &["--direction", "directional"],
+        ));
+        let summary = read_report(&out, "run");
+        let counts = &summary["mapping_summary"]["counts"];
+        assert_eq!(counts["physical"]["direct_overlap_resolved"], 1, "{case}");
+        assert_eq!(counts["equal_best_distinct_identity"], 0, "{case}");
+        assert_eq!(
+            summary["execution_summary"]["per_contig"]["multi_contig_fragments"], multi,
+            "{case}"
+        );
+
+        let mut expected = String::new();
+        for (name, offset, source) in [("left", 0, left), (contig, start, tail)] {
+            assert!(source.contains("CG"));
+            for (i, _) in source.match_indices("CG") {
+                let pos = offset + i + 1;
+                expected.push_str(&format!("{name}\t{pos}\t{pos}\t0.000000\t0\t1\n"));
+            }
+        }
+        let mut coverage = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        assert_eq!(coverage, expected, "{case}");
+    }
+}
+
+#[test]
 fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
     use std::io::Read;
 

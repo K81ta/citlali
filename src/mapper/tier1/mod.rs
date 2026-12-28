@@ -1,5 +1,5 @@
-//! Bounded ungapped search for concordant pairs. A shifted DNA clip can
-//! pass the original placement to the general search for refinement.
+//! Bounded ungapped search for concordant pairs. Hand off shifted DNA clips
+//! and independently verified methylation ends for general refinement.
 use super::align::ComparisonPolicy;
 use super::discovery::{
     candidate::packed::definite, oriented_base, search_space, Sampling, SeedAnchor,
@@ -15,10 +15,12 @@ use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 use crate::search::{batch::ContigCursor, SearchError, SearchIndex, SearchSpace};
 
 mod capture;
+mod rescue;
 mod state;
 #[cfg(test)]
 mod tests;
 
+const CORE: usize = 20;
 const CAP: usize = 64;
 const LIMIT: usize = 1024;
 const MAX_READ: usize = 256;
@@ -116,6 +118,19 @@ struct Stream {
     len: usize,
     complete: usize,
     starts: Vec<u64>,
+    // Bounded witnesses in oriented query order, before full-arm projection.
+    ends: [[(u64, u16, u8); CAP]; 2],
+    end_count: [usize; 2],
+    limited: bool,
+}
+
+// Retry immediately inward from each end. A lone odd window is centered.
+fn core_start(len: usize, i: usize, count: usize) -> usize {
+    match (2 * i + 1).cmp(&count) {
+        std::cmp::Ordering::Less => i * CORE,
+        std::cmp::Ordering::Greater => len - (count - i) * CORE,
+        std::cmp::Ordering::Equal => (len - CORE) / 2,
+    }
 }
 
 impl Stream {
@@ -126,11 +141,16 @@ impl Stream {
             len: 0,
             complete: 0,
             starts: Vec::with_capacity(LIMIT),
+            ends: [[(0, 0, 0); CAP]; 2],
+            end_count: [0; 2],
+            limited: false,
         }
     }
 
     fn prepare(&mut self, bases: &[u8], reverse: bool, space: SearchSpace) {
         self.starts.clear();
+        self.end_count = [0; 2];
+        self.limited = false;
         self.complete = 0;
         self.len = bases.len();
         // Query construction admits only A, C, T and G. Bits 1 and 2 of
@@ -163,6 +183,9 @@ impl Stream {
 
     // Reserve all right context used for narrowing inside the disjoint footprint.
     fn windows(&self, index: &SearchIndex) -> (usize, usize) {
+        if index.space() != SearchSpace::Dna {
+            return (CORE, (self.len / CORE).min(6));
+        }
         let width = index.key_len() + index.stride() - 1;
         let divisor = if self.len >= 3 * (width + 4) { 3 } else { 2 };
         let d = (width + 8).min(self.len / divisor);
@@ -178,7 +201,9 @@ impl Stream {
         let (d, count) = self.windows(index);
         let windows = if retry { 1..count - 1 } else { 0..2 };
         for i in windows {
-            let start = if retry {
+            let start = if retry && index.space() != SearchSpace::Dna {
+                core_start(self.len, i, count)
+            } else if retry {
                 (self.len - d) * i / (count - 1)
             } else {
                 (self.len - d) * i
@@ -192,8 +217,8 @@ impl Stream {
         Ok(true)
     }
 
-    // Stage every phase before scanning. A bucket over the cap invalidates
-    // this whole window, whereas overflowing the start buffer ends the probe.
+    // An over-cap phase invalidates the proof for this window. WGBS can
+    // still use the other phases as independent evidence for refinement.
     fn window(
         &mut self,
         index: &SearchIndex,
@@ -220,34 +245,62 @@ impl Stream {
             bucket.prefetch(CAP);
             lists[j] = Some(bucket);
         }
+        let meth = index.space() != SearchSpace::Dna;
+        let mut complete = true;
         let mut ranges = [const { 0..0 }; 7];
         let mut right = [0u32; 7];
         for j in 0..s {
-            let r = (d - j - k).min(8);
+            let r = (d - j - k).min(index.flank_len());
             for i in 0..r {
                 right[j] |= u32::from(q[j + k + i]) << (30 - 2 * i);
             }
             let bucket = lists[j].unwrap();
             ranges[j] = bucket.right_prefix(right[j], r, CAP);
             if ranges[j].len() > CAP {
-                return Ok(true);
+                if !meth {
+                    return Ok(true);
+                }
+                self.limited = true;
+                complete = false;
+                ranges[j] = 0..0;
             }
         }
-        self.complete += 1;
+        self.complete += usize::from(complete);
+        let side = usize::from(2 * start + CORE > self.len);
+        let flanked = meth && start >= 3 && start + CORE + 3 <= self.len;
         let mut left = 0;
         let mut overflow = false;
         let mut invalid = false;
         for j in 0..s {
+            let required = if index.space() == SearchSpace::Dna {
+                s - 1 - j
+            } else {
+                (d - j - k).min(index.flank_len())
+            };
             let mask = ((1u32 << (2 * j)) - 1)
-                | u32::MAX
-                    .checked_shl(32 - 2 * (s - 1 - j) as u32)
-                    .unwrap_or(0);
+                | u32::MAX.checked_shl(32 - 2 * required as u32).unwrap_or(0);
             let target = left | right[j];
+            // Narrowing preserves exact cores, but can omit substitutions.
+            self.limited |= flanked && ranges[j].len() < lists[j].unwrap().len();
             lists[j]
                 .unwrap()
                 .scan(ranges[j].clone(), |context, global| {
                     invalid |= global >= bases;
-                    if (context ^ target) & mask == 0
+                    let diff = (context ^ target) & mask;
+                    // Only exact cores enter the ungapped proof. Save possible
+                    // one-flank errors separately for original-base verification.
+                    if meth
+                        && (diff == 0
+                            || (flanked && ((diff | (diff >> 1)) & 0x5555_5555).is_power_of_two()))
+                    {
+                        if self.end_count[side] < CAP {
+                            self.ends[side][self.end_count[side]] = (global, start as u16, j as u8);
+                            self.end_count[side] += 1;
+                        } else {
+                            self.limited = true;
+                        }
+                    }
+                    if diff == 0
                         && let Some(x) = global.checked_sub((start + j) as u64)
                     {
                         if self.starts.len() == LIMIT {
@@ -551,11 +604,12 @@ pub(super) enum Probe {
     Accepted(Hit),
     Fallback,
     Refine(Verified),
+    Limited(Verified),
 }
 
 /// Already checked against the same contig, in the original interpretation.
 /// Clip shifts propose continuations without contributing seed evidence.
-pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 2]);
+pub(super) struct Verified(pub(super) [Option<(SeedAnchor, ClipShifts)>; 4]);
 
 impl Verified {
     pub(super) fn len(&self) -> usize {
@@ -575,7 +629,7 @@ impl Hit {
             .map(|&r| evidence.template_offsets(r).len())
             .sum();
         Verified(std::array::from_fn(|i| {
-            let arm = self.best.arms[i];
+            let arm = *self.best.arms.get(i)?;
             if arm.len == 0 {
                 return None;
             }
@@ -683,14 +737,16 @@ impl Scratch {
                 );
             }
         }
-        for retry in [false, true] {
+        let mut limited = false;
+        'probe: for retry in [false, true] {
             let mut complete = usize::MAX;
             let mut more = false;
             for (route, &(_, _, index)) in routes.iter().flatten().enumerate() {
                 for stream in &mut streams[route * n..(route + 1) * n] {
                     more |= stream.windows(index).1 > 2;
                     if !stream.extend(index, retry, reference.base_count())? {
-                        return Ok(Probe::Fallback);
+                        limited = true;
+                        break 'probe;
                     }
                     complete = complete.min(stream.complete);
                 }
@@ -710,7 +766,8 @@ impl Scratch {
                         &mut self.joins,
                         first + remaining,
                     ) {
-                        return Ok(Probe::Fallback);
+                        limited = true;
+                        break 'probe;
                     }
                     remaining -= self.joins.len() - first;
                     let mut valid = first;
@@ -730,7 +787,8 @@ impl Scratch {
                         for (i, stream) in group.iter().enumerate() {
                             let Some(mut arm) = stream.score(reference.packed_bases(), [x, y][i])
                             else {
-                                return Ok(Probe::Fallback);
+                                limited = true;
+                                break 'probe;
                             };
                             arm.start -= x - local;
                             if comparison != ComparisonPolicy::Dna {
@@ -763,7 +821,7 @@ impl Scratch {
                         if gap > config.search_policy.max_mate_gap
                             || hit.retained_ranges_change(evidence)
                         {
-                            return Ok(Probe::Fallback);
+                            break 'probe;
                         }
                     }
                     if hit.best.comparison == ComparisonPolicy::Dna
@@ -802,7 +860,10 @@ impl Scratch {
                 break;
             }
         }
-        Ok(Probe::Fallback)
+        if context.mode == super::model::AnalysisMode::Dna {
+            return Ok(Probe::Fallback);
+        }
+        rescue::ends(evidence, &query, reference, &routes, streams, limited)
     }
 }
 

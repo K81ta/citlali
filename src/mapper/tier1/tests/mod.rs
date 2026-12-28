@@ -17,7 +17,7 @@ impl Scratch {
         Ok(
             match self.search(evidence, context, config, memory, reserve)? {
                 Probe::Accepted(hit) => Some(hit),
-                Probe::Fallback | Probe::Refine(_) => None,
+                Probe::Fallback | Probe::Refine(_) | Probe::Limited(_) => None,
             },
         )
     }
@@ -1052,7 +1052,7 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
         let raw = batch.fragment(0).unwrap();
         let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        let Probe::Refine(Verified([Some((left, shifts)), right])) = scratch
+        let Probe::Refine(Verified([Some((left, shifts)), right, None, None])) = scratch
             .search(evidence, context, config(context), &memory, 0)
             .unwrap()
         else {
@@ -1107,7 +1107,8 @@ fn shifted_clip_hands_off_the_original_reverse_arms() {
             (windows, admitted, budget.snapshot().current_bytes)
         };
         let (ordinary, admission, retention) = discover(None);
-        let (refined, charged, retained) = discover(Some(Verified([Some((left, shifts)), right])));
+        let (refined, charged, retained) =
+            discover(Some(Verified([Some((left, shifts)), right, None, None])));
         let extra = arm_count * std::mem::size_of::<SeedAnchor>();
         assert_eq!((charged, retained), (admission + extra, retention + extra));
         assert_eq!(refined.anchors.len(), ordinary.anchors.len());
@@ -1375,4 +1376,133 @@ fn noisy_terminal_gaps_survive_overlap_refinement_in_both_orientations() {
             "{op:?}"
         );
     }
+}
+
+#[test]
+fn methylation_retries_are_disjoint_and_adjacent_to_each_end() {
+    for len in 50..=2 * MAX_READ {
+        let count = (len / CORE).min(6);
+        let starts: Vec<_> = (0..count).map(|i| core_start(len, i, count)).collect();
+        assert_eq!(starts[0], 0);
+        assert_eq!(starts[count - 1], len - CORE);
+        assert!(starts.windows(2).all(|w| w[0] + CORE <= w[1]));
+        if count >= 4 {
+            assert_eq!((starts[1], starts[count - 2]), (CORE, len - 2 * CORE));
+        }
+    }
+}
+
+#[test]
+fn methylation_core_needs_no_extension_but_a_flank_error_needs_both_sides() {
+    let mut stream = Stream::new();
+    stream.prepare(&[b'A'; 26], false, SearchSpace::C2t);
+    for phase in 0..5 {
+        let word = 3 + phase..19 + phase;
+        let support = |bases: &[u8]| stream.support(&pack(bases), 3, 3, 3, 26, word.clone());
+        let mut bases = [b'A'; 26];
+        bases[2] = b'N';
+        bases[23] = b'G';
+        assert_eq!(support(&bases), Some(3..23));
+        let error = if phase == 0 { 22 } else { 3 };
+        bases[error] = b'G';
+        assert_eq!(support(&bases), None);
+        bases[2] = b'A';
+        bases[23] = b'A';
+        assert_eq!(support(&bases), Some(0..26));
+        bases[error] = b'N';
+        assert_eq!(support(&bases), None);
+        bases[error] = b'A';
+        bases[word.start] = b'G';
+        assert_eq!(support(&bases), None);
+    }
+}
+
+#[test]
+fn methylation_split_ends_survive_failed_joins_in_both_orientations() {
+    let bases = random(1400);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::MethDirectional);
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let mut scratch = Scratch::default();
+    let left = [&bases[500..550], &bases[0..50]].concat();
+    let right = [&bases[900..950], &bases[1200..1250]].concat();
+    let mate = rc(&right);
+    let batch = InputReader::new(vec![fixture.input(&[(&left, &mate), (&mate, &left)])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    for (raw, reverse) in batch.fragments().zip([false, true]) {
+        let interpretation = context.interpreter.interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        assert_eq!(evidence.physical_overlap(), None);
+        let Probe::Refine(Verified(anchors)) = scratch
+            .search(evidence, context, config(context), &memory, 0)
+            .unwrap()
+        else {
+            panic!("expected four independent ends");
+        };
+        for (i, anchor) in anchors.into_iter().enumerate() {
+            let (a, shifts) = anchor.unwrap();
+            let source = if reverse { 3 - i } else { i };
+            let r = [500, 0, 900, 1200][source];
+            assert_eq!(a.orientation == GenomicOrientation::Reverse, reverse);
+            assert_eq!(a.raw_role, Some(ReadRole::ALL[i / 2]));
+            assert_eq!(a.mate, (i / 2) as u8);
+            assert_eq!(a.contig_id, 1);
+            assert_eq!(shifts.len(), 0);
+            assert!(a.physical.start <= 50 * i && a.physical.end >= 50 * (i + 1));
+            assert_eq!(
+                a.support_reference_start
+                    + if reverse {
+                        a.physical.end - 50 * (i + 1)
+                    } else {
+                        50 * i - a.physical.start
+                    } as u64,
+                r
+            );
+        }
+    }
+}
+
+#[test]
+fn methylation_truncation_and_witnesses_do_not_leak_across_preparations() {
+    let fixture = Fixture::new(&[b'A'; 300]);
+    let index = fixture
+        .indexes
+        .iter()
+        .find(|i| i.space() == SearchSpace::C2t)
+        .unwrap();
+    let mut stream = Stream::new();
+    stream.prepare(&[b'A'; 100], false, SearchSpace::C2t);
+    stream
+        .extend(index, false, fixture.reference.base_count())
+        .unwrap();
+    assert!(stream.limited);
+    assert_eq!(stream.complete, 0);
+    stream.prepare(&[b'G'; 100], true, SearchSpace::C2t);
+    assert!(!stream.limited);
+    assert_eq!(stream.end_count, [0; 2]);
+}
+
+#[test]
+fn frequent_methylation_phase_does_not_erase_another_phase_or_certify_the_window() {
+    let mut bases = vec![b'A'; 180_000];
+    bases[..2].fill(b'G');
+    let fixture = Fixture::new(&bases);
+    let index = fixture
+        .indexes
+        .iter()
+        .find(|i| i.space() == SearchSpace::C2t)
+        .unwrap();
+    assert_eq!(index.stride(), 3);
+    let mut stream = Stream::new();
+    stream.prepare(&bases[..100], false, SearchSpace::C2t);
+    stream
+        .window(index, 0, CORE, fixture.reference.base_count())
+        .unwrap();
+    assert!(stream.limited);
+    assert_eq!(stream.complete, 0);
+    assert_eq!(stream.end_count, [1, 0]);
+    assert_eq!(stream.ends[0][0], (3, 0, 0));
 }

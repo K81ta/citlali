@@ -2,6 +2,29 @@ use super::{SearchError, SearchSpace, INDEX_FILE_NAME};
 use std::path::{Path, PathBuf};
 
 const CONTEXT_BASES: u64 = 8;
+const METH_FLANK: u64 = 7;
+
+// Each ternary prefix has three children numbered 3 * parent + digit + 1.
+// The empty prefix is zero. Lengths 0..=7 use 3280 of the 4096 codes.
+// Unused codes decode as all padding, including for malformed index data.
+static FLANKS: [(u16, u16); 4096] = {
+    let mut table = [(u16::MAX, u16::MAX); 4096];
+    let mut code = 1;
+    while code < 3280 {
+        let mut prefix = code;
+        let (mut left, mut right) = (u16::MAX, u16::MAX);
+        while prefix != 0 {
+            let digit = ((prefix - 1) % 3) as u16;
+            left = (left << 2) | digit;
+            right = (right >> 2) | (digit << 14);
+            prefix = (prefix - 1) / 3;
+        }
+        table[code] = (left, right);
+        code += 1;
+    }
+    table
+};
+
 pub(super) const AMBIGUOUS: u8 = u8::MAX;
 
 pub(super) fn invalid(message: impl Into<String>) -> SearchError {
@@ -34,12 +57,29 @@ pub(super) fn put(bytes: &mut [u8], width: usize, value: u64) {
     bytes[..width].copy_from_slice(&value.to_le_bytes()[..width]);
 }
 
+#[inline]
+pub(super) fn decode_context(bytes: &[u8]) -> u32 {
+    if let &[a, b, c] = bytes {
+        let code = u32::from_le_bytes([a, b, c, 0]) as usize;
+        let left = FLANKS[code & 0xfff].0;
+        let right = FLANKS[code >> 12].1;
+        (u32::from(right) << 16) | u32::from(left)
+    } else {
+        number(bytes, 4) as u32
+    }
+}
+
+/// Decode one exact-width record, with its coordinate first.
+#[inline]
 pub(super) fn posting(bytes: &[u8], coordinate_width: usize) -> (u32, u64) {
-    if coordinate_width == 4 {
+    if bytes.len() == 8 {
         let pair = number(bytes, 8);
         ((pair >> 32) as u32, u64::from(pair as u32))
     } else {
-        (number(&bytes[8..], 4) as u32, number(bytes, 8))
+        (
+            decode_context(&bytes[coordinate_width..]),
+            number(bytes, coordinate_width),
+        )
     }
 }
 
@@ -50,20 +90,21 @@ pub(super) struct Geometry {
     pub key_count: u32,
     pub offset_width: usize,
     pub coordinate_width: usize,
+    pub context_width: usize,
     pub posting_bound: u64,
 }
 
 impl Geometry {
     pub(super) fn new(space: SearchSpace, base_count: u64) -> Self {
         let radix = space.radix();
-        let max_key_len = if space == SearchSpace::Dna { 12 } else { 15 };
+        let max_key_len = if space == SearchSpace::Dna { 12 } else { 16 };
         let key_len = base_count
             .max(1)
             .ilog(u64::from(radix))
             .saturating_sub(1)
             .clamp(8, max_key_len);
         // An odd reference stride covers all phases when every other query word is used.
-        let stride = ((key_len - 8) / 2) * 2 + 1;
+        let stride = (((key_len - 8) / 2) * 2 + 1).min(5);
         // Each contributing contig uses at least one full stride per posting.
         let posting_bound = base_count / u64::from(stride);
         Self {
@@ -72,6 +113,7 @@ impl Geometry {
             key_count: radix.pow(key_len),
             offset_width: width(posting_bound),
             coordinate_width: width(base_count.saturating_sub(1)),
+            context_width: if space == SearchSpace::Dna { 4 } else { 3 },
             posting_bound,
         }
     }
@@ -81,7 +123,7 @@ impl Geometry {
     }
 
     pub(super) fn posting_width(self) -> usize {
-        self.coordinate_width + 4
+        self.coordinate_width + self.context_width
     }
 
     pub(super) fn payload_size(self, posting_count: u64) -> Option<usize> {
@@ -129,6 +171,24 @@ impl<'a> PackedDigits<'a> {
         self.digits[usize::from((byte >> shift) & 15)]
     }
 
+    pub(super) fn methylation_context(&self, start: u64, after: u64, begin: u64, end: u64) -> u32 {
+        let left = self.prefix((begin.max(start.saturating_sub(METH_FLANK))..start).rev());
+        let right = self.prefix(after..end.min(after.saturating_add(METH_FLANK)));
+        (right << 12) | left
+    }
+
+    fn prefix(&self, positions: impl Iterator<Item = u64>) -> u32 {
+        let mut code = 0;
+        for position in positions {
+            let digit = self.at(position);
+            if digit == AMBIGUOUS {
+                break;
+            }
+            code = code * 3 + u32::from(digit) + 1;
+        }
+        code
+    }
+
     pub(super) fn context(&self, start: u64, after: u64, begin: u64, end: u64) -> u32 {
         let left = if start - begin >= CONTEXT_BASES {
             self.context_word(start - CONTEXT_BASES)
@@ -164,6 +224,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn methylation_prefixes_round_trip_with_padding_on_both_sides() {
+        for len in 0..=7 {
+            for mut value in 0..3_u32.pow(len) {
+                let mut packed = [0x11; 8];
+                let mut expected = u32::MAX;
+                for i in 0..len {
+                    let digit = value % 3;
+                    value /= 3;
+                    for pos in [7 - i, 8 + i] {
+                        let byte = &mut packed[pos as usize / 2];
+                        let shift = 4 * (1 - pos % 2);
+                        *byte = (*byte & !(15 << shift)) | ((1 << digit) << shift);
+                    }
+                    for shift in [2 * i, 30 - 2 * i] {
+                        expected ^= (3 ^ digit) << shift;
+                    }
+                }
+                let digits = PackedDigits::new(&packed, SearchSpace::C2t);
+                let len = u64::from(len);
+                let code = digits.methylation_context(8, 8, 8 - len, 8 + len);
+                assert_eq!(decode_context(&code.to_le_bytes()[..3]), expected);
+            }
+        }
+        for invalid in 3280..4096_u32 {
+            let code = invalid | (invalid << 12);
+            assert_eq!(decode_context(&code.to_le_bytes()[..3]), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn methylation_stops_at_first_ambiguity_or_seventh_base() {
+        // ACNC | ATNA. More distant bases beyond N must remain padding.
+        let digits = PackedDigits::new(&[0x12, 0xf2, 0x18, 0xf1], SearchSpace::G2a);
+        let code = digits.methylation_context(4, 4, 0, 8);
+        assert_eq!(decode_context(&code.to_le_bytes()[..3]), 0x2fff_fffd);
+        let digits = PackedDigits::new(&[0x11; 8], SearchSpace::G2a);
+        let code = digits.methylation_context(8, 8, 0, 16);
+        assert_eq!(decode_context(&code.to_le_bytes()[..3]), 0x0003_c000);
+    }
+
+    #[test]
+    fn capped_geometry_and_record_widths() {
+        for space in SearchSpace::ALL {
+            let dna = space == SearchSpace::Dna;
+            for (count, width) in [(1_u64 << 32, 4), ((1_u64 << 32) + 1, 8)] {
+                let g = Geometry::new(space, count);
+                assert_eq!(g.key_len, if dna { 12 } else { 16 });
+                assert_eq!(g.stride, 5);
+                assert_eq!(g.posting_width(), width + if dna { 4 } else { 3 });
+            }
+        }
+    }
+
+    #[test]
     fn every_word_length_uses_the_largest_allowed_odd_stride() {
         for (key_len, stride) in [
             (8, 1),
@@ -172,8 +286,9 @@ mod tests {
             (11, 3),
             (12, 5),
             (13, 5),
-            (14, 7),
-            (15, 7),
+            (14, 5),
+            (15, 5),
+            (16, 5),
         ] {
             let geometry = Geometry::new(SearchSpace::C2t, 3_u64.pow(key_len + 1));
             assert_eq!(
