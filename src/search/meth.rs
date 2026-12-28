@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub(crate) const HEADER_BYTES: usize = 32;
-pub(crate) const MAGIC: &[u8; 8] = b"CTLMETH2";
+pub(crate) const MAGIC: &[u8; 8] = b"CTLMETH1";
 
 pub(crate) const SYNCMER_K: usize = 13;
 pub(crate) const SYNCMER_S: usize = 7;

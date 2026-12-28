@@ -289,7 +289,7 @@ fn check_meth(bytes: &[u8], contigs: &[&[u8]], space: SearchSpace) {
             postings.extend_from_slice(&coord.to_le_bytes()[..coord_width as usize]);
         }
     }
-    assert_eq!(&bytes[..8], b"CTLMETH2");
+    assert_eq!(&bytes[..8], b"CTLMETH1");
     assert_eq!(
         bytes[8..16],
         [
@@ -359,7 +359,7 @@ fn converted_indexes_reject_invalid_headers_lengths_and_directories() {
             assert!(SearchIndex::open(&artifact, space, &reference).is_err());
         };
         let mut stale = original.clone();
-        stale[..8].copy_from_slice(b"CTLMETH1");
+        stale[..8].copy_from_slice(b"CTLMETH2");
         reject(&stale);
         for len in [0, 7, 31, 32, original.len() - 1] {
             reject(&original[..len]);
