@@ -4,6 +4,7 @@
 use super::{corridor::Hit, verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
 use crate::reference::CanonicalReference;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 pub(super) const W: usize = 16;
@@ -170,7 +171,7 @@ impl<'a> Band<'a> {
     }
 
     // Most projections need no padding. Only materialize truncated windows.
-    fn forward<'b>(&'b self, padded: &'b mut [u8; PADDED]) -> &'b [u8] {
+    fn forward<'b>(&'b self, padded: &'b mut MaybeUninit<[u8; PADDED]>) -> &'b [u8] {
         let len = self.profile.len + 2 * W;
         let start = self.origin.max(0) as usize;
         let skip = self.origin.min(0).unsigned_abs();
@@ -178,6 +179,7 @@ impl<'a> Band<'a> {
         if skip == 0 && available.len() >= len {
             return &available[..len];
         }
+        let padded = padded.write([0; PADDED]);
         let n = len.saturating_sub(skip).min(available.len());
         if n != 0 {
             padded[skip..skip + n].copy_from_slice(&available[..n]);
@@ -207,7 +209,7 @@ impl<'a> Band<'a> {
         rows: Range<usize>,
         last: usize,
     ) -> End {
-        let mut padded = [0; PADDED];
+        let mut padded = MaybeUninit::uninit();
         let reference = self.forward(&mut padded);
         let mut h = [0i16; WIDTH + 1];
         let mut up = [0i16; WIDTH + 1];
@@ -277,7 +279,7 @@ impl<'a> Band<'a> {
         if optimum == 0 {
             return None;
         }
-        let mut padded = [0; PADDED];
+        let mut padded = MaybeUninit::uninit();
         let reference = self.forward(&mut padded);
         let mut score = 0;
         let mut start = 0;
@@ -519,21 +521,9 @@ impl<'a> Band<'a> {
             let p = bytes[at..at + W].as_ptr().cast();
             _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(p) })
         };
-        // The screen pairs consecutive query bases with descending reference
-        // positions. Traceback uses the original forward slice instead.
-        let mut reverse = [0; PADDED];
-        let len = self.profile.len + 2 * W;
-        let lo = self.origin.max(0);
-        let hi = (self.origin + len as isize).min(self.reference.len() as isize);
-        if lo < hi {
-            let offset = len - (hi - self.origin) as usize;
-            for (dest, &b) in reverse[offset..]
-                .iter_mut()
-                .zip(self.reference[lo as usize..hi as usize].iter().rev())
-            {
-                *dest = b;
-            }
-        }
+        let mut padded = MaybeUninit::uninit();
+        let reference = self.forward(&mut padded);
+        let reverse = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
         let mut even = zero;
         let mut odd = zero;
         let mut odd_up = zero;
@@ -542,12 +532,13 @@ impl<'a> Band<'a> {
         let mut best_edge = 0i16;
         let mut best = zero;
         let p = self.profile;
-        // With padded query index a, lane x represents query index a+x
-        // and reversed reference index n+W-1-a+x. The even diagonal has
-        // 17 cells (including both +/-W), the intervening odd one has 16.
+        // Lane x pairs padded query index a+x with forward reference
+        // index a+W-x. The even diagonal also has a scalar cell at x=W.
         for a in 0..p.len + W {
-            let b = p.len + W - 1 - a;
-            let r = load(&reverse, b);
+            // SAFETY: the slice contains all 16 bytes, including in the last window.
+            let ptr = reference[a + 1..=a + W].as_ptr().cast();
+            let bytes = unsafe { _mm_loadu_si128(ptr) };
+            let r = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(bytes, reverse));
             let step = |at, diag, up, left| {
                 let q = load(&p.q, at);
                 let penalties = load(&p.costs, at);
@@ -565,7 +556,7 @@ impl<'a> Band<'a> {
             let (h, u, l) = step(a, even, up_shift(up), gap(odd, odd_left));
             even = h;
             let q = p.q[a + W];
-            let tail = reverse[b + W];
+            let tail = reference[a];
             // The last cell has no left predecessor inside the band.
             edge = if q == 0 || tail == 0 {
                 0
@@ -599,6 +590,52 @@ impl<'a> Band<'a> {
 mod tests {
     use super::*;
     use crate::mapper::engine::{Arm, GenomicOrientation};
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx2_scores_match_scalar_for_every_length_and_truncated_window() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 73u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for n in 1..=MAX_BASES {
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: [
+                    ChemistryComparison::Dna,
+                    ChemistryComparison::C2T,
+                    ChemistryComparison::G2A,
+                ][n % 3],
+            };
+            let raw: Vec<_> = (0..n).map(|_| b"ACGTN"[next() % 5]).collect();
+            let costs: Vec<_> = (0..n).map(|_| (next() % 12 + 2) as u8).collect();
+            let query = Prepared::new(arm, &raw, &costs, &std::array::from_fn(|i| i as u8));
+            let profile = Profile::new(&query);
+            let len = n + 2 * W;
+            let reference: Vec<_> = (0..len)
+                .map(|_| convert(b"ACGTN"[next() % 5], arm.chemistry))
+                .collect();
+            let start = 1 + next() % (len / 2);
+            let end = 1 + next() % (len / 2);
+            for (lo, hi) in [
+                (0, 0),
+                (start, 0),
+                (0, end),
+                (start, end),
+                (len, 0),
+                (0, len),
+            ] {
+                let band = Band::new(&profile, &reference[lo..len - hi], W as isize - lo as isize);
+                let expected = band.scalar::<false>(&mut []).score;
+                // SAFETY: checked AVX2 support above.
+                assert_eq!(unsafe { band.avx2() }, expected, "n={n}, lo={lo}, hi={hi}");
+            }
+        }
+    }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
@@ -669,7 +706,7 @@ mod tests {
             let optimum = end.score;
             let expected = band.trace_from(&scalar, end);
             if optimum > 0 {
-                let mut padded = [0; PADDED];
+                let mut padded = MaybeUninit::uninit();
                 // SAFETY: AVX2 checked above, optimum obtained from scalar DP.
                 let actual =
                     unsafe { band.trace_avx2(band.forward(&mut padded), &mut simd, optimum) };
