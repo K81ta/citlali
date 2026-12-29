@@ -774,9 +774,11 @@ fn retained_non_cpg_cannot_resolve_a_paralog_for_methylation() {
             assert_eq!(record.flags().is_reverse_complemented(), reverse);
             assert_eq!(
                 record.mapping_quality().unwrap().get(),
-                if paralog { 21 } else { 60 }
+                if paralog { 0 } else { 60 }
             );
-            assert_eq!(record.flags().is_duplicate(), name == "short");
+            // An all-tied source has no shared endpoint for grouping.
+            // Only the unique-reference control can mark the shorter copy.
+            assert_eq!(record.flags().is_duplicate(), !paralog && name == "short");
         }
 
         let cpg = gunzip(&root.join("out/methylation.CpG_report.txt.gz"));

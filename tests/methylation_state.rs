@@ -216,12 +216,13 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
     prepare_reference(root, &[("original", &original), ("copy", &copy)]);
     let reference = root.join("ref");
 
-    // The retained Cs give the ungapped winner a large lead on the original reads.
+    // At all four CA/TA differences, retention leaves the C2T score unchanged.
+    assert_eq!(convert(&original, false), convert(&copy, false));
     let reads = [root.join("r1.fq"), root.join("r2.fq")];
     let paths = reads.each_ref().map(|p| p.as_path());
-    for (name, molecule, mapq) in [
-        ("converted", convert(&original, false), 0),
-        ("retained", retained, 60),
+    for (name, molecule) in [
+        ("converted", convert(&original, false)),
+        ("retained", retained),
     ] {
         workflow::write_pair(
             paths,
@@ -246,7 +247,7 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
             .records()
             .map(|r| r.unwrap().mapping_quality().unwrap().get())
             .collect();
-        assert_eq!(qualities, [mapq; 2], "{name}");
+        assert_eq!(qualities, [0; 2], "{name}");
 
         let mut report = String::new();
         flate2::read::MultiGzDecoder::new(
@@ -442,7 +443,14 @@ fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
         for _ in 0..2 {
             let record = records.next().unwrap().unwrap();
             assert_eq!(record.reference_sequence_id().unwrap().unwrap(), 0);
-            assert!(record.mapping_quality().unwrap().get() >= 20);
+            // The first four decoys carry genuine mismatches. Only the
+            // CpG/TpG rival ties with the original under C2T.
+            let mapq = record.mapping_quality().unwrap().get();
+            if with_rival {
+                assert_eq!(mapq, 0);
+            } else {
+                assert!(mapq >= 20);
+            }
         }
         assert!(records.next().is_none());
         for file in ["methylation.cov.gz", "methylation.CX_report.txt.gz"] {
@@ -689,7 +697,12 @@ fn single_snp_in_a_large_repeat_leaves_search_limited() {
     assert!(read_coverage(root).is_empty());
 }
 
-fn rescued_r2(read: &[u8], copies: &[&[u8]], expected: usize) -> Vec<(usize, u64, u64)> {
+fn rescued_r2(
+    read: &[u8],
+    copies: &[&[u8]],
+    expected: usize,
+    expected_mapq: u8,
+) -> Vec<(usize, u64, u64)> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     // Only the rescued mate can contribute CpG calls.
@@ -714,24 +727,38 @@ fn rescued_r2(read: &[u8], copies: &[&[u8]], expected: usize) -> Vec<(usize, u64
         r2.alignment_start().unwrap().unwrap().get(),
         161 + expected * 70
     );
+    assert_eq!(r2.mapping_quality().unwrap().get(), expected_mapq);
     on_original(read_coverage(root))
 }
 
 #[test]
-fn symmetric_rescue_floor_preserves_the_ordinary_leader_in_either_order() {
+fn symmetric_rescue_preserves_the_converted_leader_in_either_order() {
     let read = b"GTTGTCGTTGACGAAGACGTAGACGGAATA";
-    let decoy = b"GTTGTTGTTGATGAAGATGTAGATGGAATA";
+    let exact = b"GTTGTTGTTGATGAAGATGTAGATGGAATA";
     let rival = b"GTTGTCGTTGGCGAAGACGAAGACGGAATA";
-    rescued_r2(read, &[decoy, rival], 1);
-    rescued_r2(read, &[rival, decoy], 0);
+    // Only C/T differs in the exact copy. The other copy has two
+    // nonconvertible substitutions, so swapping their order must move R2.
+    assert_eq!(convert(read, false), exact);
+    let converted = convert(rival, false);
+    let differences: Vec<_> = converted
+        .iter()
+        .zip(exact)
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a != b).then_some(i))
+        .collect();
+    assert_eq!(differences, [10, 19]);
+    for molecule in [read, exact] {
+        assert!(rescued_r2(molecule, &[exact, rival], 0, 60).is_empty());
+        assert!(rescued_r2(molecule, &[rival, exact], 1, 60).is_empty());
+    }
 }
 
 #[test]
 fn symmetric_rescue_keeps_the_cpg_copy_but_withholds_ambiguous_calls() {
     let read = b"AGTACGAGATCGGAGTA";
     let decoy = convert(read, false);
-    assert!(rescued_r2(read, &[&decoy, &decoy, read], 2).is_empty());
-    assert!(rescued_r2(read, &[read, &decoy, &decoy], 0).is_empty());
+    assert!(rescued_r2(read, &[&decoy, &decoy, read], 2, 0).is_empty());
+    assert!(rescued_r2(read, &[read, &decoy, &decoy], 0, 0).is_empty());
 }
 
 #[test]

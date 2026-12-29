@@ -666,7 +666,8 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
         ("late", true, 6),
         ("early", true, 6),
         ("unique", false, 0),
-        ("conversion-only", false, 6),
+        // C/T alone changes the displayed copy, never the three-letter score.
+        ("conversion-only", true, 6),
         ("late-high", true, 148),
     ] {
         let mut fasta = [b">true-a\n", true_copy.as_slice(), b"\n"].concat();
@@ -742,9 +743,17 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
             )
             .read_to_string(&mut coverage)
             .unwrap();
-            // Retained Cs distinguish the winner from the decoys in BAM.
-            // After conversion, the same observations fit every copy equally well.
-            let withheld = tied || decoys > 0;
+            // Even when retained Cs select the displayed copy, they do not
+            // resolve the tie for confidence or methylation.
+            let withheld = tied;
+            if case != "late-high" {
+                let report = read_report(&output, "run");
+                assert_eq!(
+                    report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
+                    u64::from(tied),
+                    "{case} {mode}"
+                );
+            }
             assert_eq!(
                 coverage.is_empty(),
                 withheld,
@@ -919,8 +928,25 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
     assert_eq!(report["mapping_summary"]["mapped"], 4);
     assert_eq!(
         report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
-        3
+        4
     );
+    // Restoring C at offset 49 cannot distinguish the two R2 copies.
+    // R1 remains informative in all four fragments.
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(out.join("alignments.bam"))
+        .unwrap();
+    let header = bam.read_header().unwrap();
+    let mut seen = [0; 2];
+    for record in bam.record_bufs(&header).map(Result::unwrap) {
+        let mate = usize::from(record.flags().is_last_segment());
+        seen[mate] += 1;
+        assert_eq!(record.mapping_quality().unwrap().get(), [60, 0][mate]);
+        assert_eq!(
+            record.data().get(b"ZT"),
+            Some(&noodles_sam::alignment::record_buf::data::field::Value::from(1u8))
+        );
+    }
+    assert_eq!(seen, [4, 4]);
     let execution = &report["execution_summary"];
     assert_eq!(execution["pat"]["patterns"], 0);
     let mut coverage = String::new();
@@ -946,7 +972,7 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
                 assert!(contexts[context]["unmethylated"].as_u64().unwrap() > 0);
             }
         }
-        if name == "both-tied-left" || name == "both-tied-right" {
+        if name.ends_with("-left") || name.ends_with("-right") {
             for context in ["cg", "chg", "chh", "unresolved"] {
                 assert_eq!(contexts[context]["methylated"], 0, "{name} {context}");
                 assert_eq!(contexts[context]["unmethylated"], 0, "{name} {context}");
