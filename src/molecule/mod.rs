@@ -29,9 +29,9 @@ pub struct MoleculeSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(test, derive(Serialize))]
 struct Candidate {
-    key: Vec<u8>,
+    key: [u8; MoleculeKey::MAX_BYTES],
+    key_len: u8,
     payload: CandidatePayload,
 }
 
@@ -56,7 +56,7 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.extend(&candidate.key)
+        out.extend(&candidate.key[..usize::from(candidate.key_len)])
     }
     fn encode_tie_key(
         &self,
@@ -157,7 +157,7 @@ pub(crate) struct Prepared {
     /// These bypass grouping, which later supplies the duplicate state of the record.
     pub(crate) bam: Vec<BamRecord>,
     /// The second end of a pair, sorted apart from its key.
-    blocked: Option<Vec<u8>>,
+    blocked: Option<[u8; MoleculeKey::MARKER_BYTES]>,
     candidate: Option<Candidate>,
     unavailable_key: Option<KeyUnavailableReason>,
     /// Evidence that bypasses grouping, with the ordinal of its record.
@@ -166,19 +166,15 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     pub(crate) fn heap_bytes(&self) -> usize {
-        let mut bytes = self.blocked.as_ref().map_or(0, Vec::capacity);
-        let mut evidence = self.ungrouped.as_ref().map(|(evidence, _)| evidence);
-        if let Some(candidate) = &self.candidate {
-            bytes += candidate.key.capacity();
-            if let CandidatePayload::Fragment {
-                evidence: calls, ..
-            } = &candidate.payload
-            {
-                evidence = Some(calls);
-            }
-        }
+        let evidence = match &self.candidate {
+            Some(Candidate {
+                payload: CandidatePayload::Fragment { evidence, .. },
+                ..
+            }) => Some(evidence),
+            _ => self.ungrouped.as_ref().map(|(evidence, _)| evidence),
+        };
         let rows: usize = self.bam.iter().map(BamRecord::heap_bytes).sum();
-        bytes + vec_bytes(&self.bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
+        vec_bytes(&self.bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
     }
 }
 
@@ -214,8 +210,10 @@ impl Grouping {
             }
         };
         prepared.blocked = key.second_end_marker();
+        let (key, key_len) = key.encode();
         prepared.candidate = Some(Candidate {
-            key: key.encode(),
+            key,
+            key_len,
             payload: CandidatePayload::Fragment {
                 has_confident_source: record.has_confident_source(),
                 phred_total: record.placed_quality_total(),
@@ -249,9 +247,14 @@ impl<'a> MoleculeConsumer<'a> {
             self.unavailable_keys.add_unavailable(reason);
         }
         self.eligible_fragments += u64::from(prepared.candidate.is_some());
-        let blocked = prepared.blocked.map(|key| Candidate {
-            key,
-            payload: CandidatePayload::EndpointBlocked,
+        let blocked = prepared.blocked.map(|marker| {
+            let mut key = [0; MoleculeKey::MAX_BYTES];
+            key[..marker.len()].copy_from_slice(&marker);
+            Candidate {
+                key,
+                key_len: marker.len() as u8,
+                payload: CandidatePayload::EndpointBlocked,
+            }
         });
         for candidate in blocked.into_iter().chain(prepared.candidate) {
             sorter.push(candidate).map_err(|error| error.to_string())?;
@@ -288,6 +291,9 @@ impl<'a> MoleculeConsumer<'a> {
             }),
             ..Default::default()
         };
+        if let Some(meth) = meth.as_deref_mut() {
+            meth.set_eligible_fragments(self.eligible_fragments)?;
+        }
         let mut group_ordinal = 0_u64;
         let mut pending = None::<PendingGroup>;
         // Only the current group's key must survive past a merge callback.
@@ -416,6 +422,12 @@ fn emit(
 mod tests {
     use super::*;
 
+    fn padded(bytes: &[u8]) -> [u8; MoleculeKey::MAX_BYTES] {
+        let mut key = [0; MoleculeKey::MAX_BYTES];
+        key[..bytes.len()].copy_from_slice(bytes);
+        key
+    }
+
     #[test]
     fn copies_only_need_a_valid_rank_and_ordinal() {
         let mut tie = [0; 17];
@@ -436,12 +448,13 @@ mod tests {
 
     #[test]
     fn pair_and_blocking_marker_only_store_evidence_in_the_payload() {
-        let mut key = vec![0; 1 + 2 * MoleculeKey::END_BYTES];
+        let mut key = [0; MoleculeKey::MAX_BYTES];
         key[MoleculeKey::END_BYTES + 1..].fill(1);
-        let mut marker = key[MoleculeKey::END_BYTES + 1..].to_vec();
-        marker.push(1);
+        let mut marker = [0; MoleculeKey::MAX_BYTES];
+        marker[..MoleculeKey::MARKER_BYTES].fill(1);
         let pair = |confident, quality, ordinal| Candidate {
-            key: key.clone(),
+            key,
+            key_len: key.len() as u8,
             payload: CandidatePayload::Fragment {
                 has_confident_source: confident,
                 phred_total: quality,
@@ -452,12 +465,17 @@ mod tests {
         let best = pair(true, 12000, 99_999_999);
         let marker = Candidate {
             key: marker,
+            key_len: MoleculeKey::MARKER_BYTES as u8,
             payload: CandidatePayload::EndpointBlocked,
         };
         // Use the previous postcard representation as the byte-count baseline.
         let old_payload = [&best, &marker]
             .into_iter()
-            .map(|row| postcard::to_allocvec(row).unwrap().len())
+            .map(|row| {
+                postcard::to_allocvec(&(&row.key[..usize::from(row.key_len)], &row.payload))
+                    .unwrap()
+                    .len()
+            })
             .sum::<usize>();
         let input = [
             pair(false, u64::MAX, 0),
@@ -495,7 +513,8 @@ mod tests {
                         }
                     }
                     let row = Candidate {
-                        key: key.to_vec(),
+                        key: padded(key),
+                        key_len: key.len() as u8,
                         payload,
                     };
                     if row == input[4] || row == input[1] {
@@ -516,7 +535,8 @@ mod tests {
     #[test]
     fn a_fragment_length_category_survives_candidate_spill() {
         let candidate = |ordinal, evidence| Candidate {
-            key: vec![0],
+            key: [0; MoleculeKey::MAX_BYTES],
+            key_len: 1,
             payload: CandidatePayload::Fragment {
                 has_confident_source: true,
                 phred_total: 100,
@@ -547,7 +567,8 @@ mod tests {
         sorter
             .finish_borrowed(|key, tie, payload| {
                 read.push(Candidate {
-                    key: key.to_vec(),
+                    key: padded(key),
+                    key_len: key.len() as u8,
                     payload: CandidatePayload::decode(tie, payload, true)?,
                 });
                 Ok(())

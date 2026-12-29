@@ -16,17 +16,14 @@ pub(super) struct WorkerScratch {
     memory: Option<MemoryAccount>,
 }
 
-/// The methylation evidence API takes an owned record. Keep its five byte
-/// buffers here, independently of the BAM encoder's orientation buffers.
 #[derive(Default)]
 pub(crate) struct ProjectionScratch {
     pub(crate) bam: crate::output::bam::BamProjectionScratch,
-    pub(crate) bytes: [Vec<u8>; 5],
 }
 
 impl ProjectionScratch {
     fn capacity(&self) -> usize {
-        self.bam.heap_bytes() + self.bytes.iter().map(Vec::capacity).sum::<usize>()
+        self.bam.heap_bytes()
     }
 }
 
@@ -76,7 +73,7 @@ impl MappingWorkers<'_> {
             finish = finish.max(work);
             overlap = overlap.max(FragmentInterpreter::workspace_bytes(raw));
             // Sequence/quality in both orientations, reference, MD and
-            // CIGAR buffers, plus the owned methylation evidence copy.
+            // CIGAR buffers.
             projection = projection.max(
                 bases
                     .saturating_mul(16)

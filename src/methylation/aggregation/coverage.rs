@@ -4,9 +4,9 @@ use std::io::{BufWriter, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
+use super::cpg_counts::canonical_cpg;
 use super::cytosine_report::{CpgReportWriter, CxReportWriter};
 use super::{BismarkCoverageConfig, ContigCursor, MethylationSiteKey, SiteAggregationError};
-use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::output::bgzf::{
     acquire_worker_memory, partition_table_threads, workers_for_background_threads, BgzfWriter,
@@ -180,11 +180,7 @@ impl MergedCoverageWriter<'_> {
         methylated: u64,
         unmethylated: u64,
     ) -> Result<(), String> {
-        let start = match key.genomic_orientation {
-            GenomicOrientation::Forward => key.reference_coordinate,
-            // The context check has established a C before this G.
-            GenomicOrientation::Reverse => key.reference_coordinate - 1,
-        };
+        let start = canonical_cpg(key.reference_coordinate, key.genomic_orientation);
         if let Some((contig, position, counts)) = &mut self.pending
             && (*contig, *position) == (key.contig_id, start)
         {

@@ -105,6 +105,15 @@ pub(super) struct CpgCounts<'a> {
 }
 
 impl<'a> CpgCounts<'a> {
+    pub(super) fn prefer_sorter(
+        reference: &CanonicalReference,
+        eligible_fragments: u64,
+    ) -> Result<bool, String> {
+        // Preserve the array's overflow check when one strand could reach the limit.
+        Ok(eligible_fragments < u64::from(NO_CALL)
+            && eligible_fragments * 10 < reference.cpg_count().map_err(|e| e.to_string())?)
+    }
+
     /// `None` if the array would take too much of the memory that the sorts need.
     pub(super) fn new(
         reference: &'a CanonicalReference,
