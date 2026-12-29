@@ -7,14 +7,10 @@ use crate::fragment_record::{
     ChemistryComparison, FragmentRecord, MIN_CORRESPONDENCE_QUALITY,
 };
 use crate::input::ReadRole;
-use crate::mapper::finalizer::borrow_record_shell;
 use crate::mapper::mapq::MapqEvidence;
+use crate::mapper::record::build_record_shell;
 #[cfg(any(test, feature = "diagnostics"))]
-use crate::mapper::{
-    finalizer::PlacementEvidence,
-    mapq::{ComponentAssignment, ComponentAssignmentPiece, ComponentConfidence},
-    model::SegmentTransitionKind,
-};
+use crate::mapper::{model::SegmentTransitionKind, record::PlacementEvidence};
 use crate::reference::CanonicalReference;
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -295,7 +291,7 @@ fn shared_ranges(
     shared
 }
 
-// The prototype uses six score units per twenty Phred. Keep the fixed-point
+// The engine uses six score units per twenty Phred. Keep the fixed-point
 // diagnostic evidence and the MAPQ presented in BAM in the same units.
 fn confidence(
     best: i32,
@@ -331,41 +327,6 @@ fn aligned(source: &AlignedSource) -> u64 {
         .filter(|i| i.is_match())
         .map(|i| u64::from(i.length))
         .sum()
-}
-
-#[cfg(any(test, feature = "diagnostics"))]
-fn component(source: &AlignedSource, evidence: MapqEvidence) -> ComponentConfidence {
-    let pieces = source
-        .intervals
-        .iter()
-        .filter(|i| i.is_match())
-        .map(|i| {
-            let reference_range = i.reference_start..i.reference_end();
-            let shared_reference_range = match &source.acceptance {
-                Some(BaseAcceptance::Shared(ranges)) => ranges.iter().find_map(|r| {
-                    let overlap =
-                        r.start.max(reference_range.start)..r.end.min(reference_range.end);
-                    (!overlap.is_empty()).then_some(overlap)
-                }),
-                _ => None,
-            };
-            ComponentAssignmentPiece {
-                reference_range,
-                shared_reference_range,
-                raw_intervals: ReadRole::ALL.map(|role| {
-                    let range = i.read_range(role, source.orientation.reverses(role))?;
-                    Some(range.start as usize..range.end as usize)
-                }),
-            }
-        })
-        .collect();
-    ComponentConfidence {
-        assignment: ComponentAssignment {
-            chemistry: source.chemistry,
-            pieces,
-        },
-        evidence,
-    }
 }
 
 /// Insertion shifts preserve the three-letter score as long as the incoming
@@ -494,7 +455,7 @@ pub(crate) fn capture<'a>(
     uncertain_tail: bool,
     limited_overlap: bool,
 ) -> CapturedFragmentRecord<&'a [u8]> {
-    let mut record = borrow_record_shell(evidence);
+    let mut record = build_record_shell(evidence);
     record.search_limited = limited_overlap || unseen_bound.is_some();
     #[cfg(any(test, feature = "diagnostics"))]
     let mut diagnostics = PlacementEvidence {
@@ -545,7 +506,7 @@ pub(crate) fn capture<'a>(
             margin,
             count,
         );
-        record.mapq = ev.mapq(false, record.equal_best_distinct_identity);
+        record.mapq = ev.mapq(record.equal_best_distinct_identity);
         #[cfg(any(test, feature = "diagnostics"))]
         {
             diagnostics.fragment = Some(ev);
@@ -581,7 +542,7 @@ pub(crate) fn capture<'a>(
                 record.raw_read(role).map(|r| r.sequence)
             });
             selected.tied = competitor == Some(best.score);
-            selected.mapq = support.mapq(false, selected.tied);
+            selected.mapq = support.mapq(selected.tied);
             mask_insertions(&record, &mut selected);
             let blocked = bounds.map(|b| b.is_some_and(|s| best.score.saturating_sub(s) < margin));
             if blocked != [true, true] && support.support_cap >= MIN_CORRESPONDENCE_QUALITY {
@@ -604,7 +565,7 @@ pub(crate) fn capture<'a>(
                 mask_insertions(&record, &mut selected);
             }
             #[cfg(any(test, feature = "diagnostics"))]
-            diagnostics.sources.push(component(&selected, support));
+            diagnostics.sources.push(support);
             record.sources.push(selected);
         }
         #[cfg(any(test, feature = "diagnostics"))]
@@ -714,7 +675,7 @@ mod tests {
         };
         assert_eq!((left.unclipped_5p, right.unclipped_5p), (100, 280));
         assert_eq!((record.mapq, record.sources[0].mapq), (60, 60));
-        assert_eq!(captured.evidence().sources[0].evidence.aligned_atoms, 154);
+        assert_eq!(captured.evidence().sources[0].aligned_atoms, 154);
     }
 
     #[test]

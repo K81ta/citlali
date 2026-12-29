@@ -3,14 +3,13 @@
 use super::banded_sw::{convert, Band, Profile, Trace, W};
 use super::{keys::Keys, verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
+use crate::mapper::policy::scaled;
 use crate::reference::CanonicalReference;
 use crate::search::SearchIndex;
 use std::cmp::Reverse;
 use std::ops::Range;
 
-const LOCAL: u64 = crate::mapper::policy::SearchPolicy::MAX_LOCAL_GAP;
-const MAX_PEAKS: usize = 16;
-const MAX_HITS: usize = 8;
+const LOCAL: u64 = crate::mapper::policy::MAX_LOCAL_GAP;
 const KEEP_WITHIN: i32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,9 +201,7 @@ impl Corridor {
         if index.space() != query.arm.space() {
             return;
         }
-        let Some(index) = index.meth() else {
-            return;
-        };
+
         let mut keys = Keys::default();
         keys.prepare(query.arm, query.bases(), query.quality());
         for key in keys.items() {
@@ -390,9 +387,10 @@ impl Corridor {
                 }
             }
         }
-        if self.peaks.len() > MAX_PEAKS && self.peaks[0].0 != Reverse(0) {
-            self.peaks.select_nth_unstable(MAX_PEAKS);
-            self.peaks.truncate(MAX_PEAKS);
+        let max_peaks = scaled(16, 4);
+        if self.peaks.len() > max_peaks && self.peaks[0].0 != Reverse(0) {
+            self.peaks.select_nth_unstable(max_peaks);
+            self.peaks.truncate(max_peaks);
         }
         self.peaks.sort_unstable();
         self.screens.clear();
@@ -421,7 +419,7 @@ impl Corridor {
         };
         for i in 0..self.screens.len() {
             let (Reverse(score), start) = self.screens[i];
-            if best - score > KEEP_WITHIN || self.hits.len() == MAX_HITS {
+            if best - score > KEEP_WITHIN || self.hits.len() == scaled(8, 4) {
                 break;
             }
             let Some(offset) = self.window_for(

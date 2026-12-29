@@ -157,55 +157,21 @@ impl WordCounts {
     }
 }
 
-/// Fate of the examined occurrences of one posting list.
-#[derive(Default)]
-pub(crate) struct WordTally {
-    dropped: u64,
-    below_minimum: u64,
-}
-
-impl WordTally {
-    #[cfg(test)]
-    pub(crate) fn dropped(&mut self, score: usize, minimum: usize) {
-        self.dropped += 1;
-        self.below_minimum += u64::from(score < minimum);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn displaced(&mut self, hits: usize) {
-        self.dropped += hits as u64;
-    }
-
-    pub(crate) fn finish(self, occurrences: usize, available: usize, examined: usize) {
-        mapping(|trace| {
-            trace.primary_words.add(&WordCounts {
-                words: 1,
-                occurrences: occurrences as u64,
-                true_truncation_occurrences: (available - examined) as u64,
-                flank_rejected_occurrences: (occurrences - available) as u64,
-                maximal_flank_dropped_hits: self.dropped,
-                below_minimum_flank_hits: self.below_minimum,
-            });
+/// Record one arm's syncmer probes, including runs omitted at the repeat cap.
+pub(crate) fn words([words, occurrences, examined]: [usize; 3], overflow: bool) {
+    mapping(|trace| {
+        trace.primary_words.add(&WordCounts {
+            words: words as u64,
+            occurrences: occurrences as u64,
+            true_truncation_occurrences: (occurrences - examined) as u64,
+            ..Default::default()
         });
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn thinned(hits: usize) {
-    mapping(|trace| trace.thinned_hits += hits as u64);
-}
-
-pub(crate) fn seed_limit_reached() {
-    mapping(|trace| trace.seed_limit_reached = true);
+        trace.seed_limit_reached |= overflow;
+    });
 }
 
 pub(crate) fn anchor_budget_reached() {
     mapping(|trace| trace.anchor_budget_reached = true);
-}
-
-/// Anchors of mates found beside the other mate.
-pub(crate) fn rescued(anchors: usize) {
-    mapping(|trace| trace.rescued_anchors += anchors);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -214,7 +180,6 @@ pub(crate) enum AnchorOrigin {
     Primary,
     Rescue,
     Injected,
-    Tier1,
 }
 
 #[derive(Serialize)]
@@ -231,27 +196,12 @@ pub(crate) struct AnchorTrace {
     pub(crate) subsampled: bool,
 }
 
-/// Anchors arrive in retained order: primary, rescue, injected, then verified Tier 1 arms.
-pub(crate) fn anchors(mut anchors: Vec<AnchorTrace>, injected: usize, discovered: usize) {
+pub(crate) fn anchors(anchors: Vec<AnchorTrace>) {
     mapping(|trace| {
-        let found = discovered - injected;
-        // Rescue counts add up over the searches of a fragment.
-        let known = trace
-            .anchors
+        trace.rescued_anchors += anchors
             .iter()
-            .filter(|a| a.origin == AnchorOrigin::Rescue);
-        let primary = found - (trace.rescued_anchors - known.count());
-        for (i, anchor) in anchors.iter_mut().enumerate() {
-            anchor.origin = if i < primary {
-                AnchorOrigin::Primary
-            } else if i < found {
-                AnchorOrigin::Rescue
-            } else if i < discovered {
-                AnchorOrigin::Injected
-            } else {
-                AnchorOrigin::Tier1
-            };
-        }
+            .filter(|a| a.origin == AnchorOrigin::Rescue)
+            .count();
         trace.anchors.extend(anchors);
     });
 }
@@ -313,18 +263,17 @@ pub(crate) struct WitnessReadTrace {
 
 impl SpanTrace {
     pub(crate) fn new(
-        span: crate::mapper::placement::CanonicalSpan,
-        comparison: ComparisonPolicy,
+        source: &AlignedSource,
         query_length: usize,
         gap_band: [usize; 2],
         reads: [Option<WitnessReadTrace>; 2],
     ) -> Self {
         Self {
-            contig: contig_name(span.contig),
-            start: span.start,
-            end: span.end,
-            orientation: strand(span.orientation),
-            comparison: comparison_name(comparison),
+            contig: contig_name(source.contig_id),
+            start: source.intervals[0].reference_start,
+            end: source.intervals.last().unwrap().reference_end(),
+            orientation: strand(source.orientation),
+            comparison: chemistry_name(source.chemistry),
             query_length,
             gap_band,
             reads,
@@ -382,72 +331,11 @@ struct MaskCounts {
     state_dependent: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Mask {
-    MicrohomologyShift,
-    UncertainExtension,
-    UnanchoredTail,
-}
-
-/// Count an atom for the first pass that withdraws it.
-pub(crate) fn masked(pass: Mask, certain: bool) {
-    if !certain {
-        return;
-    }
-    mapping(|trace| {
-        *match pass {
-            Mask::MicrohomologyShift => &mut trace.masked_atoms.microhomology_shift,
-            Mask::UncertainExtension => &mut trace.masked_atoms.uncertain_extension,
-            Mask::UnanchoredTail => &mut trace.masked_atoms.unanchored_tail,
-        } += 1;
-    });
-}
-
-/// Count only certain atoms that passed the original confidence test.
-pub(crate) fn trace_state_dependent(source: &AlignedSource, shared: &[std::ops::Range<u64>]) {
-    mapping(|trace| {
-        for interval in source.intervals.iter().filter(|i| i.is_certain()) {
-            let coordinates = interval.reference_start..interval.reference_end();
-            trace.masked_atoms.state_dependent += coordinates
-                .filter(|&coord| {
-                    source.accepts(coord) && !shared.iter().any(|r| r.contains(&coord))
-                })
-                .count() as u64;
-        }
-    });
-}
-
 /// Start the trace of the next fragment on this worker.
 pub(crate) fn begin_mapping() {
     if SESSION.get().is_some() {
         MAPPING.set(Some(Box::default()));
     }
-}
-
-/// Counts of a trace on this thread, for tests without a session.
-#[cfg(test)]
-pub(crate) struct SearchCounts {
-    pub(crate) dropped: u64,
-    pub(crate) below_minimum: u64,
-    pub(crate) thinned: u64,
-}
-
-#[cfg(test)]
-pub(crate) fn begin_test() {
-    MAPPING.set(Some(Box::default()));
-}
-
-#[cfg(test)]
-pub(crate) fn search_counts() -> SearchCounts {
-    let mut counts = None;
-    mapping(|trace| {
-        counts = Some(SearchCounts {
-            dropped: trace.primary_words.maximal_flank_dropped_hits,
-            below_minimum: trace.primary_words.below_minimum_flank_hits,
-            thinned: trace.thinned_hits,
-        });
-    });
-    counts.expect("a trace")
 }
 
 pub(crate) fn finish_mapping(ordinal: u64) {
@@ -484,7 +372,7 @@ struct SegmentTrace {
     evidence: MapqEvidence,
 }
 
-fn chemistry_name(chemistry: ChemistryComparison) -> &'static str {
+pub(crate) fn chemistry_name(chemistry: ChemistryComparison) -> &'static str {
     match chemistry {
         ChemistryComparison::Dna => "DNA",
         ChemistryComparison::C2T => "C2T",
@@ -532,7 +420,7 @@ pub(crate) fn record(captured: &CapturedFragmentRecord<impl std::ops::Deref<Targ
                 orientation: strand(source.orientation),
                 comparison: chemistry_name(source.chemistry),
                 mapq: source.mapq,
-                evidence: component.evidence,
+                evidence: *component,
             })
             .collect(),
         transitions: (evidence.transitions.iter())

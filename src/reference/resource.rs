@@ -1,8 +1,8 @@
 use super::contigs::{base_count, ContigRecord};
 use super::error::{resource, Result};
 use crate::runtime::budget::resolve_memory_budget;
-use crate::search::meth::sharded_memory_bound;
-use crate::search::{build_memory_bound, SearchSpace};
+use crate::search::meth::{build_memory_bound, sharded_memory_bound};
+use crate::search::SearchSpace;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -52,8 +52,9 @@ pub(super) fn plan_reference_resources(
     let threads = request.threads.unwrap_or(available).min(available);
     let genome = canonical_memory_bytes(contigs)?;
     let bases = base_count(contigs);
-    for &space in selected {
-        let bytes = build_memory_bound(space, bases)
+    // All Format-5 components use the same geometry and are built sequentially.
+    if let Some(&space) = selected.first() {
+        let bytes = build_memory_bound(bases)
             .ok_or_else(|| resource("search index exceeds platform address space"))?;
         let needed = with_reserve(genome + bytes);
         if needed > budget {
@@ -121,11 +122,7 @@ mod tests {
     }
 
     fn smallest_budget(base_length: u64) -> u64 {
-        let largest = SearchSpace::ALL
-            .iter()
-            .map(|&space| build_memory_bound(space, base_length).unwrap())
-            .max()
-            .unwrap();
+        let largest = build_memory_bound(base_length).unwrap();
         with_reserve(canonical_memory_bytes(&contigs(base_length)).unwrap() + largest)
     }
 

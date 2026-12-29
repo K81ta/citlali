@@ -5,7 +5,7 @@ use super::corridor::Hit;
 use super::verify::{Evidence, Prepared};
 use super::{Arm, ChemistryComparison, GenomicOrientation, MAX_BASES};
 use crate::fragment_record::{AlignedOp, AnalysisMode};
-use crate::mapper::policy::ProductionMappingPolicy;
+
 use crate::reference::CanonicalReference;
 use std::ops::Range;
 
@@ -48,11 +48,18 @@ pub(crate) struct Resolution {
     pub(crate) alternatives: Vec<Resolution>,
 }
 
-/// The production policy includes a reference-dependent validity floor,
-/// gap open and junction cost. Convert its Q32 scores to +2/match units.
+/// Charge the reference search, gap opening and junction in Q32 nats,
+/// rounding once into the engine's two units per match.
 pub(super) fn global_split(mode: AnalysisMode, bases: u64) -> i32 {
-    let policy = ProductionMappingPolicy::for_reference(mode, bases);
-    policy.score.segment_open_cost.div_ceil(1 << 31) as i32
+    const LN_TWO: u64 = 2_977_044_472;
+    let strands = if mode == AnalysisMode::Meth { 2 } else { 1 };
+    let bits = u64::from(u64::BITS - bases.saturating_sub(1).leading_zeros()) + strands;
+    let junction = if mode == AnalysisMode::Dna {
+        2 << 32
+    } else {
+        LN_TWO
+    };
+    ((bits * LN_TWO + (7 << 32)).max(12 << 32) + junction).div_ceil(1 << 31) as i32
 }
 
 /// The extra origin pays its genome-wide search cost plus ceil(log2(n+1))

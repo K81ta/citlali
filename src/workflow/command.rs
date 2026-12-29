@@ -12,7 +12,6 @@ use crate::fragment_record::{
     MoleculeGroupingPolicy, ReadGroupOverrides, RunSemanticCatalog, SamPlatform,
 };
 use crate::input::{FastqInput, ReadRole};
-use crate::mapper::policy::ProductionMappingPolicy;
 use crate::mapper::production::runtime_config;
 use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
@@ -258,12 +257,7 @@ pub(super) fn open_mapping(
         ),
         error => error.to_string(),
     })?;
-    let production = ProductionMappingPolicy::for_reference(
-        mode,
-        reference.contigs().iter().map(|c| c.base_length).sum(),
-    );
-    let (runtime, streaming_bytes) =
-        runtime_config(production, max_mate_gap, threads, working.with_indexes)?;
+    let (runtime, streaming_bytes) = runtime_config(max_mate_gap, threads, working.with_indexes)?;
     Ok(OpenedMapping {
         reference,
         indexes,

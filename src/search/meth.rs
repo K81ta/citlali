@@ -1,8 +1,7 @@
 //! Format-5 centered Open Syncmers with a shared compact 34-bit radix index.
 //! DNA encodes 17 bases exactly. Converted spaces encode a Huffman prefix.
 
-use super::format::{index_path, invalid, number, put, AMBIGUOUS};
-use super::{Result, SearchError, SearchSpace};
+use super::{index_path, Result, SearchError, SearchSpace};
 use crate::reference::CanonicalReference;
 use crate::runtime::prefetch::prefetch;
 use memmap2::{Mmap, MmapOptions};
@@ -33,10 +32,11 @@ pub(crate) const SYNCMER_OFFSET: usize = 3; // 0-based center of 7 internal 7-me
 const MIN_DIR_BITS: u8 = 8;
 const MAX_DIR_BITS: u8 = 26;
 const LINEAR_BUCKET_LIMIT: usize = 32;
-const DISJOINT_ANCHOR_GAP: usize = 20;
-const COMPLETE_ANCHORS: usize = 2;
-const DIRECTORY_LEAD: usize = 16;
-const POSTINGS_LEAD: usize = 6;
+const AMBIGUOUS: u8 = u8::MAX;
+
+fn invalid(message: impl Into<String>) -> SearchError {
+    SearchError::Invalid(message.into())
+}
 
 const IO_CHUNK: usize = 1024 * 1024;
 const BATCH: usize = 64 * 1024;
@@ -248,14 +248,14 @@ impl MethGeometry {
 
     #[inline]
     fn offset(self, directory: &[u8], index: usize) -> usize {
-        number(
+        read_uint(
             &directory[index * usize::from(self.offset_width)..],
             usize::from(self.offset_width),
         ) as usize
     }
 }
 
-pub(super) fn build_memory_bound(base_count: u64) -> Option<u64> {
+pub(crate) fn build_memory_bound(base_count: u64) -> Option<u64> {
     let geometry = MethGeometry::new(base_count);
     Some(geometry.payload_size(geometry.posting_bound)? as u64)
 }
@@ -837,8 +837,8 @@ pub(crate) fn build_component(
     scan_reference(reference, &digits, &mut buf, 0..base_count, |key, _| {
         let (bucket, _) = geometry.split_key(key.permuted);
         let cell = &mut directory[(bucket + 1) * offset_width..];
-        let count = number(cell, offset_width);
-        put(cell, offset_width, count + 1);
+        let count = read_uint(cell, offset_width);
+        write_uint(cell, offset_width, count + 1);
         Ok(())
     })?;
 
@@ -847,8 +847,8 @@ pub(crate) fn build_component(
     for block in directory.chunks_mut(BATCH * offset_width) {
         check_cancelled()?;
         for cell in block.chunks_exact_mut(offset_width) {
-            posting_count += number(cell, offset_width);
-            put(cell, offset_width, posting_count);
+            posting_count += read_uint(cell, offset_width);
+            write_uint(cell, offset_width, posting_count);
         }
     }
     if posting_count > geometry.posting_bound {
@@ -870,8 +870,8 @@ pub(crate) fn build_component(
         |key, global_pos| {
             let (bucket, tag) = geometry.split_key(key.permuted);
             let cell = &mut directory[(bucket + 1) * offset_width..];
-            let offset = number(cell, offset_width) - 1;
-            put(cell, offset_width, offset);
+            let offset = read_uint(cell, offset_width) - 1;
+            write_uint(cell, offset_width, offset);
             let record = &mut postings[offset as usize * posting_width..];
             write_uint(record, tag_width, u64::from(tag));
             write_uint(&mut record[tag_width..], coord_width, global_pos);
@@ -882,7 +882,7 @@ pub(crate) fn build_component(
     // Shifting completed end cursors restores bucket start offsets.
     directory.copy_within(offset_width.., 0);
     let last = directory.len() - offset_width;
-    put(&mut directory[last..], offset_width, posting_count);
+    write_uint(&mut directory[last..], offset_width, posting_count);
 
     sort_buckets(&directory, &mut postings, geometry, workers)?;
 
@@ -937,7 +937,7 @@ fn sort_buckets(
     for block in directory[offset_width..].chunks(BATCH * offset_width) {
         check_cancelled()?;
         for offset in block.chunks_exact(offset_width) {
-            let end = (number(offset, offset_width) as usize - first) * posting_width;
+            let end = (read_uint(offset, offset_width) as usize - first) * posting_width;
             if end - checked_at >= BATCH * posting_width {
                 check_cancelled()?;
                 checked_at = start;
@@ -1113,11 +1113,11 @@ fn compact_run_sse2(rows: &[[u8; 5]], tag: u8) -> Range<usize> {
     lo..hi
 }
 
-pub(crate) struct MethIndex {
+/// Memory-mapped Format-5 index for a single DNA or converted search space.
+pub struct MethIndex {
     mapped: Mmap,
     space: SearchSpace,
     geometry: MethGeometry,
-    posting_count: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1126,36 +1126,8 @@ pub(crate) struct TagRun {
     pub(crate) read_offset: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct MethScratch {
-    covered: Vec<bool>,
-    symbols: Vec<u8>,
-    keys: Vec<SyncmerKey>,
-    buckets: Vec<Range<usize>>,
-    matches: Vec<Range<usize>>,
-    globals: Vec<u64>,
-}
-
-pub(crate) struct MethWordMatches<'a> {
-    pub(crate) start: usize,
-    pub(crate) matched_bp: u8,
-    pub(crate) available: usize,
-    pub(crate) examined: usize,
-    pub(crate) globals: &'a [u64],
-}
-
-impl MethWordMatches<'_> {
-    pub(crate) fn unexamined(&self) -> usize {
-        self.available - self.examined
-    }
-}
-
 impl MethIndex {
-    pub(super) fn open(
-        root: &Path,
-        space: SearchSpace,
-        reference: &CanonicalReference,
-    ) -> Result<Self> {
+    pub fn open(root: &Path, space: SearchSpace, reference: &CanonicalReference) -> Result<Self> {
         let path = index_path(root, space);
         let file_error = |e| super::index_file_error(space, &path, e);
         let file = File::open(&path).map_err(file_error)?;
@@ -1207,33 +1179,23 @@ impl MethIndex {
             mapped,
             space,
             geometry,
-            posting_count,
         })
     }
 
     #[inline]
-    pub(super) fn space(&self) -> SearchSpace {
+    pub(crate) fn space(&self) -> SearchSpace {
         self.space
     }
 
     #[cfg(test)]
-    pub(super) fn copy_to_memory(&mut self) {
+    pub(crate) fn into_memory_meth(mut self) -> Self {
         let mut bytes = MmapOptions::new()
             .len(self.mapped.len())
             .map_anon()
             .unwrap();
         bytes.copy_from_slice(&self.mapped);
         self.mapped = bytes.make_read_only().unwrap();
-    }
-
-    #[cfg(test)]
-    pub(super) fn geometry(&self) -> MethGeometry {
-        self.geometry
-    }
-
-    #[cfg(test)]
-    pub(super) fn posting_count(&self) -> u64 {
-        self.posting_count
+        self
     }
 
     #[inline]
@@ -1260,7 +1222,7 @@ impl MethIndex {
         let dir = self.directory();
         if self.geometry.offset_width == 4 {
             // An unaligned LE load of two consecutive offsets, including the sentinel.
-            let pair = number(&dir[bucket * 4..], 8);
+            let pair = read_uint(&dir[bucket * 4..], 8);
             pair as u32 as usize..(pair >> 32) as usize
         } else {
             self.geometry.offset(dir, bucket)..self.geometry.offset(dir, bucket + 1)
@@ -1320,7 +1282,7 @@ impl MethIndex {
     pub(crate) fn coord_at(&self, index: usize) -> u64 {
         let bytes = self.postings();
         if self.compact() {
-            return number(&bytes[index * 5 + 1..], 4);
+            return read_uint(&bytes[index * 5 + 1..], 4);
         }
         read_coord(
             &bytes[index * self.geometry.posting_width()..],
@@ -1428,159 +1390,13 @@ impl MethIndex {
         }
         (written, false)
     }
-
-    /// Look up all centered Open Syncmer 34-bit keys in `query`.
-    /// Uses two-stage batched prefetching and exact tag isolation within sorted buckets.
-    pub(crate) fn matching_seeds(
-        &self,
-        query: &[u8],
-        limit: usize,
-        sample: usize,
-        scratch: &mut MethScratch,
-        mut consume: impl FnMut(MethWordMatches<'_>) -> Result<()>,
-    ) -> Result<()> {
-        scratch.symbols.clear();
-        scratch
-            .symbols
-            .extend(query.iter().map(|&b| symbol(self.space, b)));
-        scratch.keys.clear();
-        for_each_key(self.space, &scratch.symbols, scratch.symbols.len(), |k| {
-            scratch.keys.push(k)
-        });
-        if scratch.keys.is_empty() {
-            return Ok(());
-        }
-
-        // Stage 1: prefetch and resolve directory bucket ranges.
-        scratch.buckets.clear();
-        scratch.buckets.reserve(scratch.keys.len());
-        for key in scratch.keys.iter().take(DIRECTORY_LEAD) {
-            self.prefetch_dir(key.permuted);
-        }
-        for (i, key) in scratch.keys.iter().enumerate() {
-            if let Some(later) = scratch.keys.get(i + DIRECTORY_LEAD) {
-                self.prefetch_dir(later.permuted);
-            }
-            scratch.buckets.push(self.bucket_range(key.permuted));
-        }
-
-        // Stage 2: prefetch postings and isolate exact 34-bit tag ranges.
-        scratch.matches.clear();
-        scratch.matches.reserve(scratch.keys.len());
-        for bucket in scratch.buckets.iter().take(POSTINGS_LEAD) {
-            self.prefetch_bucket(bucket);
-        }
-        for (i, (&key, bucket)) in scratch.keys.iter().zip(&scratch.buckets).enumerate() {
-            if let Some(later) = scratch.buckets.get(i + POSTINGS_LEAD) {
-                self.prefetch_bucket(later);
-            }
-            scratch
-                .matches
-                .push(self.isolate_tag_range(bucket.clone(), self.tag(key.permuted)));
-        }
-
-        let has_over_cap = scratch.matches.iter().any(|m| m.len() > limit);
-        let skip_common = if has_over_cap {
-            scratch.covered.clear();
-            scratch.covered.resize(query.len(), false);
-            // Mark every fully examined span, even after finding enough anchors.
-            let mut disjoint_under_cap = 0usize;
-            let mut next_free = 0usize;
-            for (&key, m) in scratch.keys.iter().zip(&scratch.matches) {
-                let available = m.len();
-                if available > 0 && available <= limit {
-                    let end = (key.start + usize::from(key.matched_bp)).min(query.len());
-                    scratch.covered[key.start..end].fill(true);
-                    if key.start >= next_free {
-                        disjoint_under_cap += 1;
-                        next_free = match self.space {
-                            SearchSpace::Dna => key.dependency_end(),
-                            // Keep the converted search's existing spacing policy.
-                            _ => {
-                                key.start
-                                    + (usize::from(key.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP)
-                            }
-                        };
-                    }
-                }
-            }
-            disjoint_under_cap >= COMPLETE_ANCHORS
-        } else {
-            false
-        };
-
-        let globals = &mut scratch.globals;
-        let max_buf = limit.max(sample);
-        globals.clear();
-        if globals.capacity() < max_buf {
-            globals.reserve(max_buf);
-        }
-        for (&key, m) in scratch.keys.iter().zip(&scratch.matches) {
-            let available = m.len();
-            if available == 0 {
-                continue;
-            }
-            if available > limit {
-                let end = (key.start + usize::from(key.matched_bp)).min(query.len());
-                let uncovered = scratch.covered[key.start..end]
-                    .iter()
-                    .filter(|&&c| !c)
-                    .count();
-                if skip_common && uncovered < 8 {
-                    #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::WordTally::default().finish(available, available, 0);
-                    consume(MethWordMatches {
-                        start: key.start,
-                        matched_bp: key.matched_bp,
-                        available,
-                        examined: 0,
-                        globals: &[],
-                    })?;
-                    continue;
-                }
-                let examined = sample.min(available);
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::WordTally::default().finish(available, available, examined);
-                globals.clear();
-                for j in 0..examined {
-                    let offset = if examined > 1 {
-                        j * (available - 1) / (examined - 1)
-                    } else {
-                        0
-                    };
-                    globals.push(self.coord_at(m.start + offset));
-                }
-                consume(MethWordMatches {
-                    start: key.start,
-                    matched_bp: key.matched_bp,
-                    available,
-                    examined,
-                    globals,
-                })?;
-            } else {
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::WordTally::default().finish(available, available, available);
-                globals.clear();
-                globals.extend(self.iter_coords(m.clone()));
-                consume(MethWordMatches {
-                    start: key.start,
-                    matched_bp: key.matched_bp,
-                    available,
-                    examined: available,
-                    globals,
-                })?;
-            }
-        }
-        let _ = self.posting_count;
-        Ok(())
-    }
 }
 
 fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> {
     // The caller has already checked the geometry and exact file length.
     // With both endpoints fixed, monotonicity also proves every offset is in range.
-    if number(directory, width) != 0
-        || number(&directory[directory.len() - width..], width) != count
+    if read_uint(directory, width) != 0
+        || read_uint(&directory[directory.len() - width..], width) != count
     {
         return Err(invalid(
             "Format-5 search index directory endpoints do not delimit postings",
@@ -1599,7 +1415,7 @@ fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> 
     } else {
         directory
             .chunks_exact(width)
-            .map(|cell| number(cell, width))
+            .map(|cell| read_uint(cell, width))
             .is_sorted()
     };
     if !ordered {
@@ -1675,13 +1491,13 @@ mod tests {
         for width in [4, 8] {
             let mut bytes = vec![0; 520 * width];
             for (i, cell) in bytes.chunks_exact_mut(width).enumerate() {
-                put(cell, width, i as u64);
+                write_uint(cell, width, i as u64);
             }
             validate_directory(&bytes, width, 519).unwrap();
             for i in 0..520 {
-                put(&mut bytes[i * width..], width, i as u64 + 2);
+                write_uint(&mut bytes[i * width..], width, i as u64 + 2);
                 assert!(validate_directory(&bytes, width, 519).is_err(), "{i}");
-                put(&mut bytes[i * width..], width, i as u64);
+                write_uint(&mut bytes[i * width..], width, i as u64);
             }
             bytes.fill(0);
             validate_directory(&bytes, width, 0).unwrap();
@@ -1698,90 +1514,69 @@ mod tests {
         MethIndex::open(&root, SearchSpace::C2t, &reference).unwrap()
     }
 
+    // Exercise the same exact-tag interface as the mapper, including both
+    // key encodings and multiple tags in one bucket.
+    fn matches(index: &MethIndex, query: &[u8]) -> Vec<(SyncmerKey, Vec<u64>)> {
+        let digits: Vec<_> = query.iter().map(|&b| symbol(index.space, b)).collect();
+        let mut hits = Vec::new();
+        for_each_key(index.space, &digits, digits.len(), |key| {
+            let bucket = index.bucket_range(key.permuted);
+            let run = index.isolate_tag_range(bucket, index.tag(key.permuted));
+            hits.push((key, index.iter_coords(run).collect()));
+        });
+        hits
+    }
+
     #[test]
     fn a_repeat_in_the_same_large_bucket_does_not_cap_a_unique_key() {
         // Distinct keys with the same high byte after permute34.
         let repeats = "GAGGAGGGGGGAAGAGAN".repeat(40);
         let unique = "GAGGAGGGGGGAAGAGG";
         let index = c2t_index(&format!("{repeats}{unique}"));
-        assert_eq!(index.geometry().dir_bits, 8);
-        assert_eq!(index.posting_count(), 41);
+        assert_eq!(index.geometry.dir_bits, 8);
+        assert_eq!(index.postings().len() / index.geometry.posting_width(), 41);
         let range = index.bucket_range(64 << 26);
         assert_eq!(range.end - range.start, 41);
-        let mut hits = Vec::new();
-        index
-            .matching_seeds(
-                unique.as_bytes(),
-                1,
-                0,
-                &mut MethScratch::default(),
-                |word| {
-                    assert_eq!((word.available, word.unexamined()), (1, 0));
-                    hits.extend_from_slice(word.globals);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(hits, [repeats.len() as u64]);
+        let hits = matches(&index, unique.as_bytes());
+        assert_eq!(hits.len(), 1);
+        let hits = &hits[0].1;
+        assert_eq!(hits, &[repeats.len() as u64]);
     }
 
     const UNIQUE: &str = "GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCAGATTAGCGAGCTGATTCAAGGTTGTACATCGAGGACATCGGATGATTACGATAGTCTAGC";
 
     #[test]
-    fn skipped_common_keys_report_all_occurrences_as_unexamined() {
+    fn repeated_keys_report_both_coordinates_inside_a_unique_query() {
         let index = c2t_index(&format!("{UNIQUE}N{}", &UNIQUE[40..65]));
-        let mut skipped = 0;
-        index
-            .matching_seeds(
-                UNIQUE.as_bytes(),
-                1,
-                1,
-                &mut MethScratch::default(),
-                |word| {
-                    if word.examined == 0 {
-                        assert_eq!(word.available, 2);
-                        assert_eq!(word.unexamined(), word.available);
-                        assert!(word.globals.is_empty());
-                        skipped += 1;
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert!(skipped > 0);
+        let mut repeated = 0;
+        for (key, hits) in matches(&index, UNIQUE.as_bytes()) {
+            let start = key.start;
+            if start >= 40 && key.dependency_end() <= 65 {
+                assert_eq!(hits, [start as u64, (UNIQUE.len() + 1 + start - 40) as u64]);
+                repeated += 1;
+            } else {
+                assert_eq!(hits, [start as u64]);
+            }
+        }
+        assert!(repeated > 0);
     }
 
     #[test]
-    fn uncovered_repeat_arm_is_sampled_despite_disjoint_unique_anchors() {
+    fn a_repeat_after_an_ambiguous_base_keeps_its_own_coordinates() {
         let repeat = "GAGGAGGGGGGAAGAGG";
         let query = format!("{UNIQUE}N{repeat}");
         let index = c2t_index(&format!("{query}N{repeat}"));
-        let mut next_free = 0;
-        let mut anchors = 0;
-        let mut sampled = false;
-        index
-            .matching_seeds(
-                query.as_bytes(),
-                1,
-                1,
-                &mut MethScratch::default(),
-                |word| {
-                    if word.start > UNIQUE.len() {
-                        assert_eq!(
-                            (word.available, word.examined, word.globals.len()),
-                            (2, 1, 1)
-                        );
-                        sampled = true;
-                    } else if word.available == 1 && word.start >= next_free {
-                        anchors += 1;
-                        next_free = word.start
-                            + (usize::from(word.matched_bp) + 1).max(DISJOINT_ANCHOR_GAP);
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert!(anchors >= COMPLETE_ANCHORS && sampled);
+        let hits = matches(&index, query.as_bytes());
+        let ((key, coords), prefix) = hits.split_last().unwrap();
+        assert!(prefix.len() >= 2);
+        assert!(prefix
+            .iter()
+            .all(|(key, positions)| positions == &[key.start as u64]));
+        assert_eq!(key.start, UNIQUE.len() + 1);
+        assert_eq!(
+            coords,
+            &[(UNIQUE.len() + 1) as u64, (query.len() + 1) as u64]
+        );
     }
 
     #[test]
@@ -1797,20 +1592,13 @@ mod tests {
             ("", &[][..]),
         ] {
             let mut hits = Vec::new();
-            index
-                .matching_seeds(
-                    format!("{core}{suffix}").as_bytes(),
-                    2,
-                    0,
-                    &mut MethScratch::default(),
-                    |word| {
-                        assert_eq!((word.start, word.matched_bp), (0, 17));
-                        assert_eq!(word.available, expected.len());
-                        hits.extend_from_slice(word.globals);
-                        Ok(())
-                    },
-                )
-                .unwrap();
+            for (key, coords) in matches(&index, format!("{core}{suffix}").as_bytes()) {
+                if !coords.is_empty() {
+                    assert_eq!((key.start, key.matched_bp), (0, 17));
+                    assert_eq!(coords.len(), expected.len());
+                }
+                hits.extend(coords);
+            }
             assert_eq!(hits, expected, "suffix {suffix}");
         }
     }
@@ -1842,7 +1630,7 @@ mod tests {
         crate::reference::prepare_reference(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
         let index = MethIndex::open(&root, SearchSpace::Dna, &reference).unwrap();
-        assert_eq!(index.posting_count(), 4);
+        assert_eq!(index.postings().len() / index.geometry.posting_width(), 4);
         for (digit, suffix) in ["A", "C", "G", "T", "N", ""].into_iter().enumerate() {
             let query = format!("{core}{suffix}");
             let digits: Vec<_> = query.bytes().map(|b| symbol(SearchSpace::Dna, b)).collect();
@@ -1858,19 +1646,10 @@ mod tests {
             });
             assert_eq!(exact.len(), usize::from(digit < 4));
             let mut hits = Vec::new();
-            index
-                .matching_seeds(
-                    query.as_bytes(),
-                    5,
-                    0,
-                    &mut MethScratch::default(),
-                    |word| {
-                        assert_eq!((word.start, word.matched_bp), (0, 17));
-                        hits.extend_from_slice(word.globals);
-                        Ok(())
-                    },
-                )
-                .unwrap();
+            for (key, coords) in matches(&index, query.as_bytes()) {
+                assert_eq!((key.start, key.matched_bp), (0, 17));
+                hits.extend(coords);
+            }
             let expected: Vec<_> = (digit < 4)
                 .then_some((digit * 18) as u64)
                 .into_iter()
@@ -2007,7 +1786,7 @@ mod tests {
         let tw = usize::from(g.tag_width);
         let cw = usize::from(g.coord_width);
         // Bucket 1 starts at an unaligned directory pair for 32-bit offsets.
-        put(&mut bytes[HEADER_BYTES + 2 * ow..], ow, rows.len() as u64);
+        write_uint(&mut bytes[HEADER_BYTES + 2 * ow..], ow, rows.len() as u64);
         let postings = &mut bytes[HEADER_BYTES + g.directory_bytes()..];
         for (&(tag, coord), record) in rows.iter().zip(postings.chunks_exact_mut(tw + cw)) {
             write_uint(record, tw, tag.into());
@@ -2017,7 +1796,6 @@ mod tests {
             mapped: bytes.make_read_only().unwrap(),
             space: SearchSpace::C2t,
             geometry: g,
-            posting_count: rows.len() as u64,
         }
     }
 

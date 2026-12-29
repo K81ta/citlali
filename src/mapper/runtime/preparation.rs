@@ -1,4 +1,4 @@
-use super::{MappedFragmentWork, ProjectionScratch, RuntimeError};
+use super::{ProjectionScratch, RuntimeError};
 use crate::fragment_record::CapturedFragmentRecord;
 use crate::runtime::memory::{vec_bytes, MemoryAccount};
 
@@ -32,8 +32,12 @@ pub(crate) trait ChunkPreparation: Sync {
 
 /// Calibration needs the unchanged records for subsequent policy comparisons.
 pub(super) struct KeepRecords;
+struct MappedFragmentWork {
+    record: CapturedFragmentRecord,
+    _record_memory: MemoryAccount,
+}
 pub(super) struct CapturedChunk {
-    pub(super) records: Vec<MappedFragmentWork>,
+    records: Vec<MappedFragmentWork>,
     _storage: MemoryAccount,
 }
 

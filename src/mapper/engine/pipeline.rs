@@ -16,8 +16,6 @@ use crate::fragment_record::{
     ChemistryComparison,
 };
 use crate::input::{FragmentView, ReadRole};
-#[cfg(feature = "diagnostics")]
-use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::policy::scaled;
 use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
@@ -95,8 +93,6 @@ impl Search {
             .index
             .iter()
             .find(|s| s.space() == self.arm.space())
-            .unwrap()
-            .meth()
             .unwrap();
         let query = q.prepare(self.arm);
         let mut runs = Vec::new();
@@ -452,7 +448,7 @@ impl Pipeline {
         let mut ids = Vec::with_capacity(jobs.len() * 2);
         let mut incumbents = Vec::with_capacity(jobs.len() * 2);
         for &comparison in ctx.mode.comparisons() {
-            let chemistry = crate::mapper::finalizer::chemistry_comparison(comparison);
+            let chemistry = crate::mapper::record::chemistry_comparison(comparison);
             for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
                 if !ctx.mode.allows(comparison, orientation) {
                     continue;
@@ -760,7 +756,7 @@ impl Pipeline {
                 }
                 let arm = Arm {
                     orientation,
-                    chemistry: crate::mapper::finalizer::chemistry_comparison(comparison),
+                    chemistry: crate::mapper::record::chemistry_comparison(comparison),
                 };
                 let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
                 let mut starts = std::collections::BTreeSet::new();
@@ -1928,10 +1924,7 @@ impl Pipeline {
         // This is a conditional MAPQ estimate, never an early-exit proof.
         let mate_bound = |mate: &Choices, searched: bool| {
             let top = mate.hits[0].score;
-            if searched
-                && mate.clear_lead()
-                && gap <= crate::mapper::policy::SearchPolicy::MAX_LOCAL_GAP
-            {
+            if searched && mate.clear_lead() && gap <= crate::mapper::policy::MAX_LOCAL_GAP {
                 (top + discordant)
                     .max(mate.hits.get(1).map_or(i32::MIN, |h| h.score))
                     .max(mate.unseen.unwrap_or(i32::MIN))
@@ -2224,7 +2217,7 @@ impl Query {
                 }
                 let arm = Arm {
                     orientation,
-                    chemistry: crate::mapper::finalizer::chemistry_comparison(policy),
+                    chemistry: crate::mapper::record::chemistry_comparison(policy),
                 };
                 let mut previous = None;
                 let mut run = 0;
@@ -2315,20 +2308,10 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
         self as diag, AnchorOrigin, AnchorTrace, ComponentTrace, PlacementTrace, SpanTrace,
         WitnessReadTrace, WitnessTrace,
     };
-    use crate::mapper::placement::CanonicalSpan;
-    let comparison = |chemistry| match chemistry {
-        ChemistryComparison::C2T => ComparisonPolicy::Meth(MethConversion::C2T),
-        ChemistryComparison::G2A => ComparisonPolicy::Meth(MethConversion::G2A),
-        ChemistryComparison::Dna => ComparisonPolicy::Dna,
-    };
     let mut anchors = vec![];
     for part in &job.parts {
         for search in &part.arms {
-            let [words, postings, examined] = search.decision.words;
-            for i in 0..words {
-                let n = if i == 0 { postings } else { 0 };
-                diag::WordTally::default().finish(n, n, if i == 0 { examined } else { 0 });
-            }
+            diag::words(search.decision.words, search.decision.overflow);
             for c in &search.candidates {
                 if part
                     .injected
@@ -2346,7 +2329,11 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                 let from = start - contig.base_offset;
                 let to = (from + part.raw.len() as u64).min(contig.base_length);
                 anchors.push(AnchorTrace {
-                    origin: AnchorOrigin::Primary,
+                    origin: if search.decision.rescue.uncertain {
+                        AnchorOrigin::Rescue
+                    } else {
+                        AnchorOrigin::Primary
+                    },
                     contig: diag::contig_name(id as u64),
                     support_reference_start: from,
                     support_reference_end: to,
@@ -2354,13 +2341,12 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                     physical_end: part.raw.len(),
                     mate: if part.raw[0][0].is_some() { 1 } else { 2 },
                     orientation: diag::strand(c.arm.orientation),
-                    comparison: diag::comparison_name(comparison(c.arm.chemistry)),
+                    comparison: diag::chemistry_name(c.arm.chemistry),
                     subsampled: search.decision.rescue.uncertain,
                 });
             }
         }
     }
-    let discovered = anchors.len();
     for part in &job.parts {
         for a in &part.injected {
             anchors.push(AnchorTrace {
@@ -2372,13 +2358,13 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                 physical_end: a.query.end,
                 mate: if part.raw[0][0].is_some() { 1 } else { 2 },
                 orientation: diag::strand(a.arm.orientation),
-                comparison: diag::comparison_name(comparison(a.arm.chemistry)),
+                comparison: diag::chemistry_name(a.arm.chemistry),
                 subsampled: false,
             });
         }
     }
     let count = anchors.len();
-    diag::anchors(anchors, count - discovered, count);
+    diag::anchors(anchors);
     let overlap = FragmentEvidenceView::new(job.raw, &job.interpretation).physical_overlap();
     let relation = if let Some(n) = overlap {
         format!("overlap:{n}")
@@ -2400,13 +2386,6 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                     .sources
                     .iter()
                     .map(|s| {
-                        let span = CanonicalSpan {
-                            contig: s.contig_id,
-                            start: s.intervals[0].reference_start,
-                            end: s.intervals.last().unwrap().reference_end(),
-                            orientation: s.orientation,
-                        };
-                        let comparison = comparison(s.chemistry);
                         let reads = ReadRole::ALL.map(|role| {
                             let start = s.read_ranges(role).map(|(_, r)| r.start).min()? as usize;
                             let end = s.read_ranges(role).map(|(_, r)| r.end).max()? as usize;
@@ -2422,7 +2401,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                             .filter(|i| i.op != AlignedOp::Deletion)
                             .map(|i| i.length as usize)
                             .sum();
-                        SpanTrace::new(span, comparison, length, [super::banded_sw::W; 2], reads)
+                        SpanTrace::new(s, length, [super::banded_sw::W; 2], reads)
                     })
                     .collect(),
             })

@@ -8,7 +8,7 @@ use std::ops::Range;
 use crate::input::{FragmentView, ReadRole};
 
 mod evidence;
-pub(crate) use evidence::{FragmentEvidenceView, ObservedBlock};
+pub(crate) use evidence::FragmentEvidenceView;
 mod physical;
 pub use physical::OverlapScratch;
 
@@ -29,14 +29,6 @@ pub(crate) fn observation_offsets(
         (position < first).then_some(position),
         (opposed < second).then_some(opposed),
     ]
-}
-
-/// A shorter proposed fragment may discard the raw anchor at either read's end.
-pub(crate) fn physical_position(role: ReadRole, raw_offset: usize, length: usize) -> Option<usize> {
-    (raw_offset < length).then(|| match role {
-        ReadRole::R1 => raw_offset,
-        ReadRole::R2 => length - 1 - raw_offset,
-    })
 }
 
 /// Where 3′ lengths start.
@@ -210,6 +202,7 @@ impl<'a> FragmentInterpreter<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn interpret(&self, fragment: FragmentView<'_>) -> FragmentInterpretation {
         self.interpret_with_scratch(fragment, &mut OverlapScratch::default())
     }

@@ -269,18 +269,10 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(sources.iter().all(|source| complete(&source["evidence"])));
         for source in sources {
             let evidence = &source["evidence"];
-            if evidence["validity_floor"].is_null() {
-                assert!(evidence["source_score"].is_null());
-                assert_eq!(
-                    evidence["support_cap"],
-                    evidence["aligned_atoms"].as_u64().unwrap().min(60)
-                );
-            } else {
-                let score = i128::from(evidence["source_score"].as_i64().unwrap());
-                let floor = i128::from(evidence["validity_floor"].as_i64().unwrap());
-                let cap = ((score - floor) * 4343 / (1000_i128 << 32)).clamp(0, 60);
-                assert_eq!(evidence["support_cap"], cap as u64);
-            }
+            assert_eq!(
+                evidence["support_cap"],
+                evidence["aligned_atoms"].as_u64().unwrap().min(60)
+            );
         }
         if report["mapped"] == true {
             assert!(complete(&report["mapq_evidence"]));
@@ -503,4 +495,84 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
         summary(&output)["fragment_counts"]["limited_by_anchor_budget"],
         1
     );
+    run(
+        env!("CARGO_BIN_EXE_citlali-bench-diag"),
+        root,
+        &[
+            "--mode",
+            "dna",
+            "-r",
+            "ref",
+            "-1",
+            "r1.fq",
+            "-2",
+            "r2.fq",
+            "-o",
+            "enlarged",
+            "-t",
+            "1",
+            "--enlarge-budget",
+        ],
+    );
+    let enlarged = trace(&root.join("enlarged"));
+    let witnesses = |f: &Value| {
+        f["mapping"]["placement"]["witnesses"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(witnesses(&observed[0]), 16);
+    assert_eq!(witnesses(&enlarged[0]), 64);
+    assert_eq!(enlarged[0]["report"]["equal_best_distinct_identity"], true);
+}
+
+#[test]
+fn injected_diagonal_is_scored_for_a_read_shorter_than_an_index_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("ref.fa"), ">chrA\nAAAAAGTACGTTACCGTTAAGGGGG\n").unwrap();
+    fs::write(
+        root.join("read.fq"),
+        "@short\nGTACGTTACCGTTAAG\n+\nIIIIIIIIIIIIIIII\n",
+    )
+    .unwrap();
+    let file = fs::File::create(root.join("truth.tsv.gz")).unwrap();
+    let mut table = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    writeln!(
+        table,
+        "read_name\ttrue_fragment_len\tsegments\nshort\t16\tchrA:5-21:+:C2T:16="
+    )
+    .unwrap();
+    table.finish().unwrap();
+    prepare_index(root, &["-i", "meth"]);
+    for injected in [false, true] {
+        let out = if injected { "injected" } else { "ordinary" };
+        let mut args = vec![
+            "--mode",
+            "directional",
+            "-r",
+            "ref",
+            "-1",
+            "read.fq",
+            "-o",
+            out,
+            "-t",
+            "1",
+        ];
+        if injected {
+            args.extend(["--inject-truth", "truth.tsv.gz"]);
+        }
+        run(env!("CARGO_BIN_EXE_citlali-bench-diag"), root, &args);
+        let trace = trace(&root.join(out));
+        let report = &trace[0]["report"];
+        assert_eq!(report["mapped"], injected);
+        if injected {
+            let segment = &report["segments"][0];
+            assert_eq!(segment["start"], 5);
+            assert_eq!(segment["end"], 21);
+            assert_eq!(segment["mapq"], 16);
+            assert_eq!(trace[0]["mapping"]["anchors"][0]["origin"], "injected");
+        }
+        assert!(coverage(&root.join(out)).is_empty());
+    }
 }

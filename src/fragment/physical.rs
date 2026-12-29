@@ -786,8 +786,10 @@ mod tests {
                     .with_trim_lengths_3p([3, 0], end)
                     .interpret(raw);
             let evidence = FragmentEvidenceView::new(raw, &interpretation);
-            let block = evidence.mapping_blocks(ReadRole::R1).next().unwrap();
-            assert_eq!((block.start, block.end), (0, kept), "{end:?}");
+            let block = evidence
+                .trim_mask(evidence.physical_overlap())
+                .range(ReadRole::R1);
+            assert_eq!(block, 0..kept as u64, "{end:?}");
             assert!(evidence.mapping_eligible(ReadRole::R1, kept - 1));
             assert!(!evidence.mapping_eligible(ReadRole::R1, kept));
         }

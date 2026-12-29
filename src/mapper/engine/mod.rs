@@ -27,7 +27,12 @@ pub(crate) struct Arm {
 
 impl Arm {
     fn space(self) -> SearchSpace {
-        match self.chemistry {
+        self.chemistry.search_space()
+    }
+}
+impl ChemistryComparison {
+    pub(crate) fn search_space(self) -> SearchSpace {
+        match self {
             ChemistryComparison::Dna => SearchSpace::Dna,
             ChemistryComparison::C2T => SearchSpace::C2t,
             ChemistryComparison::G2A => SearchSpace::G2a,

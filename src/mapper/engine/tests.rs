@@ -449,7 +449,7 @@ fn sequential(
     sequence: &[u8],
     query: &Prepared,
 ) -> (Vec<(i64, i32)>, certificate::Certificate) {
-    let index = search.meth().unwrap();
+    let index = &search;
     let mut keys = Keys::default();
     keys.prepare(query.arm, query.bases(), query.quality());
     let mut candidates = vec![];
@@ -551,7 +551,7 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
         assert!(visited);
     }
     // Only the exact run lengths should select which two tags to intersect.
-    let index = search.meth().unwrap();
+    let index = &search;
     let mut keys = Keys::default();
     keys.prepare(ARM, query.bases(), query.quality());
     let mut repeats = Repeats::default();

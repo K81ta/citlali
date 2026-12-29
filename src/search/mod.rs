@@ -1,16 +1,9 @@
-// The original q-gram solver and its in-memory fixtures are retained for
-// differential tests. All serialized components use the syncmer layout.
-#[cfg(test)]
-pub(crate) mod batch;
-#[cfg(test)]
-mod builder;
 mod cursor;
-mod format;
 pub(crate) mod meth;
-mod runtime;
 
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 
 pub const INDEX_FILE_NAME: &str = "index.bin";
 
@@ -61,14 +54,6 @@ impl SearchSpace {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) const fn radix(self) -> u32 {
-        match self {
-            Self::Dna => 4,
-            Self::C2t | Self::G2a => 3,
-        }
-    }
-
     pub(crate) fn digit(self, raw: u8) -> Option<u8> {
         match (self, raw.to_ascii_uppercase()) {
             (_, b'A') | (Self::G2a, b'G') => Some(0),
@@ -80,12 +65,14 @@ impl SearchSpace {
     }
 }
 
+pub(crate) fn index_path(root: &Path, space: SearchSpace) -> PathBuf {
+    root.join("search")
+        .join(space.directory_name())
+        .join(INDEX_FILE_NAME)
+}
+
 /// The index may have been omitted during preparation or removed afterwards.
-pub(crate) fn index_file_error(
-    space: SearchSpace,
-    path: &std::path::Path,
-    source: io::Error,
-) -> io::Error {
+pub(crate) fn index_file_error(space: SearchSpace, path: &Path, source: io::Error) -> io::Error {
     let error = crate::runtime::input_file_error("search index", path, source);
     if error.kind() != io::ErrorKind::NotFound {
         return error;
@@ -98,6 +85,5 @@ pub(crate) fn index_file_error(
 }
 
 pub(crate) use cursor::ContigCursor;
-pub(crate) use format::{build_memory_bound, index_path};
 pub(crate) use meth::build_component;
-pub use runtime::SearchIndex;
+pub use meth::MethIndex as SearchIndex;

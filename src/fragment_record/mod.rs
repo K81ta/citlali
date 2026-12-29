@@ -233,14 +233,14 @@ pub struct FragmentRecord<B = Vec<u8>> {
 pub(crate) struct CapturedFragmentRecord<B = Vec<u8>> {
     record: FragmentRecord<B>,
     #[cfg(any(test, feature = "diagnostics"))]
-    evidence: crate::mapper::finalizer::PlacementEvidence,
+    evidence: crate::mapper::record::PlacementEvidence,
 }
 
 impl<B: std::ops::Deref<Target = [u8]>> CapturedFragmentRecord<B> {
     pub(crate) fn from_mapper(
         record: FragmentRecord<B>,
         #[cfg(any(test, feature = "diagnostics"))]
-        evidence: crate::mapper::finalizer::PlacementEvidence,
+        evidence: crate::mapper::record::PlacementEvidence,
     ) -> Self {
         debug_assert!(
             record.validate().and(record.validate_bases()).is_ok(),
@@ -260,7 +260,7 @@ impl<B: std::ops::Deref<Target = [u8]>> CapturedFragmentRecord<B> {
 
     /// What led to the saved confidence.
     #[cfg(any(test, feature = "diagnostics"))]
-    pub(crate) fn evidence(&self) -> &crate::mapper::finalizer::PlacementEvidence {
+    pub(crate) fn evidence(&self) -> &crate::mapper::record::PlacementEvidence {
         &self.evidence
     }
 

@@ -12,8 +12,6 @@ use crate::fragment::FragmentInterpreter;
 use crate::fragment_record::CapturedFragmentRecord;
 use crate::input::{BatchMode, FastqInput, InputBatch, InputError, InputReader};
 use crate::mapper::model::AnalysisMode;
-use crate::mapper::policy::SearchPolicy;
-use crate::mapper::score::WholeFragmentScorePolicy;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryBudgetSnapshot, MemoryError};
 use crate::search::SearchIndex;
@@ -22,7 +20,7 @@ mod preparation;
 mod worker;
 pub(crate) use preparation::{ChunkPreparation, OrderedSink};
 pub(crate) use worker::ProjectionScratch;
-use worker::{MappedFragmentWork, MappingWorkers, WorkerScratch};
+use worker::{MappingWorkers, WorkerScratch};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
 const SCHEDULER_PROGRESS_RESERVE_BYTES: usize = 256 * 1024;
@@ -32,9 +30,7 @@ pub(crate) struct RuntimeConfig {
     pub worker_count: usize,
     pub input_batch_byte_target: usize,
     pub memory_budget_bytes: usize,
-
-    pub score_policy: WholeFragmentScorePolicy,
-    pub search_policy: SearchPolicy,
+    pub max_mate_gap: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -48,7 +44,7 @@ pub(crate) struct MapperRunContext<'a> {
 fn validate_run_context(context: MapperRunContext<'_>) -> Result<(), RuntimeError> {
     let expected_reference_id = context.reference.reference_id();
     for &comparison in context.mode.comparisons() {
-        let space = crate::mapper::discovery::search_space(comparison);
+        let space = crate::mapper::record::chemistry_comparison(comparison).search_space();
         if !context.index.iter().any(|index| index.space() == space) {
             return Err(RuntimeError::Mapper(format!(
                 "missing {space:?} index for canonical reference {expected_reference_id}"
@@ -206,7 +202,7 @@ fn run_with_window<P: ChunkPreparation>(
                 next: 0,
                 done: false,
                 exclusive: false,
-                max_parallel_bases: parallel_discovery_limit(
+                max_parallel_bases: parallel_query_limit(
                     config,
                     context.mode,
                     active_workers,
@@ -231,29 +227,20 @@ fn run_with_window<P: ChunkPreparation>(
     })
 }
 
-fn parallel_discovery_limit(
+fn parallel_query_limit(
     config: RuntimeConfig,
     mode: AnalysisMode,
     workers: usize,
     progress_bytes: usize,
 ) -> usize {
-    // Allow independent discovery on all mapping threads without planning
-    // away the space needed for placement or live results. Rare fragments
-    // above this estimate take the same drained slot as an oversized input.
+    // Reserve half the share for queued results. A long query can retain a
+    // separate interval per observation in each shortlisted placement.
     let share = (config.memory_budget_bytes - progress_bytes) / 2 / workers;
-    let mut fit = 0;
-    let mut over = config.input_batch_byte_target / 2 + 1;
-    while over - fit > 1 {
-        let bases = fit + (over - fit) / 2;
-        if crate::mapper::discovery::discovery_bound(bases, mode, config.search_policy.max_mate_gap)
-            <= share
-        {
-            fit = bases;
-        } else {
-            over = bases;
-        }
-    }
-    fit
+    let arms = if mode == AnalysisMode::Meth { 4 } else { 2 };
+    let per_base = crate::mapper::policy::scaled(16, 4)
+        * arms
+        * size_of::<crate::fragment_record::AlignedInterval>();
+    (share / per_base).min(config.input_batch_byte_target / 2)
 }
 
 /// The reader assigns consecutive chunk numbers. An issued chunk occupies its
@@ -690,22 +677,12 @@ impl From<MemoryError> for RuntimeError {
     }
 }
 
-impl From<crate::mapper::error::MapperError> for RuntimeError {
-    fn from(value: crate::mapper::error::MapperError) -> Self {
-        match value {
-            crate::mapper::error::MapperError::Memory(error) => error.into(),
-            other => Self::Mapper(other.to_string()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{run_captured_records, MapperRunContext, RuntimeConfig, RuntimeError};
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::fragment_record::{AnalysisMode, FragmentRecord};
     use crate::input::FastqInput;
-    use crate::mapper::score::WholeFragmentScorePolicy;
     use crate::reference::{prepare_reference, CanonicalReference};
     use crate::search::SearchIndex;
     use std::fs;
@@ -716,13 +693,7 @@ mod tests {
             input_batch_byte_target: 128,
             memory_budget_bytes,
 
-            score_policy: WholeFragmentScorePolicy {
-                substitution_cost: 4 * (1_u64 << 32),
-                gap_open_cost: 5 * (1_u64 << 32),
-                gap_extend_cost: 1_u64 << 32,
-                segment_open_cost: 4 * (1_u64 << 32),
-            },
-            search_policy: Default::default(),
+            max_mate_gap: crate::mapper::policy::DEFAULT_MAX_MATE_GAP,
         }
     }
 
@@ -788,12 +759,6 @@ mod tests {
             };
             let mut runtime = config(budget);
             runtime.input_batch_byte_target = 4096;
-            let policy = crate::mapper::policy::ProductionMappingPolicy::for_reference(
-                AnalysisMode::Dna,
-                self.reference.contigs()[0].base_length,
-            );
-            runtime.score_policy = policy.score;
-            runtime.search_policy.validity_floor = policy.validity_floor;
             let mut records = Vec::new();
             let stats = run_captured_records(vec![source], context, runtime, |record| {
                 records.push(record.into_record());
@@ -808,7 +773,6 @@ mod tests {
     #[test]
     fn reporting_information_floor_rejects_uninformative_reads_in_all_modes() {
         use crate::fragment_record::MappingState;
-        use crate::mapper::policy::ProductionMappingPolicy;
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
         let artifact = dir.path().join("reference.ref");
@@ -841,11 +805,7 @@ mod tests {
                 reference: &reference,
                 index: &indexes,
             };
-            let mut runtime = config(16 * 1024 * 1024);
-            let policy =
-                ProductionMappingPolicy::for_reference(mode, reference.contigs()[0].base_length);
-            runtime.score_policy = policy.score;
-            runtime.search_policy.validity_floor = policy.validity_floor;
+            let runtime = config(16 * 1024 * 1024);
             let mut records = Vec::new();
             run_captured_records(
                 vec![FastqInput::single(reads.clone())],
@@ -977,7 +937,7 @@ mod tests {
     fn copies_of_a_rescued_mate_in_one_corridor_are_not_confident() {
         const MATE_WORD: usize = 8;
         let mut random = random_bases(71);
-        // Filler makes the indexed words longer than those of the corridor.
+        // Keep this above the small-reference rescue fixture size.
         let filler = random(1_100_000);
         let mate = random(35);
         let r1 = random(90);
@@ -989,9 +949,6 @@ mod tests {
             }
             genome.extend(random(100));
             let pairs = Pairs::new(&genome);
-            // Every indexed word of the mate has an error. The words of the other
-            // read are too short to search for words with an error as well.
-            assert!(pairs.index.key_len() > MATE_WORD);
             let with_errors = |bases: &[u8], distance: usize| {
                 let mut bases = bases.to_vec();
                 for i in (distance - 1..bases.len()).step_by(distance) {
@@ -1001,6 +958,16 @@ mod tests {
             };
             let read = with_errors(&r1, 15);
             let r2 = with_errors(&mate, MATE_WORD + 1);
+            // No exact Format-5 seed may nominate a copy of the mate.
+            use crate::search::meth::{for_each_key, symbol};
+            let index = &pairs.index;
+            let symbols: Vec<_> = r2.iter().map(|&b| symbol(index.space(), b)).collect();
+            for_each_key(index.space(), &symbols, symbols.len(), |key| {
+                let bits = key.permuted;
+                assert!(index
+                    .isolate_tag_range(index.bucket_range(bits), index.tag(bits))
+                    .is_empty());
+            });
             let (record, _) = pairs
                 .run(&read, &reverse_complement(&r2), 64 << 20)
                 .unwrap();
@@ -1605,18 +1572,18 @@ mod tests {
     }
 
     #[test]
-    fn expensive_discovery_is_isolated_below_the_input_chunk_size() {
+    fn large_query_is_isolated_below_the_input_chunk_size() {
         let mut runtime = config(35 << 20);
         runtime.input_batch_byte_target = super::CHUNK_BYTES;
         let expensive_bases = 4000;
-        let limit = super::parallel_discovery_limit(runtime, AnalysisMode::Dna, 5, 256 << 10);
+        let limit = super::parallel_query_limit(runtime, AnalysisMode::Dna, 5, 256 << 10);
         assert!(
             limit >= 2 * 151,
             "ordinary pairs should use read-ahead: {limit}"
         );
         assert!(
             limit < expensive_bases && expensive_bases * 2 + 128 < runtime.input_batch_byte_target,
-            "discovery, not the input chunk size, should cause isolation: {limit}"
+            "the query should require isolation within a chunk: {limit}"
         );
 
         runtime.memory_budget_bytes = 128 << 20;
@@ -1625,7 +1592,7 @@ mod tests {
             AnalysisMode::MethDirectional,
             AnalysisMode::MethPbat,
         ] {
-            let limit = super::parallel_discovery_limit(runtime, mode, 8, 256 << 10);
+            let limit = super::parallel_query_limit(runtime, mode, 8, 256 << 10);
             assert!(
                 limit >= 2 * 151,
                 "ordinary {mode:?} pairs should use read-ahead: {limit}"

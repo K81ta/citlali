@@ -2,31 +2,22 @@ use super::{
     pipeline::{Job, Pipeline},
     stats::Events,
 };
-use crate::fragment::FragmentEvidenceView;
-use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
-use crate::fragment_record::GenomicOrientation;
-use crate::fragment_record::{AnalysisMode, PhysicalResolution};
+use crate::fragment::{adapters::MateAdapter, FragmentEvidenceView, FragmentInterpreter};
+use crate::fragment_record::{AnalysisMode, GenomicOrientation, PhysicalResolution};
 use crate::input::{FastqInput, InputReader};
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
-use crate::mapper::policy::ProductionMappingPolicy;
-use crate::mapper::runtime::run_captured_records;
-use crate::mapper::runtime::{MapperRunContext, RuntimeConfig};
+use crate::mapper::runtime::{run_captured_records, MapperRunContext, RuntimeConfig};
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::MemoryBudget;
 use crate::search::{SearchIndex, SearchSpace};
 use std::fs;
-fn config(context: MapperRunContext<'_>) -> RuntimeConfig {
-    let policy =
-        ProductionMappingPolicy::for_reference(context.mode, context.reference.base_count());
+
+fn config() -> RuntimeConfig {
     RuntimeConfig {
         worker_count: 1,
         input_batch_byte_target: 128,
         memory_budget_bytes: 64 << 20,
-        score_policy: policy.score,
-        search_policy: super::super::policy::SearchPolicy {
-            validity_floor: policy.validity_floor,
-            ..Default::default()
-        },
+        max_mate_gap: crate::mapper::policy::DEFAULT_MAX_MATE_GAP,
     }
 }
 
@@ -225,7 +216,7 @@ fn mixed_native_records_are_independent_of_workers_budget_and_batches() {
         (8, 4 << 20, 24576),
         (8, 64 << 20, 24576),
     ] {
-        let mut runtime = config(context);
+        let mut runtime = config();
         runtime.worker_count = workers;
         runtime.memory_budget_bytes = memory;
         runtime.input_batch_byte_target = batch;
@@ -274,7 +265,7 @@ fn shifted_dna_clips_recover_gaps_in_both_orientations() {
             let right = rc(&fragment[fragment.len() - 100..]);
             let input = fixture.input(&[(left, &right), (&right, left)]);
             let mut orientations = Vec::new();
-            run_captured_records(vec![input], context, config(context), |captured| {
+            run_captured_records(vec![input], context, config(), |captured| {
                 let record = captured.as_record();
                 assert_eq!(
                     record.physical.resolution == PhysicalResolution::DirectOverlap,
@@ -329,7 +320,7 @@ fn shifted_repeat_keeps_the_original_location_in_the_gapped_search() {
     let context = fixture.context(AnalysisMode::Dna);
     let input = fixture.input(&[(&read, &rc(&read))]);
     let mut placements = Vec::new();
-    run_captured_records(vec![input], context, config(context), |captured| {
+    run_captured_records(vec![input], context, config(), |captured| {
         let record = captured.as_record();
         assert_eq!(
             record.physical.resolution,
@@ -372,7 +363,7 @@ fn noisy_terminal_gaps_survive_overlap_refinement_in_both_orientations() {
         }
         let input = fixture.input(&[(left, &right), (&right, left)]);
         let mut placements = Vec::new();
-        run_captured_records(vec![input], context, config(context), |captured| {
+        run_captured_records(vec![input], context, config(), |captured| {
             let record = captured.as_record();
             assert_eq!(
                 record.physical.resolution,
@@ -399,19 +390,7 @@ fn noisy_terminal_gaps_survive_overlap_refinement_in_both_orientations() {
         );
     }
 }
-fn reverse_complement(bases: &[u8]) -> Vec<u8> {
-    bases
-        .iter()
-        .rev()
-        .map(|b| match b {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            _ => unreachable!(),
-        })
-        .collect()
-}
+
 fn fastq(path: &std::path::Path, sequence: &[u8]) {
     std::fs::write(
         path,
@@ -482,7 +461,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
                 }
             }
             if orientation == Reverse {
-                fragment = reverse_complement(&fragment);
+                fragment = rc(&fragment);
             }
             let r1 = temp.path().join("r1.fq");
             let r2 = temp.path().join("r2.fq");
@@ -490,7 +469,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
             let source = if layout == 0 {
                 FastqInput::single(r1)
             } else {
-                fastq(&r2, &reverse_complement(&fragment[length - 32..]));
+                fastq(&r2, &rc(&fragment[length - 32..]));
                 FastqInput::paired(r1, r2)
             };
             let context = MapperRunContext {
@@ -499,7 +478,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
                 reference: &reference,
                 index: &indexes,
             };
-            run_captured_records(vec![source], context, config(context), |captured| {
+            run_captured_records(vec![source], context, config(), |captured| {
                 let record = captured.as_record();
                 assert!(!record.equal_best_distinct_identity);
                 assert_eq!(record.sources.len(), 1);
@@ -508,7 +487,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
                 assert_eq!(s.orientation, orientation);
                 assert_eq!(
                     s.chemistry,
-                    crate::mapper::finalizer::chemistry_comparison(comparison)
+                    crate::mapper::record::chemistry_comparison(comparison)
                 );
                 let mut seen = [vec![], vec![]];
                 for (raw, pos) in s.columns() {
@@ -542,7 +521,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
     }
     assert_eq!(checked, 30);
 }
-use crate::mapper::finalizer::build_record_shell;
+use crate::mapper::record::build_record_shell;
 fn adapter_pair(a: &[u8], b: &[u8]) -> crate::input::InputBatch {
     let dir = tempfile::tempdir().unwrap();
     let [first, second] = ["one.fq", "two.fq"].map(|name| dir.path().join(name));

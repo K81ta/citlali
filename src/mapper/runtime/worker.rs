@@ -34,17 +34,6 @@ const FIXED: usize = 768 * 1024;
 const PER_SLOT: usize = 40 * 1024;
 const ORDINARY_SCRATCH: usize = 32 * 1024;
 
-impl WorkerScratch {
-    fn admit(&mut self, workers: &MappingWorkers<'_>, slots: usize) -> Result<(), RuntimeError> {
-        let credit = self.memory.get_or_insert_with(|| {
-            MemoryAccount::new(workers.memory, workers.progress_reserve_bytes)
-        });
-        credit.ensure_at_least(FIXED + slots * PER_SLOT + ORDINARY_SCRATCH)?;
-        self.pipeline.get_or_insert_with(Box::default);
-        Ok(())
-    }
-}
-
 pub(super) struct MappingWorkers<'a> {
     pub(super) context: MapperRunContext<'a>,
     pub(super) config: RuntimeConfig,
@@ -72,13 +61,17 @@ impl MappingWorkers<'_> {
             .memory_budget_bytes
             .saturating_sub(self.progress_reserve_bytes)
             / self.config.worker_count;
-        let fitting = share.saturating_sub(FIXED + 512 * 1024) / PER_SLOT;
+        // The enlarged diagnostic search keeps more candidates per live job.
+        let per_slot = crate::mapper::policy::scaled(PER_SLOT, 4);
+        let fitting = share.saturating_sub(FIXED + 512 * 1024) / per_slot;
         let slots = batch.len().min(RING_SLOTS).min(fitting.max(1));
-        scratch.admit(self, slots)?;
-        let fixed = FIXED + slots * PER_SLOT;
+        let fixed = FIXED + slots * per_slot;
+        // Keep the high-water reservation across smaller batches.
         let credit = scratch
             .memory
             .get_or_insert_with(|| MemoryAccount::new(self.memory, self.progress_reserve_bytes));
+        credit.ensure_at_least(fixed + ORDINARY_SCRATCH)?;
+        let mapper = scratch.pipeline.get_or_insert_with(Box::default);
         let workspace = batch
             .fragments()
             .map(FragmentInterpreter::workspace_bytes)
@@ -92,23 +85,20 @@ impl MappingWorkers<'_> {
             let range = begin..batch.len().min(begin + slots);
             crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
             let mut jobs = Vec::with_capacity(range.len());
-            {
-                let mapper = scratch.pipeline.as_mut().unwrap();
-                for i in range {
-                    let raw = batch.fragment(i).unwrap();
-                    let interpretation = if self.context.mode == AnalysisMode::Dna {
-                        self.context
-                            .interpreter
-                            .interpret_with_scratch(raw, &mut scratch.overlap)
-                    } else {
-                        self.context
-                            .interpreter
-                            .interpret_meth_with_scratch(raw, &mut scratch.overlap)
-                    };
-                    jobs.push(Job::new(raw, interpretation));
-                }
-                mapper.search(&mut jobs, self.context);
+            for i in range {
+                let raw = batch.fragment(i).unwrap();
+                let interpretation = if self.context.mode == AnalysisMode::Dna {
+                    self.context
+                        .interpreter
+                        .interpret_with_scratch(raw, &mut scratch.overlap)
+                } else {
+                    self.context
+                        .interpreter
+                        .interpret_meth_with_scratch(raw, &mut scratch.overlap)
+                };
+                jobs.push(Job::new(raw, interpretation));
             }
+            mapper.search(&mut jobs, self.context);
             for job in jobs {
                 if self.cancelled.load(Ordering::Acquire) {
                     return Err(RuntimeError::Cancelled);
@@ -118,12 +108,7 @@ impl MappingWorkers<'_> {
                 let ordinal = job.ordinal();
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::begin_mapping();
-                let record = scratch.pipeline.as_mut().unwrap().finish(
-                    job,
-                    self.context,
-                    self.config.search_policy.max_mate_gap,
-                    &mut flags,
-                );
+                let record = mapper.finish(job, self.context, self.config.max_mate_gap, &mut flags);
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::finish_mapping(ordinal);
                 if self.mapper_stats.is_some() {
@@ -133,7 +118,6 @@ impl MappingWorkers<'_> {
                     + scratch.overlap.capacity_bytes()
                     + record.as_record().alignment_bytes()
                     + record.as_record().read_storage_bytes();
-                let credit = scratch.memory.as_mut().unwrap();
                 credit.ensure_at_least(transient + scratch.projection.capacity())?;
                 emit(record, &mut scratch.projection)?;
                 credit.ensure_at_least(
@@ -146,9 +130,4 @@ impl MappingWorkers<'_> {
         }
         Ok(())
     }
-}
-
-pub(super) struct MappedFragmentWork {
-    pub(super) record: CapturedFragmentRecord,
-    pub(super) _record_memory: MemoryAccount,
 }

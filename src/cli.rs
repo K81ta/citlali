@@ -296,7 +296,7 @@ pub struct MappingArgs {
     pub end_3p: End3p,
     #[arg(long, requires = "paired_input", value_name = "BP",
         value_parser = clap::value_parser!(u64).range(..=1 << 30),
-        default_value_t = crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+        default_value_t = crate::mapper::policy::DEFAULT_MAX_MATE_GAP,
         help = "Maximum unsequenced reference gap between aligned mate inner ends, not total fragment length")]
     pub max_mate_gap: u64,
 }

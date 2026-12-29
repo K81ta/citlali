@@ -227,7 +227,7 @@ impl RunSemanticCatalog {
             reference_identity: reference_identity.into(),
             producer_version: crate::version().to_owned(),
             analysis_mode,
-            max_mate_gap: crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+            max_mate_gap: crate::mapper::policy::DEFAULT_MAX_MATE_GAP,
             library,
         })
     }
