@@ -1,9 +1,6 @@
 //! CpG counts must not depend on where they are added up, and a run that does
 //! not list the other cytosines must say that it did not count their sites.
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
+use crate::support::{cli, sequence};
 
 use serde_json::Value;
 use std::collections::BTreeMap;

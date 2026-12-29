@@ -1,8 +1,5 @@
 //! Exercise the user-facing workflows without a second FASTQ.
-#[path = "support/bam.rs"]
-mod bam;
-#[path = "support/sequence.rs"]
-mod sequence;
+use crate::support::{bam, sequence};
 use std::{fs, io::Read, path::Path, process::Command};
 
 fn command(root: &Path, args: &[&str]) -> std::process::Output {

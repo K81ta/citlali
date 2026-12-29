@@ -6,9 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
-#[path = "support/reference_artifact.rs"]
-mod reference_artifact;
-use reference_artifact::check_artifact;
+use crate::reference_artifact::check_artifact;
 
 fn build(root: &Path, contigs: &[&[u8]]) -> PathBuf {
     let input = root.join("fixture.fa");

@@ -1,9 +1,6 @@
 //! Exercise archive recovery through a real run; keep stdin open so each
 //! filesystem fault is in place before the mapper can finish.
-#[path = "support/bam.rs"]
-mod bam;
-#[path = "support/cli.rs"]
-mod cli;
+use crate::support::{bam, cli};
 
 use std::{
     fs,

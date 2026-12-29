@@ -4,14 +4,14 @@
 //! (UCSC hg38, 0-based 30,000,000-30,100,000):
 //!   python3 benchmarks/simulate.py example/genome.fa.gz \
 //!     tests/fixtures/accuracy --pairs 200
-#[path = "support/cli.rs"]
-mod cli;
+use crate::support::cli;
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use noodles_sam::alignment::record::cigar::op::Kind;
 
@@ -55,16 +55,26 @@ fn citlali(arguments: &[&str], paths: &[(&str, &Path)]) {
     );
 }
 
+fn example_reference() -> PathBuf {
+    static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let fasta = Path::new(env!("CARGO_MANIFEST_DIR")).join("example/genome.fa.gz");
+        cli::assert_success(
+            &cli::prepare_command(&fasta, &root.path().join("ref"))
+                .args(["-i", "meth", "-t", "2", "-m", "512MiB"])
+                .output()
+                .unwrap(),
+        );
+        root
+    });
+    root.path().join("ref")
+}
+
 fn score(condition: &str, direction: &str, trim: &str) -> Score {
     let root = tempfile::tempdir().unwrap();
-    let (reference, run) = (root.path().join("ref"), root.path().join("run"));
-    let fasta = Path::new(env!("CARGO_MANIFEST_DIR")).join("example/genome.fa.gz");
-    cli::assert_success(
-        &cli::prepare_command(&fasta, &reference)
-            .args(["-i", "meth", "-t", "2", "-m", "512MiB"])
-            .output()
-            .unwrap(),
-    );
+    let run = root.path().join("run");
+    let reference = example_reference();
     let reads = fixtures().join(condition);
     citlali(
         &["run", "meth", "-d", direction, "--trim", trim],

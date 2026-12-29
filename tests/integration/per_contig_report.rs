@@ -1,7 +1,4 @@
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
+use crate::support::{cli, sequence};
 
 use serde_json::Value;
 use std::collections::BTreeMap;

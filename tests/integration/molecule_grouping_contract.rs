@@ -16,10 +16,8 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/fragment_record.rs"]
-mod fragment_record;
+use crate::fragment_record;
+use crate::support::cli;
 use fragment_record::{columns, other, record, set_columns, set_mapq, source, Column};
 
 fn unavailable_keys(summary: &WorkflowSummary) -> u64 {

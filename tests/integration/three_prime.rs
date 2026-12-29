@@ -1,16 +1,12 @@
 //! CLI regression: end settings select intervals on the original fragment.
-#[path = "support/bam.rs"]
-mod bam;
-#[path = "support/sequence.rs"]
-mod sequence;
+use crate::support::cli_workflow::{sample_reference, PAIRED_REFERENCE as REFERENCE};
+use crate::support::{bam, sequence};
 
 use sequence::reverse_complement;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
-
-const REFERENCE: &[u8] = b"GGAATTTTGTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCACATGCTGGAAGCGA";
 
 fn run(args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_citlali"))
@@ -37,23 +33,6 @@ fn coverage_starts(root: &Path) -> Vec<usize> {
         .lines()
         .map(|line| line.split('\t').nth(1).unwrap().parse().unwrap())
         .collect()
-}
-
-fn prepare_reference(root: &Path) -> std::path::PathBuf {
-    let fasta = root.join("input.fa");
-    let reference = root.join("ref");
-    fs::write(&fasta, [b">chr1\n".as_slice(), REFERENCE, b"\n"].concat()).unwrap();
-    run(&[
-        "prepare",
-        fasta.to_str().unwrap(),
-        "-o",
-        reference.to_str().unwrap(),
-        "-t",
-        "1",
-        "-m",
-        "512MiB",
-    ]);
-    reference
 }
 
 fn converted_reference() -> Vec<u8> {
@@ -85,7 +64,7 @@ fn write_pair(root: &Path, r1: &[u8], r2: &[u8]) -> [std::path::PathBuf; 2] {
 fn ordinary_three_prime_ignore_excludes_each_mate_separately_and_replays() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = prepare_reference(root);
+    let reference = sample_reference();
     let path = |path: &Path| path.to_str().unwrap().to_owned();
     let converted = converted_reference();
     let [r1, r2] = write_pair(
@@ -174,7 +153,7 @@ fn ordinary_three_prime_ignore_excludes_each_mate_separately_and_replays() {
 fn read_through_ends_are_independent_and_preserve_adapter_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = prepare_reference(root);
+    let reference = sample_reference();
     let converted = converted_reference();
     let insert = &converted[8..54];
     let adapter = b"AGATCGGA";
@@ -334,7 +313,7 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
 fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = prepare_reference(root);
+    let reference = sample_reference();
     let converted = converted_reference();
     let insert = &converted[8..54];
     let adapter = b"AGATCGGA";
@@ -496,7 +475,7 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
 fn export_rejects_explicit_ignore_even_zero_for_dna() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = prepare_reference(root);
+    let reference = sample_reference();
     let reads = write_pair(
         root,
         &REFERENCE[8..40],
@@ -550,7 +529,9 @@ fn citlali(root: &Path, command: &[&str], options: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_citlali"))
         .current_dir(root)
         .args(command)
-        .args(["-r", "ref", "-m", "512MiB", "-t", "1"])
+        .arg("-r")
+        .arg(sample_reference())
+        .args(["-m", "512MiB", "-t", "1"])
         .args(options)
         .output()
         .unwrap();
@@ -565,7 +546,6 @@ fn citlali(root: &Path, command: &[&str], options: &[&str]) {
 fn the_mate_that_is_kept_counts_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    prepare_reference(root);
     let converted = converted_reference();
     // Only R1 reads CpG 38 as methylated. It is 3 bases before the end of R1.
     let mut first = converted[8..40].to_vec();
@@ -619,7 +599,6 @@ fn the_mate_that_is_kept_counts_exactly_once() {
 fn fragment_end_lengths_keep_the_end_of_a_read_that_stops_inside() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    prepare_reference(root);
     let converted = converted_reference();
     // R1 stops 2 bases before the end of the fragment, where R2 starts.
     write_pair(
@@ -655,7 +634,6 @@ fn fragment_end_lengths_keep_the_end_of_a_read_that_stops_inside() {
 fn export_moves_the_start_of_ignore_but_not_of_the_saved_trim() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    prepare_reference(root);
     let converted = converted_reference();
     write_pair(root, &converted[8..40], b"N");
     // A single read without an adapter: its fragment end is unknown. CpG 38
@@ -714,7 +692,6 @@ fn export_moves_the_start_of_ignore_but_not_of_the_saved_trim() {
 fn an_indel_near_the_end_does_not_move_a_length_counted_in_fragment_bases() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    prepare_reference(root);
     let converted = converted_reference();
     // Without base 49, CpG 46 is base 8 from the far end instead of base 9.
     let whole = converted[8..54].to_vec();
@@ -736,7 +713,6 @@ fn an_indel_near_the_end_does_not_move_a_length_counted_in_fragment_bases() {
 fn dna_trim_can_be_limited_to_a_known_fragment_end() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    prepare_reference(root);
     let reads = write_pair(root, &REFERENCE[8..40], b"N");
     let mapped = |end: &str| {
         let options = ["-1", reads[0].to_str().unwrap(), "--trim-3p", "30"];

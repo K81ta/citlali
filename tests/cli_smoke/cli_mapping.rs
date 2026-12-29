@@ -1,11 +1,5 @@
 //! Placement, paired evidence, and confidence through the command line.
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
-#[allow(dead_code)]
-#[path = "support/cli_workflow.rs"]
-mod workflow;
+use crate::support::{cli, cli_workflow as workflow, sequence};
 
 use citlali::reference::CanonicalReference;
 use cli::{binary, command as run, failure, prepare, prepare_output as prepare_command};
@@ -94,12 +88,14 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = sample_reference(root);
+    let reference = sample_reference();
     let execute = |command: &[&str], out: &str, input: &[&str], extra: &[&str]| {
         let result = Command::new(binary())
             .current_dir(root)
             .args(command)
-            .args(["-r", "reference", "-o", out, "-m", "256MiB", "-t", "1"])
+            .arg("-r")
+            .arg(&reference)
+            .args(["-o", out, "-m", "256MiB", "-t", "1"])
             .args(input)
             .args(extra)
             .output()
@@ -241,7 +237,7 @@ fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = sample_reference(root);
+    let reference = sample_reference();
     let [r1, r2] = [root.join("r1.fq"), root.join("r2.fq")];
     let template: Vec<_> = PAIRED_REFERENCE[..43]
         .iter()
@@ -584,7 +580,7 @@ fn repetitive_seeds_retain_their_raw_offsets_after_reference_supported_read_thro
 #[test]
 fn copied_primers_cannot_establish_a_genomic_insert() {
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let r1 = dir.path().join("r1.fq");
     let r2 = dir.path().join("r2.fq");
     let paths = [r1.as_path(), r2.as_path()];
@@ -874,7 +870,7 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
     use citlali::runtime::memory::MemoryBudget;
     use std::io::Read;
 
-    let fixture = include_str!("fixtures/tied-mate-methylation.fa");
+    let fixture = include_str!("../fixtures/tied-mate-methylation.fa");
     let core = |i| &fixture.lines().nth(i).unwrap().as_bytes()[50..175];
     let (fixed, cpg, tpg) = (core(7), core(9), core(11));
     assert_eq!((&cpg[49..51], &tpg[49..51]), (&b"CG"[..], &b"TG"[..]));
@@ -960,7 +956,7 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("reference.fa");
     let reference = dir.path().join("reference");
-    let genome = include_str!("fixtures/tied-mate-methylation.fa");
+    let genome = include_str!("../fixtures/tied-mate-methylation.fa");
     fs::write(&fasta, genome).unwrap();
     cli::assert_success(&prepare_command(&fasta, &reference, &["--indexes", "meth"]));
     let core = |name: &str| {
@@ -1096,7 +1092,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     use std::io::Read;
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let output = dir.path().join("wgbs");
     let r1 = dir.path().join("r1.fq");
     let r2 = dir.path().join("r2.fq");
@@ -1599,7 +1595,7 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("ref.fa");
     let reference = dir.path().join("reference");
-    let genome = include_str!("fixtures/shifted-junction.fa");
+    let genome = include_str!("../fixtures/shifted-junction.fa");
     fs::write(&fasta, genome).unwrap();
     prepare(&fasta, &reference);
     let contigs: Vec<_> = genome
@@ -1873,7 +1869,7 @@ fn directional_and_pbat_chimeras_recover_cpgs_on_both_arms() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let genome = include_str!("fixtures/shifted-junction.fa");
+    let genome = include_str!("../fixtures/shifted-junction.fa");
     let contigs: Vec<_> = genome
         .lines()
         .filter(|line| !line.starts_with('>'))

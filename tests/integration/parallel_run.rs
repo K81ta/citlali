@@ -1,7 +1,6 @@
 //! Mapping workers may prepare chunks in any order; archives, rows and counts
 //! still follow exactly the single-thread run.
-#[path = "support/bam.rs"]
-mod bam;
+use crate::support::bam;
 
 use std::collections::BTreeMap;
 use std::fs;

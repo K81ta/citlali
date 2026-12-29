@@ -1,11 +1,5 @@
 //! Command-line arguments, reference admission and usage errors.
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
-#[allow(dead_code)]
-#[path = "support/cli_workflow.rs"]
-mod workflow;
+use crate::support::{cli, cli_workflow as workflow, sequence};
 
 use citlali::reference::CanonicalReference;
 use citlali::search::SearchIndex;
@@ -313,7 +307,7 @@ fn invalid_adapters_fail_before_opening_the_reference_or_publishing_results() {
 #[test]
 fn short_flags_and_mate_specific_adapter_options_are_independent() {
     let dir = tempfile::tempdir().unwrap();
-    let ref_path = sample_reference(dir.path());
+    let ref_path = sample_reference();
     let r1 = dir.path().join("r1.fq");
     let r2 = dir.path().join("r2.fq");
     write_pair(
@@ -448,7 +442,7 @@ fn malformed_manifest_names_the_prepared_reference() {
 #[test]
 fn missing_reference_component_names_the_exact_file() {
     let work = tempfile::tempdir().unwrap();
-    let reference = sample_reference(work.path());
+    let reference = sample_reference_with(work.path(), &[]);
     let bases = reference.join("reference/bases.bin");
     fs::remove_file(&bases).unwrap();
     let out = work.path().join("out");
@@ -464,7 +458,7 @@ fn missing_reference_component_names_the_exact_file() {
 #[test]
 fn missing_fragment_file_names_the_input_in_the_error() {
     let work = tempfile::tempdir().unwrap();
-    let reference = sample_reference(work.path());
+    let reference = sample_reference();
     let archive = work.path().join("records.citlali-fragments");
     let out = work.path().join("out");
     assert_input_error(
@@ -478,7 +472,7 @@ fn missing_fragment_file_names_the_input_in_the_error() {
 #[test]
 fn missing_fastq_names_the_read_and_path() {
     let work = tempfile::tempdir().unwrap();
-    let reference = sample_reference(work.path());
+    let reference = sample_reference();
     let read = work.path().join("reads.fq");
     let out = work.path().join("out");
     assert_input_error(
@@ -529,7 +523,7 @@ fn missing_methylation_index_names_the_index_and_prepare_option() {
 #[test]
 fn incompatible_index_reports_how_to_rebuild_the_reference() {
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference_with(dir.path(), &[]);
     let path = reference.join("search/dna/index.bin");
     let mut index = fs::read(&path).unwrap();
     index[0] ^= 1;
@@ -552,7 +546,7 @@ fn incompatible_index_reports_how_to_rebuild_the_reference() {
 #[test]
 fn invalid_fastq_mates_prevent_publication() {
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let r1 = dir.path().join("r1.fq");
     let r2 = dir.path().join("r2.fq");
     let output = dir.path().join("result");

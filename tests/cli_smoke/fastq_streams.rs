@@ -1,10 +1,5 @@
 //! FASTQ files, streams, FIFOs and lane boundaries at the CLI.
-#[path = "support/bam.rs"]
-mod bam;
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
+use crate::support::{bam, cli, sequence};
 
 use cli::{binary, failure, prepare};
 use flate2::{write::GzEncoder, Compression};
@@ -13,6 +8,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,13 +29,21 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn fixture(path: &Path) -> (PathBuf, [Vec<u8>; 2], [Vec<u8>; 2]) {
-    let fasta = path.join("reference.fa");
-    fs::write(&fasta, [b">chr1\n".as_slice(), REFERENCE, b"\n"].concat()).unwrap();
-    let reference = path.join("ref");
-    prepare(&fasta, &reference);
+fn stream_reference() -> PathBuf {
+    static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let fasta = root.path().join("reference.fa");
+        fs::write(&fasta, [b">chr1\n".as_slice(), REFERENCE, b"\n"].concat()).unwrap();
+        prepare(&fasta, &root.path().join("ref"));
+        root
+    });
+    root.path().join("ref")
+}
+
+fn fixture() -> (PathBuf, [Vec<u8>; 2], [Vec<u8>; 2]) {
     (
-        reference,
+        stream_reference(),
         [
             fastq("first/1", &REFERENCE[..60]),
             fastq("second/1", &REFERENCE[10..70]),
@@ -135,7 +139,7 @@ fn assert_same_outputs(file: &Path, streamed: &Path) {
 fn fastq_streams_match_regular_files() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture(dir);
+    let (reference, r1, r2) = fixture();
     let r1_path = dir.join("r1.fastq");
     let r2_path = dir.join("r2.fastq.gz");
     fs::write(&r1_path, r1.concat()).unwrap();
@@ -174,7 +178,7 @@ fn fastq_streams_match_regular_files() {
 fn fastq_streams_reject_invalid_inputs_without_publishing() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture(dir);
+    let (reference, r1, r2) = fixture();
     let r2_path = dir.join("r2.fastq");
     fs::write(&r2_path, r2.concat()).unwrap();
 
@@ -229,7 +233,7 @@ fn fastq_streams_reject_invalid_inputs_without_publishing() {
 #[test]
 fn invalid_structural_lines_do_not_wait_for_the_next_line() {
     let temp = tempfile::tempdir().unwrap();
-    let (reference, _, _) = fixture(temp.path());
+    let (reference, _, _) = fixture();
     let out = temp.path().join("invalid-stream");
     for (data, reason) in [
         (b"not-a-header\n".as_slice(), "header must start"),
@@ -254,7 +258,7 @@ fn invalid_structural_lines_do_not_wait_for_the_next_line() {
 fn interleaved_file_and_stdin_match_separate_fastqs() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture(dir);
+    let (reference, r1, r2) = fixture();
     let first = dir.join("r1.fq");
     let second = dir.join("r2.fq");
     let interleaved = dir.join("interleaved.fq");
@@ -308,7 +312,7 @@ fn interleaved_file_and_stdin_match_separate_fastqs() {
 fn interleaved_rejects_incomplete_mismatched_reversed_and_conflicting_input() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture(dir);
+    let (reference, r1, r2) = fixture();
     let out = dir.join("out");
     let command = || {
         let mut c = Command::new(binary());
@@ -351,7 +355,7 @@ fn interleaved_rejects_incomplete_mismatched_reversed_and_conflicting_input() {
 fn calibration_uses_the_same_complete_interleaved_prefix() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture(dir);
+    let (reference, r1, r2) = fixture();
     let first = dir.join("r1.fq");
     let second = dir.join("r2.fq");
     fs::write(&first, r1.concat()).unwrap();
@@ -413,7 +417,7 @@ fn calibration_uses_the_same_complete_interleaved_prefix() {
 fn fastq_streams_support_two_fifos() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture(dir);
+    let (reference, r1, r2) = fixture();
     let files = [dir.join("r1.fastq"), dir.join("r2.fastq.gz")];
     fs::write(&files[0], r1.concat()).unwrap();
     fs::write(&files[1], gzip(&r2.concat())).unwrap();
@@ -466,7 +470,9 @@ fn lane_command(dir: &Path, args: &[&str], inputs: &[&str], out: &str) -> Comman
     let mut cmd = Command::new(binary());
     cmd.current_dir(dir)
         .args(args)
-        .args(["-r", "ref", "-m", "512MiB", "-t", "2", "-o", out])
+        .arg("-r")
+        .arg(stream_reference())
+        .args(["-m", "512MiB", "-t", "2", "-o", out])
         .args(inputs);
     cmd
 }
@@ -475,7 +481,7 @@ fn lane_command(dir: &Path, args: &[&str], inputs: &[&str], out: &str) -> Comman
 fn lanes_match_joined_fastqs_and_mark_duplicates_across_files() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (_, r1, r2) = fixture(dir);
+    let (_, r1, r2) = fixture();
     let copy1 = fastq("copy/1", &REFERENCE[..60]);
     let copy2 = fastq("copy/2", &reverse_complement(&REFERENCE[90..150]));
     let interleaved = [&r1[0][..], &r2[0], &r1[1], &r2[1]].concat();
@@ -544,7 +550,6 @@ fn lanes_match_joined_fastqs_and_mark_duplicates_across_files() {
 fn invalid_lane_lists_are_rejected_before_reading_any_records() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let _ = fixture(dir);
     fs::create_dir(dir.join("lane-dir")).unwrap();
     for file in ["a", "b", "c"] {
         fs::write(dir.join(file), b"not a FASTQ record\n").unwrap();
@@ -595,7 +600,6 @@ fn unreadable_regular_lane_is_reported_before_parsing_the_first_lane() {
 
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let _ = fixture(dir);
     fs::write(dir.join("first.fq"), b"not a FASTQ header\n").unwrap();
     let denied = dir.join("denied.fq");
     fs::write(&denied, b"").unwrap();
@@ -622,7 +626,7 @@ fn unreadable_regular_lane_is_reported_before_parsing_the_first_lane() {
 fn unequal_pairs_are_not_joined_across_lane_boundaries() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (_, r1, r2) = fixture(dir);
+    let (_, r1, r2) = fixture();
     // Totals match, but lane B lacks its final R2 and lane C lacks its final R1.
     for (name, bytes) in [
         ("a1", r1.concat()),
@@ -646,7 +650,7 @@ fn unequal_pairs_are_not_joined_across_lane_boundaries() {
 fn calibration_prefix_continues_into_the_next_lane_only_when_needed() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (_, r1, r2) = fixture(dir);
+    let (_, r1, r2) = fixture();
     for (mate, reads) in [("1", r1), ("2", r2)] {
         fs::write(dir.join(format!("a{mate}")), &reads[0]).unwrap();
         fs::write(dir.join(format!("b{mate}.gz")), gzip(&reads[1])).unwrap();

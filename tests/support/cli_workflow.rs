@@ -1,11 +1,10 @@
 //! Shared workflow fixtures for the CLI contract, mapping, and output suites.
-#[path = "bam.rs"]
-pub mod bam;
-
-use crate::cli::{self, binary, prepare_output};
+use super::bam;
+use super::cli::{self, binary, prepare_output};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 pub const PAIRED_REFERENCE: &[u8] =
     b"GGAATTTTGTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCATCACATGCTGGAAGCGA";
@@ -88,8 +87,15 @@ pub fn assert_lists_outputs(result: &Output, directory: &Path) {
     );
 }
 
-pub fn sample_reference(root: &Path) -> std::path::PathBuf {
-    sample_reference_with(root, &[])
+/// Read-only. Tests that change the reference must call `sample_reference_with` instead.
+pub fn sample_reference() -> std::path::PathBuf {
+    static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        sample_reference_with(root.path(), &[]);
+        root
+    });
+    root.path().join("reference")
 }
 
 pub fn sample_reference_with(root: &Path, options: &[&str]) -> std::path::PathBuf {

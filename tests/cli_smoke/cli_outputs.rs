@@ -1,11 +1,5 @@
 //! Native output files, their contents, and archive replay through the command line.
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
-#[allow(dead_code)]
-#[path = "support/cli_workflow.rs"]
-mod workflow;
+use crate::support::{cli, cli_workflow as workflow, sequence};
 
 use citlali::reference::CanonicalReference;
 use cli::{binary, failure, prepare, prepare_output as prepare_command};
@@ -25,7 +19,7 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     use citlali::runtime::memory::MemoryBudget;
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let r1 = dir.path().join("r1.fq");
     let r2 = dir.path().join("r2.fq");
     let paths = [r1.as_path(), r2.as_path()];
@@ -138,7 +132,7 @@ fn an_unmapped_mate_is_sorted_and_indexed_with_its_mapped_mate() {
     use noodles_csi::BinningIndex as _;
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let top: Vec<_> = PAIRED_REFERENCE
         .iter()
         .map(|&base| if base == b'C' { b'T' } else { base })
@@ -242,7 +236,7 @@ fn bisulfite_strand_tags_agree_across_library_directions_and_replay() {
     use noodles_sam::alignment::record_buf::data::field::Value;
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let paths = [dir.path().join("r1.fq"), dir.path().join("r2.fq")];
     let reads = paths.each_ref().map(|p| p.as_path());
     let template = std::str::from_utf8(PAIRED_REFERENCE).unwrap();
@@ -303,7 +297,7 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
     use std::io::Read;
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
     let paths = reads.each_ref().map(|p| p.as_path());
     for mode in ["dna", "meth"] {
@@ -441,7 +435,7 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
 #[test]
 fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
     let paths = reads.each_ref().map(|p| p.as_path());
     let converted = PAIRED_REFERENCE
@@ -536,7 +530,7 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
 fn bam_checks_names_and_labels_without_restricting_native_archive_export() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = sample_reference(root);
+    let reference = sample_reference();
     let paths = [root.join("R1.fq"), root.join("R2.fq")];
     let reads = paths.each_ref().map(|path| path.as_path());
     let reverse = reverse_complement(PAIRED_REFERENCE);
@@ -661,7 +655,7 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
     use noodles_sam::header::record::value::map::read_group::tag::{LIBRARY, SAMPLE};
 
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let r1 = dir.path().join("r1.fq");
     let r2 = dir.path().join("r2.fq");
     let reads = [r1.as_path(), r2.as_path()];
@@ -740,7 +734,7 @@ fn bam_writes_only_explicit_sample_and_library_labels_in_run_and_export() {
 fn export_inherits_saved_read_group_fields_and_overrides_each_alone() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let reference = sample_reference(root);
+    let reference = sample_reference();
     let (r1, r2) = (root.join("r1.fq"), root.join("r2.fq"));
     let reads = [r1.as_path(), r2.as_path()];
     let reverse = reverse_complement(PAIRED_REFERENCE);
@@ -1267,7 +1261,7 @@ fn published_files_and_directories_follow_the_umask() {
     }
 
     let work = tempfile::tempdir().unwrap();
-    let reference = sample_reference(work.path());
+    let reference = sample_reference();
     let reads = [work.path().join("R1.fq"), work.path().join("R2.fq")];
     let reads = reads.each_ref().map(|p| p.as_path());
     write_pair(
@@ -1310,7 +1304,7 @@ fn published_files_and_directories_follow_the_umask() {
 #[test]
 fn export_and_run_accept_threads_and_produce_identical_outputs_across_thread_counts() {
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let top: Vec<_> = PAIRED_REFERENCE
         .iter()
         .map(|&base| if base == b'C' { b'T' } else { base })
@@ -1386,7 +1380,7 @@ fn export_and_run_accept_threads_and_produce_identical_outputs_across_thread_cou
 #[test]
 fn output_defaults_resolve_per_assay_and_explicit_outputs_replace_them() {
     let dir = tempfile::tempdir().unwrap();
-    let reference = sample_reference(dir.path());
+    let reference = sample_reference();
     let reads = [dir.path().join("R1.fq"), dir.path().join("R2.fq")];
     let reads = reads.each_ref().map(|path| path.as_path());
     write_pair(

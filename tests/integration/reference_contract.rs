@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
-#[path = "support/reference_artifact.rs"]
-mod reference_artifact;
-use reference_artifact::check_artifact;
+use crate::reference_artifact::check_artifact;
 
 fn write_fasta(path: &Path, contents: &str) {
     fs::write(path, contents.as_bytes()).unwrap();

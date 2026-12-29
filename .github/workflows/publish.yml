@@ -57,16 +57,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes musl-tools
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}
       - name: Build the native executable
         shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
-          cargo build --release --locked --target "$TARGET" --bin citlali
+        run: cargo build --release --locked --target "$TARGET" --bin citlali
       - name: Test the command line on the release target
         shell: bash
-        run: >-
-          cargo test --release --locked --target "$TARGET"
-          --test cli --test cli_mapping --test cli_outputs --test fastq_streams
+        run: cargo test --release --locked --target "$TARGET" --test cli_smoke
       - name: Test Unix cancellation on macOS
         if: runner.os == 'macOS' && github.event_name != 'push'
         shell: bash

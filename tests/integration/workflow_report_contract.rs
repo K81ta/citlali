@@ -1,8 +1,6 @@
 //! CLI export of archived placement confidence and reporting after replay.
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/fragment_record.rs"]
-mod fragment_record;
+use crate::fragment_record;
+use crate::support::cli;
 
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::AnalysisMode;

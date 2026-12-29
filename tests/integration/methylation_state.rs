@@ -1,11 +1,5 @@
 //! Conversion alone must not decide which molecules contribute methylation calls.
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/sequence.rs"]
-mod sequence;
-#[allow(dead_code)]
-#[path = "support/cli_workflow.rs"]
-mod workflow;
+use crate::support::{cli, cli_workflow as workflow, sequence};
 use std::{fs, io::Read, path::Path, process::Command};
 
 fn run(root: &Path, args: &[&str]) {
