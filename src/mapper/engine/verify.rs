@@ -8,7 +8,7 @@ type Mask = [u64; MAX_BASES.div_ceil(64)];
 #[derive(Clone, Copy, Default)]
 struct Word {
     accept: u64,
-    active: u64,
+    weights: u64,
 }
 
 /// Immutable read-side data, borrowed by a worker while an arm is in flight.
@@ -20,6 +20,7 @@ pub(crate) struct Prepared {
     quality: [u8; MAX_BASES],
     penalties: [u8; MAX_BASES],
     min_penalty: u8,
+    packable: bool,
     pub(super) refundable: Mask,
     phases: [[Word; WORDS]; 2],
 }
@@ -106,6 +107,7 @@ impl Prepared {
             quality: [0; MAX_BASES],
             penalties: [0; MAX_BASES],
             min_penalty: u8::MAX,
+            packable: true,
             refundable: [0; MAX_BASES.div_ceil(64)],
             phases: [[Word::default(); WORDS]; 2],
         };
@@ -122,6 +124,7 @@ impl Prepared {
             prepared.quality[i] = q;
             let penalty = costs[usize::from(q)];
             prepared.penalties[i] = penalty;
+            prepared.packable &= penalty < 16;
             prepared.min_penalty = prepared.min_penalty.min(penalty);
             if matches!(
                 (arm.chemistry, base),
@@ -131,25 +134,31 @@ impl Prepared {
             }
             let shift = 4 * (15 - i % 16);
             let word = &mut prepared.phases[0][i / 16];
-            word.active |= 1 << shift;
+            word.weights |= u64::from(penalty) << shift;
             word.accept |= u64::from(accepted(base, arm.chemistry)) << shift;
         }
         // Replanning can prepare the same arm again. Form the odd phase
         // one word at a time, carrying the last nibble across boundaries.
-        let mut carry = Word::default();
+        // Padding matches every reference symbol and has zero cost.
+        // The even phase also holds a sentinel for a full final word.
+        prepared.phases[0][len / 16].accept |= u64::MAX >> (4 * (len % 16));
+        let mut carry = Word {
+            accept: 15 << 60,
+            weights: 0,
+        };
         for w in 0..(len + 1).div_ceil(16) {
             let word = prepared.phases[0][w];
             prepared.phases[1][w] = Word {
                 accept: (carry.accept | (word.accept >> 4)).to_be(),
-                active: (carry.active | (word.active >> 4)).to_be(),
+                weights: (carry.weights | (word.weights >> 4)).to_be(),
             };
             carry = Word {
                 accept: word.accept << 60,
-                active: word.active << 60,
+                weights: word.weights << 60,
             };
             prepared.phases[0][w] = Word {
                 accept: word.accept.to_be(),
-                active: word.active.to_be(),
+                weights: word.weights.to_be(),
             };
         }
         prepared
@@ -194,11 +203,66 @@ impl Prepared {
             return Outcome::OutsideContig;
         }
         #[cfg(target_arch = "x86_64")]
+        if self.packable && std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: the dispatcher verified BMI2 support.
+            return unsafe { self.verify_packed(reference, start, score_limit) };
+        }
+        #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("popcnt") {
             // SAFETY: POPCNT is available on this CPU.
             return unsafe { self.verify_popcnt(reference, start, score_limit) };
         }
         self.verify_words(reference, start, score_limit)
+    }
+
+    /// Extract sixteen mismatch flags at once. Packed reference bytes
+    /// store the first cycle in their high nibble, so exchange each pair
+    /// of extracted bits. An odd reference start has one padding nibble.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn verify_packed(
+        &self,
+        reference: &CanonicalReference,
+        start: u64,
+        limit: u32,
+    ) -> Outcome {
+        let phase = (start & 1) as usize;
+        let words = (phase + self.len).div_ceil(16);
+        let bytes = &reference.packed_bases()[(start / 2) as usize..];
+        let Some(bytes) = bytes.get(..words * 8) else {
+            return self.scalar(reference, start, limit);
+        };
+        let mut result = Evidence::default();
+        for (i, (&chunk, q)) in bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(&self.phases[phase])
+            .enumerate()
+        {
+            let packed = u64::from_ne_bytes(chunk);
+            if !CanonicalReference::definite(packed) {
+                return self.scalar(reference, start, limit);
+            }
+            let bad = 0x1111_1111_1111_1111 & !occupied(packed & q.accept);
+            if bad != 0 {
+                result.cost += weighted_loss(q.weights, bad);
+                if result.cost > limit {
+                    return Outcome::OverLimit;
+                }
+                let flags = std::arch::x86_64::_pext_u64(bad, 0x1111_1111_1111_1111);
+                let pairs = ((flags & 0x5555) << 1) | ((flags & 0xaaaa) >> 1);
+                let word = i / 4;
+                if phase != 0 && i != 0 && i % 4 == 0 {
+                    result.mismatches[word - 1] |= pairs << 63;
+                }
+                if word < result.mismatches.len() {
+                    let shift = (i % 4) * 16;
+                    result.mismatches[word] |= (pairs << shift) >> phase;
+                }
+            }
+        }
+        Outcome::Complete(result)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -237,7 +301,7 @@ impl Prepared {
             if !CanonicalReference::definite(packed) {
                 return self.scalar(reference, start, score_limit);
             }
-            let mut bad = word.active & !occupied(packed & word.accept);
+            let mut bad = 0x1111_1111_1111_1111 & !occupied(packed & word.accept);
             if bad != 0 {
                 if result.cost + bad.count_ones() * u32::from(self.min_penalty) > score_limit {
                     return Outcome::OverLimit;
@@ -328,23 +392,11 @@ pub(super) fn weighted_loss(weights: u64, mask: u64) -> u32 {
 /// Packed penalties in both phases, shared by repeat and flank verification.
 pub(super) struct CostProfile<'a> {
     query: &'a Prepared,
-    weights: [[u64; WORDS]; 2],
 }
 
 impl<'a> CostProfile<'a> {
     pub(super) fn new(query: &'a Prepared) -> Self {
-        let mut profile = Self {
-            query,
-            weights: [[0; WORDS]; 2],
-        };
-        for (i, &penalty) in query.penalties().iter().enumerate() {
-            debug_assert!(penalty < 16);
-            for (phase, words) in profile.weights.iter_mut().enumerate() {
-                let pos = i + phase;
-                words[pos / 16] |= u64::from(penalty) << (4 * lane(pos % 16));
-            }
-        }
-        profile
+        Self { query }
     }
 
     /// The caller has already located the entire window with its cursor.
@@ -362,23 +414,25 @@ impl<'a> CostProfile<'a> {
         let phase = (start & 1) as usize;
         let count = (phase + self.query.len).div_ceil(16);
         let bytes = &reference.packed_bases()[(start / 2) as usize..];
+        if !self.query.packable {
+            return fallback();
+        }
         let Some(bytes) = bytes.get(..count * 8) else {
             return fallback();
         };
         let mut cost = 0;
-        for ((&bytes, word), &weights) in bytes
+        for (&bytes, word) in bytes
             .as_chunks::<8>()
             .0
             .iter()
             .zip(&self.query.phases[phase])
-            .zip(&self.weights[phase])
         {
             let packed = u64::from_ne_bytes(bytes);
             if !CanonicalReference::definite(packed) {
                 return fallback();
             }
             // Padding has zero weight, including the unused leading nibble.
-            cost += weighted_loss(weights, !occupied(packed & word.accept));
+            cost += weighted_loss(word.weights, !occupied(packed & word.accept));
             if cost > limit {
                 return Outcome::OverLimit;
             }
@@ -424,6 +478,9 @@ impl<'a> FlankProfile<'a> {
             let left = ev.prefix_cost(q, q.len / 2);
             Some([left, ev.cost - left])
         };
+        if !q.packable {
+            return fallback();
+        }
         let Some(bytes) = bytes.get(..count * 8) else {
             return fallback();
         };
@@ -434,7 +491,7 @@ impl<'a> FlankProfile<'a> {
                 return fallback();
             }
             let bad = !occupied(packed & q.phases[phase][i].accept);
-            let weights = self.costs.weights[phase][i];
+            let weights = q.phases[phase][i].weights;
             if i == split {
                 costs[0] += weighted_loss(weights, bad & self.split_mask[phase]);
                 costs[1] += weighted_loss(weights, bad & !self.split_mask[phase]);
@@ -455,6 +512,7 @@ pub(super) struct NeutralProfile<'a> {
     contigs: ContigCursor<'a>,
     words: [ScoreWord; MAX_BASES.div_ceil(16)],
     words_len: usize,
+    packable: bool,
     first: usize,
     len: usize,
 }
@@ -468,6 +526,7 @@ impl<'a> NeutralProfile<'a> {
     ) -> Self {
         let len = bases.len();
         let mut words = [ScoreWord::default(); MAX_BASES.div_ceil(16)];
+        let mut packable = true;
         for i in 0..len {
             let w = &mut words[i / 16];
             let shift = 4 * (15 - i % 16);
@@ -483,7 +542,7 @@ impl<'a> NeutralProfile<'a> {
             }
             w.refund[0] |= u64::from(base == b'A') << shift;
             w.refund[1] |= u64::from(base == b'T') << shift;
-            debug_assert!(penalties[i] < 16);
+            packable &= penalties[i] < 16;
             w.weights |= u64::from(penalties[i]) << shift;
         }
         Self {
@@ -491,6 +550,7 @@ impl<'a> NeutralProfile<'a> {
             contigs: ContigCursor::new(reference),
             words,
             words_len: len.div_ceil(16),
+            packable,
             first: usize::from(arm.chemistry == ChemistryComparison::G2A),
             len,
         }
@@ -498,6 +558,10 @@ impl<'a> NeutralProfile<'a> {
 
     pub(super) fn score(&mut self, start: i64, min_score: i32) -> Option<[i32; 2]> {
         let start = u64::try_from(start).ok()?;
+        // None requests both exact scalar comparisons from the caller.
+        if !self.packable {
+            return None;
+        }
         let begin = start.checked_sub(1)?;
         self.contigs.locate(begin, self.len as u64 + 2)?;
         // Validate exactly the same rounded words as may_be_irregular, including
@@ -553,6 +617,98 @@ impl<'a> NeutralProfile<'a> {
 mod tests {
     use super::*;
     use crate::mapper::engine::residual::neutral_score;
+
+    #[test]
+    fn packed_dispatch_matches_word_and_scalar_verifiers_at_every_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("seq.fa");
+        let root = dir.path().join("index");
+        let mut bases = b"ACGTTGCA".repeat(166);
+        bases[639..644].copy_from_slice(b"NRYSW");
+        std::fs::write(&fasta, [b">c\n".as_slice(), &bases].concat()).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let raw = b"TCNATCGACGT".repeat(MAX_BASES.div_ceil(11));
+        let phred: [u8; MAX_BASES] = std::array::from_fn(|i| (i % 16) as u8);
+        for chemistry in [
+            ChemistryComparison::Dna,
+            ChemistryComparison::C2T,
+            ChemistryComparison::G2A,
+        ] {
+            for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+                let arm = Arm {
+                    orientation,
+                    chemistry,
+                };
+                for n in 1..=MAX_BASES {
+                    for wide in [false, true] {
+                        let mut costs = std::array::from_fn(|i| (i % 16) as u8);
+                        if wide {
+                            costs[0] = 255;
+                        }
+                        let q = Prepared::new(arm, &raw[..n], &phred[..n], &costs);
+                        assert_eq!(q.packable, !wide);
+                        // Both nibble phases, an ambiguous reference and
+                        // a truncated final machine word at the file end.
+                        for offset in [0, 1, 637, bases.len() - n] {
+                            let start = offset as u64;
+                            let Outcome::Complete(exact) = q.scalar(&reference, start, u32::MAX)
+                            else {
+                                panic!()
+                            };
+                            let left = exact.prefix_cost(&q, n / 2);
+                            assert_eq!(
+                                FlankProfile::new(&q).score(
+                                    &reference,
+                                    &mut ContigCursor::new(&reference),
+                                    start as i64,
+                                    [u32::MAX; 2]
+                                ),
+                                Some([left, exact.cost - left])
+                            );
+                            if wide {
+                                assert_eq!(
+                                    NeutralProfile::new(arm, &raw[..n], q.penalties(), &reference)
+                                        .score(start as i64, i32::MIN),
+                                    None
+                                );
+                            }
+                            for limit in [exact.cost.saturating_sub(1), exact.cost] {
+                                let want = if limit < exact.cost {
+                                    Outcome::OverLimit
+                                } else {
+                                    Outcome::Complete(exact)
+                                };
+                                assert_eq!(q.verify_words(&reference, start, limit), want);
+                                let cost =
+                                    CostProfile::new(&q).verify_checked(&reference, start, limit);
+                                assert_eq!(
+                                    cost,
+                                    if limit < exact.cost {
+                                        Outcome::OverLimit
+                                    } else {
+                                        Outcome::Complete(exact.cost)
+                                    }
+                                );
+                                assert_eq!(q.verify(&reference, start as i64, limit), want);
+                                #[cfg(target_arch = "x86_64")]
+                                if q.packable && std::is_x86_feature_detected!("bmi2") {
+                                    // SAFETY: this host provides BMI2, the complete
+                                    // window lies in the contig and costs fit nibbles.
+                                    let fast = unsafe { q.verify_packed(&reference, start, limit) };
+                                    assert_eq!(fast, want);
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            q.verify(&reference, (bases.len() - n + 1) as i64, u32::MAX),
+                            Outcome::OutsideContig
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn packed_cost_matches_verification_across_phases_and_contig_edges() {
