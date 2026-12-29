@@ -3,11 +3,11 @@
 
 Independent of benchmarks/simulate.py: donor variants, conversion, PCR, primers, adapters
 and errors are modelled here from the molecule up. The files depend only on the reference
-and on (split, panel, seed).
+and on (split, panel, seed, pairs, adapter).
 
 The `dev` and `eval` splits use disjoint contigs (odd and even autosomes, or the contigs
-named after the split in the small reference) and different error, variant, length and
-adapter regimes. Develop on `dev`. Keep `eval` for a final comparison.
+named after the split in the small reference) and different error, variant and length
+regimes. Develop on `dev`. Keep `eval` for a final comparison.
 
   generate.py --make-small-ref DIR          write small.fa and small.regions.json
   generate.py --mine-regions FASTA OUT      find paralogs and repeats of a real genome
@@ -24,20 +24,23 @@ from pathlib import Path
 from common import TRUTH_COLUMNS, Fasta, parse_segments, revcomp, write_gzip
 from oracle import equivalent_shifts
 
+DEFAULT_ADAPTER = 'truseq'
 ADAPTERS = {
     'truseq': ('AGATCGGAAGAGCACACGTCTGAACTCCAGTCA', 'AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT'),
     'nextera': ('CTGTCTCTTATACACATCTCCGAGCCCACGAGAC', 'CTGTCTCTTATACACATCTGACGCTGCCGACGA'),
+    'mgi': ('AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA', 'AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG'),
+    'elevate': ('ATGTCGGAAGGTGTGCAGGCTACCGCTTGTCAACT', 'ATGTCGGAAGGTGTCTGGTGAGCCAATCCAGCACG'),
 }
 
 # quality: first cycle, loss at the last cycle, exponent of the decay, spread
 REGIMES = {
     'dev': {
         'quality': (37, 12, 2.5, 3), 'snp': 0.0015, 'indel': 0.0002, 'pcr': 0.12, 'insert': (220, 60),
-        'truseq': 0.8, 'trim': 9, 'methylated': 0.7, 'indel_skew': 2.0, 'junction': (0, 8), 'cluster': (3, 5),
+        'trim': 9, 'methylated': 0.7, 'indel_skew': 2.0, 'junction': (0, 8), 'cluster': (3, 5),
     },
     'eval': {
         'quality': (35, 18, 1.8, 4), 'snp': 0.003, 'indel': 0.0005, 'pcr': 0.15, 'insert': (330, 90),
-        'truseq': 0.4, 'trim': 6, 'methylated': 0.55, 'indel_skew': 1.0, 'junction': (0, 14), 'cluster': (4, 7),
+        'trim': 6, 'methylated': 0.55, 'indel_skew': 1.0, 'junction': (0, 14), 'cluster': (4, 7),
     },
 }
 UNCONVERTED = 0.005
@@ -462,9 +465,9 @@ class Panel:
         while True:
             short_tail = rng.random() < 0.25
             length = self.read_length - rng.randint(1, 5) if short_tail else rng.randint(30, 94)
-            adapter = rng.choices(['clean', 'mismatch', 'n', 'indel'], (4, 3, 1, 2))[0]
+            damage = rng.choices(['clean', 'mismatch', 'n', 'indel'], (4, 3, 1, 2))[0]
             yield (self.molecule([self.locus(length)]), 'short_adapter',
-                   {'adapter': adapter, 'note': f'{"short_tail" if short_tail else "read_through"},{adapter}'})
+                   {'damage': damage, 'note': f'{"short_tail" if short_tail else "read_through"},{damage}'})
 
     def single_end(self):
         while True:
@@ -667,8 +670,9 @@ def sequence(rng, template, length, regime):
     return ''.join(bases), ''.join(qualities)
 
 
-def generate(fasta, regions, panel, split, seed, pairs):
+def generate(fasta, regions, panel, split, seed, pairs, adapter=DEFAULT_ADAPTER):
     """Return the FASTQ texts and the truth rows of one panel."""
+    kit = ADAPTERS[adapter]
     draw = Panel(fasta, regions, panel, split, seed)
     rng, n, trim = draw.rng, draw.read_length, draw.primer_trim
     reads = []
@@ -679,8 +683,7 @@ def generate(fasta, regions, panel, split, seed, pairs):
         copies = 1
         if panel in ('wgbs_pe100', 'wgbs_pe150', 'pbat') and extra.get('note') != 'same_ends':
             copies += rng.randint(1, 3) if rng.random() < draw.regime['pcr'] else 0
-        kind = 'truseq' if rng.random() < draw.regime['truseq'] else 'nextera'
-        adapters = [altered_adapter(rng, a, extra.get('adapter')) for a in ADAPTERS[kind]]
+        adapters = [altered_adapter(rng, a, extra['damage']) for a in kit] if 'damage' in extra else kit
         reads.extend((number, copy, molecule, adapters, tag, extra) for copy in range(copies))
         number += 1
     reads = reads[:pairs]
@@ -689,8 +692,8 @@ def generate(fasta, regions, panel, split, seed, pairs):
     fastqs, truth = [[] for _ in range(1 + draw.paired)], ['\t'.join(TRUTH_COLUMNS) + '\n']
     for i, (number, copy, molecule, adapters, tag, extra) in enumerate(reads):
         name, size = f'{panel}_{i:06d}', len(molecule.bases)
-        for fastq, template, adapter in zip(fastqs, (molecule.bases, revcomp(molecule.bases)), adapters):
-            bases, qualities = sequence(rng, template + adapter + 'G' * n, n, draw.regime)
+        for fastq, template, tail in zip(fastqs, (molecule.bases, revcomp(molecule.bases)), adapters):
+            bases, qualities = sequence(rng, template + tail + 'G' * n, n, draw.regime)
             fastq.append(f'@{name}\n{bases}\n+\n{qualities}\n')
         covered = [state for q, state in enumerate(molecule.states)
                    if state and trim <= q < size - trim and (q < n or (draw.paired and q >= size - n))]
@@ -712,13 +715,18 @@ def generate(fasta, regions, panel, split, seed, pairs):
     return [''.join(f) for f in fastqs], ''.join(truth)
 
 
-def write_panel(fasta, regions, panel, split, seed, pairs, out):
+def write_panel(fasta, regions, panel, split, seed, pairs, out, adapter=DEFAULT_ADAPTER):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    fastqs, truth = generate(fasta, regions, panel, split, seed, pairs)
+    fastqs, truth = generate(fasta, regions, panel, split, seed, pairs, adapter)
     for mate, text in enumerate(fastqs, 1):
         write_gzip(out / f'R{mate}.fastq.gz', text)
     write_gzip(out / 'truth.tsv.gz', truth)
+
+
+def add_adapter_argument(parser):
+    parser.add_argument('--adapter', choices=ADAPTERS, default=DEFAULT_ADAPTER,
+                        help='library preparation kit for all molecules in each sample (default: %(default)s)')
 
 
 def main():
@@ -728,6 +736,7 @@ def main():
     parser.add_argument('--mine-regions', action='store_true')
     parser.add_argument('--panels', nargs='+', choices=PANELS, default=DEFAULT_PANELS)
     parser.add_argument('--split', choices=REGIMES, default='dev')
+    add_adapter_argument(parser)
     parser.add_argument('--pairs', type=int, default=2000)
     parser.add_argument('--seed', type=int, default=1)
     args = parser.parse_args()
@@ -741,7 +750,7 @@ def main():
         reference, regions, out = args.paths
         fasta, regions = Fasta(reference), json.loads(regions.read_text())
         for panel in args.panels:
-            write_panel(fasta, regions, panel, args.split, args.seed, args.pairs, out / panel)
+            write_panel(fasta, regions, panel, args.split, args.seed, args.pairs, out / panel, args.adapter)
 
 
 if __name__ == '__main__':

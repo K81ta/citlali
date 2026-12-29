@@ -46,7 +46,16 @@ python3 -m unittest discover -s .
 
 For a real genome, replace `--make-small-ref` with `--mine-regions genome.fa regions.json` and omit `--exhaustive`. Develop on `dev` (odd autosomes). Reserve `eval` (even autosomes with different simulation settings) for evaluation.
 
-`run_baseline.py` writes `breakdown.md`, `breakdown.json` and `manifest.json`. Rescoring with `--rescore` verifies the original FASTQ, truth and diagnostic fingerprints and run settings, retaining separate mapper and scorer identities. Older manifests without fingerprints require remapping. Rescoring needs neither fragment archives nor production comparison files.
+Each sample uses one library preparation kit. The kit determines the read-through sequences, which can differ between R1 and R2. Both `generate.py` and `run_baseline.py` accept `--adapter truseq` (the default), `nextera`, `mgi` or `elevate`. To compare kits on the same molecules, keep the split, panel, seed and pair count fixed and use a separate output directory for each kit.
+
+```bash
+for kit in truseq nextera mgi elevate; do
+    python3 run_baseline.py "$OUT/small.fa" "$OUT/index" "$OUT/small.regions.json" "$OUT/$kit" \
+        --panels short_readthrough --adapter "$kit"
+done
+```
+
+`run_baseline.py` writes `breakdown.md`, `breakdown.json` and `manifest.json`. Rescoring with `--rescore` verifies the original FASTQ, truth and diagnostic fingerprints and run settings, retaining separate mapper and scorer identities. Pass the same `--adapter` when rescoring. Older manifests without fingerprints or a recorded kit require remapping because earlier panels could mix kits within a sample. Rescoring needs neither fragment archives nor production comparison files.
 
 ### Interpreting placement scores
 

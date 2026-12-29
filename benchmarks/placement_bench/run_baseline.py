@@ -5,7 +5,7 @@
 
 `--rescore` verifies and scores the same reads and run outputs, without mapping again.
 
-Writes `manifest.json` (revision, versions, reference, seeds, split, denominators),
+Writes `manifest.json` (revision, versions, reference, seeds, split, adapter, denominators),
 `breakdown.json` and `breakdown.md` to OUT, next to the reads and runs. The arms with an enlarged
 search budget or injected true loci are diagnostic: they locate a loss, and no release does them.
 Each uninjected run also gets wrong-mapq20.tsv: one row per wrong mate/source unit. Displacement is
@@ -88,6 +88,7 @@ def main():
     parser.add_argument('--arm-panels', nargs='*', choices=generate.PANELS, default=[],
                         help='panels to repeat with --enlarge-budget and with --inject-truth')
     parser.add_argument('--split', choices=generate.REGIMES, default='dev')
+    generate.add_adapter_argument(parser)
     parser.add_argument('--pairs', type=int, default=2000)
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--threads', type=int, default=8)
@@ -106,12 +107,15 @@ def main():
     if not fresh and not previous.get('evidence_sha256'):
         sys.exit('--rescore cannot verify this older manifest; map again in a new output directory')
 
+    if not fresh and 'adapter' not in previous:
+        sys.exit('--rescore cannot verify the adapter kit of this older manifest; map again in a new output directory')
+
     arms = {
         panel: ['baseline', 'enlarged budget', 'injected truth'] if panel in args.arm_panels else ['baseline']
         for panel in args.panels
     }
     settings = {
-        'split': args.split, 'seed': args.seed, 'pairs_per_panel': args.pairs,
+        'split': args.split, 'adapter': args.adapter, 'seed': args.seed, 'pairs_per_panel': args.pairs,
         'panels': {p: dict(zip(('mode', 'read_length', 'paired'), generate.PANELS[p])) for p in args.panels},
         'arms': arms, 'exhaustive_oracle': args.exhaustive,
     }
@@ -153,7 +157,7 @@ def main():
         if paired:
             files.append(reads / 'R2.fastq.gz')
         if fresh:
-            generate.write_panel(fasta, regions, panel, args.split, args.seed, args.pairs, reads)
+            generate.write_panel(fasta, regions, panel, args.split, args.seed, args.pairs, reads, adapter=args.adapter)
         inputs = ['-r', args.index, '-1', reads / 'R1.fastq.gz', *(['-2', reads / 'R2.fastq.gz'] if paired else []),
                   '-t', str(args.threads)]
         if panel == 'pbat':
@@ -217,7 +221,8 @@ def main():
     (out / 'breakdown.md').write_text(
         f'# Placement breakdown: {manifest["reference"]["name"]}\n\n'
         f'Runs of revision `{manifest["revision"]}`, scored at `{manifest["scoring_revision"]}`, split '
-        f'`{args.split}`, seed {args.seed}, {args.pairs:,} fragments per panel. Every cell is count / denominator.\n\n'
+        f'`{args.split}`, adapter `{args.adapter}`, seed {args.seed}, {args.pairs:,} fragments per panel. '
+        'Every cell is count / denominator.\n\n'
         + ('The exhaustive oracle covers the small reference, ungapped placements, within MAX_EDITS. '
            if args.exhaustive else '')
         + '`equal_cost_alt` and `lower_cost_alt` compare the reported path with the true one only. They do not prove '

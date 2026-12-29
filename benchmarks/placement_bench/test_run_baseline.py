@@ -45,7 +45,7 @@ class RescoreTest(unittest.TestCase):
         self.start_stub('output', side_effect=self.git)
         self.mapper = self.start_stub('execute', side_effect=self.write_run)
         generate = patch.object(run_baseline.generate, 'write_panel', side_effect=self.write_panel)
-        generate.start()
+        self.generator = generate.start()
         self.addCleanup(generate.stop)
         self.start_stub('ProcessPoolExecutor', InlinePool)
         self.evaluate = self.start_stub('evaluate_run', side_effect=self.score_run)
@@ -65,7 +65,7 @@ class RescoreTest(unittest.TestCase):
         raise AssertionError(args)
 
     @staticmethod
-    def write_panel(fasta, regions, panel, split, seed, pairs, out):
+    def write_panel(fasta, regions, panel, split, seed, pairs, out, adapter):
         out.mkdir(parents=True)
         write_gzip(out / 'R1.fastq.gz', '@r\nACGT\n+\nIIII\n')
         if run_baseline.generate.PANELS[panel][2]:
@@ -104,6 +104,7 @@ class RescoreTest(unittest.TestCase):
     def test_rescore_keeps_the_original_mapper_and_records_the_scorer(self):
         self.invoke()
         before = json.loads(self.manifest.read_text())
+        self.assertEqual(before['adapter'], 'truseq')
         self.assertEqual(self.mapper.call_count, 4)
         self.assertEqual(self.evaluate.call_count, 4)
         self.assertIn('reads/wgbs_pe100/R2.fastq.gz', before['evidence_sha256'])
@@ -120,6 +121,23 @@ class RescoreTest(unittest.TestCase):
             self.assertEqual(after[key], before[key])
         self.assertEqual(after['scoring_revision'], 'new-scorer')
         self.assertTrue(after['scoring_uncommitted_changes'])
+
+    def test_adapter_is_fixed_for_all_panels_and_checked_on_rescore(self):
+        self.invoke('--adapter', 'elevate')
+        self.assertEqual([call.kwargs['adapter'] for call in self.generator.call_args_list], ['elevate'] * 2)
+        self.refuse('needs the settings of the mapping run: adapter')
+        self.refuse('needs the settings of the mapping run: adapter', '--adapter', 'mgi')
+        self.invoke('--rescore', '--adapter', 'elevate')
+        self.assertEqual(json.loads(self.manifest.read_text())['adapter'], 'elevate')
+        self.assertEqual(self.generator.call_count, 2)
+        self.assertEqual(self.mapper.call_count, 4)
+
+    def test_old_mixed_panel_is_not_assumed_to_be_truseq(self):
+        self.invoke()
+        legacy = json.loads(self.manifest.read_text())
+        legacy.pop('adapter')
+        self.manifest.write_text(json.dumps(legacy))
+        self.refuse('cannot verify the adapter kit')
 
     def test_different_panels_get_a_settings_error_before_opening_evidence(self):
         self.invoke()
