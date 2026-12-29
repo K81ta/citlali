@@ -65,7 +65,6 @@ pub(crate) struct Decision {
     pub(crate) certificate: Certificate,
     pub(crate) rescue: Rescue,
     pub(crate) overflow: bool,
-    pub(crate) tied: bool,
     pub(crate) intersected: bool,
     pub(crate) capped: bool,
     pub(crate) keyless: bool,
@@ -77,7 +76,7 @@ pub(crate) struct Decision {
     pub(crate) winner: Option<(i64, Evidence)>,
 }
 
-fn prefetch_window(reference: &CanonicalReference, start: i64, len: usize) {
+pub(super) fn prefetch_window(reference: &CanonicalReference, start: i64, len: usize) {
     if let Ok(start) = u64::try_from(start) {
         for delta in (0..len).step_by(128) {
             reference.prefetch(start + delta as u64);
@@ -132,7 +131,8 @@ impl Slot {
         index: &MethIndex,
         reference: &CanonicalReference,
         query: &Prepared,
-        incumbent: Option<(i32, ChemistryComparison)>,
+        cursor: &mut crate::search::ContigCursor<'_>,
+        incumbent: Option<i32>,
         config: Config,
     ) -> crate::search::Result<Option<Decision>> {
         let h = &mut self.header;
@@ -225,7 +225,12 @@ impl Slot {
                     } else {
                         limit
                     };
-                    match query.verify(reference, candidate.projected_start, limit) {
+                    match query.verify_with_cursor(
+                        reference,
+                        candidate.projected_start,
+                        limit,
+                        cursor,
+                    ) {
                         Outcome::OutsideContig => candidate.state = State::OutsideContig,
                         Outcome::OverLimit => candidate.state = State::Pruned,
                         Outcome::Complete(evidence) => {
@@ -280,9 +285,7 @@ impl Slot {
             Stage::Decide => {
                 let losses = self.schedule.losses(self.keys.items(), config.model);
                 let capped = self.table.unresolved || self.repeats.rarest_count() != 0;
-                let prior = incumbent.map(|(score, _)| score);
-                let cross_chemistry = config.neutral
-                    && incumbent.is_some_and(|(_, chemistry)| query.arm.chemistry != chemistry);
+                let prior = incumbent;
                 let best = h.best.max(prior);
                 let second = if h.best > prior {
                     h.second.max(prior)
@@ -297,8 +300,7 @@ impl Slot {
                     second,
                     (h.best >= prior && h.high_residual)
                         || h.rescue.uncertain
-                        || (config.isolated_errors != 0 && losses.1 <= 8)
-                        || (cross_chemistry && losses.1 < 24),
+                        || (config.isolated_errors != 0 && losses.1 <= 8),
                     self.table.unresolved,
                 );
                 // Keep probing through the one-edit margin when a capped
@@ -338,7 +340,6 @@ impl Slot {
                         certificate,
                         rescue: h.rescue,
                         overflow: self.table.unresolved,
-                        tied: h.best.is_some() && h.best == h.second,
                     }));
                 }
                 Stage::IssueDir
@@ -375,7 +376,7 @@ impl Ring {
         search: &SearchIndex,
         reference: &CanonicalReference,
         reads: &[Prepared],
-        incumbents: &[Option<(i32, ChemistryComparison)>],
+        incumbents: &[Option<i32>],
         config: Config,
         mut emit: impl FnMut(usize, &Table, Decision, &[super::keys::Key]),
     ) -> crate::search::Result<()> {
@@ -388,13 +389,16 @@ impl Ring {
         for (i, read) in reads[..next].iter().enumerate() {
             self.slots[i].reset(i, read);
         }
+        let mut cursor = crate::search::ContigCursor::new(reference);
         let mut remaining = reads.len();
         while remaining > 0 {
             for slot in &mut self.slots[..reads.len().min(RING_SLOTS)] {
                 let i = slot.header.read;
                 let Some(query) = reads.get(i) else { continue };
                 let incumbent = incumbents.get(i).copied().flatten();
-                if let Some(decision) = slot.step(search, reference, query, incumbent, config)? {
+                if let Some(decision) =
+                    slot.step(search, reference, query, &mut cursor, incumbent, config)?
+                {
                     emit(i, &slot.table, decision, slot.keys.items());
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {

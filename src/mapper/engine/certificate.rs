@@ -90,7 +90,6 @@ pub(crate) struct Model {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Certificate {
-    pub(crate) ungapped: i64,
     pub(crate) gapped_or_split: i64,
     pub(crate) certified: bool,
 }
@@ -121,7 +120,6 @@ impl Model {
             && !overflow
             && best.is_some_and(|score| i64::from(score) - competitor >= i64::from(self.threshold));
         Certificate {
-            ungapped,
             gapped_or_split,
             certified,
         }

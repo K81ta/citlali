@@ -15,7 +15,7 @@ pub(crate) struct Key {
     low: u32,
     // From high to low: two key bits, five for (span - 17), nine for start.
     metadata: u16,
-    min_quality: u8,
+    pub(super) min_quality: u8,
     pub(crate) status: Status,
 }
 

@@ -37,6 +37,7 @@ impl Candidate {
 pub(crate) struct Table {
     inline: [Option<Candidate>; INLINE],
     used: usize,
+    verified: usize,
     overflow: Vec<Candidate>,
     pub(crate) unresolved: bool,
 }
@@ -48,6 +49,7 @@ impl Table {
 
     pub(crate) fn clear(&mut self) {
         self.used = 0;
+        self.verified = 0;
         self.overflow.clear();
         self.unresolved = false;
     }
@@ -64,11 +66,13 @@ impl Table {
     }
 
     pub(crate) fn pending(&mut self) -> impl Iterator<Item = &mut Candidate> {
-        self.inline[..self.used]
+        // The ring consumes the entire suffix before inserting more starts.
+        let from = self.verified;
+        self.verified = self.len();
+        self.inline[from.min(INLINE)..self.used]
             .iter_mut()
             .flatten()
-            .chain(&mut self.overflow)
-            .filter(|c| c.state == State::Pending)
+            .chain(&mut self.overflow[from.saturating_sub(INLINE)..])
     }
 
     /// Adjacent diagonals remain separate, even when they share a read arm.
