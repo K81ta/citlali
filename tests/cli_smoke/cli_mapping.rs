@@ -1222,18 +1222,22 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
     let report = read_report(&output, "run");
     assert_eq!(report["mode"], "meth");
     let execution = &report["execution_summary"];
-    assert_eq!(
-        execution["reference_format_version"],
-        citlali::reference::ARTIFACT_FORMAT_VERSION
-    );
-    assert_eq!(
-        execution["fragment_format_version"],
-        citlali::fragment_record::artifact::FORMAT_VERSION
-    );
-    assert_eq!(
-        execution["coverage"],
-        output.join("methylation.cov.gz").to_str().unwrap()
-    );
+    assert_eq!(execution["coverage"], "methylation.cov.gz");
+    assert!(report.get("runtime").is_none());
+    assert!(!report
+        .to_string()
+        .contains(dir.path().file_name().unwrap().to_str().unwrap()));
+    for key in execution.as_object().unwrap().keys() {
+        assert!(
+            !key.ends_with("_format_version")
+                && !key.ends_with("_sha256")
+                && !key.ends_with("wall_time_ms")
+                && !key.ends_with("_high_water_bytes")
+                && !key.contains("memory")
+                && key != "mapping_workers",
+            "{key}"
+        );
+    }
     assert_eq!(execution["methylation_sites"], calls.len());
     assert_eq!(
         report["mapping_summary"],
@@ -1272,31 +1276,24 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         let selected_report = read_report(&selected, "run");
         let details = &selected_report["execution_summary"];
         assert!(details["artifact"].is_null());
-        assert_eq!(
-            details["reference_format_version"],
-            citlali::reference::ARTIFACT_FORMAT_VERSION
-        );
-        assert_eq!(
-            details.get("fragment_format_version"),
-            Some(&serde_json::Value::Null)
-        );
+        for key in [
+            "reference_format_version",
+            "fragment_format_version",
+            "bam_sha256",
+            "bam_index_sha256",
+            "coverage_sha256",
+        ] {
+            assert!(details.get(key).is_none(), "{key}");
+        }
         assert!(!selected.join("mapping.citlali-fragments").exists());
         assert_eq!(details["molecule_summary"], execution["molecule_summary"]);
         let expected_mapping = report["mapping_summary"].clone();
         assert_eq!(selected_report["mapping_summary"], expected_mapping);
-        for key in [
-            "bam",
-            "bam_index",
-            "bam_sha256",
-            "bam_index_sha256",
-            "bam_records",
-            "mapped_bam_records",
-        ] {
+        for key in ["bam", "bam_index", "bam_records", "mapped_bam_records"] {
             assert_eq!(details[key].is_null(), emit == "coverage", "{key}");
         }
         for key in [
             "coverage",
-            "coverage_sha256",
             "methylation_sites",
             "methylation_details",
             "methylation_settings",

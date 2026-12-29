@@ -6,7 +6,6 @@ use crate::methylation::aggregation::{MbiasData, RawCycleEvidence};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt::Write as _;
-use std::path::Path;
 
 const BLUE: &str = "var(--blue)";
 const ORANGE: &str = "var(--orange)";
@@ -862,72 +861,41 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     html.push_str("<h2>Files</h2><section class=\"card\">");
     let artifact = run.artifact.as_deref();
     let saved = artifact.filter(|_| run.invocation == "run");
-    let path = |report: &Option<super::CytosineReport>| report.as_ref().map(|r| r.path.clone());
     let pat = run.pat.as_ref();
-    let fragment_length_methylation = run.fragment_length_methylation.as_ref();
     let files = [
-        ("Alignments", run.bam.clone(), &run.bam_sha256),
-        (
-            "Alignment index",
-            run.bam_index.clone(),
-            &run.bam_index_sha256,
-        ),
-        ("CpG coverage", run.coverage.clone(), &run.coverage_sha256),
+        ("Alignments", run.bam.as_deref()),
+        ("Alignment index", run.bam_index.as_deref()),
+        ("CpG coverage", run.coverage.as_deref()),
         (
             "CpG coverage, strands merged",
-            path(&run.merged_coverage),
-            &run.merged_coverage.as_ref().map(|r| r.sha256.clone()),
+            run.merged_coverage.as_ref().map(|r| r.path.as_str()),
         ),
         (
             "CpG calls by physical fragment length",
-            fragment_length_methylation.map(|report| report.path.clone()),
-            &fragment_length_methylation.map(|report| report.sha256.clone()),
+            run.fragment_length_methylation
+                .as_ref()
+                .map(|r| r.path.as_str()),
         ),
         (
             "Reference CpGs including uncovered sites",
-            path(&run.cpg_report),
-            &run.cpg_report.as_ref().map(|r| r.sha256.clone()),
+            run.cpg_report.as_ref().map(|r| r.path.as_str()),
         ),
         (
             "CpG, CHG and CHH cytosines",
-            path(&run.cx_report),
-            &run.cx_report.as_ref().map(|r| r.sha256.clone()),
+            run.cx_report.as_ref().map(|r| r.path.as_str()),
         ),
-        (
-            "CpG patterns of molecules",
-            pat.map(|pat| pat.path.clone()),
-            &pat.map(|pat| pat.sha256.clone()),
-        ),
-        (
-            "CpG pattern index",
-            pat.map(|pat| pat.index_path.clone()),
-            &pat.map(|pat| pat.index_sha256.clone()),
-        ),
-        (
-            "Fragments, for <code>citlali export</code>",
-            saved.map(Path::to_owned),
-            &None,
-        ),
+        ("CpG patterns of molecules", pat.map(|r| r.path.as_str())),
+        ("CpG pattern index", pat.map(|r| r.index_path.as_str())),
+        ("Fragments, for <code>citlali export</code>", saved),
     ];
-    let name = |path: &Path| escape_html(&path.file_name().unwrap_or_default().to_string_lossy());
     let mut rows = Vec::new();
-    let mut digests = vec![(
-        "Reference".to_owned(),
-        format!("<code>{}</code>", escape_html(&mapping.reference_identity)),
-    )];
-    for (label, path, digest) in files {
+    for (label, path) in files {
         let Some(path) = path else { continue };
-        let file = name(&path);
+        let file = escape_html(path);
         rows.push((
             label.to_owned(),
             format!("<a href=\"{file}\"><code>{file}</code></a>"),
         ));
-        if let Some(digest) = digest {
-            digests.push((
-                format!("<code>{file}</code>"),
-                format!("<code>{digest}</code>"),
-            ));
-        }
     }
     rows.push((
         "All counts of this report".to_owned(),
@@ -941,7 +909,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     if run.invocation == "export" {
         add("Command", "citlali export".to_owned());
         if let Some(artifact) = artifact {
-            add("Fragments", format!("<code>{}</code>", name(artifact)));
+            add(
+                "Fragments",
+                format!("<code>{}</code>", escape_html(artifact)),
+            );
         }
         add(
             "Mapped with",
@@ -950,6 +921,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     } else {
         add("Command", format!("citlali run {}", summary.mode));
     }
+    add(
+        "Reference",
+        format!("<code>{}</code>", escape_html(&mapping.reference_identity)),
+    );
     if let Some(gap) = mapping.max_mate_gap {
         add("Maximum unsequenced mate gap", format!("{gap} bp"));
     }
@@ -1017,21 +992,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             grouping_name(mapping.molecule_grouping).to_owned(),
         );
     }
-    if let Some(workers) = run.mapping_workers {
-        add("Mapping threads", workers.to_string());
-    }
-    if let Some(memory) = &run.memory {
-        let gib = memory.budget_bytes as f64 / f64::from(1 << 30);
-        add("Memory budget", format!("{gib:.1} GiB"));
-    }
-    add(
-        "Run time",
-        format!("{:.1} s", run.wall_time_ms as f64 / 1000.0),
-    );
     table(&mut html, &rows);
-
-    html.push_str("</details><details><summary>Checksums</summary>");
-    table(&mut html, &digests);
     html.push_str("</details></main></body></html>");
     html
 }

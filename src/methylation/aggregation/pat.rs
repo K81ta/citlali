@@ -23,7 +23,6 @@ use crate::output::bgzf::{
     acquire_worker_memory, workers_for_background_threads, BgzfWriter, PendingIndexQueue,
 };
 use crate::reference::CanonicalReference;
-use crate::runtime::digest::Sha256Writer;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
@@ -52,8 +51,6 @@ pub(super) struct PatOutput<'a> {
 pub(crate) struct PatStats {
     pub(crate) path: PathBuf,
     pub(crate) index_path: PathBuf,
-    pub(crate) path_sha256: [u8; 32],
-    pub(crate) index_sha256: [u8; 32],
     pub(crate) molecules: u64,
     pub(crate) patterns: u64,
     pub(crate) skipped_long: u64,
@@ -157,11 +154,11 @@ impl<'a> PatOutput<'a> {
         let (worker_count, _worker_credit) =
             acquire_worker_memory(memory, desired_workers, true, sort_headroom);
 
-        let write_result = (|| -> Result<([u8; 32], [u8; 32], u64), String> {
+        let write_result = (|| -> Result<u64, String> {
             let pat_file =
                 File::create_new(&pat_partial).map_err(|e| format!("create PAT: {e}"))?;
             let mut pat = BgzfWriter::new(
-                BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, Sha256Writer::new(pat_file)),
+                BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, pat_file),
                 compression_level,
                 worker_count,
                 true,
@@ -251,7 +248,7 @@ impl<'a> PatOutput<'a> {
                 },
                 || "failed to resolve final PAT CSI positions".to_owned(),
             )?;
-            let path_sha256 = finish_file(pat.into_inner())?;
+            finish_file(pat.into_inner())?;
             let name_count = names.len();
             let header = Builder::gff()
                 .set_start_position_index(1)
@@ -261,23 +258,21 @@ impl<'a> PatOutput<'a> {
             let index = index.set_header(header).build(name_count);
             let csi_file =
                 File::create_new(&csi_partial).map_err(|e| format!("create PAT CSI: {e}"))?;
-            let mut writer = csi::io::Writer::new(BufWriter::with_capacity(
-                PAT_IO_BUFFER_BYTES,
-                Sha256Writer::new(csi_file),
-            ));
+            let mut writer =
+                csi::io::Writer::new(BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, csi_file));
             writer
                 .write_index(&index)
                 .map_err(|e| format!("write PAT CSI: {e}"))?;
-            let index_sha256 = finish_file(
+            finish_file(
                 writer
                     .into_inner()
                     .finish()
                     .map_err(|e| format!("finish PAT CSI BGZF: {e}"))?,
             )?;
-            Ok((path_sha256, index_sha256, patterns))
+            Ok(patterns)
         })();
 
-        let (path_sha256, index_sha256, patterns) = match write_result {
+        let patterns = match write_result {
             Ok(result) => result,
             Err(error) => {
                 // `pat` has been dropped above, joining any background threads before cleanup.
@@ -300,8 +295,6 @@ impl<'a> PatOutput<'a> {
         Ok(PatStats {
             path,
             index_path,
-            path_sha256,
-            index_sha256,
             molecules,
             patterns,
             skipped_long,
@@ -361,15 +354,13 @@ fn partial_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn finish_file(output: BufWriter<Sha256Writer<File>>) -> Result<[u8; 32], String> {
+fn finish_file(output: BufWriter<File>) -> Result<(), String> {
     let output = output
         .into_inner()
         .map_err(|e| format!("flush PAT output: {e}"))?;
     output
-        .get_ref()
         .sync_all()
-        .map_err(|e| format!("sync PAT output: {e}"))?;
-    Ok(output.digest())
+        .map_err(|e| format!("sync PAT output: {e}"))
 }
 
 #[derive(PartialEq, Eq)]
@@ -456,7 +447,7 @@ mod tests {
         assert_eq!(reference.reference_id(), cached.reference_id());
         assert_eq!(reference.contigs()[0].name, "chrZ");
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let mut digests = Vec::new();
+        let mut files = Vec::new();
 
         for (name, divisor, reference) in [
             ("ram", 2, &reference),
@@ -491,7 +482,7 @@ mod tests {
                 .read_to_string(&mut pat)
                 .unwrap();
             assert_eq!(pat, "chrZ\t1\tC.T\t2\nchrZ\t2\tC\t2\nchrA\t4\tTC\t1\n");
-            let index = csi::io::Reader::new(File::open(stats.index_path).unwrap())
+            let index = csi::io::Reader::new(File::open(&stats.index_path).unwrap())
                 .read_index()
                 .unwrap();
             let header = index.header().unwrap();
@@ -517,10 +508,13 @@ mod tests {
                 .collect();
             assert_eq!(rows, ["chrZ\t2\tC\t2"]);
             assert_eq!(spill.high_water_bytes() > 0, name == "spill");
-            digests.push((stats.path_sha256, stats.index_sha256));
+            files.push((
+                fs::read(stats.path).unwrap(),
+                fs::read(stats.index_path).unwrap(),
+            ));
         }
-        assert_eq!(digests[0], digests[1]);
-        assert_eq!(digests[0], digests[2]);
+        assert_eq!(files[0], files[1]);
+        assert_eq!(files[0], files[2]);
 
         let rank = prepared.join("reference/cpg-rank.bin");
         let original = std::fs::read(&rank).unwrap();
@@ -669,8 +663,6 @@ mod tests {
 
         assert_eq!(results[0].0, results[1].0);
         assert_eq!(results[0].1, results[1].1);
-        assert_eq!(results[0].2.path_sha256, results[1].2.path_sha256);
-        assert_eq!(results[0].2.index_sha256, results[1].2.index_sha256);
         assert_eq!(memory.snapshot().current_bytes, 0);
 
         // Locate a physical BGZF boundary, then compare a query spanning it and

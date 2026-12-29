@@ -4,8 +4,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::digest::Sha256Writer;
-
 const BINS: [&str; 5] = ["<100", "100-149", "150-299", ">=300", "unknown_length"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -41,7 +39,7 @@ impl LengthCpg {
         bucket.2 += unmethylated;
     }
 
-    pub(super) fn finish(self, path: &Path, expected: [u64; 2]) -> Result<[u8; 32], String> {
+    pub(super) fn finish(self, path: &Path, expected: [u64; 2]) -> Result<(), String> {
         let observed = self
             .0
             .iter()
@@ -51,8 +49,8 @@ impl LengthCpg {
                 "fragment-length CpG totals {observed:?} differ from final totals {expected:?}"
             ));
         }
-        let write = || -> std::io::Result<[u8; 32]> {
-            let mut file = Sha256Writer::new(File::create_new(path)?);
+        let write = || -> std::io::Result<()> {
+            let mut file = File::create_new(path)?;
             writeln!(file, "fragment_length_bin\tcontributing_complete_groups\tmethylated_cpg_calls\tunmethylated_cpg_calls\tmethylated_fraction")?;
             for (bin, (groups, methylated, unmethylated)) in BINS.into_iter().zip(self.0) {
                 write!(file, "{bin}\t{groups}\t{methylated}\t{unmethylated}\t")?;
@@ -64,8 +62,7 @@ impl LengthCpg {
                     writeln!(file, ".")?;
                 }
             }
-            file.get_ref().sync_all()?;
-            Ok(file.digest())
+            file.sync_all()
         };
         write().map_err(|error| {
             format!(

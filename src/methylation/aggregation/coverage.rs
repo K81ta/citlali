@@ -12,7 +12,6 @@ use crate::output::bgzf::{
     acquire_worker_memory, partition_table_threads, workers_for_background_threads, BgzfWriter,
 };
 use crate::reference::CanonicalReference;
-use crate::runtime::digest::Sha256Writer;
 use crate::runtime::memory::{MemoryBudget, MemoryCredit};
 
 const TABLE_ROW_BUFFER_BYTES: usize = 64 * 1024;
@@ -21,7 +20,6 @@ const TABLE_IO_BUFFER_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug)]
 pub(crate) struct TableStats {
     pub(crate) path: PathBuf,
-    pub(crate) sha256: [u8; 32],
     pub(crate) rows: u64,
 }
 
@@ -56,7 +54,7 @@ impl Drop for PartialFileGuard {
 pub(super) struct TableWriter {
     path: PathBuf,
     partial_path: PathBuf,
-    encoder: BgzfWriter<BufWriter<Sha256Writer<File>>>,
+    encoder: BgzfWriter<BufWriter<File>>,
     row_buf: Vec<u8>,
     rows: u64,
     _worker_credit: Option<MemoryCredit>,
@@ -91,7 +89,7 @@ impl TableWriter {
         let (worker_count, worker_credit) =
             acquire_worker_memory(memory, desired_workers, false, headroom_bytes);
         let encoder = BgzfWriter::new(
-            BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, Sha256Writer::new(file)),
+            BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, file),
             compression_level.min(9),
             worker_count,
             false,
@@ -154,17 +152,14 @@ impl TableWriter {
             )
         })?;
         writer
-            .get_ref()
             .sync_all()
             .map_err(|source| io_error("sync cytosine output", &self.partial_path, source))?;
-        let sha256 = writer.digest();
         drop(writer);
         fs::rename(&self.partial_path, &self.path)
             .map_err(|source| io_error("publish cytosine output", &self.path, source))?;
         self.partial_guard.disarm();
         Ok(TableStats {
             path: self.path,
-            sha256,
             rows: self.rows,
         })
     }
@@ -227,7 +222,6 @@ impl MergedCoverageWriter<'_> {
 
 pub(super) struct CoverageStats {
     pub(super) records_written: u64,
-    pub(super) digest: Option<[u8; 32]>,
     pub(super) cx_report: Option<TableStats>,
     pub(super) cpg_report: Option<TableStats>,
     pub(super) merged_coverage: Option<TableStats>,
@@ -327,8 +321,7 @@ impl<'a> CoverageWriter<'a> {
             .map(MergedCoverageWriter::finish)
             .transpose()?;
         Ok(CoverageStats {
-            records_written: coverage.as_ref().map_or(0, |stats| stats.rows),
-            digest: coverage.map(|stats| stats.sha256),
+            records_written: coverage.map_or(0, |stats| stats.rows),
             cx_report,
             cpg_report,
             merged_coverage,

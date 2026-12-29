@@ -9,7 +9,6 @@ use std::path::Path;
 use std::process::Command;
 
 use flate2::read::MultiGzDecoder;
-use serde_json::Value;
 
 fn invoke(root: &Path, args: &[&str]) {
     let result = Command::new(env!("CARGO_BIN_EXE_citlali"))
@@ -24,41 +23,24 @@ fn invoke(root: &Path, args: &[&str]) {
     );
 }
 
-fn outcomes(root: &Path) -> BTreeMap<String, Vec<u8>> {
-    let out = root.join("out");
+fn outcomes(out: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut all = BTreeMap::new();
-    for entry in fs::read_dir(&out).unwrap() {
+    for entry in fs::read_dir(out).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         match name.as_str() {
-            "citlali.html" => continue,       // includes elapsed time
             "alignments.bam.bai" => continue, // indexes offsets in the invocation-specific BAM
             "alignments.bam" => {
                 let (head, records) = bam::content(&path);
                 all.insert("bam header".to_string(), head.into_bytes());
                 all.insert("bam records".to_string(), records);
             }
-            "citlali.json" => {
-                let mut report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-                report["execution_summary"]
-                    .as_object_mut()
-                    .unwrap()
-                    .retain(|k, _| {
-                        !(k.contains("memory")
-                            || k.ends_with("_ms")
-                            || k.contains("spill")
-                            || matches!(
-                                k.as_str(),
-                                "mapping_workers" | "bam_sha256" | "bam_index_sha256"
-                            ))
-                    });
-                all.insert(name.to_owned(), serde_json::to_vec(&report).unwrap());
-            }
             _ => {
-                all.insert(name.to_owned(), fs::read(path).unwrap());
+                all.insert(name, fs::read(path).unwrap());
             }
         }
     }
+    assert!(all.contains_key("citlali.json") && all.contains_key("citlali.html"));
     fs::remove_dir_all(out).unwrap();
     all
 }
@@ -97,6 +79,7 @@ fn prepared_run_matches_serial_across_threads_and_optional_products() {
         for mask in 0..8 {
             let mut reference: Option<BTreeMap<String, Vec<u8>>> = None;
             for threads in ["1", "2", "8"] {
+                let out = format!("out-{threads}");
                 let mut args = vec![
                     "run",
                     "meth",
@@ -109,7 +92,7 @@ fn prepared_run_matches_serial_across_threads_and_optional_products() {
                     "-e",
                     "bam,coverage,pat",
                     "-o",
-                    "out",
+                    &out,
                     "-m",
                     "512MiB",
                     "-t",
@@ -127,7 +110,7 @@ fn prepared_run_matches_serial_across_threads_and_optional_products() {
                     }
                 }
                 invoke(root, &args);
-                let current = outcomes(root);
+                let current = outcomes(&root.join(out));
                 if let Some(reference) = &reference {
                     assert_eq!(
                         current.keys().collect::<Vec<_>>(),

@@ -2,6 +2,9 @@
 //! not list the other cytosines must say that it did not count their sites.
 use crate::support::{cli, sequence};
 
+use citlali::fragment_record::MoleculeGroupingPolicy;
+use citlali::workflow::command::{execute_export, OutputKind, OutputRequest};
+use citlali::workflow::WorkflowSummary;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -92,18 +95,32 @@ impl Fixture {
         Self { root, genome }
     }
 
-    fn export(&self, name: &str, emit: &str, memory: &str, extra: &[&str]) -> (PathBuf, Value) {
+    fn export(
+        &self,
+        name: &str,
+        emit: &[OutputKind],
+        memory: u64,
+        grouping_override: Option<MoleculeGroupingPolicy>,
+    ) -> (PathBuf, WorkflowSummary) {
         let at = |name: &str| self.root.path().join(name);
         let out = at(name);
-        let mut args = vec!["export"];
-        let (archive, reference) = (at("run/mapping.citlali-fragments"), at("ref"));
-        args.extend([archive.to_str().unwrap(), "-r", reference.to_str().unwrap()]);
-        args.extend(["-e", emit, "-m", memory, "-t", "1"]);
-        args.extend(["-o", out.to_str().unwrap()]);
-        args.extend(extra);
-        cli::assert_success(&cli::command(&args));
-        let report = fs::read(out.join("citlali.json")).unwrap();
-        (out, serde_json::from_slice(&report).unwrap())
+        let summary = execute_export(
+            &at("ref"),
+            &at("run/mapping.citlali-fragments"),
+            out.clone(),
+            Some(1),
+            Some(memory),
+            None,
+            OutputRequest {
+                emit: Some(emit.iter().copied().collect()),
+                mbias_report: true,
+                grouping_override,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        (out, summary)
     }
 }
 
@@ -120,47 +137,58 @@ fn low_memory_falls_back_to_sorting_without_changing_the_outputs() {
     // The counts of half a million CpGs take 8 MB, a third of 24 MB.
     let filler = [b"CGA", &b"CGT"[..]].concat().repeat(250_000);
     let fixture = Fixture::new(&filler);
-    let emit = "coverage,merged-coverage,cpg-report,pat,fragment-length-methylation";
-    for extra in [&[][..], &["--no-dedup"]] {
-        let name = |kind: &str| format!("{kind}{}", extra.len());
-        let (array, array_report) = fixture.export(&name("array"), emit, "512MiB", extra);
-        let (sorted, sorted_report) = fixture.export(&name("sorted"), emit, "20MiB", extra);
+    let emit = [
+        OutputKind::Coverage,
+        OutputKind::MergedCoverage,
+        OutputKind::CpgReport,
+        OutputKind::Pat,
+        OutputKind::FragmentLengthMethylation,
+    ];
+    for grouping in [None, Some(MoleculeGroupingPolicy::None)] {
+        let name = |kind: &str| format!("{kind}-{grouping:?}");
+        let (array, array_report) = fixture.export(&name("array"), &emit, 512 << 20, grouping);
+        let (sorted, sorted_report) = fixture.export(&name("sorted"), &emit, 20 << 20, grouping);
         for file in fs::read_dir(&array).unwrap() {
             let file = file.unwrap().file_name().into_string().unwrap();
-            if !file.starts_with("citlali.") {
-                let [array, sorted] = [&array, &sorted].map(|out| fs::read(out.join(&file)));
-                assert!(array.unwrap() == sorted.unwrap(), "{file} differs");
-            }
-        }
-        let [array, sorted] = [&array_report, &sorted_report].map(|r| &r["execution_summary"]);
-        for field in [
-            "methylation_details",
-            "per_contig",
-            "molecule_summary",
-            "mbias",
-        ] {
-            assert_eq!(array[field], sorted[field], "{field}");
+            let [array, sorted] = [&array, &sorted].map(|out| fs::read(out.join(&file)).unwrap());
+            assert!(array == sorted, "{file} differs");
         }
         // Only the large budget has held the counts of all CpGs.
         let counts = 16
-            * array["methylation_details"]["cpg_coverage"]["reference_cpgs"]
-                .as_u64()
-                .unwrap();
-        let peak = |run: &Value| {
-            run["downstream_memory_budget_high_water_bytes"]
-                .as_u64()
+            * array_report
+                .execution_summary
+                .methylation_details
                 .unwrap()
-        };
+                .cpg_coverage
+                .reference_cpgs;
         assert!(counts > 8_000_000);
-        assert!(peak(array) > counts && peak(sorted) < counts);
+        assert!(
+            array_report
+                .runtime
+                .downstream_memory_budget_high_water_bytes
+                > counts
+        );
+        assert!(
+            sorted_report
+                .runtime
+                .downstream_memory_budget_high_water_bytes
+                < counts
+        );
     }
 }
 
 #[test]
 fn only_a_cx_report_counts_the_sites_of_other_contexts() {
     let fixture = Fixture::new(b"ACGTCCGGA");
-    let (plain, without) = fixture.export("plain", "coverage", "512MiB", &[]);
-    let (cx, with) = fixture.export("cx", "coverage,cx-report", "512MiB", &[]);
+    let (plain, _) = fixture.export("plain", &[OutputKind::Coverage], 512 << 20, None);
+    let (cx, _) = fixture.export(
+        "cx",
+        &[OutputKind::Coverage, OutputKind::CxReport],
+        512 << 20,
+        None,
+    );
+    let [without, with] = [&plain, &cx]
+        .map(|out| serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap());
     let coverage = fs::read(plain.join("methylation.cov.gz")).unwrap();
     assert!(coverage == fs::read(cx.join("methylation.cov.gz")).unwrap());
 

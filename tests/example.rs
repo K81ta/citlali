@@ -37,6 +37,12 @@ fn tutorial_commands_give_the_documented_numbers() {
 
     let results = root.path().join("results/example");
     let html = fs::read_to_string(results.join("citlali.html")).unwrap();
+    let published =
+        fs::read_to_string(repository.join("docs/assets/examples/directional-wgbs.html")).unwrap();
+    assert!(
+        html == published,
+        "regenerate the example report with the tutorial commands"
+    );
     for name in ["Mapped", "Duplicates", "CpG methylation", "CHH methylation"] {
         let row = tutorial
             .lines()

@@ -368,7 +368,6 @@ fn execute_run_inner(
                 &catalog,
                 ResolvedProducts {
                     config,
-                    output: &request.output,
                     kinds: products,
                 },
                 spill_tracker,
@@ -427,7 +426,7 @@ fn publish(
     let result = produce(&config, &SpillDiskTracker::new(), &mut completed_archive).and_then(
         |mut summary| {
             scratch.close().map_err(|e| e.to_string())?;
-            summary.execution_summary.memory = Some(memory);
+            summary.runtime.memory = Some(memory);
             crate::report::write_reports(staged.path(), &summary)
                 .map_err(|error| error.to_string())?;
             publish_stage(&mut staged, output)?;
@@ -525,14 +524,7 @@ pub fn execute_export(
         outputs,
         false,
         |config, spill_tracker, _| {
-            super::export_staged(
-                artifact,
-                &reference,
-                config,
-                &output,
-                read_group,
-                spill_tracker,
-            )
+            super::export_staged(artifact, &reference, config, read_group, spill_tracker)
         },
     )
     .map_err(AnalysisRunError::new)
@@ -607,7 +599,6 @@ mod tests {
                     &catalog,
                     ResolvedProducts {
                         config,
-                        output: &at("out"),
                         kinds: Outputs::default(),
                     },
                     tracker,
