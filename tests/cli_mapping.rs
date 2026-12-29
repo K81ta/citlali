@@ -867,6 +867,92 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
 }
 
 #[test]
+fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
+    use citlali::fragment_record::{
+        artifact::ArtifactReader, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+    };
+    use citlali::runtime::memory::MemoryBudget;
+    use std::io::Read;
+
+    let fixture = include_str!("fixtures/tied-mate-methylation.fa");
+    let core = |i| &fixture.lines().nth(i).unwrap().as_bytes()[50..175];
+    let (fixed, cpg, tpg) = (core(7), core(9), core(11));
+    assert_eq!((&cpg[49..51], &tpg[49..51]), (&b"CG"[..], &b"TG"[..]));
+    let mut key = None;
+    for order in [[tpg, cpg], [cpg, tpg]] {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let index = dir.path().join("ref");
+        fs::write(
+            &fasta,
+            [
+                b">fixed\n".as_slice(),
+                fixed,
+                b"\n>a\n",
+                order[0],
+                b"\n>b\n",
+                order[1],
+                b"\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+        prepare(&fasta, &index);
+        let reference = CanonicalReference::open(&index).unwrap();
+        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let files = ["r1", "r2"].map(|name| dir.path().join(name));
+        for (mate, path) in files.iter().enumerate() {
+            let mut fq = Vec::new();
+            for (label, copy) in [("m", cpg), ("u", tpg)] {
+                let bases = if mate == 0 {
+                    fixed.to_vec()
+                } else {
+                    reverse_complement(copy)
+                };
+                fq.extend(format!("@{label}\n").bytes());
+                fq.extend(&bases);
+                fq.extend(b"\n+\n");
+                fq.extend(vec![b'I'; bases.len()]);
+                fq.push(b'\n');
+            }
+            fs::write(path, fq).unwrap();
+        }
+        let out = dir.path().join("out");
+        cli::assert_success(&run_read(
+            "meth",
+            &index,
+            files.each_ref().map(|p| p.as_path()),
+            &out,
+            &["-d", "directional"],
+        ));
+        let mut archive =
+            ArtifactReader::open(&out.join("mapping.citlali-fragments"), &reference, &memory)
+                .unwrap();
+        for _ in 0..2 {
+            let record = archive.next_record().unwrap().unwrap();
+            assert_eq!(record.sources.len(), 2);
+            assert!(record.sources[0].mapq >= 20 && record.sources[1].tied);
+            let current = record.molecule_key(MoleculeGroupingPolicy::Coordinate);
+            assert!(matches!(current, MoleculeKeyDerivability::Complete(_)));
+            assert_eq!(key.get_or_insert_with(|| current.clone()), &current);
+        }
+        let mut coverage = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        assert!(
+            coverage
+                .lines()
+                .any(|row| row == "fixed\t36\t36\t100.000000\t1\t0"),
+            "{coverage}"
+        );
+        assert!(coverage
+            .lines()
+            .all(|row| row.starts_with("fixed\t") && row.ends_with("\t1\t0")));
+    }
+}
+
+#[test]
 fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() {
     use std::fmt::Write as _;
     use std::io::Read;
@@ -1426,14 +1512,13 @@ fn iupac_read_bases_supply_partial_placement_evidence() {
 }
 
 #[test]
-fn a_clipped_tail_that_matches_elsewhere_does_not_lower_the_mapq_of_the_main_body() {
+fn a_conversion_equivalent_split_tail_preserves_the_unique_main_body() {
     use citlali::fragment_record::artifact::ArtifactReader;
     use citlali::runtime::memory::MemoryBudget;
     use std::io::Read;
 
     let body = "TTTCCTCATGCAATTCAAAACCATGTCCGTAATGTAGGCGAAATAGTAAACCATTTTACGGAGGATACCAAATTCCTCCTTATTCAGGACCTAACCTGAGGTAAACCAGGTCTCTCCGCCCCCTTATAAA";
-    // The tail seeds after conversion. Retained Cs opposite reference Ts
-    // make the split placement narrowly lose to clipping.
+    // The tail aligns in the same three-letter alphabet as the body.
     let (tail, elsewhere) = (
         "AGTGGCTGCATACAGTTAACTGCAGTTCATGGCAGTAA",
         "AGTGGTTGTATATAGTTAATTGTAGTTTATGGTAGTAA",
@@ -1486,8 +1571,9 @@ fn a_clipped_tail_that_matches_elsewhere_does_not_lower_the_mapq_of_the_main_bod
     let artifact = output.join("mapping.citlali-fragments");
     let mut artifact = ArtifactReader::open(&artifact, &reference, &memory).unwrap();
     let record = artifact.next_record().unwrap().unwrap();
-    assert_eq!(record.sources.len(), 1);
-    assert!(record.mapq < 20, "the placement of the tail is unsure");
+    assert_eq!(record.sources.len(), 2);
+    assert_eq!(record.sources[1].contig_id, 1);
+    assert!(record.mapq >= 20);
 
     let mut bam = noodles_bam::io::reader::Builder
         .build_from_path(output.join("alignments.bam"))

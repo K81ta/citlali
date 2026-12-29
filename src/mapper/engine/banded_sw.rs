@@ -11,6 +11,12 @@ const WIDTH: usize = 2 * W + 1;
 const PADDED: usize = MAX_BASES + 2 * W;
 const MATCH: i16 = 2;
 const OPEN: i16 = 8;
+pub(super) const GAP_OPEN: i32 = OPEN as i32;
+
+/// A deletion costs at least OPEN. An insertion also loses a match.
+pub(super) fn competitive(perfect: i32, best: i32, margin: i32) -> bool {
+    perfect.saturating_sub(GAP_OPEN) >= best.saturating_sub(margin)
+}
 const EXTEND: i16 = 2;
 // Local scores never exceed the score of a perfect query. All subtractions
 // are from nonnegative values with at most a byte of penalty.
@@ -59,8 +65,26 @@ impl Profile {
         result
     }
 
+    /// Both conversion alphabets, including fully refunded CpG
+    /// mismatches, preserve the purine/pyrimidine distinction.
+    pub(super) fn relaxed(query: &Prepared) -> Self {
+        let mut profile = Self::new(query);
+        for digit in &mut profile.q[W..W + profile.len] {
+            *digit = relaxed_digit(*digit, query.arm.chemistry);
+        }
+        profile
+    }
+
     pub(super) fn bases(&self) -> &[u8] {
         &self.q[W..W + self.len]
+    }
+}
+
+fn relaxed_digit(digit: u8, chemistry: ChemistryComparison) -> u8 {
+    match (chemistry, digit) {
+        (ChemistryComparison::C2T, 2) => 1,
+        (ChemistryComparison::G2A, 2) => 3,
+        _ => digit,
     }
 }
 
@@ -169,6 +193,19 @@ impl<'a> Band<'a> {
             reverse,
             origin,
         }
+    }
+
+    pub(super) fn relaxed_score(&self, profile: &Profile, chemistry: ChemistryComparison) -> i32 {
+        let mut reverse = self.reverse;
+        for digit in &mut reverse[..self.profile.len + 2 * W] {
+            *digit = relaxed_digit(*digit, chemistry);
+        }
+        Band {
+            profile,
+            reverse,
+            origin: self.origin,
+        }
+        .score()
     }
 
     #[inline]
@@ -432,6 +469,22 @@ impl<'a> Band<'a> {
 mod tests {
     use super::*;
     use crate::mapper::engine::{Arm, GenomicOrientation};
+
+    #[test]
+    fn relaxed_screen_preserves_cross_chemistry_refunds() {
+        for chemistry in [ChemistryComparison::C2T, ChemistryComparison::G2A] {
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry,
+            };
+            let query = Prepared::new(arm, &b"TA".repeat(20), &[40; 40], &[8; 256]);
+            let profile = Profile::new(&query);
+            let reference = b"CG".map(|b| convert(b, chemistry)).repeat(20);
+            let band = Band::new(&profile, &reference, 0);
+            assert!(band.score() < 80);
+            assert_eq!(band.relaxed_score(&Profile::relaxed(&query), chemistry), 80);
+        }
+    }
 
     fn check(raw: &[u8], reference: &[u8], shift: isize, costs: &[u8]) -> Option<Trace> {
         let arm = Arm {

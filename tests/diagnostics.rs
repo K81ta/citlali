@@ -285,8 +285,30 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);
-    // WGBS Tier 1 is disabled, so every fragment uses general placement.
+    // The native mapper traces placement for every fragment, including ties.
     assert!(trace.iter().all(|f| !f["mapping"]["placement"].is_null()));
+    let mut remerged = 0;
+    for fragment in &trace {
+        let report = &fragment["report"];
+        if let Some(mapped) = report["mapq_evidence"].as_object() {
+            let witnesses = fragment["mapping"]["placement"]["witnesses"]
+                .as_array()
+                .unwrap();
+            assert_eq!(witnesses[0]["score"], mapped["best_score"]);
+            assert_eq!(
+                witnesses.len() as u64,
+                mapped["observed_competitors"].as_u64().unwrap() + 1
+            );
+        }
+        if report["physical_resolution"] == "reference_supported" {
+            remerged += 1;
+            let relation = format!("overlap:{}", report["fragment_length"]);
+            let placement = &fragment["mapping"]["placement"];
+            assert_eq!(placement["selected_relation"], relation);
+            assert_eq!(placement["witnesses"][0]["relation"], relation);
+        }
+    }
+    assert!(remerged > 0);
     assert!(some(&|f| f["quantification"]["duplicate_of"].is_u64()));
     assert!(some(
         &|f| f["report"]["equal_best_distinct_identity"] == true

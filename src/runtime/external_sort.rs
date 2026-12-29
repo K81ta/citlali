@@ -1596,8 +1596,6 @@ mod tests {
                 ([(bits >> 56) as u8], [(bits >> 52) as u8 & 3], id)
             })
             .collect();
-        let mut expected = rows.clone();
-        expected.sort_unstable();
         for (threads, bytes, len, parallel) in [
             (1, 128 << 20, rows.len(), false),
             (2, 1 << 20, rows.len(), false),
@@ -1605,21 +1603,26 @@ mod tests {
             (2, 128 << 20, rows.len(), true),
         ] {
             let budget = MemoryBudget::with_sort_threads(bytes, threads).unwrap();
-            let mut run = rows[..len].to_vec();
-            let seen = AtomicU64::new(0);
-            sort_run(&mut run, &budget, |a, b| {
-                if let Some(worker) = rayon::current_thread_index() {
-                    assert_eq!(rayon::current_num_threads(), threads);
-                    seen.fetch_or(1 << worker, AtomicOrdering::Relaxed);
+            let mut expected = rows[..len].to_vec();
+            expected.sort_unstable();
+            for reverse in [false, true] {
+                let mut run = rows[..len].to_vec();
+                if reverse {
+                    run.reverse();
                 }
-                compare_order(&a.0, &a.1, a.2, &b.0, &b.1, b.2)
-            });
-            assert_eq!(seen.into_inner(), if parallel { 0b11 } else { 0 });
-            assert_eq!(budget.snapshot().current_bytes > 0, parallel);
-            if len == rows.len() {
+                let seen = AtomicU64::new(0);
+                sort_run(&mut run, &budget, |a, b| {
+                    if let Some(worker) = rayon::current_thread_index() {
+                        assert_eq!(rayon::current_num_threads(), threads);
+                        assert!(worker < threads);
+                        seen.fetch_or(1 << worker, AtomicOrdering::Relaxed);
+                    }
+                    compare_order(&a.0, &a.1, a.2, &b.0, &b.1, b.2)
+                });
+                // Rayon may let a single worker finish before any work is stolen.
+                assert_eq!(seen.into_inner() != 0, parallel);
+                assert_eq!(budget.snapshot().current_bytes > 0, parallel);
                 assert_eq!(run, expected);
-            } else {
-                assert!(run.is_sorted());
             }
         }
     }

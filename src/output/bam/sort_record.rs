@@ -17,6 +17,10 @@ impl BamRecord {
         self.bytes.capacity()
     }
 
+    pub(super) fn decode_bytes(&self) -> usize {
+        self.bytes.len().saturating_add(STATE_TAG_BYTES)
+    }
+
     /// Replace the previous row, including any flag or tag added by the writer.
     pub(super) fn decode_into(&mut self, encoded: &[u8]) -> Result<(), String> {
         let (ordinal, rest) = encoded.split_first_chunk().ok_or("short BAM record")?;
@@ -26,8 +30,10 @@ impl BamRecord {
         }
         self.ordinal = u64::from_le_bytes(*ordinal);
         self.end = u32::from_le_bytes(*end);
+        if bytes.len().saturating_add(STATE_TAG_BYTES) > self.bytes.capacity() {
+            return Err("BAM record exceeds admitted decode buffer".to_owned());
+        }
         self.bytes.clear();
-        self.bytes.reserve(bytes.len() + STATE_TAG_BYTES);
         self.bytes.extend_from_slice(bytes);
         Ok(())
     }
@@ -97,6 +103,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decode_storage_includes_the_longest_tag_and_cannot_grow_outside_credit() {
+        use crate::runtime::memory::MemoryBudget;
+        let row = BamRecord {
+            bytes: vec![0; 4096],
+            ..Default::default()
+        };
+        let required = row.decode_bytes();
+        let budget = MemoryBudget::new(required + 1).unwrap();
+        let held = budget.reserve_now(2).unwrap();
+        assert!(budget.reserve_now(required).is_err());
+        drop(held);
+        let credit = budget.reserve_now(required).unwrap();
+        let mut scratch = BamRecord {
+            bytes: Vec::with_capacity(credit.bytes()),
+            ..Default::default()
+        };
+        scratch.decode_into(&[0; 12 + 32]).unwrap();
+        scratch.decode_into(&[0; 12 + 4096]).unwrap();
+        scratch.bytes.extend_from_slice(&[0; STATE_TAG_BYTES]);
+        assert!(scratch.decode_into(&[0; 12 + 4097]).is_err());
+        assert_eq!(scratch.heap_bytes(), budget.snapshot().current_bytes);
+    }
+
+    #[test]
     fn sort_payload_preserves_the_record() {
         let mut record = BamRecord {
             ordinal: 1 << 40,
@@ -106,7 +136,10 @@ mod tests {
         let mut encoded = record.ordinal.to_le_bytes().to_vec();
         encoded.extend(record.end.to_le_bytes());
         encoded.extend(&record.bytes);
-        let mut scratch = BamRecord::default();
+        let mut scratch = BamRecord {
+            bytes: Vec::with_capacity(record.decode_bytes()),
+            ..Default::default()
+        };
         scratch.decode_into(&encoded).unwrap();
         assert_eq!(scratch, record);
         let storage = scratch.bytes.as_ptr();

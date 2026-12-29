@@ -280,9 +280,10 @@ fn oracle(
             ChemistryComparison::C2T => (b'C', b'T'),
             ChemistryComparison::G2A => (b'G', b'A'),
         };
-        if q == source && r == product {
-            evidence.veto[i / 64] |= 1 << (i % 64);
-        } else if !(r == q && b"ACGT".contains(&r) || r == source && q == product) {
+        if !(r == q && b"ACGT".contains(&r)
+            || r == source && q == product
+            || q == source && r == product)
+        {
             evidence.cost += u32::from(penalties[i]);
             evidence.mismatches[i / 64] |= 1 << (i % 64);
         }
@@ -352,28 +353,25 @@ fn packed_and_scalar_paths_match_ascii_oracle_in_both_phases_and_orientations() 
                         let p = Prepared::new(arm, &raw, &quality, &costs);
                         let expected = oracle(window, &oriented, &penalties, chemistry);
                         for limit in [0, expected.cost.saturating_sub(1), expected.cost, u32::MAX] {
-                            for veto in [true, false] {
-                                let want = if start < boundary && end > boundary {
-                                    Outcome::OutsideContig
-                                } else if expected.cost > limit {
-                                    Outcome::OverLimit
-                                } else {
-                                    let mut e = expected;
-                                    if !veto {
-                                        e.veto.fill(0);
-                                    }
-                                    Outcome::Complete(e)
-                                };
-                                assert_eq!(p.verify(&reference,start as i64,limit,veto),want,
-                                    "{arm:?}, {start}+{len}, mode {mode}, limit {limit}, veto {veto}");
-                            }
+                            let want = if start < boundary && end > boundary {
+                                Outcome::OutsideContig
+                            } else if expected.cost > limit {
+                                Outcome::OverLimit
+                            } else {
+                                Outcome::Complete(expected)
+                            };
+                            assert_eq!(
+                                p.verify(&reference, start as i64, limit),
+                                want,
+                                "{arm:?}, {start}+{len}, mode {mode}, limit {limit}"
+                            );
                         }
                     }
                 }
             }
             let p = Prepared::new(arm, b"ACGT", &[1; 4], &costs);
             for pos in [-1, seq.len() as i64 - 3, i64::MAX] {
-                assert_eq!(p.verify(&reference, pos, 0, true), Outcome::OutsideContig);
+                assert_eq!(p.verify(&reference, pos, 0), Outcome::OutsideContig);
             }
         }
     }
@@ -642,7 +640,7 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
 }
 
 #[test]
-fn long_clean_reads_certify_through_two_isolated_substitutions_and_a_terminal_clip() {
+fn only_a_clean_diagonal_can_skip_affine_competition_at_this_margin() {
     let seq = dna(2048);
     let (reference, search) = fixture(&seq, 1800, ARM);
     let reads: Vec<_> = [0, 1, 2, 8]
@@ -675,7 +673,7 @@ fn long_clean_reads_certify_through_two_isolated_substitutions_and_a_terminal_cl
         config,
         |i, table, d, _| {
             let best = table.iter().find(|c| c.projected_start == 400).unwrap();
-            assert!(d.certificate.certified, "{i}: {d:?}");
+            assert_eq!(d.certificate.certified, i == 0, "{i}: {d:?}");
             assert_eq!(best.score, [0, -8, -16, -22][i]);
             assert_eq!(best.trim, if i == 3 { 8 } else { 0 });
             seen += 1;
@@ -718,9 +716,10 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         config,
         |i, table, d, _| {
             if i < 2 {
-                assert!(d.certificate.certified);
+                // Every examined span here admits a cross-chemistry refund.
+                assert!(!d.certificate.certified);
                 assert_eq!(table.iter().count(), 0);
-                assert_eq!(d.exhausted_cost, [16, 24][i]);
+                assert_eq!(d.exhausted_cost, 0);
             } else {
                 assert!(!d.certificate.certified);
                 assert!(table
@@ -759,7 +758,7 @@ fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
         &[],
         config,
         |_, table, d, _| {
-            assert!(d.capped && d.certificate.certified);
+            assert!(d.capped && !d.certificate.certified);
             assert!(table
                 .iter()
                 .any(|c| c.projected_start == 0 && c.score == -8));
@@ -848,8 +847,7 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                         residual::opposite_delta(q, &hit, &reference)
                     );
                     for (j, tile) in queries.iter().enumerate() {
-                        let Outcome::Complete(ev) = tile.verify(&reference, x, u32::MAX, false)
-                        else {
+                        let Outcome::Complete(ev) = tile.verify(&reference, x, u32::MAX) else {
                             panic!()
                         };
                         assert_eq!(

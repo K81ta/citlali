@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -876,6 +877,20 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual(result['calls']['correct'][1], calls.total())
                 table = score.markdown({panel: result})
                 if panel == 'paralog_mu':
+                    # Exercise the production trace reader even when the tied copies
+                    # correctly produce no wrong high-confidence BAM placements.
+                    fragment = next(f for f in trace if f['report']['equal_best_distinct_identity'])
+                    winner = fragment['mapping']['placement']['witnesses'][0]['components'][0]
+                    segment = SimpleNamespace(contig=winner['contig'], reverse=winner['orientation'] == '-',
+                                              chemistry=winner['comparison'])
+                    pos = winner['start']
+                    raw = winner['reads'][0]['start']
+                    affected = {raw: (pos, (segment.contig, pos, segment.reverse, segment.chemistry, 0, 0))}
+                    reported = {0: ((pos, pos + 1), [(raw, raw + 1)])}
+                    evidence = score.wrong_locus_evidence(segment, 0, affected, reported, fragment)
+                    self.assertNotEqual(evidence['truth_support'], 'trace_unavailable')
+                    self.assertNotEqual(evidence['contender_witnesses'], '.')
+                    self.assertEqual(evidence['competitor_score'], fragment['report']['mapq_evidence']['best_score'])
                     self.assertTrue(any(f['mapping']['masked_atoms']['state_dependent'] > 0 for f in trace))
                     for recovered in ('M_recovered', 'U_recovered'):
                         self.assertEqual(result['focus'][recovered][0], 0)

@@ -110,7 +110,7 @@ fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
 }
 
 impl Slot {
-    fn reset(&mut self, read: usize, query: &Prepared) {
+    fn reset(&mut self, read: usize, query: &Prepared, neutral: bool) {
         self.header = Header {
             read,
             ..Header::default()
@@ -123,7 +123,10 @@ impl Slot {
         }
         self.repeats = Repeats::default();
         self.keys.prepare(query.arm, query.bases(), query.quality());
-        self.schedule.prepare(self.keys.items(), query.penalties());
+        self.schedule.prepare(
+            self.keys.items(),
+            &query.disruption_penalties(neutral)[..query.bases().len()],
+        );
     }
 
     fn step(
@@ -223,7 +226,7 @@ impl Slot {
                     } else {
                         limit
                     };
-                    match query.verify(reference, candidate.projected_start, limit, true) {
+                    match query.verify(reference, candidate.projected_start, limit) {
                         Outcome::OutsideContig => candidate.state = State::OutsideContig,
                         Outcome::OverLimit => candidate.state = State::Pruned,
                         Outcome::Complete(evidence) => {
@@ -308,6 +311,21 @@ impl Slot {
                     });
                 }
                 if certificate.certified || h.finished_keys || self.table.unresolved {
+                    // A key proof can stop probing, but does not bound a
+                    // gapped path through an already discovered coordinate.
+                    // Leave that competition to the pipeline, including
+                    // candidates pruned by the ungapped score limit.
+                    if self.table.len() != 0
+                        && best.is_some_and(|s| {
+                            super::banded_sw::competitive(
+                                config.model.perfect_score,
+                                s,
+                                config.model.threshold as i32,
+                            )
+                        })
+                    {
+                        certificate.certified = false;
+                    }
                     #[cfg(feature = "diagnostics")]
                     let probed = self
                         .keys
@@ -352,6 +370,13 @@ impl Default for Ring {
 }
 
 impl Ring {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|s| s.keys.heap_bytes() + s.table.heap_bytes())
+            .sum()
+    }
+
     pub(crate) fn run(
         &mut self,
         search: &SearchIndex,
@@ -368,7 +393,7 @@ impl Ring {
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {
-            self.slots[i].reset(i, read);
+            self.slots[i].reset(i, read, config.neutral);
         }
         let mut remaining = reads.len();
         while remaining > 0 {
@@ -380,7 +405,7 @@ impl Ring {
                     emit(i, &slot.table, decision, slot.keys.items());
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
-                        slot.reset(next, new_read);
+                        slot.reset(next, new_read, config.neutral);
                         next += 1;
                     } else {
                         slot.header.read = reads.len();

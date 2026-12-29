@@ -31,7 +31,6 @@ impl ProjectionScratch {
 }
 
 const FIXED: usize = 768 * 1024;
-const PER_SLOT: usize = 40 * 1024;
 const ORDINARY_SCRATCH: usize = 32 * 1024;
 
 pub(super) struct MappingWorkers<'a> {
@@ -61,25 +60,44 @@ impl MappingWorkers<'_> {
             .memory_budget_bytes
             .saturating_sub(self.progress_reserve_bytes)
             / self.config.worker_count;
-        // The enlarged diagnostic search keeps more candidates per live job.
-        let per_slot = crate::mapper::policy::scaled(PER_SLOT, 4);
-        let fitting = share.saturating_sub(FIXED + 512 * 1024) / per_slot;
+        let mut slot = 0;
+        let mut finish = 0;
+        let mut overlap = scratch.overlap.capacity_bytes();
+        let mut projection = ORDINARY_SCRATCH;
+        for raw in batch.fragments() {
+            let bases = raw.reads().map(|r| r.sequence().len()).sum::<usize>();
+            let (live, work) = Pipeline::workspace_bytes(
+                self.context.mode,
+                bases,
+                raw.reads().len(),
+                self.config.max_mate_gap,
+            );
+            slot = slot.max(live);
+            finish = finish.max(work);
+            overlap = overlap.max(FragmentInterpreter::workspace_bytes(raw));
+            // Sequence/quality in both orientations, reference, MD and
+            // CIGAR buffers, plus the owned methylation evidence copy.
+            projection = projection.max(
+                bases
+                    .saturating_mul(16)
+                    .saturating_add(raw.r1().identity().len().saturating_mul(2)),
+            );
+        }
+        // The ring and corridor keep their allocations across batches.
+        let retained = scratch.pipeline.as_ref().map_or(0, |p| p.retained_bytes());
+        let fixed = FIXED
+            .max(retained)
+            .saturating_add(overlap)
+            .saturating_add(scratch.projection.capacity().max(projection));
+        let fitting =
+            share.saturating_sub(fixed.saturating_add(finish).saturating_add(512 * 1024)) / slot;
         let slots = batch.len().min(RING_SLOTS).min(fitting.max(1));
-        let fixed = FIXED + slots * per_slot;
-        // Keep the high-water reservation across smaller batches.
+        let live = slots.saturating_mul(slot);
         let credit = scratch
             .memory
             .get_or_insert_with(|| MemoryAccount::new(self.memory, self.progress_reserve_bytes));
-        credit.ensure_at_least(fixed + ORDINARY_SCRATCH)?;
+        credit.ensure_at_least(fixed.saturating_add(live).saturating_add(finish))?;
         let mapper = scratch.pipeline.get_or_insert_with(Box::default);
-        let workspace = batch
-            .fragments()
-            .map(FragmentInterpreter::workspace_bytes)
-            .max()
-            .unwrap_or(0);
-        credit.ensure_at_least(
-            fixed + workspace.max(scratch.overlap.capacity_bytes()) + scratch.projection.capacity(),
-        )?;
         let mut counts = Counts::default();
         for begin in (0..batch.len()).step_by(slots) {
             let range = begin..batch.len().min(begin + slots);
@@ -114,15 +132,24 @@ impl MappingWorkers<'_> {
                 if self.mapper_stats.is_some() {
                     counts.add(flags);
                 }
-                let transient = fixed
-                    + scratch.overlap.capacity_bytes()
-                    + record.as_record().alignment_bytes()
-                    + record.as_record().read_storage_bytes();
-                credit.ensure_at_least(transient + scratch.projection.capacity())?;
-                emit(record, &mut scratch.projection)?;
+                let mapped = record.as_record();
+                let transient = live
+                    .saturating_add(scratch.overlap.capacity_bytes())
+                    .saturating_add(mapper.retained_bytes())
+                    .saturating_add(mapped.alignment_bytes());
+                // Admit growth before handing the record to either sink.
+                // A gapped alignment can also expand MD, MC and SA tags.
+                let growth = mapped
+                    .read_storage_bytes()
+                    .saturating_mul(8)
+                    .saturating_add(mapped.alignment_bytes().saturating_mul(4));
                 credit.ensure_at_least(
-                    fixed + scratch.overlap.capacity_bytes() + scratch.projection.capacity(),
+                    transient
+                        .saturating_add(scratch.projection.capacity())
+                        .saturating_add(growth),
                 )?;
+                emit(record, &mut scratch.projection)?;
+                credit.ensure_at_least(transient.saturating_add(scratch.projection.capacity()))?;
             }
         }
         if let Some(stats) = &self.mapper_stats {

@@ -42,6 +42,10 @@ pub(crate) struct Table {
 }
 
 impl Table {
+    pub(super) fn heap_bytes(&self) -> usize {
+        crate::runtime::memory::vec_bytes(&self.overflow)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.used = 0;
         self.overflow.clear();

@@ -87,7 +87,15 @@ fn identity(a: &AlignedSource, b: &AlignedSource) -> Ordering {
         .then_with(|| a.intervals.iter().map(key).cmp(b.intervals.iter().map(key)))
 }
 
-fn compare(a: &Hypothesis, b: &Hypothesis) -> Ordering {
+pub(super) fn same_identity(a: &Hypothesis, b: &Hypothesis) -> bool {
+    a.sources.len() == b.sources.len()
+        && a.sources
+            .iter()
+            .zip(&b.sources)
+            .all(|(x, y)| identity(x, y).is_eq())
+}
+
+pub(super) fn compare(a: &Hypothesis, b: &Hypothesis) -> Ordering {
     b.score.cmp(&a.score).then_with(|| {
         a.sources
             .iter()
@@ -341,6 +349,11 @@ fn shared_ranges(
 
 // The engine uses six score units per twenty Phred. Keep the fixed-point
 // diagnostic evidence and the MAPQ presented in BAM in the same units.
+pub(super) fn fixed_score(n: i32, margin: i32) -> i64 {
+    let unit = ((20_u64 << 32) * 1000).div_ceil(4343 * margin as u64) as i64;
+    i64::from(n) * unit
+}
+
 fn confidence(
     best: i32,
     runner: Option<i32>,
@@ -349,8 +362,7 @@ fn confidence(
     margin: i32,
     rivals: usize,
 ) -> MapqEvidence {
-    let unit = ((20_u64 << 32) * 1000).div_ceil(4343 * margin as u64) as i64;
-    let score = |n| i64::from(n) * unit;
+    let score = |n| fixed_score(n, margin);
     let mut evidence = MapqEvidence::new(
         score(best),
         runner.max(bound).map(score),
@@ -527,13 +539,7 @@ pub(crate) fn capture<'a>(
         let mut count = 0;
         for k in 0..rivals.len() {
             let other = &rivals[k];
-            if best.sources.len() == other.sources.len()
-                && best
-                    .sources
-                    .iter()
-                    .zip(&other.sources)
-                    .all(|(a, b)| identity(a, b).is_eq())
-            {
+            if same_identity(best, other) {
                 continue;
             }
             count += 1;
@@ -611,19 +617,23 @@ pub(crate) fn capture<'a>(
                     (!shared.is_empty()).then_some(BaseAcceptance::Shared(shared))
                 };
             }
-            if let Some(representative) = display {
-                // Use the original three-letter winner for all confidence
-                // and shared-base decisions, including ambiguous insertions.
-                let shown = &representative.sources[index];
+            #[cfg(any(test, feature = "diagnostics"))]
+            diagnostics.sources.push(support);
+            record.sources.push(selected);
+        }
+        // A tied mate still supplies a duplicate endpoint when its partner
+        // is placed. Only a fragment without a key or any accepted bases
+        // can safely use retention to choose its displayed coordinates.
+        if let Some(display) = display
+            && record.is_unplaced_by_ties()
+            && record.sources.iter().all(|s| s.acceptance.is_none())
+        {
+            for (selected, shown) in record.sources.iter_mut().zip(&display.sources) {
                 selected.contig_id = shown.contig_id;
                 selected.orientation = shown.orientation;
                 selected.chemistry = shown.chemistry;
                 selected.intervals.clone_from(&shown.intervals);
-                mask_insertions(&record, &mut selected);
             }
-            #[cfg(any(test, feature = "diagnostics"))]
-            diagnostics.sources.push(support);
-            record.sources.push(selected);
         }
         #[cfg(any(test, feature = "diagnostics"))]
         for pair in record.sources.windows(2) {
@@ -844,14 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_agreement_only_selects_the_displayed_copy_of_a_tie() {
+    fn a_shared_mate_preserves_three_letter_coordinates_and_endpoint_key() {
         let a = run(vec![pair(100, 880), pair(600, 880)], None).into_record();
         let b = run(vec![pair(600, 880), pair(100, 880)], None).into_record();
         assert_eq!(a, b);
-        assert_eq!(a.sources[0].intervals[0].reference_start, 600);
+        assert_eq!(a.sources[0].intervals[0].reference_start, 100);
+        let MoleculeKeyDerivability::Complete(MoleculeKey::Pair([first, _])) =
+            a.molecule_key(MoleculeGroupingPolicy::Coordinate)
+        else {
+            panic!("missing pair key")
+        };
+        assert_eq!(first.unclipped_5p, 97);
         assert_eq!((a.mapq, a.sources[0].mapq), (0, 0));
         assert!(a.sources[0].tied && a.equal_best_distinct_identity);
-        assert!(!a.sources[0].accepts(600));
+        assert!(!a.sources[0].accepts(100));
         assert!(a.sources[0].accepts(880));
         let mut lower = pair(600, 880);
         lower.score -= 1;

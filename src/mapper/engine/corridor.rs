@@ -10,6 +10,7 @@ use std::cmp::Reverse;
 use std::ops::Range;
 
 const LOCAL: u64 = crate::mapper::policy::MAX_LOCAL_GAP;
+const POSTINGS_PER_KEY: usize = 256;
 const KEEP_WITHIN: i32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +78,28 @@ fn words<const K: usize, const RADIX: usize>(sequence: &[u8], mut visit: impl Fn
 }
 
 impl Corridor {
+    pub(super) fn distant_bytes(length: usize) -> usize {
+        // One key per four bases, at most one peak per posting. Allow
+        // doubling of both vectors as the distant search grows them.
+        2 * length.div_ceil(4)
+            * POSTINGS_PER_KEY
+            * (size_of::<u64>() + size_of::<(Reverse<u16>, u64)>())
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        use crate::runtime::memory::vec_bytes;
+        vec_bytes(&self.canonical)
+            + vec_bytes(&self.converted)
+            + vec_bytes(&self.heads)
+            + vec_bytes(&self.votes)
+            + vec_bytes(&self.peaks)
+            + vec_bytes(&self.screens)
+            + vec_bytes(&self.postings)
+            + vec_bytes(&self.scratch)
+            + vec_bytes(&self.hits)
+            + self.hits.iter().map(|h| vec_bytes(&h.ops)).sum::<usize>()
+    }
+
     pub(crate) fn dp_calls(&self) -> u64 {
         self.dp_calls
     }
@@ -109,11 +132,31 @@ impl Corridor {
     }
 
     /// A single projected seed may overhang either edge of a contig.
+    #[cfg(test)]
     pub(crate) fn align(
         &mut self,
         reference: &CanonicalReference,
         query: &Prepared,
         projected_start: i64,
+    ) -> Option<Hit> {
+        self.align_above(
+            reference,
+            query,
+            &Profile::new(query),
+            None,
+            projected_start,
+            0,
+        )
+    }
+
+    pub(super) fn align_above(
+        &mut self,
+        reference: &CanonicalReference,
+        query: &Prepared,
+        profile: &Profile,
+        relaxed: Option<&Profile>,
+        projected_start: i64,
+        floor: i32,
     ) -> Option<Hit> {
         let n = query.bases().len() as i64;
         let end = projected_start.saturating_add(n + W as i64);
@@ -133,14 +176,24 @@ impl Corridor {
         ) {
             return None;
         }
-        let profile = Profile::new(query);
         let band = Band::new(
-            &profile,
+            profile,
             &self.converted,
             (projected_start - origin as i64) as isize,
         );
         self.dp_calls += 1;
-        band.finish(band.score(), &mut self.scratch)
+        // Only reject a window if no path can reach the margin, even
+        // granting free conversions under both chemistries simultaneously.
+        if let Some(upper) = relaxed
+            && band.relaxed_score(upper, query.arm.chemistry) < floor
+        {
+            return None;
+        }
+        let score = band.score();
+        if relaxed.is_none() && score < floor {
+            return None;
+        }
+        band.finish(score, &mut self.scratch)
             .map(|t| Hit::new(t, origin))
     }
 
@@ -223,8 +276,11 @@ impl Corridor {
             let lo = lower(starts.start + offset);
             let hi = lower(starts.end + offset);
             // Bound work per key even for near-homopolymer queries.
-            self.postings
-                .extend(index.iter_coords(lo..hi.min(lo + 256)).map(|p| p - offset));
+            self.postings.extend(
+                index
+                    .iter_coords(lo..hi.min(lo + POSTINGS_PER_KEY))
+                    .map(|p| p - offset),
+            );
         }
         self.postings.sort_unstable();
         for run in self.postings.chunk_by(|a, b| a == b) {
@@ -307,7 +363,7 @@ impl Corridor {
                 }
                 let limit = if neutral { u32::MAX } else { ceiling };
                 let super::verify::Outcome::Complete(ev) =
-                    query.verify(reference, pos as i64, limit, false)
+                    query.verify(reference, pos as i64, limit)
                 else {
                     continue;
                 };

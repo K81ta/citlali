@@ -100,6 +100,7 @@ pub struct BamConsumer<'a> {
     fragments: u64,
     index_kind: BamIndexKind,
     hts_bytes: usize,
+    decode_bytes: usize,
     validation: ValidationContext,
 }
 
@@ -147,6 +148,7 @@ impl<'a> BamConsumer<'a> {
             memory,
             fragments: 0,
             index_kind,
+            decode_bytes: 0,
             hts_bytes: hts_base_bytes(reference, index_kind)?,
             validation,
         })
@@ -163,6 +165,7 @@ impl<'a> BamConsumer<'a> {
     /// Takes the records of each fragment, in the order of the input.
     pub(crate) fn push(&mut self, records: Vec<BamRecord>) -> Result<(), BamOutputError> {
         for record in records {
+            self.decode_bytes = self.decode_bytes.max(record.decode_bytes());
             self.fragments = record.ordinal + 1;
             self.coordinate_sorter.push(record)?;
         }
@@ -181,7 +184,7 @@ impl<'a> BamConsumer<'a> {
     pub(crate) fn in_memory_finish_bytes(&self) -> Option<usize> {
         self.coordinate_sorter
             .is_in_memory()
-            .then_some(self.hts_bytes)
+            .then_some(self.hts_bytes.saturating_add(self.decode_bytes))
     }
 
     pub(crate) fn finish_with_threads(
@@ -194,6 +197,9 @@ impl<'a> BamConsumer<'a> {
         let index_path = index_path_for(bam_path, self.index_kind);
         reject_existing_outputs(&[bam_path, &index_path])?;
         let _hts_credit = self.coordinate_sorter.reserve_for_sink(self.hts_bytes)?;
+        // The borrowed sorter payload and the mutable row (including ZD)
+        // coexist. Reserve the largest row before optional BGZF workers.
+        let decode_credit = self.coordinate_sorter.reserve_for_sink(self.decode_bytes)?;
         let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
         let sort_headroom = self.coordinate_sorter.spilled_finish_headroom_bytes();
         let (worker_count, _worker_credit) =
@@ -212,7 +218,10 @@ impl<'a> BamConsumer<'a> {
                 return Err(error);
             }
         };
-        let mut record = BamRecord::default();
+        let mut record = BamRecord {
+            bytes: Vec::with_capacity(decode_credit.bytes()),
+            ..Default::default()
+        };
         if let Err(error) = self.coordinate_sorter.finish_borrowed(|_, _, payload| {
             record.decode_into(payload)?;
             let state = states.get(record.ordinal);

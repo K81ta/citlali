@@ -13,7 +13,6 @@ const MARGIN: i32 = 6;
 pub(super) const MIN_LOCAL_ARM: usize = 20;
 const MIN_GLOBAL_ARM: usize = 24;
 pub(super) const LOCAL_SPLIT: i32 = 20;
-const SHORT_TAIL: usize = 48;
 const UNASSIGNED: i32 = 1;
 pub(super) const CLIP_OPEN: i32 = 6;
 
@@ -182,18 +181,9 @@ fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
     }
 }
 
-// Do not use retained cytosines to disambiguate paralogs. Only a dense
-// cluster of impossible transitions in a short tail suggests an artifact.
-fn artifact(len: usize, impossible: usize) -> bool {
-    len <= SHORT_TAIL
-        && ((impossible >= 3 && impossible * 4 >= len)
-            || (impossible >= 5 && impossible * 6 >= len))
-}
-
 struct Profile {
     span: Range<usize>,
     score: [i32; MAX_BASES + 1],
-    veto: [u16; MAX_BASES + 1],
 }
 
 impl Profile {
@@ -201,14 +191,11 @@ impl Profile {
         let mut p = Self {
             span: d.query.bases().len()..0,
             score: [0; MAX_BASES + 1],
-            veto: [0; MAX_BASES + 1],
         };
         let len = d.query.bases().len();
         for j in 0..len {
             let i = orient(d.query.arm, len, j..j + 1).start;
-            // A partial diagonal marks out-of-contig columns in *both*
-            // masks. Unlike an impossible conversion, these are forbidden.
-            if !(bit(&d.evidence.mismatches, i) && bit(&d.evidence.veto, i)) {
+            if !bit(&d.evidence.outside, i) {
                 p.span.start = p.span.start.min(j);
                 p.span.end = j + 1;
             }
@@ -221,15 +208,12 @@ impl Profile {
                 } else {
                     0
                 };
-            p.veto[j + 1] = p.veto[j] + u16::from(bit(&d.evidence.veto, i));
         }
         p
     }
 
     fn valid(&self, r: Range<usize>) -> bool {
-        self.span.start <= r.start
-            && self.span.end >= r.end
-            && !artifact(r.len(), usize::from(self.veto[r.end] - self.veto[r.start]))
+        self.span.start <= r.start && self.span.end >= r.end
     }
 
     // Linear local alignment over the portion within the contig.
@@ -298,8 +282,6 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
             }
         }
     }
-    // Test the best-supported breakpoint itself. Moving it until the
-    // artifact rate falls below threshold would hide the terminal cluster.
     best.filter(|j| a.valid(0..j.left) && b.valid(j.right..n))
 }
 
@@ -326,34 +308,6 @@ fn piece(d: &Diagonal<'_>, p: &Profile, range: Range<usize>, fixed: Range<usize>
             ops,
         },
     )
-}
-
-/// A gapped SW result may leave the verified diagonal. Recheck its aligned
-/// columns. Collinear clips and splits use the original veto mask instead.
-pub(crate) fn valid_hit(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> bool {
-    let len = hit.read.len();
-    if len > SHORT_TAIL || len == query.bases().len() {
-        return true;
-    }
-    let mut impossible_count = 0;
-    let (mut i, mut x) = (hit.read.start, hit.reference.start);
-    for op in &hit.ops {
-        if matches!(op, AlignedOp::Match { .. }) {
-            let impossible = match (query.arm.chemistry, query.bases()[i]) {
-                (ChemistryComparison::C2T, b'C') => Some(b'T'),
-                (ChemistryComparison::G2A, b'G') => Some(b'A'),
-                _ => None,
-            };
-            if let Some(base) = impossible
-                && reference.base_at(x).ok() == Some(base)
-            {
-                impossible_count += 1;
-            }
-        }
-        i += usize::from(*op != AlignedOp::Deletion);
-        x += u64::from(*op != AlignedOp::Insertion);
-    }
-    !artifact(len, impossible_count)
 }
 
 /// Each profile column earns at most +2, including after neutral refunds.
@@ -424,7 +378,6 @@ pub(crate) fn resolve(
                 .iter()
                 .any(|op| !matches!(op, AlignedOp::Match { .. }))
             && orient(d.query.arm, n, hit.read.clone()).end <= end
-            && (hit.read.len() == n || valid_hit(d.query, hit, reference))
         {
             let score = if mode == AnalysisMode::Meth {
                 neutral_hit(d.query, hit, reference)
@@ -561,8 +514,7 @@ mod tests {
         query: &'a Prepared,
         projected_start: i64,
     ) -> Diagonal<'a> {
-        let Outcome::Complete(evidence) = query.verify(reference, projected_start, u32::MAX, true)
-        else {
+        let Outcome::Complete(evidence) = query.verify(reference, projected_start, u32::MAX) else {
             panic!("outside fixture")
         };
         Diagonal {
@@ -665,23 +617,56 @@ mod tests {
     }
 
     #[test]
-    fn impossible_primer_or_adapter_bases_cannot_support_a_false_split() {
-        for (arm, base, primer, wrong) in [(OT, b'A', b'C', b'T'), (CTOB, b'C', b'G', b'A')] {
-            let raw = [[base; 32], [primer; 32]].concat();
-            let reference = reference(&[[base; 64], [wrong; 64]].concat());
-            let q = query(arm, &raw);
-            let mut arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
-            assert_eq!(arms[1].evidence.veto[0].count_ones(), 32);
-            let mode = if arm == OT {
-                AnalysisMode::MethDirectional
-            } else {
-                AnalysisMode::MethPbat
-            };
-            let find =
-                |arms: &[Diagonal<'_>]| resolve(&reference, mode, arms, None, false).unwrap();
-            assert_eq!(find(&arms).class, Class::Clip);
-            arms[1].evidence.veto.fill(0);
-            assert_eq!(find(&arms).class, Class::Split);
+    fn retention_does_not_change_short_arm_eligibility() {
+        for (arm, mode, base, retained, converted) in [
+            (OT, AnalysisMode::MethDirectional, b'A', b'C', b'T'),
+            (CTOB, AnalysisMode::MethPbat, b'C', b'G', b'A'),
+        ] {
+            let reference = reference(&[[base; 64], [converted; 64]].concat());
+            let outcomes = [retained, converted].map(|state| {
+                let mut raw = [base; 60];
+                raw[30..].fill(converted);
+                raw[30..35].fill(state);
+                let q = query(arm, &raw);
+                let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
+                assert!(Profile::new(&arms[1], mode, &reference).valid(30..60));
+                let hit = resolve(&reference, mode, &arms, None, false).unwrap();
+                assert_eq!(hit.class, Class::Split);
+                (hit.score, hit.pieces)
+            });
+            assert_eq!(outcomes[0], outcomes[1]);
+        }
+    }
+
+    #[test]
+    fn refundable_cpg_disruptions_do_not_certify_an_unseen_copy() {
+        use super::super::{
+            certificate::{disruption_cost, Model, Schedule},
+            keys::{Key, Status},
+        };
+        let reference = reference(&b"CG".repeat(20));
+        let keys = [
+            Key::interval(0, 20, Status::BrokenZeroHits),
+            Key::interval(20, 40, Status::ExaminedComplete),
+        ];
+        let model = Model {
+            perfect_score: 80,
+            max_mate_bonus: 0,
+            min_open_cost: 8,
+            threshold: 6,
+        };
+        for arm in [OT, CTOB] {
+            let q = query(arm, &b"TA".repeat(20));
+            let e = verify(&reference, &q, 0).evidence;
+            assert!(e.cost > 0);
+            assert_eq!(neutral_score(&q, 0, &e, &reference), 80);
+            let mut schedule = Schedule::default();
+            let costs = q.disruption_penalties(true);
+            schedule.prepare(&keys, &costs[..40]);
+            assert_eq!(disruption_cost(&keys, 0..40, &costs), 0);
+            let losses = schedule.losses(&keys, model);
+            assert_eq!(losses, (0, 0));
+            assert!(!model.decide(losses, Some(80), None, false, false).certified);
         }
     }
 
@@ -785,12 +770,9 @@ mod tests {
         let q = query(OT, &raw);
         let d = verify(&reference, &q, 0);
         let mode = AnalysisMode::MethDirectional;
-        assert_eq!(d.evidence.veto[0].count_ones(), 2);
+        assert_eq!(d.evidence.cost, 0);
         assert!(Profile::new(&d, mode, &reference).valid(32..64));
         assert!(resolve(&reference, mode, &[d], None, false).is_none());
-        assert!(!artifact(8, 2));
-        assert!(artifact(20, 5));
-        assert!(!artifact(20, 4));
     }
 
     #[test]

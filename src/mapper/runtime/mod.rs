@@ -1337,6 +1337,51 @@ mod tests {
     }
 
     #[test]
+    fn long_queries_must_fit_before_interpretation_or_search() {
+        let pairs = Pairs::new(&random_bases(752)(512));
+        let paths = ["r1", "r2"].map(|name| pairs.dir.path().join(name));
+        for path in &paths {
+            std::fs::write(
+                path,
+                format!("@long\n{}\n+\n{}\n", "A".repeat(65536), "I".repeat(65536)),
+            )
+            .unwrap();
+        }
+        for input in [
+            FastqInput::single(&paths[0]),
+            FastqInput::paired(&paths[0], &paths[1]),
+        ] {
+            let batch = super::InputReader::new(vec![input], 1 << 20)
+                .unwrap()
+                .next_batch()
+                .unwrap()
+                .unwrap();
+            // Enough for the fixed worker, overlap scratch and raw bytes,
+            // but not the query's two raw offsets per physical column.
+            let memory = super::MemoryBudget::new(2 << 20).unwrap();
+            let workers = super::MappingWorkers {
+                context: MapperRunContext {
+                    interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+                    mode: AnalysisMode::Dna,
+                    reference: &pairs.reference,
+                    index: std::slice::from_ref(&pairs.index),
+                },
+                config: config(memory.limit_bytes()),
+                progress_reserve_bytes: 0,
+                memory: &memory,
+                mapper_stats: None,
+                cancelled: &super::AtomicBool::new(false),
+            };
+            let mut scratch = super::WorkerScratch::default();
+            let err = workers
+                .map_batch(&batch, &mut scratch, |_, _| panic!("unadmitted projection"))
+                .unwrap_err();
+            assert!(matches!(err, RuntimeError::MemoryRequestTooLarge { .. }));
+            assert_eq!(memory.snapshot().peak_bytes, 0);
+        }
+    }
+
+    #[test]
     fn ordinary_batches_reuse_their_reservation_and_borrow_the_input() {
         let genome = random_bases(77)(512);
         let pairs = Pairs::new(&genome);

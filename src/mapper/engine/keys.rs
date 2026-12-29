@@ -72,6 +72,10 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
+    pub(super) fn heap_bytes(&self) -> usize {
+        crate::runtime::memory::vec_bytes(&self.long)
+    }
+
     /// Conversion is idempotent, so oriented raw and converted reads work
     /// identically. Positive code lengths make dependency ends monotone in
     /// start order. Keep that order for the DP, and select probes by index.

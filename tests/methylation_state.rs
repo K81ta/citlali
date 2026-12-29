@@ -754,10 +754,10 @@ fn symmetric_rescue_preserves_the_converted_leader_in_either_order() {
 }
 
 #[test]
-fn symmetric_rescue_keeps_the_cpg_copy_but_withholds_ambiguous_calls() {
+fn symmetric_rescue_keeps_the_canonical_copy_and_withholds_ambiguous_calls() {
     let read = b"AGTACGAGATCGGAGTA";
     let decoy = convert(read, false);
-    assert!(rescued_r2(read, &[&decoy, &decoy, read], 2, 0).is_empty());
+    assert!(rescued_r2(read, &[&decoy, &decoy, read], 0, 0).is_empty());
     assert!(rescued_r2(read, &[read, &decoy, &decoy], 0, 0).is_empty());
 }
 

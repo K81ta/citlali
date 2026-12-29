@@ -8,7 +8,6 @@ type Mask = [u64; MAX_BASES.div_ceil(64)];
 struct Word {
     accept: u64,
     active: u64,
-    veto: u64,
 }
 
 /// Immutable read-side data, borrowed by a worker while an arm is in flight.
@@ -28,7 +27,7 @@ pub(crate) struct Prepared {
 pub(crate) struct Evidence {
     pub(crate) cost: u32,
     pub(crate) mismatches: Mask,
-    pub(crate) veto: Mask,
+    pub(crate) outside: Mask,
 }
 
 impl Evidence {
@@ -56,19 +55,12 @@ pub(crate) enum Outcome {
     OutsideContig,
 }
 
-fn masks(base: u8, chemistry: ChemistryComparison) -> (u8, u8) {
+fn accepted(base: u8, chemistry: ChemistryComparison) -> u8 {
     match (chemistry, base) {
-        // Partial DNA observations support members of their IUPAC set.
-        // N is uninformative and breaks every seed, as before.
-        (ChemistryComparison::Dna, b) if b != b'N' => (base_code(b).unwrap_or(0), 0),
-        (ChemistryComparison::C2T, b'C') => (10, 8),
-        (ChemistryComparison::C2T, b'T') => (10, 0),
-        (ChemistryComparison::G2A, b'G') => (5, 1),
-        (ChemistryComparison::G2A, b'A') => (5, 0),
-        _ => (
-            base_code(base).filter(|b| b.is_power_of_two()).unwrap_or(0),
-            0,
-        ),
+        (ChemistryComparison::Dna, b) if b != b'N' => base_code(b).unwrap_or(0),
+        (ChemistryComparison::C2T, b'C' | b'T') => 10,
+        (ChemistryComparison::G2A, b'G' | b'A') => 5,
+        _ => base_code(base).filter(|b| b.is_power_of_two()).unwrap_or(0),
     }
 }
 
@@ -121,14 +113,13 @@ impl Prepared {
             ) {
                 mark(&mut prepared.refundable, i);
             }
-            let (accept, veto) = masks(base, arm.chemistry);
+            let accept = accepted(base, arm.chemistry);
             for (phase, words) in prepared.phases.iter_mut().enumerate() {
                 let pos = i + phase;
                 let shift = 4 * lane(pos % 16);
                 let word = &mut words[pos / 16];
                 word.active |= 1 << shift;
                 word.accept |= u64::from(accept) << shift;
-                word.veto |= u64::from(veto) << shift;
             }
         }
         prepared
@@ -144,13 +135,26 @@ impl Prepared {
         &self.penalties[..self.len]
     }
 
+    /// A cross-chemistry CpG refund can erase the entire mismatch cost.
+    /// Before the reference is known any such column may disrupt a key for free.
+    pub(super) fn disruption_penalties(&self, neutral: bool) -> [u8; MAX_BASES] {
+        let mut costs = self.penalties;
+        if neutral {
+            for (i, cost) in costs[..self.len].iter_mut().enumerate() {
+                if self.refundable[i / 64] & (1 << (i % 64)) != 0 {
+                    *cost = 0;
+                }
+            }
+        }
+        costs
+    }
+
     /// Limit is an inclusive penalty ceiling. A pruned arm has no exact score.
     pub(crate) fn verify(
         &self,
         reference: &CanonicalReference,
         projected: i64,
         score_limit: u32,
-        with_veto: bool,
     ) -> Outcome {
         let Ok(start) = u64::try_from(projected) else {
             return Outcome::OutsideContig;
@@ -160,7 +164,7 @@ impl Prepared {
             return Outcome::OutsideContig;
         }
         if reference.may_be_irregular(start..end) {
-            return self.scalar(reference, start, score_limit, with_veto);
+            return self.scalar(reference, start, score_limit);
         }
         let phase = (start & 1) as usize;
         let bytes = &reference.packed_bases()[(start / 2) as usize..];
@@ -187,25 +191,11 @@ impl Prepared {
                     return Outcome::OverLimit;
                 }
             }
-            if with_veto {
-                let mut veto = occupied(packed & word.veto);
-                while veto != 0 {
-                    let i = w * 16 + lane(veto.trailing_zeros() as usize / 4) - phase;
-                    mark(&mut result.veto, i);
-                    veto &= veto - 1;
-                }
-            }
         }
         Outcome::Complete(result)
     }
 
-    fn scalar(
-        &self,
-        reference: &CanonicalReference,
-        start: u64,
-        limit: u32,
-        with_veto: bool,
-    ) -> Outcome {
+    fn scalar(&self, reference: &CanonicalReference, start: u64, limit: u32) -> Outcome {
         let contigs = reference.contigs();
         let idx = contigs.partition_point(|c| c.base_offset <= start);
         let contig = &contigs[idx - 1];
@@ -215,7 +205,7 @@ impl Prepared {
         let mut result = Evidence::default();
         for i in 0..self.len {
             let code = packed_base_at(reference.packed_bases(), start + i as u64);
-            let (accept, veto) = masks(self.bases[i], self.arm.chemistry);
+            let accept = accepted(self.bases[i], self.arm.chemistry);
             // Ambiguity breaks index keys, so it must incur the same edit
             // penalty here even if its IUPAC set contains a compatible base.
             if !code.is_power_of_two() || code & accept == 0 {
@@ -224,8 +214,6 @@ impl Prepared {
                     return Outcome::OverLimit;
                 }
                 mark(&mut result.mismatches, i);
-            } else if with_veto && code == veto {
-                mark(&mut result.veto, i);
             }
         }
         Outcome::Complete(result)
@@ -245,18 +233,16 @@ impl Prepared {
         for i in 0..self.len {
             let x = (start + i as i64) as u64;
             if !span.contains(&x) {
-                mark(&mut result.veto, i);
+                mark(&mut result.outside, i);
                 mark(&mut result.mismatches, i);
                 result.cost += u32::from(self.penalties[i]);
                 continue;
             }
             let code = packed_base_at(reference.packed_bases(), x);
-            let (accept, veto) = masks(self.bases[i], self.arm.chemistry);
+            let accept = accepted(self.bases[i], self.arm.chemistry);
             if !code.is_power_of_two() || code & accept == 0 {
                 result.cost += u32::from(self.penalties[i]);
                 mark(&mut result.mismatches, i);
-            } else if code == veto {
-                mark(&mut result.veto, i);
             }
         }
         result
@@ -305,7 +291,7 @@ impl NeutralProfile {
                 .into_iter()
                 .enumerate()
             {
-                w.accept[k] |= u64::from(masks(base, chem).0) << shift;
+                w.accept[k] |= u64::from(accepted(base, chem)) << shift;
             }
             w.refund[0] |= u64::from(base == b'A') << shift;
             w.refund[1] |= u64::from(base == b'T') << shift;
