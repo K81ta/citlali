@@ -291,6 +291,9 @@ impl<'a> MoleculeConsumer<'a> {
             }),
             ..Default::default()
         };
+        if let Some(meth) = meth.as_deref_mut() {
+            meth.set_eligible_fragments(self.eligible_fragments)?;
+        }
         let mut group_ordinal = 0_u64;
         let mut pending = None::<PendingGroup>;
         // Only the current group's key must survive past a merge callback.

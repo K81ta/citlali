@@ -903,6 +903,21 @@ impl EvidenceBuilder<'_> {
 }
 
 impl<'a> MolecularMethylationConsumer<'a> {
+    /// Coordinate grouping knows this upper bound before it emits any winners.
+    /// Ungrouped records stream directly to push_group without a hint.
+    pub(crate) fn set_eligible_fragments(&mut self, count: u64) -> Result<(), String> {
+        // A complete CpG report already visits every reference CpG. Otherwise
+        // sort the observed tiles below one eligible fragment per ten CpGs.
+        if matches!(self.cpgs, CpgStore::Undecided)
+            && self.coverage.cpg_report_path.is_none()
+            && count > 0
+            && CpgCounts::prefer_sorter(self.reference, count)?
+        {
+            self.cpgs = CpgStore::Sorter;
+        }
+        Ok(())
+    }
+
     /// Capture native calls only after production has chosen its duplicate representative.
     pub(crate) fn compare_member(
         &mut self,
@@ -1426,7 +1441,7 @@ mod tests {
         let fasta = temp.path().join("ref.fa");
         // CpGs across blocks, tiles and words, at both ends of the contigs, and a
         // contig without any. The array takes more than a third of the small budget.
-        let filler = b"CGACGTTNCGCGAT".repeat(4_000);
+        let filler = b"CGACGTTNCGCGAT".repeat(10_010);
         let mut first = b"CGCGCGCAAG".to_vec();
         first.resize(1023, b'A');
         first.extend(b"CGCG");
@@ -1441,7 +1456,7 @@ mod tests {
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
         let cpgs = reference.cpg_count().unwrap();
-        assert_eq!(cpgs, 4 * 4_000 + 6);
+        assert_eq!(cpgs, 4 * 10_010 + 6);
         assert!(cpgs as usize * 16 > SMALL / 3);
 
         // Cytosines in reference order.
@@ -1486,12 +1501,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let run = |name: &str, bytes: usize, cx: bool, array: bool| {
+        let run = |name: &str, bytes, cx: bool, report: bool, hint, array: bool| {
             let out = temp.path().join(name);
             std::fs::create_dir(&out).unwrap();
             let mut config = BismarkCoverageConfig::cpg(Some(out.join("cov.gz")));
             config.merged_coverage_path = Some(out.join("merged.gz"));
-            config.cpg_report_path = Some(out.join("cpg.gz"));
+            config.cpg_report_path = report.then(|| out.join("cpg.gz"));
             config.fragment_length_methylation_path = Some(out.join("length.tsv"));
             config.pat_root = (bytes != SMALL).then(|| out.clone());
             config.cx_report_path = cx.then(|| temp.path().join("cx.gz"));
@@ -1514,6 +1529,9 @@ mod tests {
                 &spill,
             )
             .unwrap();
+            if let Some(count) = hint {
+                consumer.set_eligible_fragments(count).unwrap();
+            }
             // Mixed observations can span contigs and conversions, so keep them out of PAT.
             for molecule in 0..4_000 {
                 let mut evidence = MolecularEvidence::new(&mut weights(molecule), cx);
@@ -1552,6 +1570,7 @@ mod tests {
                 consumer.push_group(evidence, ordinal).unwrap();
             }
             assert_eq!(matches!(consumer.cpgs, CpgStore::Array(_)), array, "{name}");
+            assert_eq!(matches!(consumer.cpgs, CpgStore::Sorter), !array, "{name}");
             // The report writer has no room next to the small sorter.
             if bytes == SMALL {
                 memory.grow_to(2 * SMALL);
@@ -1570,7 +1589,15 @@ mod tests {
             (files, details, serde_json::to_value(per_contig).unwrap())
         };
         let ample = 64 * 1024 * 1024;
-        let mut array = run("array", ample, false, true);
+        // Without a grouping pass there is no estimate. Keep the memory-only policy.
+        let ungrouped = run("no-dedup", ample, false, false, None, true);
+        let sparse = Some(cpgs / 10);
+        assert_eq!(ungrouped, run("sparse", ample, false, false, sparse, false));
+        let dense = Some(cpgs.div_ceil(10));
+        assert_eq!(ungrouped, run("boundary", ample, false, false, dense, true));
+
+        // Listing every reference CpG keeps the array even with a sparse hint.
+        let mut array = run("array", ample, false, true, sparse, true);
         let covered = &array.1["cpg_coverage"];
         assert_eq!(covered["reference_cpgs"], cpgs);
         let [forward, reverse] = ["forward", "reverse"].map(|strand| {
@@ -1592,7 +1619,7 @@ mod tests {
         assert_eq!(covered, forward + reverse);
 
         // Keeping all contexts takes the sorter and adds only their sites.
-        let mut all = run("all", ample, true, false);
+        let mut all = run("all", ample, true, true, dense, false);
         let mut patterns = String::new();
         flate2::read::MultiGzDecoder::new(
             array.0[std::ffi::OsStr::new("methylation.pat.gz")].as_slice(),
@@ -1610,7 +1637,7 @@ mod tests {
         }
         assert_eq!((&array.1, &array.2), (&all.1, &all.2));
 
-        let sorted = run("sorted", SMALL, false, false);
+        let sorted = run("sorted", SMALL, false, true, dense, false);
         array
             .0
             .retain(|name, _| !name.to_str().unwrap().contains(".pat."));
