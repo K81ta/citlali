@@ -16,6 +16,12 @@ Paths below are relative to `-o` unless stated otherwise. Both `run` and `export
 | `methylation.pat.gz` and `methylation.pat.gz.csi` | `pat` | Molecular CpG patterns and CSI index |
 | `methylation.fragment-length.tsv` | `fragment-length-methylation` during export | Molecular CpG counts by physical length |
 
+## Reports
+
+With the same inputs, analysis settings and CITLALI version, changing the thread count, memory budget, or output directory leaves `citlali.json` and `citlali.html` byte-for-byte identical. The CLI prints elapsed time to standard error. The reports omit runtime and memory measurements, output checksums and internal file format versions.
+
+In `citlali.json`, `execution_summary` names output files relative to the report directory. For `export`, `artifact` gives only the input archive’s filename. The archive stays in its original directory. The reference identity appears in `mapping_summary.reference_identity` and under **Settings** in the HTML report.
+
 ## BAM tags
 
 BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for supplementary alignments. Split reads can have several records. **CITLALI does not write Bismark's `XM` tag.** Use the molecular tables for methylation calls.
@@ -67,6 +73,10 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | Field | Value |
 | --- | --- |
 | `invocation`, `citlali_version` | `run` or `export` and the version writing these products |
+| `artifact` | Saved archive filename for `run`, input archive filename for `export` |
+| `bam`, `bam_index`, `coverage` | Alignment, index and coverage filenames |
+| `pat.path`, `pat.index_path` | Pattern and index filenames |
+| `cx_report.path`, `cpg_report.path`, `merged_coverage.path`, `fragment_length_methylation.path` | Optional table filenames |
 | `bam_records`, `mapped_bam_records` | Alignment record counts |
 | `molecule_summary` | `policy`, `eligible_fragments`, `groups` and `duplicates` |
 | `methylation_settings` | Effective `ignore`, `ignore_3p` and `end_3p` for counting |

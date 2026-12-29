@@ -277,14 +277,49 @@ impl Corridor {
         before: bool,
         floor: i32,
     ) -> impl Iterator<Item = (i32, u64)> + use<> {
+        #[cfg(target_arch = "x86_64")]
+        let scan = if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT is available on this CPU.
+            unsafe { Self::copies_popcnt(reference, query, anchor, gap, neutral, before, floor) }
+        } else {
+            Self::scan_copies(reference, query, anchor, gap, neutral, before, floor)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let scan = Self::scan_copies(reference, query, anchor, gap, neutral, before, floor);
+        scan.into_iter().filter(|&(score, _)| score >= 24)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn copies_popcnt(
+        reference: &CanonicalReference,
+        query: &Prepared,
+        anchor: u64,
+        gap: u64,
+        neutral: bool,
+        before: bool,
+        floor: i32,
+    ) -> [(i32, u64); 4] {
+        Self::scan_copies(reference, query, anchor, gap, neutral, before, floor)
+    }
+
+    #[inline(always)]
+    fn scan_copies(
+        reference: &CanonicalReference,
+        query: &Prepared,
+        anchor: u64,
+        gap: u64,
+        neutral: bool,
+        before: bool,
+        floor: i32,
+    ) -> [(i32, u64); 4] {
         let mut copies = [(23, 0); 4];
-        let valid = |copies: [(i32, u64); 4]| copies.into_iter().filter(|&(score, _)| score >= 24);
         let Some((_, bounds)) = contig(reference, anchor) else {
-            return valid(copies);
+            return copies;
         };
         let n = query.bases().len() as u64;
         if gap > LOCAL || bounds.end - bounds.start < n {
-            return valid(copies);
+            return copies;
         }
         let lo = anchor.saturating_sub(gap).max(bounds.start);
         let hi = (anchor + gap).min(bounds.end - n);
@@ -360,7 +395,7 @@ impl Corridor {
                 }
             }
         }
-        valid(copies)
+        copies
     }
 
     pub(crate) fn rescue(

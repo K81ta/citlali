@@ -13,13 +13,15 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkflowSummary {
     pub mode: &'static str,
     pub mapping_summary: MappingReport,
     pub execution_summary: ExecutionReport,
+    #[serde(skip)]
+    pub runtime: ExecutionTelemetry,
 }
 
 pub(crate) const FRAGMENT_MAPQ_BINS: usize = 61;
@@ -108,10 +110,8 @@ pub struct SampleLibraryReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PatReport {
-    pub path: PathBuf,
-    pub index_path: PathBuf,
-    pub sha256: String,
-    pub index_sha256: String,
+    pub path: String,
+    pub index_path: String,
     pub molecules: u64,
     pub patterns: u64,
     pub overlong: u64,
@@ -119,15 +119,13 @@ pub struct PatReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CytosineReport {
-    pub path: PathBuf,
-    pub sha256: String,
+    pub path: String,
     pub sites: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OutputFileReport {
-    pub path: PathBuf,
-    pub sha256: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -147,8 +145,6 @@ pub struct ContigReport {
 pub struct ExecutionReport {
     pub invocation: &'static str,
     pub citlali_version: &'static str,
-    pub reference_format_version: u32,
-    pub fragment_format_version: Option<u32>,
     pub methylation_settings: Option<MethylationSettings>,
     pub bam_records: Option<u64>,
     pub mapped_bam_records: Option<u64>,
@@ -160,10 +156,10 @@ pub struct ExecutionReport {
     pub methylation_details: Option<MethylationDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mbias: Option<MbiasData>,
-    pub artifact: Option<PathBuf>,
-    pub bam: Option<PathBuf>,
-    pub bam_index: Option<PathBuf>,
-    pub coverage: Option<PathBuf>,
+    pub artifact: Option<String>,
+    pub bam: Option<String>,
+    pub bam_index: Option<String>,
+    pub coverage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pat: Option<PatReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,9 +170,11 @@ pub struct ExecutionReport {
     pub merged_coverage: Option<CytosineReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fragment_length_methylation: Option<OutputFileReport>,
-    pub bam_sha256: Option<String>,
-    pub bam_index_sha256: Option<String>,
-    pub coverage_sha256: Option<String>,
+}
+
+/// Resource usage and timings for the caller, excluded from published reports.
+#[derive(Debug, Clone, Default)]
+pub struct ExecutionTelemetry {
     pub memory: Option<MemoryPlan>,
     pub mapping_workers: Option<usize>,
     pub mapper_memory_budget_bytes: Option<usize>,
@@ -274,8 +272,6 @@ mod tests {
             execution_summary: ExecutionReport {
                 invocation: "export",
                 citlali_version: "test",
-                reference_format_version: crate::reference::ARTIFACT_FORMAT_VERSION,
-                fragment_format_version: None,
                 methylation_settings: None,
                 bam_records: None,
                 mapped_bam_records: None,
@@ -295,22 +291,8 @@ mod tests {
                 merged_coverage: None,
                 fragment_length_methylation: None,
                 mbias: None,
-                bam_sha256: None,
-                bam_index_sha256: None,
-                coverage_sha256: None,
-                memory: None,
-                mapping_workers: None,
-                mapper_memory_budget_bytes: None,
-                mapper_memory_budget_high_water_bytes: None,
-                downstream_memory_budget_bytes: 0,
-                downstream_memory_budget_high_water_bytes: 0,
-                reported_sort_spill_high_water_bytes: Some(0),
-                streaming_wall_time_ms: 26,
-                molecule_finish_wall_time_ms: None,
-                methylation_finish_wall_time_ms: None,
-                bam_finish_wall_time_ms: None,
-                wall_time_ms: 26,
             },
+            runtime: ExecutionTelemetry::default(),
         }
     }
 
@@ -364,7 +346,7 @@ mod tests {
         assert!(html.contains("Mapped</dt><dd class=\"n\">75.0%<"));
         assert!(html.contains("Mapped without a detected tie</th><td>2</td><td>50.0%</td>"));
         assert!(html.contains("Mapped with placements tied for best</th><td>1</td><td>25.0%</td>"));
-        assert!(html.contains("Run time</th><td>0.0 s"));
+        assert!(!html.contains("Run time"));
         assert!(!html.contains("Mapping threads") && !html.contains("Methylation"));
         assert!(html.contains("<h1>A &amp; B</h1>"));
         assert!(html.contains("&lt;script&gt;"));

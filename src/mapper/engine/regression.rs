@@ -133,9 +133,12 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
         assert_eq!(evidence.physical_overlap(), None);
         let mut pipeline = Pipeline::default();
         let mut job = Job::new(raw, interpretation);
-        pipeline.search(std::slice::from_mut(&mut job), context);
+        pipeline
+            .search(std::slice::from_mut(&mut job), context)
+            .unwrap();
         let captured = pipeline
             .finish(job, context, 1000, &mut Events::default())
+            .unwrap()
             .into_owned();
         assert_eq!(captured.evidence().sources.len(), 1);
         let record = captured.into_record();

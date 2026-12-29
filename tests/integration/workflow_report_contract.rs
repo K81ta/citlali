@@ -9,7 +9,6 @@ use citlali::fragment_record::{
 };
 use citlali::reference::CanonicalReference;
 use citlali::runtime::memory::MemoryBudget;
-use sha2::{Digest, Sha256};
 use std::fs;
 
 #[test]
@@ -97,26 +96,35 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     );
     let execution = &report["execution_summary"];
     assert_eq!(execution["invocation"], "export");
-    assert_eq!(execution["memory"]["budget_bytes"], 16 << 20);
-    assert!(execution["mapping_workers"].is_null());
-    assert!(execution["mapper_memory_budget_high_water_bytes"].is_null());
-    assert!(execution["streaming_wall_time_ms"].is_u64());
     assert_eq!(execution["citlali_version"], citlali::version());
-    assert_eq!(
-        execution["reference_format_version"],
-        citlali::reference::ARTIFACT_FORMAT_VERSION
-    );
-    assert_eq!(
-        execution["fragment_format_version"],
-        citlali::fragment_record::artifact::FORMAT_VERSION
-    );
-    for (name, field) in [
-        ("alignments.bam", "bam_sha256"),
-        ("alignments.bam.bai", "bam_index_sha256"),
+    assert_eq!(execution["artifact"], "mapping.citlali-fragments");
+    assert_eq!(execution["bam"], "alignments.bam");
+    assert_eq!(execution["bam_index"], "alignments.bam.bai");
+    assert_eq!(mapping["reference_identity"], reference.reference_id());
+    assert!(report.get("runtime").is_none());
+    for key in [
+        "memory",
+        "mapping_workers",
+        "mapper_memory_budget_bytes",
+        "mapper_memory_budget_high_water_bytes",
+        "downstream_memory_budget_bytes",
+        "downstream_memory_budget_high_water_bytes",
+        "reported_sort_spill_high_water_bytes",
+        "streaming_wall_time_ms",
+        "molecule_finish_wall_time_ms",
+        "methylation_finish_wall_time_ms",
+        "bam_finish_wall_time_ms",
+        "wall_time_ms",
+        "reference_format_version",
+        "fragment_format_version",
+        "bam_sha256",
+        "bam_index_sha256",
+        "coverage_sha256",
     ] {
-        let digest = Sha256::digest(fs::read(output.join(name)).unwrap());
-        let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(execution[field], expected);
+        assert!(
+            execution.get(key).is_none(),
+            "unexpected report field {key}"
+        );
     }
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
     assert!(html.contains("Mapped with</th><td>CITLALI 0.1.0-test-producer</td>"));
@@ -125,7 +133,20 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     assert!(html.contains("DNA library · library&lt;6&gt;"));
     assert!(!html.contains("<b>sample&</b>"));
     let json = std::str::from_utf8(&original).unwrap();
-    for unpublished in ["archive-read-group", "unavailable.fq"] {
+    let settings = html.split_once("<summary>Settings</summary>").unwrap().1;
+    let settings = settings.split_once("</details>").unwrap().0;
+    assert!(settings.contains(&format!(
+        "Reference</th><td><code>{}</code>",
+        reference.reference_id()
+    )));
+    for label in ["Mapping threads", "Memory budget", "Run time", "Checksums"] {
+        assert!(!html.contains(label), "{label}");
+    }
+    for unpublished in [
+        "archive-read-group",
+        "unavailable.fq",
+        dir.path().file_name().unwrap().to_str().unwrap(),
+    ] {
         assert!(!json.contains(unpublished));
         assert!(!html.contains(unpublished));
     }

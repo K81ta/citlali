@@ -118,7 +118,9 @@ impl MappingWorkers<'_> {
                 };
                 jobs.push(Job::new(raw, interpretation));
             }
-            mapper.search(&mut jobs, self.context);
+            mapper
+                .search(&mut jobs, self.context)
+                .map_err(|e| RuntimeError::Mapper(e.to_string()))?;
             for job in jobs {
                 if self.cancelled.load(Ordering::Acquire) {
                     return Err(RuntimeError::Cancelled);
@@ -128,7 +130,9 @@ impl MappingWorkers<'_> {
                 let ordinal = job.ordinal();
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::begin_mapping();
-                let record = mapper.finish(job, self.context, self.config.max_mate_gap, &mut flags);
+                let record = mapper
+                    .finish(job, self.context, self.config.max_mate_gap, &mut flags)
+                    .map_err(|e| RuntimeError::Mapper(e.to_string()))?;
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::finish_mapping(ordinal);
                 if self.mapper_stats.is_some() {

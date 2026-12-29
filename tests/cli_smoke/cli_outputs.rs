@@ -28,7 +28,9 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     let qualities = write_pair(paths, fasta_reads);
     let output = dir.path().join("output");
     let second_output = dir.path().join("same-different-resources");
-    cli::assert_success(&run_read("dna", &reference, paths, &output, &[]));
+    let run = run_read("dna", &reference, paths, &output, &[]);
+    cli::assert_success(&run);
+    assert!(String::from_utf8_lossy(&run.stderr).contains("workflow time:"));
     cli::assert_success(&run_read(
         "dna",
         &reference,
@@ -63,27 +65,27 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
         ("bam", "alignments.bam"),
         ("bam_index", "alignments.bam.bai"),
     ] {
-        assert_eq!(execution[field], output.join(name).to_str().unwrap());
+        assert_eq!(execution[field], name);
     }
     assert!(execution["coverage"].is_null());
-    let repeated = read_report(&second_output, "run");
-    assert_eq!(report["mapping_summary"], repeated["mapping_summary"]);
-    let execution = &repeated["execution_summary"];
-    assert_eq!(execution["memory"]["source"], "explicit");
-    assert_eq!(execution["memory"]["budget_bytes"], 256 << 20);
-    assert!(execution["memory"]["detected_ceiling_bytes"].is_null());
-    assert!(execution["mapping_workers"].as_u64().unwrap() > 0);
-    for stage in ["mapper", "downstream"] {
-        let peak = execution[format!("{stage}_memory_budget_high_water_bytes")]
-            .as_u64()
-            .unwrap();
-        let budget = execution[format!("{stage}_memory_budget_bytes")]
-            .as_u64()
-            .unwrap();
-        assert!(peak > 0 && peak <= budget && budget < 256 << 20);
+    for name in ["citlali.json", "citlali.html"] {
+        assert_same_file(name, &second_output, &output);
+        let text = fs::read_to_string(output.join(name)).unwrap();
+        assert!(!text.contains(dir.path().file_name().unwrap().to_str().unwrap()));
     }
-    assert!(execution["methylation_finish_wall_time_ms"].is_null());
-    assert!(execution["bam_finish_wall_time_ms"].is_u64());
+    assert!(report.get("runtime").is_none());
+    for key in [
+        "memory",
+        "mapping_workers",
+        "wall_time_ms",
+        "bam_sha256",
+        "bam_index_sha256",
+        "coverage_sha256",
+        "reference_format_version",
+        "fragment_format_version",
+    ] {
+        assert!(execution.get(key).is_none(), "{key}");
+    }
     let original = CanonicalReference::open(&reference).unwrap();
     let artifact_memory = MemoryBudget::new(16 * 1024 * 1024).unwrap();
     let mut reader = ArtifactReader::open(
@@ -853,11 +855,12 @@ fn pat_counts_physical_molecules_once_and_replays() {
         )
     );
     let report = read_report(&out, "run");
-    assert_eq!(
-        report["execution_summary"]["pat"]["path"],
-        pat.to_str().unwrap()
-    );
-    assert_eq!(report["execution_summary"]["pat"]["molecules"], 1);
+    let patterns = &report["execution_summary"]["pat"];
+    assert_eq!(patterns["path"], "methylation.pat.gz");
+    assert_eq!(patterns["index_path"], "methylation.pat.gz.csi");
+    assert_eq!(patterns["molecules"], 1);
+    assert!(patterns.get("sha256").is_none());
+    assert!(patterns.get("index_sha256").is_none());
     let replay = work.path().join("export");
     let result = export(
         &reference,
@@ -1047,7 +1050,11 @@ fn cx_report_matches_stranded_callable_totals_and_saved_export() {
         .unwrap();
     let report = read_report(&out, "run");
     let execution = &report["execution_summary"];
-    assert_eq!(execution["cx_report"]["path"], site_table.to_str().unwrap());
+    assert_eq!(
+        execution["cx_report"]["path"],
+        "methylation.CX_report.txt.gz"
+    );
+    assert!(execution["cx_report"].get("sha256").is_none());
     let mut totals = BTreeMap::<String, [u64; 3]>::new();
     for line in text.lines() {
         let x: Vec<_> = line.split('\t').collect();
@@ -1197,13 +1204,20 @@ fn cx_report_matches_stranded_callable_totals_and_saved_export() {
     assert_eq!(found, expected);
     let genome_report = read_report(&genome_wide, "export");
     let summary = &genome_report["execution_summary"]["cpg_report"];
-    assert_eq!(summary["path"], cpg_report.to_str().unwrap());
+    assert_eq!(summary["path"], "methylation.CpG_report.txt.gz");
+    assert!(summary.get("sha256").is_none());
     assert_eq!(summary["sites"], rows);
     let replay_report = read_report(&replay, "export");
     assert!(replay_report["execution_summary"]["coverage"].is_null());
-    assert!(replay_report["execution_summary"]["coverage_sha256"].is_null());
+    assert!(replay_report["execution_summary"]
+        .get("coverage_sha256")
+        .is_none());
     assert_eq!(execution["methylation_sites"], called.len());
-    for report_only in [replay_report, genome_report, read_report(&merged, "export")] {
+    let merged_report = read_report(&merged, "export");
+    let table = &merged_report["execution_summary"]["merged_coverage"];
+    assert_eq!(table["path"], "methylation.merged_CpG.cov.gz");
+    assert!(table.get("sha256").is_none());
+    for report_only in [replay_report, genome_report, merged_report] {
         let summary = &report_only["execution_summary"];
         assert_eq!(summary["methylation_sites"], 0);
         let mut expected = execution["methylation_details"].clone();

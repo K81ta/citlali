@@ -181,7 +181,7 @@ pub(crate) fn occupied(word: u64) -> u64 {
 
 /// Sixteen codes that are all exactly A, C, G or T: one bit in every nibble.
 #[inline]
-fn definite(word: u64) -> bool {
+pub(super) fn definite(word: u64) -> bool {
     word & word.wrapping_sub(LANES) == 0 && occupied(word) == LANES
 }
 
@@ -192,13 +192,17 @@ fn definite(word: u64) -> bool {
 pub(super) fn definite_words(bases: &[u8], window: std::ops::Range<u64>) -> bool {
     let first = (window.start / 2) as usize;
     let words = (window.end - window.start + window.start % 2).div_ceil(16) as usize;
-    bases.get(first..first + words * 8).is_some_and(|bytes| {
-        bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .all(|&w| definite(u64::from_ne_bytes(w)))
-    })
+    bases
+        .get(first..first + words * 8)
+        .is_some_and(scalar_words)
+}
+
+fn scalar_words(bytes: &[u8]) -> bool {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .all(|&w| definite(u64::from_ne_bytes(w)))
 }
 
 pub(super) fn validate_base_padding(total_base_count: u64, bases: &[u8]) -> Result<()> {

@@ -761,14 +761,13 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
 
 fn workflow_status(summary: &WorkflowSummary, output: &Path) -> Result<(), String> {
     let mapping = &summary.mapping_summary;
-    let results = &summary.execution_summary;
     status(format_args!(
         "{} {} complete: {}/{} fragments mapped, workflow time: {:.2} s",
         summary.mode,
-        results.invocation,
+        summary.execution_summary.invocation,
         mapping.mapped,
         mapping.fragments,
-        results.wall_time_ms as f64 / 1000.0
+        summary.runtime.wall_time_ms as f64 / 1000.0
     ));
     list_outputs(output)
 }

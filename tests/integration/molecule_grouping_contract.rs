@@ -14,8 +14,6 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use crate::fragment_record;
 use crate::support::cli;
 use fragment_record::{columns, other, record, set_columns, set_mapq, source, Column};
@@ -117,12 +115,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
             &SpillDiskTracker::new(),
         )
         .unwrap();
-        assert!(
-            summary
-                .execution_summary
-                .downstream_memory_budget_high_water_bytes
-                <= memory_bytes as u64
-        );
+        assert!(summary.runtime.downstream_memory_budget_high_water_bytes <= memory_bytes as u64);
         assert_eq!(unavailable_keys(&summary), 1);
         assert_eq!(
             summary
@@ -272,7 +265,7 @@ fn export_fixture_with_override(
     if let Some(expected) = expected_pat {
         let pat = summary.execution_summary.pat.as_ref().unwrap();
         let mut rows = String::new();
-        flate2::read::MultiGzDecoder::new(fs::File::open(&pat.path).unwrap())
+        flate2::read::MultiGzDecoder::new(fs::File::open(output.join(&pat.path)).unwrap())
             .read_to_string(&mut rows)
             .unwrap();
         assert_eq!(rows, expected);
@@ -637,8 +630,8 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                     pat.molecules, 0,
                     "a split-source fragment does not define one PAT"
                 );
-                assert!(pat.path.is_file());
-                assert!(pat.index_path.is_file());
+                assert!(root.join(&pat.path).is_file());
+                assert!(root.join(&pat.index_path).is_file());
             }
             let bam = root.join("alignments.bam");
             let mut reader = noodles_bam::io::reader::Builder
@@ -676,7 +669,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
                 if label == "spill" {
                     assert!(
                         summary
-                            .execution_summary
+                            .runtime
                             .reported_sort_spill_high_water_bytes
                             .unwrap()
                             > 0
@@ -1000,30 +993,15 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
             "{policy}",
         );
 
-        let expected_digest: String = Sha256::digest(tsv.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
         for (output, selected) in [(&base, false), (&both, true), (&alone, true)] {
             let json: serde_json::Value =
                 serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
             let file = json["execution_summary"].get("fragment_length_methylation");
             let html = fs::read_to_string(output.join("citlali.html")).unwrap();
             let link = format!("<a href=\"{TABLE}\"><code>{TABLE}</code></a>");
-            let checksum = format!("<code>{TABLE}</code></th><td><code>{expected_digest}</code>");
             if selected {
-                assert_eq!(
-                    file.unwrap(),
-                    &serde_json::json!({"path": output.join(TABLE), "sha256": expected_digest}),
-                );
+                assert_eq!(file.unwrap(), &serde_json::json!({"path": TABLE}));
                 assert!(html.contains(&link), "Files link missing");
-                assert!(
-                    html.split_once("<summary>Checksums</summary>")
-                        .unwrap()
-                        .1
-                        .contains(&checksum),
-                    "Checksums row missing",
-                );
             } else {
                 assert!(file.is_none());
                 assert!(!html.contains(TABLE));

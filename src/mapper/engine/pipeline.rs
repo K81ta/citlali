@@ -20,6 +20,7 @@ use crate::input::{FragmentView, ReadRole};
 use crate::mapper::policy::scaled;
 use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
+use crate::search::Result as SearchResult;
 use std::cmp::Reverse;
 use std::ops::Range;
 
@@ -89,7 +90,7 @@ struct Search {
 impl Search {
     // Only replay capped runs. Finishing a subset improves the bound but
     // cannot clear it. Never spend more than the arm's continuation budget.
-    fn complete_repeats(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
+    fn complete_repeats(&mut self, q: &Query, ctx: MapperRunContext<'_>) -> SearchResult<()> {
         let index = ctx
             .index
             .iter()
@@ -118,11 +119,10 @@ impl Search {
                 break;
             }
             let key = &mut self.keys[i];
-            starts.extend(
-                index
-                    .iter_coords(run)
-                    .map(|x| x as i64 - key.start() as i64),
-            );
+            starts.reserve(run.len());
+            for i in run {
+                starts.push(index.projected_at(i, key.start())?);
+            }
             key.status = Status::ExaminedComplete;
         }
         self.decision.capped = self.decision.repeat_count != 0;
@@ -133,7 +133,7 @@ impl Search {
             self.decision.rescue = Default::default();
         }
         if starts.is_empty() {
-            return;
+            return Ok(());
         }
         starts.sort_unstable();
         starts.dedup();
@@ -184,6 +184,7 @@ impl Search {
         // The joint coordinate search must still see a late concordant copy.
         self.candidates.reserve_exact(extra.len());
         self.candidates.extend(extra);
+        Ok(())
     }
 }
 
@@ -282,6 +283,17 @@ impl Query {
     }
     fn perfect(&self) -> i32 {
         2 * self.bases.len() as i32
+    }
+
+    fn keyless_orientation(&self) -> bool {
+        // Non-directional search rescores each discovered diagonal under
+        // both chemistries. Either alphabet can seed that orientation.
+        self.arms.iter().any(|search| {
+            search.decision.keyless
+                && !self.arms.iter().any(|other| {
+                    other.arm.orientation == search.arm.orientation && !other.decision.keyless
+                })
+        })
     }
     fn source(
         &self,
@@ -532,7 +544,11 @@ impl Pipeline {
         )
     }
 
-    pub(crate) fn search(&mut self, jobs: &mut [Job<'_>], ctx: MapperRunContext<'_>) {
+    pub(crate) fn search(
+        &mut self,
+        jobs: &mut [Job<'_>],
+        ctx: MapperRunContext<'_>,
+    ) -> SearchResult<()> {
         let count = jobs.iter().map(|j| j.parts.len()).sum();
         let mut reads = Vec::with_capacity(count);
         let mut ids = Vec::with_capacity(count);
@@ -598,7 +614,7 @@ impl Pipeline {
                             },
                         });
                     },
-                );
+                )?;
             }
         }
         // Provisional DNA must stand on the initial verification alone.
@@ -631,7 +647,7 @@ impl Pipeline {
                     && (d.exhausted_cost <= 8 || d.exhausted_cost - loss < MARGIN)
                     && (ctx.mode != AnalysisMode::Dna || (loss <= 8 || q.raw.len() < 48))
                 {
-                    search.complete_repeats(q, ctx);
+                    search.complete_repeats(q, ctx)?;
                 }
             }
             q.arms = arms;
@@ -644,6 +660,7 @@ impl Pipeline {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -864,13 +881,13 @@ fn overlap_length(a: &Hypothesis, b: &Hypothesis) -> Option<usize> {
     }
     let forward = l.orientation == GenomicOrientation::Forward;
     let length = if forward {
-        y.reference_start as i64 - x.reference_start as i64
+        i128::from(y.reference_start) - i128::from(x.reference_start)
     } else {
-        x.reference_start as i64 - y.reference_start as i64
-    } + i64::from(x.read_start[0]?)
-        + i64::from(y.read_start[1]?)
+        i128::from(x.reference_start) - i128::from(y.reference_start)
+    } + i128::from(x.read_start[0]?)
+        + i128::from(y.read_start[1]?)
         + 1;
-    (length >= 20).then_some(length as usize)
+    usize::try_from(length).ok().filter(|&n| n >= 20)
 }
 
 fn adjacent(a: &Hypothesis, b: &Hypothesis, gap: u64) -> bool {
@@ -881,9 +898,15 @@ impl Pipeline {
     // A long query uses bounded read profiles. Lift starts from each tile
     // to the same full-length diagonal, then score every tile there. A
     // tile can nominate a placement even if its neighbours have no keys.
-    fn place_long(&mut self, q: &Query, ctx: MapperRunContext<'_>, events: &mut Events) -> Choices {
+    fn place_long(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        events: &mut Events,
+    ) -> SearchResult<Choices> {
         let n = q.bases.len();
         let width = n.div_ceil(n.div_ceil(MAX_BASES));
+        let mut seeded = [false; 2];
         let mut result = Choices::default();
         for &comparison in ctx.mode.comparisons() {
             for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
@@ -932,6 +955,7 @@ impl Pipeline {
                         &[],
                         config,
                         |_, table, d, _| {
+                            seeded[orientation as usize] |= !d.keyless;
                             loss += d.exhausted_cost;
                             limited |= d.overflow || d.capped;
                             events.exhausted |= d.overflow || d.rescue.exhausted;
@@ -948,7 +972,7 @@ impl Pipeline {
                                 }
                             }
                         },
-                    );
+                    )?;
                 }
                 if limited {
                     result.unseen = result
@@ -1010,7 +1034,10 @@ impl Pipeline {
                 result.rank();
             }
         }
-        result
+        if seeded.contains(&false) && result.hits.first().is_some_and(|h| h.score < q.perfect()) {
+            result.unseen = result.unseen.max(Some(q.perfect()));
+        }
+        Ok(result)
     }
 
     /// A short read, or one with errors in every syncmer, can lack even
@@ -1111,13 +1138,34 @@ impl Pipeline {
         out
     }
 
-    fn place(&mut self, q: &Query, ctx: MapperRunContext<'_>, events: &mut Events) -> Choices {
+    fn place(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        events: &mut Events,
+    ) -> SearchResult<Choices> {
+        if q.bases.len() > MAX_BASES {
+            return self.place_long(q, ctx, events);
+        }
+        let mut result = self.place_query(q, ctx, events);
+        if result.hits.first().is_some_and(|h| h.score < q.perfect()) && q.keyless_orientation() {
+            // A route without extractable keys cannot rule out a better
+            // placement. Probed keys with zero hits still supply evidence.
+            result.unseen = result.unseen.max(Some(q.perfect()));
+            result.certified = false;
+        }
+        Ok(result)
+    }
+
+    fn place_query(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        events: &mut Events,
+    ) -> Choices {
         let mut result = Choices::default();
         let reference = ctx.reference;
         let n = q.bases.len();
-        if n > MAX_BASES {
-            return self.place_long(q, ctx, events);
-        }
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
         let seeds = &mut self.seeds;
         let flank_scores = &mut self.flank_scores;
@@ -1792,7 +1840,7 @@ impl Pipeline {
     ) -> Option<Choices> {
         let many =
             |q: &Query| q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() > witnesses();
-        if !many(q1) && !many(q2) {
+        if (!many(q1) && !many(q2)) || q1.keyless_orientation() || q2.keyless_orientation() {
             return None;
         }
         let top = |q: &Query| {
@@ -1897,18 +1945,18 @@ impl Pipeline {
         gap: u64,
         events: &mut Events,
         previous: Option<(&Job<'_>, &Choices)>,
-    ) -> Choices {
+    ) -> SearchResult<Choices> {
         let mut parts = job.parts.iter();
         let Some(q1) = parts.next() else {
-            return Choices::default();
+            return Ok(Choices::default());
         };
         if ctx.mode == AnalysisMode::Dna
             && let Some(q2) = job.parts.get(1)
             && let Some(pair) = Self::repeated_pair(q1, q2, ctx.reference, gap)
         {
-            return pair;
+            return Ok(pair);
         }
-        let mut a = self.place(q1, ctx, events);
+        let mut a = self.place(q1, ctx, events)?;
         let Some(q2) = parts.next() else {
             // A high-quality, independently placed single-read tail has no
             // adapter explanation. Charge an additional clip opening when a
@@ -1925,9 +1973,9 @@ impl Pipeline {
                 a.rank();
             }
             a.bound_split_pieces(q1, ctx);
-            return a;
+            return Ok(a);
         };
-        let mut b = self.place(q2, ctx, events);
+        let mut b = self.place(q2, ctx, events)?;
         if let Some((left, right)) = a.hits.first().zip(b.hits.first())
             && let Some(length) = if ctx.mode == AnalysisMode::Dna {
                 // One clear mate suffices to nominate a length. Re-apply
@@ -1963,7 +2011,7 @@ impl Pipeline {
                     && FragmentEvidenceView::new(old.raw, &old.interpretation).physical_overlap()
                         == Some(length)
             }) {
-                return Choices::default();
+                return Ok(Choices::default());
             }
             let mut merged = Job::new(job.raw, evidence.resolved_interpretation(length));
             if merged.parts.len() == 1 {
@@ -1971,18 +2019,18 @@ impl Pipeline {
                     previous.filter(|(old, _)| old.parts[0].raw == merged.parts[0].raw)
                 {
                     if !prior.hits.is_empty() {
-                        return Choices::default();
+                        return Ok(Choices::default());
                     }
                     // An empty consensus search previously fell through to
                     // mate rescue. Skip only its redundant search.
                 } else {
-                    self.search(std::slice::from_mut(&mut merged), ctx);
-                    let mut joint = self.place(&merged.parts[0], ctx, events);
+                    self.search(std::slice::from_mut(&mut merged), ctx)?;
+                    let mut joint = self.place(&merged.parts[0], ctx, events)?;
                     if !joint.hits.is_empty() {
                         joint.bound_split_pieces(&merged.parts[0], ctx);
                         joint.reference_length = Some(length);
                         joint.certified = false;
-                        return joint;
+                        return Ok(joint);
                     }
                 }
             }
@@ -2026,12 +2074,12 @@ impl Pipeline {
         if a.hits.is_empty() {
             b.bound_split_pieces(q2, ctx);
             b.certified = false;
-            return b;
+            return Ok(b);
         }
         if b.hits.is_empty() {
             a.bound_split_pieces(q1, ctx);
             a.certified = false;
-            return a;
+            return Ok(a);
         }
         // An inward disruption beside a discordant mate may end with
         // chance matches to the next origin, even if that mate is intact.
@@ -2084,7 +2132,7 @@ impl Pipeline {
             single.bound_split_pieces(query, ctx);
             single.certified = false;
             single.unseen = single.unseen.max(Some(best));
-            return single;
+            return Ok(single);
         }
         // The finite corridor search already scored concordant placements
         // beside its anchor. A remaining distant alternative beside the
@@ -2180,7 +2228,7 @@ impl Pipeline {
             });
         }
         result.certified = concordant && a.certified && b.certified && result.clear_lead();
-        result
+        Ok(result)
     }
 
     fn initial_placement(
@@ -2189,7 +2237,7 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         gap: u64,
         events: &mut Events,
-    ) -> Choices {
+    ) -> SearchResult<Choices> {
         if let Some(open) = job.provisional_open.take() {
             // The ring verifies the entire DNA diagonal without terminal
             // clipping. Require the winning arm's clean certificate as well
@@ -2207,7 +2255,7 @@ impl Pipeline {
                 })
             {
                 let dp = self.corridor.dp_calls();
-                let probe = self.place(q, ctx, events);
+                let probe = self.place(q, ctx, events)?;
                 if probe.certified
                     && self.corridor.dp_calls() == dp
                     && let Some(best) = probe.hits.first()
@@ -2222,13 +2270,13 @@ impl Pipeline {
                         .sum::<usize>()
                         == q.raw.len()
                 {
-                    return probe;
+                    return Ok(probe);
                 }
             }
             // Restore the original Open masks and run the ordinary solver,
             // including any independent reference-supported re-merge.
             *job = Job::new(job.raw, open);
-            self.search(std::slice::from_mut(job), ctx);
+            self.search(std::slice::from_mut(job), ctx)?;
         }
         self.solve(job, ctx, gap, events, None)
     }
@@ -2239,11 +2287,11 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         gap: u64,
         events: &mut Events,
-    ) -> CapturedFragmentRecord<&'a [u8]> {
+    ) -> SearchResult<CapturedFragmentRecord<&'a [u8]>> {
         let dna = ctx.mode == AnalysisMode::Dna;
         let dp = self.corridor.dp_calls();
         let mut job = job;
-        let mut result = self.initial_placement(&mut job, ctx, gap, events);
+        let mut result = self.initial_placement(&mut job, ctx, gap, events)?;
         let mut interpretation = job.interpretation;
         #[cfg(feature = "diagnostics")]
         let mut chosen = &job;
@@ -2302,9 +2350,9 @@ impl Pipeline {
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::separated_fallback();
                 retry = Job::new(job.raw, open);
-                self.search(std::slice::from_mut(&mut retry), ctx);
+                self.search(std::slice::from_mut(&mut retry), ctx)?;
                 let previous = (!dna && job.parts.len() == 1).then_some((&job, &result));
-                let separated = self.solve(&retry, ctx, gap, events, previous);
+                let separated = self.solve(&retry, ctx, gap, events, previous)?;
                 if separated
                     .hits
                     .first()
@@ -2338,7 +2386,7 @@ impl Pipeline {
             limited_overlap && !events.reopen,
         );
         events.split = record.as_record().sources.len() > 1;
-        record
+        Ok(record)
     }
 }
 
@@ -2642,6 +2690,64 @@ mod tests {
     const TEMPLATE: &[u8] = b"CGTTGAGCGACCATAAGATCCCACGAGTTAAAGTAATCGTCGGACTTTCGTGTGTGTCTACCTTGTACAGAAACTAAAGGCCAGGTATAGTTCAGCTAGGTAAGGGCTTAGCGATTCGCGGCTACATGTAGAAGTCACTACCGATCATATAGTTTGCAGA";
 
     #[test]
+    fn keyless_orientation_withholds_only_imperfect_winners() {
+        let query = &TEMPLATE[38..71];
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        for perfect in [false, true] {
+            let mut target = query.to_vec();
+            if !perfect {
+                target[2] = b'A';
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("idx");
+            let fasta = dir.path().join("ref.fa");
+            std::fs::write(&fasta, [b">x\n".as_slice(), &target, b"\n"].concat()).unwrap();
+            crate::reference::prepare_reference(&fasta, &root).unwrap();
+            let reference = CanonicalReference::open(&root).unwrap();
+            let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+                .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+            let ctx = MapperRunContext {
+                reference: &reference,
+                index: &indexes,
+                mode: AnalysisMode::MethDirectional,
+                interpreter,
+            };
+            let batch = pair(query, query.len(), &[]);
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let q = &job.parts[0];
+            assert!(!q.arms[0].decision.keyless);
+            assert!(q.arms[1].decision.keyless);
+            let result = pipeline.place(q, ctx, &mut Events::default()).unwrap();
+            assert_eq!(result.hits[0].score == q.perfect(), perfect);
+            assert_eq!(result.unseen, (!perfect).then_some(q.perfect()));
+            let record = pipeline
+                .finish(job, ctx, 500, &mut Events::default())
+                .unwrap();
+            let record = record.as_record();
+            assert_eq!(record.mapq >= 20, perfect);
+            assert_eq!(record.sources[0].mapq >= 20, perfect);
+            assert_eq!(record.sources[0].acceptance.is_some(), perfect);
+
+            let mut both = Job::new(raw, interpreter.interpret_meth(raw));
+            let ctx = MapperRunContext {
+                mode: AnalysisMode::Meth,
+                ..ctx
+            };
+            pipeline
+                .search(std::slice::from_mut(&mut both), ctx)
+                .unwrap();
+            let q = &both.parts[0];
+            assert!(q.arms.iter().any(|s| s.decision.keyless));
+            assert!(!q.keyless_orientation());
+        }
+    }
+
+    #[test]
     fn a_discovered_deletion_competes_with_an_isolated_substitution() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("idx");
@@ -2696,7 +2802,9 @@ mod tests {
             let raw = batch.fragment(0).unwrap();
             let mut job = Job::new(raw, interpreter.interpret(raw));
             let mut pipeline = Pipeline::default();
-            pipeline.search(std::slice::from_mut(&mut job), ctx);
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
             let prepared = job.parts[0].prepare(
                 job.parts[0]
                     .arms
@@ -2717,7 +2825,7 @@ mod tests {
                 .collect();
             assert!(scores.contains(&312), "{mode:?} {scores:?}");
             let mut events = Events::default();
-            let choices = pipeline.solve(&job, ctx, 500, &mut events, None);
+            let choices = pipeline.solve(&job, ctx, 500, &mut events, None).unwrap();
             assert!(!choices.certified);
             for id in [0, 1] {
                 assert!(choices
@@ -2725,7 +2833,7 @@ mod tests {
                     .iter()
                     .any(|h| h.score == 312 && h.sources[0].contig_id == id));
             }
-            let record = pipeline.finish(job, ctx, 500, &mut events);
+            let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
             assert!(record.as_record().equal_best_distinct_identity);
             assert_eq!(record.as_record().mapq, 0);
             if mode == AnalysisMode::Dna {
@@ -2734,8 +2842,12 @@ mod tests {
                 let mut job = Job::new(raw, interpreter.interpret(raw));
                 assert!(job.provisional_open.is_some());
                 assert_eq!(job.parts[0].bases, query);
-                pipeline.search(std::slice::from_mut(&mut job), ctx);
-                let result = pipeline.initial_placement(&mut job, ctx, 500, &mut events);
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let result = pipeline
+                    .initial_placement(&mut job, ctx, 500, &mut events)
+                    .unwrap();
                 assert_eq!(job.parts.len(), 2);
                 assert!(!result.certified);
             }
@@ -2785,12 +2897,14 @@ mod tests {
             );
             assert_eq!(job.parts[0].bases, repeat);
             let mut pipeline = Pipeline::default();
-            pipeline.search(std::slice::from_mut(&mut job), ctx);
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
             let mut events = Events::default();
-            let short = pipeline.solve(&job, ctx, 500, &mut events, None);
+            let short = pipeline.solve(&job, ctx, 500, &mut events, None).unwrap();
             assert!(short.certified);
             assert_eq!(short.hits[0].score, 160);
-            let record = pipeline.finish(job, ctx, 500, &mut events);
+            let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
             assert!(events.reopen);
             let record = record.as_record();
             assert_eq!(record.physical.fragment_length, None);
@@ -2834,9 +2948,13 @@ mod tests {
         let raw = batch.fragment(0).unwrap();
         let mut job = Job::new(raw, interpreter.interpret_meth(raw));
         let mut pipeline = Pipeline::default();
-        pipeline.search(std::slice::from_mut(&mut job), ctx);
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
         assert_eq!(job.parts.len(), 2);
-        let result = pipeline.solve(&job, ctx, 500, &mut Events::default(), None);
+        let result = pipeline
+            .solve(&job, ctx, 500, &mut Events::default(), None)
+            .unwrap();
         let hit = &result.hits[0];
         assert_eq!(hit.sources.len(), 2);
         assert_eq!(hit.split_bounds.len(), 2);
@@ -2875,9 +2993,13 @@ mod tests {
             let mut job = Job::new(raw, interpreter.interpret(raw));
             let open = job.provisional_open.expect("strong overlap hint");
             assert_eq!(job.parts.len(), 1);
-            pipeline.search(std::slice::from_mut(&mut job), ctx);
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
             let mut events = Events::default();
-            let result = pipeline.initial_placement(&mut job, ctx, 500, &mut events);
+            let result = pipeline
+                .initial_placement(&mut job, ctx, 500, &mut events)
+                .unwrap();
             if clean {
                 assert!(result.certified);
                 assert_eq!(job.parts.len(), 1);
@@ -2886,8 +3008,12 @@ mod tests {
             } else {
                 assert_eq!(job.parts.len(), 2);
                 let mut plain = Job::new(raw, open);
-                pipeline.search(std::slice::from_mut(&mut plain), ctx);
-                let expected = pipeline.solve(&plain, ctx, 500, &mut Events::default(), None);
+                pipeline
+                    .search(std::slice::from_mut(&mut plain), ctx)
+                    .unwrap();
+                let expected = pipeline
+                    .solve(&plain, ctx, 500, &mut Events::default(), None)
+                    .unwrap();
                 assert_eq!(result.reference_length, expected.reference_length);
                 assert_eq!(result.hits.len(), expected.hits.len());
                 for (a, b) in result.hits.iter().zip(&expected.hits) {
@@ -2978,15 +3104,21 @@ mod tests {
         let mut job = Job::new(raw, interpreter.interpret_meth(raw));
         let mut open = Job::new(raw, job.interpretation.without_direct_overlap().unwrap());
         let mut events = Events::default();
-        pipeline.search(std::slice::from_mut(&mut job), ctx);
-        pipeline.search(std::slice::from_mut(&mut open), ctx);
-        let prior = pipeline.solve(&job, ctx, 500, &mut events, None);
-        let remapped = pipeline.solve(&open, ctx, 500, &mut events, None);
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        pipeline
+            .search(std::slice::from_mut(&mut open), ctx)
+            .unwrap();
+        let prior = pipeline.solve(&job, ctx, 500, &mut events, None).unwrap();
+        let remapped = pipeline.solve(&open, ctx, 500, &mut events, None).unwrap();
         assert_eq!(remapped.reference_length, Some(TEMPLATE.len()));
         assert_eq!(prior.hits[0].score, remapped.hits[0].score);
         assert_eq!(prior.hits[0].sources, remapped.hits[0].sources);
         assert!(merged_score(&prior.hits[0]) < reopen_ceiling(raw, &open.interpretation, false));
-        let reused = pipeline.solve(&open, ctx, 500, &mut events, Some((&job, &prior)));
+        let reused = pipeline
+            .solve(&open, ctx, 500, &mut events, Some((&job, &prior)))
+            .unwrap();
         assert!(reused.hits.is_empty());
     }
 
@@ -3026,13 +3158,17 @@ mod tests {
                 let raw = batch.fragment(0).unwrap();
                 let mut job = Job::new(raw, interpreter.interpret_meth(raw));
                 let open = job.interpretation.without_direct_overlap().unwrap();
-                pipeline.search(std::slice::from_mut(&mut job), ctx);
-                let merged = pipeline.solve(&job, ctx, 500, &mut Events::default(), None);
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let merged = pipeline
+                    .solve(&job, ctx, 500, &mut Events::default(), None)
+                    .unwrap();
                 assert!(!merged.clear_lead());
                 let score = merged_score(&merged.hits[0]);
                 assert_eq!(score == reopen_ceiling(raw, &open, false), exact);
                 let mut events = Events::default();
-                pipeline.finish(job, ctx, 500, &mut events);
+                pipeline.finish(job, ctx, 500, &mut events).unwrap();
                 assert_eq!(events.reopen, !exact);
             }
         }
@@ -3094,7 +3230,9 @@ mod tests {
                         single_role: true,
                         ..Query::default()
                     };
-                    let result = Pipeline::default().place(&q, ctx, &mut Events::default());
+                    let result = Pipeline::default()
+                        .place(&q, ctx, &mut Events::default())
+                        .unwrap();
                     let hit = &result.hits[0];
                     assert_eq!(hit.sources[0].reference_range(), 55..55 + n as u64);
                     assert_eq!(
@@ -3205,8 +3343,12 @@ mod tests {
                 .unwrap();
             let raw = batch.fragment(0).unwrap();
             let mut job = Job::new(raw, interpreter.interpret_meth(raw));
-            pipeline.search(std::slice::from_mut(&mut job), ctx);
-            let record = pipeline.finish(job, ctx, 1000, &mut Events::default());
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let record = pipeline
+                .finish(job, ctx, 1000, &mut Events::default())
+                .unwrap();
             let r = record.as_record();
             assert!(r.equal_best_distinct_identity);
             assert_eq!(r.mapq, 0);

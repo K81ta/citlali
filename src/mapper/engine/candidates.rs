@@ -141,9 +141,9 @@ impl Repeats {
         probe_budget: usize,
         candidate_cap: usize,
         mut emit: impl FnMut(i64),
-    ) -> Rescue {
+    ) -> crate::search::Result<Rescue> {
         let Some(first) = &self.rarest[0] else {
-            return Rescue::default();
+            return Ok(Rescue::default());
         };
         let (count, exhausted) = if let Some(second) = &self.rarest[1] {
             index.intersect_tag_runs(
@@ -152,17 +152,17 @@ impl Repeats {
                 probe_budget,
                 candidate_cap,
                 &mut emit,
-            )
+            )?
         } else {
             (0, false)
         };
         if count == 0 {
             // A single representative is independent of the intersection budget.
-            emit(index.coord_at(first.range.start) as i64 - first.read_offset as i64);
+            emit(index.projected_at(first.range.start, first.read_offset)?);
         }
-        Rescue {
+        Ok(Rescue {
             exhausted,
             uncertain: true,
-        }
+        })
     }
 }

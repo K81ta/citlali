@@ -13,7 +13,7 @@ mod parallel_export;
 mod prepared_run;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION, FORMAT_VERSION,
+    ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION,
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, ReadGroupOverrides,
@@ -27,9 +27,8 @@ pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::BamInput;
 use crate::output::{BamConsumer, BamOutputConfig, BamProjector, DuplicateStates};
-use crate::reference::{CanonicalReference, ARTIFACT_FORMAT_VERSION};
+use crate::reference::CanonicalReference;
 pub use crate::runtime::budget::MemoryPlan;
-use crate::runtime::digest::hex_lower;
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
@@ -46,13 +45,13 @@ pub struct WorkflowOutputConfig {
     pub save_fragments: bool,
 }
 
-pub use crate::report::{ExecutionReport, MappingReport, SampleLibraryReport, WorkflowSummary};
+pub use crate::report::{
+    ExecutionReport, ExecutionTelemetry, MappingReport, SampleLibraryReport, WorkflowSummary,
+};
 
-/// Both commands write under the stage, but all product reports name the
-/// published files. An export's input archive never goes through this registry.
+/// Paths for the requested products inside the staging directory.
 struct ResolvedProducts<'a> {
     config: &'a WorkflowOutputConfig,
-    output: &'a Path,
     kinds: Outputs,
 }
 
@@ -79,14 +78,6 @@ impl ResolvedProducts<'_> {
             OutputKind::FragmentLengthMethylation => "methylation.fragment-length.tsv",
         };
         Some(root.join(name))
-    }
-
-    fn published(&self, staged: &Path) -> PathBuf {
-        self.output.join(
-            staged
-                .strip_prefix(&self.config.root)
-                .expect("product is inside the stage"),
-        )
     }
 
     fn bam_config(&self) -> Option<BamOutputConfig> {
@@ -303,10 +294,19 @@ fn timed<T, E>(finish: impl FnOnce() -> Result<T, E>) -> Result<(T, u64), E> {
     ))
 }
 
+/// Output files are siblings of the reports. On export, only identify the input
+/// archive by name, since it can live outside the output directory.
+fn report_filename(path: &Path) -> String {
+    path.file_name()
+        .expect("a workflow file has a name")
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize(
     run: Option<&RuntimeStats>,
-    artifact: Option<PathBuf>,
+    artifact: Option<&Path>,
     mut mapping_summary: MappingReport,
     consumers: DownstreamConsumers<'_>,
     memory: &MemoryBudget,
@@ -402,18 +402,13 @@ fn finalize(
         .map(|m| {
             [&m.cx_report, &m.cpg_report, &m.merged_coverage].map(|table| {
                 table.as_ref().map(|report| crate::report::CytosineReport {
-                    path: products.published(&report.path),
-                    sha256: hex_lower(&report.sha256),
+                    path: report_filename(&report.path),
                     sites: report.rows,
                 })
             })
         })
         .unwrap_or_default();
-    let execution_summary = ExecutionReport {
-        invocation: if run.is_some() { "run" } else { "export" },
-        citlali_version: crate::version(),
-        reference_format_version: ARTIFACT_FORMAT_VERSION,
-        fragment_format_version: artifact.as_ref().map(|_| FORMAT_VERSION),
+    let runtime = ExecutionTelemetry {
         memory: None,
         mapping_workers: run.map(|stats| stats.active_worker_count),
         mapper_memory_budget_bytes: run.map(|stats| stats.memory.limit_bytes),
@@ -425,6 +420,13 @@ fn finalize(
             .map(|_| grouped_ms - streaming_wall_time_ms),
         methylation_finish_wall_time_ms,
         bam_finish_wall_time_ms,
+        downstream_memory_budget_high_water_bytes: memory.snapshot().peak_bytes as u64,
+        reported_sort_spill_high_water_bytes: Some(spill_tracker.high_water_bytes()),
+        wall_time_ms,
+    };
+    let execution_summary = ExecutionReport {
+        invocation: if run.is_some() { "run" } else { "export" },
+        citlali_version: crate::version(),
         methylation_settings,
         bam_records: bam_stats.as_ref().map(|bam| bam.records),
         mapped_bam_records: bam_stats.as_ref().map(|bam| bam.mapped_records),
@@ -437,23 +439,21 @@ fn finalize(
             .map_or(MoleculeGroupingPolicy::None, |m| m.policy),
         molecule_summary,
         per_contig: contigs.finish(meth.as_ref().and_then(|m| m.contig_calls.as_ref())),
-        artifact,
-        bam: bam_stats.as_ref().map(|bam| products.published(&bam.path)),
+        artifact: artifact.map(report_filename),
+        bam: bam_stats.as_ref().map(|bam| report_filename(&bam.path)),
         bam_index: bam_stats
             .as_ref()
-            .map(|bam| products.published(&bam.index_path)),
+            .map(|bam| report_filename(&bam.index_path)),
         coverage: meth
             .as_ref()
             .and_then(|m| m.path.as_deref())
-            .map(|path| products.published(path)),
+            .map(report_filename),
         pat: meth
             .as_ref()
             .and_then(|m| m.pat.as_ref())
             .map(|pat| crate::report::PatReport {
-                path: products.published(&pat.path),
-                index_path: products.published(&pat.index_path),
-                sha256: hex_lower(&pat.path_sha256),
-                index_sha256: hex_lower(&pat.index_sha256),
+                path: report_filename(&pat.path),
+                index_path: report_filename(&pat.index_path),
                 molecules: pat.molecules,
                 patterns: pat.patterns,
                 overlong: pat.skipped_long,
@@ -463,21 +463,12 @@ fn finalize(
         cpg_report,
         fragment_length_methylation: meth
             .as_ref()
-            .and_then(|m| m.fragment_length_methylation.as_ref())
-            .map(|(path, digest)| crate::report::OutputFileReport {
-                path: products.published(path),
-                sha256: hex_lower(digest),
+            .and_then(|m| m.fragment_length_methylation.as_deref())
+            .map(|path| crate::report::OutputFileReport {
+                path: report_filename(path),
             }),
-        bam_sha256: bam_stats.as_ref().map(|bam| hex_lower(&bam.bam_sha256)),
-        bam_index_sha256: bam_stats.map(|bam| hex_lower(&bam.index_sha256)),
-        coverage_sha256: meth
-            .as_ref()
-            .and_then(|m| m.coverage_sha256.as_ref().map(|digest| hex_lower(digest))),
         methylation_details: meth.map(|m| m.details),
         mbias,
-        downstream_memory_budget_high_water_bytes: memory.snapshot().peak_bytes as u64,
-        reported_sort_spill_high_water_bytes: Some(spill_tracker.high_water_bytes()),
-        wall_time_ms,
     };
     Ok(WorkflowSummary {
         mode: if mapping_summary.methylation_directionality.is_some() {
@@ -487,6 +478,7 @@ fn finalize(
         },
         mapping_summary,
         execution_summary,
+        runtime,
     })
 }
 
@@ -571,9 +563,7 @@ fn run(
     memory.grow_to(products.config.memory_bytes);
     finalize(
         Some(&stats),
-        completed_archive
-            .as_deref()
-            .map(|path| products.published(path)),
+        completed_archive.as_deref(),
         mapping,
         run.downstream,
         &memory,
@@ -609,14 +599,7 @@ pub fn export(
         }
     }
     config.root = staged.path().to_owned();
-    let summary = export_staged(
-        artifact,
-        reference,
-        &config,
-        output,
-        read_group,
-        spill_tracker,
-    )?;
+    let summary = export_staged(artifact, reference, &config, read_group, spill_tracker)?;
     command::publish_stage(&mut staged, output)?;
     Ok(summary)
 }
@@ -625,7 +608,6 @@ fn export_staged(
     artifact: &Path,
     reference: &CanonicalReference,
     config: &WorkflowOutputConfig,
-    output: &Path,
     read_group: ReadGroupOverrides,
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
@@ -643,7 +625,6 @@ fn export_staged(
         .map_err(|error| error.to_string())?;
     let products = ResolvedProducts {
         config,
-        output,
         kinds: config.outputs.resolve(catalog.analysis_mode())?,
     };
     let mut downstream = make_consumers(
@@ -658,7 +639,7 @@ fn export_staged(
     let summary = reader.finish()?;
     finalize(
         None,
-        Some(artifact.to_owned()),
+        Some(artifact),
         MappingReport::new(&catalog, summary),
         downstream,
         &memory,

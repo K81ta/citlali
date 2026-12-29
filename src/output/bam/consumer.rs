@@ -19,8 +19,6 @@ pub struct BamOutputStats {
     pub mapped_records: u64,
     pub path: PathBuf,
     pub index_path: PathBuf,
-    pub bam_sha256: [u8; 32],
-    pub index_sha256: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -245,8 +243,6 @@ impl<'a> BamConsumer<'a> {
             mapped_records: written.mapped_records,
             path: self.config.bam_path,
             index_path,
-            bam_sha256: written.bam_sha256,
-            index_sha256: written.index_sha256,
         })
     }
 }

@@ -83,7 +83,7 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
     }
 
     let run_out = temp.path().join("run");
-    execute_run(AnalysisRunRequest {
+    let summary = execute_run(AnalysisRunRequest {
         mode: AnalysisMode::MethDirectional,
         reference: ref_dir.clone(),
         input: citlali::input::FastqInput::Single(vec![r1]),
@@ -106,6 +106,18 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
         save_fragments: true,
     })
     .unwrap();
+
+    let runtime = summary.runtime;
+    let plan = runtime.memory.unwrap();
+    assert_eq!(plan.budget_bytes, 256 << 20);
+    assert!(plan.detected_ceiling_bytes.is_none());
+    assert!(runtime.mapping_workers.unwrap() > 0);
+    let peak = runtime.mapper_memory_budget_high_water_bytes.unwrap();
+    let budget = runtime.mapper_memory_budget_bytes.unwrap();
+    assert!(peak > 0 && peak <= budget && budget < 256 << 20);
+    assert!(runtime.bam_finish_wall_time_ms.is_none());
+    assert!(runtime.methylation_finish_wall_time_ms.is_none());
+    assert!(runtime.wall_time_ms >= runtime.streaming_wall_time_ms);
 
     let artifact = run_out.join("mapping.citlali-fragments");
     let reference = CanonicalReference::open(&ref_dir).unwrap();
@@ -175,11 +187,12 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
             &SpillDiskTracker::new(),
         )
         .unwrap();
+        assert!(summary.runtime.mapping_workers.is_none());
+        assert!(summary.runtime.bam_finish_wall_time_ms.is_some());
+        assert!(summary.runtime.methylation_finish_wall_time_ms.is_some());
+        assert_eq!(summary.runtime.downstream_memory_budget_bytes, memory_bytes);
         assert!(
-            summary
-                .execution_summary
-                .downstream_memory_budget_high_water_bytes
-                <= memory_bytes as u64,
+            summary.runtime.downstream_memory_budget_high_water_bytes <= memory_bytes as u64,
             "{label}: peak exceeded budget"
         );
 

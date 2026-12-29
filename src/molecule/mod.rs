@@ -89,7 +89,7 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
 }
 
 impl CandidatePayload {
-    fn decode(tie: &[u8], payload: &[u8]) -> Result<Self, String> {
+    fn decode(tie: &[u8], payload: &[u8], keep_evidence: bool) -> Result<Self, String> {
         // The marker sorts before any fragment and needs no payload.
         if tie.is_empty() && payload.is_empty() {
             return Ok(Self::EndpointBlocked);
@@ -104,7 +104,13 @@ impl CandidatePayload {
             ordinal: u64::from_be_bytes(
                 ordinal.try_into().map_err(|_| "invalid molecule ordinal")?,
             ),
-            evidence: postcard::from_bytes(payload).map_err(|error| error.to_string())?,
+            // Copies still need their ordinal for BAM and group diagnostics.
+            // Only the representative contributes molecular calls.
+            evidence: if keep_evidence {
+                postcard::from_bytes(payload).map_err(|error| error.to_string())?
+            } else {
+                MolecularEvidence::default()
+            },
         })
     }
 }
@@ -288,16 +294,15 @@ impl<'a> MoleculeConsumer<'a> {
         let mut group_key = Vec::new();
         // The end that the last pair or marker occupies.
         let mut paired_end = None::<[u8; MoleculeKey::END_BYTES]>;
-        let mut consume = |candidate: Option<(&[u8], CandidatePayload)>| {
+        let mut consume = |candidate: Option<(&[u8], &[u8], &[u8])>| {
             // Copies follow their representative: a confident source comes
             // first, then the greatest quality, then the first ordinal.
-            if let (Some(group), Some((key, _))) = (&mut pending, &candidate)
-                && group_key == *key
+            if let (Some(group), Some((key, tie, bytes))) = (&mut pending, candidate)
+                && group_key == key
             {
                 group.size += 1;
-                let (_, copy) = candidate.unwrap();
                 return emit(
-                    copy,
+                    CandidatePayload::decode(tie, bytes, false)?,
                     group_ordinal,
                     DuplicateState::Duplicate,
                     states.as_mut(),
@@ -327,7 +332,7 @@ impl<'a> MoleculeConsumer<'a> {
                 summary.groups += 1;
                 group_ordinal += 1;
             }
-            let Some((key, payload)) = candidate else {
+            let Some((key, tie, bytes)) = candidate else {
                 return Ok(());
             };
             let end = *key.first_chunk().expect("a key starts with an end");
@@ -337,7 +342,7 @@ impl<'a> MoleculeConsumer<'a> {
                 // A pair with this end represents the molecule. Several can
                 // share the end, so the copy belongs to none in particular.
                 return emit(
-                    payload,
+                    CandidatePayload::decode(tie, bytes, false)?,
                     group_ordinal,
                     DuplicateState::Duplicate,
                     states.as_mut(),
@@ -345,6 +350,7 @@ impl<'a> MoleculeConsumer<'a> {
                     None,
                 );
             }
+            let payload = CandidatePayload::decode(tie, bytes, meth.is_some())?;
             if matches!(payload, CandidatePayload::Fragment { .. }) {
                 group_key.clear();
                 group_key.extend_from_slice(key);
@@ -356,9 +362,7 @@ impl<'a> MoleculeConsumer<'a> {
             Ok::<(), String>(())
         };
         sorter
-            .finish_borrowed(|key, tie, payload| {
-                consume(Some((key, CandidatePayload::decode(tie, payload)?)))
-            })
+            .finish_borrowed(|key, tie, payload| consume(Some((key, tie, payload))))
             .map_err(|error| error.to_string())?;
         consume(None)?;
         // Every group contains at least one eligible fragment.
@@ -413,6 +417,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copies_only_need_a_valid_rank_and_ordinal() {
+        let mut tie = [0; 17];
+        tie[16] = 7;
+        assert!(matches!(
+            CandidatePayload::decode(&tie, &[], false).unwrap(),
+            CandidatePayload::Fragment { ordinal: 7, .. }
+        ));
+        assert!(CandidatePayload::decode(&tie, &[], true).is_err());
+        assert!(CandidatePayload::decode(&tie[..16], &[], false).is_err());
+        tie[0] = 2;
+        assert!(CandidatePayload::decode(&tie, &[], false).is_err());
+        assert_eq!(
+            CandidatePayload::decode(&[], &[], false).unwrap(),
+            CandidatePayload::EndpointBlocked
+        );
+    }
+
+    #[test]
     fn pair_and_blocking_marker_only_store_evidence_in_the_payload() {
         let mut key = vec![0; 1 + 2 * MoleculeKey::END_BYTES];
         key[MoleculeKey::END_BYTES + 1..].fill(1);
@@ -463,7 +485,7 @@ mod tests {
             let mut pair_bytes = 0;
             sorter
                 .finish_borrowed(|key, tie, bytes| {
-                    let payload = CandidatePayload::decode(tie, bytes)?;
+                    let payload = CandidatePayload::decode(tie, bytes, true)?;
                     match &payload {
                         CandidatePayload::EndpointBlocked => {
                             assert!(tie.is_empty() && bytes.is_empty())
@@ -526,7 +548,7 @@ mod tests {
             .finish_borrowed(|key, tie, payload| {
                 read.push(Candidate {
                     key: key.to_vec(),
-                    payload: CandidatePayload::decode(tie, payload)?,
+                    payload: CandidatePayload::decode(tie, payload, true)?,
                 });
                 Ok(())
             })

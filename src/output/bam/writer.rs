@@ -26,7 +26,7 @@ use noodles_sam::{self as sam, alignment::record::Flags};
 use crate::fragment_record::{LibraryMetadata, SamPlatform};
 use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
 use crate::reference::CanonicalReference;
-use crate::runtime::digest::{hex_lower, Sha256Writer};
+use crate::runtime::digest::hex_lower;
 
 use super::duplicate_states::DuplicateState;
 use super::encode::push_text;
@@ -101,7 +101,7 @@ fn hts_base_bytes_for_lengths(
 
 pub(super) struct BamWriter {
     path: PathBuf,
-    writer: BgzfWriter<BufWriter<Sha256Writer<File>>>,
+    writer: BgzfWriter<BufWriter<File>>,
     index: NoodlesIndexBuilder,
     pending_index: PendingIndexQueue<Option<AlignmentContext>>,
     reference_sequence_count: usize,
@@ -113,8 +113,6 @@ pub(super) struct BamWriter {
 pub(super) struct BamWriterStats {
     pub(super) records: u64,
     pub(super) mapped_records: u64,
-    pub(super) bam_sha256: [u8; 32],
-    pub(super) index_sha256: [u8; 32],
 }
 
 /// The contig, the first and last position, and whether the record is mapped.
@@ -184,14 +182,10 @@ impl NoodlesIndexBuilder {
         })
     }
 
-    fn write(
-        mut self,
-        path: &Path,
-        reference_sequence_count: usize,
-    ) -> Result<[u8; 32], BamOutputError> {
+    fn write(mut self, path: &Path, reference_sequence_count: usize) -> Result<(), BamOutputError> {
         self.finish_block()?;
         let index = self.indexer.build(reference_sequence_count);
-        let digest = match self.kind {
+        match self.kind {
             BamIndexKind::Bai => {
                 let file =
                     File::create(path).map_err(|source| io_error("create BAI", path, source))?;
@@ -202,7 +196,7 @@ impl NoodlesIndexBuilder {
                         .write_index(&index)
                         .map_err(|source| io_error("write BAI", path, source))?;
                 }
-                finish_hts_file(output, "sync BAI", path)?
+                finish_hts_file(output, "sync BAI", path)
             }
             BamIndexKind::Csi { depth, .. } => {
                 let index = with_bin_offsets(&index, depth);
@@ -216,10 +210,9 @@ impl NoodlesIndexBuilder {
                     .into_inner()
                     .finish()
                     .map_err(|source| io_error("finish CSI BGZF", path, source))?;
-                finish_hts_file(output, "sync CSI", path)?
+                finish_hts_file(output, "sync CSI", path)
             }
-        };
-        Ok(digest)
+        }
     }
 }
 
@@ -265,23 +258,21 @@ fn first_window(mut bin: usize, depth: u32) -> usize {
     bin - first_leaf
 }
 
-fn buffered_hts_file(file: File) -> BufWriter<Sha256Writer<File>> {
-    BufWriter::with_capacity(HTS_WRITE_BUFFER_BYTES, Sha256Writer::new(file))
+fn buffered_hts_file(file: File) -> BufWriter<File> {
+    BufWriter::with_capacity(HTS_WRITE_BUFFER_BYTES, file)
 }
 
 fn finish_hts_file(
-    output: BufWriter<Sha256Writer<File>>,
+    output: BufWriter<File>,
     operation: &'static str,
     path: &Path,
-) -> Result<[u8; 32], BamOutputError> {
+) -> Result<(), BamOutputError> {
     let output = output
         .into_inner()
         .map_err(|error| io_error(operation, path, error.into_error()))?;
     output
-        .get_ref()
         .sync_all()
-        .map_err(|source| io_error(operation, path, source))?;
-    Ok(output.digest())
+        .map_err(|source| io_error(operation, path, source))
 }
 
 impl BamWriter {
@@ -387,13 +378,11 @@ impl BamWriter {
             || BamOutputError::Projection("failed to resolve final BAM index positions".to_owned()),
         )?;
         let output = bgzf.into_inner();
-        let bam_sha256 = finish_hts_file(output, "sync BAM", &self.path)?;
-        let index_sha256 = index.write(index_path, self.reference_sequence_count)?;
+        finish_hts_file(output, "sync BAM", &self.path)?;
+        index.write(index_path, self.reference_sequence_count)?;
         Ok(BamWriterStats {
             records: self.records,
             mapped_records: self.mapped_records,
-            bam_sha256,
-            index_sha256,
         })
     }
 }

@@ -313,12 +313,11 @@ pub struct MolecularMethylationMetrics {
     pub details: MethylationDetails,
     pub(crate) contig_calls: Option<ContigCalls>,
     pub path: Option<std::path::PathBuf>,
-    pub coverage_sha256: Option<[u8; 32]>,
     pub(crate) pat: Option<PatStats>,
     pub(crate) cx_report: Option<TableStats>,
     pub(crate) cpg_report: Option<TableStats>,
     pub(crate) merged_coverage: Option<TableStats>,
-    pub(crate) fragment_length_methylation: Option<(std::path::PathBuf, [u8; 32])>,
+    pub(crate) fragment_length_methylation: Option<std::path::PathBuf>,
     pub mbias: Option<MbiasData>,
 }
 
@@ -1073,14 +1072,13 @@ impl<'a> MolecularMethylationConsumer<'a> {
             let path = coverage
                 .fragment_length_methylation_path
                 .expect("path for enabled fragment-length report");
-            let digest = report.finish(
+            report.finish(
                 &path,
                 [context_calls.cg.methylated, context_calls.cg.unmethylated],
             )?;
-            metrics.fragment_length_methylation = Some((path, digest));
+            metrics.fragment_length_methylation = Some(path);
         }
         drop(report_writers);
-        metrics.coverage_sha256 = coverage_stats.digest;
         metrics.cx_report = coverage_stats.cx_report;
         metrics.cpg_report = coverage_stats.cpg_report;
         metrics.merged_coverage = coverage_stats.merged_coverage;

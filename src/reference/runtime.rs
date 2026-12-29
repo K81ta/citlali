@@ -148,6 +148,11 @@ impl CanonicalReference {
         &self.bases
     }
 
+    #[inline]
+    pub(crate) fn definite(word: u64) -> bool {
+        super::packing::definite(word)
+    }
+
     /// An unchecked packed read must stay within a contig and have only
     /// definite bases. Inspect just the requested words, without allocating
     /// an auxiliary bitmap for the full reference.

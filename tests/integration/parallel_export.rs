@@ -175,7 +175,7 @@ impl Fixture {
         }
     }
 
-    /// The report without times, memory measurements, or staging paths, then the files.
+    /// The complete serialized summary and all published files.
     fn export(
         &self,
         archive: &Path,
@@ -200,23 +200,23 @@ impl Fixture {
             )
         })?;
         assert_eq!(
-            summary.execution_summary.bam,
-            Some(root.join("alignments.bam"))
+            summary.execution_summary.bam.as_deref(),
+            Some("alignments.bam")
         );
-        assert_eq!(summary.execution_summary.artifact.as_deref(), Some(archive));
+        assert_eq!(
+            summary.execution_summary.artifact.as_deref(),
+            archive.file_name().unwrap().to_str()
+        );
         let mut outputs: Vec<_> = fs::read_dir(root)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .map(|path| (path.display().to_string(), fs::read(path).unwrap()))
             .collect();
         fs::remove_dir_all(root).unwrap();
-        let mut execution = serde_json::to_value(&summary.execution_summary).unwrap();
-        execution.as_object_mut().unwrap().retain(|key, _| {
-            !(key.ends_with("_ms") || key.contains("memory") || key.contains("spill"))
-        });
-        let mapping = serde_json::to_vec(&summary.mapping_summary).unwrap();
-        outputs.push(("mapping".into(), mapping));
-        outputs.push(("execution".into(), execution.to_string().into_bytes()));
+        outputs.push((
+            "summary".into(),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        ));
         outputs.sort();
         Ok(outputs)
     }
