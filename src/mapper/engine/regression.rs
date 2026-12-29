@@ -788,6 +788,7 @@ fn overlapping_paths_pay_once_for_each_physical_event() {
             }
         }
         emit::Hypothesis {
+            discovery: Default::default(),
             score: 0,
             sources,
             unseen: None,

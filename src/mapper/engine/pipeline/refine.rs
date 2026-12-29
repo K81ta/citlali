@@ -94,7 +94,7 @@ impl Query {
 }
 impl Choices {
     // No new finalist or flank. Only the discovery ceiling changed.
-    fn refresh(&mut self, q: &Query) {
+    pub(super) fn refresh(&mut self, q: &Query) {
         self.omitted = self.omitted.max(q.screened);
         self.unseen = self.omitted;
         self.copies = 0;
@@ -125,53 +125,50 @@ impl Choices {
     }
 }
 impl Pipeline {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn refine_pair(
         &mut self,
         job: &mut Job<'_>,
         placements: &mut [Choices; 2],
         ctx: MapperRunContext<'_>,
         events: &mut Events,
-        gap: u64,
         previous: Option<(&Job<'_>, &Choices)>,
         budget: &mut usize,
-    ) -> SearchResult<()> {
-        if placements.iter().all(|x| !x.hits.is_empty()) {
-            let left = &placements[0].hits[0];
-            let right = &placements[1].hits[0];
-            let overlap = overlap::possible(left, right);
-            let incumbent = left.score + right.score
-                - if overlap || adjacent(left, right, gap) {
-                    0
+    ) -> SearchResult<bool> {
+        // Compare physical products, including shared refunds and the
+        // actual copy-dependent discordance cost. Do not spend a proof
+        // allowance once an explicit rival already blocks this margin.
+        let best = self.pairs[0].0 .0;
+        let prior = previous.and_then(|(_, p)| p.hits.first()).map(|h| h.score);
+        let score = prior.map_or(best, |s| s.max(best));
+        if self.pairs.get(1).is_some_and(|p| score - p.0 .0 < MARGIN)
+            || previous
+                .is_some_and(|(_, p)| p.hits.get(1).is_some_and(|h| score - h.score < MARGIN))
+        {
+            return Ok(false);
+        }
+        let required = job.parts[0].perfect() + job.parts[1].perfect() - score + MARGIN;
+        let deficits: [i32; 2] = std::array::from_fn(|m| {
+            let c = &placements[m];
+            job.parts[m].perfect() - c.hits[0].score.max(c.unseen.unwrap_or(i32::MIN))
+        });
+        let mut quota = 2 * arm_budget();
+        let mut changed = false;
+        for (m, (q, c)) in job.parts.iter_mut().zip(placements).enumerate() {
+            if c.unseen.is_none_or(|u| u <= q.perfect() - required) {
+                continue;
+            }
+            let before = quota;
+            let target = (required - deficits[1 - m]).max(9);
+            if q.refine(ctx, [target; 2], required, budget, &mut quota)? {
+                changed = true;
+                if before == quota {
+                    c.refresh(q);
                 } else {
-                    residual::global_split(ctx.mode, ctx.reference.base_count())
-                };
-            let score = previous
-                .and_then(|(_, p)| p.hits.first())
-                .map_or(incumbent, |h| h.score.max(incumbent));
-            let required = job.parts[0].perfect() + job.parts[1].perfect() - score + MARGIN;
-            let deficits: [i32; 2] = std::array::from_fn(|m| {
-                let c = &placements[m];
-                job.parts[m].perfect() - c.hits[0].score.max(c.unseen.unwrap_or(i32::MIN))
-            });
-            let mut quota = 2 * arm_budget();
-            for (m, (q, c)) in job.parts.iter_mut().zip(placements).enumerate() {
-                if c.unseen.is_none_or(|u| u <= q.perfect() - required) {
-                    continue;
-                }
-                let before = q.arms.iter().map(|s| s.candidates.len()).sum::<usize>();
-                let target = (required - deficits[1 - m]).max(9);
-                let changed = q.refine(ctx, [target; 2], required, budget, &mut quota)?;
-                if changed {
-                    if before == q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() {
-                        c.refresh(q);
-                    } else {
-                        *c = self.place(q, ctx, events)?;
-                    }
+                    c.augment(self.place(q, ctx, events)?, Discovery::REFINEMENT, q);
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -275,6 +272,7 @@ impl Job<'_> {
                 let part = &other.parts[m];
                 let source = part.source(ctx.reference, arm, pos, 0..part.raw.len(), &[])?;
                 Some(Hypothesis {
+                    discovery: Default::default(),
                     score: 0,
                     sources: vec![source],
                     unseen: None,

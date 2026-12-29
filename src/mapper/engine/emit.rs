@@ -15,7 +15,29 @@ use crate::reference::CanonicalReference;
 use std::cmp::Ordering;
 use std::ops::Range;
 
+// A path can be nominated by several independent searches. Keep the
+// union of its discovery routes when normalizing duplicate paths.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Discovery(pub(super) u16);
+
+impl Discovery {
+    pub(super) const PROJECTION: Self = Self(1);
+    pub(super) const AFFINE: Self = Self(2);
+    pub(super) const SPLIT: Self = Self(4);
+    pub(super) const CORRIDOR: Self = Self(8);
+    pub(super) const CONTINUATION: Self = Self(16);
+    pub(super) const REFINEMENT: Self = Self(32);
+    pub(super) const RETRY: Self = Self(64);
+    pub(super) const CONSENSUS: Self = Self(128);
+    pub(super) const RANGE: Self = Self(256);
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 pub(crate) struct Hypothesis {
+    pub(super) discovery: Discovery,
     pub(crate) score: i32,
     pub(crate) sources: Vec<AlignedSource>,
     /// Upper bounds on the whole score of unseen competitors that could
@@ -28,6 +50,59 @@ pub(crate) struct Hypothesis {
 }
 
 impl Hypothesis {
+    // The interval partition can depend on a breakpoint guard. Walk both
+    // partitions together so a less cautious nomination never restores a
+    // column withheld by another one.
+    pub(super) fn absorb(&mut self, other: Self) {
+        debug_assert!(same_identity(self, &other));
+        self.discovery = self.discovery.union(other.discovery);
+        self.score = self.score.max(other.score);
+        for (a, b) in self.sources.iter_mut().zip(&other.sources) {
+            if b.intervals.iter().all(|r| !r.is_match() || r.is_certain()) {
+                continue;
+            }
+            if a.intervals.len() == b.intervals.len()
+                && a.intervals
+                    .iter()
+                    .zip(&b.intervals)
+                    .all(|(x, y)| x.length == y.length)
+            {
+                for (x, y) in a.intervals.iter_mut().zip(&b.intervals) {
+                    if x.is_match() && !y.is_certain() {
+                        x.op = y.op;
+                    }
+                }
+                continue;
+            }
+            let mut merged = Vec::with_capacity(a.intervals.len() + b.intervals.len());
+            let (mut i, mut at) = (0, 0);
+            for r in &b.intervals {
+                let mut left = r.length;
+                while left > 0 {
+                    let x = a.intervals[i];
+                    let length = left.min(x.length - at);
+                    let mut part = x;
+                    part.length = length;
+                    part.read_start = raw_at(a, &x, at);
+                    if x.op != AlignedOp::Insertion {
+                        part.reference_start += u64::from(at);
+                    }
+                    if x.is_match() && !r.is_certain() {
+                        part.op = r.op;
+                    }
+                    merged.push(part);
+                    at += length;
+                    left -= length;
+                    if at == x.length {
+                        i += 1;
+                        at = 0;
+                    }
+                }
+            }
+            a.intervals = merged;
+        }
+    }
+
     /// Dropped pair combinations and unscoped fragment limits cannot be
     /// discarded when a single arm has its own repeat bound.
     pub(super) fn bounds(
@@ -719,6 +794,7 @@ mod tests {
     }
     fn pair(x: u64, y: u64) -> Hypothesis {
         Hypothesis {
+            discovery: Default::default(),
             score: 300,
             sources: vec![source(
                 0,
@@ -731,6 +807,30 @@ mod tests {
             unseen: None,
             split_bounds: vec![],
         }
+    }
+
+    #[test]
+    fn duplicate_nominations_intersect_certainty_across_partitions() {
+        let mut a = pair(103, 200);
+        let mut b = pair(103, 200);
+        a.discovery = Discovery::AFFINE;
+        b.discovery = Discovery::CORRIDOR;
+        let runs = &mut b.sources[0].intervals;
+        runs[0].length = 48;
+        let mut end = interval(151, Some(51), None, 29);
+        end.op = AlignedOp::Match { certain: false };
+        runs.insert(1, end);
+        a.absorb(b);
+        assert_eq!(
+            a.discovery.0,
+            Discovery::AFFINE.union(Discovery::CORRIDOR).0
+        );
+        let c = run(vec![a], None);
+        assert_eq!(
+            c.as_record().certain_coordinate(ReadRole::R1, 50),
+            Some(150)
+        );
+        assert_eq!(c.as_record().certain_coordinate(ReadRole::R1, 51), None);
     }
 
     #[test]
@@ -781,6 +881,7 @@ mod tests {
     #[test]
     fn shifted_junction_keeps_origin_confidence_but_withholds_boundary_bases() {
         let split = |shift: u32| Hypothesis {
+            discovery: Default::default(),
             score: 120,
             sources: vec![
                 source(0, ARM, vec![interval(100, Some(3), None, 40 + shift)]),
