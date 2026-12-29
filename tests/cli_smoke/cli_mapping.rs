@@ -1176,9 +1176,9 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
         asymmetric_export["mapping_summary"]
     );
     let html = fs::read_to_string(replay.join("citlali.html")).unwrap();
-    assert!(html.contains("Methylation library, directional"));
-    assert!(html.contains("Original ignore at the read start (5′)</th><td>R1 17, R2 4 bases"));
-    assert!(html.contains("Applied ignore at the read start (5′)</th><td>R1 17, R2 4 bases"));
+    assert!(html.contains("Methylation · directional"));
+    assert!(html.contains("Original ignore 5′</th><td>17</td><td>4</td>"));
+    assert!(html.contains("Applied ignore 5′</th><td>17</td><td>4</td>"));
     let saved = fs::read(asymmetric.join("methylation.cov.gz")).unwrap();
     assert_eq!(saved, fs::read(replay.join("methylation.cov.gz")).unwrap());
     let mut adjusted = String::new();

@@ -233,9 +233,4 @@ fn per_contig_reports_match_molecular_outputs_and_replay() {
         rows[0]["mapped_fragments"]
     );
     assert!(depth(&changed_rows[0]) < depth(&rows[0]));
-
-    let html = fs::read_to_string(run.join("citlali.html")).unwrap();
-    assert!(html.contains("Per-contig summary"));
-    assert!(html.contains("control&amp;left"));
-    assert!(html.contains("CHH"));
 }

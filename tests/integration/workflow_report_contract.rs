@@ -128,9 +128,13 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     }
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
     assert!(html.contains("Mapped with</th><td>CITLALI 0.1.0-test-producer</td>"));
-    assert!(html.contains("DNA library") && !html.contains("Methylation</h2>"));
+    assert!(
+        html.contains("DNA ·")
+            && !html.contains("M-bias")
+            && !html.contains("Bisulfite Strand Balance")
+    );
     assert!(html.contains("<h1>&lt;b&gt;sample&amp;&lt;/b&gt;</h1>"));
-    assert!(html.contains("DNA library · library&lt;6&gt;"));
+    assert!(html.contains("Library · library&lt;6&gt;"));
     assert!(!html.contains("<b>sample&</b>"));
     let json = std::str::from_utf8(&original).unwrap();
     let settings = html.split_once("<summary>Settings</summary>").unwrap().1;

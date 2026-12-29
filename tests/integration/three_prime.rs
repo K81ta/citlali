@@ -456,17 +456,21 @@ fn export_changes_only_counting_masks_on_saved_read_through_duplicates() {
         let html = fs::read_to_string(actual.join("citlali.html")).unwrap();
         let fresh_html = fs::read_to_string(direct.join("citlali.html")).unwrap();
         let plot = |doc: &str| {
-            doc.split_once("<h2 id=\"mbias\">")
+            let data = doc
+                .split_once(r#"id="citlali-report-data">"#)
                 .unwrap()
                 .1
-                .split_once("<h2>Files</h2>")
+                .split_once("</script>")
                 .unwrap()
-                .0
-                .to_owned()
+                .0;
+            let report: serde_json::Value = serde_json::from_str(data).unwrap();
+            let e = &report["execution_summary"];
+            assert!(e["mbias"].is_object());
+            (e["mbias"].clone(), e["methylation_settings"].clone())
         };
         assert_eq!(plot(&html), plot(&fresh_html));
-        assert!(html.contains("Original ignore at the read end (3′)"));
-        assert!(html.contains("Applied ignore at the read end (3′)"));
+        assert!(html.contains("Original ignore 3′"));
+        assert!(html.contains("Applied ignore 3′"));
     }
     assert_eq!(fs::read(&artifact).unwrap(), bytes);
 }

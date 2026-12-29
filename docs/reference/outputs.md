@@ -18,6 +18,8 @@ Paths below are relative to `-o` unless stated otherwise. Both `run` and `export
 
 ## Reports
 
+The interactive HTML reports embed Apache ECharts and the data they display. Open them offline and use **Export** to save a view as SVG or PNG. The initial theme follows your system. Hold Ctrl while scrolling to zoom, drag to pan and use **Reset** to return to the starting view. Ordinary scrolling moves the page. Fragment length, copies per molecule and CpG depth initially show at least 99.5% of observations. Choose **Full range** to include the tail. A static summary remains available without JavaScript.
+
 With the same inputs, analysis settings and CITLALI version, changing the thread count, memory budget, or output directory leaves `citlali.json` and `citlali.html` byte-for-byte identical. The CLI prints elapsed time to standard error. The reports omit runtime and memory measurements, output checksums and internal file format versions.
 
 In `citlali.json`, `execution_summary` names output files relative to the report directory. For `export`, `artifact` gives only the input archive’s filename. The archive stays in its original directory. The reference identity appears in `mapping_summary.reference_identity` and under **Settings** in the HTML report.
@@ -66,6 +68,10 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | `fragments`, `mapped`, `unmapped` | Counts of input pairs or single reads |
 | `methylation_directionality` | Selected library orientation for methylation |
 | `adapter_selection` | Selection `mode`, decision `status`, selected `kit` (null if none), `sampled_fragments` and per-kit `votes`. See `adapter_candidates` for the sequences used after mate overrides. |
+| `read_qc.r1`, `read_qc.r2` | Raw cycle counts (`raw_bases`), Phred sums (`phred_sum`) and `bases` in A, C, G, T, other order. Array index zero is the first cycle. R2 is present for paired input. |
+| `read_qc.r1.gc_percent`, `read_qc.r2.gc_percent` | Read counts at rounded GC percentages from 0 to 100, using A+C+G+T as the denominator. Reads without canonical bases count separately in `no_canonical_bases`. |
+| `insert_sizes` | Mapped fragments by exact length in bp, combining resolved lengths with unclipped outer spans for untied, disjoint inward pairs with a single placement and one alignment per mate |
+| `outer_5p_spans` | Eligible unresolved pairs in 10 bp bins with overflow above 1,000 bp |
 | `fragment_lengths.resolved`, `fragment_lengths.median_bp` | Number with known physical length and median of that subset |
 | `bisulfite_strands` | Counts keyed by `ot`, `ob`, `ctot`, `ctob` and `unclassified` |
 

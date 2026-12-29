@@ -33,8 +33,8 @@ fn check_report(root: &Path, expected: &Value, direction: Option<&str>) -> Value
     }
     let html = fs::read_to_string(root.join("citlali.html")).unwrap();
     assert_eq!(
-        html.contains("<h2>Bisulfite strands</h2>"),
-        direction == Some("non-directional")
+        html.contains("<h2>Bisulfite Strand Balance</h2>"),
+        direction.is_some()
     );
     json
 }

@@ -19,9 +19,7 @@ mod molecule;
 mod pat;
 
 pub use mbias::MbiasData;
-pub(crate) use molecule::{
-    observation_can_call, ContigCalls, EvidenceBuilder, MolecularEvidence, RawCycleEvidence,
-};
+pub(crate) use molecule::{observation_can_call, ContigCalls, EvidenceBuilder, MolecularEvidence};
 pub use molecule::{
     ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
 };

@@ -108,7 +108,7 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
         serde_json::json!({"histogram": {"46": 1}, "resolved": 1, "p25_bp": 46, "median_bp": 46, "p75_bp": 46})
     );
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
-    assert!(html.contains("aria-label=\"Mapped fragments by physical length\""));
+    assert!(html.contains("<h2>Fragment Length (Insert Size)</h2>"));
 
     let joint: u32 = (record.sources.iter())
         .flat_map(|source| &source.intervals)
@@ -524,8 +524,8 @@ fn mbias_report_distinguishes_before_exclusions_and_final_calls() {
     );
 
     let html = fs::read_to_string(run.join("citlali.html")).unwrap();
-    assert!(html.contains("<h2 id=\"mbias\">"));
-    assert!(!html.contains("<script") && !html.contains("src=\"http"));
+    assert!(html.contains("<h2>M-bias</h2>"));
+    assert!(html.contains("citlali-report-data") && !html.contains("src=\"http"));
 }
 
 #[test]

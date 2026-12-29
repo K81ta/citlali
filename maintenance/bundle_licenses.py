@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate THIRDPARTY.yml for runtime crates linked into the citlali binary."""
+"""Generate THIRDPARTY.yml for runtime dependencies embedded in the citlali binary."""
 
 from __future__ import annotations
 
@@ -205,13 +205,37 @@ def collect_libraries(
     return libraries
 
 
+def report_libraries() -> list[dict[str, Any]]:
+    assets = Path(__file__).resolve().parents[1] / "src" / "report" / "assets"
+    # Dependency notices belong to the vendored build, independent of the Rust target.
+    components = [
+        ("echarts", "Apache-2.0", "apache/echarts", ["ECHARTS-LICENSE", "ECHARTS-NOTICE"]),
+        ("zrender", "BSD-3-Clause", "ecomfe/zrender", ["ZRENDER-LICENSE"]),
+        ("d3", "BSD-3-Clause", "d3/d3", ["D3-LICENSE"]),
+        ("tslib", "0BSD", "microsoft/tslib", ["TSLIB-LICENSE"]),
+    ]
+    return [
+        {
+            "package_name": name,
+            "version": "6.1.0" if name == "echarts" else "bundled with echarts 6.1.0",
+            "license": license_id,
+            "repository": f"https://github.com/{repo}",
+            "licenses": [
+                {"file": file, "text": normalize_text((assets / file).read_text(encoding="utf-8"))}
+                for file in files
+            ],
+        }
+        for name, license_id, repo, files in components
+    ]
+
+
 def yaml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
 def render_yaml(target: str, libraries: list[dict[str, Any]]) -> str:
     lines = [
-        "# Generated from Cargo.lock and crate license files. Do not edit manually.",
+        "# Generated from Cargo.lock, crate licenses and bundled report notices. Do not edit manually.",
         'root_name: "citlali"',
         f"target: {yaml_quote(target)}",
         "third_party_libraries:",
@@ -248,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     target = args.target or detect_host_target()
     metadata = load_metadata(target, args.manifest_path)
-    libraries = collect_libraries(metadata)
+    libraries = collect_libraries(metadata) + report_libraries()
     rendered = render_yaml(target, libraries)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(rendered, encoding="utf-8", newline="\n")

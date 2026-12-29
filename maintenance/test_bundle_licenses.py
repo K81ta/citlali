@@ -201,12 +201,17 @@ class BundleLicensesTests(unittest.TestCase):
         target = bundle_licenses.detect_host_target()
         manifest = Path(__file__).resolve().parent.parent / "Cargo.toml"
         metadata = bundle_licenses.load_metadata(target, manifest)
-        libraries = bundle_licenses.collect_libraries(metadata)
+        libraries = bundle_licenses.collect_libraries(metadata) + bundle_licenses.report_libraries()
         rendered = bundle_licenses.render_yaml(target, libraries)
 
         self.assertGreaterEqual(len(libraries), 80)
         self.assertNotIn("NOT FOUND", rendered)
         by_name = {lib["package_name"]: lib for lib in libraries}
+        for name in ("echarts", "zrender", "d3", "tslib"):
+            notices = by_name[name]["licenses"]
+            self.assertEqual(notices[0]["file"], name.upper() + "-LICENSE")
+            self.assertIn("Copyright", notices[0]["text"])
+        self.assertEqual(by_name["echarts"]["licenses"][1]["file"], "ECHARTS-NOTICE")
         self.assertNotIn("citlali", by_name)
         self.assertNotIn("citlali-maintenance", by_name)
         self.assertNotIn("r-efi", by_name)
