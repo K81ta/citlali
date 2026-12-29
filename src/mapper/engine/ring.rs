@@ -173,9 +173,6 @@ impl Slot {
                 #[cfg(feature = "diagnostics")]
                 {
                     self.occurrences[0] += range.len();
-                    if range.len() <= config.repeat_cap {
-                        self.occurrences[1] += range.len();
-                    }
                 }
                 if range.is_empty() {
                     self.keys.mark(h.key, Status::BrokenZeroHits);
@@ -192,6 +189,10 @@ impl Slot {
                     self.keys.mark(h.key, Status::CappedRepeat);
                     Stage::Decide
                 } else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.occurrences[1] += range.len();
+                    }
                     for i in range {
                         add(index.projected_at(i, key.start())?);
                     }

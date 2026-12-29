@@ -866,10 +866,10 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                 )
             });
             for (i, q) in queries.iter().enumerate() {
-                let profile = verify::NeutralProfile::new(q);
-                assert!(profile.score(&reference, 2040).is_none());
+                let mut profile = verify::NeutralProfile::new(q, &reference);
+                assert!(profile.score(2040).is_none());
                 for x in 513..580 {
-                    let (scored, flanks) = profile.score(&reference, x).unwrap();
+                    let (scored, flanks) = profile.score(x).unwrap();
                     let hit = corridor::Hit {
                         score: 0,
                         read: 0..n,

@@ -50,8 +50,8 @@ impl Evidence {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Complete(Evidence),
+pub(crate) enum Outcome<T = Evidence> {
+    Complete(T),
     OverLimit,
     OutsideContig,
 }
@@ -289,28 +289,101 @@ struct ScoreWord {
     left: u64,
 }
 
-impl ScoreWord {
-    #[inline]
-    fn loss(&self, mask: u64) -> u32 {
-        // Expand each mismatch bit into a nibble, then sum adjacent
-        // penalties. Sixteen nibbles total at most 240, so the high
-        // byte of the product cannot overflow.
-        const LOW: u64 = 0x0f0f_0f0f_0f0f_0f0f;
-        let penalties = ((mask & 0x1111_1111_1111_1111) * 15) & self.weights;
-        let pairs = (penalties & LOW) + ((penalties >> 4) & LOW);
-        (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
+#[inline]
+fn weighted_loss(weights: u64, mask: u64) -> u32 {
+    // Expand each mismatch bit into a nibble, then sum adjacent
+    // penalties. Sixteen nibbles total at most 240, so the high
+    // byte of the product cannot overflow.
+    const LOW: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+    let penalties = ((mask & 0x1111_1111_1111_1111) * 15) & weights;
+    let pairs = (penalties & LOW) + ((penalties >> 4) & LOW);
+    (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
+}
+
+/// Penalties in the two packed phases of a prepared query. Only repeat
+/// verification needs this profile, and only the score survives that pass.
+pub(super) struct CostProfile<'a> {
+    query: &'a Prepared,
+    reference: &'a CanonicalReference,
+    contigs: ContigCursor<'a>,
+    weights: [[u64; WORDS]; 2],
+    wide: bool,
+}
+
+impl<'a> CostProfile<'a> {
+    pub(super) fn new(query: &'a Prepared, reference: &'a CanonicalReference) -> Self {
+        let mut profile = Self {
+            query,
+            reference,
+            contigs: ContigCursor::new(reference),
+            weights: [[0; WORDS]; 2],
+            wide: false,
+        };
+        for (i, &penalty) in query.penalties().iter().enumerate() {
+            if penalty >= 16 {
+                profile.wide = true;
+                break;
+            }
+            for (phase, words) in profile.weights.iter_mut().enumerate() {
+                let pos = i + phase;
+                words[pos / 16] |= u64::from(penalty) << (4 * lane(pos % 16));
+            }
+        }
+        profile
+    }
+
+    pub(super) fn verify(&mut self, start: i64, limit: u32) -> Outcome<u32> {
+        let reference = self.reference;
+        let Ok(start) = u64::try_from(start) else {
+            return Outcome::OutsideContig;
+        };
+        if self.contigs.locate(start, self.query.len as u64).is_none() {
+            return Outcome::OutsideContig;
+        }
+        let fallback = || match self.query.scalar(reference, start, limit) {
+            Outcome::Complete(ev) => Outcome::Complete(ev.cost),
+            Outcome::OverLimit => Outcome::OverLimit,
+            Outcome::OutsideContig => Outcome::OutsideContig,
+        };
+        let phase = (start & 1) as usize;
+        let count = (phase + self.query.len).div_ceil(16);
+        let bytes = &reference.packed_bases()[(start / 2) as usize..];
+        let Some(bytes) = bytes.get(..count * 8).filter(|_| !self.wide) else {
+            return fallback();
+        };
+        let mut cost = 0;
+        for ((&bytes, word), &weights) in bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(&self.query.phases[phase])
+            .zip(&self.weights[phase])
+        {
+            let packed = u64::from_ne_bytes(bytes);
+            if !CanonicalReference::definite(packed) {
+                return fallback();
+            }
+            // Padding has zero weight, including the unused leading nibble.
+            cost += weighted_loss(weights, !occupied(packed & word.accept));
+            if cost > limit {
+                return Outcome::OverLimit;
+            }
+        }
+        Outcome::Complete(cost)
     }
 }
 
-pub(super) struct NeutralProfile {
+pub(super) struct NeutralProfile<'a> {
+    reference: &'a CanonicalReference,
+    contigs: ContigCursor<'a>,
     words: [ScoreWord; MAX_BASES.div_ceil(16)],
     words_len: usize,
     first: usize,
     len: usize,
 }
 
-impl NeutralProfile {
-    pub(super) fn new(query: &Prepared) -> Self {
+impl<'a> NeutralProfile<'a> {
+    pub(super) fn new(query: &Prepared, reference: &'a CanonicalReference) -> Self {
         let len = query.len;
         let mut words = [ScoreWord::default(); MAX_BASES.div_ceil(16)];
         for i in 0..len {
@@ -330,6 +403,8 @@ impl NeutralProfile {
             w.weights |= u64::from(query.penalties[i]) << shift;
         }
         Self {
+            reference,
+            contigs: ContigCursor::new(reference),
             words,
             words_len: len.div_ceil(16),
             first: usize::from(query.arm.chemistry == ChemistryComparison::G2A),
@@ -337,17 +412,13 @@ impl NeutralProfile {
         }
     }
 
-    pub(super) fn score(
-        &self,
-        reference: &CanonicalReference,
-        start: i64,
-    ) -> Option<([i32; 2], (u32, u32))> {
+    pub(super) fn score(&mut self, start: i64) -> Option<([i32; 2], (u32, u32))> {
         let start = u64::try_from(start).ok()?;
         let begin = start.checked_sub(1)?;
-        ContigCursor::new(reference).locate(begin, self.len as u64 + 2)?;
+        self.contigs.locate(begin, self.len as u64 + 2)?;
         // Validate exactly the same rounded words as may_be_irregular, including
         // the unused nibbles beside the two flanks. Align them as we score.
-        let bytes = reference.packed_bases();
+        let bytes = self.reference.packed_bases();
         let mut previous = u64::from(packed_base_at(bytes, begin));
         let first = (begin / 2) as usize;
         let offset = 1 + (begin & 1) as usize;
@@ -383,12 +454,12 @@ impl NeutralProfile {
             let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
             let at_c = c & ((g << 4) | ((next << shift) >> 62));
             let bad = w.accept.map(|a| !occupied(packed & a));
-            let raw = w.loss(bad[self.first]);
-            left += w.loss(bad[self.first] & w.left);
+            let raw = weighted_loss(w.weights, bad[self.first]);
+            left += weighted_loss(w.weights, bad[self.first] & w.left);
             total += raw;
             let refund = [at_g & w.refund[0], at_c & w.refund[1]];
-            score[0] -= w.loss(bad[0] & !refund[0]) as i32;
-            score[1] -= w.loss(bad[1] & !refund[1]) as i32;
+            score[0] -= weighted_loss(w.weights, bad[0] & !refund[0]) as i32;
+            score[1] -= weighted_loss(w.weights, bad[1] & !refund[1]) as i32;
             previous = packed;
             word = next;
         }
@@ -403,6 +474,57 @@ impl NeutralProfile {
 mod tests {
     use super::*;
     use crate::mapper::engine::residual::neutral_score;
+
+    #[test]
+    fn packed_cost_matches_verification_across_phases_and_contig_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("test.fa");
+        let root = dir.path().join("ref");
+        let mut bases = b"ACTG".repeat(120);
+        bases[50] = b'N';
+        bases[53] = b'R';
+        std::fs::write(
+            &fasta,
+            [b">a\n".as_slice(), &bases[..83], b"\n>b\n", &bases[83..]].concat(),
+        )
+        .unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        for chemistry in [
+            ChemistryComparison::C2T,
+            ChemistryComparison::G2A,
+            ChemistryComparison::Dna,
+        ] {
+            for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+                for len in [1, 15, 16, 17, 31, 32, 47, MAX_BASES] {
+                    for max in [15, 16, 255] {
+                        let costs = std::array::from_fn(|i| (i % (max + 1)) as u8);
+                        let phred: Vec<_> = (0..len).map(|i| (i + 1) as u8).collect();
+                        let q = Prepared::new(
+                            Arm {
+                                chemistry,
+                                orientation,
+                            },
+                            &b"CTNGA".repeat(80)[..len],
+                            &phred,
+                            &costs,
+                        );
+                        let mut profile = CostProfile::new(&q, &reference);
+                        for start in (-1..=100).chain(460..=481) {
+                            for limit in [0, 8, 64, u32::MAX] {
+                                let expected = match q.verify(&reference, start, limit) {
+                                    Outcome::Complete(ev) => Outcome::Complete(ev.cost),
+                                    Outcome::OutsideContig => Outcome::OutsideContig,
+                                    Outcome::OverLimit => Outcome::OverLimit,
+                                };
+                                assert_eq!(profile.verify(start, limit), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn neutral_windows_preserve_rounded_flanks_and_scalar_fallback() {
@@ -437,10 +559,10 @@ mod tests {
                     &[8; 256],
                 )
             });
-            let profile = NeutralProfile::new(&queries[0]);
+            let mut profile = NeutralProfile::new(&queries[0], &reference);
             for start in 0..=sequence.len() as u64 {
                 let end = start + n as u64;
-                let scores = profile.score(&reference, start as i64);
+                let scores = profile.score(start as i64);
                 if start == 0 || reference.may_be_irregular(start - 1..end + 1) {
                     assert!(scores.is_none(), "start={start}, len={n}");
                 } else {

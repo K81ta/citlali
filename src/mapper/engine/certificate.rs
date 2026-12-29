@@ -2,7 +2,8 @@ use super::keys::{Key, Status};
 use super::MAX_BASES;
 
 // Centered open syncmers have a minimum start spacing of four bases.
-const MAX_KEYS: usize = MAX_BASES / 4;
+pub(super) const MAX_KEYS: usize = MAX_BASES / 4;
+const _: () = assert!(MAX_KEYS <= u128::BITS as usize);
 
 #[derive(Default, Clone, Copy)]
 struct Interval {
@@ -132,12 +133,22 @@ impl Model {
 // the minimum cost of hitting every examined key: the first edit is
 // in the earliest-ending key, then only keys starting after it remain.
 pub(super) fn disruption_cost(keys: &[Key], span: std::ops::Range<usize>, penalties: &[u8]) -> i32 {
+    disruption_cost_excluding(keys, span, penalties, 0)
+}
+
+pub(super) fn disruption_cost_excluding(
+    keys: &[Key],
+    span: std::ops::Range<usize>,
+    penalties: &[u8],
+    excluded: u128,
+) -> i32 {
     let mut loss = [0; MAX_KEYS + 1];
     for (i, key) in keys.iter().enumerate().rev() {
         if !matches!(
             key.status,
             Status::BrokenZeroHits | Status::ExaminedComplete
-        ) || key.start() < span.start
+        ) || excluded & (1 << i) != 0
+            || key.start() < span.start
             || key.dependency_end() > span.end
         {
             loss[i] = loss[i + 1];
