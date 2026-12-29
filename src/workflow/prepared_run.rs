@@ -4,8 +4,8 @@ use crate::fragment_record::artifact::{ArtifactWriter, EncodedRecords};
 use crate::fragment_record::{CapturedFragmentRecord, MappingSummary, RunSemanticCatalog};
 use crate::input::FastqInput;
 use crate::mapper::runtime::{
-    run_ordered, ChunkPreparation, MapperRunContext, OrderedSink, RuntimeConfig, RuntimeError,
-    RuntimeStats,
+    run_ordered, ChunkPreparation, MapperRunContext, OrderedSink, ProjectionScratch, RuntimeConfig,
+    RuntimeError, RuntimeStats,
 };
 use crate::methylation::aggregation::EvidenceBuilder;
 use crate::runtime::memory::{vec_bytes, MemoryAccount};
@@ -38,6 +38,38 @@ struct PreparedChunk<'a> {
     credit: MemoryAccount,
 }
 
+impl Preparer<'_> {
+    fn prepare_live(
+        &self,
+        captured: CapturedFragmentRecord<&[u8]>,
+        meth: Option<&mut EvidenceBuilder<'_>>,
+        scratch: &mut ProjectionScratch,
+    ) -> Result<PreparedRecord, String> {
+        let record = captured.into_record();
+        let prepared = self.prepare(&record, &mut scratch.bam)?;
+        let rows = if let Some(builder) = meth {
+            // EvidenceBuilder still requires an owned FragmentRecord. Reuse
+            // the storage only at that boundary, after BAM and v9 encoding.
+            let mut buffers = scratch.bytes.iter_mut();
+            let owned = record.map_bytes(|slice| {
+                let buf = buffers.next().unwrap();
+                buf.clear();
+                buf.extend_from_slice(slice);
+                std::mem::take(buf)
+            });
+            let rows = self
+                .grouping
+                .prepare(&owned, Some(|| builder.prepare(&owned)))?;
+            let mut buffers = scratch.bytes.iter_mut();
+            owned.map_bytes(|buf| *buffers.next().unwrap() = buf);
+            rows
+        } else {
+            self.grouping.prepare(&record, None::<fn() -> _>)?
+        };
+        Ok(prepared.with_grouping(rows))
+    }
+}
+
 impl<'a> ChunkPreparation for RunPreparation<'a> {
     type Chunk = Box<PreparedChunk<'a>>;
 
@@ -53,7 +85,14 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
         records
             .try_reserve_exact(len)
             .map_err(|e| RuntimeError::Sink(e.to_string()))?;
-        credit.ensure(fixed + vec_bytes(&records))?;
+        let base = fixed + vec_bytes(&records);
+        credit.ensure(base)?;
+        // One optional reservation per chunk for ordinary rows and column
+        // growth. Oversized results still acquire the exact additional credit.
+        let headroom = len
+            .saturating_mul(2048)
+            .min(credit.budget.limit_bytes() / 1024);
+        let _ = credit.ensure_at_least(base.saturating_add(headroom));
         Ok(Box::new(PreparedChunk {
             first,
             tally: MappingSummary::default(),
@@ -71,8 +110,8 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
     fn add(
         &self,
         chunk: &mut Self::Chunk,
-        captured: CapturedFragmentRecord,
-        mapped_credit: MemoryAccount,
+        captured: CapturedFragmentRecord<&[u8]>,
+        scratch: &mut ProjectionScratch,
     ) -> Result<(), RuntimeError> {
         let record = captured.as_record();
         debug_assert_eq!(record.ordinal, chunk.first + chunk.tally.fragments);
@@ -91,18 +130,13 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
         crate::diagnostics::record(&captured);
         let prepared = self
             .preparer
-            .prepare(record, chunk.meth.as_mut())
+            .prepare_live(captured, chunk.meth.as_mut(), scratch)
             .map_err(RuntimeError::Sink)?;
         chunk.rows_bytes = chunk.rows_bytes.saturating_add(prepared.rows.heap_bytes());
         let required = fixed
             .saturating_add(chunk.rows_bytes)
             .saturating_add(chunk.frames.capacity());
-        // The projected rows coexist with the mapped record here. Admit their
-        // actual capacities before releasing either record or credit; never wait
-        // while holding an out-of-order chunk needed by the ordered consumer.
-        chunk.credit.ensure(required)?;
-        drop(captured);
-        drop(mapped_credit);
+        chunk.credit.ensure_at_least(required)?;
         chunk.records.push(prepared);
         Ok(())
     }
@@ -127,7 +161,11 @@ impl RunOutput<'_> {
 }
 
 impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
-    fn one(&mut self, captured: CapturedFragmentRecord) -> Result<(), String> {
+    fn one(
+        &mut self,
+        captured: CapturedFragmentRecord<&[u8]>,
+        scratch: &mut ProjectionScratch,
+    ) -> Result<(), String> {
         let record = captured.as_record();
         match &mut self.archive {
             Some(writer) => writer.push_captured(&captured)?,
@@ -135,7 +173,10 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
         }
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::record(&captured);
-        self.downstream.push(record)
+        let preparer = self.downstream.preparer();
+        let meth = self.downstream.meth.as_mut().map(|m| m.builder());
+        let prepared = preparer.prepare_live(captured, meth, scratch)?;
+        self.downstream.push_prepared(prepared)
     }
 
     fn chunk(&mut self, chunk: Box<PreparedChunk<'a>>) -> Result<(), String> {

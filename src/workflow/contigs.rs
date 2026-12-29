@@ -59,7 +59,9 @@ impl<'a> ContigTally<'a> {
 }
 
 /// `None` without a placement, `Some(None)` with sources on several contigs.
-pub(super) fn contig_of(record: &FragmentRecord) -> Option<Option<u64>> {
+pub(super) fn contig_of(
+    record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+) -> Option<Option<u64>> {
     let mut contigs = record.sources.iter().map(|source| source.contig_id);
     let first = contigs.next()?;
     Some(contigs.all(|contig| contig == first).then_some(first))

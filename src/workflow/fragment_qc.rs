@@ -33,7 +33,9 @@ pub(super) struct Bins {
 }
 
 impl Bins {
-    pub(super) fn prepare(record: &FragmentRecord) -> Result<Self, String> {
+    pub(super) fn prepare(
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+    ) -> Result<Self, String> {
         if record.state() == MappingState::Unmapped {
             return Ok(Self::default());
         }
@@ -56,7 +58,7 @@ fn span_bin(bp: u64) -> u8 {
     ((bp - 1) / OUTER_5P_BIN_WIDTH as u64).min((OUTER_5P_BINS - 1) as u64) as u8
 }
 
-fn outer_span(record: &FragmentRecord) -> Option<u64> {
+fn outer_span(record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>) -> Option<u64> {
     let [source] = record.sources.as_slice() else {
         return None;
     };

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -93,6 +93,8 @@ pub struct MemoryBudget {
 }
 
 struct MemoryBudgetInner {
+    sort_threads: usize,
+    sort_pool: OnceLock<Option<rayon::ThreadPool>>,
     limit: AtomicUsize,
     state: Mutex<MemoryBudgetState>,
     changed: Condvar,
@@ -123,6 +125,13 @@ impl MemoryBudgetState {
 
 impl MemoryBudget {
     pub fn new(limit_bytes: usize) -> Result<Self, MemoryError> {
+        Self::with_sort_threads(limit_bytes, 1)
+    }
+
+    pub(crate) fn with_sort_threads(
+        limit_bytes: usize,
+        sort_threads: usize,
+    ) -> Result<Self, MemoryError> {
         if limit_bytes == 0 {
             return Err(MemoryError::Configuration(
                 "memory budget must be greater than zero".to_owned(),
@@ -130,11 +139,52 @@ impl MemoryBudget {
         }
         Ok(Self {
             inner: Arc::new(MemoryBudgetInner {
+                sort_threads,
+                sort_pool: OnceLock::new(),
                 limit: AtomicUsize::new(limit_bytes),
                 state: Mutex::new(MemoryBudgetState::default()),
                 changed: Condvar::new(),
             }),
         })
+    }
+
+    /// All runs in this output stage share the same workers, even if BAM
+    /// and methylation are finalized concurrently. Small runs never call this.
+    pub(super) fn sort_pool(&self) -> Option<&rayon::ThreadPool> {
+        if self.inner.sort_threads <= 1 {
+            return None;
+        }
+        self.inner
+            .sort_pool
+            .get_or_init(|| {
+                // Sorting is optional. Limit its stacks to 1/32 of the remaining
+                // budget, leaving room for mandatory sinks and merge heads.
+                const STACK: usize = 512 * 1024;
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("memory budget mutex poisoned");
+                let limit = self.limit_bytes();
+                let threads = self
+                    .inner
+                    .sort_threads
+                    .min((limit - state.current) / (32 * STACK));
+                if threads < 2 {
+                    return None;
+                }
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .stack_size(STACK)
+                    .build()
+                    .ok()?;
+                // The pool lives as long as this budget. A MemoryCredit stored
+                // inside it would hold the budget itself alive in an Arc cycle.
+                let bytes = threads * STACK;
+                assert!(state.try_charge(bytes, bytes, limit));
+                Some(pool)
+            })
+            .as_ref()
     }
 
     pub fn limit_bytes(&self) -> usize {
@@ -325,6 +375,11 @@ impl MemoryAccount {
             budget: self.budget.clone(),
             bytes,
         })
+    }
+
+    /// Keep a live buffer's high-water reservation across smaller uses.
+    pub(crate) fn ensure_at_least(&mut self, required_bytes: usize) -> Result<(), MemoryError> {
+        self.ensure(required_bytes.max(self.accounted_bytes))
     }
 
     pub(crate) fn ensure(&mut self, required_bytes: usize) -> Result<(), MemoryError> {

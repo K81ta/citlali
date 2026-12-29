@@ -226,16 +226,38 @@ pub(super) fn open_mapping(
     };
     let (reference, working) =
         CanonicalReference::open_budgeted(root, selected, budget).map_err(|e| e.to_string())?;
-    let indexes = selected
-        .iter()
-        .map(|&space| SearchIndex::open(root, space, &reference))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| match error {
-            SearchError::Invalid(reason) => format!(
-                "{reason}. Run `citlali prepare` on the original FASTA in a new output directory."
-            ),
-            error => error.to_string(),
-        })?;
+    const INDEX_STACK_BYTES: usize = 512 * 1024;
+    let open = |space| SearchIndex::open(root, space, &reference);
+    let indexes = if threads > 1
+        && working.with_indexes >= INDEX_STACK_BYTES
+        && let &[first, second] = selected
+    {
+        // Both Format-5 directory scans are independent. Join before
+        // propagating errors so C2T still has priority over G2A.
+        std::thread::scope(|scope| {
+            let other = std::thread::Builder::new()
+                .name("citlali-index".into())
+                .stack_size(INDEX_STACK_BYTES)
+                .spawn_scoped(scope, || open(second))?;
+            let left = open(first);
+            let right = other
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Ok(vec![left?, right?])
+        })
+    } else {
+        selected
+            .iter()
+            .copied()
+            .map(open)
+            .collect::<Result<Vec<_>, SearchError>>()
+    }
+    .map_err(|error| match error {
+        SearchError::Invalid(reason) => format!(
+            "{reason}. Run `citlali prepare` on the original FASTA in a new output directory."
+        ),
+        error => error.to_string(),
+    })?;
     let production = ProductionMappingPolicy::for_reference(
         mode,
         reference.contigs().iter().map(|c| c.base_length).sum(),
@@ -525,6 +547,39 @@ pub fn execute_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_index_open_preserves_conversion_order_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let root = dir.path().join("ref");
+        std::fs::write(&fasta, ">chr1\nACGTTGCAACGTACGTTGCAACGT\n").unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let open =
+            |threads| open_mapping(&root, AnalysisMode::Meth, Some(threads), 256 << 20, 1000);
+        for threads in [1, 2] {
+            let mapping = open(threads).unwrap();
+            assert_eq!(mapping.indexes[0].space(), SearchSpace::C2t);
+            assert_eq!(mapping.indexes[1].space(), SearchSpace::G2a);
+        }
+        // A bad second directory must fail the whole open. When both are
+        // corrupt the first error must still be reported deterministically.
+        let g2a = crate::search::index_path(&root, SearchSpace::G2a);
+        let mut bytes = std::fs::read(&g2a).unwrap();
+        bytes[crate::search::meth::HEADER_BYTES] = 1;
+        std::fs::write(g2a, bytes).unwrap();
+        let check_error = |expected: &str| {
+            let serial = open(1).err().unwrap();
+            assert!(serial.contains(expected), "{serial}");
+            assert_eq!(serial, open(2).err().unwrap());
+        };
+        check_error("directory endpoints");
+        let c2t = crate::search::index_path(&root, SearchSpace::C2t);
+        let mut bytes = std::fs::read(&c2t).unwrap();
+        bytes[0] = 0;
+        std::fs::write(c2t, bytes).unwrap();
+        check_error("index magic");
+    }
 
     #[test]
     fn worker_preparation_error_discards_the_staged_archive() {

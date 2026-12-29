@@ -146,9 +146,15 @@ struct PreparedRecord {
 impl Preparer<'_> {
     fn prepare(
         &self,
-        record: &FragmentRecord,
-        meth: Option<&mut EvidenceBuilder<'_>>,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+        scratch: &mut crate::output::bam::BamProjectionScratch,
     ) -> Result<PreparedRecord, String> {
+        let mut rows = Prepared::default();
+        if let Some(bam) = self.bam {
+            rows.bam = bam
+                .project_with_scratch(record, scratch)
+                .map_err(|error| error.to_string())?;
+        }
         Ok(PreparedRecord {
             fragment_qc: fragment_qc::Bins::prepare(record)?,
             fragment_length: record
@@ -161,8 +167,16 @@ impl Preparer<'_> {
             } else {
                 None
             },
-            rows: self.grouping.prepare(record, self.bam, meth)?,
+            rows,
         })
+    }
+}
+
+impl PreparedRecord {
+    fn with_grouping(mut self, mut rows: Prepared) -> Self {
+        rows.bam = self.rows.bam;
+        self.rows = rows;
+        self
     }
 }
 
@@ -177,13 +191,6 @@ impl<'a> DownstreamConsumers<'a> {
             bam: self.bam.as_ref().map(BamConsumer::projector),
             count_strands: self.strands.is_some(),
         }
-    }
-
-    fn push(&mut self, record: &FragmentRecord) -> Result<(), String> {
-        let preparer = self.preparer();
-        let meth = self.meth.as_mut().map(|meth| meth.builder());
-        let prepared = preparer.prepare(record, meth)?;
-        self.push_prepared(prepared)
     }
 
     fn push_batch(
@@ -527,7 +534,8 @@ fn run(
     map: impl FnOnce(&mut prepared_run::RunOutput<'_>) -> Result<RuntimeStats, String>,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
-    let memory = MemoryBudget::new(streaming_bytes).map_err(|error| error.to_string())?;
+    let memory = MemoryBudget::with_sort_threads(streaming_bytes, products.config.output_threads)
+        .map_err(|error| error.to_string())?;
     let path = products.archive();
     let downstream = make_consumers(
         reference,
@@ -622,7 +630,8 @@ fn export_staged(
     spill_tracker: &SpillDiskTracker,
 ) -> Result<WorkflowSummary, String> {
     let started = Instant::now();
-    let memory = MemoryBudget::new(config.memory_bytes).map_err(|error| error.to_string())?;
+    let memory = MemoryBudget::with_sort_threads(config.memory_bytes, config.output_threads)
+        .map_err(|error| error.to_string())?;
     let mut reader = ArtifactReader::open(artifact, reference, &memory)?;
     let catalog = reader
         .metadata()

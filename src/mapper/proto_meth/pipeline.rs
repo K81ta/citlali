@@ -339,11 +339,17 @@ impl Query {
 pub(crate) struct Job<'a> {
     raw: FragmentView<'a>,
     interpretation: FragmentInterpretation,
+    provisional_open: Option<FragmentInterpretation>,
     parts: Vec<Query>,
 }
 
 impl<'a> Job<'a> {
-    pub(crate) fn new(raw: FragmentView<'a>, interpretation: FragmentInterpretation) -> Self {
+    pub(crate) fn new(raw: FragmentView<'a>, mut interpretation: FragmentInterpretation) -> Self {
+        let provisional_open = interpretation.take_provisional_dna().map(|length| {
+            let open = interpretation;
+            interpretation = FragmentEvidenceView::new(raw, &open).resolved_interpretation(length);
+            open
+        });
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let mut parts = Vec::new();
 
@@ -415,6 +421,7 @@ impl<'a> Job<'a> {
         Self {
             raw,
             interpretation,
+            provisional_open,
             parts,
         }
     }
@@ -495,7 +502,12 @@ impl Pipeline {
                 );
             }
         }
-        for q in jobs.iter_mut().flat_map(|job| &mut job.parts) {
+        // Provisional DNA must stand on the initial verification alone.
+        for q in jobs
+            .iter_mut()
+            .filter(|job| job.provisional_open.is_none())
+            .flat_map(|job| &mut job.parts)
+        {
             if !q
                 .arms
                 .iter()
@@ -572,6 +584,45 @@ impl Choices {
                 .is_none_or(|s| first.score - s >= MARGIN)
         })
     }
+}
+
+// The strict comparison in finish restores the second observation only
+// for aligned matches shared by both mates. A clip, insertion or deletion
+// earns no such credit. Split pieces count their own disjoint intervals.
+fn merged_score(hit: &Hypothesis) -> i64 {
+    let shared = hit
+        .sources
+        .iter()
+        .flat_map(|s| &s.intervals)
+        .filter(|i| i.is_match() && i.read_start.iter().all(Option::is_some))
+        .map(|i| i64::from(i.length))
+        .sum::<i64>();
+    i64::from(hit.score) + 2 * shared
+}
+
+/// Every bisulfite alignment earns at most +2 per usable observation.
+/// Mismatch refunds restore at most the mismatch loss. Noncanonical bases
+/// cannot match and cost at least 2 (count U conservatively as its complement
+/// is A). Clips, affine gaps, unassigned runs, splits and discordance only
+/// subtract. Rescue obeys the same scoring and concordance adds no bonus.
+/// A re-merge can only remove observations from the Open trim masks, even
+/// when it changes the fragment end. Thus a retry cannot strictly improve
+/// on S_merged + 2*N_shared >= 2*total_usable_raw. Count both mates and
+/// retain definite low-quality bases, including Q0, which can still match.
+fn reopen_ceiling(raw: FragmentView<'_>, open: &FragmentInterpretation) -> i64 {
+    let evidence = FragmentEvidenceView::new(raw, open);
+    let mask = evidence.trim_mask(None);
+    ReadRole::ALL
+        .into_iter()
+        .map(|role| {
+            let range = mask.range(role);
+            let read = evidence.read(role).unwrap();
+            2 * read.sequence()[range.start as usize..range.end as usize]
+                .iter()
+                .filter(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'U'))
+                .count() as i64
+        })
+        .sum()
 }
 
 fn opposite(chemistry: ChemistryComparison) -> ChemistryComparison {
@@ -1111,6 +1162,9 @@ impl Pipeline {
             seeds = selected.into_iter().map(|i| seeds[i]).collect();
         }
         for (rank, &(idx, start, score, _)) in seeds.iter().enumerate() {
+            if best > q.perfect() - 16 && score < best - 24 {
+                continue;
+            }
             let query = &prepared[idx];
             let search = &q.arms[idx];
             let evidence = match search.decision.winner {
@@ -1120,9 +1174,6 @@ impl Pipeline {
                     _ => None,
                 },
             };
-            if best > q.perfect() - 16 && score < best - 24 {
-                continue;
-            }
             // Half-read finalists still compete in the linear split solver.
             // Only the strongest whole diagonals need an affine traceback.
             let hit = if (best <= q.perfect() - 16
@@ -1642,12 +1693,15 @@ impl Pipeline {
         Some(result)
     }
 
+    /// On a reopen, an empty result also means the original consensus
+    /// was reproduced and cannot lose the strict score comparison.
     fn solve(
         &mut self,
         job: &Job<'_>,
         ctx: MapperRunContext<'_>,
         gap: u64,
         events: &mut Events,
+        previous: Option<(&Job<'_>, &Choices)>,
     ) -> Choices {
         let mut parts = job.parts.iter();
         let Some(q1) = parts.next() else {
@@ -1709,14 +1763,37 @@ impl Pipeline {
             // establish a lead. Reapply fragment-relative masks at its
             // reference-supported length, then place the consensus once.
             let evidence = FragmentEvidenceView::new(job.raw, &job.interpretation);
+            // A retry has identical raw reads and trim settings. At the
+            // original length the mask, qualities and observations are
+            // identical by construction. Even a different length can yield
+            // the same retained observations when ends are masked. place()
+            // then reproduces the previous nonempty leader, which cannot
+            // beat itself plus the nonnegative shared-column adjustment.
+            if previous.is_some_and(|(old, prior)| {
+                !prior.hits.is_empty()
+                    && FragmentEvidenceView::new(old.raw, &old.interpretation).physical_overlap()
+                        == Some(length)
+            }) {
+                return Choices::default();
+            }
             let mut merged = Job::new(job.raw, evidence.resolved_interpretation(length));
             if merged.parts.len() == 1 {
-                self.search(std::slice::from_mut(&mut merged), ctx);
-                let mut joint = self.place(&merged.parts[0], ctx, events);
-                if !joint.hits.is_empty() {
-                    joint.reference_length = Some(length);
-                    joint.certified = false;
-                    return joint;
+                if let Some((_, prior)) =
+                    previous.filter(|(old, _)| old.parts[0].raw == merged.parts[0].raw)
+                {
+                    if !prior.hits.is_empty() {
+                        return Choices::default();
+                    }
+                    // An empty consensus search previously fell through to
+                    // mate rescue. Skip only its redundant search.
+                } else {
+                    self.search(std::slice::from_mut(&mut merged), ctx);
+                    let mut joint = self.place(&merged.parts[0], ctx, events);
+                    if !joint.hits.is_empty() {
+                        joint.reference_length = Some(length);
+                        joint.certified = false;
+                        return joint;
+                    }
                 }
             }
         }
@@ -1915,16 +1992,65 @@ impl Pipeline {
         result
     }
 
-    pub(crate) fn finish(
+    fn initial_placement(
         &mut self,
-        job: Job<'_>,
+        job: &mut Job<'_>,
         ctx: MapperRunContext<'_>,
         gap: u64,
         events: &mut Events,
-    ) -> Option<CapturedFragmentRecord> {
+    ) -> Choices {
+        if let Some(open) = job.provisional_open.take() {
+            // The ring verifies the entire DNA diagonal without terminal
+            // clipping. Require the winning arm's clean certificate as well
+            // as the cross-arm margin. Never promote a rescued, affine or
+            // split interpretation, even when it would score better.
+            if ctx.mode == AnalysisMode::Dna
+                && let [q] = job.parts.as_slice()
+                && q.arms
+                    .iter()
+                    .all(|s| !s.decision.rescue.uncertain && !s.decision.overflow)
+                && q.arms.iter().any(|s| {
+                    s.decision.certificate.certified
+                        && s.decision.winner.is_some()
+                        && !s.decision.residual
+                })
+            {
+                let dp = self.corridor.dp_calls();
+                let probe = self.place(q, ctx, events);
+                if probe.certified
+                    && self.corridor.dp_calls() == dp
+                    && let Some(best) = probe.hits.first()
+                    && let [source] = best.sources.as_slice()
+                    && source.intervals.iter().all(|i| i.op == MATCH)
+                    && source
+                        .intervals
+                        .iter()
+                        .map(|i| i.length as usize)
+                        .sum::<usize>()
+                        == q.raw.len()
+                {
+                    return probe;
+                }
+            }
+            // Restore the original Open masks and run the ordinary solver,
+            // including any independent reference-supported re-merge.
+            *job = Job::new(job.raw, open);
+            self.search(std::slice::from_mut(job), ctx);
+        }
+        self.solve(job, ctx, gap, events, None)
+    }
+
+    pub(crate) fn finish<'a>(
+        &mut self,
+        job: Job<'a>,
+        ctx: MapperRunContext<'_>,
+        gap: u64,
+        events: &mut Events,
+    ) -> Option<CapturedFragmentRecord<&'a [u8]>> {
         let dna = ctx.mode == AnalysisMode::Dna;
         let dp = self.corridor.dp_calls();
-        let mut result = self.solve(&job, ctx, gap, events);
+        let mut job = job;
+        let mut result = self.initial_placement(&mut job, ctx, gap, events);
         // A high-quality, independently placed single-read tail has no
         // adapter explanation. Charge an additional clip opening when a
         // supported split survived the resolver's close-rival filter.
@@ -2001,35 +2127,26 @@ impl Pipeline {
             .without_direct_overlap()
             .filter(|_| needs_reopen)
         {
-            events.reopen = true;
-            #[cfg(feature = "diagnostics")]
-            crate::diagnostics::separated_fallback();
-            retry = Job::new(job.raw, open);
-
-            self.search(std::slice::from_mut(&mut retry), ctx);
-            let separated = self.solve(&retry, ctx, gap, events);
-            // Compare explained observations. A merged read scored a shared
-            // column only once. Restore the second observation for this test.
-            let merged = result.hits.first().map(|h| {
-                h.score
-                    + 2 * h
-                        .sources
-                        .iter()
-                        .flat_map(|s| &s.intervals)
-                        .filter(|i| i.is_match() && i.read_start.iter().all(Option::is_some))
-                        .map(|i| i.length as i32)
-                        .sum::<i32>()
-            });
-            if separated
-                .hits
-                .first()
-                .is_some_and(|h| merged.is_none_or(|s| h.score > s))
-            {
-                interpretation = open;
-                result = separated;
+            let merged = result.hits.first().map(merged_score);
+            if dna || merged.is_none_or(|score| score < reopen_ceiling(job.raw, &open)) {
+                events.reopen = true;
                 #[cfg(feature = "diagnostics")]
+                crate::diagnostics::separated_fallback();
+                retry = Job::new(job.raw, open);
+                self.search(std::slice::from_mut(&mut retry), ctx);
+                let previous = (!dna && job.parts.len() == 1).then_some((&job, &result));
+                let separated = self.solve(&retry, ctx, gap, events, previous);
+                if separated
+                    .hits
+                    .first()
+                    .is_some_and(|h| merged.is_none_or(|s| i64::from(h.score) > s))
                 {
-                    chosen = &retry;
+                    interpretation = open;
+                    result = separated;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        chosen = &retry;
+                    }
                 }
             }
         }
@@ -2202,6 +2319,232 @@ mod tests {
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use crate::search::{SearchIndex, SearchSpace};
+
+    fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::input::InputBatch {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["r1", "r2"].map(|name| dir.path().join(name));
+        let mut mate: Vec<_> = template
+            .iter()
+            .rev()
+            .take(length)
+            .copied()
+            .map(crate::output::complement_base)
+            .collect();
+        let mut quality = vec![b'I'; length];
+        for &i in errors {
+            mate[i] = crate::output::complement_base(mate[i]);
+            quality[i] = b'!' + 18;
+        }
+        for (i, (bases, q)) in [
+            (&template[..length], vec![b'I'; length]),
+            (&mate[..], quality),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(&paths[i], [b"@x\n", bases, b"\n+\n", &q, b"\n"].concat()).unwrap();
+        }
+        InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap()
+    }
+
+    const TEMPLATE: &[u8] = b"CGTTGAGCGACCATAAGATCCCACGAGTTAAAGTAATCGTCGGACTTTCGTGTGTGTCTACCTTGTACAGAAACTAAAGGCCAGGTATAGTTCAGCTAGGTAAGGGCTTAGCGATTCGCGGCTACATGTAGAAGTCACTACCGATCATATAGTTTGCAGA";
+
+    #[test]
+    fn provisional_dna_accepts_clean_diagonals_and_restores_open_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("ref.fa");
+        std::fs::write(&fasta, [b">x\n".as_slice(), TEMPLATE, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let index = SearchIndex::open(&root, SearchSpace::Dna, &reference).unwrap();
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &[index],
+            mode: AnalysisMode::Dna,
+            interpreter,
+        };
+        let mut pipeline = Pipeline::default();
+        for clean in [true, false] {
+            let mut template = TEMPLATE.to_vec();
+            if !clean {
+                // Both observations agree but the reference contradicts them.
+                for b in &mut template[70..80] {
+                    *b = crate::output::complement_base(*b);
+                }
+            }
+            let batch = pair(&template, 115, &[48, 57, 65]);
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret(raw));
+            let open = job.provisional_open.expect("strong overlap hint");
+            assert_eq!(job.parts.len(), 1);
+            pipeline.search(std::slice::from_mut(&mut job), ctx);
+            let mut events = Events::default();
+            let result = pipeline.initial_placement(&mut job, ctx, 500, &mut events);
+            if clean {
+                assert!(result.certified);
+                assert_eq!(job.parts.len(), 1);
+                assert_eq!(result.hits[0].score, 2 * TEMPLATE.len() as i32);
+                assert_eq!(pipeline.corridor.dp_calls(), 0);
+            } else {
+                assert_eq!(job.parts.len(), 2);
+                let mut plain = Job::new(raw, open);
+                pipeline.search(std::slice::from_mut(&mut plain), ctx);
+                let expected = pipeline.solve(&plain, ctx, 500, &mut Events::default(), None);
+                assert_eq!(result.reference_length, expected.reference_length);
+                assert_eq!(result.hits.len(), expected.hits.len());
+                for (a, b) in result.hits.iter().zip(&expected.hits) {
+                    assert_eq!((a.score, &a.sources), (b.score, &b.sources));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reopen_counts_only_open_mask_observations_and_shared_matches() {
+        use crate::fragment::End3p;
+        let mut template = TEMPLATE.to_vec();
+        template[30] = b'N'; // R1 only
+        template[69] = b'R'; // both mates
+        let batch = pair(&template, 115, &[]);
+        let raw = batch.fragment(0).unwrap();
+        for (end, count) in [
+            (End3p::Read, 230 - 9 - 11 - 3),
+            (End3p::Fragment, 230 - 9 - 3),
+        ] {
+            let interpreter = FragmentInterpreter::new([MateAdapter::None; 2])
+                .with_primer_lengths([4, 5])
+                .with_trim_lengths_3p([5, 6], end);
+            let open = interpreter
+                .interpret_meth(raw)
+                .without_direct_overlap()
+                .unwrap();
+            assert_eq!(reopen_ceiling(raw, &open), 2 * count);
+        }
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::C2T,
+        };
+        let interval = |op, read_start| AlignedInterval {
+            op,
+            read_start,
+            length: 3,
+            reference_start: 0,
+        };
+        let both = [Some(0), Some(2)];
+        let mut result = Choices::default();
+        result.offer(
+            56,
+            vec![
+                emit::source(
+                    0,
+                    arm,
+                    vec![interval(MATCH, both), interval(AlignedOp::Insertion, both)],
+                ),
+                emit::source(
+                    1,
+                    arm,
+                    vec![
+                        interval(AlignedOp::Deletion, [None; 2]),
+                        interval(MATCH, [Some(0), None]),
+                        interval(MATCH, both),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(merged_score(&result.hits[0]), 56 + 2 * 6);
+    }
+
+    #[test]
+    fn unchanged_remerge_cannot_beat_the_original_bisulfite_consensus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("ref.fa");
+        std::fs::write(&fasta, [b">x\n".as_slice(), TEMPLATE, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+            .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        let interpreter =
+            FragmentInterpreter::new([MateAdapter::None; 2]).with_primer_lengths([4, 5]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::MethDirectional,
+            interpreter,
+        };
+        let mut pipeline = Pipeline::default();
+        let mut template = TEMPLATE.to_vec();
+        template[69] = crate::output::complement_base(template[69]);
+        let batch = pair(&template, 115, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        let mut open = Job::new(raw, job.interpretation.without_direct_overlap().unwrap());
+        let mut events = Events::default();
+        pipeline.search(std::slice::from_mut(&mut job), ctx);
+        pipeline.search(std::slice::from_mut(&mut open), ctx);
+        let prior = pipeline.solve(&job, ctx, 500, &mut events, None);
+        let remapped = pipeline.solve(&open, ctx, 500, &mut events, None);
+        assert_eq!(remapped.reference_length, Some(TEMPLATE.len()));
+        assert_eq!(prior.hits[0].score, remapped.hits[0].score);
+        assert_eq!(prior.hits[0].sources, remapped.hits[0].sources);
+        assert!(merged_score(&prior.hits[0]) < reopen_ceiling(raw, &open.interpretation));
+        let reused = pipeline.solve(&open, ctx, 500, &mut events, Some((&job, &prior)));
+        assert!(reused.hits.is_empty());
+    }
+
+    #[test]
+    fn perfect_bisulfite_repeat_skips_reopen_at_equality() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("ref.fa");
+        std::fs::write(
+            &fasta,
+            [b">x\n".as_slice(), TEMPLATE, b"\n>y\n", TEMPLATE, b"\n"].concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+            .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let mut pipeline = Pipeline::default();
+        for mode in [
+            AnalysisMode::MethDirectional,
+            AnalysisMode::MethPbat,
+            AnalysisMode::Meth,
+        ] {
+            let ctx = MapperRunContext {
+                reference: &reference,
+                index: &indexes,
+                mode,
+                interpreter,
+            };
+            for exact in [true, false] {
+                let mut template = TEMPLATE.to_vec();
+                if !exact {
+                    template[69] = crate::output::complement_base(template[69]);
+                }
+                let batch = pair(&template, 115, &[]);
+                let raw = batch.fragment(0).unwrap();
+                let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+                let open = job.interpretation.without_direct_overlap().unwrap();
+                pipeline.search(std::slice::from_mut(&mut job), ctx);
+                let merged = pipeline.solve(&job, ctx, 500, &mut Events::default(), None);
+                assert!(!merged.clear_lead());
+                let score = merged_score(&merged.hits[0]);
+                assert_eq!(score == reopen_ceiling(raw, &open), exact);
+                let mut events = Events::default();
+                pipeline.finish(job, ctx, 500, &mut events).unwrap();
+                assert_eq!(events.reopen, !exact);
+            }
+        }
+    }
 
     #[test]
     fn long_queries_verify_every_tile_in_both_orientations() {

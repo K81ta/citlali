@@ -103,7 +103,7 @@ impl AlignedSource {
     }
 }
 
-impl FragmentRecord {
+impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     pub fn molecule_key(&self, policy: MoleculeGroupingPolicy) -> MoleculeKeyDerivability {
         use KeyUnavailableReason as Reason;
         use MoleculeKeyDerivability::{Complete, Unavailable};

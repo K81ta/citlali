@@ -1,10 +1,14 @@
-use super::{MappedFragmentWork, RuntimeError};
+use super::{MappedFragmentWork, ProjectionScratch, RuntimeError};
 use crate::fragment_record::CapturedFragmentRecord;
 use crate::runtime::memory::{vec_bytes, MemoryAccount};
 
 /// Single-worker runs stream records directly to their consumer.
 pub(crate) trait OrderedSink<T> {
-    fn one(&mut self, record: CapturedFragmentRecord) -> Result<(), String>;
+    fn one(
+        &mut self,
+        record: CapturedFragmentRecord<&[u8]>,
+        _scratch: &mut ProjectionScratch,
+    ) -> Result<(), String>;
     fn chunk(&mut self, chunk: T) -> Result<(), String>;
 }
 
@@ -21,8 +25,8 @@ pub(crate) trait ChunkPreparation: Sync {
     fn add(
         &self,
         chunk: &mut Self::Chunk,
-        captured: CapturedFragmentRecord,
-        credit: MemoryAccount,
+        captured: CapturedFragmentRecord<&[u8]>,
+        scratch: &mut ProjectionScratch,
     ) -> Result<(), RuntimeError>;
 }
 
@@ -55,9 +59,15 @@ impl ChunkPreparation for KeepRecords {
     fn add(
         &self,
         chunk: &mut Self::Chunk,
-        record: CapturedFragmentRecord,
-        record_memory: MemoryAccount,
+        record: CapturedFragmentRecord<&[u8]>,
+        _scratch: &mut ProjectionScratch,
     ) -> Result<(), RuntimeError> {
+        let record = record.into_owned();
+        let mut record_memory = MemoryAccount::new(
+            &chunk._storage.budget,
+            chunk._storage.progress_reserve_bytes,
+        );
+        record_memory.ensure(record.as_record().owned_heap_bytes())?;
         chunk.records.push(MappedFragmentWork {
             record,
             record_memory,
@@ -67,8 +77,12 @@ impl ChunkPreparation for KeepRecords {
 }
 
 impl<F: FnMut(CapturedFragmentRecord) -> Result<(), String>> OrderedSink<CapturedChunk> for F {
-    fn one(&mut self, record: CapturedFragmentRecord) -> Result<(), String> {
-        self(record)
+    fn one(
+        &mut self,
+        record: CapturedFragmentRecord<&[u8]>,
+        _scratch: &mut ProjectionScratch,
+    ) -> Result<(), String> {
+        self(record.into_owned())
     }
 
     fn chunk(&mut self, chunk: CapturedChunk) -> Result<(), String> {

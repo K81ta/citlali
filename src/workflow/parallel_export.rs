@@ -68,15 +68,21 @@ impl<'a> Context<'a> {
         reserve: usize,
     ) -> Result<Part, String> {
         let mut credit = MemoryAccount::new(memory, reserve);
+        let mut scratch = crate::output::bam::BamProjectionScratch::default();
         let (mut states, mut held) = ([0; 2], None);
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some(record) = block.next(&self.metadata, memory)? {
             record.state().tally(&mut states);
-            let prepared = self.preparer.prepare(&record, meth.as_deref_mut())?;
+            let prepared = self.preparer.prepare(&record, &mut scratch)?;
+            let rows = self
+                .preparer
+                .grouping
+                .prepare(&record, meth.as_deref_mut().map(|m| || m.prepare(&record)))?;
+            let prepared = prepared.with_grouping(rows);
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
             let bytes = rows_bytes + vec_bytes(&records);
-            if credit.ensure(bytes).is_err() || bytes > limit {
+            if credit.ensure(bytes + scratch.heap_bytes()).is_err() || bytes > limit {
                 held = Some(record);
                 break;
             }

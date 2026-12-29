@@ -289,6 +289,12 @@ pub(crate) struct PlacementEvidence {
 }
 
 pub(super) fn build_record_shell(evidence: FragmentEvidenceView<'_, '_>) -> FragmentRecord {
+    borrow_record_shell(evidence).map_bytes(<[u8]>::to_vec)
+}
+
+pub(super) fn borrow_record_shell<'a>(
+    evidence: FragmentEvidenceView<'a, '_>,
+) -> FragmentRecord<&'a [u8]> {
     let raw = evidence.raw();
     let extent = evidence.extent();
     let resolution = if raw.read(ReadRole::R2).is_none() {
@@ -303,14 +309,14 @@ pub(super) fn build_record_shell(evidence: FragmentEvidenceView<'_, '_>) -> Frag
             FragmentExtent::Open => PhysicalResolution::Unresolved,
         }
     };
-    let copy_read = |read: ReadView<'_>, role| RawTemplateRead {
-        sequence: read.sequence().to_vec(),
-        quality: read.quality().to_vec(),
+    let copy_read = |read: ReadView<'a>, role| RawTemplateRead {
+        sequence: read.sequence(),
+        quality: read.quality(),
         template_end: evidence.template_offsets(role).end as u64,
     };
     FragmentRecord {
         ordinal: evidence.ordinal(),
-        qname: raw.r1().identity().to_vec(),
+        qname: raw.r1().identity(),
         r1: copy_read(raw.r1(), ReadRole::R1),
         r2: (evidence.read(ReadRole::R2)).map(|read| copy_read(read, ReadRole::R2)),
         physical: PhysicalFragmentFacts {

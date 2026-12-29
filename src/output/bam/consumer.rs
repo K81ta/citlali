@@ -9,8 +9,7 @@ use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
 use super::duplicate_states::DuplicateStates;
-use super::encode::encode;
-use super::projection::project_record_fragment;
+use super::projection::{project_and_encode_with_scratch, BamProjectionScratch};
 use super::sort_record::{BamRecord, BamRecordCodec};
 use super::writer::{hts_base_bytes, read_group_id, BamWriter};
 use super::{choose_index_kind, BamIndexKind, BamOutputConfig, BamOutputError};
@@ -60,11 +59,20 @@ pub(crate) struct BamProjector<'a> {
 }
 
 impl BamProjector<'_> {
+    #[cfg(test)]
     pub(crate) fn project(
         &self,
         record: &FragmentRecord,
     ) -> Result<Vec<BamRecord>, BamOutputError> {
-        let name = record.qname.as_slice();
+        self.project_with_scratch(record, &mut BamProjectionScratch::default())
+    }
+
+    pub(crate) fn project_with_scratch(
+        &self,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+        scratch: &mut BamProjectionScratch,
+    ) -> Result<Vec<BamRecord>, BamOutputError> {
+        let name: &[u8] = &record.qname;
         // SAM reserves '*' for an unavailable name, not a template identity.
         if !(1..=254).contains(&name.len())
             || name == b"*"
@@ -78,11 +86,7 @@ impl BamProjector<'_> {
                     .advice("Correct the FASTQ read names and map again to get BAM.")
             )));
         }
-        project_record_fragment(record, self.reference)
-            .map_err(BamOutputError::Projection)?
-            .iter()
-            .map(|projected| encode(projected, self.read_group))
-            .collect()
+        project_and_encode_with_scratch(record, self.reference, self.read_group, scratch)
     }
 }
 

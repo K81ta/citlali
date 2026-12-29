@@ -1,7 +1,7 @@
 //! Worker-side discovery and mapping with memory admission.
 
 use super::*;
-use crate::fragment::FragmentEvidenceView;
+use crate::fragment::{FragmentEvidenceView, OverlapScratch};
 use crate::fragment_record::{AlignedInterval, AlignedSource};
 use crate::input::FragmentView;
 use crate::mapper::discovery::{
@@ -20,6 +20,39 @@ use crate::runtime::memory::MemoryCredit;
 #[derive(Default)]
 pub(super) struct WorkerScratch {
     finalizer: FinalizerScratch,
+    overlap: OverlapScratch,
+    projection: ProjectionScratch,
+    pipeline: Option<Box<Pipeline>>,
+    memory: Option<MemoryAccount>,
+}
+
+/// The methylation evidence API takes an owned record. Keep its five byte
+/// buffers here, independently of the BAM encoder's orientation buffers.
+#[derive(Default)]
+pub(crate) struct ProjectionScratch {
+    pub(crate) bam: crate::output::bam::BamProjectionScratch,
+    pub(crate) bytes: [Vec<u8>; 5],
+}
+
+impl ProjectionScratch {
+    fn capacity(&self) -> usize {
+        self.bam.heap_bytes() + self.bytes.iter().map(Vec::capacity).sum::<usize>()
+    }
+}
+
+const FIXED: usize = 768 * 1024;
+const PER_SLOT: usize = 40 * 1024;
+const ORDINARY_SCRATCH: usize = 32 * 1024;
+
+impl WorkerScratch {
+    fn admit(&mut self, workers: &MappingWorkers<'_>, slots: usize) -> Result<(), RuntimeError> {
+        let credit = self.memory.get_or_insert_with(|| {
+            MemoryAccount::new(workers.memory, workers.progress_reserve_bytes)
+        });
+        credit.ensure_at_least(FIXED + slots * PER_SLOT + ORDINARY_SCRATCH)?;
+        self.pipeline.get_or_insert_with(Box::default);
+        Ok(())
+    }
 }
 
 /// Only successfully admitted transient discoveries can wake a waiting worker.
@@ -114,16 +147,14 @@ impl MappingWorkers<'_> {
         &self,
         batch: &InputBatch,
         scratch: &mut WorkerScratch,
-        mut emit: impl FnMut(MappedFragmentWork) -> Result<(), RuntimeError>,
+        mut emit: impl FnMut(
+            CapturedFragmentRecord<&[u8]>,
+            &mut ProjectionScratch,
+        ) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         if batch.is_empty() {
             return Ok(());
         }
-        // Bound the live set of profiles, posting overflow, SW buffers and
-        // fragment hypotheses independently of the FASTQ chunk size.
-        let mut account = MemoryAccount::new(self.memory, self.progress_reserve_bytes);
-        const FIXED: usize = 768 * 1024;
-        const PER_SLOT: usize = 40 * 1024;
         let share = self
             .config
             .memory_budget_bytes
@@ -131,32 +162,50 @@ impl MappingWorkers<'_> {
             / self.config.worker_count;
         let fitting = share.saturating_sub(FIXED + 512 * 1024) / PER_SLOT;
         let slots = batch.len().min(RING_SLOTS).min(fitting.max(1));
-        let bytes = FIXED + slots * PER_SLOT;
         #[cfg(feature = "diagnostics")]
         let override_search = crate::diagnostics::overrides_search();
         #[cfg(not(feature = "diagnostics"))]
         let override_search = false;
-        let mut pipeline = if override_search {
-            None
+        // The ring and the ordinary transient record share a worker-local
+        // reservation. Only a larger batch or an exceptional read can grow it.
+        if !override_search {
+            // Charge only slots with live jobs. Keep the high-water credit
+            // when a later batch is shorter, including the last partial batch.
+            scratch.admit(self, slots)?;
+        }
+        let fixed = if override_search {
+            0
         } else {
-            account.ensure(bytes)?;
-            Some(Box::<Pipeline>::default())
+            FIXED + slots * PER_SLOT
         };
+        let credit = scratch
+            .memory
+            .get_or_insert_with(|| MemoryAccount::new(self.memory, self.progress_reserve_bytes));
+        let workspace = batch
+            .fragments()
+            .map(FragmentInterpreter::workspace_bytes)
+            .max()
+            .unwrap_or(0);
+        credit.ensure_at_least(
+            fixed + workspace.max(scratch.overlap.capacity_bytes()) + scratch.projection.capacity(),
+        )?;
         let mut counts = Counts::default();
         for begin in (0..batch.len()).step_by(slots) {
             let range = begin..batch.len().min(begin + slots);
             crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
             let mut jobs = Vec::with_capacity(range.len());
-            if let Some(mapper) = &mut pipeline {
+            if !override_search {
+                let mapper = scratch.pipeline.as_mut().unwrap();
                 for i in range.clone() {
                     let raw = batch.fragment(i).unwrap();
-                    let mut workspace =
-                        MemoryAccount::new(self.memory, self.progress_reserve_bytes);
-                    workspace.ensure(FragmentInterpreter::workspace_bytes(raw))?;
                     let interpretation = if self.context.mode == AnalysisMode::Dna {
-                        self.context.interpreter.interpret(raw)
+                        self.context
+                            .interpreter
+                            .interpret_with_scratch(raw, &mut scratch.overlap)
                     } else {
-                        self.context.interpreter.interpret_meth(raw)
+                        self.context
+                            .interpreter
+                            .interpret_meth_with_scratch(raw, &mut scratch.overlap)
                     };
                     jobs.push(Job::new(raw, interpretation));
                 }
@@ -169,7 +218,8 @@ impl MappingWorkers<'_> {
                 }
                 let raw = batch.fragment(i).unwrap();
                 let mut flags = Events::default();
-                let proto = if let Some(mapper) = &mut pipeline {
+                let proto = if !override_search {
+                    let mapper = scratch.pipeline.as_mut().unwrap();
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::begin_mapping();
                     mapper.finish(
@@ -181,28 +231,33 @@ impl MappingWorkers<'_> {
                 } else {
                     None
                 };
-                let mut mapped = if let Some(record) = proto {
+                let _fallback_credit;
+                let record = if let Some(record) = proto {
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::finish_mapping(raw.ordinal());
-                    MappedFragmentWork {
-                        record,
-                        record_memory: MemoryAccount::new(self.memory, self.progress_reserve_bytes),
-                    }
+                    record
                 } else {
-                    // Unbounded reads, discontinuous trim masks, and no usable
-                    // seed or mate require the unrestricted fragment solver.
                     flags.fallback = true;
-                    self.map_record(raw, scratch)?
-                        .ok_or(RuntimeError::Cancelled)?
+                    let mapped = self
+                        .map_record(raw, scratch)?
+                        .ok_or(RuntimeError::Cancelled)?;
+                    _fallback_credit = mapped.record_memory;
+                    mapped.record.reborrow(raw)
                 };
                 if self.proto_stats.is_some() {
-                    flags.split = mapped.record.as_record().sources.len() > 1;
+                    flags.split = record.as_record().sources.len() > 1;
                     counts.add(flags);
                 }
-                mapped
-                    .record_memory
-                    .ensure(mapped.record.as_record().owned_heap_bytes())?;
-                emit(mapped)?;
+                let transient = fixed
+                    + scratch.overlap.capacity_bytes()
+                    + record.as_record().alignment_bytes()
+                    + record.as_record().read_storage_bytes();
+                let credit = scratch.memory.as_mut().unwrap();
+                credit.ensure_at_least(transient + scratch.projection.capacity())?;
+                emit(record, &mut scratch.projection)?;
+                credit.ensure_at_least(
+                    fixed + scratch.overlap.capacity_bytes() + scratch.projection.capacity(),
+                )?;
             }
         }
         if let Some(stats) = &self.proto_stats {

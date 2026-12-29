@@ -46,7 +46,10 @@ pub struct MappingSummary {
     pub counts: MappingCounts,
 }
 
-fn count_record(counts: &mut MappingCounts, record: &FragmentRecord) {
+fn count_record(
+    counts: &mut MappingCounts,
+    record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+) {
     counts.equal_best_distinct_identity += u64::from(record.equal_best_distinct_identity);
     counts.search_limited += u64::from(record.search_limited);
     let physical = &mut counts.physical;
@@ -109,7 +112,7 @@ impl MappingCounts {
 impl MappingSummary {
     /// The counts are at most the number of bases that this run has read, so
     /// they cannot overflow.
-    pub(crate) fn push(&mut self, record: &FragmentRecord) {
+    pub(crate) fn push(&mut self, record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>) {
         count_record(&mut self.counts, record);
         record.state().tally(&mut self.states);
         self.fragments += 1;

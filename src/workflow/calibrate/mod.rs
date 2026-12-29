@@ -115,11 +115,10 @@ fn quantify(
     source: &LibraryMetadata,
     records: &PlacementRecords,
     scratch: &Path,
-    limit: usize,
+    memory: &MemoryBudget,
     calls_path: Option<PathBuf>,
     spill: &SpillDiskTracker,
 ) -> Result<Counts, String> {
-    let memory = MemoryBudget::new(limit).map_err(|e| e.to_string())?;
     let coverage = BismarkCoverageConfig::calibration(calls_path);
     let ends = source.end_intervals;
     let mut meth = MolecularMethylationConsumer::new(
@@ -128,20 +127,20 @@ fn quantify(
         ends,
         ends.end_3p,
         &external_sort_config(scratch.join("quant-sort")),
-        &memory,
+        memory,
         spill,
     )?;
     let mut groups = MoleculeConsumer::new(
         source.molecule_grouping,
         external_sort_config(scratch.join("molecule-sort")),
-        &memory,
+        memory,
         spill,
     )?;
-    records.replay(reference, &memory, |record| {
+    records.replay(reference, memory, |record| {
         crate::runtime::cancel::check()?;
         let prepared = groups
             .grouping()
-            .prepare(record, None, Some(meth.builder()))?;
+            .prepare(record, Some(|| meth.builder().prepare(record)))?;
         groups.push(prepared, Some(&mut meth))
     })?;
     groups.finish(None, Some(&mut meth))?;
@@ -267,12 +266,17 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
                 end_intervals: plan.conditions[id].intervals(end_3p),
                 ..catalog.library().clone()
             };
+            let quant_budget = MemoryBudget::with_sort_threads(
+                opened.with_indexes - cache.retained_bytes(),
+                opened.threads,
+            )
+            .map_err(|e| e.to_string())?;
             counts[id] = quantify(
                 &opened.reference,
                 &source,
                 &cache,
                 dir.path(),
-                opened.with_indexes - cache.retained_bytes(),
+                &quant_budget,
                 must_compare.then(|| call_file(id)),
                 &spill,
             )?;

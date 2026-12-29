@@ -217,9 +217,9 @@ impl Columns {
             (sizes.iter()).fold(other, |sum, &bytes| sum.saturating_add(bytes))
         };
         let mut sizes = target(true);
-        if account.ensure(total(&sizes)).is_err() {
+        if account.ensure_at_least(total(&sizes)).is_err() {
             sizes = target(false);
-            (account.ensure(total(&sizes))).map_err(ArtifactError::Resource)?;
+            (account.ensure_at_least(total(&sizes))).map_err(ArtifactError::Resource)?;
         }
         for (column, size) in self.0.iter_mut().zip(sizes) {
             column
@@ -227,7 +227,7 @@ impl Columns {
                 .map_err(super::err)?;
         }
         account
-            .ensure(other.saturating_add(self.capacity()))
+            .ensure_at_least(other.saturating_add(self.capacity()))
             .map_err(ArtifactError::Resource)
     }
 
@@ -251,7 +251,7 @@ impl Columns {
     /// Append a record whose structure is valid.
     pub(super) fn push(
         &mut self,
-        record: &FragmentRecord,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
         account: &mut MemoryAccount,
         other: usize,
     ) -> Result<()> {
@@ -299,7 +299,7 @@ impl Columns {
         push_varint(self.column(column), value);
     }
 
-    fn push_read(&mut self, encoding: ReadEncoding<'_>) {
+    fn push_read(&mut self, encoding: ReadEncoding<'_, impl std::ops::Deref<Target = [u8]>>) {
         let read = encoding.read;
         let length = read.sequence.len() as u64;
         let exceptions = encoding.exception_runs != 0;
@@ -406,16 +406,16 @@ fn unzigzag(value: u64) -> u64 {
 
 /// Count run starts once for both the reservation and the v9 run-count prefix.
 /// Adjacent exceptional bases with different byte values start separate runs.
-struct ReadEncoding<'a> {
-    read: &'a RawTemplateRead,
+struct ReadEncoding<'a, B> {
+    read: &'a RawTemplateRead<B>,
     exception_runs: usize,
 }
 
-impl<'a> ReadEncoding<'a> {
-    fn new(read: &'a RawTemplateRead) -> Self {
+impl<'a, B: std::ops::Deref<Target = [u8]>> ReadEncoding<'a, B> {
+    fn new(read: &'a RawTemplateRead<B>) -> Self {
         let mut previous = b'A';
         let mut exception_runs = 0;
-        for &base in &read.sequence {
+        for &base in read.sequence.iter() {
             exception_runs +=
                 usize::from((base != previous) & (CODES[usize::from(base)] == EXCEPTION));
             previous = base;
@@ -428,9 +428,9 @@ impl<'a> ReadEncoding<'a> {
 }
 
 /// How many bytes a record can add to each column at most.
-fn encoded_bounds(
-    record: &FragmentRecord,
-    reads: &[Option<ReadEncoding<'_>>; 2],
+fn encoded_bounds<B: std::ops::Deref<Target = [u8]>>(
+    record: &FragmentRecord<B>,
+    reads: &[Option<ReadEncoding<'_, B>>; 2],
 ) -> [usize; COLUMNS] {
     let reads = || reads.iter().flatten();
     let sources = record.sources.len();

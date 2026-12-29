@@ -8,10 +8,8 @@ use crate::fragment_record::{
     FragmentRecord, KeyUnavailableReason, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyCounts,
     MoleculeKeyDerivability,
 };
-use crate::methylation::aggregation::{
-    EvidenceBuilder, MolecularEvidence, MolecularMethylationConsumer,
-};
-use crate::output::{BamConsumer, BamProjector, BamRecord, DuplicateState, DuplicateStates};
+use crate::methylation::aggregation::{MolecularEvidence, MolecularMethylationConsumer};
+use crate::output::{BamConsumer, BamRecord, DuplicateState, DuplicateStates};
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
@@ -182,18 +180,14 @@ impl Grouping {
     /// Changes nothing but the counts in `meth`.
     pub(crate) fn prepare(
         self,
-        record: &FragmentRecord,
-        bam: Option<BamProjector<'_>>,
-        meth: Option<&mut EvidenceBuilder<'_>>,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+        meth: Option<impl FnOnce() -> Result<MolecularEvidence, String>>,
     ) -> Result<Prepared, String> {
         let mut prepared = Prepared::default();
-        if let Some(bam) = bam {
-            prepared.bam = bam.project(record).map_err(|error| error.to_string())?;
-        }
         if !self.coordinate {
             if let Some(meth) = meth {
                 if record.state() == crate::fragment_record::MappingState::Mapped {
-                    let evidence = meth.prepare(record)?;
+                    let evidence = meth()?;
                     prepared.ungrouped = Some((evidence, record.ordinal));
                 } else {
                     #[cfg(feature = "diagnostics")]
@@ -220,10 +214,7 @@ impl Grouping {
                 has_confident_source: record.has_confident_source(),
                 phred_total: record.placed_quality_total(),
                 ordinal: record.ordinal,
-                evidence: meth
-                    .map(|meth| meth.prepare(record))
-                    .transpose()?
-                    .unwrap_or_default(),
+                evidence: meth.map(|meth| meth()).transpose()?.unwrap_or_default(),
             },
         });
         Ok(prepared)

@@ -7,7 +7,7 @@ use crate::fragment_record::{
     ChemistryComparison, FragmentRecord, MIN_CORRESPONDENCE_QUALITY,
 };
 use crate::input::ReadRole;
-use crate::mapper::finalizer::build_record_shell;
+use crate::mapper::finalizer::borrow_record_shell;
 use crate::mapper::mapq::MapqEvidence;
 #[cfg(any(test, feature = "diagnostics"))]
 use crate::mapper::{
@@ -176,7 +176,7 @@ fn retains_source(selected: &AlignedSource, rival: &Hypothesis) -> bool {
 }
 
 fn conversion_violations(
-    record: &FragmentRecord,
+    record: &FragmentRecord<&[u8]>,
     reference: &CanonicalReference,
     placement: &Hypothesis,
 ) -> u64 {
@@ -218,7 +218,7 @@ fn conversion_violations(
 /// observations between sources or change the junction and indel masks.
 /// Consequently every shared raw column remains in the same source.
 fn display_copy<'a>(
-    record: &FragmentRecord,
+    record: &FragmentRecord<&[u8]>,
     reference: &CanonicalReference,
     best: &Hypothesis,
     close: &'a [Hypothesis],
@@ -371,7 +371,7 @@ fn component(source: &AlignedSource, evidence: MapqEvidence) -> ComponentConfide
 /// Insertion shifts preserve the three-letter score as long as the incoming
 /// and departing query bases are identical in that alphabet. Mark the full
 /// range movable in either direction without altering the displayed CIGAR.
-fn mask_insertions(record: &FragmentRecord, source: &mut AlignedSource) {
+fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
     if !source
         .intervals
         .iter()
@@ -485,16 +485,16 @@ pub(super) fn periodic_competitor<'a>(
     })
 }
 
-pub(crate) fn capture(
+pub(crate) fn capture<'a>(
     reference: &CanonicalReference,
-    evidence: FragmentEvidenceView<'_, '_>,
+    evidence: FragmentEvidenceView<'a, '_>,
     hypotheses: &mut [Hypothesis],
     unseen_bound: Option<i32>,
     margin: i32,
     uncertain_tail: bool,
     limited_overlap: bool,
-) -> CapturedFragmentRecord {
-    let mut record = build_record_shell(evidence);
+) -> CapturedFragmentRecord<&'a [u8]> {
+    let mut record = borrow_record_shell(evidence);
     record.search_limited = limited_overlap || unseen_bound.is_some();
     #[cfg(any(test, feature = "diagnostics"))]
     let mut diagnostics = PlacementEvidence {
@@ -578,7 +578,7 @@ pub(crate) fn capture(
                 count,
             );
             support.unresolved_competitor |= periodic_competitor(&selected, reference, |role| {
-                record.raw_read(role).map(|r| r.sequence.as_slice())
+                record.raw_read(role).map(|r| r.sequence)
             });
             selected.tied = competitor == Some(best.score);
             selected.mapq = support.mapq(false, selected.tied);
@@ -667,7 +667,7 @@ mod tests {
         std::fs::write(&fasta, [b">ref\n", sequence.as_slice(), b"\n"].concat()).unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
-        capture(&reference, evidence, &mut queries, unseen, 6, false, false)
+        capture(&reference, evidence, &mut queries, unseen, 6, false, false).into_owned()
     }
 
     fn interval(position: u64, a: Option<u32>, b: Option<u32>, length: u32) -> AlignedInterval {

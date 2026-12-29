@@ -349,6 +349,15 @@ pub(crate) fn valid_hit(query: &Prepared, hit: &Hit, reference: &CanonicalRefere
     !artifact(len, impossible_count)
 }
 
+/// Each profile column earns at most +2, including after neutral refunds.
+/// Junction arms are disjoint, and unassigned columns cost points. The
+/// resolver retains every alternative within MARGIN, including equality.
+/// Use its own incumbent: the pipeline's whole-read leader is not part of
+/// this competition, and a surviving split can affect later mate ranking.
+fn split_possible(end: usize, penalty: i32, top: i32) -> bool {
+    2 * end as i32 - penalty >= top.saturating_sub(MARGIN)
+}
+
 pub(crate) fn resolve(
     reference: &CanonicalReference,
     mode: AnalysisMode,
@@ -376,18 +385,19 @@ pub(crate) fn resolve(
         .collect();
     let mut choices = Vec::new();
     let mut top = i32::MIN;
-    let mut offer = |score: i32, class: Class, make: &dyn Fn() -> Vec<(Arm, Hit)>| {
-        if score < top.saturating_sub(MARGIN) {
-            return;
-        }
-        top = top.max(score);
-        choices.push(Resolution {
-            score,
-            class,
-            pieces: make(),
-            alternatives: Vec::new(),
-        });
-    };
+    let mut offer =
+        |top: &mut i32, score: i32, class: Class, make: &dyn Fn() -> Vec<(Arm, Hit)>| {
+            if score < top.saturating_sub(MARGIN) {
+                return;
+            }
+            *top = (*top).max(score);
+            choices.push(Resolution {
+                score,
+                class,
+                pieces: make(),
+                alternatives: Vec::new(),
+            });
+        };
     for (d, p) in arms.iter().zip(&profiles) {
         if let Some((score, r)) = p.clip(end)
             && r.len() < n
@@ -397,7 +407,9 @@ pub(crate) fn resolve(
             } else {
                 Class::Clip
             };
-            offer(score, class, &|| vec![piece(d, p, r.clone(), r.clone())]);
+            offer(&mut top, score, class, &|| {
+                vec![piece(d, p, r.clone(), r.clone())]
+            });
         }
         if let Some(hit) = d.aligned
             && hit
@@ -413,45 +425,56 @@ pub(crate) fn resolve(
                 hit.score
             };
             let score = score - ends(orient(d.query.arm, n, hit.read.clone()), end);
-            offer(score, Class::Indel, &|| vec![(d.query.arm, hit.clone())]);
+            offer(&mut top, score, Class::Indel, &|| {
+                vec![(d.query.arm, hit.clone())]
+            });
         }
     }
     let global = global_split(mode, reference.base_count());
-    for (a, pa) in arms.iter().zip(&profiles) {
-        for (b, pb) in arms.iter().zip(&profiles) {
-            if (mode != AnalysisMode::Dna && xr(a.query.arm) != xr(b.query.arm))
-                || (a.query.arm == b.query.arm
-                    && a.projected_start == b.projected_start
-                    && a.evidence == b.evidence)
-            {
-                continue;
-            }
-            let (penalty, min_arm) = if a.local || b.local {
-                (LOCAL_SPLIT, MIN_LOCAL_ARM)
-            } else {
-                (global, MIN_GLOBAL_ARM)
-            };
-            if let Some(j) = junction(pa, pb, end, penalty, min_arm) {
-                // Guard the two bases beside each extremal breakpoint:
-                // chance matches can extend a bisulfite arm across a CpG.
-                // A contig boundary constrains how far the opposite arm
-                // could extend. Keep the representative CIGAR unchanged.
-                let guard = if mode == AnalysisMode::Dna { 0 } else { 2 };
-                let left = j.fixed_left - guard.min(j.fixed_left.saturating_sub(pb.span.start));
-                let right = j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
-                offer(j.score, Class::Split, &|| {
-                    vec![
-                        piece(a, pa, 0..j.left, 0..left),
-                        piece(b, pb, j.right..end, right..end),
-                    ]
-                });
+    if split_possible(end, global, top)
+        || (split_possible(end, LOCAL_SPLIT, top) && arms.iter().any(|a| a.local))
+    {
+        for (a, pa) in arms.iter().zip(&profiles) {
+            for (b, pb) in arms.iter().zip(&profiles) {
+                let (penalty, min_arm) = if a.local || b.local {
+                    (LOCAL_SPLIT, MIN_LOCAL_ARM)
+                } else {
+                    (global, MIN_GLOBAL_ARM)
+                };
+                if !split_possible(end, penalty, top)
+                    || (mode != AnalysisMode::Dna && xr(a.query.arm) != xr(b.query.arm))
+                    || (a.query.arm == b.query.arm
+                        && a.projected_start == b.projected_start
+                        && a.evidence == b.evidence)
+                {
+                    continue;
+                }
+                if let Some(j) = junction(pa, pb, end, penalty, min_arm) {
+                    // Guard the two bases beside each extremal breakpoint:
+                    // chance matches can extend a bisulfite arm across a CpG.
+                    // A contig boundary constrains how far the opposite arm
+                    // could extend. Keep the representative CIGAR unchanged.
+                    let guard = if mode == AnalysisMode::Dna { 0 } else { 2 };
+                    let left = j.fixed_left - guard.min(j.fixed_left.saturating_sub(pb.span.start));
+                    let right =
+                        j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
+                    offer(&mut top, j.score, Class::Split, &|| {
+                        vec![
+                            piece(a, pa, 0..j.left, 0..left),
+                            piece(b, pb, j.right..end, right..end),
+                        ]
+                    });
+                }
             }
         }
     }
     // A strong internal DNA segment can leave two independently seeded
     // flanks. A two-way breakpoint cannot represent that placement. Extend
     // each end of the internal clip, paying for both additional origins.
-    if mode == AnalysisMode::Dna && end >= 3 * MIN_GLOBAL_ARM {
+    if mode == AnalysisMode::Dna
+        && end >= 3 * MIN_GLOBAL_ARM
+        && split_possible(end, 2 * global, top)
+    {
         for (mid, pm) in arms.iter().zip(&profiles) {
             let Some((_, r)) = pm.clip(end) else { continue };
             if r.start < MIN_GLOBAL_ARM || end - r.end < MIN_GLOBAL_ARM || r.len() < MIN_GLOBAL_ARM
@@ -469,7 +492,7 @@ pub(crate) fn resolve(
                         continue;
                     }
                     let score = pa.score[r.start] + middle + tail - 2 * global;
-                    offer(score, Class::Split, &|| {
+                    offer(&mut top, score, Class::Split, &|| {
                         vec![
                             piece(a, pa, 0..r.start, 0..r.start),
                             piece(mid, pm, r.clone(), r.clone()),
@@ -723,6 +746,19 @@ mod tests {
         );
         assert_eq!(result.pieces[0].1.read, 0..29);
         assert_eq!(result.pieces[1].1.read, 34..64);
+    }
+
+    #[test]
+    fn perfect_split_at_the_margin_remains_eligible() {
+        let global = global_split(AnalysisMode::Dna, 3_100_000_000);
+        for cost in [LOCAL_SPLIT, global, 2 * global] {
+            let ceiling = 2 * 150 - cost;
+            assert!(split_possible(150, cost, i32::MIN));
+            assert!(split_possible(150, cost, ceiling + 6));
+            assert!(!split_possible(150, cost, ceiling + 7));
+            // The technical tail cannot finance either arm.
+            assert!(!split_possible(149, cost, ceiling + 6));
+        }
     }
 
     #[test]

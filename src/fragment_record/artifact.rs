@@ -327,7 +327,7 @@ impl EncodedRecords {
     /// The caller has checked the structure of the record.
     pub(crate) fn push(
         &mut self,
-        record: &FragmentRecord,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
         account: &mut MemoryAccount,
         other: usize,
     ) -> Result<()> {
@@ -335,7 +335,9 @@ impl EncodedRecords {
             let more = self.ends.len().max(1);
             let bytes = (self.capacity().saturating_add(other))
                 .saturating_add(more.saturating_mul(size_of::<[u32; COLUMNS]>()));
-            account.ensure(bytes).map_err(ArtifactError::Resource)?;
+            account
+                .ensure_at_least(bytes)
+                .map_err(ArtifactError::Resource)?;
             self.ends.try_reserve_exact(more).map_err(err)?;
         }
         let other = other.saturating_add(vec_bytes(&self.ends));
@@ -584,11 +586,17 @@ impl ArtifactWriter {
         self.write_record(record)
     }
 
-    pub(crate) fn push_captured(&mut self, record: &CapturedFragmentRecord) -> Result<()> {
+    pub(crate) fn push_captured(
+        &mut self,
+        record: &CapturedFragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+    ) -> Result<()> {
         self.write_record(record.as_record())
     }
 
-    fn write_record(&mut self, record: &FragmentRecord) -> Result<()> {
+    fn write_record(
+        &mut self,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+    ) -> Result<()> {
         record.validate_catalog(&self.catalog)?;
         let mut encoded = std::mem::take(&mut self.record_buffer);
         encoded.clear();

@@ -287,12 +287,15 @@ pub(super) fn infer<const METH: bool>(
     fragment: FragmentView<'_>,
     adapters: [MateAdapter<'_>; 2],
     scratch: &mut OverlapScratch,
-) -> FragmentExtent {
+) -> (FragmentExtent, Option<usize>) {
     let r1 = fragment.r1();
     let Some(r2) = fragment.read(ReadRole::R2) else {
-        return adapters[0]
-            .first_match(r1.sequence(), ReadRole::R1)
-            .map_or(FragmentExtent::Open, FragmentExtent::Adapter);
+        return (
+            adapters[0]
+                .first_match(r1.sequence(), ReadRole::R1)
+                .map_or(FragmentExtent::Open, FragmentExtent::Adapter),
+            None,
+        );
     };
     infer_pair::<METH, true>(
         [r1.sequence(), r2.sequence()],
@@ -307,43 +310,54 @@ fn infer_pair<const METH: bool, const SIMD: bool>(
     qualities: [&[u8]; 2],
     adapters: [MateAdapter<'_>; 2],
     scratch: &mut OverlapScratch,
-) -> FragmentExtent {
+) -> (FragmentExtent, Option<usize>) {
     let (reads, masks) = scratch.prepare(sequences, qualities);
     if let Some((length, best)) = winner::<METH, SIMD>(reads, masks) {
         let supported = ReadRole::ALL
             .into_iter()
             .any(|role| adapters[role.index()].matches_at(sequences[role.index()], role, length));
         return if supported {
-            FragmentExtent::Adapter(length)
+            (FragmentExtent::Adapter(length), None)
         } else if reads[0].len().max(reads[1].len()).saturating_sub(length)
             < ADAPTER_MIN_ALIGNED_BASES
             && best.informative as i64 * MATCH_SCORE - best.score >= MIN_OVERLAP_SCORE
         {
-            // Neither mate has a testable tail to trim. Resolve a discordant
-            // overlap during the joint reference search instead.
-            FragmentExtent::Open
+            // select() has already checked the absolute score and offset
+            // margin. Leave the geometry open until reference verification:
+            // a long overlap can lose many points to low-quality cycles.
+            let provisional = !METH && best.informative >= 40 && {
+                let (i, j, n) = window(reads, length);
+                (0..n)
+                    .filter(|&k| {
+                        reads[0].phred[i + k].min(reads[1].phred[j + k]) >= 20
+                            && reads[0].bases[i + k] != reads[1].bases[j + k]
+                    })
+                    .nth(1)
+                    .is_none()
+            };
+            (FragmentExtent::Open, provisional.then_some(length))
         } else {
-            FragmentExtent::Direct(length)
+            (FragmentExtent::Direct(length), None)
         };
     }
 
     let ends =
         ReadRole::ALL.map(|role| adapters[role.index()].first_match(sequences[role.index()], role));
     let length = match ends {
-        [None, None] => return FragmentExtent::Open,
-        [Some(first), Some(second)] if first != second => return FragmentExtent::Open,
+        [None, None] => return (FragmentExtent::Open, None),
+        [Some(first), Some(second)] if first != second => return (FragmentExtent::Open, None),
         // A wholly adapter mate has no template bases, but its partner can still map.
-        [Some(0), None] => return FragmentExtent::AdapterOnly(ReadRole::R1),
-        [None, Some(0)] => return FragmentExtent::AdapterOnly(ReadRole::R2),
+        [Some(0), None] => return (FragmentExtent::AdapterOnly(ReadRole::R1), None),
+        [None, Some(0)] => return (FragmentExtent::AdapterOnly(ReadRole::R2), None),
         [Some(length), _] | [None, Some(length)] => length,
     };
     // A lone adapter-like suffix needs positive paired support before it
     // can lock the length. Agreeing tails can resolve a neutral score.
     let score = scalar::<METH>(reads, length, i64::MIN).score;
     if score < 0 || (score == 0 && ends.contains(&None)) {
-        return FragmentExtent::Open;
+        return (FragmentExtent::Open, None);
     }
-    FragmentExtent::Adapter(length)
+    (FragmentExtent::Adapter(length), None)
 }
 
 #[cfg(test)]
@@ -384,6 +398,34 @@ mod tests {
             .next_batch()
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn high_loss_dna_hints_require_long_support_and_at_most_one_q20_disagreement() {
+        for (n, qualities, expected) in [
+            (39, [18, 18, 18], None),
+            (40, [18, 18, 18], Some(40)), // exactly 120 lost points
+            (40, [20, 18, 18], Some(40)),
+            (40, [20, 20, 18], None),
+        ] {
+            let first = &TEMPLATE[..n];
+            let mut second = reverse_complement(first);
+            let mut q = vec![b'I'; n];
+            for (i, phred) in [4, 12, 27].into_iter().zip(qualities) {
+                second[i] = complement(second[i]);
+                q[i] = b'!' + phred;
+            }
+            let batch = input_qualities(first, &second, &[vec![b'I'; n], q]);
+            let raw = batch.fragment(0).unwrap();
+            let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+            let mut dna = interpreter.interpret(raw);
+            assert_eq!(dna.extent, FragmentExtent::Open);
+            assert_eq!(dna.take_provisional_dna(), expected);
+            assert_eq!(dna.take_provisional_dna(), None);
+            let mut meth = interpreter.interpret_meth(raw);
+            assert_eq!(meth.extent, FragmentExtent::Open);
+            assert_eq!(meth.take_provisional_dna(), None);
+        }
     }
 
     #[test]

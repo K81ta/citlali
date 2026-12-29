@@ -17,11 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crc32fast::Hasher;
 use postcard::{ser_flavors::Flavor, Error as EncodeError};
+use rayon::prelude::ParallelSliceMut;
 use serde::Serialize;
 use tempfile::{Builder, TempDir};
 
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
 
+const PARALLEL_RUN_RECORDS: usize = 4096;
 const FRAME_HEADER_BYTES: usize = 20;
 const FRAME_TRAILER_BYTES: usize = 4;
 const COPY_BUFFER_BYTES: usize = 16 * 1024;
@@ -197,6 +199,20 @@ struct RunBuffer {
     credit: MemoryAccount,
 }
 
+fn sort_run<T: Send>(
+    records: &mut [T],
+    budget: &MemoryBudget,
+    compare: impl Fn(&T, &T) -> Ordering + Send + Sync,
+) {
+    if records.len() >= PARALLEL_RUN_RECORDS
+        && let Some(pool) = budget.sort_pool()
+    {
+        pool.install(|| records.par_sort_unstable_by(compare));
+    } else {
+        records.sort_unstable_by(compare);
+    }
+}
+
 impl RunBuffer {
     fn new(memory_budget: &MemoryBudget) -> Self {
         Self {
@@ -209,7 +225,7 @@ impl RunBuffer {
     fn sort(&mut self) {
         let data = &self.data;
         // The source ordinal breaks all ties, so sorting needs no stability buffer.
-        self.records.sort_unstable_by(|left, right| {
+        sort_run(&mut self.records, &self.credit.budget, |left, right| {
             compare_order(
                 left.key(data),
                 left.tie(data),
@@ -1570,6 +1586,42 @@ mod tests {
             &budget,
         )?;
         Ok(payloads)
+    }
+
+    #[test]
+    fn large_runs_use_bounded_workers_and_preserve_ordinal_ties() {
+        let rows: Vec<_> = (0..65536_u64)
+            .map(|id| {
+                let bits = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                ([(bits >> 56) as u8], [(bits >> 52) as u8 & 3], id)
+            })
+            .collect();
+        let mut expected = rows.clone();
+        expected.sort_unstable();
+        for (threads, bytes, len, parallel) in [
+            (1, 128 << 20, rows.len(), false),
+            (2, 1 << 20, rows.len(), false),
+            (2, 128 << 20, PARALLEL_RUN_RECORDS - 1, false),
+            (2, 128 << 20, rows.len(), true),
+        ] {
+            let budget = MemoryBudget::with_sort_threads(bytes, threads).unwrap();
+            let mut run = rows[..len].to_vec();
+            let seen = AtomicU64::new(0);
+            sort_run(&mut run, &budget, |a, b| {
+                if let Some(worker) = rayon::current_thread_index() {
+                    assert_eq!(rayon::current_num_threads(), threads);
+                    seen.fetch_or(1 << worker, AtomicOrdering::Relaxed);
+                }
+                compare_order(&a.0, &a.1, a.2, &b.0, &b.1, b.2)
+            });
+            assert_eq!(seen.into_inner(), if parallel { 0b11 } else { 0 });
+            assert_eq!(budget.snapshot().current_bytes > 0, parallel);
+            if len == rows.len() {
+                assert_eq!(run, expected);
+            } else {
+                assert!(run.is_sorted());
+            }
+        }
     }
 
     #[test]

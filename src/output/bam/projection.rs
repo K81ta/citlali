@@ -56,7 +56,6 @@ struct BamEncodeScratch {
 
 impl BamProjectionScratch {
     /// Retained worker storage, excluding the records passed to the sorter.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.reference_bases.capacity()
             + self.encode.seq.capacity()
@@ -80,9 +79,8 @@ impl BamProjectionScratch {
 
 /// The caller validates the read name and accounts for worker scratch and the
 /// returned records separately. No intermediate record vector is required.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn project_and_encode_with_scratch(
-    record: &FragmentRecord,
+    record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
     reference: &CanonicalReference,
     read_group: &str,
     scratch: &mut BamProjectionScratch,
@@ -95,6 +93,7 @@ pub(crate) fn project_and_encode_with_scratch(
     Ok(output)
 }
 
+#[cfg(test)]
 pub(super) fn project_record_fragment<'a>(
     record: &'a FragmentRecord,
     reference: &CanonicalReference,
@@ -128,7 +127,7 @@ fn project_fragment<'a>(
 }
 
 fn project_into<'a>(
-    record: &'a FragmentRecord,
+    record: &'a FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
     reference: &CanonicalReference,
     scratch: &mut BamProjectionScratch,
     mut emit: impl FnMut(&mut BamProjectedRecord<&'a [u8]>) -> Result<(), BamOutputError>,
@@ -340,7 +339,7 @@ fn sa_strings(records: &mut [DraftRecord], reference: &CanonicalReference) -> Re
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_mate_records<'a>(
-    fragment: &'a FragmentRecord,
+    fragment: &'a FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
     records: &mut [DraftRecord],
     read: BamRead<'_>,
     mate_primary: Option<PrimarySummary>,
@@ -413,7 +412,7 @@ fn finalize_mate_records<'a>(
             multi_source: mapped_record && fragment.sources.len() > 1,
             equal_best: fragment.equal_best_distinct_identity,
             record: ProjectedRecord {
-                qname: fragment.qname.as_slice(),
+                qname: &fragment.qname[..],
                 flag: flags.bits(),
                 ref_id,
                 pos,

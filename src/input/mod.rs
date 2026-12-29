@@ -440,7 +440,22 @@ impl InputReader {
         &mut self,
         mode: BatchMode,
     ) -> (InputBatch, Option<InputError>, bool) {
-        let mut batch = InputBatch::default();
+        self.refill_mapping_batch(InputBatch::default(), mode)
+    }
+
+    pub(crate) fn refill_mapping_batch(
+        &mut self,
+        mut batch: InputBatch,
+        mode: BatchMode,
+    ) -> (InputBatch, Option<InputError>, bool) {
+        // No fragment view can survive the transfer back to the reader.
+        // Retain both the three arenas and their capacity credit.
+        if batch.owned_bytes() > self.byte_target {
+            batch = InputBatch::default();
+        }
+        batch.raw.clear();
+        batch.reads.clear();
+        batch.fragments.clear();
         let (error, deferred) = match self.fill_batch(&mut batch, mode) {
             Ok(deferred) => (None, deferred),
             Err(error) => (Some(error), false),

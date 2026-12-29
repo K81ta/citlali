@@ -499,7 +499,7 @@ fn chemistry_name(chemistry: ChemistryComparison) -> &'static str {
 }
 
 /// The record with the evidence that it does not keep.
-pub(crate) fn record(captured: &CapturedFragmentRecord) {
+pub(crate) fn record(captured: &CapturedFragmentRecord<impl std::ops::Deref<Target = [u8]>>) {
     if SESSION.get().is_none() {
         return;
     }
