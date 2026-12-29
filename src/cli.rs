@@ -235,16 +235,23 @@ pub struct MappingArgs {
     )]
     pub output: PathBuf,
     #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        help = "Identify one adapter kit per sample (TruSeq, Nextera/DNA Prep, MGI or Element Elevate), select a kit, or use none to disable matching"
+    )]
+    pub adapter: crate::workflow::command::AdapterPreset,
+    #[arg(
         long = "adapter1",
-        value_name = "SEQUENCE",
-        help = "R1 adapter sequence (at least 6 A/C/G/T bases), or none to skip adapter matching (default: known Illumina adapters)"
+        value_name = "SEQ|none",
+        help = "Override the R1 adapter with at least 6 A/C/G/T bases or disable it with none"
     )]
     pub adapter_r1: Option<String>,
     #[arg(
         long = "adapter2",
         requires = "paired_input",
-        value_name = "SEQUENCE",
-        help = "R2 adapter sequence (at least 6 A/C/G/T bases), or none to skip adapter matching (default: known Illumina adapters)"
+        value_name = "SEQ|none",
+        help = "Override the R2 adapter with at least 6 A/C/G/T bases or disable it with none"
     )]
     pub adapter_r2: Option<String>,
     #[arg(
@@ -674,6 +681,7 @@ fn analysis_request(
         reference: args.input.reference,
         input: args.input.fastq.into_input(),
         output: args.input.output,
+        adapter: args.input.adapter,
         adapter_r1: args.input.adapter_r1,
         adapter_r2: args.input.adapter_r2,
         read_group: args.read_group,

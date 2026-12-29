@@ -36,7 +36,7 @@ Open `results/example/citlali.html` in a browser or [view the completed example 
 
 **Duplicate marking.** Of the 63 fragments with tied placements, 61 lacked a shared location for grouping. The run marked 1,139 duplicates among 7,934 eligible fragments, leaving 6,795 groups. Divide by the eligible count to reproduce the displayed duplicate percentage.
 
-**Methylation.** The groups contributed 5,800 methylated and 2,746 unmethylated CpG calls. A single fragment can span several CpGs. If both mates cover the same cytosine, they still contribute at most one call there. The overall percentage weights each call equally. Averaging site percentages would give a different weight to sparsely covered sites.
+**Methylation.** The groups contributed 5,806 methylated and 2,744 unmethylated CpG calls. A single fragment can span several CpGs. If both mates cover the same cytosine, they still contribute at most one call there. The overall percentage weights each call equally. Averaging site percentages would give a different weight to sparsely covered sites.
 
 ## Find the end-repair signal
 

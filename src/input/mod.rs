@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 mod fastq;
+mod replay;
 pub(crate) use self::fastq::{fastq_prefix, is_iupac_dna};
-use self::fastq::{read_identity, FragmentRecords, RawRecord, SourceReader};
+use self::fastq::{read_identity, SourceReader};
+pub(crate) use self::fastq::{FragmentRecords, RawRecord};
+use replay::PrefixReplayReader;
 
 pub const MAX_BATCH_OWNED_BYTES: usize = u32::MAX as usize;
 #[derive(
@@ -358,12 +361,14 @@ pub(crate) enum BatchMode {
     Serial,
     ReadAhead { max_bases: usize },
     OneFragment,
+    Prefix { end: u64 },
 }
 
 pub struct InputReader {
     inputs: std::vec::IntoIter<FastqInput>,
     active: Option<SourceReader>,
     pending: bool,
+    replay: Option<Box<PrefixReplayReader>>,
     fragment_limit: usize,
     memory: Option<InputMemory>,
     byte_target: usize,
@@ -393,6 +398,7 @@ impl InputReader {
             inputs: sources.into_iter(),
             active: None,
             pending: false,
+            replay: None,
             fragment_limit: usize::MAX,
             memory: None,
             byte_target,
@@ -448,6 +454,12 @@ impl InputReader {
         mut batch: InputBatch,
         mode: BatchMode,
     ) -> (InputBatch, Option<InputError>, bool) {
+        if let Some(prefix) = &mut self.replay
+            && let Some(ready) = prefix.take_batch(mode, self.byte_target)
+        {
+            self.next_ordinal += ready.len() as u64;
+            return (ready, None, false);
+        }
         // No fragment view can survive the transfer back to the reader.
         // Retain both the three arenas and their capacity credit.
         if batch.owned_bytes() > self.byte_target {
@@ -463,6 +475,27 @@ impl InputReader {
         (batch, error, deferred)
     }
 
+    fn advance(&mut self) -> Result<bool, InputError> {
+        if let Some(prefix) = &mut self.replay {
+            if prefix.advance()? {
+                return Ok(true);
+            }
+            self.replay = None;
+        }
+        loop {
+            if self.active.is_none() {
+                let Some(input) = self.inputs.next() else {
+                    return Ok(false);
+                };
+                self.active = Some(SourceReader::open(input, self.fragment_limit)?);
+            }
+            if self.active.as_mut().unwrap().read_next_fragment()? {
+                return Ok(true);
+            }
+            self.active = None;
+        }
+    }
+
     fn fill_batch(&mut self, batch: &mut InputBatch, mode: BatchMode) -> Result<bool, InputError> {
         loop {
             if self
@@ -472,18 +505,19 @@ impl InputReader {
             {
                 return Err(InputError::Cancelled);
             }
-            if self.active.is_none() {
-                let Some(input) = self.inputs.next() else {
-                    return Ok(false);
-                };
-                self.active = Some(SourceReader::open(input, self.fragment_limit)?);
+            // Advancing past the cutoff could block opening the next lane.
+            if let BatchMode::Prefix { end } = mode
+                && self.next_ordinal == end
+            {
+                return Ok(false);
             }
-            let active = self.active.as_mut().unwrap();
-            if !self.pending && !active.read_next_fragment()? {
-                self.active = None;
-                continue;
+            if !self.pending && !self.advance()? {
+                return Ok(false);
             }
-            let records = active.current_records();
+            let records = match &self.replay {
+                Some(prefix) => prefix.current_records(),
+                None => self.active.as_ref().unwrap().current_records(),
+            };
             let read_ahead = if let BatchMode::ReadAhead { max_bases } = mode {
                 let bases = records.iter().map(|(_, r)| r.sequence.len()).sum::<usize>();
                 if bases > max_bases {
@@ -507,7 +541,9 @@ impl InputReader {
             }
             self.pending = false;
             self.next_ordinal += 1;
-            active.release_oversized_scratch();
+            if self.replay.is_none() {
+                self.active.as_mut().unwrap().release_oversized_scratch();
+            }
             if mode == BatchMode::OneFragment || batch.owned_bytes() >= self.byte_target {
                 return Ok(false);
             }

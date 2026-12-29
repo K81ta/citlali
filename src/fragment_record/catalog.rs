@@ -150,6 +150,8 @@ pub struct LibraryMetadata {
     pub molecule_grouping: super::MoleculeGroupingPolicy,
     pub end_intervals: FragmentEndIntervals,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_selection: Option<super::AdapterSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +173,7 @@ impl LibraryMetadata {
             molecule_grouping: super::MoleculeGroupingPolicy::None,
             end_intervals,
             adapter_candidates: Vec::new(),
+            adapter_selection: None,
         }
     }
 

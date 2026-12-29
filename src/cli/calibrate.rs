@@ -80,6 +80,7 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
         output: m.output,
         temp_dir: m.temp_dir,
         mode: args.meth.directionality.mode(),
+        adapter: m.adapter,
         adapters: [m.adapter_r1, m.adapter_r2],
         max_mate_gap: m.max_mate_gap,
         threads: m.threads,

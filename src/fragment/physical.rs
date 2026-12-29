@@ -283,6 +283,23 @@ const fn complement(base: u8) -> u8 {
     }
 }
 
+/// Score the proposed insert alone, including inserts too short to win
+/// the general overlap search. Ignore the adapter tails when building profiles.
+pub(super) fn overlap_score<const METH: bool>(
+    r1: &[u8],
+    q1: &[u8],
+    r2: &[u8],
+    q2: &[u8],
+    length: usize,
+    scratch: &mut OverlapScratch,
+) -> i64 {
+    let (reads, _) = scratch.prepare(
+        [&r1[..length], &r2[..length]],
+        [&q1[..length], &q2[..length]],
+    );
+    scalar::<METH>(reads, length, i64::MIN).score
+}
+
 pub(super) fn infer<const METH: bool>(
     fragment: FragmentView<'_>,
     adapters: [MateAdapter<'_>; 2],
@@ -363,7 +380,7 @@ fn infer_pair<const METH: bool, const SIMD: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{FragmentEvidenceView, FragmentInterpreter};
+    use crate::fragment::{adapters::AdapterKit, FragmentEvidenceView, FragmentInterpreter};
     use crate::input::{FastqInput, InputBatch, InputReader};
     use std::fs;
 
@@ -569,7 +586,7 @@ mod tests {
         second.extend_from_slice(b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAAAAA");
         let batch = input(&first, &second, b'I');
         let raw = batch.fragment(0).unwrap();
-        let interpretation = FragmentInterpreter::new([MateAdapter::Known; 2])
+        let interpretation = FragmentInterpreter::new([MateAdapter::Kit(AdapterKit::Truseq); 2])
             .with_primer_lengths([6; 2])
             .interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
@@ -655,7 +672,7 @@ mod tests {
         let plain = [b'A'; 150];
         let mut tail = plain;
         tail[142..].copy_from_slice(b"ATGTGTAT");
-        let interpreter = FragmentInterpreter::new([MateAdapter::Known; 2]);
+        let interpreter = FragmentInterpreter::new([MateAdapter::Kit(AdapterKit::Nextera); 2]);
         for (r1, r2, quality, expected) in [
             (
                 plain.as_slice(),
@@ -694,6 +711,47 @@ mod tests {
             let raw = paired.fragment(0).unwrap();
             let interpretation = FragmentInterpreter::new([source; 2]).interpret(raw);
             assert_eq!(interpretation.extent, FragmentExtent::Open);
+        }
+    }
+
+    #[test]
+    fn short_inserts_require_the_correct_mate_adapters() {
+        for (kit, r1, r2) in [
+            (
+                AdapterKit::Truseq,
+                "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
+                "AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT",
+            ),
+            (
+                AdapterKit::Mgi,
+                "AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA",
+                "AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG",
+            ),
+            (
+                AdapterKit::Elevate,
+                "ATGTCGGAAGGTGTGCAGGCTACCGCTTGTCAACT",
+                "ATGTCGGAAGGTGTCTGGTGAGCCAATCCAGCACG",
+            ),
+            (
+                AdapterKit::Nextera,
+                "CTGTCTCTTATACACATCT",
+                "CTGTCTCTTATACACATCT",
+            ),
+        ] {
+            for (a, b, swapped) in [(r1, r2, false), (r2, r1, true)] {
+                let first = [&TEMPLATE[..8], a.as_bytes()].concat();
+                let second = [reverse_complement(&TEMPLATE[..8]).as_slice(), b.as_bytes()].concat();
+                let batch = input(&first, &second, b'I');
+                let raw = batch.fragment(0).unwrap();
+                let interpreter = FragmentInterpreter::new([MateAdapter::Kit(kit); 2]);
+                let expected = if swapped && kit != AdapterKit::Nextera {
+                    FragmentExtent::Open
+                } else {
+                    FragmentExtent::Adapter(8)
+                };
+                assert_eq!(interpreter.interpret(raw).extent, expected, "{kit:?}");
+                assert_eq!(interpreter.interpret_meth(raw).extent, expected, "{kit:?}");
+            }
         }
     }
 
@@ -876,7 +934,7 @@ mod tests {
             let custom = b"ATGTGTATAAGAGACA";
             let adapters = [a, b].map(|_| match next() % 3 {
                 0 => MateAdapter::None,
-                1 => MateAdapter::Known,
+                1 => MateAdapter::Kit(AdapterKit::Truseq),
                 _ => MateAdapter::Sequence(custom),
             });
             for read in &mut seq {

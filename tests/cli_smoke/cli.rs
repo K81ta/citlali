@@ -342,16 +342,50 @@ fn short_flags_and_mate_specific_adapter_options_are_independent() {
     let candidates = report["mapping_summary"]["adapter_candidates"]
         .as_array()
         .unwrap();
-    assert_eq!(candidates.len(), 6);
-    for role in ["r1", "r2"] {
+    assert!(candidates.is_empty());
+    let selection = &report["mapping_summary"]["adapter_selection"];
+    assert_eq!(selection["mode"], "auto");
+    assert_eq!(selection["status"], "no_hits");
+    assert_eq!(selection["sampled_fragments"], 1);
+    assert!(selection["kit"].is_null());
+
+    for (kit, count) in [
+        ("truseq", 2),
+        ("nextera", 4),
+        ("mgi", 2),
+        ("elevate", 2),
+        ("none", 0),
+    ] {
+        let out = dir.path().join(kit);
+        cli::assert_success(&run_read(
+            "dna",
+            &ref_path,
+            [&r1, &r2],
+            &out,
+            &["--adapter", kit],
+        ));
+        let report = read_report(&out, "run");
+        let mapping = &report["mapping_summary"];
+        let selection = &mapping["adapter_selection"];
         assert_eq!(
-            candidates.iter().filter(|row| row["role"] == role).count(),
-            3
+            selection["mode"],
+            if count == 0 { "none" } else { "preset" }
+        );
+        assert_eq!(selection["kit"].as_str(), (count > 0).then_some(kit));
+        assert_eq!(selection["sampled_fragments"], 0);
+        assert_eq!(
+            mapping["adapter_candidates"].as_array().unwrap().len(),
+            count
         );
     }
 
     for (ordinal, opts, expect_r2) in [
-        ("automatic-r2", &["--adapter1", "acgtac"][..], true),
+        ("automatic-r2", &["--adapter1", "acgtac"][..], false),
+        (
+            "preset-r2",
+            &["--adapter1", "acgtac", "--adapter", "mgi"][..],
+            true,
+        ),
         (
             "disabled-r2",
             &["--adapter1", "acgtac", "--adapter2", "NoNe"][..],
@@ -749,4 +783,89 @@ fn output_accepts_existing_empty_directory_and_refuses_nonempty_or_file() {
     }
     assert_eq!(fs::read(nonempty.join("sentinel")).unwrap(), b"keep");
     assert_eq!(fs::read(&existing_file).unwrap(), b"keep-file");
+}
+
+#[test]
+fn custom_first_mate_leaves_only_the_second_mate_to_vote() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = sample_reference();
+    let [r1, r2] = ["r1", "r2"].map(|name| dir.path().join(name));
+    for (path, tail) in [
+        (&r1, "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"),
+        (&r2, "AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG"),
+    ] {
+        let mut data = String::new();
+        for i in 0..3 {
+            let seq = format!("{}{tail}", "G".repeat(i + 8));
+            data.push_str(&format!("@r{i}\n{seq}\n+\n{}\n", "I".repeat(seq.len())));
+        }
+        fs::write(path, data).unwrap();
+    }
+    let out = dir.path().join("run");
+    let flags = ["-d", "directional", "--adapter1", "acgtac"];
+    cli::assert_success(&run_read("meth", &reference, [&r1, &r2], &out, &flags));
+    let report = read_report(&out, "run");
+    let mapping = &report["mapping_summary"];
+    let selection = &mapping["adapter_selection"];
+    assert_eq!(selection["kit"], "mgi");
+    assert_eq!(selection["votes"]["mgi"], 3);
+    assert_eq!(selection["votes"]["truseq"], 0);
+    assert_eq!(mapping["adapter_candidates"][0]["name"], "user");
+    assert_eq!(mapping["adapter_candidates"][1]["name"], "mgi-r2");
+    let calibration = dir.path().join("screen");
+    cli::assert_success(
+        &Command::new(binary())
+            .args(["calibrate", "meth", "-r"])
+            .arg(&reference)
+            .arg("-1")
+            .arg(&r1)
+            .arg("-2")
+            .arg(&r2)
+            .args(flags)
+            .args(["--pairs", "100", "-t", "1", "-m", "512MiB", "-o"])
+            .arg(&calibration)
+            .output()
+            .unwrap(),
+    );
+    let table = fs::read_to_string(calibration.join("calibrate.tsv")).unwrap();
+    assert!(table.contains(r#""--adapter","mgi""#));
+    assert!(table.contains(r#""--adapter1","acgtac""#));
+}
+
+#[test]
+fn automatic_adapter_warnings_are_limited_to_conflicts_and_missing_single_end_bounds() {
+    let temp = tempfile::tempdir().unwrap();
+    let reference = sample_reference();
+    let read = temp.path().join("reads.fq");
+    for (name, end, n, expected, warning) in [
+        ("ordinary", "read", 1, "insufficient", false),
+        ("fragment", "fragment", 1, "insufficient", true),
+        ("conflict", "read", 6, "ambiguous", true),
+        ("clear", "fragment", 3, "locked", false),
+    ] {
+        let mut data = String::new();
+        for i in 0..n {
+            let tail = if i < 3 {
+                "CTGTCTCTTATACACATCT"
+            } else {
+                "AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"
+            };
+            let sequence = format!("{}{tail}", "T".repeat(i + 5));
+            data.push_str(&format!(
+                "@{i}\n{sequence}\n+\n{}\n",
+                "I".repeat(sequence.len())
+            ));
+        }
+        fs::write(&read, data).unwrap();
+        let out = temp.path().join(name);
+        let result = map_input(&["run", "dna", "--end-3p", end], &reference, &read, &out);
+        cli::assert_success(&result);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.contains("warning:"), warning, "{stderr}");
+        let report = read_report(&out, "run");
+        assert_eq!(
+            report["mapping_summary"]["adapter_selection"]["status"],
+            expected
+        );
+    }
 }

@@ -65,6 +65,7 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | `citlali_version`, `reference_identity` | Mapping version and reference identifier |
 | `fragments`, `mapped`, `unmapped` | Counts of input pairs or single reads |
 | `methylation_directionality` | Selected library orientation for methylation |
+| `adapter_selection` | Selection `mode`, decision `status`, selected `kit` (null if none), `sampled_fragments` and per-kit `votes`. See `adapter_candidates` for the sequences used after mate overrides. |
 | `fragment_lengths.resolved`, `fragment_lengths.median_bp` | Number with known physical length and median of that subset |
 | `bisulfite_strands` | Counts keyed by `ot`, `ob`, `ctot`, `ctob` and `unclassified` |
 

@@ -108,6 +108,8 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
             "r2.fq",
             "-d",
             "directional",
+            "--pairs",
+            "100",
             "--adapter1",
             ADAPTER,
             "--adapter2",
@@ -124,6 +126,11 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
             "256MiB",
         ],
     );
+
+    let table = fs::read_to_string(root.join("out/calibrate.tsv")).unwrap();
+    assert!(table.contains(r#""--adapter1""#));
+    assert!(table.contains(r#""--adapter2""#));
+    assert!(!table.contains(r#""--adapter""#));
 
     let text = fs::read_to_string(root.join("out/calibrate-cycles.tsv")).unwrap();
     let headers: Vec<_> = text.lines().next().unwrap().split('\t').collect();

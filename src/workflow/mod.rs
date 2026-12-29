@@ -508,6 +508,7 @@ impl MappingReport {
             molecule_grouping: source.molecule_grouping,
             max_mate_gap: (!single_end).then(|| catalog.max_mate_gap()),
             adapter_candidates: source.adapter_candidates.clone(),
+            adapter_selection: source.adapter_selection,
             sample_library: SampleLibraryReport {
                 sample_label: source.sample_label.clone(),
                 library_label: source.library_label.clone(),

@@ -89,63 +89,35 @@ pub(crate) struct RuntimeStats {
     pub(crate) active_worker_count: usize,
 }
 
-pub(crate) fn run_captured_records(
-    sources: Vec<FastqInput>,
-    context: MapperRunContext<'_>,
-    config: RuntimeConfig,
-    mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
-) -> Result<RuntimeStats, RuntimeError> {
-    run_ordered(
-        sources,
-        context,
-        config,
-        &preparation::KeepRecords,
-        &mut sink,
-    )
-}
-
-pub(crate) fn run_ordered<P: ChunkPreparation>(
-    sources: Vec<FastqInput>,
-    context: MapperRunContext<'_>,
-    config: RuntimeConfig,
-    preparation: &P,
-    sink: &mut impl OrderedSink<P::Chunk>,
-) -> Result<RuntimeStats, RuntimeError> {
-    validate_run_context(context)?;
-    let active_workers = active_workers(config)?;
-    run_with_window(
-        sources,
-        context,
-        config,
-        active_workers,
-        &ChunkWindow::for_workers(active_workers)?,
-        preparation,
-        sink,
-    )
-}
-
-fn run_with_window<P: ChunkPreparation>(
-    sources: Vec<FastqInput>,
-    context: MapperRunContext<'_>,
+pub(crate) struct MappingInput {
+    pub(crate) reader: InputReader,
+    memory: MemoryBudget,
+    cancelled: Arc<AtomicBool>,
+    progress: usize,
     config: RuntimeConfig,
     active_workers: usize,
-    window: &ChunkWindow,
-    preparation: &P,
-    sink: &mut impl OrderedSink<P::Chunk>,
-) -> Result<RuntimeStats, RuntimeError> {
+    window: Arc<ChunkWindow>,
+}
+
+pub(crate) fn open_input<C>(
+    sources: Vec<FastqInput>,
+    config: RuntimeConfig,
+) -> Result<MappingInput, RuntimeError> {
+    let active_workers = active_workers(config)?;
+    let window = Arc::new(ChunkWindow::for_workers(active_workers)?);
     // Account for bounded scheduler storage as well as record allocations.
     // Threads and their stacks are budgeted in production::runtime_config.
     let progress = SCHEDULER_PROGRESS_RESERVE_BYTES
         .checked_add(
             window
                 .limit
-                .saturating_mul(size_of::<ChunkMessage<P::Chunk>>() + 4 * size_of::<usize>()),
+                .saturating_mul(size_of::<ChunkMessage<C>>() + 4 * size_of::<usize>()),
         )
         .and_then(|n| {
             n.checked_add(
                 window
                     .limit
-                    .saturating_mul(size_of::<Option<ChunkResult<P::Chunk>>>()),
+                    .saturating_mul(size_of::<Option<ChunkResult<C>>>()),
             )
         })
         .and_then(|n| n.checked_add(active_workers.saturating_mul(size_of::<Mutex<WorkerCache>>())))
@@ -157,7 +129,7 @@ fn run_with_window<P: ChunkPreparation>(
         })?;
     let memory = MemoryBudget::new(config.memory_budget_bytes)?;
     let cancelled = Arc::new(AtomicBool::new(false));
-    let mut reader = InputReader::with_memory(
+    let reader = InputReader::with_memory(
         sources,
         config.input_batch_byte_target,
         memory.clone(),
@@ -165,6 +137,47 @@ fn run_with_window<P: ChunkPreparation>(
         config.memory_budget_bytes - progress,
         cancelled.clone(),
     )?;
+    Ok(MappingInput {
+        reader,
+        memory,
+        cancelled,
+        progress,
+        config,
+        active_workers,
+        window,
+    })
+}
+
+pub(crate) fn run_captured_records(
+    sources: Vec<FastqInput>,
+    context: MapperRunContext<'_>,
+    config: RuntimeConfig,
+    mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+) -> Result<RuntimeStats, RuntimeError> {
+    run_ordered(
+        open_input::<preparation::CapturedChunk>(sources, config)?,
+        context,
+        &preparation::KeepRecords,
+        &mut sink,
+    )
+}
+
+pub(crate) fn run_ordered<P: ChunkPreparation>(
+    input: MappingInput,
+    context: MapperRunContext<'_>,
+    preparation: &P,
+    sink: &mut impl OrderedSink<P::Chunk>,
+) -> Result<RuntimeStats, RuntimeError> {
+    validate_run_context(context)?;
+    let MappingInput {
+        mut reader,
+        memory,
+        cancelled,
+        progress,
+        config,
+        active_workers,
+        window,
+    } = input;
     let workers = MappingWorkers {
         context,
         config: RuntimeConfig {
@@ -211,7 +224,7 @@ fn run_with_window<P: ChunkPreparation>(
             },
             &workers,
             active_workers,
-            window,
+            &window,
             preparation,
             &mut |chunk| sink.chunk(chunk).map_err(RuntimeError::Sink),
         )?;
@@ -1570,15 +1583,14 @@ mod tests {
             index: std::slice::from_ref(&pairs.index),
         };
         let (on_wait, blocked) = super::channel::bounded(1);
-        let mut window = super::ChunkWindow::for_workers(WORKERS).unwrap();
-        window.on_wait = Some(on_wait);
+        let mut input =
+            super::open_input::<super::preparation::CapturedChunk>(vec![source], config).unwrap();
+        std::sync::Arc::get_mut(&mut input.window).unwrap().on_wait = Some(on_wait);
+        let window = input.window.clone();
         let mut ordinals = Vec::new();
-        let result = super::run_with_window(
-            vec![source],
+        let result = super::run_ordered(
+            input,
             context,
-            config,
-            WORKERS,
-            &window,
             &super::preparation::KeepRecords,
             &mut |record: crate::fragment_record::CapturedFragmentRecord| {
                 if ordinals.is_empty() {

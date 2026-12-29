@@ -210,6 +210,10 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
 
     let report: Value =
         serde_json::from_slice(&fs::read(production.join("citlali.json")).unwrap()).unwrap();
+    assert_eq!(
+        report["mapping_summary"]["adapter_selection"]["kit"],
+        "truseq"
+    );
     let physical = &report["mapping_summary"]["counts"]["physical"];
     let classified: u64 = [
         "direct_overlap_resolved",

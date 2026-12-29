@@ -417,7 +417,9 @@ fn calibration_uses_the_same_complete_interleaved_prefix() {
 fn fastq_streams_support_two_fifos() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (reference, r1, r2) = fixture();
+    let reference = stream_reference();
+    let r1 = [fastq("a/1", b"AGATCGGAAGA"), fastq("b/1", b"AGATCGGAAGC")];
+    let r2 = [fastq("a/2", b"AGATCGGAAGG"), fastq("b/2", b"AGATCGGAAGT")];
     let files = [dir.join("r1.fastq"), dir.join("r2.fastq.gz")];
     fs::write(&files[0], r1.concat()).unwrap();
     fs::write(&files[1], gzip(&r2.concat())).unwrap();
@@ -464,6 +466,12 @@ fn fastq_streams_support_two_fifos() {
     cli::assert_success(&output);
     assert!(producer_ok);
     assert_same_outputs(&file, &streamed);
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(streamed.join("citlali.json")).unwrap()).unwrap();
+    assert_eq!(
+        report["mapping_summary"]["adapter_selection"]["kit"],
+        "truseq"
+    );
 }
 
 fn lane_command(dir: &Path, args: &[&str], inputs: &[&str], out: &str) -> Command {
@@ -698,5 +706,99 @@ fn calibration_prefix_continues_into_the_next_lane_only_when_needed() {
             "fifo-cutoff",
         );
         cli::assert_success(&pipe(&mut cmd, None, false));
+    }
+}
+
+#[test]
+fn one_kit_across_lanes_threads_spill_and_calibration() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let reference = stream_reference();
+    let pair = |name: &str, seq: &[u8]| {
+        [
+            fastq(&format!("{name}/1"), seq),
+            fastq(&format!("{name}/2"), seq),
+        ]
+        .concat()
+    };
+    // The second distinct dimer is the very last vote. Including the next
+    // pair or restarting the ordinal in the second lane would veto the lock.
+    let first = pair(&"a".repeat(110), b"AGATCGGAAGA");
+    let second = pair("b", b"AGATCGGAAGC");
+    let late = pair("c", b"CTGTCTCTTATA");
+    let mut lane = first.repeat(19_998);
+    lane.extend_from_slice(&second);
+    lane.extend_from_slice(&late);
+    fs::write(dir.join("a.fq"), &first).unwrap();
+    fs::write(dir.join("b.fq"), &lane).unwrap();
+    let command = |out: &str, threads: &str, memory: &str| {
+        let mut cmd = Command::new(binary());
+        cmd.current_dir(dir)
+            .args(["run", "meth", "-d", "directional", "-r"])
+            .arg(&reference)
+            .args(["-o", out, "-t", threads, "-m", memory, "--interleaved"]);
+        cmd
+    };
+    cli::assert_success(
+        &command("lanes", "4", "512MiB")
+            .args(["a.fq", "b.fq"])
+            .output()
+            .unwrap(),
+    );
+    cli::assert_success(&pipe(
+        command("pipe", "1", "24MiB").arg("-"),
+        Some([first, lane].concat()),
+        false,
+    ));
+    assert_same_outputs(&dir.join("lanes"), &dir.join("pipe"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("lanes/citlali.json")).unwrap()).unwrap();
+    let mapping = &report["mapping_summary"];
+    assert_eq!(mapping["fragments"], 20_001);
+    let selection = &mapping["adapter_selection"];
+    assert_eq!(selection["sampled_fragments"], 20_000);
+    assert_eq!(selection["kit"], "truseq");
+    assert_eq!(selection["votes"]["truseq"], 2);
+    assert_eq!(selection["votes"]["nextera"], 0);
+
+    for (pairs, expected) in [("100", Some("none")), ("40000", None)] {
+        let out = dir.join(pairs);
+        cli::assert_success(
+            &Command::new(binary())
+                .current_dir(dir)
+                .args(["calibrate", "meth", "-d", "directional", "-r"])
+                .arg(&reference)
+                .args([
+                    "--interleaved",
+                    "a.fq",
+                    "b.fq",
+                    "--pairs",
+                    pairs,
+                    "-t",
+                    "4",
+                    "-m",
+                    "512MiB",
+                    "-o",
+                ])
+                .arg(&out)
+                .output()
+                .unwrap(),
+        );
+        let tsv = fs::read_to_string(out.join("calibrate.tsv")).unwrap();
+        let row = tsv.lines().nth(1).unwrap();
+        let argv: Vec<String> = serde_json::from_str(row.split('\t').next_back().unwrap()).unwrap();
+        assert_eq!(
+            argv.windows(2)
+                .find(|w| w[0] == "--adapter")
+                .map(|w| w[1].as_str()),
+            expected
+        );
+        if pairs == "40000" {
+            let lengths = fs::read_to_string(out.join("calibrate-placements.tsv")).unwrap();
+            assert_eq!(
+                lengths.lines().nth(1).unwrap().split('\t').next_back(),
+                Some("40000")
+            );
+        }
     }
 }
