@@ -937,7 +937,6 @@ mod tests {
     fn copies_of_a_rescued_mate_in_one_corridor_are_not_confident() {
         const MATE_WORD: usize = 8;
         let mut random = random_bases(71);
-        // Keep this above the small-reference rescue fixture size.
         let filler = random(1_100_000);
         let mate = random(35);
         let r1 = random(90);

@@ -218,6 +218,8 @@ fn display_copy<'a>(
     reference: &CanonicalReference,
     best: &Hypothesis,
     close: &'a [Hypothesis],
+    #[cfg(feature = "diagnostics")] unseen_bound: Option<i32>,
+    #[cfg(feature = "diagnostics")] margin: i32,
 ) -> Option<&'a Hypothesis> {
     let same_layout = |a: &AlignedSource, b: &AlignedSource| {
         a.intervals.len() == b.intervals.len()
@@ -235,19 +237,59 @@ fn display_copy<'a>(
                     })
             })
     };
+    let same_copy_layout = |r: &Hypothesis| {
+        r.score == best.score
+            && r.sources.len() == best.sources.len()
+            && r.sources
+                .iter()
+                .zip(&best.sources)
+                .all(|(a, b)| same_layout(a, b))
+    };
     let (other, violations) = close
         .iter()
-        .filter(|r| {
-            r.score == best.score
-                && r.sources.len() == best.sources.len()
-                && r.sources
-                    .iter()
-                    .zip(&best.sources)
-                    .all(|(a, b)| same_layout(a, b))
-        })
+        .filter(|r| same_copy_layout(r))
         .map(|r| (r, conversion_violations(record, reference, r)))
         .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(a, b)))?;
-    (violations < conversion_violations(record, reference, best)).then_some(other)
+    let display = (violations < conversion_violations(record, reference, best)).then_some(other);
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostics::state_dependent_mask(|| {
+        // Count physical columns withheld solely because retention cannot
+        // break a three-letter tie. Exact repeats still compete in both
+        // interpretations. No comparison here changes the selected record.
+        let shown = display.unwrap_or(best);
+        let fewest = conversion_violations(record, reference, shown);
+        let (incompatible, others): (Vec<_>, Vec<_>) =
+            std::iter::once(best).chain(close).partition(|r| {
+                same_copy_layout(r) && conversion_violations(record, reference, r) > fewest
+            });
+        if incompatible.is_empty() {
+            return 0;
+        }
+        let mut withheld = 0;
+        for (index, source) in shown.sources.iter().enumerate() {
+            if aligned(source) < u64::from(MIN_CORRESPONDENCE_QUALITY) {
+                continue;
+            }
+            let blocked = best
+                .bounds(index, source, unseen_bound)
+                .map(|b| b.is_some_and(|s| best.score.saturating_sub(s) < margin));
+            let mut source = source.clone();
+            mask_insertions(record, &mut source);
+            for run in certain_runs(&source, blocked) {
+                for offset in 0..run.length {
+                    if others.iter().all(|r| agrees(&source, run, offset, r))
+                        && incompatible
+                            .iter()
+                            .any(|r| !agrees(&source, run, offset, r))
+                    {
+                        withheld += 1;
+                    }
+                }
+            }
+        }
+        withheld
+    });
+    display
 }
 
 /// Require the same raw observations, even when a competitor puts another
@@ -267,16 +309,22 @@ fn agrees(source: &AlignedSource, run: &AlignedInterval, offset: u32, rival: &Hy
     })
 }
 
+fn certain_runs(
+    source: &AlignedSource,
+    blocked: [bool; 2],
+) -> impl Iterator<Item = &AlignedInterval> {
+    source.intervals.iter().filter(move |run| {
+        run.is_certain() && !(0..2).any(|m| blocked[m] && run.read_start[m].is_some())
+    })
+}
+
 fn shared_ranges(
     source: &AlignedSource,
     close: &[Hypothesis],
     blocked: [bool; 2],
 ) -> Vec<Range<u64>> {
     let mut shared = Vec::<Range<u64>>::new();
-    for run in source.intervals.iter().filter(|i| i.is_certain()) {
-        if (0..2).any(|m| blocked[m] && run.read_start[m].is_some()) {
-            continue;
-        }
+    for run in certain_runs(source, blocked) {
         for offset in 0..run.length {
             if close.iter().all(|r| agrees(source, run, offset, r)) {
                 let pos = run.reference_start + u64::from(offset);
@@ -517,7 +565,16 @@ pub(crate) fn capture<'a>(
                 .iter()
                 .any(|s| s.chemistry != ChemistryComparison::Dna)
         {
-            display_copy(&record, reference, best, &rivals[..close])
+            display_copy(
+                &record,
+                reference,
+                best,
+                &rivals[..close],
+                #[cfg(feature = "diagnostics")]
+                unseen_bound,
+                #[cfg(feature = "diagnostics")]
+                margin,
+            )
         } else {
             None
         };

@@ -585,6 +585,22 @@ impl Choices {
             });
         }
     }
+    fn offer_rescue(&mut self, score: i32, source: AlignedSource, first: bool) -> bool {
+        let old = self.hits.len();
+        self.offer(score, vec![source]);
+        let added = self.hits.len() > old;
+        #[cfg(feature = "diagnostics")]
+        if added {
+            crate::diagnostics::rescued(
+                &self.hits[old].sources[0],
+                if first { ReadRole::R1 } else { ReadRole::R2 },
+            );
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = first;
+        added
+    }
+
     fn rank(&mut self) {
         self.hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         if self.hits.len() > witnesses() {
@@ -1596,9 +1612,7 @@ impl Pipeline {
                 } else {
                     agreement(anchor, &source, gap)
                 } {
-                    let old = found.hits.len();
-                    found.offer(score, vec![source]);
-                    rescued |= old < found.hits.len();
+                    rescued |= found.offer_rescue(score, source, first);
                 }
             }
         }
@@ -1606,9 +1620,7 @@ impl Pipeline {
         // Keep the two concordant witnesses even when the global shortlist
         // is filled by equally good distant copies.
         for (score, source) in local {
-            let previous = found.hits.len();
-            found.offer(score, vec![source]);
-            rescued |= previous < found.hits.len();
+            rescued |= found.offer_rescue(score, source, first);
         }
         found.hits.sort_by_key(|h| Reverse(h.score));
         rescued
@@ -2329,11 +2341,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                 let from = start - contig.base_offset;
                 let to = (from + part.raw.len() as u64).min(contig.base_length);
                 anchors.push(AnchorTrace {
-                    origin: if search.decision.rescue.uncertain {
-                        AnchorOrigin::Rescue
-                    } else {
-                        AnchorOrigin::Primary
-                    },
+                    origin: AnchorOrigin::Primary,
                     contig: diag::contig_name(id as u64),
                     support_reference_start: from,
                     support_reference_end: to,

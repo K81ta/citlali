@@ -197,13 +197,36 @@ pub(crate) struct AnchorTrace {
 }
 
 pub(crate) fn anchors(anchors: Vec<AnchorTrace>) {
+    mapping(|trace| trace.anchors.extend(anchors));
+}
+
+/// Only a new placement beside a mapped mate counts as mate rescue.
+/// An intersection of repeated syncmers remains a sampled primary anchor.
+pub(crate) fn rescued(source: &AlignedSource, role: ReadRole) {
     mapping(|trace| {
-        trace.rescued_anchors += anchors
-            .iter()
-            .filter(|a| a.origin == AnchorOrigin::Rescue)
-            .count();
-        trace.anchors.extend(anchors);
+        let mut ranges = source.read_ranges(role).map(|(_, r)| r);
+        let Some(first) = ranges.next() else {
+            return;
+        };
+        let span = ranges.fold(first, |a, b| a.start.min(b.start)..a.end.max(b.end));
+        trace.rescued_anchors += 1;
+        trace.anchors.push(AnchorTrace {
+            origin: AnchorOrigin::Rescue,
+            contig: contig_name(source.contig_id),
+            support_reference_start: source.intervals[0].reference_start,
+            support_reference_end: source.intervals.last().unwrap().reference_end(),
+            physical_start: span.start as usize,
+            physical_end: span.end as usize,
+            mate: role.index() as u8 + 1,
+            orientation: strand(source.orientation),
+            comparison: chemistry_name(source.chemistry),
+            subsampled: false,
+        });
     });
+}
+
+pub(crate) fn state_dependent_mask(count: impl FnOnce() -> u64) {
+    mapping(|trace| trace.masked_atoms.state_dependent += count());
 }
 
 pub(crate) fn strand(orientation: GenomicOrientation) -> char {

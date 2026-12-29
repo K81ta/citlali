@@ -576,3 +576,59 @@ fn injected_diagonal_is_scored_for_a_read_shorter_than_an_index_key() {
         assert!(coverage(&root.join(out)).is_empty());
     }
 }
+
+#[test]
+fn state_dependent_masks_count_only_retention_sensitive_ties() {
+    let mut retained = bases(25211, READ);
+    retained[42..44].copy_from_slice(b"CG");
+    let mut rival = retained.clone();
+    rival[42] = b'T';
+    let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
+    let copies = [text(&retained), text(&rival)];
+    let converted = text(&retained).replace('C', "T");
+    let mut observed = converted.clone().into_bytes();
+    observed[42] = b'C';
+    let quality = "I".repeat(READ);
+    for (a, b, expected) in [(0, 1, READ), (1, 0, READ), (0, 0, 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("ref.fa"),
+            format!(">a\n{}\n>b\n{}\n", copies[a], copies[b]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("reads.fq"),
+            format!(
+                "@retained\n{}\n+\n{quality}\n@converted\n{converted}\n+\n{quality}\n",
+                text(&observed)
+            ),
+        )
+        .unwrap();
+        prepare_index(root, &["-i", "meth"]);
+        run(
+            env!("CARGO_BIN_EXE_citlali-bench-diag"),
+            root,
+            &[
+                "--mode",
+                "directional",
+                "-r",
+                "ref",
+                "-1",
+                "reads.fq",
+                "-o",
+                "out",
+                "-t",
+                "1",
+            ],
+        );
+        let output = root.join("out");
+        let fragments = trace(&output);
+        assert_eq!(fragments.len(), 2);
+        for (f, count) in fragments.iter().zip([expected, 0]) {
+            assert_eq!(f["report"]["segments"][0]["mapq"], 0);
+            assert_eq!(f["mapping"]["masked_atoms"]["state_dependent"], count);
+        }
+        assert!(coverage(&output).is_empty());
+    }
+}
