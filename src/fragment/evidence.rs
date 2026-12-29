@@ -53,20 +53,9 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
             .filter(|_| self.raw.reads().len() == 2)
     }
 
-    /// Selecting the same input length preserves its evidence source. Only an
-    /// open pair with observations on both mates can propose a reference overlap.
+    #[cfg(test)]
     pub(crate) fn resolved_interpretation(self, length: usize) -> FragmentInterpretation {
-        let extent = match self.extent() {
-            FragmentExtent::Open => FragmentExtent::Reference(length),
-            known => {
-                debug_assert_eq!(known.length(), Some(length));
-                known
-            }
-        };
-        FragmentInterpretation {
-            extent,
-            ..*self.interpretation
-        }
+        self.interpretation.with_reference_length(length)
     }
 
     fn compute_mask(self, length: Option<usize>) -> FragmentEndMask {
@@ -86,12 +75,8 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         )
     }
 
-    pub(crate) fn trim_mask(self, length: Option<usize>) -> FragmentEndMask {
-        if length == self.physical_overlap() {
-            self.mapping_mask
-        } else {
-            self.compute_mask(length)
-        }
+    pub(crate) const fn mapping_mask(self) -> FragmentEndMask {
+        self.mapping_mask
     }
 
     #[cfg(test)]

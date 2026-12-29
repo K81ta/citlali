@@ -135,6 +135,28 @@ impl FragmentInterpretation {
         self.provisional_dna.take()
     }
 
+    /// A reference overlap supplies a missing length, preserving any input evidence.
+    pub(crate) fn with_reference_length(mut self, length: usize) -> Self {
+        if self.extent == FragmentExtent::Open {
+            self.extent = FragmentExtent::Reference(length);
+        } else {
+            debug_assert_eq!(self.extent.length(), Some(length));
+        }
+        self
+    }
+
+    pub(crate) fn without_provisional_length(self) -> Self {
+        debug_assert!(matches!(self.extent, FragmentExtent::Reference(_)));
+        Self {
+            extent: FragmentExtent::Open,
+            ..self
+        }
+    }
+
+    pub(crate) fn length(self) -> Option<usize> {
+        self.extent.length()
+    }
+
     /// Only a direct overlap can be withdrawn: a repeat shared by both inner
     /// ends looks the same. An adapter is independent evidence of the end.
     pub(crate) fn without_direct_overlap(&self) -> Option<Self> {
