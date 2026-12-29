@@ -157,8 +157,22 @@ impl Slot {
             self.occurrences = [0; 2];
         }
         self.repeats = Repeats::default();
-        self.keys.prepare(query.arm, query.bases(), query.quality());
-        self.schedule.prepare(self.keys.items(), query.penalties());
+        let priority = query
+            .priority
+            .as_ref()
+            .map_or(query.quality(), |p| &p[..query.bases().len()]);
+        self.keys.prepare(query.arm, query.bases(), priority);
+        // Joint priorities are signed off again with the physical path
+        // recurrence. Their independent weights can also reject an
+        // inadmissible representative-only stop here.
+        self.schedule.prepare(
+            self.keys.items(),
+            if query.priority.is_some() {
+                priority
+            } else {
+                query.penalties()
+            },
+        );
     }
 
     fn step(
@@ -245,7 +259,11 @@ impl Slot {
                     let limit = h
                         .second
                         .map_or(u32::MAX, |s| config.model.perfect_score.abs_diff(s));
-                    let limit = if clip {
+                    // A representative-only cutoff does not order joint
+                    // placements. Every joint nominee needs an exact score.
+                    let limit = if query.priority.is_some() {
+                        u32::MAX
+                    } else if clip {
                         limit.saturating_add(6 * MAX_CLIP as u32)
                     } else if query.arm.chemistry == ChemistryComparison::Dna
                         && let Some(best) = h.best
@@ -322,10 +340,17 @@ impl Slot {
                 );
                 // Keep probing through the one-edit margin when a capped
                 // repeat could still be resolved by independent keys.
-                if certificate.certified && capped && self.keys.has_pending() {
+                if certificate.certified
+                    && (capped || query.priority.is_some())
+                    && self.keys.has_pending()
+                {
                     certificate.certified = best.is_some_and(|score| {
                         i64::from(score) - certificate.gapped_or_split
-                            >= i64::from(config.model.threshold.max(16))
+                            >= i64::from(config.model.threshold.max(if query.priority.is_some() {
+                                18
+                            } else {
+                                16
+                            }))
                     });
                 }
                 if certificate.certified

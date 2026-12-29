@@ -15,6 +15,7 @@ struct Word {
 /// Offsets in the result are in reference-facing order, including on reverse.
 pub(crate) struct Prepared {
     pub(crate) arm: Arm,
+    pub(super) priority: Option<[u8; MAX_BASES]>,
     len: usize,
     bases: [u8; MAX_BASES],
     quality: [u8; MAX_BASES],
@@ -77,7 +78,7 @@ const ACCEPTED: [[u8; 256]; 3] = {
 };
 
 #[inline]
-fn accepted(base: u8, chemistry: ChemistryComparison) -> u8 {
+pub(super) fn accepted(base: u8, chemistry: ChemistryComparison) -> u8 {
     ACCEPTED[chemistry as usize][usize::from(base)]
 }
 
@@ -102,6 +103,7 @@ impl Prepared {
         assert!((1..=MAX_BASES).contains(&len) && len == phred.len());
         let mut prepared = Self {
             arm,
+            priority: None,
             len,
             bases: [0; MAX_BASES],
             quality: [0; MAX_BASES],
@@ -397,6 +399,50 @@ pub(super) struct CostProfile<'a> {
 impl<'a> CostProfile<'a> {
     pub(super) fn new(query: &'a Prepared) -> Self {
         Self { query }
+    }
+
+    /// Reject a full diagonal by a lower bound on its mismatch cost.
+    /// Allow ambiguous reference codes to agree with any contained
+    /// allele. For non-directional reads permit every C/T and A/G
+    /// substitution, including outside CpG. Both relaxations can only
+    /// admit additional candidates for exact verification.
+    #[inline(always)]
+    pub(super) fn can_reach(
+        &self,
+        reference: &CanonicalReference,
+        start: u64,
+        limit: u32,
+        neutral: bool,
+        reverse: bool,
+    ) -> bool {
+        if !self.query.packable {
+            return true;
+        }
+        let phase = (start & 1) as usize;
+        let count = (phase + self.query.len).div_ceil(16);
+        let byte = (start / 2) as usize;
+        let Some(bytes) = reference.packed_bases().get(byte..byte + count * 8) else {
+            return true;
+        };
+        let chunks = bytes.as_chunks::<8>().0;
+        let mut cost = 0;
+        for w in 0..count {
+            let i = if reverse { count - w - 1 } else { w };
+            let word = &self.query.phases[phase][i];
+            let mut mask = word.accept;
+            if neutral {
+                const LOW: u64 = 0x3333_3333_3333_3333;
+                mask |= ((mask & LOW) << 2) | ((mask & !LOW) >> 2);
+            }
+            cost += weighted_loss(
+                word.weights,
+                !occupied(u64::from_ne_bytes(chunks[i]) & mask),
+            );
+            if cost > limit {
+                return false;
+            }
+        }
+        true
     }
 
     /// The caller has already located the entire window with its cursor.
@@ -752,6 +798,17 @@ mod tests {
                                     Outcome::OutsideContig => Outcome::OutsideContig,
                                     Outcome::OverLimit => Outcome::OverLimit,
                                 };
+                                if let Outcome::Complete(cost) = expected {
+                                    for reverse in [false, true] {
+                                        assert!(profile.can_reach(
+                                            &reference,
+                                            start as u64,
+                                            cost,
+                                            false,
+                                            reverse
+                                        ));
+                                    }
+                                }
                                 if expected != Outcome::OutsideContig {
                                     assert_eq!(
                                         profile.verify_checked(&reference, start as u64, limit),
@@ -828,6 +885,26 @@ mod tests {
                                 ),
                                 Some([left, ev.cost - left])
                             );
+                        }
+                    }
+                }
+                // Include windows on irregular references where the
+                // packed neutral scorer falls back to scalar verification.
+                if ContigCursor::new(&reference)
+                    .locate(start, n as u64)
+                    .is_some()
+                {
+                    for q in &queries {
+                        let Outcome::Complete(ev) = q.scalar(&reference, start, u32::MAX) else {
+                            panic!()
+                        };
+                        let cost =
+                            (2 * n as i32 - neutral_score(q, start as i64, &ev, &reference)) as u32;
+                        for actual in &queries {
+                            for reverse in [true, false] {
+                                assert!(CostProfile::new(actual)
+                                    .can_reach(&reference, start, cost, true, reverse));
+                            }
                         }
                     }
                 }

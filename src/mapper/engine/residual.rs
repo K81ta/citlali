@@ -70,7 +70,7 @@ fn neutral_at(query: &Prepared, i: usize, x: u64, reference: &CanonicalReference
     neutral_base(query.arm.chemistry, query.bases()[i], x, reference)
 }
 
-fn neutral_base(
+pub(super) fn neutral_base(
     chemistry: ChemistryComparison,
     base: u8,
     x: u64,

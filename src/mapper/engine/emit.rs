@@ -84,12 +84,37 @@ fn identity(a: &AlignedSource, b: &AlignedSource) -> Ordering {
         .then_with(|| a.intervals.iter().map(key).cmp(b.intervals.iter().map(key)))
 }
 
+// Breakpoint guards can partition the same physical run differently.
+// Certainty is evidence about a placement, not part of its identity.
+fn same_path(a: &AlignedSource, b: &AlignedSource) -> bool {
+    if identity(a, b).is_eq() {
+        return true;
+    }
+    if a.contig_id != b.contig_id
+        || a.orientation != b.orientation
+        || a.chemistry != b.chemistry
+        || a.intervals[0].reference_start != b.intervals[0].reference_start
+    {
+        return false;
+    }
+    fn columns(s: &AlignedSource) -> impl Iterator<Item = (u64, [Option<u32>; 2], bool)> + '_ {
+        s.intervals.iter().flat_map(move |i| {
+            (0..i.length).map(move |k| {
+                let insertion = i.op == AlignedOp::Insertion;
+                let pos = i.reference_start + if insertion { 0 } else { u64::from(k) };
+                (pos, raw_at(s, i, k), insertion)
+            })
+        })
+    }
+    columns(a).eq(columns(b))
+}
+
 pub(super) fn same_identity(a: &Hypothesis, b: &Hypothesis) -> bool {
     a.sources.len() == b.sources.len()
         && a.sources
             .iter()
             .zip(&b.sources)
-            .all(|(x, y)| identity(x, y).is_eq())
+            .all(|(x, y)| same_path(x, y))
 }
 
 pub(super) fn compare(a: &Hypothesis, b: &Hypothesis) -> Ordering {
@@ -883,6 +908,19 @@ mod tests {
         q.unseen = Some([Some(270), Some(290)]);
         let a = run(vec![q], Some(299)).into_record();
         assert!(a.sources[0].acceptance.is_none());
+    }
+
+    #[test]
+    fn discordant_pair_competes_with_its_own_anchor() {
+        let mut single = pair(100, 300);
+        let mate = single.sources[0].intervals.pop().unwrap();
+        let mut discordant = pair(100, 300);
+        discordant.score = 302;
+        discordant.sources = vec![single.sources[0].clone(), source(1, ARM, vec![mate])];
+        let record = run(vec![single, discordant], None).into_record();
+        assert_eq!(record.mapq, 6);
+        assert_eq!(record.sources[0].mapq, 60);
+        assert_eq!(record.sources[1].mapq, 6);
     }
 
     #[test]

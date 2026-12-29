@@ -13,6 +13,12 @@ const LOCAL: u64 = crate::mapper::policy::MAX_LOCAL_GAP;
 const POSTINGS_PER_KEY: usize = 256;
 const KEEP_WITHIN: i32 = 12;
 
+#[derive(Clone, Copy)]
+pub(super) struct CopyScope<'a> {
+    pub(super) floor: i32,
+    pub(super) retained: &'a [u64],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hit {
     pub(crate) score: i32,
@@ -276,32 +282,10 @@ impl Corridor {
         gap: u64,
         neutral: bool,
         before: bool,
-        floor: i32,
+        scope: CopyScope<'_>,
     ) -> (impl Iterator<Item = (i32, u64)> + use<>, Option<i32>) {
-        #[cfg(target_arch = "x86_64")]
-        let scan = if std::is_x86_feature_detected!("popcnt") {
-            // SAFETY: POPCNT is available on this CPU.
-            unsafe { Self::copies_popcnt(reference, query, anchor, gap, neutral, before, floor) }
-        } else {
-            Self::scan_copies(reference, query, anchor, gap, neutral, before, floor)
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let scan = Self::scan_copies(reference, query, anchor, gap, neutral, before, floor);
+        let scan = Self::scan_copies(reference, query, anchor, gap, neutral, before, scope);
         (scan.0.into_iter().filter(|&(score, _)| score >= 24), scan.1)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "popcnt")]
-    unsafe fn copies_popcnt(
-        reference: &CanonicalReference,
-        query: &Prepared,
-        anchor: u64,
-        gap: u64,
-        neutral: bool,
-        before: bool,
-        floor: i32,
-    ) -> ([(i32, u64); 2], Option<i32>) {
-        Self::scan_copies(reference, query, anchor, gap, neutral, before, floor)
     }
 
     #[inline(always)]
@@ -312,8 +296,9 @@ impl Corridor {
         gap: u64,
         neutral: bool,
         before: bool,
-        floor: i32,
+        scope: CopyScope<'_>,
     ) -> ([(i32, u64); 2], Option<i32>) {
+        let CopyScope { floor, retained } = scope;
         let mut copies = [(23, 0); 2];
         let Some((_, bounds)) = contig(reference, anchor) else {
             return (copies, None);
@@ -325,32 +310,7 @@ impl Corridor {
         let lo = anchor.saturating_sub(gap).max(bounds.start);
         let hi = (anchor + gap).min(bounds.end - n);
         let perfect = 2 * n as i32;
-        // Screen packed words before constructing full mismatch masks.
-        // Even on the opposite chemistry a refund is only possible at
-        // A/G or T/C. Allow those for free here and verify survivors.
-        let mut blocks = [(0, 0, 0); MAX_BASES.div_ceil(16)];
-        let blocks = &mut blocks[..(n as usize).div_ceil(16)];
-        for (w, bases) in query.bases().chunks(16).enumerate() {
-            let mut accept = 0;
-            let mut active = 0;
-            let mut costs = 0u64;
-            for (i, &b) in bases.iter().enumerate() {
-                let shift = 4 * (15 - i);
-                let mask = match (query.arm.chemistry, b) {
-                    (ChemistryComparison::C2T, b'C' | b'T') => 10,
-                    (ChemistryComparison::G2A, b'G' | b'A') => 5,
-                    (ChemistryComparison::C2T, b'A') if neutral => 5,
-                    (ChemistryComparison::G2A, b'T') if neutral => 10,
-                    _ => crate::reference::base_code(b).unwrap_or(0),
-                };
-                accept |= u64::from(mask) << shift;
-                active |= 1u64 << shift;
-                let penalty = query.penalties()[16 * w + i];
-                debug_assert!(penalty < 16);
-                costs |= u64::from(penalty) << shift;
-            }
-            blocks[w] = (accept, active, costs);
-        }
+        let costs = super::verify::CostProfile::new(query);
         let past = bounds.end - n + 1;
         let (range, overlap) = if before {
             (
@@ -367,28 +327,15 @@ impl Corridor {
         let mut cursor = crate::search::ContigCursor::new(reference);
         let hits = &mut copies;
         for (range, overlaps) in [(range, false), (overlap, true)] {
-            'starts: for pos in range {
+            for pos in range {
                 let threshold = if overlaps {
                     best_overlap.unwrap_or(23).max(floor.saturating_sub(12))
                 } else {
                     hits[1].0.max(floor - 1)
                 };
                 let ceiling = (perfect - threshold).max(0) as u32;
-                let mut cost = 0;
-                for (w, &(accept, active, costs)) in blocks.iter().enumerate() {
-                    let packed = crate::reference::packed_word(
-                        reference.packed_bases(),
-                        pos + 16 * w as u64,
-                    );
-                    let bad = active & !crate::reference::occupied(packed & accept);
-                    cost += if costs == active << 3 {
-                        bad.count_ones() * 8
-                    } else {
-                        super::verify::weighted_loss(costs, bad)
-                    };
-                    if cost > ceiling {
-                        continue 'starts;
-                    }
+                if !costs.can_reach(reference, pos, ceiling, neutral, false) {
+                    continue;
                 }
                 let limit = if neutral { u32::MAX } else { ceiling };
                 let super::verify::Outcome::Complete(ev) =
@@ -402,7 +349,9 @@ impl Corridor {
                     perfect - ev.cost as i32
                 };
                 if overlaps {
-                    if score >= 24 {
+                    // A retained start is scored against the anchor in
+                    // the pair product. Keep scanning for a distinct start.
+                    if score >= 24 && !retained.contains(&pos) {
                         best_overlap = best_overlap.max(Some(score));
                         if score == perfect {
                             break;
@@ -426,6 +375,18 @@ impl Corridor {
         query: &Prepared,
         anchor: u64,
         max_mate_gap: u64,
+    ) -> &[Hit] {
+        self.rescue_side(reference, index, query, anchor, max_mate_gap, None)
+    }
+
+    pub(super) fn rescue_side(
+        &mut self,
+        reference: &CanonicalReference,
+        index: &SearchIndex,
+        query: &Prepared,
+        anchor: u64,
+        max_mate_gap: u64,
+        before: Option<bool>,
     ) -> &[Hit] {
         self.hits.clear();
         let Some((id, bounds)) = contig(reference, anchor) else {
@@ -484,6 +445,48 @@ impl Corridor {
             self.peaks.truncate(max_peaks);
         }
         self.peaks.sort_unstable();
+        // The mate search will discard every traceback crossing its
+        // anchor. Even with gaps, the band can shift a matched column
+        // at most W bases from its diagonal. If all such disjoint paths
+        // fall below the retention window of one legal diagonal, the
+        // entire set of tracebacks can be skipped without changing it.
+        if !distant
+            && let Some(before) = before
+            && let Some(&(_, first)) = self.peaks.first()
+        {
+            let lost = self
+                .peaks
+                .iter()
+                .map(|&(_, start)| {
+                    if before {
+                        start.saturating_sub(anchor)
+                    } else {
+                        anchor.saturating_sub(start)
+                    }
+                })
+                .min()
+                .unwrap()
+                .saturating_sub(W as u64)
+                .min(n as u64);
+            let limit = 2 * lost as i32 - KEEP_WITHIN;
+            if limit > 0 {
+                let offset = (first - starts.start) as usize;
+                let diagonal = &self.converted[offset..];
+                let mut deficit = 2 * n.saturating_sub(diagonal.len()) as i32;
+                for ((&a, &b), &cost) in profile.bases().iter().zip(diagonal).zip(query.penalties())
+                {
+                    if a != b {
+                        deficit += i32::from(cost);
+                        if deficit >= limit {
+                            break;
+                        }
+                    }
+                }
+                if deficit < limit {
+                    return &self.hits;
+                }
+            }
+        }
         self.screens.clear();
         for i in 0..self.peaks.len() {
             let (_, start) = self.peaks[i];
@@ -632,10 +635,20 @@ mod tests {
                     raw[16] = if raw[16] == b'A' { b'T' } else { b'A' };
                     let q = Prepared::new(arm, &raw, &[30; 75], &[7; 256]);
                     let neutral = chemistry != ChemistryComparison::Dna;
-                    let hits =
-                        Corridor::local_copies(&f.reference, &q, 501, 200, neutral, before, 120)
-                            .0
-                            .collect::<Vec<_>>();
+                    let hits = Corridor::local_copies(
+                        &f.reference,
+                        &q,
+                        501,
+                        200,
+                        neutral,
+                        before,
+                        CopyScope {
+                            floor: 120,
+                            retained: &[],
+                        },
+                    )
+                    .0
+                    .collect::<Vec<_>>();
                     assert!(hits
                         .iter()
                         .any(|&(score, pos)| pos == target as u64 && score >= 143));
@@ -654,7 +667,10 @@ mod tests {
             176,
             false,
             true,
-            150,
+            CopyScope {
+                floor: 150,
+                retained: &[],
+            },
         );
         assert!(copies.0.eq([(160, 701)]));
     }
@@ -665,10 +681,33 @@ mod tests {
         for before in [false, true] {
             let start = if before { 542 } else { 460 };
             let q = prepared(&f.dna[start..start + 75]);
-            let (hits, overlap) =
-                Corridor::local_copies(&f.reference, &q, 501, 200, false, before, 120);
+            let (hits, overlap) = Corridor::local_copies(
+                &f.reference,
+                &q,
+                501,
+                200,
+                false,
+                before,
+                CopyScope {
+                    floor: 120,
+                    retained: &[],
+                },
+            );
             assert_eq!(overlap, Some(150));
             assert!(hits.into_iter().all(|(_, x)| x != start as u64));
+            let (_, unseen) = Corridor::local_copies(
+                &f.reference,
+                &q,
+                501,
+                200,
+                false,
+                before,
+                CopyScope {
+                    floor: 120,
+                    retained: &[start as u64],
+                },
+            );
+            assert!(unseen.is_none_or(|u| u < 150));
         }
     }
 
@@ -690,6 +729,50 @@ mod tests {
             .align(&f.reference, &query, &Profile::new(&query), 6502)
             .unwrap();
         assert_eq!(hit.reference, 6501..6621);
+    }
+
+    #[test]
+    fn band_precheck_keeps_every_rescuable_disjoint_traceback() {
+        let f = fixture();
+        let mut full = Corridor::default();
+        let mut filtered = Corridor::default();
+        for start in [301, 701, 1053, 2220, 6910] {
+            for n in [56, 80, 150] {
+                let mut raw = f.dna[start..start + n].to_vec();
+                for variant in [None, Some(0), Some(7)] {
+                    if let Some(j) = variant {
+                        raw.insert(n / 2 + j, b'C');
+                    }
+                    let query = prepared(&raw);
+                    for shift in [-176, -55, -23, -16, -1, 0, 16, 23, 55, 176] {
+                        let anchor = (start as i64 + shift) as u64;
+                        let hits = full.rescue(&f.reference, &f.index, &query, anchor, 220);
+                        for before in [true, false] {
+                            let actual = filtered.rescue_side(
+                                &f.reference,
+                                &f.index,
+                                &query,
+                                anchor,
+                                220,
+                                Some(before),
+                            );
+                            let allowed = |h: &&Hit| {
+                                if before {
+                                    h.reference.end <= anchor + raw.len() as u64
+                                } else {
+                                    h.reference.start >= anchor
+                                }
+                            };
+                            assert!(hits
+                                .iter()
+                                .filter(allowed)
+                                .eq(actual.iter().filter(allowed)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(filtered.dp_calls() < 2 * full.dp_calls());
     }
 
     #[test]

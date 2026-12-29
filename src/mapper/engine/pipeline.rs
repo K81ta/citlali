@@ -3,13 +3,14 @@
 use super::banded_sw;
 use super::candidates::{Candidate, State};
 use super::certificate::{Model, MAX_KEYS};
-use super::corridor::{Corridor, Hit};
+use super::corridor::{CopyScope, Corridor, Hit};
 use super::emit::{self, Hypothesis};
 use super::keys::{Key, Status};
 use super::residual::{self, Diagonal};
 use super::ring::{Config, Decision, Ring, DNA_PAIR_SLACK};
 use super::stats::Events;
 use super::verify::{CostProfile, Outcome, Prepared};
+use super::{fragment, overlap};
 use super::{Arm, GenomicOrientation, Penalties, MAX_BASES};
 use crate::fragment::{FragmentEvidenceView, FragmentInterpretation};
 use crate::fragment_record::{
@@ -24,7 +25,14 @@ use crate::search::Result as SearchResult;
 use std::cmp::Reverse;
 use std::ops::Range;
 
+mod geometry;
+#[cfg(test)]
+mod oracle;
+mod refine;
+
 const MARGIN: i32 = 6;
+// Three acceptance margins span the reported confidence scale.
+const STABLE: i32 = 3 * MARGIN;
 const MATCH: AlignedOp = AlignedOp::Match { certain: true };
 fn config() -> Config {
     Config {
@@ -54,7 +62,7 @@ fn search_config(mode: AnalysisMode) -> Config {
 fn witnesses() -> usize {
     scaled(16, 4)
 }
-const COSTS: Penalties = {
+pub(super) const COSTS: Penalties = {
     let mut out = [8; 256];
     let mut q = 0;
     while q < 30 {
@@ -134,6 +142,8 @@ struct Query {
     raw: Vec<Raw>,
     arms: Vec<Search>,
     single_role: bool,
+    joint: Option<Box<fragment::Joint>>,
+    screened: Option<i32>,
     #[cfg(feature = "diagnostics")]
     injected: Vec<TruthAnchor>,
 }
@@ -144,6 +154,7 @@ struct Search {
     keys: Vec<Key>,
     // Whole-query pruning can discard a competitive partial alignment.
     split_pruned: u128,
+    continued: usize,
 }
 
 const MAX_TARGET: usize = 32;
@@ -161,7 +172,7 @@ fn arm_budget() -> usize {
 // Each suffix pays only for postings that have not already been examined.
 // The successor of a selected key is the first disjoint start. Dependency
 // ends are monotone, so one reverse cursor suffices for every DP row.
-fn disjoint_runs(keys: &[Key], costs: &[usize], target: usize) -> (usize, u128) {
+fn disjoint_runs(keys: &[Key], costs: &[usize], target: usize, joint: bool) -> (usize, u128) {
     debug_assert!(target <= MAX_TARGET && keys.len() <= MAX_KEYS);
     let mut dp = [[usize::MAX; MAX_TARGET + 1]; MAX_KEYS + 1];
     dp[keys.len()][0] = 0;
@@ -173,7 +184,11 @@ fn disjoint_runs(keys: &[Key], costs: &[usize], target: usize) -> (usize, u128) 
             next -= 1;
         }
         successors[i] = next;
-        let weight = usize::from(COSTS[usize::from(key.min_quality)]);
+        let weight = if joint {
+            usize::from(key.min_quality)
+        } else {
+            usize::from(COSTS[usize::from(key.min_quality)])
+        };
         weights[i] = weight;
         dp[i][0] = 0;
         for t in 1..=target {
@@ -260,9 +275,13 @@ impl Search {
 
     // Clear both the single-edit guard and the actual whole-read margin.
     // MAX_TARGET limits the DP only, never an arm's eligibility.
-    fn target(&self, loss: i32) -> Option<usize> {
+    fn target(&self, loss: i32, joint: Option<&fragment::Joint>) -> Option<usize> {
         let target = (loss + MARGIN).max(9);
-        (self.decision.exhausted_cost < target).then_some(target as usize)
+        let proved = joint.map_or(self.decision.exhausted_cost, |joint| {
+            let profile = joint.profile(self.arm);
+            profile.loss(self.arm, &self.keys) - profile.baseline
+        });
+        (proved < target).then_some(target as usize)
     }
 
     fn plan(
@@ -271,6 +290,7 @@ impl Search {
         ctx: MapperRunContext<'_>,
         target: usize,
         budget: usize,
+        joint: bool,
     ) -> RepeatPlan {
         let index = ctx
             .index
@@ -296,7 +316,7 @@ impl Search {
             runs.push((i, run));
         }
         let (cost, selected) = if target <= MAX_TARGET {
-            disjoint_runs(&self.keys, &costs, target)
+            disjoint_runs(&self.keys, &costs, target, joint)
         } else {
             (usize::MAX, 0)
         };
@@ -322,6 +342,7 @@ impl Search {
             .iter()
             .find(|s| s.space() == self.arm.space())
             .unwrap();
+        self.continued += plan.cost;
         let mut starts = Vec::with_capacity(plan.cost);
         let mut remaining = usize::MAX;
         for (i, run) in plan.runs {
@@ -425,9 +446,7 @@ impl Search {
             });
         }
         self.split_pruned |= split_pruned;
-        if !self.has_split_rivals() {
-            self.keys = Vec::new();
-        }
+
         if ctx.mode != AnalysisMode::Meth {
             extra.sort_unstable_by_key(|c| (Reverse(c.score), c.projected_start));
             // Compare the final leader with the live incumbent, including
@@ -454,10 +473,11 @@ impl Query {
             if !s.needs_work() {
                 continue;
             }
-            let Some(target) = s.target(s.loss().unwrap_or(self.perfect())) else {
+            let Some(target) = s.target(s.loss().unwrap_or(self.perfect()), self.joint.as_deref())
+            else {
                 continue;
             };
-            let plan = s.plan(i, ctx, target, arm_budget());
+            let plan = s.plan(i, ctx, target, arm_budget(), self.joint.is_some());
             if plan.selected == 0 {
                 continue;
             }
@@ -484,9 +504,9 @@ impl Query {
         let budget = continuation_budget();
         for (i, s) in self.arms.iter().enumerate() {
             if s.needs_work()
-                && let Some(target) = s.target(loss)
+                && let Some(target) = s.target(loss, self.joint.as_deref())
             {
-                let arm = s.plan(i, ctx, target, budget);
+                let arm = s.plan(i, ctx, target, budget, self.joint.is_some());
                 if arm.selected == 0 {
                     plan.limited = true;
                 } else {
@@ -579,10 +599,22 @@ impl Query {
                 }) {
                     return None;
                 }
+                let mut costs = self.penalties(a.arm);
+                if let Some(joint) = &self.joint {
+                    let profile = joint.profile(a.arm);
+                    for (i, col) in profile.columns.iter().enumerate() {
+                        let j = if a.arm.orientation == GenomicOrientation::Reverse {
+                            self.raw.len() - 1 - i
+                        } else {
+                            i
+                        };
+                        costs[j] = if col.context == 0 { col.extra } else { 0 };
+                    }
+                }
                 let loss = super::certificate::disruption_cost_excluding(
                     &a.keys,
                     orient(&fixed),
-                    &self.penalties(a.arm),
+                    &costs,
                     a.split_pruned,
                 );
                 Some(ceiling - loss)
@@ -672,19 +704,31 @@ impl Query {
         let mut intervals: Vec<AlignedInterval> = Vec::with_capacity(3);
         let mut q = range.start;
         let reverse = arm.orientation == GenomicOrientation::Reverse;
-        // Separate reads have a single contiguous observation per column.
-        // Avoid walking the whole read for every ungapped projection.
-        if ops.is_empty() && !range.is_empty() && self.single_role {
-            let pos = if reverse { self.raw.len() - 1 - q } else { q };
+        // Precomputed observation boundaries avoid walking the same
+        // interval for every projected copy of a consensus.
+        if ops.is_empty() && !range.is_empty() && (self.single_role || self.joint.is_some()) {
             if at + range.len() as u64 > contig.base_length {
                 return None;
             }
-            intervals.push(AlignedInterval {
-                op: MATCH,
-                length: range.len() as u32,
-                read_start: self.raw[pos],
-                reference_start: at,
-            });
+            let [lo, hi] = self
+                .joint
+                .as_ref()
+                .map_or([0; 2], |joint| joint.cuts(reverse));
+            for cut in [lo, hi, range.end] {
+                let end = cut.min(range.end);
+                if end <= q {
+                    continue;
+                }
+                let pos = if reverse { self.raw.len() - 1 - q } else { q };
+                intervals.push(AlignedInterval {
+                    op: MATCH,
+                    length: (end - q) as u32,
+                    read_start: self.raw[pos],
+                    reference_start: at,
+                });
+                at += (end - q) as u64;
+                q = end;
+            }
             return Some(emit::source(contig.internal_id, arm, intervals));
         }
         let mut prev: Raw = [None; 2];
@@ -861,7 +905,12 @@ impl Pipeline {
             + candidates * size_of::<Candidate>()
             + (MAX_BASES / 4) * size_of::<Key>();
         let observations = bases.saturating_mul(size_of::<Raw>() + 2);
-        let slot = observations.saturating_add(
+        let profiles = if mates == 2 {
+            fragment::Joint::workspace_bytes(bases, mode == AnalysisMode::Meth)
+        } else {
+            0
+        };
+        let slot = observations.saturating_add(profiles).saturating_add(
             size_of::<Job>()
                 + mates
                     * (size_of::<Query>()
@@ -884,12 +933,15 @@ impl Pipeline {
             per_query
         };
         let scratch = if independent { arm_budget() } else { per_query };
-        let continuation = 3 * per_job * size_of::<Candidate>()
+        // Score-directed refinement can retain one additional allowance
+        // per generation, shared across the two mates.
+        let extra = if independent { 0 } else { arm_budget() };
+        let continuation = 3 * (per_job + extra) * size_of::<Candidate>()
             + scratch * (2 * size_of::<Candidate>() + size_of::<(i64, usize)>())
             + (candidates + scratch) * size_of::<i64>()
             + arms * mates * MAX_KEYS * size_of::<(usize, Range<usize>)>();
         // Seeds, the two chemistry projections, flank costs and rank scratch.
-        let ranking = (arms * candidates + per_query)
+        let ranking = (arms * candidates + per_query + extra)
             * (size_of::<(usize, i64, i32, usize)>()
                 + 2 * size_of::<(i32, Arm, i64, i8)>()
                 + size_of::<([u32; 2], usize)>());
@@ -900,6 +952,7 @@ impl Pipeline {
             * (2 * size_of::<AlignedInterval>() + 2 * size_of::<AlignedOp>());
         let retry = if mates == 2 {
             slot.saturating_mul(2)
+                .saturating_add(geometry::workspace_bytes(bases))
         } else {
             0
         };
@@ -923,10 +976,23 @@ impl Pipeline {
         jobs: &mut [Job<'_>],
         ctx: MapperRunContext<'_>,
     ) -> SearchResult<()> {
+        for job in &mut *jobs {
+            if let [q] = job.parts.as_mut_slice()
+                && !q.single_role
+            {
+                q.joint = Some(Box::new(fragment::Joint::new(
+                    ctx,
+                    FragmentEvidenceView::new(job.raw, &job.interpretation),
+                    &q.raw,
+                    &q.bases,
+                    &q.phred,
+                )));
+            }
+        }
         let count = jobs.iter().map(|j| j.parts.len()).sum();
         let mut reads = Vec::with_capacity(count);
         let mut ids = Vec::with_capacity(count);
-        let mut incumbents = Vec::new();
+        let mut incumbents = Vec::with_capacity(count);
         for &comparison in ctx.mode.comparisons() {
             let chemistry = crate::mapper::record::chemistry_comparison(comparison);
             for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
@@ -958,7 +1024,19 @@ impl Pipeline {
                             );
                         }
                         ids.push((i, m));
-                        reads.push(q.prepare(arm));
+                        let mut read = q.prepare(arm);
+                        if let Some(joint) = &q.joint {
+                            let profile = joint.profile(arm);
+                            let mut costs = [0; MAX_BASES];
+                            for (dst, c) in costs.iter_mut().zip(&profile.columns) {
+                                *dst = c.extra;
+                            }
+                            if orientation == GenomicOrientation::Reverse {
+                                costs[..q.bases.len()].reverse();
+                            }
+                            read.priority = Some(costs);
+                        }
+                        reads.push(read);
                     }
                 }
                 let config = search_config(ctx.mode);
@@ -970,12 +1048,16 @@ impl Pipeline {
                     config,
                     |k, table, decision, keys| {
                         let (i, m) = ids[k];
-                        jobs[i].parts[m].arms.push(Search {
+                        let part = &mut jobs[i].parts[m];
+                        let mut candidates = Vec::with_capacity(table.len());
+                        candidates.extend(table.iter().copied());
+                        part.arms.push(Search {
                             arm,
                             decision,
-                            candidates: table.iter().copied().collect(),
+                            candidates,
                             split_pruned: 0,
-                            keys: if decision.capped {
+                            continued: 0,
+                            keys: if decision.capped || part.joint.is_some() {
                                 keys.to_vec()
                             } else {
                                 Vec::new()
@@ -1003,6 +1085,9 @@ impl Pipeline {
 struct Choices {
     hits: Vec<Hypothesis>,
     unseen: Option<i32>,
+    // A discarded verified alignment need not disrupt the seed keys.
+    omitted: Option<i32>,
+    one_edit: bool,
     best_overlap: Option<i32>,
     certified: bool,
     copies: usize,
@@ -1011,6 +1096,116 @@ struct Choices {
 }
 
 impl Choices {
+    fn score_consensus(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        evidence: FragmentEvidenceView<'_, '_>,
+    ) {
+        let joint = q.joint.as_ref().unwrap();
+        let mut bound = self
+            .omitted
+            .map(|s| joint.perfect() - (q.perfect() - s).max(0));
+        if q.keyless_orientation() || q.arms.is_empty() {
+            bound = bound.max(self.unseen.map(|_| joint.perfect()));
+        }
+        for h in &mut self.hits {
+            h.score = joint.score(ctx, evidence, h);
+        }
+        self.hits.sort_by(emit::compare);
+        for search in &q.arms {
+            let d = search.decision;
+            if d.overflow {
+                bound = Some(joint.perfect());
+            } else {
+                // A representative key can break for no extra physical
+                // cost. Check against the joint winner, even on a clean
+                // early exit without any repeat list.
+                let profile = joint.profile(search.arm);
+                let loss = profile.loss(search.arm, &search.keys);
+                let pending = search.keys.iter().any(|k| k.status == Status::Pending);
+                // Exhausting an arm leaves no more starts to nominate.
+                // A free disagreement across all keys can nevertheless
+                // hide a second copy even in that finite search.
+                let alias = profile.baseline > 0 && loss <= profile.baseline;
+                if d.capped || pending || alias {
+                    bound = bound.max(Some(joint.perfect() - loss));
+                }
+                self.certified &= self
+                    .hits
+                    .first()
+                    .is_some_and(|h| h.score >= joint.perfect() - loss + MARGIN);
+            }
+        }
+        if self.one_edit
+            && let Some(first) = self.hits.first()
+        {
+            bound = bound.max(Some(first.score - MARGIN + 1));
+        }
+        self.unseen = bound;
+        for h in &mut self.hits {
+            if h.unseen.is_some() {
+                h.unseen = Some([bound; 2]);
+                for limit in h.split_bounds.iter().flatten().flatten() {
+                    self.unseen = self.unseen.max(Some(*limit));
+                }
+            }
+        }
+        self.certified &= self.clear_lead();
+    }
+
+    /// Preserve the winning geometry for projection, including the same
+    /// deterministic tie break as capture. Keep the other geometry's
+    /// witnesses and bounds even when its leader was discovered twice.
+    fn compete(&mut self, mut other: Self) -> bool {
+        let wins = other.hits.first().is_some_and(|h| {
+            self.hits
+                .first()
+                .is_none_or(|first| emit::compare(h, first).is_lt())
+        });
+        if wins {
+            std::mem::swap(self, &mut other);
+        }
+        if let Some(best) = self.hits.first_mut()
+            && other.unseen.is_some()
+        {
+            // A second search can project exactly the same molecule. In
+            // that case its per-mate and per-source exclusions still hold.
+            // Keep unscoped uncertainty if it did not see that path.
+            let same = other.hits.iter().find(|h| emit::same_identity(best, h));
+            let scoped = best.unseen.get_or_insert([self.unseen; 2]);
+            if let Some(h) = same.filter(|h| h.unseen.is_some()) {
+                best.split_bounds.resize(best.sources.len(), [None; 2]);
+                for (i, (s, local)) in best.sources.iter().zip(&mut best.split_bounds).enumerate() {
+                    let limits = h.bounds(i, s, other.unseen);
+                    for m in 0..2 {
+                        local[m] = local[m].max(limits[m]);
+                    }
+                }
+            } else {
+                for bound in scoped {
+                    *bound = (*bound).max(other.unseen);
+                }
+            }
+        }
+        self.unseen = self.unseen.max(other.unseen);
+        for rival in other.hits {
+            if let Some(same) = self
+                .hits
+                .iter_mut()
+                .find(|h| emit::same_identity(h, &rival))
+            {
+                if rival.score > same.score {
+                    *same = rival;
+                }
+            } else {
+                self.hits.push(rival);
+            }
+        }
+        self.hits.sort_by(emit::compare);
+        wins
+    }
+
     /// Finalize a query after all rescues, before it can leave the solver
     /// without passing through the paired combination loop.
     fn bound_split_pieces(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
@@ -1018,7 +1213,10 @@ impl Choices {
             return;
         }
         let whole = self.unseen;
-        let ceiling = q.perfect() - residual::global_split(ctx.mode, ctx.reference.base_count());
+        let ceiling = q.joint.as_ref().map_or_else(
+            || q.perfect() - residual::global_split(ctx.mode, ctx.reference.base_count()),
+            |joint| joint.split_limit(),
+        );
         let Some(best) = self.hits.first().map(|h| h.score) else {
             return;
         };
@@ -1071,32 +1269,11 @@ impl Choices {
     fn rank(&mut self) {
         self.hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         if self.hits.len() > witnesses() {
-            self.unseen = self.unseen.max(Some(self.hits[witnesses()].score));
+            self.omitted = self.omitted.max(Some(self.hits[witnesses()].score));
+            self.unseen = self.unseen.max(self.omitted);
             self.hits.truncate(witnesses());
         }
     }
-    // The finite corridor search already scored concordant placements
-    // beside its anchor. A remaining distant alternative beside the
-    // same mate pays the same extra-origin cost as a discordant winner.
-    // Other mate placements have not had their corridors searched.
-    // This is a conditional MAPQ estimate, never an early-exit proof.
-    fn pair_bound(&self, mate: &Choices, searched: bool, gap: u64, discordant: i32) -> Option<i32> {
-        let top = mate.hits[0].score;
-        let mut bound = self.unseen.map(|u| u + top);
-        if searched && mate.clear_lead() && gap <= crate::mapper::policy::MAX_LOCAL_GAP {
-            let distant = (top + discordant)
-                .max(mate.hits.get(1).map_or(i32::MIN, |h| h.score))
-                .max(mate.unseen.unwrap_or(i32::MIN));
-            // An overlapping origin cannot be emitted as a disjoint pair,
-            // but it has not paid the cost of a second origin either.
-            bound = self
-                .unseen
-                .map(|u| u + distant)
-                .max(self.best_overlap.map(|s| s + top));
-        }
-        bound
-    }
-
     fn clear_lead(&self) -> bool {
         self.hits.first().is_some_and(|first| {
             self.hits
@@ -1108,20 +1285,6 @@ impl Choices {
     }
 }
 
-// The strict comparison in finish restores the second observation only
-// for aligned matches shared by both mates. A clip, insertion or deletion
-// earns no such credit. Split pieces count their own disjoint intervals.
-fn merged_score(hit: &Hypothesis) -> i64 {
-    let shared = hit
-        .sources
-        .iter()
-        .flat_map(|s| &s.intervals)
-        .filter(|i| i.is_match() && i.read_start.iter().all(Option::is_some))
-        .map(|i| i64::from(i.length))
-        .sum::<i64>();
-    i64::from(hit.score) + 2 * shared
-}
-
 /// Every bisulfite alignment earns at most +2 per usable observation.
 /// Mismatch refunds restore at most the mismatch loss. Noncanonical bases
 /// cannot match and cost at least 2 (count U conservatively as its complement
@@ -1129,7 +1292,7 @@ fn merged_score(hit: &Hypothesis) -> i64 {
 /// subtract. Rescue obeys the same scoring and concordance adds no bonus.
 /// A re-merge can only remove observations from the Open trim masks, even
 /// when it changes the fragment end. Thus a retry cannot strictly improve
-/// on S_merged + 2*N_shared >= 2*total_usable_raw. Count both mates and
+/// on a score already at the ceiling. Count both mates and
 /// retain definite low-quality bases, including Q0, which can still match.
 fn reopen_ceiling(raw: FragmentView<'_>, open: &FragmentInterpretation, dna: bool) -> i64 {
     let evidence = FragmentEvidenceView::new(raw, open);
@@ -1209,8 +1372,7 @@ fn inner_clip(p: &Hypothesis, q: &Query, role: ReadRole) -> bool {
             >= 3
 }
 
-fn guard_inner(p: &mut Hypothesis, role: ReadRole) {
-    let s = &mut p.sources[0];
+fn guard_inner(s: &mut AlignedSource, role: ReadRole) {
     let i = &mut s.intervals[0];
     if s.orientation.reverses(role) {
         i.reference_start += 2;
@@ -1516,7 +1678,11 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         events: &mut Events,
     ) -> Choices {
-        let mut result = Choices::default();
+        let mut result = Choices {
+            unseen: q.screened,
+            omitted: q.screened,
+            ..Choices::default()
+        };
         let reference = ctx.reference;
         let n = q.bases.len();
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
@@ -1672,6 +1838,7 @@ impl Pipeline {
                     .iter()
                     .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8))
         {
+            result.one_edit = true;
             *bound = (*bound).max(best.score - MARGIN + 1);
         }
         let high = strongest.is_none_or(|(_, high)| high);
@@ -2157,6 +2324,23 @@ impl Pipeline {
                     .max()
                     .unwrap_or(24)
                     .max(24);
+                let retained = found
+                    .hits
+                    .iter()
+                    .filter_map(|h| {
+                        let [s] = h.sources.as_slice() else {
+                            return None;
+                        };
+                        let [r] = s.intervals.as_slice() else {
+                            return None;
+                        };
+                        (s.contig_id == anchor.contig_id
+                            && source_arm(s) == arm
+                            && r.is_match()
+                            && r.length as usize == q.raw.len())
+                        .then_some(c.base_offset + r.reference_start)
+                    })
+                    .collect::<Vec<_>>();
                 let (copies, overlap) = Corridor::local_copies(
                     ctx.reference,
                     &query,
@@ -2164,7 +2348,10 @@ impl Pipeline {
                     gap,
                     ctx.mode == AnalysisMode::Meth,
                     before,
-                    floor,
+                    CopyScope {
+                        floor,
+                        retained: &retained,
+                    },
                 );
                 found.best_overlap = overlap;
                 for (score, pos) in copies {
@@ -2183,9 +2370,14 @@ impl Pipeline {
                     break;
                 }
             }
-            let hits =
-                self.corridor
-                    .rescue(ctx.reference, index, &query, c.base_offset + start, gap);
+            let hits = self.corridor.rescue_side(
+                ctx.reference,
+                index,
+                &query,
+                c.base_offset + start,
+                gap,
+                Some(before),
+            );
             for h in hits {
                 let score = hit_scores(ctx, &query, h).0;
                 if score < 24 {
@@ -2206,7 +2398,11 @@ impl Pipeline {
                 }
             }
         }
+        let shortened = found.hits.len() > witnesses();
         found.rank();
+        if shortened {
+            found.best_overlap = found.best_overlap.max(found.omitted);
+        }
         // Keep the two concordant witnesses even when the global shortlist
         // is filled by equally good distant copies.
         for (score, source) in local {
@@ -2332,6 +2528,19 @@ impl Pipeline {
         } else {
             q.extend(ctx, q.continuation(ctx), &mut continuation_budget())?;
         }
+        if q.joint.is_some() && q.arms.iter().any(|s| s.decision.capped) {
+            let loss = q
+                .arms
+                .iter()
+                .filter_map(Search::loss)
+                .min()
+                .unwrap_or(q.perfect());
+            let spent = q.arms.iter().map(|s| s.continued).sum::<usize>();
+            let mut allowance = (4 * continuation_budget()).saturating_sub(spent);
+            q.close_margin(ctx, None, loss + STABLE, loss + STABLE, &mut allowance)?;
+            q.finish_keys(ctx, loss + STABLE, &mut allowance)?;
+            q.close_margin(ctx, None, loss + MARGIN, loss + STABLE, &mut allowance)?;
+        }
         self.place(q, ctx, events)
     }
 
@@ -2397,8 +2606,7 @@ impl Pipeline {
             // original length the mask, qualities and observations are
             // identical by construction. Even a different length can yield
             // the same retained observations when ends are masked. place()
-            // then reproduces the previous nonempty leader, which cannot
-            // beat itself plus the nonnegative shared-column adjustment.
+            // then reproduces a pool already retained by finish().
             if previous.is_some_and(|(old, prior)| {
                 !prior.hits.is_empty() && old.interpretation.length() == Some(length)
             }) {
@@ -2419,6 +2627,11 @@ impl Pipeline {
                     let mut joint = self.place_single(&mut merged.parts[0], ctx, events)?;
                     if !joint.hits.is_empty() {
                         joint.bound_split_pieces(&merged.parts[0], ctx);
+                        joint.score_consensus(
+                            &merged.parts[0],
+                            ctx,
+                            FragmentEvidenceView::new(job.raw, &job.interpretation),
+                        );
                         joint.reference_length = Some(length);
                         joint.certified = false;
                         return Ok(Some(joint));
@@ -2429,8 +2642,6 @@ impl Pipeline {
         Ok(None)
     }
 
-    /// On a reopen, an empty result also means the original consensus
-    /// was reproduced and cannot lose the strict score comparison.
     fn solve(
         &mut self,
         job: &mut Job<'_>,
@@ -2442,12 +2653,6 @@ impl Pipeline {
         let Some((q1, rest)) = job.parts.split_first_mut() else {
             return Ok(Choices::default());
         };
-        if ctx.mode == AnalysisMode::Dna
-            && let Some(q2) = rest.first()
-            && let Some(pair) = Self::repeated_pair(q1, q2, ctx.reference, gap)
-        {
-            return Ok(pair);
-        }
         let Some(q2) = rest.first_mut() else {
             let mut a = self.place_single(q1, ctx, events)?;
             // A high-quality, independently placed single-read tail has no
@@ -2467,6 +2672,26 @@ impl Pipeline {
             a.bound_split_pieces(q1, ctx);
             return Ok(a);
         };
+        // When both reads span the entire insert, pairing different copies
+        // cannot explain a conflicting base as two independent observations.
+        // Keep such pairs as discordant alternatives to the shared path.
+        let coextensive = ctx.mode == AnalysisMode::Dna
+            && previous
+                .filter(|(_, p)| !p.hits.is_empty())
+                .and_then(|(old, _)| old.interpretation.length())
+                .or(job.interpretation.length())
+                .is_some_and(|length| {
+                    let mask =
+                        FragmentEvidenceView::new(job.raw, &job.interpretation).mapping_mask();
+                    ReadRole::ALL
+                        .into_iter()
+                        .all(|role| mask.range(role).end == length as u64)
+                });
+        let repeated = if ctx.mode == AnalysisMode::Dna && !coextensive {
+            Self::repeated_pair(q1, q2, ctx.reference, gap)
+        } else {
+            None
+        };
         let mut budget = continuation_budget();
         if ctx.mode == AnalysisMode::Meth {
             q1.continue_independently(ctx)?;
@@ -2476,12 +2701,22 @@ impl Pipeline {
         if ctx.mode != AnalysisMode::Meth {
             self.continue_pair(&mut job.parts, &mut placements, ctx, events, &mut budget)?;
         }
+        self.refine_pair(
+            job,
+            &mut placements,
+            ctx,
+            events,
+            gap,
+            previous,
+            &mut budget,
+        )?;
         let [mut a, mut b] = placements;
         let mut retried = false;
+        let mut consensus = None;
         let (concordant, anchored_a, anchored_b) = loop {
             let (q1, q2) = (&job.parts[0], &job.parts[1]);
-            if let Some(joint) = self.try_consensus(job, &a, &b, ctx, events, previous)? {
-                return Ok(joint);
+            if consensus.is_none() {
+                consensus = self.try_consensus(job, &a, &b, ctx, events, previous)?;
             }
             let concordant = a
                 .hits
@@ -2505,7 +2740,9 @@ impl Pipeline {
                 !concordant
                     || !hits.clear_lead()
                     || clipped(hits, q)
-                    || hits.unseen.is_some_and(|u| hits.hits[0].score - u <= 16)
+                    || hits
+                        .unseen
+                        .is_some_and(|u| hits.hits[0].score - u <= STABLE)
             };
             let try_a = needs_rescue(&a, q1);
             let try_b = needs_rescue(&b, q2);
@@ -2533,17 +2770,22 @@ impl Pipeline {
                         && !clipped(&b, q2)
                 })
             {
-                let mut changed = false;
-                for (q, anchored) in job.parts.iter_mut().zip([anchored_a, anchored_b]) {
+                let mut changed = [false; 2];
+                for (m, (q, anchored)) in job
+                    .parts
+                    .iter_mut()
+                    .zip([anchored_a, anchored_b])
+                    .enumerate()
+                {
                     if anchored {
-                        changed |= q.extend(ctx, q.continuation(ctx), &mut budget)?;
+                        changed[m] = q.extend(ctx, q.continuation(ctx), &mut budget)?;
                     }
                 }
-                if changed {
-                    if anchored_a {
+                if changed[0] || changed[1] {
+                    if changed[0] {
                         a = self.place(&job.parts[0], ctx, events)?;
                     }
-                    if anchored_b {
+                    if changed[1] {
                         b = self.place(&job.parts[1], ctx, events)?;
                     }
                     retried = true;
@@ -2560,11 +2802,17 @@ impl Pipeline {
         if a.hits.is_empty() {
             b.bound_split_pieces(q2, ctx);
             b.certified = false;
+            if let Some(pair) = repeated {
+                b.compete(pair);
+            }
             return Ok(b);
         }
         if b.hits.is_empty() {
             a.bound_split_pieces(q1, ctx);
             a.certified = false;
+            if let Some(pair) = repeated {
+                a.compete(pair);
+            }
             return Ok(a);
         }
         // An inward disruption beside a discordant mate may end with
@@ -2573,20 +2821,58 @@ impl Pipeline {
             ctx.mode != AnalysisMode::Dna && !adjacent(&a.hits[0], &b.hits[0], gap);
         let guard_a = discordant_clip || inner_clip(&b.hits[0], q2, ReadRole::R2);
         let guard_b = discordant_clip || inner_clip(&a.hits[0], q1, ReadRole::R1);
-        if guard_a {
-            for l in &mut a.hits {
-                if inner_clip(l, q1, ReadRole::R1) {
-                    guard_inner(l, ReadRole::R1);
+        // Test disjoint spacing on the same guarded ends that will be
+        // emitted. A shared path needs the original observations instead.
+        let guarded = |choices: &Choices, q: &Query, role, guard: bool| {
+            choices
+                .hits
+                .iter()
+                .map(|h| {
+                    (guard && inner_clip(h, q, role)).then(|| {
+                        let mut source = h.sources[0].clone();
+                        guard_inner(&mut source, role);
+                        source
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let ends_a = guarded(&a, q1, ReadRole::R1, guard_a);
+        let ends_b = guarded(&b, q2, ReadRole::R2, guard_b);
+        let evidence = FragmentEvidenceView::new(job.raw, &job.interpretation);
+        let merge = |left: &Hypothesis, right: &Hypothesis| {
+            let (length, sources) = overlap::merge(left, right)?;
+            let inferred = job.interpretation.with_reference_length(length);
+            let mask = FragmentEvidenceView::new(job.raw, &inferred).mapping_mask();
+            // A split seen by just one end must lie outside the other
+            // end's available observations, even before alignment clips.
+            if (left.sources.len() > 1) != (right.sources.len() > 1) {
+                let role = if left.sources.len() > 1 {
+                    ReadRole::R2
+                } else {
+                    ReadRole::R1
+                };
+                let other = if role == ReadRole::R2 { right } else { left };
+                let end = other.sources[0]
+                    .read_ranges(role)
+                    .map(|(_, r)| r.end)
+                    .max()?;
+                if end != mask.range(role).end {
+                    return None;
                 }
             }
-        }
-        if guard_b {
-            for r in &mut b.hits {
-                if inner_clip(r, q2, ReadRole::R2) {
-                    guard_inner(r, ReadRole::R2);
+            // Respect fragment-relative end masks. A path crossing one
+            // needs the independently masked consensus search instead.
+            for role in ReadRole::ALL {
+                let allowed = mask.range(role);
+                if sources.iter().any(|s| {
+                    s.read_ranges(role)
+                        .any(|(_, r)| r.start < allowed.start || r.end > allowed.end)
+                }) {
+                    return None;
                 }
             }
-        }
+            Some((length, sources))
+        };
         let mut result = Choices::default();
         let global = residual::global_split(ctx.mode, ctx.reference.base_count());
         let copies = a.copies.saturating_add(b.copies);
@@ -2596,41 +2882,90 @@ impl Pipeline {
         pairs.clear();
         for (i, left) in a.hits.iter().enumerate() {
             for (j, right) in b.hits.iter().enumerate() {
-                let compatible = adjacent(left, right, gap);
-                let total = left.score + right.score;
-                let score = if compatible {
-                    total
+                // A shared edit or junction can refund more than the raw
+                // pair's deficit. Rank the exact score before truncation.
+                if overlap::possible(left, right)
+                    && let Some((_, sources)) = merge(left, right)
+                {
+                    let score = fragment::score(ctx, evidence, &sources);
+                    pairs.push((Reverse(score), i, j, true));
                 } else {
-                    total + discordant
-                };
-                pairs.push((std::cmp::Reverse(score), i, j, compatible));
+                    let compatible = !coextensive
+                        && agreement(
+                            ends_a[i]
+                                .as_ref()
+                                .unwrap_or_else(|| left.sources.last().unwrap()),
+                            ends_b[j].as_ref().unwrap_or(&right.sources[0]),
+                            gap,
+                        );
+                    let score = fragment::disjoint(left.score, right.score, compatible, discordant);
+                    pairs.push((Reverse(score), i, j, compatible));
+                }
             }
         }
         let discarded = retain_pairs(pairs, 2 * witnesses());
         let (std::cmp::Reverse(best), li, ri, joined) = pairs[0];
-        // A disjoint origin must explain enough of its mate to justify
-        // adding a second source, even when no concordant pair was found.
-        if !joined && best < a.hits[0].score.max(b.hits[0].score) {
-            let (mut single, query) = if a.hits[0].score >= b.hits[0].score {
-                (a, q1)
-            } else {
-                (b, q2)
-            };
-            single.bound_split_pieces(query, ctx);
-            single.certified = false;
-            single.unseen = single.unseen.max(Some(best));
-            return Ok(single);
-        }
-        let mut bounds = [
-            a.pair_bound(&b, anchored_a, gap, discordant),
-            b.pair_bound(&a, anchored_b, gap, discordant),
+        // Intersect the two searches only for an identical insert and
+        // effective observation masks. A clipped shared edge remains an
+        // independent alternative even at this exact insert length.
+        let covered = |length: usize, pool: &Choices| {
+            let inferred = job.interpretation.with_reference_length(length);
+            let mask = FragmentEvidenceView::new(job.raw, &inferred).mapping_mask();
+            ReadRole::ALL
+                .into_iter()
+                .all(|r| {
+                    let range = mask.range(r);
+                    let q = &job.parts[r.index()];
+                    range.end - range.start == q.raw.len() as u64
+                        && q.raw[if r == ReadRole::R1 {
+                            0
+                        } else {
+                            q.raw.len() - 1
+                        }][r.index()]
+                        .map(u64::from)
+                            == Some(range.start)
+                })
+                .then_some(geometry::Covered {
+                    length,
+                    bound: pool.unseen,
+                })
+        };
+        let common = [
+            consensus
+                .as_ref()
+                .and_then(|c| covered(c.reference_length?, c)),
+            previous.and_then(|(j, p)| {
+                (!p.hits.is_empty()).then_some(())?;
+                covered(j.interpretation.length()?, p)
+            }),
         ];
+        let local = gap <= crate::mapper::policy::MAX_LOCAL_GAP;
+        let mut bounds = geometry::bounds(
+            &job.parts,
+            [&a, &b],
+            [anchored_a && local, anchored_b && local],
+            common,
+            ctx,
+            discordant,
+            consensus
+                .iter()
+                .chain(previous.map(|(_, choices)| choices))
+                .chain([&a, &b])
+                .filter_map(|c| c.hits.first().map(|h| h.score))
+                .fold(best, i32::max),
+        );
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot
         // independently refute a better alignment outside that corridor.
         if joined && ctx.mode != AnalysisMode::Dna {
             for (bound, (choices, index)) in bounds.iter_mut().zip([(&a, li), (&b, ri)]) {
-                if choices.hits[index].score < choices.hits[0].score {
+                // A fully observed shared junction pays the global opening
+                // and carries evidence from both ends on the same path.
+                // It never receives the local corridor discount.
+                if choices.hits[index].score < choices.hits[0].score
+                    && !(choices.hits[index].sources.len() > 1
+                        && merge(&a.hits[li], &b.hits[ri]).is_some())
+                {
                     *bound = Some(best);
                 }
             }
@@ -2648,18 +2983,37 @@ impl Pipeline {
                     *bound = (*bound).max(limit);
                 }
             }
-            let mut sources = a.hits[i].sources.clone();
-            let mut right = b.hits[j].sources.iter();
-            if join {
-                let last = sources.last_mut().unwrap();
-                let next = right.next().unwrap();
-                if last.orientation == GenomicOrientation::Forward {
-                    last.intervals.extend_from_slice(&next.intervals);
-                } else {
-                    last.intervals.splice(0..0, next.intervals.iter().copied());
+            let (left, right) = (&a.hits[i], &b.hits[j]);
+            let merged = (join && overlap::possible(left, right))
+                .then(|| merge(left, right))
+                .flatten();
+            let shared = merged.is_some();
+            let sources = if let Some((_, path)) = merged {
+                // Reconstruct only retained paths instead of holding a
+                // quadratic number of CIGARs in the pair workspace.
+                path
+            } else {
+                let mut sources = left.sources.clone();
+                if let Some(guarded) = &ends_a[i] {
+                    sources[0].clone_from(guarded);
                 }
-            }
-            sources.extend(right.cloned());
+                let mut tail = right.sources.clone();
+                if let Some(guarded) = &ends_b[j] {
+                    tail[0].clone_from(guarded);
+                }
+                let mut tail = tail.into_iter();
+                if join {
+                    let last = sources.last_mut().unwrap();
+                    let next = tail.next().unwrap();
+                    if last.orientation == GenomicOrientation::Forward {
+                        last.intervals.extend(next.intervals);
+                    } else {
+                        last.intervals.splice(0..0, next.intervals);
+                    }
+                }
+                sources.extend(tail);
+                sources
+            };
             let mut split_bounds = Vec::new();
             if score == best && ctx.mode != AnalysisMode::Dna && sources.len() > 1 {
                 for (q, role, h, mate) in [
@@ -2678,10 +3032,33 @@ impl Pipeline {
                         global - discordant
                     };
                     let ceiling = q.perfect() + mate.score - open;
+                    let fixed = shared.then(|| fragment::score(ctx, evidence, &mate.sources));
                     split_bounds.resize(sources.len(), [None; 2]);
                     for (s, limit) in sources.iter().zip(&mut split_bounds) {
                         let limit = &mut limit[role.index()];
-                        *limit = q.split_bound(s, role, ceiling);
+                        *limit = q.split_bound(s, role, 0).map(|negative_loss| {
+                            let separate = ceiling + negative_loss;
+                            let Some(fixed) = fixed else { return separate };
+                            let other = if role == ReadRole::R1 { q2 } else { q1 };
+                            let common = fragment::split_ceiling(
+                                [q.perfect(), other.perfect()],
+                                fixed,
+                                global,
+                                -negative_loss,
+                            );
+                            // Moving a private wing leaves the other arm
+                            // overlapping its mate. A disjoint local split
+                            // can compete only if this arm can also move.
+                            let private = s.read_ranges(role).next().is_some()
+                                && s.intervals
+                                    .iter()
+                                    .all(|r| r.read_start[1 - role.index()].is_none());
+                            if private {
+                                common
+                            } else {
+                                separate.max(common)
+                            }
+                        });
                         result.unseen = result.unseen.max(*limit);
                     }
                 }
@@ -2694,7 +3071,46 @@ impl Pipeline {
                 split_bounds,
             });
         }
-        result.certified = concordant && a.certified && b.certified && result.clear_lead();
+        // A single mate has no second origin or clip opening for its
+        // missing partner. Keep its other witnesses if it can win.
+        let certified = concordant && a.certified && b.certified;
+        let singles = geometry::single_limits(
+            &job.parts,
+            [&a, &b],
+            [anchored_a && local, anchored_b && local],
+            bounds,
+            discarded.as_ref(),
+            best,
+        );
+        for (m, (mut single, q)) in [(a, q1), (b, q2)].into_iter().enumerate() {
+            if single.hits[0].score >= best {
+                single.bound_split_pieces(q, ctx);
+                let mut limits = [result.unseen.max(single.unseen); 2];
+                limits[m] = singles[m];
+                single.hits[0].unseen = Some(limits);
+            } else {
+                single.hits.truncate(1);
+            }
+            result.unseen = result.unseen.max(single.unseen);
+            result.hits.append(&mut single.hits);
+        }
+        result.hits.sort_by(emit::compare);
+        if let Some(pair) = repeated {
+            result.compete(pair);
+        }
+        if let Some(mut joint) = consensus {
+            joint.compete(result);
+            result = joint;
+        }
+        if let Some(best) = result.hits.first() {
+            for run in best.sources.iter().flat_map(|s| &s.intervals) {
+                if let [Some(x), Some(y)] = run.read_start {
+                    result.reference_length = Some(x as usize + y as usize + 1);
+                    break;
+                }
+            }
+        }
+        result.certified = certified && result.clear_lead();
         Ok(result)
     }
 
@@ -2760,6 +3176,14 @@ impl Pipeline {
         let mut job = job;
         let mut result = self.initial_placement(&mut job, ctx, gap, events)?;
         let mut interpretation = job.interpretation;
+        if let [q] = job.parts.as_mut_slice()
+            && !q.single_role
+        {
+            let open = interpretation
+                .without_direct_overlap()
+                .unwrap_or(interpretation);
+            result.score_consensus(q, ctx, FragmentEvidenceView::new(job.raw, &open));
+        }
         #[cfg(feature = "diagnostics")]
         let mut chosen = &job;
         let mut retry;
@@ -2801,7 +3225,7 @@ impl Pipeline {
                         .raw
                         .reads()
                         .any(|r| r.sequence().iter().any(|b| b.eq_ignore_ascii_case(&b'N'))));
-            let merged = result.hits.first().map(merged_score);
+            let merged = result.hits.first().map(|h| i64::from(h.score));
             // A certificate is conditional on the selected insert length.
             // Compare Open before using it to dismiss a longer geometry.
             let shortened = job
@@ -2810,21 +3234,19 @@ impl Pipeline {
                 .is_none_or(|q| job.raw.reads().any(|r| r.sequence().len() > q.raw.len()));
             let can_improve = (shortened || needs_reopen)
                 && merged.is_none_or(|score| score < reopen_ceiling(job.raw, &open, dna));
-            if (needs_reopen && (dna || can_improve)) || (shortened && can_improve) {
+            if (needs_reopen && (dna || can_improve))
+                || (shortened && can_improve)
+                || job.alternate_insert(open, &result, ctx, gap)
+            {
                 events.reopen = true;
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::separated_fallback();
                 retry = Job::new(job.raw, open);
                 self.search(std::slice::from_mut(&mut retry), ctx)?;
-                let previous = (!dna && job.parts.len() == 1).then_some((&job, &result));
+                let previous = (job.parts.len() == 1).then_some((&job, &result));
                 let separated = self.solve(&mut retry, ctx, gap, events, previous)?;
-                if separated
-                    .hits
-                    .first()
-                    .is_some_and(|h| merged.is_none_or(|s| i64::from(h.score) > s))
-                {
+                if result.compete(separated) {
                     interpretation = open;
-                    result = separated;
                     #[cfg(feature = "diagnostics")]
                     {
                         chosen = &retry;
@@ -3134,26 +3556,6 @@ mod tests {
     }
 
     #[test]
-    fn conditional_mate_bound_preserves_the_overlapping_rival() {
-        let found = Choices {
-            unseen: Some(186),
-            best_overlap: Some(181),
-            ..Choices::default()
-        };
-        let mate = Choices {
-            hits: vec![Hypothesis {
-                score: 188,
-                sources: vec![],
-                unseen: None,
-                split_bounds: vec![],
-            }],
-            ..Choices::default()
-        };
-        assert_eq!(found.pair_bound(&mate, true, 500, -60), Some(369));
-        assert_eq!(found.pair_bound(&mate, false, 500, -60), Some(374));
-    }
-
-    #[test]
     fn shrinking_budget_keeps_affordable_whole_runs() {
         let mut arm = RepeatPlan {
             arm: 0,
@@ -3279,7 +3681,7 @@ mod tests {
                         best = best.min(cost);
                     }
                 }
-                let (cost, selected) = disjoint_runs(&keys, &costs, target);
+                let (cost, selected) = disjoint_runs(&keys, &costs, target, false);
                 assert_eq!(cost, best);
                 if cost == usize::MAX {
                     assert_eq!(selected, 0);
@@ -3527,7 +3929,7 @@ mod tests {
             .solve(&mut job, ctx, 500, &mut events, None)
             .unwrap();
         assert_eq!(result.reference_length, Some(TEMPLATE.len()));
-        assert_eq!(result.hits[0].score, 2 * TEMPLATE.len() as i32);
+        assert_eq!(result.hits[0].score, 2 * 2 * 85);
     }
 
     #[test]
@@ -3599,7 +4001,7 @@ mod tests {
             .unwrap()
     }
 
-    const TEMPLATE: &[u8] = b"CGTTGAGCGACCATAAGATCCCACGAGTTAAAGTAATCGTCGGACTTTCGTGTGTGTCTACCTTGTACAGAAACTAAAGGCCAGGTATAGTTCAGCTAGGTAAGGGCTTAGCGATTCGCGGCTACATGTAGAAGTCACTACCGATCATATAGTTTGCAGA";
+    pub(super) const TEMPLATE: &[u8] = b"CGTTGAGCGACCATAAGATCCCACGAGTTAAAGTAATCGTCGGACTTTCGTGTGTGTCTACCTTGTACAGAAACTAAAGGCCAGGTATAGTTCAGCTAGGTAAGGGCTTAGCGATTCGCGGCTACATGTAGAAGTCACTACCGATCATATAGTTTGCAGA";
 
     #[test]
     fn keyless_orientation_withholds_only_imperfect_winners() {
@@ -3769,7 +4171,7 @@ mod tests {
     }
 
     #[test]
-    fn a_certified_short_consensus_cannot_discard_informative_raw_tails() {
+    fn a_perfect_representative_cannot_discard_informative_raw_tails() {
         // Earlier cycles select opposite halves of the shared repeat.
         // The short mosaic exists exactly once, while each full mate
         // identifies a different end of the long concordant insert.
@@ -3818,8 +4220,11 @@ mod tests {
             let short = pipeline
                 .solve(&mut job, ctx, 500, &mut events, None)
                 .unwrap();
-            assert!(short.certified);
             assert_eq!(short.hits[0].score, 160);
+            // A unique exact representative does not resolve the
+            // disagreement between the two observations.
+            assert!(short.clear_lead());
+            assert_eq!(short.hits[0].sources[0].contig_id, 0);
             let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
             assert!(events.reopen);
             let record = record.as_record();
@@ -4026,7 +4431,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_counts_only_open_mask_observations_and_shared_matches() {
+    fn reopen_counts_only_open_mask_observations() {
         use crate::fragment::End3p;
         let mut template = TEMPLATE.to_vec();
         template[30] = b'N'; // R1 only
@@ -4046,38 +4451,6 @@ mod tests {
                 .unwrap();
             assert_eq!(reopen_ceiling(raw, &open, false), 2 * count);
         }
-        let arm = Arm {
-            orientation: GenomicOrientation::Forward,
-            chemistry: ChemistryComparison::C2T,
-        };
-        let interval = |op, read_start| AlignedInterval {
-            op,
-            read_start,
-            length: 3,
-            reference_start: 0,
-        };
-        let both = [Some(0), Some(2)];
-        let mut result = Choices::default();
-        result.offer(
-            56,
-            vec![
-                emit::source(
-                    0,
-                    arm,
-                    vec![interval(MATCH, both), interval(AlignedOp::Insertion, both)],
-                ),
-                emit::source(
-                    1,
-                    arm,
-                    vec![
-                        interval(AlignedOp::Deletion, [None; 2]),
-                        interval(MATCH, [Some(0), None]),
-                        interval(MATCH, both),
-                    ],
-                ),
-            ],
-        );
-        assert_eq!(merged_score(&result.hits[0]), 56 + 2 * 6);
     }
 
     #[test]
@@ -4112,20 +4485,27 @@ mod tests {
         pipeline
             .search(std::slice::from_mut(&mut open), ctx)
             .unwrap();
-        let prior = pipeline
+        let mut prior = pipeline
             .solve(&mut job, ctx, 500, &mut events, None)
             .unwrap();
+        prior.score_consensus(
+            &job.parts[0],
+            ctx,
+            FragmentEvidenceView::new(raw, &open.interpretation),
+        );
         let remapped = pipeline
             .solve(&mut open, ctx, 500, &mut events, None)
             .unwrap();
         assert_eq!(remapped.reference_length, Some(TEMPLATE.len()));
         assert_eq!(prior.hits[0].score, remapped.hits[0].score);
         assert_eq!(prior.hits[0].sources, remapped.hits[0].sources);
-        assert!(merged_score(&prior.hits[0]) < reopen_ceiling(raw, &open.interpretation, false));
+        assert!(i64::from(prior.hits[0].score) < reopen_ceiling(raw, &open.interpretation, false));
         let reused = pipeline
             .solve(&mut open, ctx, 500, &mut events, Some((&job, &prior)))
             .unwrap();
-        assert!(reused.hits.is_empty());
+        assert!(!reused.hits.is_empty());
+        assert!(!prior.compete(reused));
+        assert_eq!(prior.hits.len(), remapped.hits.len());
     }
 
     #[test]
@@ -4167,11 +4547,12 @@ mod tests {
                 pipeline
                     .search(std::slice::from_mut(&mut job), ctx)
                     .unwrap();
-                let merged = pipeline
+                let mut merged = pipeline
                     .solve(&mut job, ctx, 500, &mut Events::default(), None)
                     .unwrap();
+                merged.score_consensus(&job.parts[0], ctx, FragmentEvidenceView::new(raw, &open));
                 assert!(!merged.clear_lead());
-                let score = merged_score(&merged.hits[0]);
+                let score = i64::from(merged.hits[0].score);
                 assert_eq!(score == reopen_ceiling(raw, &open, false), exact);
                 let mut events = Events::default();
                 pipeline.finish(job, ctx, 500, &mut events).unwrap();
