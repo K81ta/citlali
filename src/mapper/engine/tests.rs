@@ -640,7 +640,7 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
 }
 
 #[test]
-fn only_a_clean_diagonal_can_skip_affine_competition_at_this_margin() {
+fn a_single_diagonal_can_certify_isolated_substitutions_and_a_terminal_clip() {
     let seq = dna(2048);
     let (reference, search) = fixture(&seq, 1800, ARM);
     let reads: Vec<_> = [0, 1, 2, 8]
@@ -673,7 +673,8 @@ fn only_a_clean_diagonal_can_skip_affine_competition_at_this_margin() {
         config,
         |i, table, d, _| {
             let best = table.iter().find(|c| c.projected_start == 400).unwrap();
-            assert_eq!(d.certificate.certified, i == 0, "{i}: {d:?}");
+            assert_eq!(table.len(), 1);
+            assert!(d.certificate.certified, "{i}: {d:?}");
             assert_eq!(best.score, [0, -8, -16, -22][i]);
             assert_eq!(best.trim, if i == 3 { 8 } else { 0 });
             seen += 1;
@@ -716,10 +717,9 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         config,
         |i, table, d, _| {
             if i < 2 {
-                // Every examined span here admits a cross-chemistry refund.
-                assert!(!d.certificate.certified);
+                assert!(d.certificate.certified);
                 assert_eq!(table.iter().count(), 0);
-                assert_eq!(d.exhausted_cost, 0);
+                assert_eq!(d.exhausted_cost, [16, 24][i]);
             } else {
                 assert!(!d.certificate.certified);
                 assert!(table
@@ -758,7 +758,7 @@ fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
         &[],
         config,
         |_, table, d, _| {
-            assert!(d.capped && !d.certificate.certified);
+            assert!(d.capped && d.certificate.certified);
             assert!(table
                 .iter()
                 .any(|c| c.projected_start == 0 && c.score == -8));

@@ -560,7 +560,14 @@ mod tests {
         let reference = reference(&[seq.as_slice(), b"GG"].concat());
         let raw = [&seq[..30], b"A", &seq[30..]].concat();
         let q = query(OT, &raw);
-        let hit = Corridor::default().align(&reference, &q, 0).unwrap();
+        let hit = Corridor::default()
+            .align(
+                &reference,
+                &q,
+                &super::super::banded_sw::Profile::new(&q),
+                0,
+            )
+            .unwrap();
         let mut a = verify(&reference, &q, 0);
         a.aligned = Some(&hit);
         let b = verify(&reference, &q, 1);
@@ -639,9 +646,9 @@ mod tests {
     }
 
     #[test]
-    fn refundable_cpg_disruptions_do_not_certify_an_unseen_copy() {
+    fn cpg_refunds_apply_to_verification_but_keep_seed_weights() {
         use super::super::{
-            certificate::{disruption_cost, Model, Schedule},
+            certificate::disruption_cost,
             keys::{Key, Status},
         };
         let reference = reference(&b"CG".repeat(20));
@@ -649,24 +656,14 @@ mod tests {
             Key::interval(0, 20, Status::BrokenZeroHits),
             Key::interval(20, 40, Status::ExaminedComplete),
         ];
-        let model = Model {
-            perfect_score: 80,
-            max_mate_bonus: 0,
-            min_open_cost: 8,
-            threshold: 6,
-        };
         for arm in [OT, CTOB] {
             let q = query(arm, &b"TA".repeat(20));
             let e = verify(&reference, &q, 0).evidence;
             assert!(e.cost > 0);
             assert_eq!(neutral_score(&q, 0, &e, &reference), 80);
-            let mut schedule = Schedule::default();
-            let costs = q.disruption_penalties(true);
-            schedule.prepare(&keys, &costs[..40]);
-            assert_eq!(disruption_cost(&keys, 0..40, &costs), 0);
-            let losses = schedule.losses(&keys, model);
-            assert_eq!(losses, (0, 0));
-            assert!(!model.decide(losses, Some(80), None, false, false).certified);
+            // A refund needs reference context. Treating every possible
+            // A/T refund as free would erase almost every seed weight.
+            assert!(disruption_cost(&keys, 0..40, q.penalties()) > 0);
         }
     }
 

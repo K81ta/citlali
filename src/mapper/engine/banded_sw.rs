@@ -14,8 +14,8 @@ const OPEN: i16 = 8;
 pub(super) const GAP_OPEN: i32 = OPEN as i32;
 
 /// A deletion costs at least OPEN. An insertion also loses a match.
-pub(super) fn competitive(perfect: i32, best: i32, margin: i32) -> bool {
-    perfect.saturating_sub(GAP_OPEN) >= best.saturating_sub(margin)
+pub(super) fn competitive(perfect: i32, best: i32) -> bool {
+    perfect.saturating_sub(GAP_OPEN) >= best
 }
 const EXTEND: i16 = 2;
 // Local scores never exceed the score of a perfect query. All subtractions
@@ -65,26 +65,8 @@ impl Profile {
         result
     }
 
-    /// Both conversion alphabets, including fully refunded CpG
-    /// mismatches, preserve the purine/pyrimidine distinction.
-    pub(super) fn relaxed(query: &Prepared) -> Self {
-        let mut profile = Self::new(query);
-        for digit in &mut profile.q[W..W + profile.len] {
-            *digit = relaxed_digit(*digit, query.arm.chemistry);
-        }
-        profile
-    }
-
     pub(super) fn bases(&self) -> &[u8] {
         &self.q[W..W + self.len]
-    }
-}
-
-fn relaxed_digit(digit: u8, chemistry: ChemistryComparison) -> u8 {
-    match (chemistry, digit) {
-        (ChemistryComparison::C2T, 2) => 1,
-        (ChemistryComparison::G2A, 2) => 3,
-        _ => digit,
     }
 }
 
@@ -123,6 +105,8 @@ pub(super) fn alternate_start(
     reference: &CanonicalReference,
     query: &Prepared,
     hit: &Hit,
+    profile: &Profile,
+    scratch: &mut Vec<u8>,
 ) -> Option<Hit> {
     if query.arm.chemistry != ChemistryComparison::Dna
         || hit
@@ -150,15 +134,15 @@ pub(super) fn alternate_start(
     for (base, pos) in window.iter_mut().zip(first..hit.reference.end) {
         *base = convert(reference.base_at(pos).ok()?, ChemistryComparison::Dna);
     }
-    let profile = Profile::new(query);
     let projected = (hit.reference.start - first) as isize - hit.read.start as isize;
-    let band = Band::new(&profile, &window, projected);
-    let mut scratch = vec![0; (profile.len * WIDTH).div_ceil(2)];
-    let end = band.fill::<true, true>(&mut scratch, hit.read.clone(), last);
+    let band = Band::new(profile, &window, projected);
+    scratch.clear();
+    scratch.resize((profile.len * WIDTH).div_ceil(2), 0);
+    let end = band.fill::<true, true>(scratch, hit.read.clone(), last);
     if i32::from(end.score) != hit.score {
         return None;
     }
-    let trace = band.trace_from(&scratch, end)?;
+    let trace = band.trace_from(scratch, end)?;
     let start = first + trace.reference.start as u64;
     debug_assert_eq!(trace.read, hit.read);
     debug_assert_ne!(start, hit.reference.start);
@@ -193,19 +177,6 @@ impl<'a> Band<'a> {
             reverse,
             origin,
         }
-    }
-
-    pub(super) fn relaxed_score(&self, profile: &Profile, chemistry: ChemistryComparison) -> i32 {
-        let mut reverse = self.reverse;
-        for digit in &mut reverse[..self.profile.len + 2 * W] {
-            *digit = relaxed_digit(*digit, chemistry);
-        }
-        Band {
-            profile,
-            reverse,
-            origin: self.origin,
-        }
-        .score()
     }
 
     #[inline]
@@ -470,22 +441,6 @@ mod tests {
     use super::*;
     use crate::mapper::engine::{Arm, GenomicOrientation};
 
-    #[test]
-    fn relaxed_screen_preserves_cross_chemistry_refunds() {
-        for chemistry in [ChemistryComparison::C2T, ChemistryComparison::G2A] {
-            let arm = Arm {
-                orientation: GenomicOrientation::Forward,
-                chemistry,
-            };
-            let query = Prepared::new(arm, &b"TA".repeat(20), &[40; 40], &[8; 256]);
-            let profile = Profile::new(&query);
-            let reference = b"CG".map(|b| convert(b, chemistry)).repeat(20);
-            let band = Band::new(&profile, &reference, 0);
-            assert!(band.score() < 80);
-            assert_eq!(band.relaxed_score(&Profile::relaxed(&query), chemistry), 80);
-        }
-    }
-
     fn check(raw: &[u8], reference: &[u8], shift: isize, costs: &[u8]) -> Option<Trace> {
         let arm = Arm {
             orientation: GenomicOrientation::Forward,
@@ -581,15 +536,19 @@ mod tests {
             reference: 6..6 + (raw.len() - 1) as u64,
             ops,
         };
-        let deletion = alternate_start(&reference, &query, &insertion).unwrap();
+        let profile = Profile::new(&query);
+        let mut scratch = Vec::new();
+        let deletion =
+            alternate_start(&reference, &query, &insertion, &profile, &mut scratch).unwrap();
         assert_eq!(deletion.reference, 4..insertion.reference.end);
         assert!(deletion.ops.contains(&AlignedOp::Deletion));
-        let recovered = alternate_start(&reference, &query, &deletion).unwrap();
+        let recovered =
+            alternate_start(&reference, &query, &deletion, &profile, &mut scratch).unwrap();
         assert_eq!(recovered, insertion);
         let length = (raw.len() + 1) as u64;
         insertion.reference.start += length;
         insertion.reference.end += length;
-        assert!(alternate_start(&reference, &query, &insertion).is_none());
+        assert!(alternate_start(&reference, &query, &insertion, &profile, &mut scratch).is_none());
     }
 
     #[test]

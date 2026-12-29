@@ -36,14 +36,13 @@ impl Hit {
 
 #[derive(Default)]
 pub(crate) struct Corridor {
-    canonical: Vec<u8>,
     converted: Vec<u8>,
     heads: Vec<u16>,
     votes: Vec<u16>,
     peaks: Vec<(Reverse<u16>, u64)>,
     screens: Vec<(Reverse<i32>, u64)>,
     postings: Vec<u64>,
-    scratch: Vec<u8>,
+    pub(super) scratch: Vec<u8>,
     hits: Vec<Hit>,
     dp_calls: u64,
 }
@@ -88,8 +87,7 @@ impl Corridor {
 
     pub(super) fn heap_bytes(&self) -> usize {
         use crate::runtime::memory::vec_bytes;
-        vec_bytes(&self.canonical)
-            + vec_bytes(&self.converted)
+        vec_bytes(&self.converted)
             + vec_bytes(&self.heads)
             + vec_bytes(&self.votes)
             + vec_bytes(&self.peaks)
@@ -111,42 +109,28 @@ impl Corridor {
         window: Range<u64>,
         chemistry: ChemistryComparison,
     ) -> bool {
-        self.canonical.clear();
+        self.converted.clear();
         let start = window.start - reference.contigs()[id].base_offset;
-        if reference
+        reference
             .append_sequence(
                 id as u64,
                 start,
                 window.end - window.start,
-                &mut self.canonical,
-                |b| b,
+                &mut self.converted,
+                |b| convert(b, chemistry),
             )
-            .is_err()
-        {
-            return false;
-        }
-        self.converted.clear();
-        self.converted
-            .extend(self.canonical.iter().map(|&b| convert(b, chemistry)));
-        true
+            .is_ok()
     }
 
     /// A single projected seed may overhang either edge of a contig.
-    #[cfg(test)]
-    pub(crate) fn align(
+    pub(super) fn align(
         &mut self,
         reference: &CanonicalReference,
         query: &Prepared,
+        profile: &Profile,
         projected_start: i64,
     ) -> Option<Hit> {
-        self.align_above(
-            reference,
-            query,
-            &Profile::new(query),
-            None,
-            projected_start,
-            0,
-        )
+        self.align_above(reference, query, profile, projected_start, 0)
     }
 
     pub(super) fn align_above(
@@ -154,7 +138,6 @@ impl Corridor {
         reference: &CanonicalReference,
         query: &Prepared,
         profile: &Profile,
-        relaxed: Option<&Profile>,
         projected_start: i64,
         floor: i32,
     ) -> Option<Hit> {
@@ -182,15 +165,8 @@ impl Corridor {
             (projected_start - origin as i64) as isize,
         );
         self.dp_calls += 1;
-        // Only reject a window if no path can reach the margin, even
-        // granting free conversions under both chemistries simultaneously.
-        if let Some(upper) = relaxed
-            && band.relaxed_score(upper, query.arm.chemistry) < floor
-        {
-            return None;
-        }
         let score = band.score();
-        if relaxed.is_none() && score < floor {
+        if score < floor {
             return None;
         }
         band.finish(score, &mut self.scratch)
@@ -300,13 +276,15 @@ impl Corridor {
         neutral: bool,
         before: bool,
         floor: i32,
-    ) -> Vec<(i32, u64)> {
+    ) -> impl Iterator<Item = (i32, u64)> + use<> {
+        let mut copies = [(23, 0); 4];
+        let valid = |copies: [(i32, u64); 4]| copies.into_iter().filter(|&(score, _)| score >= 24);
         let Some((_, bounds)) = contig(reference, anchor) else {
-            return vec![];
+            return valid(copies);
         };
         let n = query.bases().len() as u64;
         if gap > LOCAL || bounds.end - bounds.start < n {
-            return vec![];
+            return valid(copies);
         }
         let lo = anchor.saturating_sub(gap).max(bounds.start);
         let hi = (anchor + gap).min(bounds.end - n);
@@ -314,7 +292,8 @@ impl Corridor {
         // Screen packed words before constructing full mismatch masks.
         // Even on the opposite chemistry a refund is only possible at
         // A/G or T/C. Allow those for free here and verify survivors.
-        let mut blocks = Vec::with_capacity((n as usize).div_ceil(16));
+        let mut blocks = [(0, 0, [0; 4]); MAX_BASES.div_ceil(16)];
+        let blocks = &mut blocks[..(n as usize).div_ceil(16)];
         for (w, bases) in query.bases().chunks(16).enumerate() {
             let mut accept = 0;
             let mut active = 0;
@@ -335,12 +314,13 @@ impl Corridor {
                     *plane |= u64::from((penalty >> k) & 1) << shift;
                 }
             }
-            blocks.push((accept, active, costs));
+            blocks[w] = (accept, active, costs);
         }
-        let mut copies = Vec::with_capacity(4);
         let split = (anchor + u64::from(before)).min(hi + 1);
-        for range in [lo..split, split..hi + 1] {
-            let mut hits = [(23, 0); 2];
+        for (range, hits) in [lo..split, split..hi + 1]
+            .into_iter()
+            .zip(copies.as_chunks_mut::<2>().0)
+        {
             'starts: for pos in range {
                 let ceiling = (perfect - hits[1].0.max(floor - 1)).max(0) as u32;
                 let mut cost = 0;
@@ -379,9 +359,8 @@ impl Corridor {
                     }
                 }
             }
-            copies.extend(hits.into_iter().filter(|&(score, _)| score >= 24));
         }
-        copies
+        valid(copies)
     }
 
     pub(crate) fn rescue(
@@ -598,7 +577,8 @@ mod tests {
                     let q = Prepared::new(arm, &raw, &[30; 75], &[7; 256]);
                     let neutral = chemistry != ChemistryComparison::Dna;
                     let hits =
-                        Corridor::local_copies(&f.reference, &q, 501, 200, neutral, before, 120);
+                        Corridor::local_copies(&f.reference, &q, 501, 200, neutral, before, 120)
+                            .collect::<Vec<_>>();
                     assert!(hits
                         .iter()
                         .any(|&(score, pos)| pos == target as u64 && score >= 143));
@@ -615,7 +595,7 @@ mod tests {
             true,
             150,
         );
-        assert_eq!(copies, [(160, 701), (160, 1053)]);
+        assert!(copies.eq([(160, 701), (160, 1053)]));
     }
 
     #[test]
@@ -631,8 +611,10 @@ mod tests {
         let hits = work.rescue(&f.reference, &f.index, &query, 80, 6500);
         assert_eq!(hits[0].reference, 6501..6621);
         assert!(!work.postings.is_empty());
-        assert!(work.canonical.len() <= 120 + 2 * W);
-        let hit = work.align(&f.reference, &query, 6502).unwrap();
+        assert!(work.converted.len() <= 120 + 2 * W);
+        let hit = work
+            .align(&f.reference, &query, &Profile::new(&query), 6502)
+            .unwrap();
         assert_eq!(hit.reference, 6501..6621);
     }
 

@@ -182,10 +182,10 @@ fn retains_source(selected: &AlignedSource, rival: &Hypothesis) -> bool {
 fn conversion_violations(
     record: &FragmentRecord<&[u8]>,
     reference: &CanonicalReference,
-    placement: &Hypothesis,
+    sources: &[AlignedSource],
 ) -> u64 {
     let mut violations = 0;
-    for source in &placement.sources {
+    for source in sources {
         let base = reference.contigs()[source.contig_id as usize].base_offset;
         for run in source.intervals.iter().filter(|i| i.is_match()) {
             for role in ReadRole::ALL {
@@ -229,6 +229,14 @@ fn display_copy<'a>(
     #[cfg(feature = "diagnostics")] unseen_bound: Option<i32>,
     #[cfg(feature = "diagnostics")] margin: i32,
 ) -> Option<&'a Hypothesis> {
+    #[cfg(feature = "diagnostics")]
+    let sources = &best.sources;
+    #[cfg(not(feature = "diagnostics"))]
+    let sources = if best.sources.is_empty() {
+        &record.sources
+    } else {
+        &best.sources
+    };
     let same_layout = |a: &AlignedSource, b: &AlignedSource| {
         a.intervals.len() == b.intervals.len()
             && a.intervals.iter().enumerate().all(|(i, x)| {
@@ -247,28 +255,28 @@ fn display_copy<'a>(
     };
     let same_copy_layout = |r: &Hypothesis| {
         r.score == best.score
-            && r.sources.len() == best.sources.len()
+            && r.sources.len() == sources.len()
             && r.sources
                 .iter()
-                .zip(&best.sources)
+                .zip(sources)
                 .all(|(a, b)| same_layout(a, b))
     };
     let (other, violations) = close
         .iter()
         .filter(|r| same_copy_layout(r))
-        .map(|r| (r, conversion_violations(record, reference, r)))
+        .map(|r| (r, conversion_violations(record, reference, &r.sources)))
         .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(a, b)))?;
-    let display = (violations < conversion_violations(record, reference, best)).then_some(other);
+    let display = (violations < conversion_violations(record, reference, sources)).then_some(other);
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::state_dependent_mask(|| {
         // Count physical columns withheld solely because retention cannot
         // break a three-letter tie. Exact repeats still compete in both
         // interpretations. No comparison here changes the selected record.
         let shown = display.unwrap_or(best);
-        let fewest = conversion_violations(record, reference, shown);
+        let fewest = conversion_violations(record, reference, &shown.sources);
         let (incompatible, others): (Vec<_>, Vec<_>) =
             std::iter::once(best).chain(close).partition(|r| {
-                same_copy_layout(r) && conversion_violations(record, reference, r) > fewest
+                same_copy_layout(r) && conversion_violations(record, reference, &r.sources) > fewest
             });
         if incompatible.is_empty() {
             return 0;
@@ -565,6 +573,7 @@ pub(crate) fn capture<'a>(
         {
             diagnostics.fragment = Some(ev);
         }
+        #[cfg(feature = "diagnostics")]
         let display = if record.equal_best_distinct_identity
             && best
                 .sources
@@ -576,19 +585,29 @@ pub(crate) fn capture<'a>(
                 reference,
                 best,
                 &rivals[..close],
-                #[cfg(feature = "diagnostics")]
                 unseen_bound,
-                #[cfg(feature = "diagnostics")]
                 margin,
             )
         } else {
             None
         };
-        for (index, mut selected) in std::mem::take(&mut best.sources).into_iter().enumerate() {
-            let bounds = best.bounds(index, &selected, unseen_bound);
+        let mut sources = std::mem::take(&mut best.sources);
+        // Insertion masking can repartition intervals. Only these ties
+        // need the original layout when display selection is deferred.
+        #[cfg(not(feature = "diagnostics"))]
+        if record.equal_best_distinct_identity
+            && sources.iter().any(|s| {
+                s.chemistry != ChemistryComparison::Dna
+                    && s.intervals.iter().any(|i| i.op == AlignedOp::Insertion)
+            })
+        {
+            best.sources.clone_from(&sources);
+        }
+        for (index, selected) in sources.iter_mut().enumerate() {
+            let bounds = best.bounds(index, selected, unseen_bound);
             let competitor = rivals
                 .iter()
-                .filter(|r| !retains_source(&selected, r))
+                .filter(|r| !retains_source(selected, r))
                 .map(|r| r.score)
                 .max();
             let bound = bounds[0].max(bounds[1]);
@@ -597,42 +616,48 @@ pub(crate) fn capture<'a>(
                 best.score,
                 competitor,
                 bound,
-                aligned(&selected),
+                aligned(selected),
                 margin,
                 count,
             );
-            support.unresolved_competitor |= periodic_competitor(&selected, reference, |role| {
+            support.unresolved_competitor |= periodic_competitor(selected, reference, |role| {
                 record.raw_read(role).map(|r| r.sequence)
             });
             selected.tied = competitor == Some(best.score);
             selected.mapq = support.mapq(selected.tied);
-            mask_insertions(&record, &mut selected);
+            mask_insertions(&record, selected);
             let blocked = bounds.map(|b| b.is_some_and(|s| best.score.saturating_sub(s) < margin));
             if blocked != [true, true] && support.support_cap >= MIN_CORRESPONDENCE_QUALITY {
                 selected.acceptance = if close == 0 && blocked == [false, false] {
                     Some(BaseAcceptance::Unrivaled)
                 } else {
-                    let shared = shared_ranges(&selected, &rivals[..close], blocked);
+                    let shared = shared_ranges(selected, &rivals[..close], blocked);
                     selected.has_shared_coordinates = !shared.is_empty();
                     (!shared.is_empty()).then_some(BaseAcceptance::Shared(shared))
                 };
             }
             #[cfg(any(test, feature = "diagnostics"))]
             diagnostics.sources.push(support);
-            record.sources.push(selected);
         }
+        record.sources = sources;
         // A tied mate still supplies a duplicate endpoint when its partner
         // is placed. Only a fragment without a key or any accepted bases
         // can safely use retention to choose its displayed coordinates.
-        if let Some(display) = display
-            && record.is_unplaced_by_ties()
-            && record.sources.iter().all(|s| s.acceptance.is_none())
-        {
-            for (selected, shown) in record.sources.iter_mut().zip(&display.sources) {
-                selected.contig_id = shown.contig_id;
-                selected.orientation = shown.orientation;
-                selected.chemistry = shown.chemistry;
-                selected.intervals.clone_from(&shown.intervals);
+        if record.is_unplaced_by_ties() && record.sources.iter().all(|s| s.acceptance.is_none()) {
+            #[cfg(not(feature = "diagnostics"))]
+            let display = record
+                .sources
+                .iter()
+                .any(|s| s.chemistry != ChemistryComparison::Dna)
+                .then(|| display_copy(&record, reference, best, &rivals[..close]))
+                .flatten();
+            if let Some(display) = display {
+                for (selected, shown) in record.sources.iter_mut().zip(&display.sources) {
+                    selected.contig_id = shown.contig_id;
+                    selected.orientation = shown.orientation;
+                    selected.chemistry = shown.chemistry;
+                    selected.intervals.clone_from(&shown.intervals);
+                }
             }
         }
         #[cfg(any(test, feature = "diagnostics"))]

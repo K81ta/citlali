@@ -135,20 +135,6 @@ impl Prepared {
         &self.penalties[..self.len]
     }
 
-    /// A cross-chemistry CpG refund can erase the entire mismatch cost.
-    /// Before the reference is known any such column may disrupt a key for free.
-    pub(super) fn disruption_penalties(&self, neutral: bool) -> [u8; MAX_BASES] {
-        let mut costs = self.penalties;
-        if neutral {
-            for (i, cost) in costs[..self.len].iter_mut().enumerate() {
-                if self.refundable[i / 64] & (1 << (i % 64)) != 0 {
-                    *cost = 0;
-                }
-            }
-        }
-        costs
-    }
-
     /// Limit is an inclusive penalty ceiling. A pruned arm has no exact score.
     pub(crate) fn verify(
         &self,
@@ -274,7 +260,8 @@ impl ScoreWord {
 }
 
 pub(super) struct NeutralProfile {
-    words: Vec<ScoreWord>,
+    words: [ScoreWord; MAX_BASES.div_ceil(16)],
+    words_len: usize,
     first: usize,
     len: usize,
 }
@@ -282,7 +269,7 @@ pub(super) struct NeutralProfile {
 impl NeutralProfile {
     pub(super) fn new(query: &Prepared) -> Self {
         let len = query.len;
-        let mut words = vec![ScoreWord::default(); len.div_ceil(16)];
+        let mut words = [ScoreWord::default(); MAX_BASES.div_ceil(16)];
         for i in 0..len {
             let w = &mut words[i / 16];
             let shift = 4 * (15 - i % 16);
@@ -301,6 +288,7 @@ impl NeutralProfile {
         }
         Self {
             words,
+            words_len: len.div_ceil(16),
             first: usize::from(query.arm.chemistry == ChemistryComparison::G2A),
             len,
         }
@@ -325,7 +313,7 @@ impl NeutralProfile {
         let mut left = 0;
         let mut total = 0;
         let mut packed = crate::reference::packed_word(bytes, start);
-        for (i, w) in self.words.iter().enumerate() {
+        for (i, w) in self.words[..self.words_len].iter().enumerate() {
             let next = crate::reference::packed_word(bytes, start + (i as u64 + 1) * 16);
             // C and G are encoded by bits 1 and 2 of each nibble.
             let g = packed >> 2;

@@ -110,7 +110,7 @@ fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
 }
 
 impl Slot {
-    fn reset(&mut self, read: usize, query: &Prepared, neutral: bool) {
+    fn reset(&mut self, read: usize, query: &Prepared) {
         self.header = Header {
             read,
             ..Header::default()
@@ -123,10 +123,7 @@ impl Slot {
         }
         self.repeats = Repeats::default();
         self.keys.prepare(query.arm, query.bases(), query.quality());
-        self.schedule.prepare(
-            self.keys.items(),
-            &query.disruption_penalties(neutral)[..query.bases().len()],
-        );
+        self.schedule.prepare(self.keys.items(), query.penalties());
     }
 
     fn step(
@@ -311,17 +308,10 @@ impl Slot {
                     });
                 }
                 if certificate.certified || h.finished_keys || self.table.unresolved {
-                    // A key proof can stop probing, but does not bound a
-                    // gapped path through an already discovered coordinate.
-                    // Leave that competition to the pipeline, including
-                    // candidates pruned by the ungapped score limit.
-                    if self.table.len() != 0
+                    // A discovered rival may still tie via a deletion.
+                    if self.table.len() > 1
                         && best.is_some_and(|s| {
-                            super::banded_sw::competitive(
-                                config.model.perfect_score,
-                                s,
-                                config.model.threshold as i32,
-                            )
+                            super::banded_sw::competitive(config.model.perfect_score, s)
                         })
                     {
                         certificate.certified = false;
@@ -393,7 +383,7 @@ impl Ring {
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {
-            self.slots[i].reset(i, read, config.neutral);
+            self.slots[i].reset(i, read);
         }
         let mut remaining = reads.len();
         while remaining > 0 {
@@ -405,7 +395,7 @@ impl Ring {
                     emit(i, &slot.table, decision, slot.keys.items());
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
-                        slot.reset(next, new_read, config.neutral);
+                        slot.reset(next, new_read);
                         next += 1;
                     } else {
                         slot.header.read = reads.len();

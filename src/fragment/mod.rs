@@ -129,8 +129,8 @@ pub(crate) struct FragmentInterpretation {
 }
 
 impl FragmentInterpretation {
-    /// Only the prototype DNA mapper consumes this hint. The unrestricted
-    /// solver and all other users still see the original open geometry.
+    /// The DNA mapper verifies this overlap before accepting it.
+    /// The original open geometry remains available for fallback.
     pub(crate) fn take_provisional_dna(&mut self) -> Option<usize> {
         self.provisional_dna.take()
     }

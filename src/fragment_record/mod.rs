@@ -337,12 +337,6 @@ impl FragmentRecord {
 }
 
 impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
-    pub(crate) fn read_storage_bytes(&self) -> usize {
-        self.qname.len()
-            + self.r1.sequence.len() * 2
-            + self.r2.as_ref().map_or(0, |r| r.sequence.len() * 2)
-    }
-
     /// Whether a genomic source reaches the MAPQ that methylation calls and
     /// common BAM filters require.
     pub(crate) fn has_confident_source(&self) -> bool {

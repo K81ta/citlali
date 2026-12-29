@@ -127,11 +127,8 @@ impl Search {
         }
         self.decision.capped = self.decision.repeat_count != 0;
         if self.decision.capped {
-            self.decision.exhausted_cost = super::certificate::disruption_cost(
-                &self.keys,
-                0..q.raw.len(),
-                &query.disruption_penalties(ctx.mode == AnalysisMode::Meth),
-            );
+            self.decision.exhausted_cost =
+                super::certificate::disruption_cost(&self.keys, 0..q.raw.len(), query.penalties());
         } else {
             self.decision.rescue = Default::default();
         }
@@ -179,16 +176,6 @@ impl Search {
                     state: State::Scored,
                     trim: 0,
                 });
-            } else {
-                // This run is now marked complete. Keep the coordinate
-                // even if only an affine path could reach the score floor.
-                extra.push(Candidate {
-                    projected_start: start,
-                    arm: self.arm,
-                    score: i32::MIN,
-                    state: State::Pruned,
-                    trim: 0,
-                });
             }
         }
         if ctx.mode != AnalysisMode::Meth {
@@ -213,13 +200,7 @@ impl Query {
     /// A split rival can move its distant arm without forfeiting mate
     /// concordance. Only keys contained in that arm can seed this move.
     /// Query coordinates are physical, key coordinates reference-facing.
-    fn split_bound(
-        &self,
-        source: &AlignedSource,
-        role: ReadRole,
-        ceiling: i32,
-        neutral: bool,
-    ) -> Option<i32> {
+    fn split_bound(&self, source: &AlignedSource, role: ReadRole, ceiling: i32) -> Option<i32> {
         let m = role.index();
         // A rival can shift a microhomologous junction. Only keys inside
         // the fixed part of the arm can force an edit there.
@@ -259,7 +240,7 @@ impl Query {
                 let loss = super::certificate::disruption_cost(
                     &a.keys,
                     orient(&fixed),
-                    &self.prepare(a.arm).disruption_penalties(neutral),
+                    self.prepare(a.arm).penalties(),
                 );
                 Some(ceiling - loss)
             })
@@ -478,11 +459,22 @@ impl<'a> Job<'a> {
 pub(crate) struct Pipeline {
     ring: Ring,
     corridor: Corridor,
+    seeds: Vec<(usize, i64, i32, usize)>,
+    flank_scores: Vec<Option<(u32, u32)>>,
+    projections: Vec<(i32, Arm, i64, i8)>,
+    pairs: Vec<(Reverse<i32>, usize, usize, bool)>,
 }
 
 impl Pipeline {
     pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>() + self.ring.heap_bytes() + self.corridor.heap_bytes()
+        use crate::runtime::memory::vec_bytes;
+        size_of::<Self>()
+            + self.ring.heap_bytes()
+            + self.corridor.heap_bytes()
+            + vec_bytes(&self.seeds)
+            + vec_bytes(&self.flank_scores)
+            + vec_bytes(&self.projections)
+            + vec_bytes(&self.pairs)
     }
 
     /// Live job storage and the workspace shared by successive finish calls.
@@ -667,42 +659,6 @@ struct Choices {
     reference_length: Option<usize>,
 }
 
-/// Lower score thresholds through which the anchored corridor was
-/// searched exhaustively. Vote peaks and selective splits prove no floor.
-#[derive(Clone, Copy, Default)]
-struct CorridorCoverage {
-    ungapped: Option<i32>,
-    affine: Option<i32>,
-    split: Option<i32>,
-}
-
-impl CorridorCoverage {
-    fn pair_bound(self, unseen: i32, perfect: i32, mate: &Choices, discordant: i32) -> i32 {
-        let top = mate.hits[0].score;
-        if !mate.clear_lead() {
-            return unseen + top;
-        }
-        let other = (top + discordant)
-            .max(mate.hits.get(1).map_or(i32::MIN, |h| h.score))
-            .max(mate.unseen.unwrap_or(i32::MIN));
-        // A clip forfeits at least one match in addition to its opening.
-        let affine_loss = banded_sw::GAP_OPEN.min(residual::CLIP_OPEN + 2);
-        [
-            (perfect, self.ungapped),
-            (perfect - affine_loss, self.affine),
-            (perfect - residual::LOCAL_SPLIT, self.split),
-        ]
-        .into_iter()
-        .map(|(ceiling, floor)| {
-            let score = unseen.min(ceiling);
-            let local = floor.map_or(score, |s| score.min(s - 1));
-            (score + other).max(local + top)
-        })
-        .max()
-        .unwrap()
-    }
-}
-
 impl Choices {
     /// Finalize a query after all rescues, before it can leave the solver
     /// without passing through the paired combination loop.
@@ -723,9 +679,7 @@ impl Choices {
         {
             hit.unseen = vec![whole; 2];
             for source in &hit.sources {
-                let local = ReadRole::ALL.map(|role| {
-                    q.split_bound(source, role, ceiling, ctx.mode == AnalysisMode::Meth)
-                });
+                let local = ReadRole::ALL.map(|role| q.split_bound(source, role, ceiling));
                 self.unseen = self.unseen.max(local.into_iter().flatten().max());
                 hit.split_bounds.push(local);
             }
@@ -1165,17 +1119,23 @@ impl Pipeline {
             return self.place_long(q, ctx, events);
         }
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
-        let mut seeds = Vec::with_capacity(count);
-        let mut flank_scores = Vec::with_capacity(if ctx.mode == AnalysisMode::Meth {
-            count
+        let seeds = &mut self.seeds;
+        let flank_scores = &mut self.flank_scores;
+        let projections = &mut self.projections;
+        seeds.clear();
+        flank_scores.clear();
+        projections.clear();
+        seeds.reserve(count);
+        if ctx.mode == AnalysisMode::Meth {
+            flank_scores.reserve(count);
+            projections.reserve(2 * count);
         } else {
-            0
-        });
-        let mut projections = Vec::with_capacity(if ctx.mode == AnalysisMode::Meth {
-            2 * count
-        } else {
-            count
-        });
+            projections.reserve(count);
+        }
+        // At most two orientations per conversion alphabet. Share the
+        // scalar fallback with flank ranking and traceback.
+        let prepared = [const { std::cell::OnceCell::new() }; 4];
+        let prepare = |idx: usize| prepared[idx].get_or_init(|| q.prepare(q.arms[idx].arm));
         let mut strongest = None;
         let mut any_proof = false;
         let mut min_loss = i32::MAX;
@@ -1192,38 +1152,34 @@ impl Pipeline {
             if d.overflow || d.capped {
                 result.unseen = result.unseen.max(Some(q.perfect() - d.exhausted_cost));
             }
-            let prepared = (ctx.mode == AnalysisMode::Meth && !search.candidates.is_empty())
-                .then(|| q.prepare(search.arm));
-            // A converted CpG can destroy every seed of the other
-            // chemistry. Score that arm at the observed diagonal too.
-            let other = prepared.as_ref().map(|_| {
-                q.prepare(Arm {
-                    orientation: search.arm.orientation,
-                    chemistry: opposite(search.arm.chemistry),
-                })
-            });
-            let profile = prepared
-                .as_ref()
-                .filter(|_| search.candidates.len() > 1)
-                .map(super::verify::NeutralProfile::new);
+            let neutral = ctx.mode == AnalysisMode::Meth;
+            let profile = (neutral && search.candidates.len() > 1)
+                .then(|| super::verify::NeutralProfile::new(prepare(index)));
             for c in &search.candidates {
                 let mut flank_cost = None;
                 let mut score = i32::MIN;
                 if c.state == State::Scored {
                     score = q.perfect() + c.score;
                 }
-                if let (Some(p), Some(other)) = (&prepared, &other)
-                    && c.state != State::OutsideContig
-                {
+                if neutral && c.state != State::OutsideContig {
+                    // A converted CpG may destroy every key of the other
+                    // chemistry. Rank both at the observed diagonal.
+                    let other_arm = Arm {
+                        orientation: search.arm.orientation,
+                        chemistry: opposite(search.arm.chemistry),
+                    };
                     let ranked = profile
                         .as_ref()
                         .and_then(|profile| profile.score(reference, c.projected_start))
                         .or_else(|| {
+                            let p = prepare(index);
                             let Outcome::Complete(e) =
                                 p.verify(reference, c.projected_start, u32::MAX)
                             else {
                                 return None;
                             };
+                            let other =
+                                prepare(q.arms.iter().position(|a| a.arm == other_arm).unwrap());
                             let Outcome::Complete(o) =
                                 other.verify(reference, c.projected_start, u32::MAX)
                             else {
@@ -1247,7 +1203,7 @@ impl Pipeline {
                         score = current;
                         flank_cost = Some(costs);
                         if competing >= 24 {
-                            projections.push((competing, other.arm, c.projected_start, 0));
+                            projections.push((competing, other_arm, c.projected_start, 0));
                         }
                     }
                 }
@@ -1273,7 +1229,8 @@ impl Pipeline {
         if projections.len() > witnesses() {
             projections.sort_by_key(|p| Reverse(p.0));
         }
-        for (score, arm, start, trim) in projections {
+        let mut best_projection = None;
+        for &(score, arm, start, trim) in projections.iter() {
             if let Some(source) = q.source(
                 reference,
                 arm,
@@ -1281,6 +1238,9 @@ impl Pipeline {
                 usize::from(trim.max(0) as u8)..n - usize::from((-trim).max(0) as u8),
                 &[],
             ) {
+                if best_projection.is_none_or(|(s, _)| score > s) {
+                    best_projection = Some((score, start));
+                }
                 result.offer(score, vec![source]);
                 if result.hits.len() > witnesses() {
                     break;
@@ -1314,27 +1274,36 @@ impl Pipeline {
             return Self::unseeded(q, reference);
         }
         let best = result.hits.first().map_or(24, |h| h.score);
-        let affine = banded_sw::competitive(q.perfect(), best, MARGIN);
+        // Tied copies compete symmetrically. Skipping the first one
+        // would let an indel improve only the other copy.
+        let best_start = best_projection
+            .filter(|_| result.hits.get(1).is_none_or(|h| h.score < best))
+            .map(|(_, start)| start);
+        let affine = seeds.len() > 1 && banded_sw::competitive(q.perfect(), best);
         if seeds.is_empty() || (!high && !affine) || best == q.perfect() {
             return result;
         }
         result.certified = false;
-        // Only split resolution uses the whole-read and flank shortlist.
-        // Affine competition below covers all nominated diagonals.
-        if seeds.len() > 8 {
-            seeds.select_nth_unstable_by_key(8, |s| (Reverse(s.2), s.3));
+        // Keep a bounded whole-read shortlist and add flank candidates
+        // for the linear split solver. Discovery order breaks score ties.
+        // Non-directional reads can nominate a start under both
+        // chemistries. Allow the same four entries per alphabet.
+        let affine_limit = if ctx.mode == AnalysisMode::Meth { 8 } else { 4 };
+        let top = seeds.len().min(if high { 8 } else { affine_limit });
+        if seeds.len() > top {
+            seeds.select_nth_unstable_by_key(top, |s| (Reverse(s.2), s.3));
         }
-        let top = seeds.len().min(8);
         seeds[..top].sort_unstable_by_key(|s| (Reverse(s.2), s.3));
-        let prepared: Vec<_> = q.arms.iter().map(|s| q.prepare(s.arm)).collect();
         let mut finalists = Vec::new();
-        let mut selected: Vec<_> = (0..top).collect();
+        // Up to eight whole-read candidates and four per flank.
+        let mut selected: [usize; 16] = std::array::from_fn(|i| i);
+        let mut selected_len = top;
         if high && seeds.len() > 8 {
             // A breakpoint can leave the correct short diagonal far down
             // the whole-read ranking. Compare flanks in physical order.
             let mut halves = Vec::with_capacity(seeds.len());
             for (i, &(idx, start, _, ordinal)) in seeds.iter().enumerate() {
-                let query = &prepared[idx];
+                let query = prepare(idx);
                 let costs = if ctx.mode == AnalysisMode::Meth {
                     flank_scores[ordinal]
                 } else if let Outcome::Complete(ev) = query.verify(reference, start, u32::MAX) {
@@ -1361,27 +1330,23 @@ impl Pipeline {
                 let count = halves.len().min(4);
                 halves[..count].sort_unstable_by_key(key);
                 for &(_, i) in halves.iter().take(4) {
-                    if !selected.contains(&i) {
-                        selected.push(i);
+                    if !selected[..selected_len].contains(&i) {
+                        selected[selected_len] = i;
+                        selected_len += 1;
                     }
                 }
             }
         }
-        let profiles: Vec<_> = prepared.iter().map(banded_sw::Profile::new).collect();
-        let relaxed = (ctx.mode == AnalysisMode::Meth).then(|| {
-            prepared
-                .iter()
-                .map(banded_sw::Profile::relaxed)
-                .collect::<Vec<_>>()
-        });
+        let profiles = [const { std::cell::OnceCell::new() }; 4];
         let mut floor = best.saturating_sub(MARGIN).max(24);
-        for (i, &(idx, start, score, _)) in seeds.iter().enumerate() {
-            let split =
-                high && selected.contains(&i) && (best <= q.perfect() - 16 || score >= best - 24);
-            if !affine && !split {
+        for &i in &selected[..selected_len] {
+            let (idx, start, score, _) = seeds[i];
+            let split = high && (best <= q.perfect() - 16 || score >= best - 24);
+            let compete = affine && i < affine_limit && Some(start) != best_start;
+            if !compete && !split {
                 continue;
             }
-            let query = &prepared[idx];
+            let query = prepare(idx);
             let search = &q.arms[idx];
             let evidence = if split {
                 match search.decision.winner {
@@ -1394,18 +1359,19 @@ impl Pipeline {
             } else {
                 None
             };
-            // Raw SW is an upper bound after charging clips, except when
-            // cross-chemistry refunds may restore a mismatch.
-            let threshold = if split { 0 } else { floor };
-            let upper = relaxed.as_ref().filter(|_| !split).map(|p| &p[idx]);
-            let hit = self.corridor.align_above(
-                reference,
-                query,
-                &profiles[idx],
-                upper,
-                start,
-                threshold,
-            );
+            let profile = || profiles[idx].get_or_init(|| banded_sw::Profile::new(query));
+            // A damaged leading diagonal still needs local extension for
+            // terminal gaps, even if no competing start was discovered.
+            let repair =
+                split && i == 0 && !compete && (best <= q.perfect() - 16 || evidence.is_none());
+            let hit = if repair {
+                self.corridor.align(reference, query, profile(), start)
+            } else if compete {
+                self.corridor
+                    .align_above(reference, query, profile(), start, floor)
+            } else {
+                None
+            };
             if let Some(h) = &hit
                 && let Some(s) = q.source(
                     reference,
@@ -1429,15 +1395,19 @@ impl Pipeline {
                 if result.hits.len() > 2 * witnesses() {
                     result.rank();
                 }
-                if let Some(other) = super::banded_sw::alternate_start(reference, query, h)
-                    && let Some(s) = q.source(
-                        reference,
-                        query.arm,
-                        other.reference.start,
-                        other.read.clone(),
-                        &other.ops,
-                    )
-                {
+                if let Some(other) = banded_sw::alternate_start(
+                    reference,
+                    query,
+                    h,
+                    profile(),
+                    &mut self.corridor.scratch,
+                ) && let Some(s) = q.source(
+                    reference,
+                    query.arm,
+                    other.reference.start,
+                    other.read.clone(),
+                    &other.ops,
+                ) {
                     result.offer(hit_score(ctx, query, &other), vec![s]);
                 }
             }
@@ -1466,7 +1436,7 @@ impl Pipeline {
         let diags: Vec<_> = finalists
             .iter()
             .map(|(idx, start, ev, hit)| Diagonal {
-                query: &prepared[*idx],
+                query: prepare(*idx),
                 projected_start: *start,
                 evidence: *ev,
                 local: false,
@@ -1701,10 +1671,9 @@ impl Pipeline {
         first: bool,
         ctx: MapperRunContext<'_>,
         gap: u64,
-    ) -> (bool, CorridorCoverage) {
-        let mut coverage = CorridorCoverage::default();
+    ) -> bool {
         if q.raw.len() > MAX_BASES {
-            return (false, coverage);
+            return false;
         }
         let Some(anchor) = mate.hits.first().map(|p| {
             if first {
@@ -1713,7 +1682,7 @@ impl Pipeline {
                 p.sources.last().unwrap()
             }
         }) else {
-            return (false, coverage);
+            return false;
         };
         let before = first == (anchor.orientation == GenomicOrientation::Forward);
         let c = &ctx.reference.contigs()[anchor.contig_id as usize];
@@ -1763,9 +1732,6 @@ impl Pipeline {
                     before,
                     floor,
                 );
-                if gap <= crate::mapper::policy::MAX_LOCAL_GAP {
-                    coverage.ungapped = Some(floor);
-                }
                 for (score, pos) in copies {
                     if let Some(source) = q.source(ctx.reference, arm, pos, 0..q.raw.len(), &[])
                         && if first {
@@ -1812,7 +1778,7 @@ impl Pipeline {
             rescued |= found.offer_rescue(score, source, first);
         }
         found.hits.sort_by_key(|h| Reverse(h.score));
-        (rescued, coverage)
+        rescued
     }
 
     /// Intersect near-best DNA projections before either shortlist is
@@ -1847,9 +1813,6 @@ impl Pipeline {
         let (rscore, right) = top(q2)?;
         let ceiling = q1.perfect() + q2.perfect();
         let independent = ceiling + lscore + rscore;
-        if banded_sw::competitive(ceiling, independent, MARGIN) {
-            return None;
-        }
         // With one unambiguous anchor, use the local search instead.
         if left.len() <= 1 || right.len() <= 1 || independent < ceiling - DNA_PAIR_SLACK {
             return None;
@@ -1908,7 +1871,7 @@ impl Pipeline {
         }
         result.rank();
         let winner = result.hits.first()?;
-        if banded_sw::competitive(ceiling, winner.score, MARGIN) {
+        if winner.score < independent - DNA_PAIR_SLACK || winner.score < ceiling - DNA_PAIR_SLACK {
             return None;
         }
         for (q, other) in [(q1, rscore), (q2, lscore)] {
@@ -2048,21 +2011,15 @@ impl Pipeline {
         let try_a = needs_rescue(&a, q1);
         let try_b = needs_rescue(&b, q2);
         let anchor_b = b.hits.first().map(|h| h.score);
-        let mut coverage_a = CorridorCoverage::default();
-        let mut coverage_b = CorridorCoverage::default();
-        if try_a && b.clear_lead() {
-            let (added, coverage) = self.rescue(q1, &mut a, &b, true, ctx, gap);
-            events.corridor |= added;
-            coverage_a = coverage;
+        let anchored_a = try_a && b.clear_lead() && q1.raw.len() <= MAX_BASES;
+        if anchored_a {
+            events.corridor |= self.rescue(q1, &mut a, &b, true, ctx, gap);
         }
-        if try_b && a.clear_lead() {
-            let (added, coverage) = self.rescue(q2, &mut b, &a, false, ctx, gap);
-            events.corridor |= added;
-            coverage_b = coverage;
+        let anchored_b = try_b && a.clear_lead() && q2.raw.len() <= MAX_BASES;
+        if anchored_b {
+            events.corridor |= self.rescue(q2, &mut b, &a, false, ctx, gap);
         }
-        if anchor_b != b.hits.first().map(|h| h.score) {
-            coverage_a = CorridorCoverage::default();
-        }
+        let anchored_a = anchored_a && anchor_b == b.hits.first().map(|h| h.score);
         if a.hits.is_empty() {
             b.bound_split_pieces(q2, ctx);
             b.certified = false;
@@ -2097,7 +2054,8 @@ impl Pipeline {
         let global = residual::global_split(ctx.mode, ctx.reference.base_count());
         let copies = a.copies.saturating_add(b.copies);
         let (_, discordant) = residual::mate_score(0, 0, copies, global);
-        let mut pairs = Vec::new();
+        let pairs = &mut self.pairs;
+        pairs.clear();
         for (i, left) in a.hits.iter().enumerate() {
             for (j, right) in b.hits.iter().enumerate() {
                 let compatible = adjacent(left, right, gap);
@@ -2125,11 +2083,24 @@ impl Pipeline {
             single.unseen = single.unseen.max(Some(best));
             return single;
         }
+        // The finite corridor search already scored concordant placements
+        // beside its anchor. A remaining distant alternative beside the
+        // same mate pays the same extra-origin cost as a discordant winner.
+        // Other mate placements have not had their corridors searched.
+        // This is a conditional MAPQ estimate, never an early-exit proof.
+        let mate_bound = |mate: &Choices, searched: bool| {
+            let top = mate.hits[0].score;
+            if searched && mate.clear_lead() && gap <= crate::mapper::policy::MAX_LOCAL_GAP {
+                (top + discordant)
+                    .max(mate.hits.get(1).map_or(i32::MIN, |h| h.score))
+                    .max(mate.unseen.unwrap_or(i32::MIN))
+            } else {
+                top
+            }
+        };
         let mut bounds = [
-            a.unseen
-                .map(|u| coverage_a.pair_bound(u, q1.perfect(), &b, discordant)),
-            b.unseen
-                .map(|u| coverage_b.pair_bound(u, q2.perfect(), &a, discordant)),
+            a.unseen.map(|u| u + mate_bound(&b, anchored_a)),
+            b.unseen.map(|u| u + mate_bound(&a, anchored_b)),
         ];
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot
@@ -2192,7 +2163,7 @@ impl Pipeline {
                     split_bounds.resize(sources.len(), [None; 2]);
                     for (s, limit) in sources.iter().zip(&mut split_bounds) {
                         let limit = &mut limit[role.index()];
-                        *limit = q.split_bound(s, role, ceiling, ctx.mode == AnalysisMode::Meth);
+                        *limit = q.split_bound(s, role, ceiling);
                         result.unseen = result.unseen.max(*limit);
                     }
                 }
@@ -2235,12 +2206,10 @@ impl Pipeline {
                 let dp = self.corridor.dp_calls();
                 let probe = self.place(q, ctx, events);
                 if probe.certified
-                    && probe
-                        .hits
-                        .first()
-                        .is_some_and(|h| !banded_sw::competitive(q.perfect(), h.score, MARGIN))
                     && self.corridor.dp_calls() == dp
                     && let Some(best) = probe.hits.first()
+                    && !(banded_sw::competitive(q.perfect(), best.score)
+                        && q.arms.iter().any(|s| s.candidates.len() > 1))
                     && let [source] = best.sources.as_slice()
                     && source.intervals.iter().all(|i| i.op == MATCH)
                     && source
@@ -2319,13 +2288,13 @@ impl Pipeline {
             let merged = result.hits.first().map(merged_score);
             // A certificate is conditional on the selected insert length.
             // Compare Open before using it to dismiss a longer geometry.
-            let can_improve =
-                merged.is_none_or(|score| score < reopen_ceiling(job.raw, &open, dna));
             let shortened = job
                 .parts
                 .first()
                 .is_none_or(|q| job.raw.reads().any(|r| r.sequence().len() > q.raw.len()));
-            if (can_improve && (!dna || shortened || result.certified)) || (dna && needs_reopen) {
+            let can_improve = (shortened || needs_reopen)
+                && merged.is_none_or(|score| score < reopen_ceiling(job.raw, &open, dna));
+            if (needs_reopen && (dna || can_improve)) || (shortened && can_improve) {
                 events.reopen = true;
                 #[cfg(feature = "diagnostics")]
                 crate::diagnostics::separated_fallback();
@@ -2825,30 +2794,6 @@ mod tests {
             assert_eq!(record.sources[0].contig_id, 1);
             assert_eq!(record.sources[0].reference_range(), 0..long.len() as u64);
         }
-    }
-
-    #[test]
-    fn sparse_corridor_rescue_cannot_discount_unexamined_paths() {
-        let mut mate = Choices::default();
-        mate.hits.push(Hypothesis {
-            score: 200,
-            sources: vec![],
-            unseen: vec![],
-            split_bounds: vec![],
-        });
-        let mut coverage = CorridorCoverage {
-            ungapped: Some(24),
-            ..Default::default()
-        };
-        assert_eq!(coverage.pair_bound(200, 200, &mate, -50), 392);
-        coverage.affine = Some(24);
-        assert_eq!(coverage.pair_bound(200, 200, &mate, -50), 380);
-        coverage.split = Some(24);
-        assert_eq!(coverage.pair_bound(200, 200, &mate, -50), 350);
-        assert_eq!(
-            CorridorCoverage::default().pair_bound(200, 200, &mate, -50),
-            400
-        );
     }
 
     #[test]
