@@ -968,7 +968,7 @@ fn sort_buckets(
                         records.sort_unstable_by_key(key_of);
                     }
                 } else {
-                    // General fallback for (tag_width, coord_width) = (2, 4), (1, 8), (2, 8), (4, 8).
+                    // General fallback for (tag_width, coord_width) = (2, 4), (1, 8).
                     match posting_width {
                         6 => {
                             let records = bucket.as_chunks_mut::<6>().0;
@@ -987,26 +987,6 @@ fn sort_buckets(
                         9 => {
                             let records = bucket.as_chunks_mut::<9>().0;
                             let key_of = |r: &[u8; 9]| {
-                                (
-                                    read_tag(r, tag_width),
-                                    read_coord(r, tag_width, coord_width),
-                                )
-                            };
-                            records.sort_unstable_by_key(key_of);
-                        }
-                        10 => {
-                            let records = bucket.as_chunks_mut::<10>().0;
-                            let key_of = |r: &[u8; 10]| {
-                                (
-                                    read_tag(r, tag_width),
-                                    read_coord(r, tag_width, coord_width),
-                                )
-                            };
-                            records.sort_unstable_by_key(key_of);
-                        }
-                        12 => {
-                            let records = bucket.as_chunks_mut::<12>().0;
-                            let key_of = |r: &[u8; 12]| {
                                 (
                                     read_tag(r, tag_width),
                                     read_coord(r, tag_width, coord_width),

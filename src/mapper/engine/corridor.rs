@@ -266,7 +266,7 @@ impl Corridor {
 
     /// Check every full-length diagonal in the inclusive local corridor.
     /// The sparse SW vote below cannot rule out an unvoted repeat.
-    /// Return only the best two distinct coordinates on each side, which
+    /// Return only the best two distinct coordinates on the concordant side, which
     /// suffice to establish the winning score and the closest competitor.
     pub(super) fn local_copies(
         reference: &CanonicalReference,
@@ -299,7 +299,7 @@ impl Corridor {
         neutral: bool,
         before: bool,
         floor: i32,
-    ) -> [(i32, u64); 4] {
+    ) -> [(i32, u64); 2] {
         Self::scan_copies(reference, query, anchor, gap, neutral, before, floor)
     }
 
@@ -312,8 +312,8 @@ impl Corridor {
         neutral: bool,
         before: bool,
         floor: i32,
-    ) -> [(i32, u64); 4] {
-        let mut copies = [(23, 0); 4];
+    ) -> [(i32, u64); 2] {
+        let mut copies = [(23, 0); 2];
         let Some((_, bounds)) = contig(reference, anchor) else {
             return copies;
         };
@@ -351,47 +351,44 @@ impl Corridor {
             }
             blocks[w] = (accept, active, costs);
         }
-        let split = (anchor + u64::from(before)).min(hi + 1);
-        for (range, hits) in [lo..split, split..hi + 1]
-            .into_iter()
-            .zip(copies.as_chunks_mut::<2>().0)
-        {
-            'starts: for pos in range {
-                let ceiling = (perfect - hits[1].0.max(floor - 1)).max(0) as u32;
-                let mut cost = 0;
-                for (w, &(accept, active, costs)) in blocks.iter().enumerate() {
-                    let packed = crate::reference::packed_word(
-                        reference.packed_bases(),
-                        pos + 16 * w as u64,
-                    );
-                    let bad = active & !crate::reference::occupied(packed & accept);
-                    cost += (bad & costs[3]).count_ones() * 8;
-                    if cost > ceiling {
-                        continue 'starts;
-                    }
-                    cost += (bad & costs[2]).count_ones() * 4
-                        + (bad & costs[1]).count_ones() * 2
-                        + (bad & costs[0]).count_ones();
-                    if cost > ceiling {
-                        continue 'starts;
-                    }
+        let range = if before {
+            lo..=anchor.min(hi)
+        } else {
+            anchor..=hi
+        };
+        let hits = &mut copies;
+        'starts: for pos in range {
+            let ceiling = (perfect - hits[1].0.max(floor - 1)).max(0) as u32;
+            let mut cost = 0;
+            for (w, &(accept, active, costs)) in blocks.iter().enumerate() {
+                let packed =
+                    crate::reference::packed_word(reference.packed_bases(), pos + 16 * w as u64);
+                let bad = active & !crate::reference::occupied(packed & accept);
+                cost += (bad & costs[3]).count_ones() * 8;
+                if cost > ceiling {
+                    continue 'starts;
                 }
-                let limit = if neutral { u32::MAX } else { ceiling };
-                let super::verify::Outcome::Complete(ev) =
-                    query.verify(reference, pos as i64, limit)
-                else {
-                    continue;
-                };
-                let score = if neutral {
-                    super::residual::neutral_score(query, pos as i64, &ev, reference)
-                } else {
-                    perfect - ev.cost as i32
-                };
-                if score > hits[1].0 {
-                    hits[1] = (score, pos);
-                    if hits[1].0 > hits[0].0 {
-                        hits.swap(0, 1);
-                    }
+                cost += (bad & costs[2]).count_ones() * 4
+                    + (bad & costs[1]).count_ones() * 2
+                    + (bad & costs[0]).count_ones();
+                if cost > ceiling {
+                    continue 'starts;
+                }
+            }
+            let limit = if neutral { u32::MAX } else { ceiling };
+            let super::verify::Outcome::Complete(ev) = query.verify(reference, pos as i64, limit)
+            else {
+                continue;
+            };
+            let score = if neutral {
+                super::residual::neutral_score(query, pos as i64, &ev, reference)
+            } else {
+                perfect - ev.cost as i32
+            };
+            if score > hits[1].0 {
+                hits[1] = (score, pos);
+                if hits[1].0 > hits[0].0 {
+                    hits.swap(0, 1);
                 }
             }
         }
@@ -606,7 +603,7 @@ mod tests {
         ] {
             let arm = Arm { chemistry, ..ARM };
             for before in [false, true] {
-                for target in [301, 501, 701] {
+                for target in [if before { 301 } else { 701 }, 501] {
                     let mut raw = f.dna[target..target + 75].to_vec();
                     raw[16] = if raw[16] == b'A' { b'T' } else { b'A' };
                     let q = Prepared::new(arm, &raw, &[30; 75], &[7; 256]);
@@ -617,7 +614,11 @@ mod tests {
                     assert!(hits
                         .iter()
                         .any(|&(score, pos)| pos == target as u64 && score >= 143));
-                    assert!(hits.iter().all(|&(_, pos)| (301..=701).contains(&pos)));
+                    assert!(hits.iter().all(|&(_, pos)| if before {
+                        (301..=501).contains(&pos)
+                    } else {
+                        (501..=701).contains(&pos)
+                    }));
                 }
             }
         }
@@ -630,7 +631,7 @@ mod tests {
             true,
             150,
         );
-        assert!(copies.eq([(160, 701), (160, 1053)]));
+        assert!(copies.eq([(160, 701)]));
     }
 
     #[test]

@@ -223,7 +223,7 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
         )
     };
     let c = decide(MODEL, Some(92), false, false);
-    assert_eq!((c.ungapped, c.gapped_or_split, c.certified), (83, 83, true));
+    assert_eq!((c.gapped_or_split, c.certified), (83, true));
     assert!(!decide(MODEL, Some(93), false, false).certified);
     assert!(!decide(MODEL, None, true, false).certified);
     assert!(!decide(MODEL, None, false, true).certified);
@@ -453,7 +453,7 @@ fn ring_refill_agrees_with_sequential_exact_tag_enumeration() {
             let candidates: Vec<_> = table.iter().map(|c| (c.projected_start, c.score)).collect();
             assert_eq!(expected, candidates, "read {i}");
             assert_eq!(certificate, decision.certificate, "read {i}");
-            assert!(!decision.overflow && !decision.tied && !decision.rescue.uncertain);
+            assert!(!decision.overflow && !decision.rescue.uncertain);
             if certificate.certified {
                 assert_eq!(expected, [(256 + i as i64 * 17, 100)]);
                 certified += 1;
@@ -559,7 +559,14 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
                     cap < 40 && (budget == 1 || capacity < 40)
                 );
                 assert_eq!(d.overflow, cap >= 40 && capacity < 40);
-                assert_eq!(d.tied, budget > 1);
+                assert_eq!(
+                    table
+                        .iter()
+                        .filter(|c| c.state == candidates::State::Scored)
+                        .count()
+                        > 1,
+                    budget > 1
+                );
                 assert_eq!(
                     table.iter().count(),
                     if budget == 1 { 1 } else { capacity.min(40) }
@@ -647,7 +654,8 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
                     if !table.iter().any(|c| c.projected_start == start as i64) {
                         assert!(
                             i64::from(score) + i64::from(MODEL.max_mate_bonus)
-                                <= decision.certificate.ungapped
+                                <= i64::from(MODEL.perfect_score - decision.exhausted_cost)
+                                    + i64::from(MODEL.max_mate_bonus)
                         );
                     }
                 }
@@ -719,12 +727,7 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
     let absent = reverse_complement(matching);
     let reads = [absent.as_slice(), &absent, matching, matching]
         .map(|raw| Prepared::new(ARM, raw, &[40; 250], &[8; 256]));
-    let incumbents = [
-        Some((0, ARM.chemistry)),
-        Some((0, ChemistryComparison::G2A)),
-        Some((0, ARM.chemistry)),
-        Some((-4, ARM.chemistry)),
-    ];
+    let incumbents = [Some(0), Some(0), Some(0), Some(-4)];
     let config = Config {
         neutral: true,
         isolated_errors: 2,
@@ -748,7 +751,7 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
             if i < 2 {
                 assert!(d.certificate.certified);
                 assert_eq!(table.iter().count(), 0);
-                assert_eq!(d.exhausted_cost, [16, 24][i]);
+                assert_eq!(d.exhausted_cost, 16);
             } else {
                 assert!(!d.certificate.certified);
                 assert!(table
@@ -829,7 +832,14 @@ fn dna_pruning_keeps_late_near_best_copies_for_pairing() {
         &[],
         config,
         |_, table, d, _| {
-            assert!(d.tied);
+            assert!(!d.certificate.certified);
+            assert!(
+                table
+                    .iter()
+                    .filter(|c| c.score == MODEL.perfect_score)
+                    .count()
+                    >= 2
+            );
             for (start, loss) in [(1800, 8), (1900, 16)] {
                 let c = table.iter().find(|c| c.projected_start == start).unwrap();
                 assert_eq!(c.state, candidates::State::Scored);
@@ -866,10 +876,13 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                 )
             });
             for (i, q) in queries.iter().enumerate() {
-                let mut profile = verify::NeutralProfile::new(q, &reference);
-                assert!(profile.score(2040).is_none());
+                let mut profile =
+                    verify::NeutralProfile::new(q.arm, &bases, q.penalties(), &reference);
+                assert!(profile.score(2040, i32::MIN).is_none());
                 for x in 513..580 {
-                    let (scored, flanks) = profile.score(x).unwrap();
+                    let scored = profile.score(x, i32::MIN).unwrap();
+                    let best = scored[0].max(scored[1]);
+                    assert_eq!(profile.score(x, best), Some(scored));
                     let hit = corridor::Hit {
                         score: 0,
                         read: 0..n,
@@ -890,7 +903,16 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                         );
                         if i == j {
                             let left = ev.prefix_cost(tile, n / 2);
-                            assert_eq!(flanks, (left, ev.cost - left));
+                            let costs = [left, ev.cost - left];
+                            assert_eq!(
+                                verify::FlankProfile::new(q).score(
+                                    &reference,
+                                    &mut crate::search::ContigCursor::new(&reference),
+                                    x,
+                                    costs
+                                ),
+                                Some(costs)
+                            );
                         }
                     }
                 }

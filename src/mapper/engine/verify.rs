@@ -158,12 +158,33 @@ impl Prepared {
         projected: i64,
         score_limit: u32,
     ) -> Outcome {
+        self.verify_with_cursor(
+            reference,
+            projected,
+            score_limit,
+            &mut ContigCursor::new(reference),
+        )
+    }
+
+    pub(super) fn verify_with_cursor(
+        &self,
+        reference: &CanonicalReference,
+        projected: i64,
+        score_limit: u32,
+        cursor: &mut ContigCursor<'_>,
+    ) -> Outcome {
+        let Ok(start) = u64::try_from(projected) else {
+            return Outcome::OutsideContig;
+        };
+        if cursor.locate(start, self.len as u64).is_none() {
+            return Outcome::OutsideContig;
+        }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("popcnt") {
             // SAFETY: POPCNT is available on this CPU.
-            return unsafe { self.verify_popcnt(reference, projected, score_limit) };
+            return unsafe { self.verify_popcnt(reference, start, score_limit) };
         }
-        self.verify_words(reference, projected, score_limit)
+        self.verify_words(reference, start, score_limit)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -171,28 +192,19 @@ impl Prepared {
     unsafe fn verify_popcnt(
         &self,
         reference: &CanonicalReference,
-        projected: i64,
+        start: u64,
         score_limit: u32,
     ) -> Outcome {
-        self.verify_words(reference, projected, score_limit)
+        self.verify_words(reference, start, score_limit)
     }
 
     #[inline(always)]
     fn verify_words(
         &self,
         reference: &CanonicalReference,
-        projected: i64,
+        start: u64,
         score_limit: u32,
     ) -> Outcome {
-        let Ok(start) = u64::try_from(projected) else {
-            return Outcome::OutsideContig;
-        };
-        if ContigCursor::new(reference)
-            .locate(start, self.len as u64)
-            .is_none()
-        {
-            return Outcome::OutsideContig;
-        }
         let phase = (start & 1) as usize;
         let words = (phase + self.len).div_ceil(16);
         let bytes = &reference.packed_bases()[(start / 2) as usize..];
@@ -286,7 +298,6 @@ struct ScoreWord {
     accept: [u64; 2],
     refund: [u64; 2],
     weights: u64,
-    left: u64,
 }
 
 #[inline]
@@ -300,30 +311,20 @@ fn weighted_loss(weights: u64, mask: u64) -> u32 {
     (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
 }
 
-/// Penalties in the two packed phases of a prepared query. Only repeat
-/// verification needs this profile, and only the score survives that pass.
+/// Packed penalties in both phases, shared by repeat and flank verification.
 pub(super) struct CostProfile<'a> {
     query: &'a Prepared,
-    reference: &'a CanonicalReference,
-    contigs: ContigCursor<'a>,
     weights: [[u64; WORDS]; 2],
-    wide: bool,
 }
 
 impl<'a> CostProfile<'a> {
-    pub(super) fn new(query: &'a Prepared, reference: &'a CanonicalReference) -> Self {
+    pub(super) fn new(query: &'a Prepared) -> Self {
         let mut profile = Self {
             query,
-            reference,
-            contigs: ContigCursor::new(reference),
             weights: [[0; WORDS]; 2],
-            wide: false,
         };
         for (i, &penalty) in query.penalties().iter().enumerate() {
-            if penalty >= 16 {
-                profile.wide = true;
-                break;
-            }
+            debug_assert!(penalty < 16);
             for (phase, words) in profile.weights.iter_mut().enumerate() {
                 let pos = i + phase;
                 words[pos / 16] |= u64::from(penalty) << (4 * lane(pos % 16));
@@ -332,14 +333,13 @@ impl<'a> CostProfile<'a> {
         profile
     }
 
-    pub(super) fn verify(&mut self, start: i64, limit: u32) -> Outcome<u32> {
-        let reference = self.reference;
-        let Ok(start) = u64::try_from(start) else {
-            return Outcome::OutsideContig;
-        };
-        if self.contigs.locate(start, self.query.len as u64).is_none() {
-            return Outcome::OutsideContig;
-        }
+    /// The caller has already located the entire window with its cursor.
+    pub(super) fn verify_checked(
+        &self,
+        reference: &CanonicalReference,
+        start: u64,
+        limit: u32,
+    ) -> Outcome<u32> {
         let fallback = || match self.query.scalar(reference, start, limit) {
             Outcome::Complete(ev) => Outcome::Complete(ev.cost),
             Outcome::OverLimit => Outcome::OverLimit,
@@ -348,7 +348,7 @@ impl<'a> CostProfile<'a> {
         let phase = (start & 1) as usize;
         let count = (phase + self.query.len).div_ceil(16);
         let bytes = &reference.packed_bases()[(start / 2) as usize..];
-        let Some(bytes) = bytes.get(..count * 8).filter(|_| !self.wide) else {
+        let Some(bytes) = bytes.get(..count * 8) else {
             return fallback();
         };
         let mut cost = 0;
@@ -373,6 +373,69 @@ impl<'a> CostProfile<'a> {
     }
 }
 
+pub(super) struct FlankProfile<'a> {
+    costs: CostProfile<'a>,
+    split_mask: [u64; 2],
+}
+
+impl<'a> FlankProfile<'a> {
+    pub(super) fn new(query: &'a Prepared) -> Self {
+        Self {
+            costs: CostProfile::new(query),
+            split_mask: std::array::from_fn(|phase| {
+                let offset = (query.len / 2 + phase) % 16;
+                (0..offset).fold(0, |mask, i| mask | (1 << (4 * lane(i))))
+            }),
+        }
+    }
+
+    pub(super) fn score(
+        &self,
+        reference: &CanonicalReference,
+        cursor: &mut ContigCursor<'_>,
+        start: i64,
+        limits: [u32; 2],
+    ) -> Option<[u32; 2]> {
+        let q = self.costs.query;
+        let start = u64::try_from(start).ok()?;
+        cursor.locate(start, q.len as u64)?;
+        let phase = (start & 1) as usize;
+        let split = (phase + q.len / 2) / 16;
+        let count = (phase + q.len).div_ceil(16);
+        let bytes = &reference.packed_bases()[(start / 2) as usize..];
+        let fallback = || {
+            let Outcome::Complete(ev) = q.scalar(reference, start, u32::MAX) else {
+                return None;
+            };
+            let left = ev.prefix_cost(q, q.len / 2);
+            Some([left, ev.cost - left])
+        };
+        let Some(bytes) = bytes.get(..count * 8) else {
+            return fallback();
+        };
+        let mut costs = [0, 0];
+        for (i, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            let packed = u64::from_ne_bytes(chunk);
+            if !CanonicalReference::definite(packed) {
+                return fallback();
+            }
+            let bad = !occupied(packed & q.phases[phase][i].accept);
+            let weights = self.costs.weights[phase][i];
+            if i == split {
+                costs[0] += weighted_loss(weights, bad & self.split_mask[phase]);
+                costs[1] += weighted_loss(weights, bad & !self.split_mask[phase]);
+            } else {
+                costs[usize::from(i > split)] += weighted_loss(weights, bad);
+            }
+            // Equality still competes on whole-read score and discovery order.
+            if costs[0] > limits[0] && costs[1] > limits[1] {
+                return None;
+            }
+        }
+        Some(costs)
+    }
+}
+
 pub(super) struct NeutralProfile<'a> {
     reference: &'a CanonicalReference,
     contigs: ContigCursor<'a>,
@@ -383,13 +446,21 @@ pub(super) struct NeutralProfile<'a> {
 }
 
 impl<'a> NeutralProfile<'a> {
-    pub(super) fn new(query: &Prepared, reference: &'a CanonicalReference) -> Self {
-        let len = query.len;
+    pub(super) fn new(
+        arm: Arm,
+        bases: &[u8],
+        penalties: &[u8],
+        reference: &'a CanonicalReference,
+    ) -> Self {
+        let len = bases.len();
         let mut words = [ScoreWord::default(); MAX_BASES.div_ceil(16)];
         for i in 0..len {
             let w = &mut words[i / 16];
             let shift = 4 * (15 - i % 16);
-            let base = query.bases[i];
+            let base = match arm.orientation {
+                GenomicOrientation::Forward => bases[i],
+                GenomicOrientation::Reverse => crate::output::complement_base(bases[len - 1 - i]),
+            };
             for (k, chem) in [ChemistryComparison::C2T, ChemistryComparison::G2A]
                 .into_iter()
                 .enumerate()
@@ -398,28 +469,26 @@ impl<'a> NeutralProfile<'a> {
             }
             w.refund[0] |= u64::from(base == b'A') << shift;
             w.refund[1] |= u64::from(base == b'T') << shift;
-            w.left |= u64::from(i < len / 2) << shift;
-            debug_assert!(query.penalties[i] < 16);
-            w.weights |= u64::from(query.penalties[i]) << shift;
+            debug_assert!(penalties[i] < 16);
+            w.weights |= u64::from(penalties[i]) << shift;
         }
         Self {
             reference,
             contigs: ContigCursor::new(reference),
             words,
             words_len: len.div_ceil(16),
-            first: usize::from(query.arm.chemistry == ChemistryComparison::G2A),
+            first: usize::from(arm.chemistry == ChemistryComparison::G2A),
             len,
         }
     }
 
-    pub(super) fn score(&mut self, start: i64) -> Option<([i32; 2], (u32, u32))> {
+    pub(super) fn score(&mut self, start: i64, min_score: i32) -> Option<[i32; 2]> {
         let start = u64::try_from(start).ok()?;
         let begin = start.checked_sub(1)?;
         self.contigs.locate(begin, self.len as u64 + 2)?;
         // Validate exactly the same rounded words as may_be_irregular, including
         // the unused nibbles beside the two flanks. Align them as we score.
         let bytes = self.reference.packed_bases();
-        let mut previous = u64::from(packed_base_at(bytes, begin));
         let first = (begin / 2) as usize;
         let offset = 1 + (begin & 1) as usize;
         let words = (offset + self.len + 1).div_ceil(16);
@@ -436,8 +505,7 @@ impl<'a> NeutralProfile<'a> {
         }
         let shift = offset * 4;
         let mut score = [2 * self.len as i32; 2];
-        let mut left = 0;
-        let mut total = 0;
+        let mut previous = word >> (64 - shift);
         for w in &self.words[..self.words_len] {
             let next = if let Some(next) = chunks.next() {
                 if !CanonicalReference::definite(next) {
@@ -454,19 +522,16 @@ impl<'a> NeutralProfile<'a> {
             let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
             let at_c = c & ((g << 4) | ((next << shift) >> 62));
             let bad = w.accept.map(|a| !occupied(packed & a));
-            let raw = weighted_loss(w.weights, bad[self.first]);
-            left += weighted_loss(w.weights, bad[self.first] & w.left);
-            total += raw;
             let refund = [at_g & w.refund[0], at_c & w.refund[1]];
             score[0] -= weighted_loss(w.weights, bad[0] & !refund[0]) as i32;
             score[1] -= weighted_loss(w.weights, bad[1] & !refund[1]) as i32;
+            if score[0].max(score[1]) < min_score {
+                return Some([i32::MIN; 2]);
+            }
             previous = packed;
             word = next;
         }
-        Some((
-            [score[self.first], score[1 - self.first]],
-            (left, total - left),
-        ))
+        Some([score[self.first], score[1 - self.first]])
     }
 }
 
@@ -497,7 +562,7 @@ mod tests {
         ] {
             for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
                 for len in [1, 15, 16, 17, 31, 32, 47, MAX_BASES] {
-                    for max in [15, 16, 255] {
+                    for max in [8, 15] {
                         let costs = std::array::from_fn(|i| (i % (max + 1)) as u8);
                         let phred: Vec<_> = (0..len).map(|i| (i + 1) as u8).collect();
                         let q = Prepared::new(
@@ -509,7 +574,7 @@ mod tests {
                             &phred,
                             &costs,
                         );
-                        let mut profile = CostProfile::new(&q, &reference);
+                        let profile = CostProfile::new(&q);
                         for start in (-1..=100).chain(460..=481) {
                             for limit in [0, 8, 64, u32::MAX] {
                                 let expected = match q.verify(&reference, start, limit) {
@@ -517,7 +582,12 @@ mod tests {
                                     Outcome::OutsideContig => Outcome::OutsideContig,
                                     Outcome::OverLimit => Outcome::OverLimit,
                                 };
-                                assert_eq!(profile.verify(start, limit), expected);
+                                if expected != Outcome::OutsideContig {
+                                    assert_eq!(
+                                        profile.verify_checked(&reference, start as u64, limit),
+                                        expected
+                                    );
+                                }
                             }
                         }
                     }
@@ -559,14 +629,19 @@ mod tests {
                     &[8; 256],
                 )
             });
-            let mut profile = NeutralProfile::new(&queries[0], &reference);
+            let mut profile = NeutralProfile::new(
+                queries[0].arm,
+                queries[0].bases(),
+                queries[0].penalties(),
+                &reference,
+            );
             for start in 0..=sequence.len() as u64 {
                 let end = start + n as u64;
-                let scores = profile.score(start as i64);
+                let scores = profile.score(start as i64, i32::MIN);
                 if start == 0 || reference.may_be_irregular(start - 1..end + 1) {
                     assert!(scores.is_none(), "start={start}, len={n}");
                 } else {
-                    let (scored, flanks) = scores.unwrap();
+                    let scored = scores.unwrap();
                     for (j, q) in queries.iter().enumerate() {
                         let Outcome::Complete(ev) = q.scalar(&reference, start, u32::MAX) else {
                             panic!()
@@ -574,7 +649,15 @@ mod tests {
                         assert_eq!(scored[j], neutral_score(q, start as i64, &ev, &reference));
                         if j == 0 {
                             let left = ev.prefix_cost(q, n / 2);
-                            assert_eq!(flanks, (left, ev.cost - left));
+                            assert_eq!(
+                                FlankProfile::new(q).score(
+                                    &reference,
+                                    &mut ContigCursor::new(&reference),
+                                    start as i64,
+                                    [u32::MAX; 2]
+                                ),
+                                Some([left, ev.cost - left])
+                            );
                         }
                     }
                 }
@@ -589,7 +672,9 @@ mod tests {
                             q.scalar(&reference, start, limit)
                         };
                         assert_eq!(q.verify(&reference, start as i64, limit), expected);
-                        assert_eq!(q.verify_words(&reference, start as i64, limit), expected);
+                        if expected != Outcome::OutsideContig {
+                            assert_eq!(q.verify_words(&reference, start, limit), expected);
+                        }
                     }
                 }
             }

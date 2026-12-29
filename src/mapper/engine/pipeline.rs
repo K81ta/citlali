@@ -152,7 +152,7 @@ fn arm_budget() -> usize {
 // Each suffix pays only for postings that have not already been examined.
 // The successor of a selected key is the first disjoint start. Dependency
 // ends are monotone, so one reverse cursor suffices for every DP row.
-fn disjoint_runs(keys: &[Key], penalties: &[u8], costs: &[usize], target: usize) -> (usize, u128) {
+fn disjoint_runs(keys: &[Key], costs: &[usize], target: usize) -> (usize, u128) {
     debug_assert!(target <= MAX_TARGET && keys.len() <= MAX_KEYS);
     let mut dp = [[usize::MAX; MAX_TARGET + 1]; MAX_KEYS + 1];
     dp[keys.len()][0] = 0;
@@ -164,13 +164,7 @@ fn disjoint_runs(keys: &[Key], penalties: &[u8], costs: &[usize], target: usize)
             next -= 1;
         }
         successors[i] = next;
-        let weight = usize::from(
-            *penalties[key.start()..key.dependency_end()]
-                .iter()
-                .min()
-                .unwrap(),
-        )
-        .min(8);
+        let weight = usize::from(COSTS[usize::from(key.min_quality)]);
         weights[i] = weight;
         dp[i][0] = 0;
         for t in 1..=target {
@@ -242,7 +236,6 @@ impl Search {
     fn plan(
         &self,
         arm: usize,
-        q: &Query,
         ctx: MapperRunContext<'_>,
         target: usize,
         budget: usize,
@@ -271,7 +264,7 @@ impl Search {
             runs.push((i, run));
         }
         let (mut cost, mut selected) = if target <= MAX_TARGET {
-            disjoint_runs(&self.keys, q.prepare(self.arm).penalties(), &costs, target)
+            disjoint_runs(&self.keys, &costs, target)
         } else {
             (usize::MAX, 0)
         };
@@ -302,7 +295,8 @@ impl Search {
 
     fn complete_repeats(
         &mut self,
-        query: &Prepared,
+        penalties: &[u8],
+        query: Option<&Prepared>,
         ctx: MapperRunContext<'_>,
         plan: RepeatPlan,
     ) -> SearchResult<()> {
@@ -335,11 +329,8 @@ impl Search {
         self.decision.capped = remaining != usize::MAX;
         self.decision.repeat_count = if self.decision.capped { remaining } else { 0 };
         if self.decision.capped {
-            self.decision.exhausted_cost = super::certificate::disruption_cost(
-                &self.keys,
-                0..query.bases().len(),
-                query.penalties(),
-            );
+            self.decision.exhausted_cost =
+                super::certificate::disruption_cost(&self.keys, 0..penalties.len(), penalties);
         } else {
             self.decision.rescue = Default::default();
         }
@@ -350,11 +341,10 @@ impl Search {
         let mut extra = Vec::new();
         let mut existing: Vec<_> = self.candidates.iter().map(|c| c.projected_start).collect();
         existing.sort_unstable();
-        let max_loss = (2 * query.bases().len() - 24) as u32;
+        let max_loss = (2 * penalties.len() - 24) as u32;
         let mut present = existing.into_iter().peekable();
-        let mut profile =
-            (ctx.mode != AnalysisMode::Meth).then(|| CostProfile::new(query, ctx.reference));
-        let len = query.bases().len() as u64;
+        let profile = query.map(CostProfile::new);
+        let len = penalties.len() as u64;
         let mut contigs = crate::search::ContigCursor::new(ctx.reference);
         // Keep the supplying keys together. An invalid whole-read window
         // can still contain a viable split arm at a contig boundary.
@@ -387,7 +377,7 @@ impl Search {
             ahead[cursor] = groups.next();
             cursor = (cursor + 1) % ahead.len();
             let start = postings[0].0;
-            let Some(profile) = &mut profile else {
+            let Some(profile) = &profile else {
                 // place() scores both chemistries in one pass, including
                 // raw flank penalties. Do not verify the same start twice.
                 extra.push(Candidate {
@@ -399,7 +389,7 @@ impl Search {
                 });
                 continue;
             };
-            let cost = match profile.verify(start, max_loss) {
+            let cost = match profile.verify_checked(ctx.reference, start as u64, max_loss) {
                 Outcome::Complete(cost) => cost,
                 Outcome::OutsideContig | Outcome::OverLimit => {
                     // A diagonal may have been nominated by several runs.
@@ -452,12 +442,12 @@ impl Query {
             let Some(target) = s.target(s.loss().unwrap_or(self.perfect())) else {
                 continue;
             };
-            let plan = s.plan(i, self, ctx, target, arm_budget());
+            let plan = s.plan(i, ctx, target, arm_budget());
             if plan.selected == 0 {
                 continue;
             }
-            let query = self.prepare(s.arm);
-            self.arms[i].complete_repeats(&query, ctx, plan)?;
+            let penalties = self.penalties(s.arm);
+            self.arms[i].complete_repeats(&penalties[..self.bases.len()], None, ctx, plan)?;
         }
         Ok(())
     }
@@ -482,7 +472,7 @@ impl Query {
             if s.needs_work()
                 && let Some(target) = s.target(loss)
             {
-                let arm = s.plan(i, self, ctx, target, budget);
+                let arm = s.plan(i, ctx, target, budget);
                 if arm.selected == 0 {
                     plan.limited = true;
                 } else {
@@ -516,7 +506,7 @@ impl Query {
             }
             *budget -= arm.cost;
             let query = self.prepare(self.arms[arm.arm].arm);
-            self.arms[arm.arm].complete_repeats(&query, ctx, arm)?;
+            self.arms[arm.arm].complete_repeats(query.penalties(), Some(&query), ctx, arm)?;
             changed = true;
         }
         Ok(changed)
@@ -574,7 +564,7 @@ impl Query {
                 let loss = super::certificate::disruption_cost_excluding(
                     &a.keys,
                     orient(&fixed),
-                    self.prepare(a.arm).penalties(),
+                    &self.penalties(a.arm),
                     a.split_pruned,
                 );
                 Some(ceiling - loss)
@@ -612,6 +602,24 @@ impl Query {
         self.bases.push(b);
         self.phred.push(q);
     }
+    fn penalties(&self, arm: Arm) -> [u8; MAX_BASES] {
+        let mut out = [0; MAX_BASES];
+        for (i, (&b, &q)) in self.bases.iter().zip(&self.phred).enumerate() {
+            let j = if arm.orientation == GenomicOrientation::Forward {
+                i
+            } else {
+                self.bases.len() - 1 - i
+            };
+            let quality = if arm.chemistry == ChemistryComparison::Dna && b == b'N' {
+                0
+            } else {
+                q
+            };
+            out[j] = COSTS[usize::from(quality)];
+        }
+        out
+    }
+
     fn prepare(&self, arm: Arm) -> Prepared {
         prepare_query(arm, &self.bases, &self.phred, &COSTS)
     }
@@ -806,7 +814,6 @@ pub(crate) struct Pipeline {
     ring: Ring,
     corridor: Corridor,
     seeds: Vec<(usize, i64, i32, usize)>,
-    flank_scores: Vec<Option<(u32, u32)>>,
     projections: Vec<(i32, Arm, i64, i8)>,
     pairs: Vec<Pair>,
 }
@@ -818,7 +825,6 @@ impl Pipeline {
             + self.ring.heap_bytes()
             + self.corridor.heap_bytes()
             + vec_bytes(&self.seeds)
-            + vec_bytes(&self.flank_scores)
             + vec_bytes(&self.projections)
             + vec_bytes(&self.pairs)
     }
@@ -845,7 +851,7 @@ impl Pipeline {
                         + arms * search
                         + size_of::<Prepared>()
                         + size_of::<(usize, usize)>()
-                        + size_of::<Option<(i32, ChemistryComparison)>>()),
+                        + size_of::<Option<i32>>()),
         );
         // Three generations can retain candidates. Only one arm at a
         // time needs projected starts and a growing vector of survivors.
@@ -869,7 +875,6 @@ impl Pipeline {
         let ranking = (arms * candidates + per_query)
             * (size_of::<(usize, i64, i32, usize)>()
                 + 2 * size_of::<(i32, Arm, i64, i8)>()
-                + size_of::<Option<(u32, u32)>>()
                 + size_of::<([u32; 2], usize)>());
         // Long reads use bounded tiles and ungapped intervals. Only a
         // short query can need per-column residual traceback and CIGARs.
@@ -930,8 +935,9 @@ impl Pipeline {
                             incumbents.push(
                                 q.arms
                                     .iter()
-                                    .filter_map(|s| s.loss().map(|loss| (-loss, s.arm.chemistry)))
-                                    .max_by_key(|x| x.0),
+                                    .filter_map(Search::loss)
+                                    .min()
+                                    .map(|loss| -loss),
                             );
                         }
                         ids.push((i, m));
@@ -1484,14 +1490,11 @@ impl Pipeline {
         let n = q.bases.len();
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
         let seeds = &mut self.seeds;
-        let flank_scores = &mut self.flank_scores;
         let projections = &mut self.projections;
         seeds.clear();
-        flank_scores.clear();
         projections.clear();
         seeds.reserve(count);
         if ctx.mode == AnalysisMode::Meth {
-            flank_scores.reserve(count);
             projections.reserve(2 * count);
         } else {
             projections.reserve(count);
@@ -1503,6 +1506,8 @@ impl Pipeline {
         let mut strongest = None;
         let mut any_proof = false;
         let mut min_loss = i32::MAX;
+        let mut cursor = crate::search::ContigCursor::new(reference);
+        let mut leaders = [i32::MIN; 8];
         for (index, search) in q.arms.iter().enumerate() {
             let d = search.decision;
             events.intersection |= d.intersected;
@@ -1517,10 +1522,19 @@ impl Pipeline {
                 result.unseen = result.unseen.max(Some(q.perfect() - d.exhausted_cost));
             }
             let neutral = ctx.mode == AnalysisMode::Meth;
-            let mut profile = (neutral && search.candidates.len() > 1)
-                .then(|| super::verify::NeutralProfile::new(prepare(index), reference));
-            for c in &search.candidates {
-                let mut flank_cost = None;
+            let mut profile = (neutral && search.candidates.len() > 1).then(|| {
+                super::verify::NeutralProfile::new(
+                    search.arm,
+                    &q.bases,
+                    &q.penalties(search.arm),
+                    reference,
+                )
+            });
+            for (i, c) in search.candidates.iter().enumerate() {
+                let mut rescored = false;
+                if neutral && let Some(next) = search.candidates.get(i + 8) {
+                    super::ring::prefetch_window(reference, next.projected_start, n);
+                }
                 let mut score = i32::MIN;
                 if c.state == State::Scored {
                     score = q.perfect() + c.score;
@@ -1534,38 +1548,47 @@ impl Pipeline {
                     };
                     let ranked = profile
                         .as_mut()
-                        .and_then(|profile| profile.score(c.projected_start))
+                        .and_then(|profile| {
+                            // A pruned start must miss both the projection floor
+                            // and the eight whole-read finalists. Flank ties
+                            // recover its exact score in the second pass.
+                            let floor = leaders[0]
+                                .min(24)
+                                .min(strongest.map_or(i32::MIN, |(s, _)| s));
+                            profile.score(c.projected_start, floor)
+                        })
                         .or_else(|| {
                             let p = prepare(index);
-                            let Outcome::Complete(e) =
-                                p.verify(reference, c.projected_start, u32::MAX)
-                            else {
+                            let Outcome::Complete(e) = p.verify_with_cursor(
+                                reference,
+                                c.projected_start,
+                                u32::MAX,
+                                &mut cursor,
+                            ) else {
                                 return None;
                             };
                             let other =
                                 prepare(q.arms.iter().position(|a| a.arm == other_arm).unwrap());
-                            let Outcome::Complete(o) =
-                                other.verify(reference, c.projected_start, u32::MAX)
-                            else {
+                            let Outcome::Complete(o) = other.verify_with_cursor(
+                                reference,
+                                c.projected_start,
+                                u32::MAX,
+                                &mut cursor,
+                            ) else {
                                 return None;
                             };
-                            let left = e.prefix_cost(p, n / 2);
-                            Some((
-                                [
-                                    residual::neutral_score(p, c.projected_start, &e, reference),
-                                    residual::neutral_score(
-                                        other,
-                                        c.projected_start,
-                                        &o,
-                                        reference,
-                                    ),
-                                ],
-                                (left, e.cost - left),
-                            ))
+                            Some([
+                                residual::neutral_score(p, c.projected_start, &e, reference),
+                                residual::neutral_score(other, c.projected_start, &o, reference),
+                            ])
                         });
-                    if let Some(([current, competing], costs)) = ranked {
+                    if let Some([current, competing]) = ranked {
                         score = current;
-                        flank_cost = Some(costs);
+                        rescored = true;
+                        if current > leaders[0] {
+                            leaders[0] = current;
+                            leaders.sort_unstable();
+                        }
                         if competing >= 24 {
                             projections.push((competing, other_arm, c.projected_start, 0));
                         }
@@ -1574,14 +1597,11 @@ impl Pipeline {
                 if score >= 24 {
                     projections.push((score, search.arm, c.projected_start, c.trim));
                 }
-                if (c.state == State::Scored || (c.state == State::Pending && flank_cost.is_some()))
+                if (c.state == State::Scored || (c.state == State::Pending && rescored))
                     && strongest.is_none_or(|(prior, _)| score > prior)
                 {
                     strongest = Some((score, d.residual || c.state == State::Pending));
                     any_proof = d.certificate.certified;
-                }
-                if ctx.mode == AnalysisMode::Meth {
-                    flank_scores.push(flank_cost);
                 }
                 seeds.push((index, c.projected_start, score, seeds.len()));
             }
@@ -1666,22 +1686,38 @@ impl Pipeline {
             // A breakpoint can leave the correct short diagonal far down
             // the whole-read ranking. Compare flanks in physical order.
             let mut halves = Vec::with_capacity(seeds.len());
-            for (i, &(idx, start, _, ordinal)) in seeds.iter().enumerate() {
+            let profiles = [const { std::cell::OnceCell::new() }; 4];
+            let mut fourth = [[u32::MAX; 4]; 2];
+            for i in 0..seeds.len() {
+                if let Some(next) = seeds.get(i + 8) {
+                    super::ring::prefetch_window(reference, next.1, n);
+                }
+                let (idx, start, score, _) = seeds[i];
                 let query = prepare(idx);
-                let costs = if ctx.mode == AnalysisMode::Meth {
-                    flank_scores[ordinal]
-                } else if let Outcome::Complete(ev) = query.verify(reference, start, u32::MAX) {
-                    let left = ev.prefix_cost(query, n / 2);
-                    Some((left, ev.cost - left))
-                } else {
-                    None
-                };
-                if let Some((left, right)) = costs {
-                    let costs = if query.arm.orientation == GenomicOrientation::Forward {
-                        [left, right]
-                    } else {
-                        [right, left]
-                    };
+                let profile = profiles[idx].get_or_init(|| super::verify::FlankProfile::new(query));
+                let reverse = query.arm.orientation == GenomicOrientation::Reverse;
+                let mut limits = [fourth[0][3], fourth[1][3]];
+                if reverse {
+                    limits.swap(0, 1)
+                }
+                if let Some(mut costs) = profile.score(reference, &mut cursor, start, limits) {
+                    if reverse {
+                        costs.swap(0, 1)
+                    }
+                    for (best, cost) in fourth.iter_mut().zip(costs) {
+                        if cost < best[3] {
+                            best[3] = cost;
+                            best.sort_unstable();
+                        }
+                    }
+                    if ctx.mode == AnalysisMode::Meth && score == i32::MIN {
+                        let Outcome::Complete(ev) =
+                            query.verify_with_cursor(reference, start, u32::MAX, &mut cursor)
+                        else {
+                            continue;
+                        };
+                        seeds[i].2 = residual::neutral_score(query, start, &ev, reference);
+                    }
                     halves.push((costs, i));
                 }
             }
@@ -2236,9 +2272,7 @@ impl Pipeline {
         }
         result.rank();
         let winner = result.hits.first()?;
-        if winner.score < independent - DNA_PAIR_SLACK
-            || winner.score <= ceiling - banded_sw::GAP_OPEN
-        {
+        if winner.score <= ceiling - banded_sw::GAP_OPEN {
             return None;
         }
         for (q, other) in [(q1, rscore), (q2, lscore)] {
@@ -3086,6 +3120,13 @@ mod tests {
         penalties[1] = 6;
         penalties[24] = 3;
         penalties[54] = 5;
+        for key in &mut keys {
+            let cost = *penalties[key.start()..key.dependency_end()]
+                .iter()
+                .min()
+                .unwrap();
+            key.min_quality = (cost.min(8) - 2) * 5;
+        }
         for free in [false, true] {
             let mut costs = [12, 3, 4, 15, 2, 8];
             if free {
@@ -3115,7 +3156,7 @@ mod tests {
                         best = best.min(cost);
                     }
                 }
-                let (cost, selected) = disjoint_runs(&keys, &penalties, &costs, target);
+                let (cost, selected) = disjoint_runs(&keys, &costs, target);
                 assert_eq!(cost, best);
                 if cost == usize::MAX {
                     assert_eq!(selected, 0);
