@@ -1052,14 +1052,17 @@ fn prefetch_ends(bytes: &[u8], first: usize, last: usize) {
 fn gallop(
     range: &Range<usize>,
     target: i64,
-    mut probe: impl FnMut(usize) -> Option<i64>,
-) -> Option<usize> {
+    mut probe: impl FnMut(usize) -> Result<Option<i64>>,
+) -> Result<Option<usize>> {
     let mut lo = range.start + 1;
     let mut hi = range.end;
     let mut step = 1;
     while step < range.len() {
         let i = range.start + step;
-        if probe(i)? >= target {
+        let Some(value) = probe(i)? else {
+            return Ok(None);
+        };
+        if value >= target {
             hi = i;
             break;
         }
@@ -1068,13 +1071,16 @@ fn gallop(
     }
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if probe(mid)? < target {
+        let Some(value) = probe(mid)? else {
+            return Ok(None);
+        };
+        if value < target {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    Some(lo)
+    Ok(Some(lo))
 }
 
 /// Search four sorted compact postings per load. Preserve the scalar
@@ -1126,6 +1132,17 @@ pub(crate) struct TagRun {
     pub(crate) read_offset: usize,
 }
 
+/// Negative starts can describe a read overhanging the beginning of a contig.
+/// A posting outside the signed coordinate domain is an invalid index even
+/// when subtracting the read offset would put the result back in range.
+fn project_start(coord: u64, offset: usize) -> Result<i64> {
+    let overflow = || invalid("Format-5 posting exceeds the signed coordinate range");
+    i64::try_from(coord)
+        .map_err(|_| overflow())?
+        .checked_sub(i64::try_from(offset).map_err(|_| overflow())?)
+        .ok_or_else(overflow)
+}
+
 impl MethIndex {
     pub fn open(root: &Path, space: SearchSpace, reference: &CanonicalReference) -> Result<Self> {
         let path = index_path(root, space);
@@ -1149,6 +1166,9 @@ impl MethIndex {
         }
         let base_count = u64::from_le_bytes(header[16..24].try_into().unwrap());
         let posting_count = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        i64::try_from(base_count).map_err(|_| {
+            invalid("Format-5 reference length exceeds the signed coordinate range")
+        })?;
         if base_count != reference.base_count() {
             return Err(invalid("Format-5 search index reference length mismatch"));
         }
@@ -1291,6 +1311,15 @@ impl MethIndex {
         )
     }
 
+    #[inline]
+    pub(crate) fn projected_at(&self, index: usize, offset: usize) -> Result<i64> {
+        if self.geometry.coord_width == 4 {
+            // A u32 coordinate and a read offset bounded by MAX_BASES both fit.
+            return Ok(self.coord_at(index) as i64 - offset as i64);
+        }
+        project_start(self.coord_at(index), offset)
+    }
+
     pub(crate) fn iter_coords(&self, range: Range<usize>) -> impl Iterator<Item = u64> + '_ {
         range.map(|i| self.coord_at(i))
     }
@@ -1346,28 +1375,29 @@ impl MethIndex {
         mut probe_budget: usize,
         candidate_cap: usize,
         mut emit: impl FnMut(i64),
-    ) -> (usize, bool) {
+    ) -> Result<(usize, bool)> {
         if a.range.len() > b.range.len() {
             std::mem::swap(&mut a, &mut b);
         }
         let skewed = b.range.len() / 8 >= a.range.len();
         let mut probe = |i: usize, offset: usize| {
-            probe_budget = probe_budget.checked_sub(1)?;
-            i64::try_from(self.coord_at(i))
-                .ok()?
-                .checked_sub(i64::try_from(offset).ok()?)
+            if probe_budget == 0 {
+                return Ok(None);
+            }
+            probe_budget -= 1;
+            self.projected_at(i, offset).map(Some)
         };
         let mut written = 0;
         let mut previous = None;
         while !a.range.is_empty() && !b.range.is_empty() {
             if written == candidate_cap {
-                return (written, true);
+                return Ok((written, true));
             }
-            let Some(x) = probe(a.range.start, a.read_offset) else {
-                return (written, true);
+            let Some(x) = probe(a.range.start, a.read_offset)? else {
+                return Ok((written, true));
             };
-            let Some(y) = probe(b.range.start, b.read_offset) else {
-                return (written, true);
+            let Some(y) = probe(b.range.start, b.read_offset)? else {
+                return Ok((written, true));
             };
             if x == y {
                 if previous != Some(x) {
@@ -1380,15 +1410,15 @@ impl MethIndex {
             } else if x < y {
                 a.range.start += 1;
             } else if skewed {
-                let Some(next) = gallop(&b.range, x, |i| probe(i, b.read_offset)) else {
-                    return (written, true);
+                let Some(next) = gallop(&b.range, x, |i| probe(i, b.read_offset))? else {
+                    return Ok((written, true));
                 };
                 b.range.start = next;
             } else {
                 b.range.start += 1;
             }
         }
-        (written, false)
+        Ok((written, false))
     }
 }
 
@@ -1869,6 +1899,78 @@ mod tests {
     }
 
     #[test]
+    fn open_rejects_lengths_outside_the_signed_coordinate_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let root = dir.path().join("ref");
+        fs::write(&fasta, format!(">chr1\n{UNIQUE}\n")).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let path = index_path(&root, SearchSpace::C2t);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[16..24].copy_from_slice(&(i64::MAX as u64 + 1).to_le_bytes());
+        fs::write(path, bytes).unwrap();
+        assert!(matches!(
+            MethIndex::open(&root, SearchSpace::C2t, &reference),
+            Err(SearchError::Invalid(message)) if message.contains("signed coordinate range")
+        ));
+    }
+
+    #[test]
+    fn projected_starts_preserve_negative_overhangs_and_reject_wide_overflow() {
+        let compact = synthetic(
+            MethGeometry::new(3_100_000_000),
+            &[(0, 2), (0, u32::MAX.into())],
+        );
+        assert_eq!(compact.geometry.coord_width, 4);
+        assert_eq!(compact.projected_at(0, 17).unwrap(), -15);
+        assert_eq!(compact.projected_at(1, 0).unwrap(), i64::from(u32::MAX));
+        let max = i64::MAX as u64;
+        let wide = synthetic(
+            MethGeometry::new(20_000_000_000),
+            &[(0, 2), (0, max), (0, max + 1), (0, u64::MAX)],
+        );
+        assert_eq!(wide.geometry.coord_width, 8);
+        assert_eq!(wide.projected_at(0, 17).unwrap(), -15);
+        assert_eq!(wide.projected_at(1, 0).unwrap(), i64::MAX);
+        assert_eq!(wide.projected_at(1, 17).unwrap(), i64::MAX - 17);
+        for i in [2, 3] {
+            assert!(matches!(
+                wide.projected_at(i, 17),
+                Err(SearchError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_postings_are_distinct_from_probe_exhaustion() {
+        let mut rows = [(1, u64::MAX); 9];
+        rows[0] = (0, 4);
+        rows[1] = (1, 1);
+        let wide = synthetic(MethGeometry::new(20_000_000_000), &rows);
+        let intersect = |budget, end| {
+            wide.intersect_tag_runs(
+                TagRun {
+                    range: 0..1,
+                    read_offset: 0,
+                },
+                TagRun {
+                    range: 1..end,
+                    read_offset: 0,
+                },
+                budget,
+                1,
+                |_| unreachable!(),
+            )
+        };
+        // Exercise both linear and galloping probes.
+        for end in [3, 9] {
+            assert_eq!(intersect(2, end).unwrap(), (0, true));
+            assert!(matches!(intersect(4, end), Err(SearchError::Invalid(_))));
+        }
+    }
+
+    #[test]
     fn bounded_intersections_match_cartesian_pairs_and_signal_truncation() {
         let cases = [
             (vec![1, 1, 3, 8, 12, 40], vec![0, 0, 2, 4, 7, 11, 39]),
@@ -1903,10 +2005,9 @@ mod tests {
             oracle.dedup();
             let run = |budget, cap| {
                 let mut hits = vec![];
-                let (n, exhausted) =
-                    index.intersect_tag_runs(left.clone(), right.clone(), budget, cap, |x| {
-                        hits.push(x)
-                    });
+                let (n, exhausted) = index
+                    .intersect_tag_runs(left.clone(), right.clone(), budget, cap, |x| hits.push(x))
+                    .unwrap();
                 assert_eq!(n, hits.len());
                 assert!(oracle.starts_with(&hits));
                 if !exhausted {

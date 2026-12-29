@@ -62,6 +62,28 @@ fn fixture(sequence: &[u8], boundary: usize, arm: Arm) -> (CanonicalReference, S
 }
 
 #[test]
+fn a_probed_key_with_no_postings_is_not_keyless() {
+    let (reference, search) = fixture(&[b'A'; 256], 128, ARM);
+    let reads =
+        [dna(100), vec![b'A'; 100]].map(|bases| Prepared::new(ARM, &bases, &[40; 100], &[5; 256]));
+    let mut ring = Ring::default();
+    ring.run(
+        &search,
+        &reference,
+        &reads,
+        &[],
+        config(),
+        |i, table, decision, keys| {
+            assert_eq!(table.len(), 0);
+            assert_eq!(decision.keyless, i == 1);
+            assert_eq!(keys.is_empty(), i == 1);
+            assert!(keys.iter().all(|k| k.status == Status::BrokenZeroHits));
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn key_order_is_adaptive_and_never_drops_short_read_ends() {
     let seq = dna(MAX_BASES);
     let mut keys = Keys::default();
@@ -437,7 +459,8 @@ fn ring_refill_agrees_with_sequential_exact_tag_enumeration() {
                 certified += 1;
             }
         },
-    );
+    )
+    .unwrap();
     assert!(seen.iter().all(|&s| s));
     assert!(certified > 40);
 }
@@ -545,7 +568,8 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
                     .iter()
                     .all(|c| c.projected_start % 96 == 0 && c.score == 100));
             },
-        );
+        )
+        .unwrap();
         assert!(visited);
     }
     // Only the exact run lengths should select which two tags to intersect.
@@ -564,7 +588,7 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
         });
     }
     let mut starts = vec![];
-    let flags = repeats.rescue(index, 4096, 64, |x| starts.push(x));
+    let flags = repeats.rescue(index, 4096, 64, |x| starts.push(x)).unwrap();
     assert!(flags.uncertain && !flags.exhausted);
     assert_eq!(starts, [0, 96, 192, 288]);
 }
@@ -605,7 +629,8 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
             Prepared::new(arm, &reverse_complement(&seed), &[40; 100], &[5; 256]),
         ];
         let mut seen = 0;
-        Ring::default().run(
+        let mut ring = Ring::default();
+        ring.run(
             &search,
             &reference,
             &reads,
@@ -634,7 +659,8 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
                 }
                 assert_eq!(decision.certificate.certified, i < 2);
             },
-        );
+        )
+        .unwrap();
         assert_eq!(seen, reads.len());
     }
 }
@@ -665,7 +691,8 @@ fn a_single_diagonal_can_certify_isolated_substitutions_and_a_terminal_clip() {
         ..config()
     };
     let mut seen = 0;
-    Ring::default().run(
+    let mut ring = Ring::default();
+    ring.run(
         &search,
         &reference,
         &reads,
@@ -679,7 +706,8 @@ fn a_single_diagonal_can_certify_isolated_substitutions_and_a_terminal_clip() {
             assert_eq!(best.trim, if i == 3 { 8 } else { 0 });
             seen += 1;
         },
-    );
+    )
+    .unwrap();
     assert_eq!(seen, 4);
 }
 
@@ -709,7 +737,8 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         ..config()
     };
     let mut seen = 0;
-    Ring::default().run(
+    let mut ring = Ring::default();
+    ring.run(
         &search,
         &reference,
         &reads,
@@ -728,7 +757,8 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
             }
             seen += 1;
         },
-    );
+    )
+    .unwrap();
     assert_eq!(seen, reads.len());
 }
 
@@ -751,7 +781,8 @@ fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
         ..config()
     };
     let mut seen = false;
-    Ring::default().run(
+    let mut ring = Ring::default();
+    ring.run(
         &search,
         &reference,
         &reads,
@@ -765,7 +796,8 @@ fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
             assert_eq!(d.exhausted_cost, 24);
             seen = true;
         },
-    );
+    )
+    .unwrap();
     assert!(seen);
 }
 
@@ -789,7 +821,8 @@ fn dna_pruning_keeps_late_near_best_copies_for_pairing() {
         ..config()
     };
     let mut seen = false;
-    Ring::default().run(
+    let mut ring = Ring::default();
+    ring.run(
         &search,
         &reference,
         &reads,
@@ -806,7 +839,8 @@ fn dna_pruning_keeps_late_near_best_copies_for_pairing() {
             assert_eq!(far.state, candidates::State::Pruned);
             seen = true;
         },
-    );
+    )
+    .unwrap();
     assert!(seen);
 }
 

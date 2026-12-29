@@ -68,6 +68,7 @@ pub(crate) struct Decision {
     pub(crate) tied: bool,
     pub(crate) intersected: bool,
     pub(crate) capped: bool,
+    pub(crate) keyless: bool,
     pub(crate) repeat_count: usize,
     #[cfg(feature = "diagnostics")]
     pub(crate) words: [usize; 3],
@@ -133,7 +134,7 @@ impl Slot {
         query: &Prepared,
         incumbent: Option<(i32, ChemistryComparison)>,
         config: Config,
-    ) -> Option<Decision> {
+    ) -> crate::search::Result<Option<Decision>> {
         let h = &mut self.header;
         let len = query.bases().len();
         let used = self.table.len();
@@ -156,7 +157,7 @@ impl Slot {
                             config.probe_budget,
                             config.candidate_cap,
                             add,
-                        );
+                        )?;
                     }
                     Stage::Verify
                 }
@@ -191,8 +192,8 @@ impl Slot {
                     self.keys.mark(h.key, Status::CappedRepeat);
                     Stage::Decide
                 } else {
-                    for coordinate in index.iter_coords(range) {
-                        add(coordinate as i64 - key.start() as i64);
+                    for i in range {
+                        add(index.projected_at(i, key.start())?);
                     }
                     Stage::Verify
                 }
@@ -323,10 +324,11 @@ impl Slot {
                         .iter()
                         .filter(|k| k.status != Status::Pending)
                         .count();
-                    return Some(Decision {
+                    return Ok(Some(Decision {
                         residual: h.high_residual,
                         winner: self.winner,
                         capped,
+                        keyless: self.keys.items().is_empty(),
                         repeat_count: self.repeats.rarest_count(),
                         #[cfg(feature = "diagnostics")]
                         words: [probed, self.occurrences[0], self.occurrences[1]],
@@ -336,12 +338,12 @@ impl Slot {
                         rescue: h.rescue,
                         overflow: self.table.unresolved,
                         tied: h.best.is_some() && h.best == h.second,
-                    });
+                    }));
                 }
                 Stage::IssueDir
             }
         };
-        None
+        Ok(None)
     }
 }
 
@@ -375,7 +377,7 @@ impl Ring {
         incumbents: &[Option<(i32, ChemistryComparison)>],
         config: Config,
         mut emit: impl FnMut(usize, &Table, Decision, &[super::keys::Key]),
-    ) {
+    ) -> crate::search::Result<()> {
         assert!(config.candidate_cap > 0);
         assert!(incumbents.is_empty() || incumbents.len() == reads.len());
         // Every possible penalized score must fit the compact candidate.
@@ -391,7 +393,7 @@ impl Ring {
                 let i = slot.header.read;
                 let Some(query) = reads.get(i) else { continue };
                 let incumbent = incumbents.get(i).copied().flatten();
-                if let Some(decision) = slot.step(search, reference, query, incumbent, config) {
+                if let Some(decision) = slot.step(search, reference, query, incumbent, config)? {
                     emit(i, &slot.table, decision, slot.keys.items());
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
@@ -403,6 +405,7 @@ impl Ring {
                 }
             }
         }
+        Ok(())
     }
 }
 
