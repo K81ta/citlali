@@ -1,34 +1,38 @@
 # Benchmarks
 
-Compare CITLALI with Bismark and BISCUIT on simulated reads. The [benchmark page](../docs/reference/benchmarks.md) has the results, the settings and the command to reproduce them.
+## CITLALI v0.4
 
-| File | Role |
-| --- | --- |
-| `simulate.py` | Simulate read pairs with known origins and CpG states. Needs only Python. |
-| `compare.py` | Run the three tools, score them, and write `summary.md`, `summary.tsv` and `commands.log`. |
-| `pixi.toml` | Versions of the tools used for the comparison, and of the external simulators. |
+[PR #370](https://github.com/K81ta/citlali/pull/370) compared `ac130e1` with main at `7284537` and the PR baseline at `006386c`. The chr22 simulations pooled equal numbers of WGBS, short-insert, PBAT and chimeric pairs. CpG totals include all mapping qualities. Throughput divides correct calls by summed CPU time.
 
-`--pairs`, `--seed`, `--conditions` and `--tools` change what is run. Run the comparison by hand before a release that changes mapping or methylation calling, then update the page.
+| Build | Correct CpGs | Wrong CpGs | CPU seconds | Correct CpGs per CPU second |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 85,209 | 92 | 4.0568 | 21,004.1 |
+| PR baseline | 85,294 | 85 | 6.4247 | 13,276.0 |
+| v0.4 candidate | 82,157 | 112 | 3.0537 | 26,903.8 |
 
-`tests/accuracy.rs` checks a small set from the same simulator on every pull request, without the other tools. The same simulator made the reads in [`example/`](../example/README.md).
+Relative to main, throughput rose 28.1%. The candidate recovered 3,052 fewer correct CpGs, with 3,020 of that loss on chimeras. PBAT accounted for 19 of the 20 additional wrong calls. On the separate ordinary DNA panel at MAPQ ≥20, correctly placed bases increased from 1,941,355 to 1,952,862 and misplaced bases fell from 1,141 to 335.
+
+On four real libraries of 100,000 pairs each, the candidate used less CPU time than both controls at four and sixteen threads. Within each build, BAM records and decompressed coverage agreed across thread counts. Methylation call yield fell relative to main for EpiQC WGBS and non-directional mouse PBAT. These libraries lack placement truth. See [whole-genome resource measurements](../docs/install.md#size-a-workstation-or-cluster-job).
+
+## Historical comparison with other tools
+
+The [v0.3.0 comparison](https://github.com/K81ta/citlali/blob/v0.3.0/docs/reference/benchmarks.md) used 40,000 simulated hg38 chr22 pairs of 2 × 100 bp. Of 93,202 expected CpG calls, CITLALI 0.3.0 recovered 84,567 with 234 excess calls, Bismark 3.6.0 recovered 77,052 with 214 excess and BISCUIT 1.11.0 recovered 75,569 with 298 excess. The largest difference was on chimeras. The scorer excluded secondary alignments, including BISCUIT split evidence. The [supplementary clipping check](https://github.com/K81ta/citlali/blob/ac130e1dcb428bb4daf89257cad3128b5a976497/docs/reference/benchmarks.md#does-supplementary-clipping-affect-the-biscuit-result) records the rerun and input hashes. These results predate v0.4. The comparison did not measure speed.
+
+## Run a fresh comparison
+
+From the repository root with [Pixi](https://pixi.sh) installed, run the following commands. For historical comparisons, pin the simulator, scoring code and binaries together.
+
+```sh
+curl -LO https://hgdownload.soe.ucsc.edu/goldenpath/hg38/chromosomes/chr22.fa.gz
+cargo build --release --locked --bin citlali
+pixi run --manifest-path benchmarks/pixi.toml python benchmarks/compare.py chr22.fa.gz results/benchmark --pairs 10000 --seed 1 --threads 16
+```
+
+`simulate.py` creates reads with known origins and CpG states. `compare.py` scores the selected tools and writes `summary.md`, `summary.tsv` and `commands.log`. Use `--conditions` and `--tools` to select a subset. [`tests/integration/accuracy.rs`](../tests/integration/accuracy.rs) uses the simulator on a smaller panel, and the [tutorial](../example/README.md) uses its end-repair simulation.
 
 ## Placement benchmark
 
-`placement_bench/` asks where a placement or a molecule's CpG call is lost. It shares no code with `simulate.py` or with the mapper, and needs only Python 3.11 or later.
-
-| File | Role |
-| --- | --- |
-| `generate.py` | Simulate panels with a truth table, on a small synthetic reference or on a real genome. |
-| `oracle.py` | Exhaustive placement on the small reference, and edit counts of any two paths. |
-| `score.py` | Score bases, fragments, the stages of CITLALI, and single molecule CpGs. Also reads Bismark and BISCUIT runs in the layout of `compare.py`. |
-| `run_baseline.py` | Generate, run and score, then write `manifest.json`, `breakdown.json` and `breakdown.md`. |
-| `test_scorer.py` | Planted failures that the scorer must name correctly. |
-| `external_sim.py` | Turn reads of Sherman, ART or Mason2 into the same files, to check the results on reads from other generators. |
-| `test_external_sim.py` | Strands, coordinates, indels and read names of these adapters, on hand-made simulator files. |
-
-The stage trace comes from `citlali-bench-diag`, which exists only with `--features diagnostics` and runs the same pipeline as `citlali run`.
-
-In `stage_trace.jsonl.gz`, `mapping.placement.components` lists the selected sources in the same order as `report.segments`. For each source, `marked_anchor_reasons` lists the discovery limits that marked its supporting anchors; `periodic_competitor` is checked independently. These reasons can coexist. `unmarked_anchor_support` records whether an unmarked retained anchor also supports the source. Compare natural support in runs **without** injected truth. The marks explain the unresolved-competitor flag, not every low MAPQ or a competing origin discovery never saw.
+The independent `placement_bench/` suite requires Python 3.11 or newer. Use `generate.py` to simulate known origins, `oracle.py` to compare placement alternatives and `score.py` to score bases, fragments and molecular CpGs. The scorer also accepts Bismark and BISCUIT outputs from `compare.py`. The `diagnostics` feature builds `citlali-bench-diag`, which traces the production pipeline.
 
 ```bash
 cd benchmarks/placement_bench
@@ -40,17 +44,17 @@ python3 run_baseline.py $OUT/small.fa $OUT/index $OUT/small.regions.json $OUT/ba
 python3 -m unittest discover -s .
 ```
 
-For a real genome, `generate.py --mine-regions genome.fa regions.json` replaces `--make-small-ref`, and `--exhaustive` is left out.
+For a real genome, replace `--make-small-ref` with `--mine-regions genome.fa regions.json` and omit `--exhaustive`. Develop on `dev` (odd autosomes). Reserve `eval` (even autosomes with different simulation settings) for evaluation.
 
-The placement runner fingerprints the generated FASTQ, truth and diagnostic files used for scoring in `manifest.json`. `run_baseline.py --rescore` checks the original file bytes and run settings before scoring, preserves the mapper identity, and records the scorer identity separately. Only paired panels use an R2 FASTQ. Rescoring does not need the saved fragment archives or the optional production comparison files. Older manifests without the scoring fingerprints require a new mapping run. If a new run differs from its production comparison, the script saves the scores and comparison result before exiting with an error.
+`run_baseline.py` writes `breakdown.md`, `breakdown.json` and `manifest.json`. Rescoring with `--rescore` verifies the original FASTQ, truth and diagnostic fingerprints and run settings, retaining separate mapper and scorer identities. Older manifests without fingerprints require remapping. Rescoring needs neither fragment archives nor production comparison files.
 
-- **Splits.** `dev` uses odd autosomes and `eval` uses even ones, with other error, variant, length and adapter settings. Develop on `dev` only.
-- **`paralog_mu`.** Two copies of a stretch differ in one base: a CpG in the first is TpG (or CpA) in the second. Each locus gets matched methylated and unmethylated molecules that cover the CpG, some molecules of the second copy, and one from an exact repeat. The small reference is built with such pairs. In a real genome they are mined, never inserted, so the word frequencies stay real.
-- **`false_overlap_short`.** Select this optional DNA panel with `--panels false_overlap_short`. A repeated sequence occurs at both outer ends of a long fragment, which can suggest an overlap shorter than either read. The two reads are actually disjoint and entirely genomic. This panel needs eligible direct repeats and leaves the default panel set unchanged.
-- **`--enlarge-budget`** raises the limits of the search: postings 16-fold, primary anchors, loci searched for the other mate, seeds per base and ranked candidates 4-fold. **`--inject-truth`** appends the true loci as anchors after discovery. Both only locate a loss.
-- **Alternatives.** A wrong placement that needs as many edits as the truth is an `equal_cost_alt`, and one that needs fewer is a `lower_cost_alt`, given the bisulfite conversion. This compares two paths. It does not prove that a read is ambiguous genome-wide.
-- **Exhaustive oracle.** Its scope is the small reference, ungapped, within `MAX_EDITS`. There, a true segment is `unique`, `tied` with another placement, or worse than one (`better_alt`).
-- **Fragments.** Each part of a true segment that a mate reads is judged alone, so a correct mate cannot hide a wrong or unmapped one. `complete_correct` needs every genomic base right. `all_units_touched_right` ignores clipping and is counted apart.
+### Interpreting placement scores
+
+- `complete_correct` requires every genomic base across both mates to be right. `all_units_touched_right` allows clipping. Each mate's part of each true segment is assessed independently.
+- `equal_cost_alt` and `lower_cost_alt` compare a misplaced path's edit count with truth after conversion. Only the small-reference oracle checks all ungapped alternatives within `MAX_EDITS`, reporting `unique`, `tied` or `better_alt`.
+- `paralog_mu` compares methylated and unmethylated molecules across near-identical copies differing at a CpG versus TpG or CpA, with exact repeats as controls. Real-genome pairs are mined from existing sequence.
+- `--panels false_overlap_short` tests disjoint DNA reads whose repeated outer ends suggest a false overlap. It requires eligible direct repeats.
+- Use `--enlarge-budget` and `--inject-truth` only to diagnose losses. Inspect natural support without injected truth. In `stage_trace.jsonl.gz`, `mapping.placement.components` follows `report.segments` order. Check `marked_anchor_reasons`, `unmarked_anchor_support` and `periodic_competitor` together when examining unresolved competitors.
 
 ### External simulators
 

@@ -1,0 +1,75 @@
+# Output files
+
+Paths below are relative to `-o` unless stated otherwise. Both `run` and `export` write reports. The default selection is `bam,coverage` for methylation and `bam` for DNA. An explicit `--emit` list replaces this selection.
+
+| File | Written when | Contents |
+| --- | --- | --- |
+| `citlali.html` | Always | Browser report with sample summaries and QC |
+| `citlali.json` | Always | Mapping and execution summaries |
+| `mapping.citlali-fragments` | Run unless `--no-fragments` | Saved mapping for [export](../guide/results.md#export) |
+| `alignments.bam` | `bam` | Coordinate-sorted alignments |
+| `alignments.bam.bai` or `alignments.bam.csi` | `bam` | CSI if any contig exceeds 536,870,912 bases, otherwise BAI |
+| `methylation.cov.gz` | `coverage` | Covered CpG cytosines, strands separate |
+| `methylation.merged_CpG.cov.gz` | `merged-coverage` | Covered CpGs, strands combined |
+| `methylation.CpG_report.txt.gz` | `cpg-report` | Reference CpGs, including uncovered cytosines |
+| `methylation.CX_report.txt.gz` | `cx-report` | Covered CG, CHG and CHH cytosines |
+| `methylation.pat.gz` and `methylation.pat.gz.csi` | `pat` | Molecular CpG patterns and CSI index |
+| `methylation.fragment-length.tsv` | `fragment-length-methylation` during export | Molecular CpG counts by physical length |
+
+## BAM tags
+
+BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for supplementary alignments. Split reads can have several records. **CITLALI does not write Bismark's `XM` tag.** Use the molecular tables for methylation calls.
+
+| Tag and SAM type | Meaning |
+| --- | --- |
+| `XG:Z` | Reference conversion, `CT` or `GA`, on mapped methylation records |
+| `XR:Z` | Read conversion, the same as `XG` for forward records and the opposite for reverse-complemented records |
+| `YD:Z` | Conversion strand, `f` for `XG:Z:CT` and `r` for `XG:Z:GA` |
+| `RG:Z` | Read-group ID matching the header's `@RG` entry, default `citlali` |
+| `NM:i` | Edit distance to the original reference, including conversion differences |
+| `MD:Z` | Reference matches, mismatches and deletions for the mapped sequence |
+| `MC:Z` | CIGAR of the mapped mate's primary alignment, when available |
+| `SA:Z` | Other alignments of the same split read in SAM supplementary alignment format |
+| `ZT:i` | 1 if distinct fragment placements tied for best, otherwise 0 |
+| `ZD:Z` | Duplicate grouping status, `singleton`, `resolved_group` or `unresolved`. Use flag `0x400` to identify copies. |
+| `ZK:Z` | `component=N` on mapped records from fragments with multiple genomic sources, numbered from zero |
+
+The conversion tags are absent from ordinary DNA and unmapped records. BAM can also use the standard `CG:B:I` array for a CIGAR too long for the BAM core field.
+
+## Methylation tables
+
+The compressed text files are tab-separated without a header. Genomic coordinates are 1-based and inclusive. M and U denote methylated and unmethylated molecular calls.
+
+- **Bismark coverage** (`.cov.gz`) has contig, start, end, percent methylated, M and U. Separate strands use start = end at the reference C or G. Merged rows span the C and G of the CpG.
+- **Bismark cytosine reports** have contig, position, strand (`+` or `-`), M, U, context and oriented trinucleotide. Both omit rows where the trinucleotide crosses a contig boundary and reverse-strand cytosines at the final base.
+- **wgbstools PAT** (`.pat.gz`) has contig, first global CpG number, pattern and multiplicity. `C` means methylated, `T` unmethylated and `.` a gap between calls.
+
+PAT numbering starts at 1 and follows contigs in reference order. The prepared reference contains `reference/cpg-dictionary.tsv` with columns `contig`, `cpg_count` and `first_cpg` (`.` for a contig without CpGs). Use the same sequence and order for the consuming tool. PAT requires a single unambiguous source and omits patterns spanning more than 4,096 CpGs.
+
+The length TSV has a header with `fragment_length_bin`, `contributing_complete_groups`, `methylated_cpg_calls`, `unmethylated_cpg_calls` and `methylated_fraction`. Bins in bases are `<100`, `100-149`, `150-299`, `>=300` and `unknown_length`. A missing fraction is `.`.
+
+## JSON summary
+
+The top-level `mode` is `meth` or `dna`. Use the following paths relative to the two top-level objects. Depending on the mode and requested products, fields can be absent or null. Preserve that distinction from a measured zero.
+
+### `mapping_summary`
+
+| Field | Value |
+| --- | --- |
+| `citlali_version`, `reference_identity` | Mapping version and reference identifier |
+| `fragments`, `mapped`, `unmapped` | Counts of input pairs or single reads |
+| `methylation_directionality` | Selected library orientation for methylation |
+| `fragment_lengths.resolved`, `fragment_lengths.median_bp` | Number with known physical length and median of that subset |
+| `bisulfite_strands` | Counts keyed by `ot`, `ob`, `ctot`, `ctob` and `unclassified` |
+
+### `execution_summary`
+
+| Field | Value |
+| --- | --- |
+| `invocation`, `citlali_version` | `run` or `export` and the version writing these products |
+| `bam_records`, `mapped_bam_records` | Alignment record counts |
+| `molecule_summary` | `policy`, `eligible_fragments`, `groups` and `duplicates` |
+| `methylation_settings` | Effective `ignore`, `ignore_3p` and `end_3p` for counting |
+| `methylation_details.context_calls` | Each of `cg`, `chg` and `chh` provides `methylated`, `unmethylated` and `no_call` |
+| `per_contig.contigs[]` | Each entry has `name`, `mapped_fragments` and optional `context_calls` |
+| `mbias.pre_exclusion`, `mbias.far_end` | Profiles by 1-based distance from the read start or actual fragment end, then by mate (`r1`, `r2`) |
