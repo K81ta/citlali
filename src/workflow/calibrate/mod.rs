@@ -54,7 +54,7 @@ pub(crate) struct Request {
     pub molecule_grouping: MoleculeGroupingPolicy,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(super) struct Counts {
     pub methylated: u64,
     pub unmethylated: u64,
@@ -364,6 +364,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .zip(plan.names)
         .enumerate()
         .map(|(id, (setting, names))| ConditionRow {
+            run_argv: report::arguments(&common_args, &setting, paired),
             setting,
             placement: at[id],
             names,
@@ -372,6 +373,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .collect();
     let report = Report {
         directionality: directionality(request.mode),
+        adapter_mode: selection.mode,
         adapter_kit: selection.kit,
         paired,
         end_3p,
@@ -379,8 +381,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         reference: opened.reference.reference_id().to_owned(),
         requested_pairs: request.pairs,
         actual_pairs: actual,
-        prefix_id,
-        argv: common_args,
+        prefix_id: crate::runtime::digest::hex_lower(&prefix_id),
         conditions,
         sweep: plan.sweep,
         placements,

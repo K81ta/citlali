@@ -53,7 +53,7 @@ impl SweepRange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, serde::Serialize)]
 pub(super) struct Condition {
     pub trim: [u32; 4],
     pub ignore: [u32; 4],
@@ -113,6 +113,7 @@ pub(super) struct Edge {
     pub axis: Option<usize>,
     pub kind: &'static str,
 }
+#[derive(serde::Serialize)]
 pub(super) struct TrimPoint {
     pub axis: usize,
     pub trim: u32,

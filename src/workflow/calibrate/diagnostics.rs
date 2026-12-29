@@ -21,7 +21,7 @@ use crate::reference::CanonicalReference;
 const ENDS: [&str; 4] = ["5p", "ordinary-3p", "read-through-3p", "raw-3p"];
 const MATES: [&str; 2] = ["R1", "R2"];
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(super) struct DiagnosticCycle {
     pub mate: &'static str,
     pub end: &'static str,
@@ -37,7 +37,7 @@ pub(super) struct DiagnosticCycle {
     pub raw_bases: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(super) struct DiagnosticCounts {
     pub bisulfite_strands: crate::report::BisulfiteStrandCounts,
     pub pairs: u64,
@@ -51,7 +51,7 @@ pub(super) struct DiagnosticCounts {
     pub contigs: BTreeMap<String, u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(super) struct FragmentLengths {
     pub known: BTreeMap<u64, u64>,
     pub separated: u64,
@@ -75,7 +75,7 @@ impl FragmentLengths {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub(super) struct PlacementDelta {
     pub gained: u64,
     pub lost: u64,

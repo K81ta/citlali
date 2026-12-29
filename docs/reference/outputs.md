@@ -90,3 +90,17 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | `methylation_details.context_calls` | Each of `cg`, `chg` and `chh` provides `methylated`, `unmethylated` and `no_call` |
 | `per_contig.contigs[]` | Each entry has `name`, `mapped_fragments` and optional `context_calls` |
 | `mbias.pre_exclusion`, `mbias.far_end` | Profiles by 1-based distance from the read start or actual fragment end, then by mate (`r1`, `r2`) |
+
+## Calibration reports
+
+`calibrate meth` writes the offline `calibrate.html` and links to the following tab-separated files. Changing only ignore lengths reuses a placement, including its strand counts. Download figures from the report controls.
+
+| File | Contents |
+| --- | --- |
+| `calibrate-metadata.tsv` | Protocol, selected adapter kit, reference and prefix identities, requested and observed input counts, grouping and 3′ origin |
+| `calibrate.tsv` | Settings, placement IDs, CpG counts and production argument arrays |
+| `calibrate-placements.tsv` | Trim values, placement counts and one vote per mapped fragment for OT, CTOT, CTOB, OB or unclassified |
+| `calibrate-cycles.tsv` | Raw quality and base counts, M-bias, clipping and mismatch denominators and counts by mate and end |
+| `calibrate-distributions.tsv` | Physical fragment lengths, boundary support and contig counts |
+| `calibrate-sweep.tsv` | Trim lengths and condition IDs when a sweep was requested |
+| `calibrate-changes.tsv` | Placement changes, matched call transitions and unmatched counts when comparisons were measured |
