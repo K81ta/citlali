@@ -133,9 +133,15 @@ struct Search {
     decision: Decision,
     candidates: Vec<Candidate>,
     keys: Vec<Key>,
+    // Whole-query pruning can discard a competitive partial alignment.
+    split_pruned: u128,
 }
 
 impl Search {
+    fn has_split_rivals(&self) -> bool {
+        self.decision.capped || self.split_pruned != 0
+    }
+
     // Only replay capped runs. Finishing a subset improves the bound but
     // cannot clear it. Never spend more than the arm's continuation budget.
     fn complete_repeats(&mut self, q: &Query, ctx: MapperRunContext<'_>) -> SearchResult<()> {
@@ -168,8 +174,8 @@ impl Search {
             }
             let key = &mut self.keys[i];
             starts.reserve(run.len());
-            for i in run {
-                starts.push(index.projected_at(i, key.start())?);
+            for posting in run {
+                starts.push((index.projected_at(posting, key.start())?, i));
             }
             key.status = Status::ExaminedComplete;
         }
@@ -183,15 +189,15 @@ impl Search {
         if starts.is_empty() {
             return Ok(());
         }
-        starts.sort_unstable();
-        starts.dedup();
+        starts.sort_unstable_by_key(|p| p.0);
         let mut extra = Vec::new();
         let mut existing: Vec<_> = self.candidates.iter().map(|c| c.projected_start).collect();
         existing.sort_unstable();
         let max_loss = (q.perfect() - 24) as u32;
         let mut present = existing.into_iter().peekable();
         let profile = (ctx.mode != AnalysisMode::Meth).then(|| CostProfile::new(&query));
-        for start in starts {
+        for postings in starts.chunk_by(|a, b| a.0 == b.0) {
+            let start = postings[0].0;
             while present.peek().is_some_and(|&seen| seen < start) {
                 present.next();
             }
@@ -210,24 +216,36 @@ impl Search {
                 });
                 continue;
             };
-            if let Outcome::Complete(cost) = profile.verify(ctx.reference, start, max_loss) {
-                if self
-                    .decision
-                    .winner
-                    .is_none_or(|(_, prior)| prior.cost > cost)
-                {
-                    // A newly discovered leader did not take part in the
-                    // ring's residual check. Revisit its nonzero loss.
-                    self.decision.residual |= cost != 0;
+            let cost = match profile.verify(ctx.reference, start, max_loss) {
+                Outcome::Complete(cost) => cost,
+                Outcome::OutsideContig => continue,
+                Outcome::OverLimit => {
+                    // A diagonal may have been nominated by several runs.
+                    for &(_, i) in postings {
+                        self.split_pruned |= 1 << i;
+                    }
+                    continue;
                 }
-                extra.push(Candidate {
-                    projected_start: start,
-                    arm: self.arm,
-                    score: -(cost as i32),
-                    state: State::Scored,
-                    trim: 0,
-                });
+            };
+            if self
+                .decision
+                .winner
+                .is_none_or(|(_, prior)| prior.cost > cost)
+            {
+                // A newly discovered leader did not take part in the
+                // ring's residual check. Revisit its nonzero loss.
+                self.decision.residual |= cost != 0;
             }
+            extra.push(Candidate {
+                projected_start: start,
+                arm: self.arm,
+                score: -(cost as i32),
+                state: State::Scored,
+                trim: 0,
+            });
+        }
+        if !self.has_split_rivals() {
+            self.keys = Vec::new();
         }
         if ctx.mode != AnalysisMode::Meth {
             extra.sort_unstable_by_key(|c| (std::cmp::Reverse(c.score), c.projected_start));
@@ -272,7 +290,7 @@ impl Query {
         let fixed = span(true).unwrap_or(0..0);
         self.arms
             .iter()
-            .filter(|a| a.decision.capped)
+            .filter(|a| a.has_split_rivals())
             .filter_map(|a| {
                 let orient = |r: &Range<usize>| {
                     if a.arm.orientation == GenomicOrientation::Reverse {
@@ -282,17 +300,18 @@ impl Query {
                     }
                 };
                 let span = orient(&full);
-                if !a.keys.iter().any(|k| {
-                    k.status == Status::CappedRepeat
+                if !a.keys.iter().enumerate().any(|(i, k)| {
+                    (k.status == Status::CappedRepeat || a.split_pruned & (1 << i) != 0)
                         && k.start() >= span.start
                         && k.dependency_end() <= span.end
                 }) {
                     return None;
                 }
-                let loss = super::certificate::disruption_cost(
+                let loss = super::certificate::disruption_cost_excluding(
                     &a.keys,
                     orient(&fixed),
                     self.prepare(a.arm).penalties(),
+                    a.split_pruned,
                 );
                 Some(ceiling - loss)
             })
@@ -658,6 +677,7 @@ impl Pipeline {
                             arm,
                             decision,
                             candidates: table.iter().copied().collect(),
+                            split_pruned: 0,
                             keys: if decision.capped {
                                 keys.to_vec()
                             } else {
@@ -731,7 +751,7 @@ impl Choices {
     /// Finalize a query after all rescues, before it can leave the solver
     /// without passing through the paired combination loop.
     fn bound_split_pieces(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
-        if ctx.mode == AnalysisMode::Dna || !q.arms.iter().any(|s| s.decision.capped) {
+        if ctx.mode == AnalysisMode::Dna || !q.arms.iter().any(Search::has_split_rivals) {
             return;
         }
         let whole = self.unseen;
@@ -2245,7 +2265,7 @@ impl Pipeline {
                     (q1, ReadRole::R1, &a.hits[i], &b.hits[j]),
                     (q2, ReadRole::R2, &b.hits[j], &a.hits[i]),
                 ] {
-                    if h.sources.len() < 2 || !q.arms.iter().any(|s| s.decision.capped) {
+                    if h.sources.len() < 2 || !q.arms.iter().any(Search::has_split_rivals) {
                         continue;
                     }
                     // For an unsplit rival the whole-query bound above
@@ -2995,6 +3015,80 @@ mod tests {
             assert_eq!(record.sources[0].contig_id, 1);
             assert_eq!(record.sources[0].reference_range(), 0..long.len() as u64);
         }
+    }
+
+    #[test]
+    fn completing_whole_diagonals_preserves_pruned_split_rivals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("genome.fa");
+        let mut genome = [b">left\n".as_slice(), &TEMPLATE[..100], b"\n"].concat();
+        for i in 0..70 {
+            genome.extend(format!(">copy{i}\n").bytes());
+            genome.extend([b'N'; 100]);
+            genome.extend(&TEMPLATE[100..]);
+            genome.push(b'\n');
+        }
+        std::fs::write(&fasta, genome).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes =
+            SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::MethDirectional,
+            interpreter,
+        };
+        let batch = pair(&[TEMPLATE, &[b'N'; 160]].concat(), 160, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        Pipeline::default()
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let q = &mut job.parts[0];
+        let mut arms = std::mem::take(&mut q.arms);
+        let search = arms
+            .iter_mut()
+            .find(|s| s.arm.orientation == GenomicOrientation::Forward)
+            .unwrap();
+        // Isolate two keys nominating the same set of rival diagonals.
+        let mut keys = super::super::keys::Keys::default();
+        keys.prepare(search.arm, &q.bases, &q.phred);
+        search.keys = keys
+            .items()
+            .iter()
+            .copied()
+            .filter(|k| k.start() >= 100)
+            .take(2)
+            .collect();
+        assert_eq!(search.keys.len(), 2);
+        for key in &mut search.keys {
+            key.status = Status::CappedRepeat;
+        }
+        search.split_pruned = 0;
+        search.decision.capped = true;
+        search.candidates.clear();
+        search.complete_repeats(q, ctx).unwrap();
+        assert!(search.candidates.is_empty());
+        assert!(!search.decision.capped);
+        assert_eq!(search.split_pruned, 3);
+        assert!(search
+            .keys
+            .iter()
+            .all(|k| k.status == Status::ExaminedComplete));
+        let left = q.source(&reference, search.arm, 0, 0..100, &[]).unwrap();
+        let right = q
+            .source(&reference, search.arm, 200, 100..160, &[])
+            .unwrap();
+        q.arms = arms;
+        let ceiling = q.perfect() - residual::global_split(ctx.mode, reference.base_count());
+        let mut result = Choices::default();
+        result.offer(ceiling, vec![left, right]);
+        result.bound_split_pieces(q, ctx);
+        assert_eq!(result.hits[0].split_bounds[1][0], Some(ceiling));
+        assert!(!result.clear_lead());
     }
 
     #[test]
