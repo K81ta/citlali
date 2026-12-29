@@ -484,6 +484,7 @@ mod molecule;
 mod summary;
 mod validate;
 
+pub use crate::fragment::adapters::{AdapterKit, AdapterSelection, SelectionMode, SelectionStatus};
 pub use crate::fragment::End3p;
 pub use catalog::{
     AdapterCandidateSummary, EvidenceRole, LibraryMetadata, ReadGroupOverrides, RunSemanticCatalog,

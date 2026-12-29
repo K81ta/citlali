@@ -37,6 +37,9 @@ fn run(root: &Path, out: &str, save: bool, fastq: &str, inject: impl FnOnce(&Pat
         "1",
         "--emit",
         "bam,coverage,pat",
+        // This test waits for archive creation before sending the first read.
+        "--adapter",
+        "none",
         "--no-mbias",
         "--platform",
         "ILLUMINA",

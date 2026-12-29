@@ -88,6 +88,7 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
         reference: ref_dir.clone(),
         input: citlali::input::FastqInput::Single(vec![r1]),
         output: run_out.clone(),
+        adapter: Default::default(),
         adapter_r1: Some("none".to_owned()),
         adapter_r2: None,
         read_group: None,

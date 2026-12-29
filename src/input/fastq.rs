@@ -258,18 +258,34 @@ impl FastqReader {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RawRecord<'a> {
-    pub(super) header: &'a [u8],
-    pub(super) sequence: &'a [u8],
-    pub(super) quality: &'a [u8],
+pub(crate) struct RawRecord<'a> {
+    pub(crate) header: &'a [u8],
+    pub(crate) sequence: &'a [u8],
+    pub(crate) quality: &'a [u8],
 }
 
-pub(super) struct FragmentRecords<'a> {
-    pub(super) r1: RawRecord<'a>,
-    pub(super) r2: Option<RawRecord<'a>>,
+pub(crate) struct FragmentRecords<'a> {
+    pub(crate) r1: RawRecord<'a>,
+    pub(crate) r2: Option<RawRecord<'a>>,
 }
+impl RawRecord<'_> {
+    pub(super) fn write_fastq(self, file: &mut impl io::Write) -> io::Result<()> {
+        for part in [
+            self.header,
+            b"\n",
+            self.sequence,
+            b"\n+\n",
+            self.quality,
+            b"\n",
+        ] {
+            file.write_all(part)?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> FragmentRecords<'a> {
-    pub(super) fn iter(&self) -> impl Iterator<Item = (ReadRole, RawRecord<'a>)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ReadRole, RawRecord<'a>)> + '_ {
         [(ReadRole::R1, Some(self.r1)), (ReadRole::R2, self.r2)]
             .into_iter()
             .filter_map(|(role, record)| record.map(|record| (role, record)))
@@ -373,6 +389,7 @@ pub(crate) fn fastq_prefix(
     scratch_dir: &Path,
     pairs: u64,
     record_budget: usize,
+    mut observe: impl FnMut(&FragmentRecords<'_>),
 ) -> Result<(FastqInput, u64, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
     use std::io::{BufWriter, Write};
@@ -402,7 +419,9 @@ pub(crate) fn fastq_prefix(
         }
         let mut reader = SourceReader::open(input, record_budget).map_err(|e| e.to_string())?;
         while actual < pairs && reader.read_next_fragment().map_err(|e| e.to_string())? {
-            for (role, raw) in reader.current_records().iter() {
+            let records = reader.current_records();
+            observe(&records);
+            for (role, raw) in records.iter() {
                 identity.update([role.index() as u8]);
                 for field in [raw.header, raw.sequence, raw.quality] {
                     identity.update((field.len() as u64).to_le_bytes());
@@ -412,16 +431,7 @@ pub(crate) fn fastq_prefix(
                     ReadRole::R1 => &mut r1,
                     ReadRole::R2 => r2.as_mut().expect("prefix layout matches input"),
                 };
-                for part in [
-                    raw.header,
-                    b"\n",
-                    raw.sequence,
-                    b"\n+\n",
-                    raw.quality,
-                    b"\n",
-                ] {
-                    file.write_all(part).map_err(|e| e.to_string())?;
-                }
+                raw.write_fastq(file).map_err(|e| e.to_string())?;
             }
             actual += 1;
         }

@@ -6,7 +6,8 @@ use self::{
     report::{Comparison, ConditionRow, PlacementRow, Report},
 };
 use super::command::{
-    external_sort_config, fragment_interpreter, make_catalog, normalize_adapter, open_mapping,
+    external_sort_config, fragment_interpreter, make_catalog, open_mapping, AdapterPlan,
+    AdapterPreset,
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
@@ -41,6 +42,7 @@ pub(crate) struct Request {
     pub temp_dir: Option<PathBuf>,
     pub mode: AnalysisMode,
     pub max_mate_gap: u64,
+    pub adapter: AdapterPreset,
     pub adapters: [Option<String>; 2],
     pub threads: Option<usize>,
     pub memory: Option<u64>,
@@ -157,7 +159,7 @@ fn quantify(
 pub(crate) fn execute(request: Request) -> Result<(), String> {
     let memory = resolve_memory_budget(request.memory)?;
     let paired = request.input.is_paired();
-    let common_args = native_args(&request);
+    let mut common_args = native_args(&request);
     let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
         Condition::from(request.end_intervals),
@@ -174,9 +176,12 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         plan.conditions.len(),
         request.pairs
     ));
-    let r1 = normalize_adapter("--adapter1", request.adapters[0].as_deref())?;
-    let r2 = normalize_adapter("--adapter2", request.adapters[1].as_deref())?;
-    let adapters = [r1.candidates(), r2.candidates()];
+    let adapter_plan = AdapterPlan::new(
+        request.adapter,
+        paired,
+        request.adapters.each_ref().map(|v| v.as_deref()),
+    )?;
+    let mut detector = adapter_plan.detector(request.mode);
     let opened = open_mapping(
         &request.reference,
         request.mode,
@@ -191,8 +196,31 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
         .map_err(|e| e.to_string())?;
     let scratch = temp.path();
-    let (prefix, actual, prefix_id) =
-        crate::input::fastq_prefix(inputs, scratch, request.pairs, opened.with_indexes / 4)?;
+    let (prefix, actual, prefix_id) = crate::input::fastq_prefix(
+        inputs,
+        scratch,
+        request.pairs,
+        opened.with_indexes / 4,
+        |records| {
+            if let Some(detector) = &mut detector {
+                detector.observe(records);
+            }
+        },
+    )?;
+    let (adapters, selection) = adapter_plan.resolve(detector, request.end_intervals.end_3p);
+    let inherits_kit = request.adapters[0].is_none() || (paired && request.adapters[1].is_none());
+    if inherits_kit
+        && (request.adapter != AdapterPreset::Auto
+            || request.pairs < crate::fragment::adapters::DETECT_MAX_FRAGMENTS)
+    {
+        let kit = selection
+            .kit
+            .and_then(|kit| clap::ValueEnum::to_possible_value(&kit));
+        common_args.extend([
+            "--adapter".to_owned(),
+            kit.as_ref().map_or("none", |k| k.get_name()).to_owned(),
+        ]);
+    }
     let n = plan.conditions.len();
     let mut at = vec![0; n];
     let mut profiles: Vec<PlacementProfile> = Vec::new();
@@ -228,7 +256,10 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let catalog = make_catalog(
             request.mode,
             &opened.reference,
-            LibraryMetadata::new(prefix.is_paired(), setting),
+            LibraryMetadata {
+                adapter_selection: Some(selection),
+                ..LibraryMetadata::new(paired, setting)
+            },
             request.molecule_grouping,
             adapters,
         )?

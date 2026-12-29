@@ -13,47 +13,78 @@ struct KnownAdapter {
     sequence: &'static [u8],
 }
 
-/// Illumina adapter trimming sequences, grouped by the read in which they occur.
-/// The shorter TruSeq DNA Methylation sequences are prefixes of these TruSeq entries.
+/// Read-through sequences in raw read orientation. TruSeq DNA Methylation
+/// uses prefixes of the TruSeq entries. Both DNA Prep variants belong to
+/// the same Nextera family.
 ///
-/// Sources:
 /// https://support-docs.illumina.com/SHARE/AdapterSequences/Content/SingleIndexes.htm
 /// https://support-docs.illumina.com/SHARE/AdapterSequences/Content/TruSeq-DNAMethyl.htm
 /// https://support-docs.illumina.com/SHARE/AdapterSequences/Content/Nextera_Illumina-Sequences.htm
-const R1_KNOWN: &[KnownAdapter] = &[
-    KnownAdapter {
-        id: "truseq-r1",
-        sequence: b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
-    },
-    KnownAdapter {
-        id: "illumina-prep-nextera",
-        sequence: b"CTGTCTCTTATACACATCT",
-    },
-    KnownAdapter {
-        id: "dna-pcr-free-prep-secondary",
-        sequence: b"ATGTGTATAAGAGACA",
-    },
-];
+/// https://docs.elembio.io/docs/run-manifest/settings/
+/// https://github.com/BGI-flexlab/SOAPnuke/blob/master/src/process_argv.cpp#L1042
+/// https://global-mgitech.com/resources/manual-library/
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterKit {
+    Truseq,
+    Nextera,
+    Mgi,
+    Elevate,
+}
 
-const R2_KNOWN: &[KnownAdapter] = &[
-    KnownAdapter {
-        id: "truseq-r2",
-        sequence: b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT",
-    },
-    KnownAdapter {
-        id: "illumina-prep-nextera",
-        sequence: b"CTGTCTCTTATACACATCT",
-    },
-    KnownAdapter {
-        id: "dna-pcr-free-prep-secondary",
-        sequence: b"ATGTGTATAAGAGACA",
-    },
-];
+impl AdapterKit {
+    pub(super) const ALL: [Self; 4] = [Self::Truseq, Self::Nextera, Self::Mgi, Self::Elevate];
+
+    fn candidates(self, role: ReadRole) -> &'static [KnownAdapter] {
+        match (self, role) {
+            (Self::Truseq, ReadRole::R1) => &[KnownAdapter {
+                id: "truseq-r1",
+                sequence: b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA",
+            }],
+            (Self::Truseq, ReadRole::R2) => &[KnownAdapter {
+                id: "truseq-r2",
+                sequence: b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT",
+            }],
+            (Self::Nextera, _) => &[
+                KnownAdapter {
+                    id: "illumina-prep-nextera",
+                    sequence: b"CTGTCTCTTATACACATCT",
+                },
+                KnownAdapter {
+                    id: "dna-pcr-free-prep-secondary",
+                    sequence: b"ATGTGTATAAGAGACA",
+                },
+            ],
+            (Self::Mgi, ReadRole::R1) => &[KnownAdapter {
+                id: "mgi-r1",
+                sequence: b"AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA",
+            }],
+            (Self::Mgi, ReadRole::R2) => &[KnownAdapter {
+                id: "mgi-r2",
+                sequence: b"AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG",
+            }],
+            (Self::Elevate, ReadRole::R1) => &[KnownAdapter {
+                id: "elevate-r1",
+                sequence: b"ATGTCGGAAGGTGTGCAGGCTACCGCTTGTCAACT",
+            }],
+            (Self::Elevate, ReadRole::R2) => &[KnownAdapter {
+                id: "elevate-r2",
+                sequence: b"ATGTCGGAAGGTGTCTGGTGAGCCAATCCAGCACG",
+            }],
+        }
+    }
+}
+
+mod detection;
+pub use detection::{AdapterSelection, SelectionMode, SelectionStatus};
+pub(crate) use detection::{Detector, DETECT_MAX_FRAGMENTS};
 
 /// Candidate selection for one read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MateAdapter<'a> {
-    Known,
+    Kit(AdapterKit),
     None,
     Sequence(&'a [u8]),
 }
@@ -64,12 +95,8 @@ impl MateAdapter<'_> {
         match self {
             Self::None => {}
             Self::Sequence(sequence) => visit("user", sequence),
-            Self::Known => {
-                let candidates = match role {
-                    ReadRole::R1 => R1_KNOWN,
-                    ReadRole::R2 => R2_KNOWN,
-                };
-                for candidate in candidates {
+            Self::Kit(kit) => {
+                for candidate in kit.candidates(role) {
                     visit(candidate.id, candidate.sequence);
                 }
             }
@@ -158,14 +185,11 @@ mod tests {
         };
         for case in 0..10_000 {
             let role = ReadRole::ALL[next() % 2];
-            let known = if role == ReadRole::R1 {
-                R1_KNOWN
-            } else {
-                R2_KNOWN
-            };
+            let kit = AdapterKit::ALL[next() % 4];
+            let known = kit.candidates(role);
             let custom: Vec<_> = (0..next() % 97).map(|_| b"ACGTacgt"[next() % 8]).collect();
             let (source, adapter) = if case % 2 == 0 {
-                (MateAdapter::Known, known[next() % known.len()].sequence)
+                (MateAdapter::Kit(kit), known[next() % known.len()].sequence)
             } else {
                 (MateAdapter::Sequence(&custom), custom.as_slice())
             };
@@ -192,7 +216,7 @@ mod tests {
 
     #[test]
     fn allows_ten_percent_mismatches_over_the_whole_compared_span() {
-        let adapter = R1_KNOWN[0].sequence;
+        let adapter = AdapterKit::Truseq.candidates(ReadRole::R1)[0].sequence;
         let source = MateAdapter::Sequence(adapter);
         let observed = |len, errors| {
             let mut observed = adapter[..len].to_vec();
@@ -222,10 +246,11 @@ mod tests {
 
     #[test]
     fn takes_the_leftmost_hit_across_all_candidates() {
-        for (role, candidates) in [(ReadRole::R1, R1_KNOWN), (ReadRole::R2, R2_KNOWN)] {
-            let observed = [b"GGGGG", candidates[2].sequence, candidates[0].sequence].concat();
+        for role in ReadRole::ALL {
+            let candidates = AdapterKit::Nextera.candidates(role);
+            let observed = [b"GGGGG", candidates[1].sequence, candidates[0].sequence].concat();
             assert_eq!(
-                MateAdapter::Known.first_match(&observed, role),
+                MateAdapter::Kit(AdapterKit::Nextera).first_match(&observed, role),
                 Some(5),
                 "{role:?}"
             );

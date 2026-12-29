@@ -4,7 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::ResolvedProducts;
-use crate::fragment::adapters::MateAdapter;
+use crate::fragment::adapters::{
+    AdapterKit, AdapterSelection, Detector, MateAdapter, SelectionMode, SelectionStatus,
+    DETECT_MAX_FRAGMENTS,
+};
 use crate::fragment::{FragmentInterpreter, ADAPTER_MIN_ALIGNED_BASES};
 use crate::fragment_record::AnalysisMode;
 use crate::fragment_record::{
@@ -107,6 +110,7 @@ pub struct AnalysisRunRequest {
     pub reference: PathBuf,
     pub input: FastqInput<Vec<PathBuf>>,
     pub output: PathBuf,
+    pub adapter: AdapterPreset,
     pub adapter_r1: Option<String>,
     pub adapter_r2: Option<String>,
     pub read_group: Option<String>,
@@ -156,31 +160,29 @@ pub enum MethDirectionality {
     NonDirectional,
 }
 
-pub(super) enum RequestedAdapter {
-    Known,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AdapterPreset {
+    #[default]
+    Auto,
     None,
+    Truseq,
+    Nextera,
+    Mgi,
+    Elevate,
+}
+
+enum Override {
+    Inherit,
+    Disable,
     Sequence(Vec<u8>),
 }
 
-impl RequestedAdapter {
-    pub(super) fn candidates(&self) -> MateAdapter<'_> {
-        match self {
-            Self::Known => MateAdapter::Known,
-            Self::None => MateAdapter::None,
-            Self::Sequence(value) => MateAdapter::Sequence(value),
-        }
-    }
-}
-
-pub(super) fn normalize_adapter(
-    option: &str,
-    value: Option<&str>,
-) -> Result<RequestedAdapter, String> {
+fn normalize_adapter(option: &str, value: Option<&str>) -> Result<Override, String> {
     let Some(value) = value else {
-        return Ok(RequestedAdapter::Known);
+        return Ok(Override::Inherit);
     };
     if value.eq_ignore_ascii_case("none") {
-        return Ok(RequestedAdapter::None);
+        return Ok(Override::Disable);
     }
     if value.len() < ADAPTER_MIN_ALIGNED_BASES
         || !value
@@ -191,9 +193,97 @@ pub(super) fn normalize_adapter(
             "{option}: expected an A/C/G/T sequence of at least {ADAPTER_MIN_ALIGNED_BASES} bases or none"
         ));
     }
-    Ok(RequestedAdapter::Sequence(
-        value.to_ascii_uppercase().into_bytes(),
-    ))
+    Ok(Override::Sequence(value.to_ascii_uppercase().into_bytes()))
+}
+
+pub(super) struct AdapterPlan {
+    overrides: [Override; 2],
+    mode: SelectionMode,
+    preset: Option<AdapterKit>,
+    paired: bool,
+}
+
+impl AdapterPlan {
+    pub(super) fn new(
+        preset: AdapterPreset,
+        paired: bool,
+        [r1, r2]: [Option<&str>; 2],
+    ) -> Result<Self, String> {
+        let overrides = [
+            normalize_adapter("--adapter1", r1)?,
+            if paired {
+                normalize_adapter("--adapter2", r2)?
+            } else {
+                Override::Disable
+            },
+        ];
+        let (mode, preset) = if overrides.iter().all(|v| !matches!(v, Override::Inherit)) {
+            let custom = overrides.iter().any(|v| matches!(v, Override::Sequence(_)));
+            (
+                if custom {
+                    SelectionMode::Custom
+                } else {
+                    SelectionMode::None
+                },
+                None,
+            )
+        } else {
+            match preset {
+                AdapterPreset::Auto => (SelectionMode::Auto, None),
+                AdapterPreset::None => (SelectionMode::None, None),
+                AdapterPreset::Truseq => (SelectionMode::Preset, Some(AdapterKit::Truseq)),
+                AdapterPreset::Nextera => (SelectionMode::Preset, Some(AdapterKit::Nextera)),
+                AdapterPreset::Mgi => (SelectionMode::Preset, Some(AdapterKit::Mgi)),
+                AdapterPreset::Elevate => (SelectionMode::Preset, Some(AdapterKit::Elevate)),
+            }
+        };
+        Ok(Self {
+            overrides,
+            mode,
+            preset,
+            paired,
+        })
+    }
+
+    pub(super) fn detector(&self, mode: AnalysisMode) -> Option<Detector> {
+        if self.mode != SelectionMode::Auto {
+            return None;
+        }
+        let single = match self.overrides {
+            [Override::Inherit, Override::Inherit] => None,
+            [Override::Inherit, _] => Some(ReadRole::R1),
+            _ => Some(ReadRole::R2),
+        };
+        Some(Detector::new(single, mode != AnalysisMode::Dna))
+    }
+
+    pub(super) fn resolve(
+        &self,
+        detector: Option<Detector>,
+        end: crate::fragment::End3p,
+    ) -> ([MateAdapter<'_>; 2], AdapterSelection) {
+        let selection = detector.map(Detector::finish).unwrap_or(AdapterSelection {
+            mode: self.mode,
+            status: SelectionStatus::Bypassed,
+            kit: self.preset,
+            sampled_fragments: 0,
+            votes: Default::default(),
+        });
+        let adapters = self.overrides.each_ref().map(|item| match item {
+            Override::Inherit => selection.kit.map_or(MateAdapter::None, MateAdapter::Kit),
+            Override::Disable => MateAdapter::None,
+            Override::Sequence(seq) => MateAdapter::Sequence(seq),
+        });
+        if selection.status == SelectionStatus::Ambiguous {
+            crate::runtime::status(format_args!("warning: ambiguous adapter evidence. Automatic adapter matching is disabled for this sample."));
+        } else if !self.paired
+            && end == crate::fragment::End3p::Fragment
+            && adapters[0] == MateAdapter::None
+        {
+            crate::runtime::status(format_args!("warning: no adapter selected. Single-end reads with unknown fragment ends receive no --end-3p fragment cut."));
+        }
+        (adapters, selection)
+    }
 }
 
 pub(super) struct OpenedMapping {
@@ -316,9 +406,11 @@ fn execute_run_inner(
     if products.contains(OutputKind::FragmentLengthMethylation) {
         return Err("--emit fragment-length-methylation is only supported by export".to_owned());
     }
-    let adapters_r1 = normalize_adapter("--adapter1", request.adapter_r1.as_deref())?;
-    let adapters_r2 = normalize_adapter("--adapter2", request.adapter_r2.as_deref())?;
-    let adapters = [adapters_r1.candidates(), adapters_r2.candidates()];
+    let plan = AdapterPlan::new(
+        request.adapter,
+        paired,
+        [request.adapter_r1.as_deref(), request.adapter_r2.as_deref()],
+    )?;
     let memory = resolve_memory_budget(request.memory_bytes)?;
     let OpenedMapping {
         reference,
@@ -338,21 +430,6 @@ fn execute_run_inner(
     #[cfg(feature = "diagnostics")]
     crate::diagnostics::set_contigs(&reference);
     let end_intervals = request.end_intervals;
-    let catalog = make_catalog(
-        request.mode,
-        &reference,
-        LibraryMetadata {
-            read_group: request.read_group,
-            sample_label: request.sample,
-            library_label: request.library,
-            platform: request.platform,
-            ..LibraryMetadata::new(paired, end_intervals)
-        },
-        request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
-        adapters,
-    )?
-    .with_max_mate_gap(request.max_mate_gap);
-    let interpreter = fragment_interpreter(adapters, end_intervals);
     publish(
         &request.output,
         request.temp_dir.as_deref(),
@@ -362,6 +439,32 @@ fn execute_run_inner(
         request.outputs,
         request.save_fragments,
         |config, spill_tracker, completed_archive| {
+            let mut input = super::prepared_run::mapping_input(inputs, runtime)?;
+            let mut detector = plan.detector(request.mode);
+            if let Some(detector) = &mut detector {
+                input
+                    .reader
+                    .sample_prefix(DETECT_MAX_FRAGMENTS, &config.temp_root, |records| {
+                        detector.observe(records)
+                    })?;
+            }
+            let (adapters, selection) = plan.resolve(detector, end_intervals.end_3p);
+            let catalog = make_catalog(
+                request.mode,
+                &reference,
+                LibraryMetadata {
+                    adapter_selection: Some(selection),
+                    read_group: request.read_group,
+                    sample_label: request.sample,
+                    library_label: request.library,
+                    platform: request.platform,
+                    ..LibraryMetadata::new(paired, end_intervals)
+                },
+                request.outputs.grouping(MoleculeGroupingPolicy::Coordinate),
+                adapters,
+            )?
+            .with_max_mate_gap(request.max_mate_gap);
+            let interpreter = fragment_interpreter(adapters, end_intervals);
             let reference = &reference;
             super::run(
                 reference,
@@ -380,8 +483,7 @@ fn execute_run_inner(
                         reference,
                         index: &indexes,
                     };
-                    sink.map(inputs, context, runtime)
-                        .map_err(|error| error.to_string())
+                    sink.map(input, context).map_err(|error| error.to_string())
                 },
             )
         },
@@ -606,14 +708,16 @@ mod tests {
                     complete,
                     |sink| {
                         sink.map(
-                            vec![FastqInput::single(at("input.fq"))],
+                            crate::workflow::prepared_run::mapping_input(
+                                vec![FastqInput::single(at("input.fq"))],
+                                mapping.runtime,
+                            )?,
                             MapperRunContext {
                                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                                 mode,
                                 reference: &mapping.reference,
                                 index: &mapping.indexes,
                             },
-                            mapping.runtime,
                         )
                         .map_err(|error| error.to_string())
                     },

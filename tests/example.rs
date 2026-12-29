@@ -55,6 +55,11 @@ fn tutorial_commands_give_the_documented_numbers() {
 
     let report: Value =
         serde_json::from_slice(&fs::read(results.join("citlali.json")).unwrap()).unwrap();
+    let mapping = &report["mapping_summary"];
+    assert_eq!(mapping["mapped"], 7_995);
+    assert_eq!(mapping["adapter_selection"]["kit"], "truseq");
+    assert_eq!(mapping["adapter_selection"]["sampled_fragments"], 8_000);
+    assert_eq!(mapping["adapter_candidates"].as_array().unwrap().len(), 2);
     // CpG methylation over the outermost bases of one read end.
     let share = |stage: &str, mate: &str, bases: u64| {
         let count = |state: &str| -> f64 {

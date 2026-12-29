@@ -52,6 +52,8 @@ pub struct MappingReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mate_gap: Option<u64>,
     pub adapter_candidates: Vec<AdapterCandidateSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_selection: Option<crate::fragment_record::AdapterSelection>,
     pub sample_library: SampleLibraryReport,
 }
 
@@ -264,6 +266,7 @@ mod tests {
                 molecule_grouping: MoleculeGroupingPolicy::Coordinate,
                 max_mate_gap: Some(1000),
                 adapter_candidates: vec![],
+                adapter_selection: None,
                 sample_library: SampleLibraryReport {
                     sample_label: Some("A & B".into()),
                     library_label: None,

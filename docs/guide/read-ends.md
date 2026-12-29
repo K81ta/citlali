@@ -8,7 +8,11 @@ Two 100-base reads from a 160-base insert overlap for 40 bases. The last cycle o
 
 ![Overlapping mates share the middle of a long insert. On a short insert each mate reads through the opposite end into adapter sequence.](../assets/fragment-ends.svg)
 
-Keep the original FASTQs. The transition into adapter sequence and agreement between overlapping mates help establish where the insert ends. Removing an adapter in advance can erase the evidence that a read reached the end. For a custom adapter, supply the sequence as it appears in each read using `--adapter1` and `--adapter2`. Each accepts at least six A, C, G or T bases. The default recognizes known Illumina adapters. The value `none` disables adapter matching for that mate.
+Keep the original FASTQs. The transition into adapter sequence and agreement between overlapping mates help establish where the insert ends. Removing an adapter in advance can erase the evidence that a read reached the end.
+
+By default, `--adapter auto` checks the first 20,000 fragments across all input files for one kit per sample. It recognizes TruSeq, Nextera/DNA Prep, MGI and Element Elevate. If the evidence is weak or conflicting, automatic matching stays off. You can select a kit with `--adapter truseq`, `nextera`, `mgi` or `elevate`, or disable matching with `--adapter none`.
+
+Use `--adapter1` or `--adapter2` to override either mate. Supply at least six A, C, G or T bases as they appear in that read, or `none` to disable matching for that mate. With one override, automatic detection uses only the other mate.
 
 ## Choose which evidence to exclude
 
@@ -40,7 +44,7 @@ citlali calibrate meth -r refs/genome -1 R1.fastq.gz -2 R2.fastq.gz \
   --end-3p fragment -o results/primer-screen
 ```
 
-Each condition uses the same first 40,000 pairs, or all available pairs if fewer. The sweep changes one end at a time while holding the other settings fixed. It does not try every combination. With no sweep or cases, calibration profiles just the supplied settings.
+Each condition uses the same first 40,000 pairs, or all available pairs if fewer. Calibration detects the kit once for all conditions. When you request fewer than 20,000 pairs, the suggested run command includes the kit or `--adapter none` to preserve that decision. The sweep changes one end at a time while holding the other settings fixed. It does not try every combination. With no sweep or cases, calibration profiles just the supplied settings.
 
 Open `results/primer-screen/calibrate.html`. Look at base composition, clipping and mismatches that conversion cannot explain. Compare those profiles with CpG, CHG and CHH methylation. Read the observation counts in `calibrate-cycles.tsv` when a percentage jumps near a sparsely covered end. The cycle profiles describe observations before additional ignore settings.
 

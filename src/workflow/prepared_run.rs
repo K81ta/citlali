@@ -4,8 +4,8 @@ use crate::fragment_record::artifact::{ArtifactWriter, EncodedRecords};
 use crate::fragment_record::{CapturedFragmentRecord, MappingSummary, RunSemanticCatalog};
 use crate::input::FastqInput;
 use crate::mapper::runtime::{
-    run_ordered, ChunkPreparation, MapperRunContext, OrderedSink, ProjectionScratch, RuntimeConfig,
-    RuntimeError, RuntimeStats,
+    open_input, run_ordered, ChunkPreparation, MapperRunContext, MappingInput, OrderedSink,
+    ProjectionScratch, RuntimeConfig, RuntimeError, RuntimeStats,
 };
 use crate::methylation::aggregation::EvidenceBuilder;
 use crate::runtime::memory::{vec_bytes, MemoryAccount};
@@ -142,12 +142,18 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
     }
 }
 
+pub(super) fn mapping_input(
+    sources: Vec<FastqInput>,
+    config: RuntimeConfig,
+) -> Result<MappingInput, String> {
+    open_input::<Box<PreparedChunk<'_>>>(sources, config).map_err(|e| e.to_string())
+}
+
 impl RunOutput<'_> {
     pub(super) fn map(
         &mut self,
-        sources: Vec<FastqInput>,
+        input: MappingInput,
         context: MapperRunContext<'_>,
-        config: RuntimeConfig,
     ) -> Result<RuntimeStats, RuntimeError> {
         let preparation = RunPreparation {
             preparer: self.downstream.preparer(),
@@ -156,7 +162,7 @@ impl RunOutput<'_> {
             catalog: self.catalog,
             save: self.archive.is_some(),
         };
-        run_ordered(sources, context, config, &preparation, self)
+        run_ordered(input, context, &preparation, self)
     }
 }
 

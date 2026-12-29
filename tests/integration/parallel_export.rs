@@ -91,6 +91,7 @@ impl Fixture {
                 r2: vec![at("2.fq")],
             },
             output: at("run"),
+            adapter: Default::default(),
             adapter_r1: None,
             adapter_r2: None,
             read_group: None,

@@ -86,6 +86,14 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
         ],
     );
 
+    if condition == "short" {
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(run.join("citlali.json")).unwrap()).unwrap();
+        assert_eq!(
+            report["mapping_summary"]["adapter_selection"]["kit"],
+            "truseq"
+        );
+    }
     let mut score = Score {
         bases: 0,
         bases_correct: 0,
