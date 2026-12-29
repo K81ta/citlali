@@ -14,6 +14,7 @@ permissions:
 
 env:
   RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   package:
@@ -60,9 +61,16 @@ jobs:
       - name: Install the pinned Rust toolchain
         shell: bash
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ matrix.os }}-${{ matrix.target }}
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ matrix.os }}-publish-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.os }}-publish-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
       - name: Build the native executable
         shell: bash
         run: cargo build --release --locked --target "$TARGET" --bin citlali
