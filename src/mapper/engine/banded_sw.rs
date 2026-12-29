@@ -1,6 +1,6 @@
 //! Intra-sequence local affine alignment. The SIMD screen keeps only the
 //! preceding two anti-diagonals. Recompute a finalist row-wise, recording
-//! four predecessor bits per cell (2,475 bytes at 150 bases).
+//! one predecessor byte per cell.
 use super::{corridor::Hit, verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
 use crate::reference::CanonicalReference;
@@ -72,9 +72,7 @@ impl Profile {
 
 pub(super) struct Band<'a> {
     profile: &'a Profile,
-    // Reference in descending order so a single load pairs 16 consecutive
-    // query bases with their reference counterparts on an anti-diagonal.
-    reverse: [u8; PADDED],
+    reference: &'a [u8],
     origin: isize,
 }
 
@@ -85,6 +83,7 @@ struct End {
     d: usize,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Trace {
     pub(super) score: i32,
     pub(super) read: Range<usize>,
@@ -136,8 +135,13 @@ pub(super) fn alternate_start(
     }
     let projected = (hit.reference.start - first) as isize - hit.read.start as isize;
     let band = Band::new(profile, &window, projected);
-    scratch.clear();
-    scratch.resize((profile.len * WIDTH).div_ceil(2), 0);
+    scratch.resize(profile.len * WIDTH, 0);
+    // A clipped query starts below row zero. The preceding row must stop
+    // traceback even when this buffer still holds a previous alignment.
+    if hit.read.start > 0 {
+        let stop = hit.read.start * WIDTH;
+        scratch[stop - WIDTH..stop].fill(0);
+    }
     let end = band.fill::<true, true>(scratch, hit.read.clone(), last);
     if i32::from(end.score) != hit.score {
         return None;
@@ -157,26 +161,28 @@ pub(super) fn alternate_start(
 impl<'a> Band<'a> {
     /// The projection is the zero-based start of an ungapped query relative
     /// to the supplied (already converted) reference. It may be negative.
-    pub(super) fn new(profile: &'a Profile, reference: &[u8], projected: isize) -> Self {
-        let origin = projected - W as isize;
-        let mut reverse = [0; PADDED];
-        let len = profile.len + 2 * W;
-        let lo = origin.max(0);
-        let hi = (origin + len as isize).min(reference.len() as isize);
-        if lo < hi {
-            let offset = len - (hi - origin) as usize;
-            for (dest, &b) in reverse[offset..]
-                .iter_mut()
-                .zip(reference[lo as usize..hi as usize].iter().rev())
-            {
-                *dest = b;
-            }
-        }
+    pub(super) fn new(profile: &'a Profile, reference: &'a [u8], projected: isize) -> Self {
         Self {
             profile,
-            reverse,
-            origin,
+            reference,
+            origin: projected - W as isize,
         }
+    }
+
+    // Most projections need no padding. Only materialize truncated windows.
+    fn forward<'b>(&'b self, padded: &'b mut [u8; PADDED]) -> &'b [u8] {
+        let len = self.profile.len + 2 * W;
+        let start = self.origin.max(0) as usize;
+        let skip = self.origin.min(0).unsigned_abs();
+        let available = self.reference.get(start..).unwrap_or_default();
+        if skip == 0 && available.len() >= len {
+            return &available[..len];
+        }
+        let n = len.saturating_sub(skip).min(available.len());
+        if n != 0 {
+            padded[skip..skip + n].copy_from_slice(&available[..n]);
+        }
+        &padded[..len]
     }
 
     #[inline]
@@ -201,6 +207,8 @@ impl<'a> Band<'a> {
         rows: Range<usize>,
         last: usize,
     ) -> End {
+        let mut padded = [0; PADDED];
+        let reference = self.forward(&mut padded);
         let mut h = [0i16; WIDTH + 1];
         let mut up = [0i16; WIDTH + 1];
         let mut best = End::default();
@@ -210,7 +218,7 @@ impl<'a> Band<'a> {
             let mut prev = 0;
             let mut left = 0;
             for d in 0..WIDTH {
-                let r = self.reverse[self.profile.len + 2 * W - 1 - i - d];
+                let r = reference[i + d];
                 // In the second pass a path may start only in the first
                 // row, on any diagonal except the original start (W).
                 let diag = if ALTERNATE && h[d] == 0 && (i != rows.start || d == W) {
@@ -248,7 +256,7 @@ impl<'a> Band<'a> {
                     if le > l {
                         code |= LEFT_EXT;
                     }
-                    trace[index / 2] |= code << ((index & 1) * 4);
+                    trace[index] = code;
                 }
                 if prev > best.score && (!ALTERNATE || (i + 1 == rows.end && d == last)) {
                     best = End {
@@ -269,10 +277,12 @@ impl<'a> Band<'a> {
         if optimum == 0 {
             return None;
         }
+        let mut padded = [0; PADDED];
+        let reference = self.forward(&mut padded);
         let mut score = 0;
         let mut start = 0;
         for (i, &q) in self.profile.bases().iter().enumerate() {
-            let r = self.reverse[self.profile.len + W - 1 - i];
+            let r = reference[W + i];
             let cost = if q == r {
                 0
             } else {
@@ -293,12 +303,13 @@ impl<'a> Band<'a> {
                 });
             }
         }
-        self.traceback(scratch)
-    }
-
-    fn traceback(&self, scratch: &mut Vec<u8>) -> Option<Trace> {
-        scratch.clear();
-        scratch.resize((self.profile.len * WIDTH).div_ceil(2), 0);
+        scratch.resize(self.profile.len * WIDTH, 0);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is available and the screen supplied the optimum.
+            let end = unsafe { self.trace_avx2(reference, scratch, optimum as i16) };
+            return self.trace_from(scratch, end);
+        }
         let end = self.scalar::<true>(scratch);
         self.trace_from(scratch, end)
     }
@@ -318,7 +329,7 @@ impl<'a> Band<'a> {
         let mut gap = 0;
         while i > 0 {
             let index = (i - 1) * WIDTH + d;
-            let code = scratch[index / 2] >> ((index & 1) * 4);
+            let code = scratch[index];
             let step = if gap == 0 { code & 3 } else { gap };
             gap = 0;
             match step {
@@ -353,6 +364,139 @@ impl<'a> Band<'a> {
         })
     }
 
+    /// Row order and the first lane reaching the screened maximum reproduce
+    /// the scalar tie break. Horizontal gaps use a prefix maximum: reopening
+    /// a gap from a left step always costs more than extending it.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn trace_avx2(&self, reference: &[u8], trace: &mut [u8], optimum: i16) -> End {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let splat = _mm256_set1_epi16;
+        let mut h = [0i16; WIDTH];
+        let mut up = [0i16; WIDTH];
+        let load = |v: &[i16]| {
+            // SAFETY: exactly 16 scores, with no alignment requirement.
+            unsafe { _mm256_loadu_si256(v.first_chunk::<16>().unwrap().as_ptr().cast()) }
+        };
+        let store = |v: &mut [i16], scores| {
+            // SAFETY: exactly 16 writable scores.
+            unsafe {
+                _mm256_storeu_si256(
+                    v.first_chunk_mut::<16>().unwrap().as_mut_ptr().cast(),
+                    scores,
+                )
+            }
+        };
+        let sub = _mm256_subs_epu16;
+        let max = _mm256_max_epi16;
+        let gt = _mm256_cmpgt_epi16;
+        let bit = |mask, flag: u8| _mm256_and_si256(mask, splat(i16::from(flag)));
+        for (i, row) in trace.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+            let q = i16::from(self.profile.q[W + i]);
+            let cost = i16::from(self.profile.costs[W + i]);
+            let mut carry = 0;
+            for d in [0, 16] {
+                let bytes = &reference[i + d..i + d + 16];
+                // SAFETY: the checked slice spans the entire unaligned load.
+                let r = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) });
+                let valid = gt(r, zero);
+                let penalty = _mm256_andnot_si256(_mm256_cmpeq_epi16(r, splat(q)), splat(cost));
+                let diag = sub(_mm256_add_epi16(load(&h[d..]), splat(MATCH)), penalty);
+                let u = sub(load(&h[d + 1..]), splat(OPEN));
+                let ue = sub(load(&up[d + 1..]), splat(EXTEND));
+                let vertical = _mm256_and_si256(valid, max(u, ue));
+                store(&mut up[d..], vertical);
+                let base = _mm256_and_si256(valid, max(diag, vertical));
+
+                // Gap open scores feed the following lane. Propagate the best
+                // score within each half, then carry lane 7 into lanes 8..15.
+                let opened = sub(base, splat(OPEN));
+                let shifted = _mm256_alignr_epi8::<14>(
+                    opened,
+                    _mm256_permute2x128_si256::<0x08>(opened, opened),
+                );
+                let shifted = _mm256_insert_epi16::<0>(
+                    shifted,
+                    if d == 0 { 0 } else { (h[d - 1] - OPEN).max(0) },
+                );
+                let mut left = _mm256_insert_epi16::<0>(shifted, carry);
+                left = max(left, sub(_mm256_slli_si256::<2>(left), splat(EXTEND)));
+                left = max(left, sub(_mm256_slli_si256::<4>(left), splat(2 * EXTEND)));
+                left = max(left, sub(_mm256_slli_si256::<8>(left), splat(4 * EXTEND)));
+                let bridge =
+                    _mm256_permute2x128_si256::<0x08>(_mm256_shufflehi_epi16::<255>(left), left);
+                let bridge = _mm256_shuffle_epi32::<255>(bridge);
+                let decay = _mm256_setr_epi16(
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    EXTEND,
+                    2 * EXTEND,
+                    3 * EXTEND,
+                    4 * EXTEND,
+                    5 * EXTEND,
+                    6 * EXTEND,
+                    7 * EXTEND,
+                    8 * EXTEND,
+                );
+                left = max(left, sub(bridge, decay));
+                let next = max(opened, sub(left, splat(EXTEND)));
+                carry = _mm256_extract_epi16::<15>(next) as i16;
+                let score = _mm256_and_si256(valid, max(base, left));
+                store(&mut h[d..], score);
+
+                let step = _mm256_blendv_epi8(
+                    _mm256_blendv_epi8(splat(DIAG as i16), splat(UP as i16), gt(vertical, diag)),
+                    splat(LEFT as i16),
+                    gt(left, base),
+                );
+                let code = _mm256_or_si256(
+                    _mm256_and_si256(step, gt(score, zero)),
+                    _mm256_or_si256(bit(gt(ue, u), UP_EXT), bit(gt(left, shifted), LEFT_EXT)),
+                );
+                let packed = _mm_packus_epi16(
+                    _mm256_castsi256_si128(code),
+                    _mm256_extracti128_si256::<1>(code),
+                );
+                // SAFETY: the row contains 16 writable bytes at this offset.
+                unsafe { _mm_storeu_si128(row[d..d + 16].as_mut_ptr().cast(), packed) };
+                let hits = _mm256_movemask_epi8(_mm256_cmpeq_epi16(score, splat(optimum)));
+                if hits != 0 {
+                    return End {
+                        score: optimum,
+                        i: i + 1,
+                        d: d + hits.trailing_zeros() as usize / 2,
+                    };
+                }
+            }
+            // No vertical predecessor at the right edge.
+            let r = i16::from(reference[i + 32]);
+            let diag = h[32] + MATCH - if q == r { 0 } else { cost };
+            h[32] = if r == 0 { 0 } else { diag.max(carry) };
+            row[32] = if h[32] == 0 {
+                0
+            } else if diag >= carry {
+                DIAG
+            } else {
+                LEFT | if carry > h[31] - OPEN { LEFT_EXT } else { 0 }
+            };
+            if h[32] == optimum {
+                return End {
+                    score: optimum,
+                    i: i + 1,
+                    d: 32,
+                };
+            }
+        }
+        unreachable!("screened score must be attainable")
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn avx2(&self) -> i16 {
@@ -375,6 +519,21 @@ impl<'a> Band<'a> {
             let p = bytes[at..at + W].as_ptr().cast();
             _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(p) })
         };
+        // The screen pairs consecutive query bases with descending reference
+        // positions. Traceback uses the original forward slice instead.
+        let mut reverse = [0; PADDED];
+        let len = self.profile.len + 2 * W;
+        let lo = self.origin.max(0);
+        let hi = (self.origin + len as isize).min(self.reference.len() as isize);
+        if lo < hi {
+            let offset = len - (hi - self.origin) as usize;
+            for (dest, &b) in reverse[offset..]
+                .iter_mut()
+                .zip(self.reference[lo as usize..hi as usize].iter().rev())
+            {
+                *dest = b;
+            }
+        }
         let mut even = zero;
         let mut odd = zero;
         let mut odd_up = zero;
@@ -388,7 +547,7 @@ impl<'a> Band<'a> {
         // 17 cells (including both +/-W), the intervening odd one has 16.
         for a in 0..p.len + W {
             let b = p.len + W - 1 - a;
-            let r = load(&self.reverse, b);
+            let r = load(&reverse, b);
             let step = |at, diag, up, left| {
                 let q = load(&p.q, at);
                 let penalties = load(&p.costs, at);
@@ -406,7 +565,7 @@ impl<'a> Band<'a> {
             let (h, u, l) = step(a, even, up_shift(up), gap(odd, odd_left));
             even = h;
             let q = p.q[a + W];
-            let tail = self.reverse[b + W];
+            let tail = reverse[b + W];
             // The last cell has no left predecessor inside the band.
             edge = if q == 0 || tail == 0 {
                 0
@@ -441,6 +600,84 @@ mod tests {
     use super::*;
     use crate::mapper::engine::{Arm, GenomicOrientation};
 
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn randomized_trace_matches_scalar_in_row_order() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 41u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        let mut scalar = Vec::new();
+        let mut simd = Vec::new();
+        let rounds = if cfg!(debug_assertions) { 512 } else { 100_000 };
+        for trial in 0..rounds {
+            let n = next() % MAX_BASES + 1;
+            let period = if trial % 5 == 0 { 2 } else { n };
+            let raw: Vec<_> = (0..n)
+                .map(|i| {
+                    if period == 2 {
+                        b"AC"[i % 2]
+                    } else {
+                        b"ACGTN"[next() % 5]
+                    }
+                })
+                .collect();
+            let costs: Vec<_> = (0..n)
+                .map(|_| {
+                    if next() % 16 == 0 {
+                        255
+                    } else {
+                        (next() % 12) as u8
+                    }
+                })
+                .collect();
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: [
+                    ChemistryComparison::Dna,
+                    ChemistryComparison::C2T,
+                    ChemistryComparison::G2A,
+                ][trial % 3],
+            };
+            let query = Prepared::new(arm, &raw, &costs, &std::array::from_fn(|i| i as u8));
+            let profile = Profile::new(&query);
+            let mut reference: Vec<_> = raw.iter().map(|&b| convert(b, arm.chemistry)).collect();
+            let at = next() % n;
+            match trial % 4 {
+                0 => reference.truncate(at),
+                1 => reference
+                    .splice(at..at, std::iter::repeat_n(1, next() % 18 + 1))
+                    .for_each(drop),
+                2 => {
+                    reference.drain(at..(at + next() % 18 + 1).min(n));
+                }
+                _ => {
+                    for base in &mut reference {
+                        *base = (next() % 5 + 1) as u8;
+                    }
+                }
+            }
+            let shift = (next() % 41) as isize - 20;
+            let band = Band::new(&profile, &reference, shift);
+            scalar.resize(n * WIDTH, 0);
+            simd.resize(n * WIDTH, 0);
+            let end = band.scalar::<true>(&mut scalar);
+            let optimum = end.score;
+            let expected = band.trace_from(&scalar, end);
+            if optimum > 0 {
+                let mut padded = [0; PADDED];
+                // SAFETY: AVX2 checked above, optimum obtained from scalar DP.
+                let actual =
+                    unsafe { band.trace_avx2(band.forward(&mut padded), &mut simd, optimum) };
+                assert_eq!(band.trace_from(&simd, actual), expected, "trial {trial}");
+            }
+        }
+    }
+
     fn check(raw: &[u8], reference: &[u8], shift: isize, costs: &[u8]) -> Option<Trace> {
         let arm = Arm {
             orientation: GenomicOrientation::Forward,
@@ -461,11 +698,11 @@ mod tests {
             raw.len(),
             reference.len()
         );
-        let mut scratch = Vec::new();
-        let trace = band.traceback(&mut scratch);
+        let mut scratch = vec![0; raw.len() * WIDTH];
+        let end = band.scalar::<true>(&mut scratch);
+        let trace = band.trace_from(&scratch, end);
         let fast = band.finish(i32::from(expected), &mut Vec::new());
         assert_eq!(fast.as_ref().map_or(0, |t| t.score), i32::from(expected));
-        assert_eq!(scratch.len(), (raw.len() * WIDTH).div_ceil(2));
         assert_eq!(trace.as_ref().map_or(0, |t| t.score), i32::from(expected));
         for result in trace.iter().chain(&fast) {
             let (mut i, mut j) = (result.read.start, result.reference.start);
@@ -545,6 +782,30 @@ mod tests {
         let recovered =
             alternate_start(&reference, &query, &deletion, &profile, &mut scratch).unwrap();
         assert_eq!(recovered, insertion);
+        let clipped = [b"NNN".as_slice(), &raw].concat();
+        let clipped_costs = [[8; 3].as_slice(), &costs].concat();
+        let clipped_query = Prepared::new(
+            query.arm,
+            &clipped,
+            &clipped_costs,
+            &std::array::from_fn(|i| i as u8),
+        );
+        let mut clipped_hit = insertion.clone();
+        clipped_hit.read = 3..clipped.len();
+        let mut expected = deletion.clone();
+        expected.read = clipped_hit.read.clone();
+        scratch.resize(clipped.len() * WIDTH, DIAG);
+        scratch.fill(DIAG);
+        assert_eq!(
+            alternate_start(
+                &reference,
+                &clipped_query,
+                &clipped_hit,
+                &Profile::new(&clipped_query),
+                &mut scratch
+            ),
+            Some(expected)
+        );
         let length = (raw.len() + 1) as u64;
         insertion.reference.start += length;
         insertion.reference.end += length;

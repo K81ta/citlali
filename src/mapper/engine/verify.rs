@@ -1,5 +1,6 @@
 use super::{Arm, ChemistryComparison, GenomicOrientation, Penalties, MAX_BASES};
 use crate::reference::{base_code, occupied, packed_base_at, CanonicalReference};
+use crate::search::ContigCursor;
 
 const WORDS: usize = (MAX_BASES + 1).div_ceil(16);
 type Mask = [u64; MAX_BASES.div_ceil(64)];
@@ -55,13 +56,28 @@ pub(crate) enum Outcome {
     OutsideContig,
 }
 
-fn accepted(base: u8, chemistry: ChemistryComparison) -> u8 {
-    match (chemistry, base) {
-        (ChemistryComparison::Dna, b) if b != b'N' => base_code(b).unwrap_or(0),
-        (ChemistryComparison::C2T, b'C' | b'T') => 10,
-        (ChemistryComparison::G2A, b'G' | b'A') => 5,
-        _ => base_code(base).filter(|b| b.is_power_of_two()).unwrap_or(0),
+const ACCEPTED: [[u8; 256]; 3] = {
+    let mut table = [[0; 256]; 3];
+    let mut i = 0;
+    while i < 256 {
+        if let Some(code) = base_code(i as u8) {
+            if i != b'N' as usize {
+                table[ChemistryComparison::Dna as usize][i] = code;
+            }
+            if code.is_power_of_two() {
+                table[ChemistryComparison::C2T as usize][i] =
+                    if code & 10 != 0 { 10 } else { code };
+                table[ChemistryComparison::G2A as usize][i] = if code & 5 != 0 { 5 } else { code };
+            }
+        }
+        i += 1;
     }
+    table
+};
+
+#[inline]
+fn accepted(base: u8, chemistry: ChemistryComparison) -> u8 {
+    ACCEPTED[chemistry as usize][usize::from(base)]
 }
 
 // bases.bin puts the earlier base in the HIGH nibble of each byte.
@@ -142,26 +158,59 @@ impl Prepared {
         projected: i64,
         score_limit: u32,
     ) -> Outcome {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT is available on this CPU.
+            return unsafe { self.verify_popcnt(reference, projected, score_limit) };
+        }
+        self.verify_words(reference, projected, score_limit)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn verify_popcnt(
+        &self,
+        reference: &CanonicalReference,
+        projected: i64,
+        score_limit: u32,
+    ) -> Outcome {
+        self.verify_words(reference, projected, score_limit)
+    }
+
+    #[inline(always)]
+    fn verify_words(
+        &self,
+        reference: &CanonicalReference,
+        projected: i64,
+        score_limit: u32,
+    ) -> Outcome {
         let Ok(start) = u64::try_from(projected) else {
             return Outcome::OutsideContig;
         };
-        let end = start + self.len as u64;
-        if end > reference.base_count() {
+        if ContigCursor::new(reference)
+            .locate(start, self.len as u64)
+            .is_none()
+        {
             return Outcome::OutsideContig;
         }
-        if reference.may_be_irregular(start..end) {
-            return self.scalar(reference, start, score_limit);
-        }
         let phase = (start & 1) as usize;
+        let words = (phase + self.len).div_ceil(16);
         let bytes = &reference.packed_bases()[(start / 2) as usize..];
+        let Some(bytes) = bytes.get(..words * 8) else {
+            return self.scalar(reference, start, score_limit);
+        };
         let mut result = Evidence::default();
-        for (w, word) in self.phases[phase][..(phase + self.len).div_ceil(16)]
+        for (w, (&packed, word)) in bytes
+            .as_chunks::<8>()
+            .0
             .iter()
+            .zip(&self.phases[phase])
             .enumerate()
         {
-            // A regular block contains complete words, including the last one.
-            let at = w * 8;
-            let packed = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+            let packed = u64::from_ne_bytes(packed);
+            if !CanonicalReference::definite(packed) {
+                return self.scalar(reference, start, score_limit);
+            }
             let mut bad = word.active & !occupied(packed & word.accept);
             if bad != 0 {
                 if result.cost + bad.count_ones() * u32::from(self.min_penalty) > score_limit {
@@ -182,12 +231,6 @@ impl Prepared {
     }
 
     fn scalar(&self, reference: &CanonicalReference, start: u64, limit: u32) -> Outcome {
-        let contigs = reference.contigs();
-        let idx = contigs.partition_point(|c| c.base_offset <= start);
-        let contig = &contigs[idx - 1];
-        if start + self.len as u64 > contig.base_offset + contig.base_length {
-            return Outcome::OutsideContig;
-        }
         let mut result = Evidence::default();
         for i in 0..self.len {
             let code = packed_base_at(reference.packed_bases(), start + i as u64);
@@ -300,26 +343,45 @@ impl NeutralProfile {
         start: i64,
     ) -> Option<([i32; 2], (u32, u32))> {
         let start = u64::try_from(start).ok()?;
-        let end = start + self.len as u64;
-        if start == 0
-            || end >= reference.base_count()
-            || reference.may_be_irregular(start - 1..end + 1)
-        {
+        let begin = start.checked_sub(1)?;
+        ContigCursor::new(reference).locate(begin, self.len as u64 + 2)?;
+        // Validate exactly the same rounded words as may_be_irregular, including
+        // the unused nibbles beside the two flanks. Align them as we score.
+        let bytes = reference.packed_bases();
+        let mut previous = u64::from(packed_base_at(bytes, begin));
+        let first = (begin / 2) as usize;
+        let offset = 1 + (begin & 1) as usize;
+        let words = (offset + self.len + 1).div_ceil(16);
+        let bytes = bytes.get(first..first + 8 * words)?;
+        let mut chunks = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_be_bytes);
+        let mut word = chunks.next()?;
+        if !CanonicalReference::definite(word) {
             return None;
         }
-        let bytes = reference.packed_bases();
-        let mut previous = u64::from(packed_base_at(bytes, start - 1));
+        let shift = offset * 4;
         let mut score = [2 * self.len as i32; 2];
         let mut left = 0;
         let mut total = 0;
-        let mut packed = crate::reference::packed_word(bytes, start);
-        for (i, w) in self.words[..self.words_len].iter().enumerate() {
-            let next = crate::reference::packed_word(bytes, start + (i as u64 + 1) * 16);
+        for w in &self.words[..self.words_len] {
+            let next = if let Some(next) = chunks.next() {
+                if !CanonicalReference::definite(next) {
+                    return None;
+                }
+                next
+            } else {
+                0
+            };
+            let packed = (word << shift) | (next >> (64 - shift));
             // C and G are encoded by bits 1 and 2 of each nibble.
             let g = packed >> 2;
             let c = packed >> 1;
             let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
-            let at_c = c & ((g << 4) | (next >> 62));
+            let at_c = c & ((g << 4) | ((next << shift) >> 62));
             let bad = w.accept.map(|a| !occupied(packed & a));
             let raw = w.loss(bad[self.first]);
             left += w.loss(bad[self.first] & w.left);
@@ -328,11 +390,87 @@ impl NeutralProfile {
             score[0] -= w.loss(bad[0] & !refund[0]) as i32;
             score[1] -= w.loss(bad[1] & !refund[1]) as i32;
             previous = packed;
-            packed = next;
+            word = next;
         }
         Some((
             [score[self.first], score[1 - self.first]],
             (left, total - left),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapper::engine::residual::neutral_score;
+
+    #[test]
+    fn neutral_windows_preserve_rounded_flanks_and_scalar_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("test.fa");
+        let root = dir.path().join("ref");
+        let mut sequence = b"ACGT".repeat(80);
+        sequence[48] = b'N';
+        sequence[97] = b'N';
+        std::fs::write(
+            &fasta,
+            [
+                b">a\n".as_slice(),
+                &sequence[..155],
+                b"\n>b\n",
+                &sequence[155..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        for n in 1..=49 {
+            let queries = [ChemistryComparison::C2T, ChemistryComparison::G2A].map(|chemistry| {
+                Prepared::new(
+                    Arm {
+                        orientation: GenomicOrientation::Forward,
+                        chemistry,
+                    },
+                    &b"ATNCG".repeat(10)[..n],
+                    &vec![8; n],
+                    &[8; 256],
+                )
+            });
+            let profile = NeutralProfile::new(&queries[0]);
+            for start in 0..=sequence.len() as u64 {
+                let end = start + n as u64;
+                let scores = profile.score(&reference, start as i64);
+                if start == 0 || reference.may_be_irregular(start - 1..end + 1) {
+                    assert!(scores.is_none(), "start={start}, len={n}");
+                } else {
+                    let (scored, flanks) = scores.unwrap();
+                    for (j, q) in queries.iter().enumerate() {
+                        let Outcome::Complete(ev) = q.scalar(&reference, start, u32::MAX) else {
+                            panic!()
+                        };
+                        assert_eq!(scored[j], neutral_score(q, start as i64, &ev, &reference));
+                        if j == 0 {
+                            let left = ev.prefix_cost(q, n / 2);
+                            assert_eq!(flanks, (left, ev.cost - left));
+                        }
+                    }
+                }
+                for q in &queries {
+                    for limit in [0, 16, u32::MAX] {
+                        let expected = if ContigCursor::new(&reference)
+                            .locate(start, n as u64)
+                            .is_none()
+                        {
+                            Outcome::OutsideContig
+                        } else {
+                            q.scalar(&reference, start, limit)
+                        };
+                        assert_eq!(q.verify(&reference, start as i64, limit), expected);
+                        assert_eq!(q.verify_words(&reference, start as i64, limit), expected);
+                    }
+                }
+            }
+        }
     }
 }

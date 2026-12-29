@@ -35,6 +35,7 @@ pub(crate) fn reference_strand_base(
 
 /// Return the context of a cytosine on the chemistry's canonical strand,
 /// or no site when the observation does not refer to a cytosine.
+#[inline]
 pub(crate) fn reference_context(
     reference: &CanonicalReference,
     contig: &ContigRecord,
@@ -47,6 +48,49 @@ pub(crate) fn reference_context(
             contig.name,
         )));
     }
+    // An interior triplet fits in two adjacent bytes in either phase.
+    // Adjacent coordinates share the packed flanks without decoding them
+    // to ASCII or complementing a second time on the reverse strand.
+    let start = match chemistry {
+        Conversion::C2T if contig.base_length - coordinate >= 3 => coordinate,
+        Conversion::G2A if coordinate >= 2 => coordinate - 2,
+        _ => return context_at_edge(reference, contig, coordinate, chemistry),
+    };
+    let global = contig.base_offset + start;
+    let at = (global / 2) as usize;
+    let pair = u16::from_be_bytes(reference.packed_bases()[at..at + 2].try_into().unwrap());
+    let triplet = pair >> (4 * (1 - (global & 1)));
+    let a = (triplet >> 8) & 15;
+    let b = (triplet >> 4) & 15;
+    let c = triplet & 15;
+    let (canonical, target, third, g) = match chemistry {
+        Conversion::C2T => (a, 2, c, 4),
+        Conversion::G2A => (c, 4, a, 2),
+    };
+    if canonical != 0 && canonical != target {
+        return Ok(None);
+    }
+    if canonical == 0 || b == 0 || third == 0 {
+        // Preserve the first invalid-code error in strand order.
+        return context_at_edge(reference, contig, coordinate, chemistry);
+    }
+    Ok(Some(if b == g {
+        CytosineContext::Cg
+    } else if !b.is_power_of_two() || !third.is_power_of_two() {
+        CytosineContext::Unresolved
+    } else if third == g {
+        CytosineContext::Chg
+    } else {
+        CytosineContext::Chh
+    }))
+}
+
+fn context_at_edge(
+    reference: &CanonicalReference,
+    contig: &ContigRecord,
+    coordinate: u64,
+    chemistry: Conversion,
+) -> Result<Option<CytosineContext>, ReferenceError> {
     let decode = |position| reference.base_at(contig.base_offset + position);
     let canonical = decode(coordinate)?;
     if canonical.to_ascii_uppercase() != chemistry.bases().0 {
@@ -107,6 +151,34 @@ const fn is_h(base: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_context_matches_decoding_for_every_iupac_triplet() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("test.fa");
+        let root = dir.path().join("ref");
+        let mut sequence = b">triplets\n".to_vec();
+        let alphabet = b"ACMGRSVTWYHKDBN";
+        for &a in alphabet {
+            for &b in alphabet {
+                for &c in alphabet {
+                    sequence.extend_from_slice(&[a, b, c, a, b, c]);
+                }
+            }
+        }
+        std::fs::write(&fasta, sequence).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let contig = &reference.contigs()[0];
+        for i in 0..contig.base_length {
+            for chem in [Conversion::C2T, Conversion::G2A] {
+                assert_eq!(
+                    reference_context(&reference, contig, i, chem).unwrap(),
+                    context_at_edge(&reference, contig, i, chem).unwrap()
+                );
+            }
+        }
+    }
 
     #[test]
     fn canonical_context_covers_both_conversion_directions() {
