@@ -11,7 +11,8 @@ use crate::fragment_record::{
 use crate::methylation::aggregation::{MolecularEvidence, MolecularMethylationConsumer};
 use crate::output::{BamConsumer, BamRecord, DuplicateState, DuplicateStates};
 use crate::runtime::external_sort::{
-    ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
+    ExternalSortConfig, ExternalSortError, ExternalSorter, SortEncoder, SortRecordCodec,
+    SpillDiskTracker,
 };
 use crate::runtime::memory::{vec_bytes, MemoryBudget};
 
@@ -138,6 +139,10 @@ impl<'a> MoleculeConsumer<'a> {
         })
     }
 
+    pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
+        self.sorter.as_mut().map_or(Ok(()), ExternalSorter::spill)
+    }
+
     pub(crate) fn grouping(&self) -> Grouping {
         Grouping {
             coordinate: self.sorter.is_some(),
@@ -180,11 +185,11 @@ impl Prepared {
 
 impl Grouping {
     /// Changes nothing but the counts in `meth`.
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<E>(
         self,
         record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-        meth: Option<impl FnOnce() -> Result<MolecularEvidence, String>>,
-    ) -> Result<Prepared, String> {
+        meth: Option<impl FnOnce() -> Result<MolecularEvidence, E>>,
+    ) -> Result<Prepared, E> {
         let mut prepared = Prepared::default();
         if !self.coordinate {
             if let Some(meth) = meth {

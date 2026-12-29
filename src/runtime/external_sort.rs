@@ -938,7 +938,7 @@ where
         self.workspace.run_path(generation, index)
     }
 
-    fn spill(&mut self) -> Result<(), ExternalSortError> {
+    pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
         if self.buffer.records.is_empty() {
             return Ok(());
         }

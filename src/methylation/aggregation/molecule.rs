@@ -14,9 +14,10 @@ use crate::methylation::{
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{
-    ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
+    ExternalSortConfig, ExternalSortError, ExternalSorter, SortEncoder, SortRecordCodec,
+    SpillDiskTracker,
 };
-use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget, MemoryCredit};
+use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
 
 use super::call_records::{CallRecords, GroupCalls, Item, Locus};
 use super::coverage::{CoverageWriter, TableStats};
@@ -569,6 +570,30 @@ impl SortRecordCodec<TileCalls> for EvidenceCodec {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum EvidenceError {
+    Invalid(String),
+    Resource(MemoryError),
+}
+
+impl From<EvidenceError> for String {
+    fn from(error: EvidenceError) -> Self {
+        match error {
+            EvidenceError::Invalid(message) => message,
+            EvidenceError::Resource(error) => error.to_string(),
+        }
+    }
+}
+
+impl From<EvidenceError> for crate::fragment_record::artifact::ArtifactError {
+    fn from(error: EvidenceError) -> Self {
+        match error {
+            EvidenceError::Invalid(message) => Self::Invalid(message),
+            EvidenceError::Resource(error) => Self::Resource(error),
+        }
+    }
+}
+
 /// Turns one record at a time into evidence, away from the ordered consumer.
 pub(crate) struct EvidenceBuilder<'a> {
     reference: &'a CanonicalReference,
@@ -744,7 +769,7 @@ impl EvidenceBuilder<'_> {
         let (total, counts) = (&mut self.metrics, fork.metrics);
         total.confidence_rejected_fragments += counts.confidence_rejected_fragments;
         match (&mut self.mbias, fork.mbias) {
-            (Some(total), Some(counts)) => total.append(counts),
+            (Some(total), Some(counts)) => total.append(counts).map_err(|e| e.to_string()),
             _ => Ok(()),
         }
     }
@@ -752,7 +777,7 @@ impl EvidenceBuilder<'_> {
     pub(crate) fn prepare<B: std::ops::Deref<Target = [u8]>>(
         &mut self,
         record: &FragmentRecord<B>,
-    ) -> Result<MolecularEvidence, String> {
+    ) -> Result<MolecularEvidence, EvidenceError> {
         let mut mbias = self.mbias.as_mut();
         let weights = &mut self.weights;
         weights.clear();
@@ -789,7 +814,9 @@ impl EvidenceBuilder<'_> {
                 ChemistryComparison::G2A => Conversion::G2A,
                 ChemistryComparison::Dna => continue,
             };
-            let contig = contigs.get(source.contig_id)?;
+            let contig = contigs
+                .get(source.contig_id)
+                .map_err(EvidenceError::Invalid)?;
             let steps = ReadRole::ALL.map(|role| if orientation.reverses(role) { -1 } else { 1 });
             let certain = source.intervals.iter().filter(|i| i.is_certain());
             for (interval, index) in certain
@@ -814,7 +841,7 @@ impl EvidenceBuilder<'_> {
                 }
                 let Some(context) =
                     reference_context(self.reference, contig, reference_coordinate, chemistry)
-                        .map_err(|error| error.to_string())?
+                        .map_err(|error| EvidenceError::Invalid(error.to_string()))?
                 else {
                     continue;
                 };
@@ -841,7 +868,9 @@ impl EvidenceBuilder<'_> {
                         if !observation_can_call(quality) {
                             continue;
                         }
-                        report.observe(key, context, chemistry, direction)?;
+                        report
+                            .observe(key, context, chemistry, direction)
+                            .map_err(EvidenceError::Resource)?;
                         if let Some(length) = reached_length[key.role.index()]
                             && let Some(far_offset) = length
                                 .checked_sub(1)
@@ -851,7 +880,9 @@ impl EvidenceBuilder<'_> {
                                 raw_offset: far_offset,
                                 ..key
                             };
-                            report.observe_far_end(position, context, chemistry, direction)?;
+                            report
+                                .observe_far_end(position, context, chemistry, direction)
+                                .map_err(EvidenceError::Resource)?;
                         }
                     }
                 }
@@ -1014,6 +1045,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
             self.sorter.push(batch).map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
+        self.sorter.spill()
     }
 
     /// The optional gzip encoders keep compressor states and buffers of their own.

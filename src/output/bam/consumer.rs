@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::fragment_record::{AnalysisMode, FragmentRecord, LibraryMetadata, RunSemanticCatalog};
 use crate::output::bgzf::{acquire_worker_memory, workers_for_background_threads};
 use crate::reference::CanonicalReference;
-use crate::runtime::external_sort::{ExternalSorter, SpillDiskTracker};
+use crate::runtime::external_sort::{ExternalSortError, ExternalSorter, SpillDiskTracker};
 use crate::runtime::memory::MemoryBudget;
 
 use super::duplicate_states::DuplicateStates;
@@ -177,6 +177,10 @@ impl<'a> BamConsumer<'a> {
         })?;
         let credit = self.coordinate_sorter.reserve_for_sink(bytes)?;
         Ok(DuplicateStates::new(bytes, credit))
+    }
+
+    pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
+        self.coordinate_sorter.spill()
     }
 
     pub(crate) fn finish_with_threads(

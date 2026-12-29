@@ -183,6 +183,19 @@ impl<'a> DownstreamConsumers<'a> {
         }
     }
 
+    fn spill_sorters(&mut self) -> Result<(), String> {
+        if let Some(bam) = &mut self.bam {
+            bam.spill().map_err(|error| error.to_string())?;
+        }
+        if let Some(molecule) = &mut self.molecule {
+            molecule.spill().map_err(|error| error.to_string())?;
+        }
+        if let Some(meth) = &mut self.meth {
+            meth.spill().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn push_batch(
         &mut self,
         records: Vec<PreparedRecord>,

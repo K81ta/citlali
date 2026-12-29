@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::fragment_record::RawObservationKey;
 use crate::input::ReadRole;
 use crate::methylation::{context::Conversion, CytosineContext};
-use crate::runtime::memory::{btree_bytes, MemoryAccount, MemoryBudget};
+use crate::runtime::memory::{btree_bytes, MemoryAccount, MemoryBudget, MemoryError};
 
 use super::molecule::{EvidenceDirection, RawCycleEvidence};
 
@@ -34,21 +34,19 @@ impl Cycles {
         }
     }
 
-    fn reserve(memory: &mut MemoryAccount, entries: usize) -> Result<(), String> {
+    fn reserve(memory: &mut MemoryAccount, entries: usize) -> Result<(), MemoryError> {
         // Reserve the eventual report tree. Its node allowance also covers
         // the growing vector (at most twice the number of occupied slots).
         let tree = btree_bytes::<u64, RawCycleEvidence>;
         let extra = tree(entries + 1) - tree(entries);
-        memory
-            .ensure(memory.accounted_bytes.saturating_add(extra))
-            .map_err(|e| e.to_string())
+        memory.ensure(memory.accounted_bytes.saturating_add(extra))
     }
 
     fn bin(
         &mut self,
         offset: usize,
         memory: &mut MemoryAccount,
-    ) -> Result<&mut RawCycleEvidence, String> {
+    ) -> Result<&mut RawCycleEvidence, MemoryError> {
         let slot = &mut self.slots[offset];
         if *slot == 0 {
             Self::reserve(memory, self.bins.len())?;
@@ -65,7 +63,7 @@ impl Cycles {
         chemistry: Conversion,
         direction: EvidenceDirection,
         memory: &mut MemoryAccount,
-    ) -> Result<(), String> {
+    ) -> Result<(), MemoryError> {
         let index = match context {
             CytosineContext::Cg => 0,
             CytosineContext::Chg => 1,
@@ -107,7 +105,7 @@ impl Cycles {
             .map(|(offset, &slot)| (offset, self.bins[usize::from(slot) - 1]))
     }
 
-    fn append(&mut self, other: Self, memory: &mut MemoryAccount) -> Result<(), String> {
+    fn append(&mut self, other: Self, memory: &mut MemoryAccount) -> Result<(), MemoryError> {
         for (offset, counts) in other.dense() {
             self.bin(offset, memory)?.add(counts);
         }
@@ -153,7 +151,7 @@ impl MbiasAccumulator {
         context: CytosineContext,
         chemistry: Conversion,
         direction: EvidenceDirection,
-    ) -> Result<(), String> {
+    ) -> Result<(), MemoryError> {
         self.pre_exclusion
             .observe(raw, context, chemistry, direction, &mut self.memory)
     }
@@ -165,12 +163,12 @@ impl MbiasAccumulator {
         context: CytosineContext,
         chemistry: Conversion,
         direction: EvidenceDirection,
-    ) -> Result<(), String> {
+    ) -> Result<(), MemoryError> {
         self.far_end
             .observe(position, context, chemistry, direction, &mut self.memory)
     }
 
-    pub(super) fn append(&mut self, block: Self) -> Result<(), String> {
+    pub(super) fn append(&mut self, block: Self) -> Result<(), MemoryError> {
         self.pre_exclusion
             .append(block.pre_exclusion, &mut self.memory)?;
         self.far_end.append(block.far_end, &mut self.memory)
@@ -187,6 +185,41 @@ impl MbiasAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cycle_admission_preserves_the_resource_error() {
+        let memory = MemoryBudget::new(4096).unwrap();
+        let occupied = memory.reserve_now(memory.limit_bytes()).unwrap();
+        let mut counts = MbiasAccumulator::new(&memory, 0);
+        let key = RawObservationKey {
+            role: ReadRole::R1,
+            raw_offset: 0,
+        };
+        let observe = |counts: &mut MbiasAccumulator| {
+            counts.observe(
+                key,
+                CytosineContext::Cg,
+                Conversion::C2T,
+                EvidenceDirection::Methylated,
+            )
+        };
+        assert!(matches!(
+            observe(&mut counts),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        assert!(matches!(
+            counts.observe_far_end(
+                key,
+                CytosineContext::Cg,
+                Conversion::C2T,
+                EvidenceDirection::Methylated
+            ),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        drop(occupied);
+        observe(&mut counts).unwrap();
+        assert_eq!(counts.into_data().pre_exclusion[&1].r1[0].c2t_m, 1);
+    }
 
     #[test]
     fn sparse_cycles_and_overflow_serialize_like_ordered_maps() {
