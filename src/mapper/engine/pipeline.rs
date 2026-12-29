@@ -42,6 +42,15 @@ fn config() -> Config {
         isolated_errors: 2,
     }
 }
+fn search_config(mode: AnalysisMode) -> Config {
+    let mut limits = config();
+    limits.neutral = mode == AnalysisMode::Meth;
+    if mode == AnalysisMode::Dna {
+        // Leave room for four independent DNA runs, including on long tiles.
+        limits.repeat_cap = limits.candidate_cap / 4;
+    }
+    limits
+}
 fn witnesses() -> usize {
     scaled(16, 4)
 }
@@ -196,6 +205,29 @@ struct RepeatPlan {
     cost: usize,
 }
 
+impl RepeatPlan {
+    // The DP already found the cheapest proof. If it no longer fits,
+    // reselect affordable complete runs from the same posting ranges.
+    fn fit(&mut self, budget: usize) {
+        if self.cost <= budget {
+            return;
+        }
+        let limit = budget.min(arm_budget());
+        self.runs.sort_unstable_by_key(|(i, run)| (run.len(), *i));
+        self.cost = 0;
+        self.selected = 0;
+        for (i, run) in &self.runs {
+            if run.len() > limit - self.cost {
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::anchor_budget_reached();
+                break;
+            }
+            self.cost += run.len();
+            self.selected |= 1 << i;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Continuation {
     plans: Vec<RepeatPlan>,
@@ -263,34 +295,19 @@ impl Search {
             costs[i] = run.len();
             runs.push((i, run));
         }
-        let (mut cost, mut selected) = if target <= MAX_TARGET {
+        let (cost, selected) = if target <= MAX_TARGET {
             disjoint_runs(&self.keys, &costs, target)
         } else {
             (usize::MAX, 0)
         };
-        if cost > budget {
-            // A short or split read may never meet the whole-read margin.
-            // Examine affordable complete runs, leaving the others capped.
-            let limit = budget.min(arm_budget());
-            runs.sort_unstable_by_key(|(i, run)| (run.len(), *i));
-            cost = 0;
-            selected = 0;
-            for (i, run) in &runs {
-                if run.len() > limit - cost {
-                    #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::anchor_budget_reached();
-                    break;
-                }
-                cost += run.len();
-                selected |= 1 << i;
-            }
-        }
-        RepeatPlan {
+        let mut plan = RepeatPlan {
             arm,
             runs,
             selected,
             cost,
-        }
+        };
+        plan.fit(budget);
+        plan
     }
 
     fn complete_repeats(
@@ -399,15 +416,6 @@ impl Search {
                     continue;
                 }
             };
-            if self
-                .decision
-                .winner
-                .is_none_or(|(_, prior)| prior.cost > cost)
-            {
-                // A newly discovered leader did not take part in the
-                // ring's residual check. Revisit its nonzero loss.
-                self.decision.residual |= cost != 0;
-            }
             extra.push(Candidate {
                 projected_start: start,
                 arm: self.arm,
@@ -422,6 +430,13 @@ impl Search {
         }
         if ctx.mode != AnalysisMode::Meth {
             extra.sort_unstable_by_key(|c| (Reverse(c.score), c.projected_start));
+            // Compare the final leader with the live incumbent, including
+            // earlier batches and any terminal clip credit from the ring.
+            if let Some(best) = extra.first()
+                && self.loss().is_none_or(|loss| best.score > -loss)
+            {
+                self.decision.residual = best.score != 0;
+            }
         }
         self.candidates.reserve_exact(extra.len());
         self.candidates.extend(extra);
@@ -458,15 +473,14 @@ impl Query {
         if !self.arms.iter().any(Search::needs_work) {
             return plan;
         }
-        let loss = self
-            .arms
-            .iter()
-            .filter_map(Search::loss)
-            .min()
-            .unwrap_or(self.perfect());
-        if ctx.mode == AnalysisMode::Dna && loss > 8 && self.raw.len() >= 48 {
+        let incumbent = self.arms.iter().filter_map(Search::loss).min();
+        if ctx.mode == AnalysisMode::Dna
+            && incumbent.is_some_and(|loss| loss > 8)
+            && self.raw.len() >= 48
+        {
             return plan;
         }
+        let loss = incumbent.unwrap_or(self.perfect());
         let budget = continuation_budget();
         for (i, s) in self.arms.iter().enumerate() {
             if s.needs_work()
@@ -500,9 +514,13 @@ impl Query {
             return Ok(false);
         }
         let mut changed = false;
-        for arm in plan.plans {
-            if arm.cost > *budget {
+        for mut arm in plan.plans {
+            if *budget == 0 {
                 break;
+            }
+            arm.fit(*budget);
+            if arm.selected == 0 {
+                continue;
             }
             *budget -= arm.cost;
             let query = self.prepare(self.arms[arm.arm].arm);
@@ -944,13 +962,7 @@ impl Pipeline {
                         reads.push(q.prepare(arm));
                     }
                 }
-                let mut config = config();
-                config.neutral = ctx.mode == AnalysisMode::Meth;
-                if ctx.mode == AnalysisMode::Dna {
-                    // Leave room for four independent DNA runs. A smaller
-                    // cap can lose both flanks of a shifted repeat before SW.
-                    config.repeat_cap = config.candidate_cap / 4;
-                }
+                let config = search_config(ctx.mode);
                 self.ring.run(
                     index,
                     ctx.reference,
@@ -992,6 +1004,7 @@ impl Pipeline {
 struct Choices {
     hits: Vec<Hypothesis>,
     unseen: Option<i32>,
+    best_overlap: Option<i32>,
     certified: bool,
     copies: usize,
     uncertain_tail: bool,
@@ -1063,6 +1076,28 @@ impl Choices {
             self.hits.truncate(witnesses());
         }
     }
+    // The finite corridor search already scored concordant placements
+    // beside its anchor. A remaining distant alternative beside the
+    // same mate pays the same extra-origin cost as a discordant winner.
+    // Other mate placements have not had their corridors searched.
+    // This is a conditional MAPQ estimate, never an early-exit proof.
+    fn pair_bound(&self, mate: &Choices, searched: bool, gap: u64, discordant: i32) -> Option<i32> {
+        let top = mate.hits[0].score;
+        let mut bound = self.unseen.map(|u| u + top);
+        if searched && mate.clear_lead() && gap <= crate::mapper::policy::MAX_LOCAL_GAP {
+            let distant = (top + discordant)
+                .max(mate.hits.get(1).map_or(i32::MIN, |h| h.score))
+                .max(mate.unseen.unwrap_or(i32::MIN));
+            // An overlapping origin cannot be emitted as a disjoint pair,
+            // but it has not paid the cost of a second origin either.
+            bound = self
+                .unseen
+                .map(|u| u + distant)
+                .max(self.best_overlap.map(|s| s + top));
+        }
+        bound
+    }
+
     fn clear_lead(&self) -> bool {
         self.hits.first().is_some_and(|first| {
             self.hits
@@ -1266,10 +1301,7 @@ impl Pipeline {
                     })
                 };
                 for (offset, tile) in tiles() {
-                    let config = Config {
-                        neutral: ctx.mode == AnalysisMode::Meth,
-                        ..config()
-                    };
+                    let config = search_config(ctx.mode);
                     self.ring.run(
                         index,
                         ctx.reference,
@@ -2123,7 +2155,7 @@ impl Pipeline {
                     .max()
                     .unwrap_or(24)
                     .max(24);
-                let copies = Corridor::local_copies(
+                let (copies, overlap) = Corridor::local_copies(
                     ctx.reference,
                     &query,
                     c.base_offset + start,
@@ -2132,6 +2164,7 @@ impl Pipeline {
                     before,
                     floor,
                 );
+                found.best_overlap = overlap;
                 for (score, pos) in copies {
                     if let Some(source) = q.source(ctx.reference, arm, pos, 0..q.raw.len(), &[])
                         && if first {
@@ -2588,24 +2621,9 @@ impl Pipeline {
             single.unseen = single.unseen.max(Some(best));
             return Ok(single);
         }
-        // The finite corridor search already scored concordant placements
-        // beside its anchor. A remaining distant alternative beside the
-        // same mate pays the same extra-origin cost as a discordant winner.
-        // Other mate placements have not had their corridors searched.
-        // This is a conditional MAPQ estimate, never an early-exit proof.
-        let mate_bound = |mate: &Choices, searched: bool| {
-            let top = mate.hits[0].score;
-            if searched && mate.clear_lead() && gap <= crate::mapper::policy::MAX_LOCAL_GAP {
-                (top + discordant)
-                    .max(mate.hits.get(1).map_or(i32::MIN, |h| h.score))
-                    .max(mate.unseen.unwrap_or(i32::MIN))
-            } else {
-                top
-            }
-        };
         let mut bounds = [
-            a.unseen.map(|u| u + mate_bound(&b, anchored_a)),
-            b.unseen.map(|u| u + mate_bound(&a, anchored_b)),
+            a.pair_bound(&b, anchored_a, gap, discordant),
+            b.pair_bound(&a, anchored_b, gap, discordant),
         ];
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot
@@ -3104,6 +3122,111 @@ mod tests {
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use crate::search::{SearchIndex, SearchSpace};
+
+    #[test]
+    fn dna_tiles_use_the_same_four_run_allowance_as_short_reads() {
+        let limits = search_config(AnalysisMode::Dna);
+        assert_eq!(limits.repeat_cap * 4, limits.candidate_cap);
+        assert_eq!(
+            search_config(AnalysisMode::MethPbat).repeat_cap,
+            config().repeat_cap
+        );
+    }
+
+    #[test]
+    fn conditional_mate_bound_preserves_the_overlapping_rival() {
+        let found = Choices {
+            unseen: Some(186),
+            best_overlap: Some(181),
+            ..Choices::default()
+        };
+        let mate = Choices {
+            hits: vec![Hypothesis {
+                score: 188,
+                sources: vec![],
+                unseen: vec![],
+                split_bounds: vec![],
+            }],
+            ..Choices::default()
+        };
+        assert_eq!(found.pair_bound(&mate, true, 500, -60), Some(369));
+        assert_eq!(found.pair_bound(&mate, false, 500, -60), Some(374));
+    }
+
+    #[test]
+    fn shrinking_budget_keeps_affordable_whole_runs() {
+        let mut arm = RepeatPlan {
+            arm: 0,
+            runs: vec![(0, 0..2275), (1, 3000..3180), (2, 4000..4172)],
+            selected: 1,
+            cost: 2275,
+        };
+        arm.fit(1931);
+        assert_eq!((arm.cost, arm.selected), (352, 0b110));
+        arm.fit(175);
+        assert_eq!((arm.cost, arm.selected), (172, 0b100));
+    }
+
+    #[test]
+    fn missing_dna_incumbent_can_recover_a_perfect_repeat_without_residual() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("genome.fa");
+        let bases = &TEMPLATE[..75];
+        let mut mutated = bases.to_vec();
+        mutated[74] = crate::output::complement_base(mutated[74]);
+        std::fs::write(
+            &fasta,
+            [
+                b">perfect\n".as_slice(),
+                bases,
+                b"\n>near\n",
+                &mutated,
+                b"\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = [SearchIndex::open(&root, SearchSpace::Dna, &reference).unwrap()];
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::Dna,
+            interpreter,
+        };
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret(raw));
+        Pipeline::default()
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let q = &mut job.parts[0];
+        q.arms
+            .retain(|s| s.arm.orientation == GenomicOrientation::Forward);
+        let s = &mut q.arms[0];
+        let mut keys = super::super::keys::Keys::default();
+        keys.prepare(s.arm, &q.bases, &q.phred);
+        s.keys = vec![keys.items()[0]];
+        s.keys[0].status = Status::CappedRepeat;
+        s.decision.capped = true;
+        s.decision.certificate.certified = false;
+        s.decision.exhausted_cost = 0;
+        s.decision.winner = None;
+        s.decision.residual = false;
+        s.candidates.clear();
+        let plan = q.continuation(ctx);
+        assert_eq!(plan.cost, 2);
+        assert!(q.extend(ctx, plan, &mut continuation_budget()).unwrap());
+        let s = &q.arms[0];
+        assert_eq!(
+            s.candidates.iter().map(|c| c.score).collect::<Vec<_>>(),
+            [0, -8]
+        );
+        assert!(!s.decision.residual);
+    }
 
     #[test]
     fn disjoint_plan_matches_exhaustive_subsets() {

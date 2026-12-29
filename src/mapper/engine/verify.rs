@@ -129,14 +129,28 @@ impl Prepared {
             ) {
                 mark(&mut prepared.refundable, i);
             }
-            let accept = accepted(base, arm.chemistry);
-            for (phase, words) in prepared.phases.iter_mut().enumerate() {
-                let pos = i + phase;
-                let shift = 4 * lane(pos % 16);
-                let word = &mut words[pos / 16];
-                word.active |= 1 << shift;
-                word.accept |= u64::from(accept) << shift;
-            }
+            let shift = 4 * (15 - i % 16);
+            let word = &mut prepared.phases[0][i / 16];
+            word.active |= 1 << shift;
+            word.accept |= u64::from(accepted(base, arm.chemistry)) << shift;
+        }
+        // Replanning can prepare the same arm again. Form the odd phase
+        // one word at a time, carrying the last nibble across boundaries.
+        let mut carry = Word::default();
+        for w in 0..(len + 1).div_ceil(16) {
+            let word = prepared.phases[0][w];
+            prepared.phases[1][w] = Word {
+                accept: (carry.accept | (word.accept >> 4)).to_be(),
+                active: (carry.active | (word.active >> 4)).to_be(),
+            };
+            carry = Word {
+                accept: word.accept << 60,
+                active: word.active << 60,
+            };
+            prepared.phases[0][w] = Word {
+                accept: word.accept.to_be(),
+                active: word.active.to_be(),
+            };
         }
         prepared
     }
@@ -301,7 +315,7 @@ struct ScoreWord {
 }
 
 #[inline]
-fn weighted_loss(weights: u64, mask: u64) -> u32 {
+pub(super) fn weighted_loss(weights: u64, mask: u64) -> u32 {
     // Expand each mismatch bit into a nibble, then sum adjacent
     // penalties. Sixteen nibbles total at most 240, so the high
     // byte of the product cannot overflow.

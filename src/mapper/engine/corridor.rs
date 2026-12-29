@@ -268,6 +268,7 @@ impl Corridor {
     /// The sparse SW vote below cannot rule out an unvoted repeat.
     /// Return only the best two distinct coordinates on the concordant side, which
     /// suffice to establish the winning score and the closest competitor.
+    /// Keep overlapping starts separate from concordant witnesses.
     pub(super) fn local_copies(
         reference: &CanonicalReference,
         query: &Prepared,
@@ -276,7 +277,7 @@ impl Corridor {
         neutral: bool,
         before: bool,
         floor: i32,
-    ) -> impl Iterator<Item = (i32, u64)> + use<> {
+    ) -> (impl Iterator<Item = (i32, u64)> + use<>, Option<i32>) {
         #[cfg(target_arch = "x86_64")]
         let scan = if std::is_x86_feature_detected!("popcnt") {
             // SAFETY: POPCNT is available on this CPU.
@@ -286,7 +287,7 @@ impl Corridor {
         };
         #[cfg(not(target_arch = "x86_64"))]
         let scan = Self::scan_copies(reference, query, anchor, gap, neutral, before, floor);
-        scan.into_iter().filter(|&(score, _)| score >= 24)
+        (scan.0.into_iter().filter(|&(score, _)| score >= 24), scan.1)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -299,7 +300,7 @@ impl Corridor {
         neutral: bool,
         before: bool,
         floor: i32,
-    ) -> [(i32, u64); 2] {
+    ) -> ([(i32, u64); 2], Option<i32>) {
         Self::scan_copies(reference, query, anchor, gap, neutral, before, floor)
     }
 
@@ -312,14 +313,14 @@ impl Corridor {
         neutral: bool,
         before: bool,
         floor: i32,
-    ) -> [(i32, u64); 2] {
+    ) -> ([(i32, u64); 2], Option<i32>) {
         let mut copies = [(23, 0); 2];
         let Some((_, bounds)) = contig(reference, anchor) else {
-            return copies;
+            return (copies, None);
         };
         let n = query.bases().len() as u64;
         if gap > LOCAL || bounds.end - bounds.start < n {
-            return copies;
+            return (copies, None);
         }
         let lo = anchor.saturating_sub(gap).max(bounds.start);
         let hi = (anchor + gap).min(bounds.end - n);
@@ -327,12 +328,12 @@ impl Corridor {
         // Screen packed words before constructing full mismatch masks.
         // Even on the opposite chemistry a refund is only possible at
         // A/G or T/C. Allow those for free here and verify survivors.
-        let mut blocks = [(0, 0, [0; 4]); MAX_BASES.div_ceil(16)];
+        let mut blocks = [(0, 0, 0); MAX_BASES.div_ceil(16)];
         let blocks = &mut blocks[..(n as usize).div_ceil(16)];
         for (w, bases) in query.bases().chunks(16).enumerate() {
             let mut accept = 0;
             let mut active = 0;
-            let mut costs = [0u64; 4];
+            let mut costs = 0u64;
             for (i, &b) in bases.iter().enumerate() {
                 let shift = 4 * (15 - i);
                 let mask = match (query.arm.chemistry, b) {
@@ -345,54 +346,77 @@ impl Corridor {
                 accept |= u64::from(mask) << shift;
                 active |= 1u64 << shift;
                 let penalty = query.penalties()[16 * w + i];
-                for (k, plane) in costs.iter_mut().enumerate() {
-                    *plane |= u64::from((penalty >> k) & 1) << shift;
-                }
+                debug_assert!(penalty < 16);
+                costs |= u64::from(penalty) << shift;
             }
             blocks[w] = (accept, active, costs);
         }
-        let range = if before {
-            lo..=anchor.min(hi)
+        let past = bounds.end - n + 1;
+        let (range, overlap) = if before {
+            (
+                lo..anchor.min(hi) + 1,
+                anchor + 1..(anchor + n + 1).min(past),
+            )
         } else {
-            anchor..=hi
+            (
+                anchor..hi + 1,
+                anchor.saturating_sub(n).max(bounds.start)..anchor.min(past),
+            )
         };
+        let mut best_overlap = None;
+        let mut cursor = crate::search::ContigCursor::new(reference);
         let hits = &mut copies;
-        'starts: for pos in range {
-            let ceiling = (perfect - hits[1].0.max(floor - 1)).max(0) as u32;
-            let mut cost = 0;
-            for (w, &(accept, active, costs)) in blocks.iter().enumerate() {
-                let packed =
-                    crate::reference::packed_word(reference.packed_bases(), pos + 16 * w as u64);
-                let bad = active & !crate::reference::occupied(packed & accept);
-                cost += (bad & costs[3]).count_ones() * 8;
-                if cost > ceiling {
-                    continue 'starts;
+        for (range, overlaps) in [(range, false), (overlap, true)] {
+            'starts: for pos in range {
+                let threshold = if overlaps {
+                    best_overlap.unwrap_or(23).max(floor.saturating_sub(12))
+                } else {
+                    hits[1].0.max(floor - 1)
+                };
+                let ceiling = (perfect - threshold).max(0) as u32;
+                let mut cost = 0;
+                for (w, &(accept, active, costs)) in blocks.iter().enumerate() {
+                    let packed = crate::reference::packed_word(
+                        reference.packed_bases(),
+                        pos + 16 * w as u64,
+                    );
+                    let bad = active & !crate::reference::occupied(packed & accept);
+                    cost += if costs == active << 3 {
+                        bad.count_ones() * 8
+                    } else {
+                        super::verify::weighted_loss(costs, bad)
+                    };
+                    if cost > ceiling {
+                        continue 'starts;
+                    }
                 }
-                cost += (bad & costs[2]).count_ones() * 4
-                    + (bad & costs[1]).count_ones() * 2
-                    + (bad & costs[0]).count_ones();
-                if cost > ceiling {
-                    continue 'starts;
-                }
-            }
-            let limit = if neutral { u32::MAX } else { ceiling };
-            let super::verify::Outcome::Complete(ev) = query.verify(reference, pos as i64, limit)
-            else {
-                continue;
-            };
-            let score = if neutral {
-                super::residual::neutral_score(query, pos as i64, &ev, reference)
-            } else {
-                perfect - ev.cost as i32
-            };
-            if score > hits[1].0 {
-                hits[1] = (score, pos);
-                if hits[1].0 > hits[0].0 {
-                    hits.swap(0, 1);
+                let limit = if neutral { u32::MAX } else { ceiling };
+                let super::verify::Outcome::Complete(ev) =
+                    query.verify_with_cursor(reference, pos as i64, limit, &mut cursor)
+                else {
+                    continue;
+                };
+                let score = if neutral {
+                    super::residual::neutral_score(query, pos as i64, &ev, reference)
+                } else {
+                    perfect - ev.cost as i32
+                };
+                if overlaps {
+                    if score >= 24 {
+                        best_overlap = best_overlap.max(Some(score));
+                        if score == perfect {
+                            break;
+                        }
+                    }
+                } else if score > hits[1].0 {
+                    hits[1] = (score, pos);
+                    if hits[1].0 > hits[0].0 {
+                        hits.swap(0, 1);
+                    }
                 }
             }
         }
-        copies
+        (copies, best_overlap)
     }
 
     pub(crate) fn rescue(
@@ -610,6 +634,7 @@ mod tests {
                     let neutral = chemistry != ChemistryComparison::Dna;
                     let hits =
                         Corridor::local_copies(&f.reference, &q, 501, 200, neutral, before, 120)
+                            .0
                             .collect::<Vec<_>>();
                     assert!(hits
                         .iter()
@@ -631,7 +656,20 @@ mod tests {
             true,
             150,
         );
-        assert!(copies.eq([(160, 701)]));
+        assert!(copies.0.eq([(160, 701)]));
+    }
+
+    #[test]
+    fn overlapping_copy_limits_confidence_without_becoming_a_concordant_hit() {
+        let f = fixture();
+        for before in [false, true] {
+            let start = if before { 542 } else { 460 };
+            let q = prepared(&f.dna[start..start + 75]);
+            let (hits, overlap) =
+                Corridor::local_copies(&f.reference, &q, 501, 200, false, before, 120);
+            assert_eq!(overlap, Some(150));
+            assert!(hits.into_iter().all(|(_, x)| x != start as u64));
+        }
     }
 
     #[test]
