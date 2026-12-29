@@ -1,7 +1,8 @@
 use super::contigs::{base_count, ContigRecord};
 use super::error::{resource, Result};
 use crate::runtime::budget::resolve_memory_budget;
-use crate::search::{build_memory_bound, SearchSpace};
+use crate::search::meth::{build_memory_bound, sharded_memory_bound};
+use crate::search::SearchSpace;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -14,10 +15,9 @@ pub struct PrepareResourceRequest {
 }
 
 #[derive(Debug)]
-pub(super) struct ReferenceBuildPlan<'a> {
+pub(super) struct ReferenceBuildPlan {
     pub(super) threads: usize,
-    /// Indexes that are built at the same time. The groups run one after another.
-    pub(super) groups: Vec<&'a [SearchSpace]>,
+    pub(super) sharded: bool,
 }
 
 pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
@@ -38,32 +38,25 @@ pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
     )
 }
 
-/// Groups the indexes so that the packed genome, the indexes of one group and
-/// a reserve fit into the memory budget.
-pub(super) fn plan_reference_resources<'a>(
+/// Components are built sequentially. Keep enough memory for the general
+/// builder as well, in case a shard exceeds the per-worker output credit.
+pub(super) fn plan_reference_resources(
     contigs: &[ContigRecord],
-    selected: &'a [SearchSpace],
+    selected: &[SearchSpace],
     request: &PrepareResourceRequest,
-) -> Result<ReferenceBuildPlan<'a>> {
+) -> Result<ReferenceBuildPlan> {
     let budget = resolve_memory_budget(request.memory_bytes)
         .map_err(resource)?
         .budget_bytes;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = request.threads.unwrap_or(available).min(available);
     let genome = canonical_memory_bytes(contigs)?;
-    let mut groups = Vec::new();
-    let mut start = 0;
-    let mut used = genome;
-    for (index, &space) in selected.iter().enumerate() {
-        let bytes = build_memory_bound(space, base_count(contigs))
+    let bases = base_count(contigs);
+    // All Format-5 components use the same geometry and are built sequentially.
+    if let Some(&space) = selected.first() {
+        let bytes = build_memory_bound(bases)
             .ok_or_else(|| resource("search index exceeds platform address space"))?;
-        if index > start && (threads == 1 || with_reserve(used + bytes) > budget) {
-            groups.push(&selected[start..index]);
-            start = index;
-            used = genome;
-        }
-        used += bytes;
-        let needed = with_reserve(used);
+        let needed = with_reserve(genome + bytes);
         if needed > budget {
             return Err(resource(format!(
                 "the {} index needs {needed} bytes of memory, but the memory budget is {budget} bytes",
@@ -71,8 +64,20 @@ pub(super) fn plan_reference_resources<'a>(
             )));
         }
     }
-    groups.push(&selected[start..]);
-    Ok(ReferenceBuildPlan { threads, groups })
+    for workers in (1..=threads).rev() {
+        if sharded_memory_bound(bases, workers)
+            .is_some_and(|bytes| with_reserve(genome + bytes) <= budget)
+        {
+            return Ok(ReferenceBuildPlan {
+                threads: workers,
+                sharded: true,
+            });
+        }
+    }
+    Ok(ReferenceBuildPlan {
+        threads,
+        sharded: false,
+    })
 }
 
 fn with_reserve(bytes: u64) -> u64 {
@@ -94,13 +99,8 @@ fn checked_sum(values: &[u64], label: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use SearchSpace::{C2t, Dna, G2a};
 
-    fn plan(
-        base_length: u64,
-        memory_bytes: u64,
-        threads: usize,
-    ) -> Result<ReferenceBuildPlan<'static>> {
+    fn plan(base_length: u64, memory_bytes: u64, threads: usize) -> Result<ReferenceBuildPlan> {
         plan_reference_resources(
             &contigs(base_length),
             &SearchSpace::ALL,
@@ -122,24 +122,24 @@ mod tests {
     }
 
     fn smallest_budget(base_length: u64) -> u64 {
-        let largest = SearchSpace::ALL
-            .iter()
-            .map(|&space| build_memory_bound(space, base_length).unwrap())
-            .max()
-            .unwrap();
+        let largest = build_memory_bound(base_length).unwrap();
         with_reserve(canonical_memory_bytes(&contigs(base_length)).unwrap() + largest)
     }
 
     #[test]
-    fn indexes_share_a_group_while_the_budget_holds_them() {
-        if std::thread::available_parallelism().map_or(1, usize::from) == 1 {
-            return;
-        }
+    fn sharding_accounts_for_pages_and_per_worker_scratch() {
         let bases = 3_000_000_000;
-        let groups = |memory| plan(bases, memory, 4).unwrap().groups;
-        assert_eq!(groups(64 * 1024 * MIB), [&[Dna, C2t, G2a][..]]);
-        assert_eq!(groups(12 * 1024 * MIB), [&[Dna, C2t][..], &[G2a]]);
-        assert_eq!(groups(smallest_budget(bases)), [&[Dna][..], &[C2t], &[G2a]]);
+        assert!(plan(bases, 10_000_000_000, 16).unwrap().sharded);
+        assert!(!plan(bases, smallest_budget(bases), 16).unwrap().sharded);
+        assert!(!plan(100, 512 * MIB, 4).unwrap().sharded);
+        assert!(!plan(1 + (1 << 32), 32 * 1024 * MIB, 4).unwrap().sharded);
+        let single = with_reserve(
+            canonical_memory_bytes(&contigs(bases)).unwrap()
+                + sharded_memory_bound(bases, 1).unwrap(),
+        );
+        let limited = plan(bases, single, 16).unwrap();
+        assert!(limited.sharded);
+        assert_eq!(limited.threads, 1);
     }
 
     #[test]
@@ -159,6 +159,6 @@ mod tests {
     fn one_thread_builds_one_index_at_a_time() {
         let plan = plan(10_000_000, 64 * 1024 * MIB, 1).unwrap();
         assert_eq!(plan.threads, 1);
-        assert_eq!(plan.groups, [&[Dna][..], &[C2t], &[G2a]]);
+        assert!(plan.sharded);
     }
 }

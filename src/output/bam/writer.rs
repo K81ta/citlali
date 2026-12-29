@@ -340,11 +340,11 @@ impl BamWriter {
     /// Completes a record with its duplicate state and writes it.
     pub(super) fn write_record(
         &mut self,
-        mut record: BamRecord,
+        record: &mut BamRecord,
         state: DuplicateState,
     ) -> Result<(), BamOutputError> {
         let start = self.writer.position();
-        let alignment_context = index_alignment_context(&record)?;
+        let alignment_context = index_alignment_context(record)?;
         if state == DuplicateState::Duplicate {
             record.set_flag(record.flag() | Flags::DUPLICATE.bits());
         }
@@ -806,8 +806,8 @@ mod tests {
         ];
         for state in states {
             let record = row("read".into(), 0, 5, &[(CigarCode::M, 60)]);
-            let record = encode(&record, "rg1").unwrap();
-            writer.write_record(record, state).unwrap();
+            let mut record = encode(&record, "rg1").unwrap();
+            writer.write_record(&mut record, state).unwrap();
         }
         writer
             .finish(&directory.path().join("out.bam.bai"))
@@ -887,7 +887,10 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), 0, workers, kind).unwrap();
             for record in indexed_fixture() {
                 writer
-                    .write_record(encode(&record, "rg1").unwrap(), DuplicateState::Singleton)
+                    .write_record(
+                        &mut encode(&record, "rg1").unwrap(),
+                        DuplicateState::Singleton,
+                    )
                     .unwrap();
             }
             writer.finish(&index_path).unwrap();
@@ -955,7 +958,7 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), 6, workers, CSI).unwrap();
             for rec in make_records() {
                 writer
-                    .write_record(encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
+                    .write_record(&mut encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
                     .unwrap();
             }
             let stats = writer.finish(&csi_path).unwrap();

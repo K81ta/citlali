@@ -269,18 +269,10 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(sources.iter().all(|source| complete(&source["evidence"])));
         for source in sources {
             let evidence = &source["evidence"];
-            if evidence["validity_floor"].is_null() {
-                assert!(evidence["source_score"].is_null());
-                assert_eq!(
-                    evidence["support_cap"],
-                    evidence["aligned_atoms"].as_u64().unwrap().min(60)
-                );
-            } else {
-                let score = i128::from(evidence["source_score"].as_i64().unwrap());
-                let floor = i128::from(evidence["validity_floor"].as_i64().unwrap());
-                let cap = ((score - floor) * 4343 / (1000_i128 << 32)).clamp(0, 60);
-                assert_eq!(evidence["support_cap"], cap as u64);
-            }
+            assert_eq!(
+                evidence["support_cap"],
+                evidence["aligned_atoms"].as_u64().unwrap().min(60)
+            );
         }
         if report["mapped"] == true {
             assert!(complete(&report["mapq_evidence"]));
@@ -293,7 +285,30 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);
-    assert!(some(&|f| f["mapping"]["placement"].is_null()));
+    // The native mapper traces placement for every fragment, including ties.
+    assert!(trace.iter().all(|f| !f["mapping"]["placement"].is_null()));
+    let mut remerged = 0;
+    for fragment in &trace {
+        let report = &fragment["report"];
+        if let Some(mapped) = report["mapq_evidence"].as_object() {
+            let witnesses = fragment["mapping"]["placement"]["witnesses"]
+                .as_array()
+                .unwrap();
+            assert_eq!(witnesses[0]["score"], mapped["best_score"]);
+            assert_eq!(
+                witnesses.len() as u64,
+                mapped["observed_competitors"].as_u64().unwrap() + 1
+            );
+        }
+        if report["physical_resolution"] == "reference_supported" {
+            remerged += 1;
+            let relation = format!("overlap:{}", report["fragment_length"]);
+            let placement = &fragment["mapping"]["placement"];
+            assert_eq!(placement["selected_relation"], relation);
+            assert_eq!(placement["witnesses"][0]["relation"], relation);
+        }
+    }
+    assert!(remerged > 0);
     assert!(some(&|f| f["quantification"]["duplicate_of"].is_u64()));
     assert!(some(
         &|f| f["report"]["equal_best_distinct_identity"] == true
@@ -320,10 +335,9 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
                         && s["marked_anchor_reasons"] == serde_json::json!([])
                 })
     }));
-    // A perfect tie can finish on the ungapped path without discovery.
+    // With WGBS Tier 1 disabled, a perfect tie is resolved by general placement.
     assert!(some(&|f| {
-        f["mapping"]["separated_fallback"] == false
-            && f["mapping"]["placement"].is_null()
+        !f["mapping"]["placement"].is_null()
             && f["report"]["physical_resolution"] == "direct_overlap"
             && f["report"]["equal_best_distinct_identity"] == true
             && f["report"]["segments"][0]["mapq"] == 0
@@ -503,4 +517,140 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
         summary(&output)["fragment_counts"]["limited_by_anchor_budget"],
         1
     );
+    run(
+        env!("CARGO_BIN_EXE_citlali-bench-diag"),
+        root,
+        &[
+            "--mode",
+            "dna",
+            "-r",
+            "ref",
+            "-1",
+            "r1.fq",
+            "-2",
+            "r2.fq",
+            "-o",
+            "enlarged",
+            "-t",
+            "1",
+            "--enlarge-budget",
+        ],
+    );
+    let enlarged = trace(&root.join("enlarged"));
+    let witnesses = |f: &Value| {
+        f["mapping"]["placement"]["witnesses"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(witnesses(&observed[0]), 16);
+    assert_eq!(witnesses(&enlarged[0]), 64);
+    assert_eq!(enlarged[0]["report"]["equal_best_distinct_identity"], true);
+}
+
+#[test]
+fn injected_diagonal_is_scored_for_a_read_shorter_than_an_index_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("ref.fa"), ">chrA\nAAAAAGTACGTTACCGTTAAGGGGG\n").unwrap();
+    fs::write(
+        root.join("read.fq"),
+        "@short\nGTACGTTACCGTTAAG\n+\nIIIIIIIIIIIIIIII\n",
+    )
+    .unwrap();
+    let file = fs::File::create(root.join("truth.tsv.gz")).unwrap();
+    let mut table = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    writeln!(
+        table,
+        "read_name\ttrue_fragment_len\tsegments\nshort\t16\tchrA:5-21:+:C2T:16="
+    )
+    .unwrap();
+    table.finish().unwrap();
+    prepare_index(root, &["-i", "meth"]);
+    for injected in [false, true] {
+        let out = if injected { "injected" } else { "ordinary" };
+        let mut args = vec![
+            "--mode",
+            "directional",
+            "-r",
+            "ref",
+            "-1",
+            "read.fq",
+            "-o",
+            out,
+            "-t",
+            "1",
+        ];
+        if injected {
+            args.extend(["--inject-truth", "truth.tsv.gz"]);
+        }
+        run(env!("CARGO_BIN_EXE_citlali-bench-diag"), root, &args);
+        let trace = trace(&root.join(out));
+        let report = &trace[0]["report"];
+        assert_eq!(report["mapped"], injected);
+        if injected {
+            let segment = &report["segments"][0];
+            assert_eq!(segment["start"], 5);
+            assert_eq!(segment["end"], 21);
+            assert_eq!(segment["mapq"], 16);
+            assert_eq!(trace[0]["mapping"]["anchors"][0]["origin"], "injected");
+        }
+        assert!(coverage(&root.join(out)).is_empty());
+    }
+}
+
+#[test]
+fn state_dependent_masks_count_only_retention_sensitive_ties() {
+    let mut retained = bases(25211, READ);
+    retained[42..44].copy_from_slice(b"CG");
+    let mut rival = retained.clone();
+    rival[42] = b'T';
+    let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
+    let copies = [text(&retained), text(&rival)];
+    let converted = text(&retained).replace('C', "T");
+    let mut observed = converted.clone().into_bytes();
+    observed[42] = b'C';
+    let quality = "I".repeat(READ);
+    for (a, b, expected) in [(0, 1, READ), (1, 0, READ), (0, 0, 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("ref.fa"),
+            format!(">a\n{}\n>b\n{}\n", copies[a], copies[b]),
+        )
+        .unwrap();
+        fs::write(
+            root.join("reads.fq"),
+            format!(
+                "@retained\n{}\n+\n{quality}\n@converted\n{converted}\n+\n{quality}\n",
+                text(&observed)
+            ),
+        )
+        .unwrap();
+        prepare_index(root, &["-i", "meth"]);
+        run(
+            env!("CARGO_BIN_EXE_citlali-bench-diag"),
+            root,
+            &[
+                "--mode",
+                "directional",
+                "-r",
+                "ref",
+                "-1",
+                "reads.fq",
+                "-o",
+                "out",
+                "-t",
+                "1",
+            ],
+        );
+        let output = root.join("out");
+        let fragments = trace(&output);
+        assert_eq!(fragments.len(), 2);
+        for (f, count) in fragments.iter().zip([expected, 0]) {
+            assert_eq!(f["report"]["segments"][0]["mapq"], 0);
+            assert_eq!(f["mapping"]["masked_atoms"]["state_dependent"], count);
+        }
+        assert!(coverage(&output).is_empty());
+    }
 }

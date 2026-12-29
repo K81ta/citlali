@@ -1,38 +1,28 @@
 [project]
 site_name = "CITLALI"
 site_url = "https://k81ta.github.io/citlali/"
-site_description = "Fragment-based alignment and molecular methylation analysis for paired-end reads"
+site_description = "Fragment-based alignment and molecular methylation analysis for single-end and paired-end reads"
 repo_url = "https://github.com/K81ta/citlali"
 docs_dir = "docs"
 site_dir = "site"
 strict = true
 nav = [
   { "Home" = "index.md" },
-  { "Get Started" = [
+  { "Get started" = [
     { "Install CITLALI" = "install.md" },
     { "Your first WGBS analysis" = "get-started.md" },
   ] },
-  { "Workflows" = [
-    { "Reference Preparation" = "guide/reference.md" },
-    { "Library orientation & read ends" = "guide/run.md" },
-    { "PBAT" = "guide/pbat.md" },
-    { "Ordinary DNA" = "guide/dna.md" },
-    { "Screen Methylation End Settings" = "guide/calibrate.md" },
-    { "Results & Export" = "guide/results.md" },
+  { "Guides" = [
+    { "Map your library" = "guide/map.md" },
+    { "Read ends and bias" = "guide/read-ends.md" },
+    { "Review and export results" = "guide/results.md" },
   ] },
-  { "Reference" = [
-    { "CLI" = "reference/cli.md" },
-    { "Fragment Placement" = "reference/placement.md" },
-    { "Reference Artifact" = "reference/reference-artifact.md" },
-    { "Fragment Artifact" = "reference/fragment-artifact.md" },
-    { "BAM & Tags" = "reference/bam.md" },
-    { "Methylation Coverage" = "reference/methylation.md" },
-    { "JSON & HTML Reports" = "reference/reports.md" },
-    { "Compatibility" = "reference/compatibility.md" },
-    { "Known Limitations" = "reference/limitations.md" },
-    { "Benchmarks" = "reference/benchmarks.md" },
-  ] },
+  { "How it works" = "how-it-works.md" },
   { "Troubleshooting" = "troubleshooting.md" },
+  { "Reference" = [
+    { "Output files" = "reference/outputs.md" },
+    { "Command line" = "reference/cli.md" },
+  ] },
 ]
 
 [project.theme]

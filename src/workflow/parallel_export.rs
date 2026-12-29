@@ -68,15 +68,32 @@ impl<'a> Context<'a> {
         reserve: usize,
     ) -> Result<Part, String> {
         let mut credit = MemoryAccount::new(memory, reserve);
+        let mut scratch = crate::output::bam::BamProjectionScratch::default();
         let (mut states, mut held) = ([0; 2], None);
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some(record) = block.next(&self.metadata, memory)? {
             record.state().tally(&mut states);
-            let prepared = self.preparer.prepare(&record, meth.as_deref_mut())?;
+            let prepared = self.preparer.prepare(&record, &mut scratch)?;
+            let rows = self
+                .preparer
+                .grouping
+                .prepare(&record, meth.as_deref_mut().map(|m| || m.prepare(&record)))?;
+            let prepared = prepared.with_grouping(rows);
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
             let bytes = rows_bytes + vec_bytes(&records);
-            if credit.ensure(bytes).is_err() || bytes > limit {
+            let needed = bytes + scratch.heap_bytes();
+            if let Err(error) = credit.ensure(needed) {
+                if reserve == 0 || needed > memory.limit_bytes() {
+                    return Err(error.to_string());
+                }
+                // Spend the progress reserve when room remains; otherwise emit
+                // the single record so the caller's sorters can spill and advance.
+                let _ = credit.ensure_strict(needed);
+                held = Some(record);
+                break;
+            }
+            if bytes > limit {
                 held = Some(record);
                 break;
             }

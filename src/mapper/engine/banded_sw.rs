@@ -1,0 +1,660 @@
+//! Intra-sequence local affine alignment. The SIMD screen keeps only the
+//! preceding two anti-diagonals. Recompute a finalist row-wise, recording
+//! four predecessor bits per cell (2,475 bytes at 150 bases).
+use super::{corridor::Hit, verify::Prepared, ChemistryComparison, MAX_BASES};
+use crate::fragment_record::AlignedOp;
+use crate::reference::CanonicalReference;
+use std::ops::Range;
+
+pub(super) const W: usize = 16;
+const WIDTH: usize = 2 * W + 1;
+const PADDED: usize = MAX_BASES + 2 * W;
+const MATCH: i16 = 2;
+const OPEN: i16 = 8;
+pub(super) const GAP_OPEN: i32 = OPEN as i32;
+
+/// A deletion costs at least OPEN. An insertion also loses a match.
+pub(super) fn competitive(perfect: i32, best: i32) -> bool {
+    perfect.saturating_sub(GAP_OPEN) >= best
+}
+const EXTEND: i16 = 2;
+// Local scores never exceed the score of a perfect query. All subtractions
+// are from nonnegative values with at most a byte of penalty.
+const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
+
+/// One-based alphabet digits. Zero denotes padding. Ambiguous query and
+/// reference bases must mismatch even when both are ambiguous.
+#[inline]
+pub(super) fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
+    if chemistry == ChemistryComparison::Dna {
+        return match b {
+            b'A' => 1,
+            b'C' => 2,
+            b'G' => 3,
+            b'T' => 4,
+            _ => 5,
+        };
+    }
+    match (chemistry, b) {
+        (_, b'A') | (ChemistryComparison::G2A, b'G') => 1,
+        (ChemistryComparison::C2T, b'G') | (ChemistryComparison::G2A, b'C') => 2,
+        (_, b'T') | (ChemistryComparison::C2T, b'C') => 3,
+        _ => 5,
+    }
+}
+
+pub(super) struct Profile {
+    q: [u8; PADDED],
+    costs: [u8; PADDED],
+    len: usize,
+}
+
+impl Profile {
+    pub(super) fn new(query: &Prepared) -> Self {
+        let len = query.bases().len();
+        let mut result = Self {
+            q: [0; PADDED],
+            costs: [0; PADDED],
+            len,
+        };
+        for (dest, &b) in result.q[W..].iter_mut().zip(query.bases()) {
+            let code = convert(b, query.arm.chemistry);
+            *dest = if code == 5 { 6 } else { code };
+        }
+        result.costs[W..W + len].copy_from_slice(query.penalties());
+        result
+    }
+
+    pub(super) fn bases(&self) -> &[u8] {
+        &self.q[W..W + self.len]
+    }
+}
+
+pub(super) struct Band<'a> {
+    profile: &'a Profile,
+    // Reference in descending order so a single load pairs 16 consecutive
+    // query bases with their reference counterparts on an anti-diagonal.
+    reverse: [u8; PADDED],
+    origin: isize,
+}
+
+#[derive(Default)]
+struct End {
+    score: i16,
+    i: usize,
+    d: usize,
+}
+
+pub(super) struct Trace {
+    pub(super) score: i32,
+    pub(super) read: Range<usize>,
+    pub(super) reference: Range<usize>,
+    pub(super) ops: Vec<AlignedOp>,
+}
+
+const DIAG: u8 = 1;
+const UP: u8 = 2;
+const LEFT: u8 = 3;
+const UP_EXT: u8 = 4;
+const LEFT_EXT: u8 = 8;
+
+/// One traceback can conceal another affine alignment with an identical
+/// end but a different start. Fix the query span and reference end, forbid
+/// the reported start and look for a second witness of the same score.
+pub(super) fn alternate_start(
+    reference: &CanonicalReference,
+    query: &Prepared,
+    hit: &Hit,
+    profile: &Profile,
+    scratch: &mut Vec<u8>,
+) -> Option<Hit> {
+    if query.arm.chemistry != ChemistryComparison::Dna
+        || hit
+            .ops
+            .iter()
+            .all(|op| matches!(op, AlignedOp::Match { .. }))
+    {
+        return None;
+    }
+    let reference_len = usize::try_from(hit.reference.end - hit.reference.start).ok()?;
+    let last = (W + reference_len).checked_sub(hit.read.len())?;
+    if last >= WIDTH {
+        return None;
+    }
+    let contigs = reference.contigs();
+    let id = contigs
+        .partition_point(|c| c.base_offset <= hit.reference.start)
+        .checked_sub(1)?;
+    let first = hit
+        .reference
+        .start
+        .saturating_sub(W as u64)
+        .max(contigs[id].base_offset);
+    let mut window = [0; PADDED];
+    for (base, pos) in window.iter_mut().zip(first..hit.reference.end) {
+        *base = convert(reference.base_at(pos).ok()?, ChemistryComparison::Dna);
+    }
+    let projected = (hit.reference.start - first) as isize - hit.read.start as isize;
+    let band = Band::new(profile, &window, projected);
+    scratch.clear();
+    scratch.resize((profile.len * WIDTH).div_ceil(2), 0);
+    let end = band.fill::<true, true>(scratch, hit.read.clone(), last);
+    if i32::from(end.score) != hit.score {
+        return None;
+    }
+    let trace = band.trace_from(scratch, end)?;
+    let start = first + trace.reference.start as u64;
+    debug_assert_eq!(trace.read, hit.read);
+    debug_assert_ne!(start, hit.reference.start);
+    Some(Hit {
+        score: trace.score,
+        read: trace.read,
+        reference: start..hit.reference.end,
+        ops: trace.ops,
+    })
+}
+
+impl<'a> Band<'a> {
+    /// The projection is the zero-based start of an ungapped query relative
+    /// to the supplied (already converted) reference. It may be negative.
+    pub(super) fn new(profile: &'a Profile, reference: &[u8], projected: isize) -> Self {
+        let origin = projected - W as isize;
+        let mut reverse = [0; PADDED];
+        let len = profile.len + 2 * W;
+        let lo = origin.max(0);
+        let hi = (origin + len as isize).min(reference.len() as isize);
+        if lo < hi {
+            let offset = len - (hi - origin) as usize;
+            for (dest, &b) in reverse[offset..]
+                .iter_mut()
+                .zip(reference[lo as usize..hi as usize].iter().rev())
+            {
+                *dest = b;
+            }
+        }
+        Self {
+            profile,
+            reverse,
+            origin,
+        }
+    }
+
+    #[inline]
+    pub(super) fn score(&self) -> i32 {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU feature is checked at runtime.
+            return i32::from(unsafe { self.avx2() });
+        }
+        i32::from(self.scalar::<false>(&mut []).score)
+    }
+
+    // d = reference offset - query offset - projected + W. Column WIDTH
+    // is a permanent zero sentinel for an up transition at the right edge.
+    fn scalar<const TRACE: bool>(&self, trace: &mut [u8]) -> End {
+        self.fill::<TRACE, false>(trace, 0..self.profile.len, 0)
+    }
+
+    fn fill<const TRACE: bool, const ALTERNATE: bool>(
+        &self,
+        trace: &mut [u8],
+        rows: Range<usize>,
+        last: usize,
+    ) -> End {
+        let mut h = [0i16; WIDTH + 1];
+        let mut up = [0i16; WIDTH + 1];
+        let mut best = End::default();
+        for i in rows.clone() {
+            let q = self.profile.q[W + i];
+            let cost = i16::from(self.profile.costs[W + i]);
+            let mut prev = 0;
+            let mut left = 0;
+            for d in 0..WIDTH {
+                let r = self.reverse[self.profile.len + 2 * W - 1 - i - d];
+                // In the second pass a path may start only in the first
+                // row, on any diagonal except the original start (W).
+                let diag = if ALTERNATE && h[d] == 0 && (i != rows.start || d == W) {
+                    0
+                } else {
+                    h[d] + MATCH - if r == q { 0 } else { cost }
+                };
+                let u = h[d + 1] - OPEN;
+                let ue = up[d + 1] - EXTEND;
+                let l = prev - OPEN;
+                let le = left - EXTEND;
+                up[d] = 0.max(u).max(ue);
+                left = 0.max(l).max(le);
+                prev = diag.max(up[d]).max(left);
+                if r == 0 {
+                    prev = 0;
+                    up[d] = 0;
+                    left = 0;
+                }
+                h[d] = prev;
+                if TRACE {
+                    let index = i * WIDTH + d;
+                    let mut code = if prev == 0 {
+                        0
+                    } else if prev == diag {
+                        DIAG
+                    } else if prev == up[d] {
+                        UP
+                    } else {
+                        LEFT
+                    };
+                    if ue > u {
+                        code |= UP_EXT;
+                    }
+                    if le > l {
+                        code |= LEFT_EXT;
+                    }
+                    trace[index / 2] |= code << ((index & 1) * 4);
+                }
+                if prev > best.score && (!ALTERNATE || (i + 1 == rows.end && d == last)) {
+                    best = End {
+                        score: prev,
+                        i: i + 1,
+                        d,
+                    };
+                }
+            }
+        }
+        best
+    }
+
+    /// A maximal local run on the nominated diagonal supplies the entire
+    /// traceback if it achieves the screened optimum. This also preserves
+    /// separate equal-scoring copies closer together than the band width.
+    pub(super) fn finish(&self, optimum: i32, scratch: &mut Vec<u8>) -> Option<Trace> {
+        if optimum == 0 {
+            return None;
+        }
+        let mut score = 0;
+        let mut start = 0;
+        for (i, &q) in self.profile.bases().iter().enumerate() {
+            let r = self.reverse[self.profile.len + W - 1 - i];
+            let cost = if q == r {
+                0
+            } else {
+                i32::from(self.profile.costs[W + i])
+            };
+            score += i32::from(MATCH) - cost;
+            if r == 0 || score <= 0 {
+                start = i + 1;
+                score = 0;
+            } else if score == optimum {
+                let lo = (self.origin + (W + start) as isize) as usize;
+                let length = i + 1 - start;
+                return Some(Trace {
+                    score,
+                    read: start..i + 1,
+                    reference: lo..lo + length,
+                    ops: vec![AlignedOp::Match { certain: true }; length],
+                });
+            }
+        }
+        self.traceback(scratch)
+    }
+
+    fn traceback(&self, scratch: &mut Vec<u8>) -> Option<Trace> {
+        scratch.clear();
+        scratch.resize((self.profile.len * WIDTH).div_ceil(2), 0);
+        let end = self.scalar::<true>(scratch);
+        self.trace_from(scratch, end)
+    }
+
+    fn trace_from(&self, scratch: &[u8], end: End) -> Option<Trace> {
+        let End {
+            score,
+            mut i,
+            mut d,
+        } = end;
+        if score == 0 {
+            return None;
+        }
+        let r = |i: usize, d: usize| (self.origin + (i + d) as isize) as usize;
+        let end = (i, r(i, d));
+        let mut ops = Vec::with_capacity(i);
+        let mut gap = 0;
+        while i > 0 {
+            let index = (i - 1) * WIDTH + d;
+            let code = scratch[index / 2] >> ((index & 1) * 4);
+            let step = if gap == 0 { code & 3 } else { gap };
+            gap = 0;
+            match step {
+                DIAG => {
+                    ops.push(AlignedOp::Match { certain: true });
+                    i -= 1;
+                }
+                UP => {
+                    ops.push(AlignedOp::Insertion);
+                    if code & UP_EXT != 0 {
+                        gap = UP;
+                    }
+                    i -= 1;
+                    d += 1;
+                }
+                LEFT => {
+                    ops.push(AlignedOp::Deletion);
+                    if code & LEFT_EXT != 0 {
+                        gap = LEFT;
+                    }
+                    d -= 1;
+                }
+                _ => break,
+            }
+        }
+        ops.reverse();
+        Some(Trace {
+            score: i32::from(score),
+            read: i..end.0,
+            reference: r(i, d)..end.1,
+            ops,
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2(&self) -> i16 {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let open = _mm256_set1_epi16(OPEN);
+        let extend = _mm256_set1_epi16(EXTEND);
+        let reward = _mm256_set1_epi16(MATCH);
+        let gap = |h, g| _mm256_max_epi16(_mm256_sub_epi16(h, open), _mm256_sub_epi16(g, extend));
+        // VPALIGNR shifts each 128-bit half independently. Feed its other
+        // operand the adjacent half, zero at the low edge, or cell 16 at
+        // the high edge. In particular, lane 8 consumes lane 7 and vice versa.
+        let up_shift = |v| _mm256_alignr_epi8::<14>(v, _mm256_permute2x128_si256::<0x08>(v, v));
+        let left_shift = |v, edge: i16| {
+            let end = _mm256_set1_epi16(edge);
+            _mm256_alignr_epi8::<2>(_mm256_permute2x128_si256::<0x21>(v, end), v)
+        };
+        let load = |bytes: &[u8; PADDED], at: usize| {
+            // SAFETY: the slice bounds check covers all 16 unaligned bytes.
+            let p = bytes[at..at + W].as_ptr().cast();
+            _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(p) })
+        };
+        let mut even = zero;
+        let mut odd = zero;
+        let mut odd_up = zero;
+        let mut odd_left = zero;
+        let mut edge = 0i16;
+        let mut best_edge = 0i16;
+        let mut best = zero;
+        let p = self.profile;
+        // With padded query index a, lane x represents query index a+x
+        // and reversed reference index n+W-1-a+x. The even diagonal has
+        // 17 cells (including both +/-W), the intervening odd one has 16.
+        for a in 0..p.len + W {
+            let b = p.len + W - 1 - a;
+            let r = load(&self.reverse, b);
+            let step = |at, diag, up, left| {
+                let q = load(&p.q, at);
+                let penalties = load(&p.costs, at);
+                let cost = _mm256_andnot_si256(_mm256_cmpeq_epi16(q, r), penalties);
+                let valid = _mm256_cmpgt_epi16(_mm256_min_epi16(q, r), zero);
+                let diag = _mm256_sub_epi16(_mm256_add_epi16(diag, reward), cost);
+                let h = _mm256_max_epi16(_mm256_max_epi16(diag, zero), _mm256_max_epi16(up, left));
+                (
+                    _mm256_and_si256(h, valid),
+                    _mm256_and_si256(up, valid),
+                    _mm256_and_si256(left, valid),
+                )
+            };
+            let up = gap(odd, odd_up);
+            let (h, u, l) = step(a, even, up_shift(up), gap(odd, odd_left));
+            even = h;
+            let q = p.q[a + W];
+            let tail = self.reverse[b + W];
+            // The last cell has no left predecessor inside the band.
+            edge = if q == 0 || tail == 0 {
+                0
+            } else {
+                let cost = if q == tail {
+                    0
+                } else {
+                    i16::from(p.costs[a + W])
+                };
+                (edge + MATCH - cost)
+                    .max(0)
+                    .max(_mm256_extract_epi16::<15>(up) as i16)
+            };
+            best_edge = best_edge.max(edge);
+            (odd, odd_up, odd_left) = step(
+                a + 1,
+                odd,
+                gap(h, u),
+                left_shift(gap(h, l), (edge - OPEN).max(0)),
+            );
+            best = _mm256_max_epi16(best, _mm256_max_epi16(even, odd));
+        }
+        let mut lanes = [0i16; W];
+        // SAFETY: lanes holds exactly one unaligned 256-bit vector.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), best) };
+        lanes.into_iter().fold(best_edge, i16::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapper::engine::{Arm, GenomicOrientation};
+
+    fn check(raw: &[u8], reference: &[u8], shift: isize, costs: &[u8]) -> Option<Trace> {
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::C2T,
+        };
+        let query = Prepared::new(arm, raw, costs, &std::array::from_fn(|i| i as u8));
+        let profile = Profile::new(&query);
+        let reference: Vec<_> = reference
+            .iter()
+            .map(|&b| convert(b, arm.chemistry))
+            .collect();
+        let band = Band::new(&profile, &reference, shift);
+        let expected = band.scalar::<false>(&mut []).score;
+        assert_eq!(
+            band.score(),
+            i32::from(expected),
+            "n={}, m={}, shift={shift}",
+            raw.len(),
+            reference.len()
+        );
+        let mut scratch = Vec::new();
+        let trace = band.traceback(&mut scratch);
+        let fast = band.finish(i32::from(expected), &mut Vec::new());
+        assert_eq!(fast.as_ref().map_or(0, |t| t.score), i32::from(expected));
+        assert_eq!(scratch.len(), (raw.len() * WIDTH).div_ceil(2));
+        assert_eq!(trace.as_ref().map_or(0, |t| t.score), i32::from(expected));
+        for result in trace.iter().chain(&fast) {
+            let (mut i, mut j) = (result.read.start, result.reference.start);
+            let mut total = 0;
+            let mut prev = None;
+            for &op in &result.ops {
+                assert!((j as isize - i as isize - shift).unsigned_abs() <= W);
+                let gap = if Some(op) == prev { EXTEND } else { OPEN };
+                match op {
+                    AlignedOp::Match { .. } => {
+                        total += MATCH;
+                        if profile.bases()[i] != reference[j] {
+                            total -= i16::from(costs[i]);
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                    AlignedOp::Insertion => {
+                        total -= gap;
+                        i += 1;
+                    }
+                    AlignedOp::Deletion => {
+                        total -= gap;
+                        j += 1;
+                    }
+                }
+                prev = Some(op);
+            }
+            assert_eq!((i, j), (result.read.end, result.reference.end));
+            assert_eq!(total, expected);
+        }
+        trace
+    }
+
+    #[test]
+    fn affine_ties_with_a_shared_end_recover_both_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("test.fa");
+        let root = dir.path().join("ref");
+        let prefix = b"CT".repeat(10);
+        let suffix = b"AATGTCGGCGGGGGCATCTTTCCCGAGA";
+        let mut genome = b">padding\nACGG\n>repeat\nCT".to_vec();
+        genome.extend_from_slice(&prefix);
+        genome.extend_from_slice(suffix);
+        genome.extend_from_slice(b"\n>unique\nAA");
+        genome.extend_from_slice(&prefix);
+        genome.extend_from_slice(suffix);
+        std::fs::write(&fasta, genome).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let raw = [prefix.as_slice(), b"N", suffix].concat();
+        let mut costs = vec![8; raw.len()];
+        costs[prefix.len()] = 2;
+        let query = Prepared::new(
+            Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::Dna,
+            },
+            &raw,
+            &costs,
+            &std::array::from_fn(|i| i as u8),
+        );
+        let mut ops = vec![AlignedOp::Match { certain: true }; raw.len()];
+        ops[prefix.len()] = AlignedOp::Insertion;
+        let mut insertion = Hit {
+            score: 2 * (raw.len() as i32 - 1) - i32::from(OPEN),
+            read: 0..raw.len(),
+            reference: 6..6 + (raw.len() - 1) as u64,
+            ops,
+        };
+        let profile = Profile::new(&query);
+        let mut scratch = Vec::new();
+        let deletion =
+            alternate_start(&reference, &query, &insertion, &profile, &mut scratch).unwrap();
+        assert_eq!(deletion.reference, 4..insertion.reference.end);
+        assert!(deletion.ops.contains(&AlignedOp::Deletion));
+        let recovered =
+            alternate_start(&reference, &query, &deletion, &profile, &mut scratch).unwrap();
+        assert_eq!(recovered, insertion);
+        let length = (raw.len() + 1) as u64;
+        insertion.reference.start += length;
+        insertion.reference.end += length;
+        assert!(alternate_start(&reference, &query, &insertion, &profile, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn scalar_and_dispatched_scores_include_both_edges_and_exclude_escaped_paths() {
+        for shift in [-16, -15, -2, -1, 0, 1, 2, 15, 16] {
+            let result = check(&[b'T'; 150], &[b'C'; 150], shift, &[8; 150]).unwrap();
+            assert_eq!(
+                (result.score, result.read, result.reference),
+                (300, 0..150, 0..150)
+            );
+        }
+        for shift in [-17, 17] {
+            assert!(check(b"A", b"A", shift, &[255]).is_none());
+        }
+        assert!(check(b"NNN", b"NNN", 0, &[3; 3]).is_none());
+        let r = check(b"GGAAAAA", b"AAAAA", -2, &[8; 7]).unwrap();
+        assert_eq!((r.read, r.reference), (2..7, 0..5));
+    }
+
+    #[test]
+    fn scalar_and_dispatched_scores_match_for_affine_gaps_and_weighted_substitutions() {
+        let raw = b"AAAAGGGGTTTTAAAAGGGGTTTT";
+        let longer = b"AAAAGGGGTTTTGGGAAAAGGGGTTTT";
+        let ins = check(longer, raw, 0, &[8; 27]).unwrap();
+        let del = check(raw, longer, 0, &[8; 24]).unwrap();
+        assert_eq!(ins.score, 48 - 8 - 2 * 2);
+        assert_eq!(del.score, ins.score);
+        assert!(ins.ops.contains(&AlignedOp::Insertion));
+        assert!(del.ops.contains(&AlignedOp::Deletion));
+        let mut changed = *raw;
+        changed[10] = b'A';
+        let mut costs = [8; 24];
+        assert_eq!(check(&changed, raw, 0, &costs).unwrap().score, 40);
+        costs[10] = 3;
+        assert_eq!(check(&changed, raw, 0, &costs).unwrap().score, 45);
+    }
+
+    #[test]
+    fn maximum_penalty_full_length_and_random_differential() {
+        assert!(check(&[b'G'; MAX_BASES], &[b'A'; MAX_BASES], 0, &[255; MAX_BASES]).is_none());
+        assert_eq!(
+            check(&[b'G'; MAX_BASES], &[b'G'; MAX_BASES], 0, &[255; MAX_BASES])
+                .unwrap()
+                .score,
+            MAX_BASES as i32 * i32::from(MATCH)
+        );
+        let mut state = 41u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for _ in 0..300 {
+            let n = next() % MAX_BASES + 1;
+            let m = next() % (MAX_BASES + 2 * W) + 1;
+            let shift = (next() % (m + n)) as isize - n as isize;
+            let raw: Vec<_> = (0..n).map(|_| b"ACGTN"[next() % 5]).collect();
+            let reference: Vec<_> = (0..m).map(|_| b"ACGTN"[next() % 5]).collect();
+            let costs: Vec<_> = (0..n)
+                .map(|_| {
+                    if next() % 8 == 0 {
+                        255
+                    } else {
+                        (next() % 10) as u8
+                    }
+                })
+                .collect();
+            check(&raw, &reference, shift, &costs);
+        }
+    }
+    #[test]
+    fn exhaustive_local_paths_agree_with_affine_alignment() {
+        // Enumerate operation strings starting at every possible pair of
+        // coordinates. A nonpositive prefix can always be discarded locally.
+        fn extend(q: &[u8], r: &[u8], score: i32, gap: u8) -> i32 {
+            if q.is_empty() || r.is_empty() {
+                return score;
+            }
+            let mut best = score;
+            for (op, a, b, delta) in [
+                (0, 1, 1, if q[0] == r[0] { 2 } else { -6 }),
+                (1, 1, 0, if gap == 1 { -2 } else { -8 }),
+                (2, 0, 1, if gap == 2 { -2 } else { -8 }),
+            ] {
+                if score + delta > 0 {
+                    best = best.max(extend(&q[a..], &r[b..], score + delta, op));
+                }
+            }
+            best
+        }
+        let template = b"AGTGAATGGATA";
+        for at in 0..=template.len() {
+            for insert in [b"A".as_slice(), b"TT"] {
+                let changed = [&template[..at], insert, &template[at..]].concat();
+                for (q, r) in [
+                    (template.as_slice(), changed.as_slice()),
+                    (&changed, template),
+                ] {
+                    let mut best = 0;
+                    for i in 0..q.len() {
+                        for j in 0..r.len() {
+                            best = best.max(extend(&q[i..], &r[j..], 0, 0));
+                        }
+                    }
+                    assert_eq!(check(q, r, 0, &vec![8; q.len()]).unwrap().score, best);
+                }
+            }
+        }
+    }
+}

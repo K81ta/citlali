@@ -1,6 +1,7 @@
 """Validate the actual run/export BAMs with samtools and Picard (Linux CI)."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import subprocess
@@ -113,17 +114,25 @@ def validate(bam, fasta, picard, expected, regions, root, g2a_fragments):
     return records
 
 
-def check(citlali, picard, root, kind, fasta, reads, expected, regions, g2a_fragments=()):
+def prepare(citlali, root, kind, source):
+    fasta = root / f"{kind}.fa"
+    fasta.write_bytes(source.read_bytes())
+    reference = root / f"ref-{kind}"
     run("samtools", "faidx", fasta, cwd=root)
-    run(citlali, "prepare", fasta, "-o", "ref-" + kind, *MEMORY, cwd=root)
-    source, replay = f"{kind}-run", f"{kind}-export"
-    common = ("-r", "ref-" + kind, "-e", "bam", *MEMORY)
+    run(citlali, "prepare", fasta, "-o", reference, *MEMORY, cwd=root)
+    return fasta, reference
+
+
+def check(citlali, picard, root, kind, prepared, reads, expected, regions, g2a_fragments=()):
+    fasta, reference = prepared
+    source, replay = root / "run", root / "export"
+    common = ("-r", reference, "-e", "bam", *MEMORY)
     run(citlali, "run", kind, *reads, "-o", source, *common, "--rg", READ_GROUP["ID"],
         "--sample", READ_GROUP["SM"], "--library", READ_GROUP["LB"], "--platform", READ_GROUP["PL"], cwd=root)
     run(citlali, "export", f"{source}/mapping.citlali-fragments", "-o", replay, *common, cwd=root)
     stored = validate(f"{source}/alignments.bam", fasta, picard, expected, regions, root, g2a_fragments)
     exported = validate(f"{replay}/alignments.bam", fasta, picard, expected, regions, root, g2a_fragments)
-    assert exported == stored, f"{kind}: exported alignment records differ from run"
+    assert exported == stored, f"{root.name}: exported alignment records differ from run"
 
 
 def read_pair_fixture(root, pairs):
@@ -134,37 +143,46 @@ def read_pair_fixture(root, pairs):
         ))
 
 
-def other_methylation_directions(citlali, picard, root, paired):
-    fasta = (paired / "reference.fa").read_text()
+def paired_cases(root, paired, prepared):
+    target = root / "meth-directional"
+    target.mkdir()
+    for role in ["R1", "R2"]:
+        original = (paired / f"wgbs_{role}.fastq").read_text()
+        _, seq, _, qual = original.splitlines()[:4]
+        if role == "R2":
+            seq = "N" * len(seq)
+        (target / f"{role}.fq").write_text(f"{original}@partial\n{seq}\n+\n{qual}\n")
+    mates = ("-1", "R1.fq", "-2", "R2.fq")
+    yield (target, "meth", prepared, ("-d", "directional", *mates), PAIRED,
+           [("left", 55, 55), ("left", 96, 96), ("left", 97, 97), ("left", 112, 112),
+            ("left", 113, 113), ("right", 1, 250)])
+
     directional = tuple(
         (paired / f"wgbs_R{mate}.fastq").read_text().splitlines()[1]
         for mate in (1, 2)
     )
     # Swapping the original-top fixture's mates gives R1 from the
     # complementary-top strand without changing the genomic source.
-    target = root / "pbat"
+    target = root / "meth-pbat"
     target.mkdir()
-    (target / "ref.fa").write_text(fasta)
     read_pair_fixture(target, [("ctot", directional[::-1])])
-    check(citlali, picard, target, "meth", "ref.fa",
-          ("-d", "pbat", "-1", "R1.fq", "-2", "R2.fq"),
-          [("ctot", 83, "left", 71), ("ctot", 163, "left", 55)],
-          [("left", 55, 55), ("left", 112, 112), ("right", 1, 250)])
+    yield (target, "meth", prepared, ("-d", "pbat", *mates),
+           [("ctot", 83, "left", 71), ("ctot", 163, "left", 55)],
+           [("left", 55, 55), ("left", 112, 112), ("right", 1, 250)])
 
     # Mix original-top and complementary-bottom sources in one
     # non-directional library. The latter uses the G-to-A search space.
+    fasta = (paired / "reference.fa").read_text()
     right = "".join(fasta.split(">right\n")[1].splitlines()).replace("G", "A")
     converted = (right[54:96], right[70:112].translate(str.maketrans("ACGT", "TGCA"))[::-1])
-    target = root / "non-directional"
+    target = root / "meth-non-directional"
     target.mkdir()
-    (target / "ref.fa").write_text(fasta)
     read_pair_fixture(target, [("ot", directional), ("ctob", converted)])
-    check(citlali, picard, target, "meth", "ref.fa",
-          ("-d", "non-directional", "-1", "R1.fq", "-2", "R2.fq"),
-          [("ot", 99, "left", 55), ("ot", 147, "left", 71),
-           ("ctob", 99, "right", 55), ("ctob", 147, "right", 71)],
-          [("left", 55, 55), ("right", 55, 55), ("right", 112, 112), ("right", 113, 113)],
-          g2a_fragments={"ctob"})
+    yield (target, "meth", prepared, ("-d", "non-directional", *mates),
+           [("ot", 99, "left", 55), ("ot", 147, "left", 71),
+            ("ctob", 99, "right", 55), ("ctob", 147, "right", 71)],
+           [("left", 55, 55), ("right", 55, 55), ("right", 112, 112), ("right", 113, 113)],
+           {"ctob"})
 
 
 def main():
@@ -172,24 +190,21 @@ def main():
     paired = FIXTURES / "paired-workflows"
     with TemporaryDirectory(prefix="citlali-bam-interop-") as directory:
         root = Path(directory)
-        (root / "paired.fa").write_bytes((paired / "reference.fa").read_bytes())
-        for role in ["R1", "R2"]:
-            original = (paired / f"wgbs_{role}.fastq").read_text()
-            _, seq, _, qual = original.splitlines()[:4]
-            if role == "R2":
-                seq = "N" * len(seq)
-            (root / f"paired_{role}.fq").write_text(f"{original}@partial\n{seq}\n+\n{qual}\n")
-        check(citlali, picard, root, "meth", "paired.fa",
-              ("-d", "directional", "-1", "paired_R1.fq", "-2", "paired_R2.fq"), PAIRED,
-              [("left", 55, 55), ("left", 96, 96), ("left", 97, 97), ("left", 112, 112),
-               ("left", 113, 113), ("right", 1, 250)])
-        other_methylation_directions(citlali, picard, root, paired)
+        meth = prepare(citlali, root, "meth", paired / "reference.fa")
+        cases = list(paired_cases(root, paired, meth))
         fasta = FIXTURES / "candidate-chimera.fa"
-        (root / "single.fa").write_bytes(fasta.read_bytes())
-        (root / "single.fq").write_text(single_end_reads(fasta))
-        check(citlali, picard, root, "dna", "single.fa", ("-1", "single.fq"), SINGLE,
-              [("c0", 80, 80), ("c0", 81, 81), ("c0", 230, 232),
-               ("c1", 100, 109), ("c1", 110, 110)])
+        dna = prepare(citlali, root, "dna", fasta)
+        target = root / "dna-single"
+        target.mkdir()
+        (target / "single.fq").write_text(single_end_reads(fasta))
+        cases.append((target, "dna", dna, ("-1", "single.fq"), SINGLE,
+                      [("c0", 80, 80), ("c0", 81, 81), ("c0", 230, 232),
+                       ("c1", 100, 109), ("c1", 110, 110)]))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(check, citlali, picard, *case) for case in cases]
+            for future in futures:
+                future.result()
 
 
 if __name__ == "__main__":

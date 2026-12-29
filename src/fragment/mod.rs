@@ -8,8 +8,9 @@ use std::ops::Range;
 use crate::input::{FragmentView, ReadRole};
 
 mod evidence;
-pub(crate) use evidence::{FragmentEvidenceView, ObservedBlock};
+pub(crate) use evidence::FragmentEvidenceView;
 mod physical;
+pub use physical::OverlapScratch;
 
 pub mod adapters;
 use adapters::MateAdapter;
@@ -28,14 +29,6 @@ pub(crate) fn observation_offsets(
         (position < first).then_some(position),
         (opposed < second).then_some(opposed),
     ]
-}
-
-/// A shorter proposed fragment may discard the raw anchor at either read's end.
-pub(crate) fn physical_position(role: ReadRole, raw_offset: usize, length: usize) -> Option<usize> {
-    (raw_offset < length).then(|| match role {
-        ReadRole::R1 => raw_offset,
-        ReadRole::R2 => length - 1 - raw_offset,
-    })
 }
 
 /// Where 3′ lengths start.
@@ -61,7 +54,7 @@ pub enum End3p {
 
 /// The bases of each read that its own two end settings keep. A base of the
 /// other mate at the same place of the fragment has its own settings.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FragmentEndMask([(u64, u64); 2]);
 
 impl FragmentEndMask {
@@ -129,12 +122,19 @@ impl FragmentExtent {
 #[derive(Clone, Copy)]
 pub(crate) struct FragmentInterpretation {
     extent: FragmentExtent,
+    provisional_dna: Option<usize>,
     primer_lengths: [usize; 2],
     trim_lengths_3p: [usize; 2],
     end_3p: End3p,
 }
 
 impl FragmentInterpretation {
+    /// The DNA mapper verifies this overlap before accepting it.
+    /// The original open geometry remains available for fallback.
+    pub(crate) fn take_provisional_dna(&mut self) -> Option<usize> {
+        self.provisional_dna.take()
+    }
+
     /// Only a direct overlap can be withdrawn: a repeat shared by both inner
     /// ends looks the same. An adapter is independent evidence of the end.
     pub(crate) fn without_direct_overlap(&self) -> Option<Self> {
@@ -158,13 +158,7 @@ impl<'a> FragmentInterpreter<'a> {
         let Some(r2) = fragment.read(ReadRole::R2) else {
             return 0;
         };
-        // Only the two raw overlap profiles are allocated during inference.
-        fragment
-            .r1()
-            .sequence()
-            .len()
-            .saturating_add(r2.sequence().len())
-            .saturating_mul(std::mem::size_of::<physical::OverlapBase>())
+        OverlapScratch::required_bytes(fragment.r1().sequence().len(), r2.sequence().len())
             .saturating_add(512)
     }
 
@@ -188,9 +182,40 @@ impl<'a> FragmentInterpreter<'a> {
         self
     }
 
-    pub(crate) fn interpret(&self, fragment: FragmentView<'_>) -> FragmentInterpretation {
+    #[cfg(test)]
+    pub(crate) fn interpret_meth(&self, fragment: FragmentView<'_>) -> FragmentInterpretation {
+        self.interpret_meth_with_scratch(fragment, &mut OverlapScratch::default())
+    }
+
+    pub(crate) fn interpret_meth_with_scratch(
+        &self,
+        fragment: FragmentView<'_>,
+        scratch: &mut OverlapScratch,
+    ) -> FragmentInterpretation {
+        let (extent, provisional_dna) = physical::infer::<true>(fragment, self.adapters, scratch);
         FragmentInterpretation {
-            extent: physical::infer(fragment, self.adapters),
+            extent,
+            provisional_dna,
+            primer_lengths: self.primer_lengths,
+            trim_lengths_3p: self.trim_lengths_3p,
+            end_3p: self.end_3p,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interpret(&self, fragment: FragmentView<'_>) -> FragmentInterpretation {
+        self.interpret_with_scratch(fragment, &mut OverlapScratch::default())
+    }
+
+    pub(crate) fn interpret_with_scratch(
+        &self,
+        fragment: FragmentView<'_>,
+        scratch: &mut OverlapScratch,
+    ) -> FragmentInterpretation {
+        let (extent, provisional_dna) = physical::infer::<false>(fragment, self.adapters, scratch);
+        FragmentInterpretation {
+            extent,
+            provisional_dna,
             primer_lengths: self.primer_lengths,
             trim_lengths_3p: self.trim_lengths_3p,
             end_3p: self.end_3p,
@@ -300,6 +325,7 @@ mod tests {
     fn only_an_overlap_without_an_adapter_can_be_withdrawn() {
         let interpretation = |extent| FragmentInterpretation {
             extent,
+            provisional_dna: None,
             primer_lengths: [6, 0],
             trim_lengths_3p: [0, 4],
             end_3p: End3p::Fragment,

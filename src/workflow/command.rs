@@ -3,6 +3,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::ResolvedProducts;
 use crate::fragment::adapters::MateAdapter;
 use crate::fragment::{FragmentInterpreter, ADAPTER_MIN_ALIGNED_BASES};
 use crate::fragment_record::AnalysisMode;
@@ -11,7 +12,6 @@ use crate::fragment_record::{
     MoleculeGroupingPolicy, ReadGroupOverrides, RunSemanticCatalog, SamPlatform,
 };
 use crate::input::{FastqInput, ReadRole};
-use crate::mapper::policy::ProductionMappingPolicy;
 use crate::mapper::production::runtime_config;
 use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
@@ -225,22 +225,39 @@ pub(super) fn open_mapping(
     };
     let (reference, working) =
         CanonicalReference::open_budgeted(root, selected, budget).map_err(|e| e.to_string())?;
-    let indexes = selected
-        .iter()
-        .map(|&space| SearchIndex::open(root, space, &reference))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| match error {
-            SearchError::Invalid(reason) => format!(
-                "{reason}. Run `citlali prepare` on the original FASTA in a new output directory."
-            ),
-            error => error.to_string(),
-        })?;
-    let production = ProductionMappingPolicy::for_reference(
-        mode,
-        reference.contigs().iter().map(|c| c.base_length).sum(),
-    );
-    let (runtime, streaming_bytes) =
-        runtime_config(production, max_mate_gap, threads, working.with_indexes)?;
+    const INDEX_STACK_BYTES: usize = 512 * 1024;
+    let open = |space| SearchIndex::open(root, space, &reference);
+    let indexes = if threads > 1
+        && working.with_indexes >= INDEX_STACK_BYTES
+        && let &[first, second] = selected
+    {
+        // Both Format-5 directory scans are independent. Join before
+        // propagating errors so C2T still has priority over G2A.
+        std::thread::scope(|scope| {
+            let other = std::thread::Builder::new()
+                .name("citlali-index".into())
+                .stack_size(INDEX_STACK_BYTES)
+                .spawn_scoped(scope, || open(second))?;
+            let left = open(first);
+            let right = other
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Ok(vec![left?, right?])
+        })
+    } else {
+        selected
+            .iter()
+            .copied()
+            .map(open)
+            .collect::<Result<Vec<_>, SearchError>>()
+    }
+    .map_err(|error| match error {
+        SearchError::Invalid(reason) => format!(
+            "{reason}. Run `citlali prepare` on the original FASTA in a new output directory."
+        ),
+        error => error.to_string(),
+    })?;
+    let (runtime, streaming_bytes) = runtime_config(max_mate_gap, threads, working.with_indexes)?;
     Ok(OpenedMapping {
         reference,
         indexes,
@@ -344,16 +361,19 @@ fn execute_run_inner(
         threads,
         request.outputs,
         request.save_fragments,
-        |config, spill_tracker, archive_complete| {
+        |config, spill_tracker, completed_archive| {
             let reference = &reference;
             super::run(
                 reference,
                 &catalog,
-                config,
-                products,
+                ResolvedProducts {
+                    config,
+                    output: &request.output,
+                    kinds: products,
+                },
                 spill_tracker,
                 streaming_bytes,
-                archive_complete,
+                completed_archive,
                 move |sink| {
                     let context = MapperRunContext {
                         interpreter,
@@ -383,7 +403,7 @@ fn publish(
     produce: impl FnOnce(
         &super::WorkflowOutputConfig,
         &SpillDiskTracker,
-        &mut bool,
+        &mut Option<PathBuf>,
     ) -> Result<super::WorkflowSummary, String>,
 ) -> Result<super::WorkflowSummary, String> {
     let mut staged = stage_output(output)?;
@@ -403,12 +423,11 @@ fn publish(
         outputs,
         save_fragments,
     };
-    let mut archive_complete = false;
-    let result = produce(&config, &SpillDiskTracker::new(), &mut archive_complete).and_then(
+    let mut completed_archive = None;
+    let result = produce(&config, &SpillDiskTracker::new(), &mut completed_archive).and_then(
         |mut summary| {
             scratch.close().map_err(|e| e.to_string())?;
             summary.execution_summary.memory = Some(memory);
-            set_published_paths(&mut summary.execution_summary, output, save_fragments);
             crate::report::write_reports(staged.path(), &summary)
                 .map_err(|error| error.to_string())?;
             publish_stage(&mut staged, output)?;
@@ -416,13 +435,8 @@ fn publish(
         },
     );
     result.map_err(|error| {
-        if archive_complete {
-            recover_completed_archive(
-                error,
-                &super::archive_path(staged.path()),
-                output,
-                staged.parent(),
-            )
+        if let Some(archive) = completed_archive {
+            recover_completed_archive(error, &archive, output, staged.parent())
         } else {
             error
         }
@@ -443,44 +457,6 @@ pub(super) fn publish_stage(staged: &mut StagedDir, output: &Path) -> Result<(),
     staged
         .try_publish()
         .map_err(|e| format!("publish output {}: {e}", output.display()))
-}
-
-pub(super) fn set_published_paths(
-    execution: &mut super::ExecutionReport,
-    output: &Path,
-    save_fragments: bool,
-) {
-    let fragment_length_methylation = execution.fragment_length_methylation.as_mut();
-    let paths = [
-        &mut execution.bam,
-        &mut execution.bam_index,
-        &mut execution.coverage,
-    ];
-    let saved_artifact = save_fragments.then_some(&mut execution.artifact);
-    for path in paths
-        .into_iter()
-        .chain(saved_artifact)
-        .flatten()
-        .chain(fragment_length_methylation.map(|table| &mut table.path))
-    {
-        // These products are named files directly inside the stage. An export's
-        // input artifact is not a product and retains its original path.
-        *path = output.join(path.file_name().expect("staged output has a filename"));
-    }
-    if let Some(pat) = &mut execution.pat {
-        pat.path = output.join(pat.path.file_name().expect("staged PAT filename"));
-        pat.index_path = output.join(pat.index_path.file_name().expect("staged CSI filename"));
-    }
-    for table in [
-        &mut execution.cx_report,
-        &mut execution.cpg_report,
-        &mut execution.merged_coverage,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        table.path = output.join(table.path.file_name().expect("staged cytosine filename"));
-    }
 }
 
 fn recover_completed_archive(
@@ -549,7 +525,14 @@ pub fn execute_export(
         outputs,
         false,
         |config, spill_tracker, _| {
-            super::export_staged(artifact, &reference, config, read_group, spill_tracker)
+            super::export_staged(
+                artifact,
+                &reference,
+                config,
+                &output,
+                read_group,
+                spill_tracker,
+            )
         },
     )
     .map_err(AnalysisRunError::new)
@@ -558,6 +541,39 @@ pub fn execute_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_index_open_preserves_conversion_order_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let root = dir.path().join("ref");
+        std::fs::write(&fasta, ">chr1\nACGTTGCAACGTACGTTGCAACGT\n").unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let open =
+            |threads| open_mapping(&root, AnalysisMode::Meth, Some(threads), 256 << 20, 1000);
+        for threads in [1, 2] {
+            let mapping = open(threads).unwrap();
+            assert_eq!(mapping.indexes[0].space(), SearchSpace::C2t);
+            assert_eq!(mapping.indexes[1].space(), SearchSpace::G2a);
+        }
+        // A bad second directory must fail the whole open. When both are
+        // corrupt the first error must still be reported deterministically.
+        let g2a = crate::search::index_path(&root, SearchSpace::G2a);
+        let mut bytes = std::fs::read(&g2a).unwrap();
+        bytes[crate::search::meth::HEADER_BYTES] = 1;
+        std::fs::write(g2a, bytes).unwrap();
+        let check_error = |expected: &str| {
+            let serial = open(1).err().unwrap();
+            assert!(serial.contains(expected), "{serial}");
+            assert_eq!(serial, open(2).err().unwrap());
+        };
+        check_error("directory endpoints");
+        let c2t = crate::search::index_path(&root, SearchSpace::C2t);
+        let mut bytes = std::fs::read(&c2t).unwrap();
+        bytes[0] = 0;
+        std::fs::write(c2t, bytes).unwrap();
+        check_error("index magic");
+    }
 
     #[test]
     fn worker_preparation_error_discards_the_staged_archive() {
@@ -589,8 +605,11 @@ mod tests {
                 crate::workflow::run(
                     &mapping.reference,
                     &catalog,
-                    config,
-                    Outputs::default(),
+                    ResolvedProducts {
+                        config,
+                        output: &at("out"),
+                        kinds: Outputs::default(),
+                    },
                     tracker,
                     mapping.streaming_bytes,
                     complete,

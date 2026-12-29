@@ -103,7 +103,7 @@ impl AlignedSource {
     }
 }
 
-impl FragmentRecord {
+impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     pub fn molecule_key(&self, policy: MoleculeGroupingPolicy) -> MoleculeKeyDerivability {
         use KeyUnavailableReason as Reason;
         use MoleculeKeyDerivability::{Complete, Unavailable};
@@ -128,7 +128,7 @@ impl FragmentRecord {
     /// Whether nothing in the fragment has the same place in all of its best
     /// placements. One source without a tie is enough to identify a molecule,
     /// and so is a part that they share.
-    fn is_unplaced_by_ties(&self) -> bool {
+    pub(crate) fn is_unplaced_by_ties(&self) -> bool {
         self.equal_best_distinct_identity
             && (self.sources.iter()).all(|source| source.tied && !source.has_shared_coordinates)
     }

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::input::ReadRole;
 
-impl FragmentRecord {
+impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     /// The structure of the record, without a look at its single bases.
     pub fn validate(&self) -> Result<(), String> {
         if self.qname.is_empty() || self.qname.len() > 254 || self.qname.contains(&0) {
@@ -132,7 +132,9 @@ impl FragmentRecord {
     }
 }
 
-fn validate_sequence(read: &RawTemplateRead) -> Result<(), String> {
+fn validate_sequence(
+    read: &RawTemplateRead<impl std::ops::Deref<Target = [u8]>>,
+) -> Result<(), String> {
     if !read
         .sequence
         .iter()

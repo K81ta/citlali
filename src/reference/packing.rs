@@ -36,49 +36,45 @@ impl ByteBatch {
     }
 }
 
-#[derive(Default)]
-struct NibblePacker {
-    pending_high: Option<u8>,
-}
-
-impl NibblePacker {
-    fn push(&mut self, code: u8) -> Option<u8> {
-        if let Some(high) = self.pending_high.take() {
-            Some((high << 4) | code)
-        } else {
-            self.pending_high = Some(code);
-            None
-        }
-    }
-
-    fn finish(&mut self) -> Option<u8> {
-        self.pending_high.take().map(|high| high << 4)
-    }
-}
+pub(super) const SEQUENCE_BLOCK: usize = 8192;
 
 pub(super) struct GlobalBaseWriter {
     file: BufWriter<File>,
-    packer: NibblePacker,
+    pending_high: Option<u8>,
+    packed: [u8; SEQUENCE_BLOCK / 2],
 }
 
 impl GlobalBaseWriter {
     pub(super) fn new(path: &Path) -> Result<Self> {
         Ok(Self {
-            file: BufWriter::new(File::create_new(path)?),
-            packer: NibblePacker::default(),
+            file: BufWriter::with_capacity(128 * 1024, File::create_new(path)?),
+            pending_high: None,
+            packed: [0; SEQUENCE_BLOCK / 2],
         })
     }
 
-    pub(super) fn push(&mut self, code: u8) -> Result<()> {
-        if let Some(byte) = self.packer.push(code) {
-            self.file.write_all(&[byte])?;
+    /// Pair across input blocks and contigs. Only the final low nibble is padded.
+    pub(super) fn push_codes(&mut self, mut codes: &[u8]) -> Result<()> {
+        if codes.is_empty() {
+            return Ok(());
         }
+        if let Some(high) = self.pending_high.take() {
+            self.file.write_all(&[(high << 4) | codes[0]])?;
+            codes = &codes[1..];
+        }
+        let (pairs, tail) = codes.as_chunks::<2>();
+        let packed = &mut self.packed[..pairs.len()];
+        for (out, &[high, low]) in packed.iter_mut().zip(pairs) {
+            *out = (high << 4) | low;
+        }
+        self.file.write_all(packed)?;
+        self.pending_high = tail.first().copied();
         Ok(())
     }
 
     pub(super) fn finish(mut self) -> Result<()> {
-        if let Some(byte) = self.packer.finish() {
-            self.file.write_all(&[byte])?;
+        if let Some(high) = self.pending_high {
+            self.file.write_all(&[high << 4])?;
         }
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
@@ -86,7 +82,7 @@ impl GlobalBaseWriter {
     }
 }
 
-pub(crate) fn base_code(base: u8) -> Option<u8> {
+pub(crate) const fn base_code(base: u8) -> Option<u8> {
     Some(match base {
         b'A' => 0x1,
         b'C' => 0x2,
@@ -189,63 +185,20 @@ fn definite(word: u64) -> bool {
     word & word.wrapping_sub(LANES) == 0 && occupied(word) == LANES
 }
 
-/// Where a window of bases needs a look at each base. A block is marked if it
-/// holds another code than A, C, G and T, or the first base after a contig
-/// boundary. A window that touches no marked block lies within one contig and
-/// has only definite bases.
-pub(super) struct IrregularBlocks {
-    marks: Vec<u64>,
-}
-
-impl IrregularBlocks {
-    const BASES: u64 = 256;
-
-    /// The end of the last contig can open a block of its own.
-    fn words(base_count: u64) -> u64 {
-        (base_count / Self::BASES + 1).div_ceil(64)
-    }
-
-    /// Memory of the marks for a reference of this size.
-    pub(super) fn bytes(base_count: u64) -> u64 {
-        Self::words(base_count) * std::mem::size_of::<u64>() as u64
-    }
-
-    pub(super) fn new(
-        bases: &[u8],
-        base_count: u64,
-        boundaries: impl Iterator<Item = u64>,
-    ) -> Self {
-        let bytes = (Self::BASES / 2) as usize;
-        let mut marks = vec![0_u64; Self::words(base_count) as usize];
-        for (i, block) in bases.chunks(bytes).enumerate() {
-            let (words, rest) = block.as_chunks::<8>();
-            let regular = rest.is_empty()
-                && words
-                    .iter()
-                    .fold(true, |all, &w| all & definite(u64::from_ne_bytes(w)));
-            marks[i / 64] |= u64::from(!regular) << (i % 64);
-        }
-        for block in boundaries.map(|b| b / Self::BASES) {
-            marks[(block / 64) as usize] |= 1 << (block % 64);
-        }
-        Self { marks }
-    }
-
-    /// Whether a window of at most one block touches a marked block. Only
-    /// flanks beyond the first or the last contig can leave the reference.
-    /// They cross a boundary, and the boundary marks the block before them.
-    #[inline]
-    pub(super) fn touch(&self, window: std::ops::Range<u64>) -> bool {
-        debug_assert!(!window.is_empty() && window.end - window.start <= Self::BASES);
-        let marked = |position: u64| {
-            let block = position / Self::BASES;
-            // Only a corrupt index points further. Its hits need a check.
-            self.marks
-                .get((block / 64) as usize)
-                .is_none_or(|&word| (word >> (block % 64)) & 1 != 0)
-        };
-        marked(window.start) || marked(window.end - 1)
-    }
+/// The verifier loads whole native words starting at the byte of the
+/// first base. Check those same words, including any unscored nibbles.
+/// A short final load, padding or an ambiguous code needs scalar access.
+#[inline]
+pub(super) fn definite_words(bases: &[u8], window: std::ops::Range<u64>) -> bool {
+    let first = (window.start / 2) as usize;
+    let words = (window.end - window.start + window.start % 2).div_ceil(16) as usize;
+    bases.get(first..first + words * 8).is_some_and(|bytes| {
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .all(|&w| definite(u64::from_ne_bytes(w)))
+    })
 }
 
 pub(super) fn validate_base_padding(total_base_count: u64, bases: &[u8]) -> Result<()> {
@@ -279,6 +232,16 @@ mod tests {
     }
 
     #[test]
+    fn long_window_detects_ambiguity_between_definite_ends() {
+        let mut codes = [8; 768];
+        codes[350] = 15;
+        let packed = pack(&codes);
+        assert!(definite_words(&packed, 224..256));
+        assert!(definite_words(&packed, 512..608));
+        assert!(!definite_words(&packed, 224..608));
+    }
+
+    #[test]
     fn packed_words_match_single_bases_at_every_offset() {
         for length in [1, 15, 16, 17, 18, 40, 41] {
             let codes: Vec<u8> = (0..length).map(|i| (i * 7 % 16) as u8).collect();
@@ -294,53 +257,45 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_bases_leave_a_block_unmarked() {
+    fn only_the_four_definite_codes_allow_packed_verification() {
         let regular = |i: usize| [1, 2, 4, 8][(i * i + i / 3) % 4];
         for code in 0..16 {
-            // Every phase within a word, a byte and a block.
-            for position in (256..512).chain([0, 255, 767, 768, 800]) {
-                let mut codes: Vec<u8> = (0..1024).map(regular).collect();
+            for position in 0..64 {
+                let mut codes: Vec<u8> = (0..64).map(regular).collect();
                 codes[position] = code;
-                let blocks = IrregularBlocks::new(&pack(&codes), 1024, std::iter::empty());
-                let ambiguous = !decode_base(code).is_ok_and(|b| b"ACGT".contains(&b));
-                for block in 0..4 {
-                    let window = block * 256..(block + 1) * 256;
-                    let expected = ambiguous && window.contains(&position);
+                let packed = pack(&codes);
+                let valid = decode_base(code).is_ok_and(|b| b"ACGT".contains(&b));
+                for start in 0_u64..32 {
+                    for len in 1..=17 {
+                        let window = start..start + len;
+                        let first = start & !1;
+                        let end = first + (window.end - first).next_multiple_of(16);
+                        assert_eq!(
+                            definite_words(&packed, window),
+                            valid || !(first..end).contains(&(position as u64)),
+                            "code={code}, position={position}, start={start}, len={len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_final_words_and_padding_require_scalar_access() {
+        for count in 16..=64 {
+            let packed = pack(&vec![8; count]);
+            for start in 0..count {
+                for end in start + 1..=count {
+                    let first = start & !1;
+                    let rounded = first + (end - first).next_multiple_of(16);
                     assert_eq!(
-                        blocks.touch(window.start as u64..window.end as u64),
-                        expected
+                        definite_words(&packed, start as u64..end as u64),
+                        rounded <= count,
+                        "count={count}, start={start}, end={end}"
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_window_beyond_the_reference_touches_a_marked_block() {
-        let blocks = IrregularBlocks::new(&pack(&[8; 512]), 512, std::iter::empty());
-        assert!(!blocks.touch(0..31) && !blocks.touch(481..512));
-        for start in [64 * 256, 64 * 256 - 1, 1 << 40, u64::MAX - 31] {
-            assert!(blocks.touch(start..start + 31));
-        }
-    }
-
-    #[test]
-    fn windows_across_contig_boundaries_and_ends_touch_a_marked_block() {
-        for total in [255, 256, 257, 511, 512, 513, 1000, 1001] {
-            let codes = vec![8; total as usize];
-            let boundaries = [0, 200, total];
-            let blocks = IrregularBlocks::new(&pack(&codes), total, boundaries.into_iter());
-            let held = std::mem::size_of_val(blocks.marks.as_slice());
-            assert_eq!(IrregularBlocks::bytes(total), held as u64);
-            for start in 0..total {
-                for length in [1, 16, 31] {
-                    let window = start..start + length;
-                    let crosses = boundaries.iter().any(|&b| start < b && b < window.end);
-                    assert!(blocks.touch(window) || !crosses);
-                }
-            }
-            // Other complete blocks stay clear.
-            assert!(total <= 512 || !blocks.touch(300..331));
         }
     }
 

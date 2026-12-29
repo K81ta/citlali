@@ -2,7 +2,7 @@ use super::contigs::{base_count, valid_sam_reference_name, ContigAccumulator, Co
 use super::contract::{write_manifest, Manifest, ARTIFACT_FORMAT_VERSION, BASES_PATH};
 use super::cpg_rank::RankWriter;
 use super::error::{invalid, resource, Result};
-use super::packing::{base_code, GlobalBaseWriter};
+use super::packing::{base_code, GlobalBaseWriter, SEQUENCE_BLOCK};
 use super::resource::{PrepareResourceRequest, MIN_RESERVE_BYTES};
 use crate::runtime::parser_io::buffer_sequence;
 use crate::runtime::publish::StagedDir;
@@ -143,6 +143,20 @@ fn sync_artifact_directories(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// Normalize and validate in one lookup. Zero is reserved in bases.bin.
+const FASTA_BASE: [(u8, u8); 256] = {
+    let mut table = [(0, 0); 256];
+    let mut i = 0;
+    while i < table.len() {
+        let upper = (i as u8).to_ascii_uppercase();
+        if let Some(code) = base_code(upper) {
+            table[i] = (upper, code);
+        }
+        i += 1;
+    }
+    table
+};
+
 fn parse_fasta_streaming(
     mut reader: impl BufRead,
     bases: &mut GlobalBaseWriter,
@@ -150,6 +164,15 @@ fn parse_fasta_streaming(
 ) -> Result<Vec<ContigRecord>> {
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
+    const _: () = assert!(SEQUENCE_BLOCK.is_multiple_of(super::cpg_rank::RANK_BLOCK as usize));
+    let mut block = [0; SEQUENCE_BLOCK];
+    let mut flush = |codes: &[u8], rank: &mut Option<&mut RankWriter>| -> Result<()> {
+        bases.push_codes(codes)?;
+        if let Some(writer) = rank.as_mut() {
+            writer.push_codes(codes)?;
+        }
+        Ok(())
+    };
     let mut until_check = 0;
 
     while let Some(name) = read_contig_name(&mut reader)? {
@@ -158,9 +181,7 @@ fn parse_fasta_streaming(
         }
 
         let mut contig = ContigAccumulator::new(name);
-        if let Some(writer) = rank.as_mut() {
-            writer.start_contig();
-        }
+        let mut used = 0;
         let mut line_start = true;
         loop {
             let chunk = reader.fill_buf()?;
@@ -173,15 +194,19 @@ fn parse_fasta_streaming(
                 if matches!(base, b'\r' | b'\n') {
                     break;
                 }
-                let uppercase = base.to_ascii_uppercase();
-                let code = base_code(uppercase)
-                    .ok_or_else(|| invalid(format!("invalid FASTA base byte: 0x{base:02x}")))?;
-                bases.push(code)?;
+                let (uppercase, code) = FASTA_BASE[usize::from(base)];
+                if code == 0 {
+                    return Err(invalid(format!("invalid FASTA base byte: 0x{base:02x}")));
+                }
+                // Feed the digest's byte batch directly while normalizing.
                 contig.push(uppercase);
+                block[used] = code;
+                used += 1;
+                if used == block.len() {
+                    flush(&block, &mut rank)?;
+                    used = 0;
+                }
                 len += 1;
-            }
-            if let Some(writer) = rank.as_mut() {
-                writer.push_sequence(&chunk[..len])?;
             }
             let terminator = chunk.get(len).copied();
             line_start = terminator.is_some();
@@ -201,6 +226,7 @@ fn parse_fasta_streaming(
             }
             until_check = until_check.saturating_sub(consumed);
         }
+        flush(&block[..used], &mut rank)?;
         let record = contig.finish(contigs.len() as u64, base_count(&contigs))?;
         if let Some(writer) = rank.as_mut() {
             writer.finish_contig(&record.name)?;
@@ -262,7 +288,7 @@ fn open_fasta(path: &Path) -> Result<Box<dyn BufRead + Send>> {
     }
 
     File::open(path)
-        .and_then(|file| buffer_sequence(Input(file), None))
+        .and_then(|file| buffer_sequence(Input(file), Some(128 * 1024)))
         .map_err(|e| crate::runtime::input_file_error("FASTA", path, e).into())
 }
 
@@ -300,6 +326,38 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_count_crossing_cpgs_but_never_cross_contigs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let root = dir.path().join("out");
+        // Both a checkpoint and a full parser block end with a lowercase c.
+        let seq = format!(
+            "{}c\ng{}cgC",
+            "a".repeat(511),
+            "n".repeat(SEQUENCE_BLOCK - 514)
+        );
+        fs::write(&fasta, format!(">one\n{seq}\n>two\ngCG\n")).unwrap();
+        prepare_reference(&fasta, &root).unwrap();
+        let reference = super::super::CanonicalReference::open(&root).unwrap();
+        let mut prefixes = Vec::new();
+        assert_eq!(reference.load_cpg_rank(&mut prefixes).unwrap(), 3);
+        assert_eq!(
+            prefixes,
+            [vec![0], vec![1; SEQUENCE_BLOCK / 512 - 1], vec![2, 2]].concat()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("reference/cpg-dictionary.tsv")).unwrap(),
+            "contig\tcpg_count\tfirst_cpg\none\t2\t1\ntwo\t1\t3\n"
+        );
+        let normalized = seq.replace('\n', "").to_ascii_uppercase();
+        assert_eq!(
+            reference.contigs()[0].m5,
+            md5::compute(normalized.as_bytes()).0
+        );
+        assert_eq!(reference.packed_bases().last().unwrap() & 15, 0);
+    }
 
     #[test]
     fn fasta_line_boundaries_are_independent_of_refills() {

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -93,6 +93,8 @@ pub struct MemoryBudget {
 }
 
 struct MemoryBudgetInner {
+    sort_threads: usize,
+    sort_pool: OnceLock<Option<rayon::ThreadPool>>,
     limit: AtomicUsize,
     state: Mutex<MemoryBudgetState>,
     changed: Condvar,
@@ -123,6 +125,13 @@ impl MemoryBudgetState {
 
 impl MemoryBudget {
     pub fn new(limit_bytes: usize) -> Result<Self, MemoryError> {
+        Self::with_sort_threads(limit_bytes, 1)
+    }
+
+    pub(crate) fn with_sort_threads(
+        limit_bytes: usize,
+        sort_threads: usize,
+    ) -> Result<Self, MemoryError> {
         if limit_bytes == 0 {
             return Err(MemoryError::Configuration(
                 "memory budget must be greater than zero".to_owned(),
@@ -130,11 +139,52 @@ impl MemoryBudget {
         }
         Ok(Self {
             inner: Arc::new(MemoryBudgetInner {
+                sort_threads,
+                sort_pool: OnceLock::new(),
                 limit: AtomicUsize::new(limit_bytes),
                 state: Mutex::new(MemoryBudgetState::default()),
                 changed: Condvar::new(),
             }),
         })
+    }
+
+    /// All runs in this output stage share the same workers, even if BAM
+    /// and methylation are finalized concurrently. Small runs never call this.
+    pub(super) fn sort_pool(&self) -> Option<&rayon::ThreadPool> {
+        if self.inner.sort_threads <= 1 {
+            return None;
+        }
+        self.inner
+            .sort_pool
+            .get_or_init(|| {
+                // Sorting is optional. Limit its stacks to 1/32 of the remaining
+                // budget, leaving room for mandatory sinks and merge heads.
+                const STACK: usize = 512 * 1024;
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("memory budget mutex poisoned");
+                let limit = self.limit_bytes();
+                let threads = self
+                    .inner
+                    .sort_threads
+                    .min((limit - state.current) / (32 * STACK));
+                if threads < 2 {
+                    return None;
+                }
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .stack_size(STACK)
+                    .build()
+                    .ok()?;
+                // The pool lives as long as this budget. A MemoryCredit stored
+                // inside it would hold the budget itself alive in an Arc cycle.
+                let bytes = threads * STACK;
+                assert!(state.try_charge(bytes, bytes, limit));
+                Some(pool)
+            })
+            .as_ref()
     }
 
     pub fn limit_bytes(&self) -> usize {
@@ -327,6 +377,20 @@ impl MemoryAccount {
         })
     }
 
+    /// Keep a live buffer's high-water reservation across smaller uses.
+    pub(crate) fn ensure_at_least(&mut self, required_bytes: usize) -> Result<(), MemoryError> {
+        self.ensure(required_bytes.max(self.accounted_bytes))
+    }
+
+    /// Admit `required_bytes` against the total budget without keeping the
+    /// progress reserve free. Restores the reserve before returning.
+    pub(crate) fn ensure_strict(&mut self, required_bytes: usize) -> Result<(), MemoryError> {
+        let reserve = std::mem::replace(&mut self.progress_reserve_bytes, 0);
+        let result = self.ensure(required_bytes);
+        self.progress_reserve_bytes = reserve;
+        result
+    }
+
     pub(crate) fn ensure(&mut self, required_bytes: usize) -> Result<(), MemoryError> {
         if required_bytes < self.accounted_bytes {
             let release = self.accounted_bytes - required_bytes;
@@ -460,6 +524,27 @@ mod tests {
         drop(held);
         let credit = budget.try_acquire_now(10, 11).unwrap().unwrap();
         assert_eq!(credit.bytes(), 10);
+    }
+
+    #[test]
+    fn ensure_strict_spends_only_the_progress_reserve_and_restores_it() {
+        let budget = MemoryBudget::new(100).unwrap();
+        let mut account = MemoryAccount::new(&budget, 30);
+        account.ensure(70).unwrap();
+        assert!(matches!(
+            account.ensure(90),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        account.ensure_strict(90).unwrap();
+        assert_eq!(account.accounted_bytes, 90);
+        assert_eq!(account.progress_reserve_bytes, 30);
+        assert_eq!(budget.snapshot().current_bytes, 90);
+        assert!(matches!(
+            account.ensure_strict(101),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        assert_eq!(account.accounted_bytes, 90);
+        assert_eq!(account.progress_reserve_bytes, 30);
     }
 
     #[test]

@@ -2,7 +2,13 @@ use std::fs;
 
 use super::*;
 use crate::fragment_record::{AlignedColumn, BaseAcceptance, RawTemplateRead};
-use crate::mapper::align::BaseEvent;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseEvent {
+    Exact,
+    OtherSubstitution,
+    Insertion,
+    Deletion,
+}
 
 const READ_LEN: u64 = 23;
 

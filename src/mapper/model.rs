@@ -4,24 +4,7 @@
 pub use crate::fragment_record::{AnalysisMode, GenomicOrientation};
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 
-/// Semantic event emitted by final alignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BaseEvent {
-    Exact,
-    ChemistryConsistent,
-    OtherSubstitution,
-    Insertion,
-    Deletion,
-    Unresolved,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum FragmentRelation {
-    SingleEnd,
-    Overlap { r2_start_r1_index: usize },
-    Separated,
-}
-
+#[cfg(any(test, feature = "diagnostics"))]
 /// How two neighboring sources of a fragment meet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SegmentTransitionKind {

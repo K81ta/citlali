@@ -1,36 +1,24 @@
 //! Borrowed raw observations and the currently selected fragment interpretation.
 
-use super::{FragmentExtent, FragmentInterpretation};
+use super::{FragmentEndMask, FragmentExtent, FragmentInterpretation};
 use crate::input::{FragmentView, ReadRole, ReadView};
-
-#[derive(Clone, Copy)]
-pub(crate) struct ObservedBlock {
-    pub(crate) role: ReadRole,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-}
-
-impl ObservedBlock {
-    pub(crate) const fn len(self) -> usize {
-        self.end - self.start
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FragmentEvidenceView<'a, 'i> {
     raw: FragmentView<'a>,
     interpretation: &'i FragmentInterpretation,
+    mapping_mask: FragmentEndMask,
 }
 
 impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
-    pub(crate) const fn new(
-        raw: FragmentView<'a>,
-        interpretation: &'i FragmentInterpretation,
-    ) -> Self {
-        Self {
+    pub(crate) fn new(raw: FragmentView<'a>, interpretation: &'i FragmentInterpretation) -> Self {
+        let mut view = Self {
             raw,
             interpretation,
-        }
+            mapping_mask: FragmentEndMask::default(),
+        };
+        view.mapping_mask = view.compute_mask(view.physical_overlap());
+        view
     }
 
     pub(crate) const fn raw(self) -> FragmentView<'a> {
@@ -65,11 +53,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
             .filter(|_| self.raw.reads().len() == 2)
     }
 
-    pub(crate) fn has_end_trim(self) -> bool {
-        self.interpretation.primer_lengths != [0; 2]
-            || self.interpretation.trim_lengths_3p != [0; 2]
-    }
-
     /// Selecting the same input length preserves its evidence source. Only an
     /// open pair with observations on both mates can propose a reference overlap.
     pub(crate) fn resolved_interpretation(self, length: usize) -> FragmentInterpretation {
@@ -86,11 +69,15 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         }
     }
 
-    pub(crate) fn trim_mask(self, length: Option<usize>) -> super::FragmentEndMask {
-        super::FragmentEndMask::new(
+    fn compute_mask(self, length: Option<usize>) -> FragmentEndMask {
+        FragmentEndMask::new(
             ReadRole::ALL.map(|role| self.template_offsets(role).end as u64),
             // An adapter shows the fragment end of a single read as well.
-            ReadRole::ALL.map(|role| length.or(self.terminal_start(role)).map(|n| n as u64)),
+            ReadRole::ALL.map(|role| {
+                length
+                    .or_else(|| self.terminal_start(role))
+                    .map(|n| n as u64)
+            }),
             self.interpretation.primer_lengths.map(|n| n as u64),
             &[(
                 self.interpretation.trim_lengths_3p.map(|n| n as u64),
@@ -99,13 +86,17 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         )
     }
 
-    pub(crate) fn mapping_eligible(self, role: ReadRole, raw_offset: usize) -> bool {
-        if self.has_end_trim() {
-            self.trim_mask(self.physical_overlap())
-                .retains(role, raw_offset as u64)
+    pub(crate) fn trim_mask(self, length: Option<usize>) -> FragmentEndMask {
+        if length == self.physical_overlap() {
+            self.mapping_mask
         } else {
-            raw_offset < self.template_offsets(role).end
+            self.compute_mask(length)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapping_eligible(self, role: ReadRole, raw_offset: usize) -> bool {
+        self.mapping_mask.retains(role, raw_offset as u64)
     }
 
     /// Project raw physical R1/R2 observations into fragment query positions.
@@ -120,10 +111,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         })
     }
 
-    pub(crate) fn template_observation_count(self) -> usize {
-        self.template_offsets(ReadRole::R1).len() + self.template_offsets(ReadRole::R2).len()
-    }
-
     pub(crate) fn template_offsets(self, role: ReadRole) -> std::ops::Range<usize> {
         // Primer and technical annotations affect use of individual observations.
         // Only a terminal suffix shortens the prefix retained for the template.
@@ -132,31 +119,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
             .extent()
             .end(role)
             .map_or(read_len, |end| end.min(read_len))
-    }
-
-    /// A physical piece intersects each read's template prefix in at most one
-    /// interval. R2's raw coordinates run in the opposite direction.
-    pub(crate) fn observation_interval(
-        self,
-        role: ReadRole,
-        physical: std::ops::Range<usize>,
-        length: usize,
-    ) -> Option<std::ops::Range<usize>> {
-        let raw = match role {
-            ReadRole::R1 => physical,
-            ReadRole::R2 => length - physical.end..length - physical.start,
-        };
-        let clipped = raw.start..raw.end.min(self.template_offsets(role).end);
-        (!clipped.is_empty()).then_some(clipped)
-    }
-
-    pub(crate) fn mapping_blocks(self, role: ReadRole) -> std::option::IntoIter<ObservedBlock> {
-        // Used only before overlap is resolved; each mate supplies its own search interval.
-        let range = self.trim_mask(self.physical_overlap()).range(role);
-        let (start, end) = (range.start as usize, range.end as usize);
-        (start < end)
-            .then_some(ObservedBlock { role, start, end })
-            .into_iter()
     }
 }
 

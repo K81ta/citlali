@@ -3,11 +3,11 @@ use super::contract::{load_manifest, Manifest, BASES_PATH, CPG_RANK_PATH};
 use super::cpg_rank::{count_cpgs, cpg_positions, read_cpg_count, read_rank, RANK_BLOCK};
 use super::error::{invalid, resource, Result};
 use super::packing::{
-    decode_base, map_file, packed_base_at, reserved_base_code, validate_base_padding,
-    IrregularBlocks, BASE_PAIRS,
+    decode_base, definite_words, map_file, packed_base_at, reserved_base_code,
+    validate_base_padding, BASE_PAIRS,
 };
 use crate::runtime::prefetch::prefetch;
-use crate::search::SearchSpace;
+use crate::search::{ContigCursor, SearchSpace};
 use memmap2::Mmap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,6 @@ pub struct CanonicalReference {
     bases: Mmap,
     cpg_rank: PathBuf,
     cpg_count: OnceLock<u64>,
-    irregular: OnceLock<IrregularBlocks>,
 }
 
 pub(crate) struct WorkingMemory {
@@ -40,14 +39,7 @@ impl CanonicalReference {
         budget_bytes: u64,
     ) -> Result<(Self, WorkingMemory)> {
         let manifest = load_manifest(root)?;
-        let mut canonical = super::resource::canonical_memory_bytes(&manifest.contigs)?;
-        if spaces.contains(&SearchSpace::Dna) {
-            // The first DNA search marks the irregular blocks, which stay resident
-            // after the search indexes are dropped.
-            canonical = canonical
-                .checked_add(IrregularBlocks::bytes(base_count(&manifest.contigs)))
-                .ok_or_else(|| resource("prepared reference size overflows"))?;
-        }
+        let canonical = super::resource::canonical_memory_bytes(&manifest.contigs)?;
         let mut bytes = canonical;
         for &space in spaces {
             let path = crate::search::index_path(root, space);
@@ -83,7 +75,6 @@ impl CanonicalReference {
             bases,
             cpg_rank: root.join(CPG_RANK_PATH),
             cpg_count: OnceLock::new(),
-            irregular: OnceLock::new(),
         })
     }
 
@@ -157,18 +148,16 @@ impl CanonicalReference {
         &self.bases
     }
 
-    /// Whether a short window may cross a contig boundary or hold a base other
-    /// than A, C, G and T. Only the DNA search asks, so the first question
-    /// scans the reference. The scan reads what the search reads anyway.
+    /// An unchecked packed read must stay within a contig and have only
+    /// definite bases. Inspect just the requested words, without allocating
+    /// an auxiliary bitmap for the full reference.
     #[inline]
     pub(crate) fn may_be_irregular(&self, window: Range<u64>) -> bool {
-        self.irregular
-            .get_or_init(|| {
-                let ends = self.contigs.iter().map(|c| c.base_offset + c.base_length);
-                let count = ends.clone().next_back().unwrap_or(0);
-                IrregularBlocks::new(&self.bases, count, std::iter::once(0).chain(ends))
-            })
-            .touch(window)
+        window.is_empty()
+            || ContigCursor::new(self)
+                .locate(window.start, window.end - window.start)
+                .is_none()
+            || !definite_words(&self.bases, window)
     }
 
     /// Announce a later read of the packed bases from a position on.
@@ -198,6 +187,7 @@ impl CanonicalReference {
         Ok(output)
     }
 
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn base_by_internal_id(&self, internal_id: u64, coordinate: u64) -> Result<u8> {
         let record = self.contig_by_internal_id(internal_id)?;
         if coordinate >= record.base_length {
@@ -271,10 +261,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_dna_searches_pay_for_the_irregular_blocks() {
+    fn mapping_charges_only_canonical_bases_and_selected_index_files() {
         let directory = tempfile::tempdir().unwrap();
         let (fasta, artifact) = (directory.path().join("r.fa"), directory.path().join("ref"));
-        // More than one word of marks.
         let bases = b"ACGTTGCATC".repeat(2000);
         std::fs::write(&fasta, [b">r\n", bases.as_slice(), b"\n"].concat()).unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
@@ -289,21 +278,44 @@ mod tests {
         let open = |spaces: &[SearchSpace], budget| {
             CanonicalReference::open_budgeted(&artifact, spaces, budget)
         };
-        let marks = IrregularBlocks::bytes(bases.len() as u64);
-        assert_eq!(marks, 16);
-        for (spaces, extra) in [
-            (&[SearchSpace::Dna][..], marks),
-            (&[SearchSpace::C2t], 0),
-            (&[SearchSpace::G2a], 0),
-            (&[SearchSpace::C2t, SearchSpace::G2a], 0),
-            (&[], 0),
+        for spaces in [
+            &[SearchSpace::Dna][..],
+            &[SearchSpace::C2t],
+            &[SearchSpace::G2a],
+            &[SearchSpace::C2t, SearchSpace::G2a],
+            &[],
         ] {
-            let fixed = canonical + spaces.iter().map(|&s| size(s)).sum::<u64>() + extra;
+            let fixed = canonical + spaces.iter().map(|&s| size(s)).sum::<u64>();
             let (_, working) = open(spaces, budget).unwrap();
             assert_eq!(working.with_indexes as u64, budget - fixed);
-            assert_eq!(working.without_indexes as u64, budget - canonical - extra);
+            assert_eq!(working.without_indexes as u64, budget - canonical);
             assert!(open(spaces, fixed).is_ok());
             assert!(open(spaces, fixed - 1).is_err());
+        }
+    }
+
+    #[test]
+    fn packed_windows_respect_contig_edges_and_the_last_partial_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fasta, root) = (dir.path().join("r.fa"), dir.path().join("ref"));
+        let sequence = format!(">a\n{}\n>b\n{}\n", "A".repeat(201), "C".repeat(318));
+        std::fs::write(&fasta, sequence).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        for start in 0_u64..519 {
+            for len in [1, 2, 15, 16, 17, 31, 32, 384] {
+                let end = start + len;
+                let first = start & !1;
+                let last = first + (end - first).next_multiple_of(16);
+                let crosses = start < 201 && end > 201;
+                assert_eq!(
+                    reference.may_be_irregular(start..end),
+                    crosses || last > 519
+                );
+            }
+        }
+        for start in [519, 1 << 40, u64::MAX - 31] {
+            assert!(reference.may_be_irregular(start..start + 31));
         }
     }
 

@@ -17,7 +17,9 @@ pub(super) enum BisulfiteStrand {
 }
 
 impl BisulfiteStrand {
-    pub(super) fn vote(record: &FragmentRecord) -> Option<Self> {
+    pub(super) fn vote(
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+    ) -> Option<Self> {
         use ChemistryComparison::{Dna, C2T, G2A};
         use GenomicOrientation::{Forward, Reverse};
         let vote = match &record.sources[..] {

@@ -6,6 +6,12 @@ library is needed, and the same arguments always give the same files.
 
 `--example` writes the reads shipped in example/ instead.
 
+The opt-in pbat-readthrough-n6 and pbat-readthrough-n9 conditions add random
+primers before copying the opposite strand. Each read starts with its own
+primer and can reach part or all of its mate's copied primer, then adapter.
+For these conditions, genomic intervals exclude both synthetic primers and
+the first genomic base of either read is at offset clip.
+
 Truth columns:
   name      read name
   original  name of the original molecule (differs from `name` for a PCR copy)
@@ -33,6 +39,13 @@ CONDITIONS = {
     'pbat': ('pbat', [(110, 300)], 6, 0.0),
     'chimera': ('pbat', [(55, 150), (55, 150)], 6, 0.0),
 }
+# Keep these separate so both this script and compare.py retain their defaults.
+# Vary the end from a long adapter tail to a partially sequenced copied primer.
+READ_THROUGH = {
+    f'pbat-readthrough-n{n}': ('pbat', [(35, READ_LENGTH - n - 1)], n, 0.15)
+    for n in (6, 9)
+}
+
 # The library shipped in example/. Its fragment ends are also filled in.
 EXAMPLE = ('directional', [(50, 200)], 0, 0.15)
 EXAMPLE_PAIRS = 8000
@@ -117,7 +130,11 @@ def sequence_read(rng, template, adapter):
 
 
 def simulate(genome, condition, pairs, seed):
-    direction, lengths, clip, copies = EXAMPLE if condition == 'example' else CONDITIONS[condition]
+    copied = condition in READ_THROUGH
+    if copied:
+        direction, lengths, clip, copies = READ_THROUGH[condition]
+    else:
+        direction, lengths, clip, copies = EXAMPLE if condition == 'example' else CONDITIONS[condition]
     rng = random.Random(f'{condition}:{seed}')
     contigs = [name for name in genome if len(genome[name]) > 1000]
     weights = [len(genome[name]) for name in contigs]
@@ -132,14 +149,22 @@ def simulate(genome, condition, pairs, seed):
             if condition == 'example':
                 converted, states = fill_in(rng, converted, states)
             size = len(converted)
-            covered = [i for i in range(size)
-                       if clip <= i < READ_LENGTH or size - READ_LENGTH <= i < size - clip]
+            # Every genomic base fits between the synthetic primers and is
+            # sequenced by both mates in the copied-primer panel.
+            covered = range(size) if copied else [
+                i for i in range(size) if clip <= i < READ_LENGTH or size - READ_LENGTH <= i < size - clip
+            ]
             cpgs = [states[i] for i in covered if states[i]]
             templates = [converted, revcomp(converted)]
             if direction == 'pbat':
                 templates.reverse()
                 segments = [(c, s, e, '-' if strand == '+' else '+') for c, s, e, strand in reversed(segments)]
-            templates = [add_primer(rng, template, clip) for template in templates]
+            if copied:
+                p1, p2 = (''.join(rng.choices('ACGT', k=clip)) for _ in range(2))
+                molecule = p1 + templates[0] + revcomp(p2)
+                templates = [molecule, revcomp(molecule)]
+            else:
+                templates = [add_primer(rng, template, clip) for template in templates]
             original = name
             previous = original, templates, segments, cpgs
         reads = [sequence_read(rng, template, adapter) for template, adapter in zip(templates, ADAPTERS)]
@@ -171,7 +196,7 @@ if __name__ == '__main__':
     parser.add_argument('reference', type=Path, help='FASTA, plain or gzip')
     parser.add_argument('out', type=Path, help='output directory; one subdirectory per condition')
     parser.add_argument('--example', action='store_true', help='write the reads of example/ straight into `out`')
-    parser.add_argument('--conditions', nargs='+', choices=CONDITIONS, default=list(CONDITIONS))
+    parser.add_argument('--conditions', nargs='+', choices=[*CONDITIONS, *READ_THROUGH], default=list(CONDITIONS))
     parser.add_argument('--pairs', type=int, default=10000)
     parser.add_argument('--seed', type=int, default=1)
     args = parser.parse_args()

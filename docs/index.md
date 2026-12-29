@@ -1,14 +1,36 @@
-# CITLALI documentation
+# CITLALI
 
-**Start with [your first WGBS analysis](get-started.md).** Use the small example that comes with CITLALI to prepare a reference, map reads and read the report in a few seconds. Then do the same with your own data.
+Analyze short-read methylation libraries from raw FASTQs through molecular CpG counts. CITLALI also maps ordinary DNA. Both workflows accept single-end and paired-end reads and produce an indexed BAM and an HTML report.
 
-| Task | Guide |
+!!! important "Do not pre-trim"
+    Keep adapters and overlapping mates intact so CITLALI can infer the physical ends of each fragment. [MspI RRBS](guide/map.md#rrbs) needs its own trimming step.
+
+## Moving an existing workflow
+
+| If you use… | What changes with CITLALI |
 | --- | --- |
-| Get the executable | [Installation](install.md) |
-| Build an index once and reuse it | [Prepare a reference](guide/reference.md) |
-| Pick the library orientation or set end exclusions | [Library settings and fragment ends](guide/run.md) |
-| Work with another assay | [PBAT](guide/pbat.md) · [Ordinary DNA](guide/dna.md) |
-| Measure the effect of trimming versus ignoring | [Screen methylation end settings](guide/calibrate.md) |
-| Reuse the saved placement or hand results to another tool | [Export](guide/results.md#export) · [PAT and wgbstools](guide/results.md#export-molecular-patterns) · [MultiQC](guide/results.md#compare-samples-in-multiqc) |
+| Bismark | One run handles mapping, duplicate marking and methylation extraction. Use the coverage files directly. BAM has no `XM` tag. |
+| bwa-meth | Skip the separate BAM-to-counts step. CITLALI calls each cytosine once per inferred molecule, even when mates overlap. |
+| BISCUIT | Request coverage or molecule patterns during mapping. No separate duplicate marking and pileup commands are needed. |
 
-For definitions, see the [BAM conventions](reference/bam.md), [methylation outputs](reference/methylation.md), and [report fields](reference/reports.md). Before interpreting results, read the [known limitations](reference/limitations.md). The [benchmarks](reference/benchmarks.md) compare CITLALI with Bismark and BISCUIT. For a failed command or unexpected result, use [troubleshooting](troubleshooting.md).
+## Find your next step
+
+<div class="grid cards" markdown>
+
+-   **Get started**
+
+    [Install CITLALI](install.md) and [analyze the bundled WGBS sample](get-started.md).
+
+-   **Plan a run**
+
+    [Choose an assay](guide/map.md) and [check for primer and end bias](guide/read-ends.md).
+
+-   **Interpret your data**
+
+    [Review QC and export results](guide/results.md) or read [how CITLALI works](how-it-works.md).
+
+-   **Run a pipeline**
+
+    Check the [command line](reference/cli.md), [output formats](reference/outputs.md) and [troubleshooting guide](troubleshooting.md).
+
+</div>

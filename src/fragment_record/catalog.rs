@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::ends::FragmentEndIntervals;
 use super::AnalysisMode;
 use crate::input::ReadRole;
 
@@ -22,8 +23,6 @@ impl Error for SemanticError {}
 pub(super) fn invalid(message: impl Into<String>) -> SemanticError {
     SemanticError(message.into())
 }
-
-use super::ends::FragmentEndIntervals;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,15 +100,39 @@ pub struct ReadGroupOverrides {
 impl ReadGroupOverrides {
     /// Refuse a value that BAM cannot hold.
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let mut only = LibraryMetadata::new(false, FragmentEndIntervals::default());
-        only.override_read_group(self.clone());
-        match only.invalid_read_group_field() {
+        match invalid_bam_field(
+            self.read_group.as_deref(),
+            self.sample.as_deref(),
+            self.library.as_deref(),
+            self.platform,
+        ) {
             Some((tag, option)) => {
                 Err(format!("{option} ({tag}) must be nonempty printable ASCII"))
             }
             None => Ok(()),
         }
     }
+}
+
+// BAM requires printable ASCII. The archive itself permits non-ASCII labels.
+fn invalid_bam_field(
+    read_group: Option<&str>,
+    sample: Option<&str>,
+    library: Option<&str>,
+    platform: Option<SamPlatform>,
+) -> Option<(&'static str, &'static str)> {
+    [
+        ("ID", "--rg", read_group),
+        ("SM", "--sample", sample),
+        ("LB", "--library", library),
+        ("PL", "--platform", platform.map(SamPlatform::as_str)),
+    ]
+    .into_iter()
+    .find_map(|(tag, option, value)| {
+        value
+            .is_some_and(|s| s.is_empty() || s.bytes().any(|b| !(b' '..=b'~').contains(&b)))
+            .then_some((tag, option))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,20 +176,22 @@ impl LibraryMetadata {
 
     /// The first given `@RG` value that BAM cannot hold, as its tag and option.
     pub(crate) fn invalid_read_group_field(&self) -> Option<(&'static str, &'static str)> {
+        invalid_bam_field(
+            self.read_group.as_deref(),
+            self.sample_label.as_deref(),
+            self.library_label.as_deref(),
+            self.platform,
+        )
+    }
+
+    fn labels(&self) -> impl Iterator<Item = (&'static str, &String)> {
         [
-            ("ID", "--rg", self.read_group.as_deref()),
-            ("SM", "--sample", self.sample_label.as_deref()),
-            ("LB", "--library", self.library_label.as_deref()),
-            ("PL", "--platform", self.platform.map(SamPlatform::as_str)),
+            ("read group", self.read_group.as_ref()),
+            ("sample", self.sample_label.as_ref()),
+            ("library", self.library_label.as_ref()),
         ]
         .into_iter()
-        .find_map(|(tag, option, value)| {
-            let printable =
-                |s: &str| !s.is_empty() && s.bytes().all(|b| (b' '..=b'~').contains(&b));
-            value
-                .is_some_and(|s| !printable(s))
-                .then_some((tag, option))
-        })
+        .filter_map(|(kind, label)| label.map(|label| (kind, label)))
     }
 
     fn override_read_group(&mut self, given: ReadGroupOverrides) {
@@ -202,21 +227,15 @@ impl RunSemanticCatalog {
             reference_identity: reference_identity.into(),
             producer_version: crate::version().to_owned(),
             analysis_mode,
-            max_mate_gap: crate::mapper::policy::SearchPolicy::DEFAULT_MAX_MATE_GAP,
+            max_mate_gap: crate::mapper::policy::DEFAULT_MAX_MATE_GAP,
             library,
         })
     }
 
     fn from_data(data: CatalogData) -> Result<Self, SemanticError> {
         let library = &data.library;
-        for (kind, label) in [
-            ("read group", library.read_group.as_deref()),
-            ("sample", library.sample_label.as_deref()),
-            ("library", library.library_label.as_deref()),
-        ] {
-            if label.is_some_and(|value| {
-                value.is_empty() || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-            }) {
+        for (kind, value) in library.labels() {
+            if value.is_empty() || value.bytes().any(|byte| byte.is_ascii_control()) {
                 return Err(invalid(format!(
                     "{kind} label must be printable text without tabs"
                 )));
@@ -274,14 +293,7 @@ impl RunSemanticCatalog {
             .capacity()
             .saturating_add(self.data.producer_version.capacity());
         let library = &self.data.library;
-        for label in [
-            &library.read_group,
-            &library.sample_label,
-            &library.library_label,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for (_, label) in library.labels() {
             bytes = bytes.saturating_add(label.capacity());
         }
         bytes = bytes.saturating_add(
@@ -322,18 +334,13 @@ impl RunSemanticCatalog {
     }
 
     pub fn decode_json(bytes: &[u8], byte_limit: usize) -> Result<Self, SemanticError> {
-        check_size(bytes, byte_limit)?;
+        if bytes.len() > byte_limit {
+            return Err(invalid(
+                "encoded semantic record exceeds configured byte limit",
+            ));
+        }
         let data: CatalogData =
             serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
         Self::from_data(data)
     }
-}
-
-fn check_size(bytes: &[u8], byte_limit: usize) -> Result<(), SemanticError> {
-    if bytes.len() > byte_limit {
-        return Err(invalid(
-            "encoded semantic record exceeds configured byte limit",
-        ));
-    }
-    Ok(())
 }

@@ -52,9 +52,9 @@ impl MappingState {
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawTemplateRead {
-    pub sequence: Vec<u8>,
-    pub quality: Vec<u8>,
+pub struct RawTemplateRead<B = Vec<u8>> {
+    pub sequence: B,
+    pub quality: B,
     /// The number of bases before the technical suffix, such as an adapter.
     pub template_end: u64,
 }
@@ -212,11 +212,11 @@ impl AlignedSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FragmentRecord {
+pub struct FragmentRecord<B = Vec<u8>> {
     pub ordinal: u64,
-    pub qname: Vec<u8>,
-    pub r1: RawTemplateRead,
-    pub r2: Option<RawTemplateRead>,
+    pub qname: B,
+    pub r1: RawTemplateRead<B>,
+    pub r2: Option<RawTemplateRead<B>>,
     pub physical: PhysicalFragmentFacts,
     /// Whether another placement has the same score as the selected one.
     pub equal_best_distinct_identity: bool,
@@ -228,18 +228,19 @@ pub struct FragmentRecord {
     pub sources: Vec<AlignedSource>,
 }
 
-/// An owned record constructed by the mapper and not mutated in delivery.
-pub(crate) struct CapturedFragmentRecord {
-    record: FragmentRecord,
+/// The transient mapper view borrows its FASTQ bytes from the input batch.
+/// Only a consumer that retains a record needs to materialize those bytes.
+pub(crate) struct CapturedFragmentRecord<B = Vec<u8>> {
+    record: FragmentRecord<B>,
     #[cfg(any(test, feature = "diagnostics"))]
-    evidence: crate::mapper::finalizer::PlacementEvidence,
+    evidence: crate::mapper::record::PlacementEvidence,
 }
 
-impl CapturedFragmentRecord {
+impl<B: std::ops::Deref<Target = [u8]>> CapturedFragmentRecord<B> {
     pub(crate) fn from_mapper(
-        record: FragmentRecord,
+        record: FragmentRecord<B>,
         #[cfg(any(test, feature = "diagnostics"))]
-        evidence: crate::mapper::finalizer::PlacementEvidence,
+        evidence: crate::mapper::record::PlacementEvidence,
     ) -> Self {
         debug_assert!(
             record.validate().and(record.validate_bases()).is_ok(),
@@ -253,23 +254,22 @@ impl CapturedFragmentRecord {
         }
     }
 
-    pub(crate) fn as_record(&self) -> &FragmentRecord {
+    pub(crate) fn as_record(&self) -> &FragmentRecord<B> {
         &self.record
     }
 
     /// What led to the saved confidence.
     #[cfg(any(test, feature = "diagnostics"))]
-    pub(crate) fn evidence(&self) -> &crate::mapper::finalizer::PlacementEvidence {
+    pub(crate) fn evidence(&self) -> &crate::mapper::record::PlacementEvidence {
         &self.evidence
     }
 
-    #[cfg(test)]
-    pub(crate) fn into_record(self) -> FragmentRecord {
+    pub(crate) fn into_record(self) -> FragmentRecord<B> {
         self.record
     }
 }
 
-impl FragmentRecord {
+impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     pub fn state(&self) -> MappingState {
         if self.sources.is_empty() {
             MappingState::Unmapped
@@ -278,31 +278,72 @@ impl FragmentRecord {
         }
     }
 
+    pub(crate) fn map_bytes<T>(self, mut bytes: impl FnMut(B) -> T) -> FragmentRecord<T> {
+        let qname = bytes(self.qname);
+        let mut read = |r: RawTemplateRead<B>| RawTemplateRead {
+            sequence: bytes(r.sequence),
+            quality: bytes(r.quality),
+            template_end: r.template_end,
+        };
+        FragmentRecord {
+            ordinal: self.ordinal,
+            qname,
+            r1: read(self.r1),
+            r2: self.r2.map(read),
+            physical: self.physical,
+            equal_best_distinct_identity: self.equal_best_distinct_identity,
+            search_limited: self.search_limited,
+            mapq: self.mapq,
+            sources: self.sources,
+        }
+    }
+
+    pub(crate) fn alignment_bytes(&self) -> usize {
+        vec_bytes(&self.sources)
+            + self
+                .sources
+                .iter()
+                .map(|source| {
+                    vec_bytes(&source.intervals)
+                        + match &source.acceptance {
+                            Some(BaseAcceptance::Shared(ranges)) => vec_bytes(ranges),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>()
+    }
+}
+
+impl CapturedFragmentRecord<&[u8]> {
+    pub(crate) fn into_owned(self) -> CapturedFragmentRecord {
+        CapturedFragmentRecord {
+            record: self.record.map_bytes(<[u8]>::to_vec),
+            #[cfg(any(test, feature = "diagnostics"))]
+            evidence: self.evidence,
+        }
+    }
+}
+
+impl FragmentRecord {
     /// Heap capacity still owned once capture finishes.
     pub(crate) fn owned_heap_bytes(&self) -> usize {
         let read_bytes =
             |read: &RawTemplateRead| read.sequence.capacity() + read.quality.capacity();
-        let source_bytes = |source: &AlignedSource| {
-            let shared = match &source.acceptance {
-                Some(BaseAcceptance::Shared(ranges)) => vec_bytes(ranges),
-                _ => 0,
-            };
-            vec_bytes(&source.intervals) + shared
-        };
         self.qname.capacity()
             + read_bytes(&self.r1)
             + self.r2.as_ref().map_or(0, read_bytes)
-            + vec_bytes(&self.sources)
-            + self.sources.iter().map(source_bytes).sum::<usize>()
+            + self.alignment_bytes()
     }
+}
 
+impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     /// Whether a genomic source reaches the MAPQ that methylation calls and
     /// common BAM filters require.
     pub(crate) fn has_confident_source(&self) -> bool {
         (self.sources.iter()).any(|source| source.mapq >= MIN_CORRESPONDENCE_QUALITY)
     }
 
-    pub(crate) fn raw_read(&self, role: ReadRole) -> Option<&RawTemplateRead> {
+    pub(crate) fn raw_read(&self, role: ReadRole) -> Option<&RawTemplateRead<B>> {
         match role {
             ReadRole::R1 => Some(&self.r1),
             ReadRole::R2 => self.r2.as_ref(),

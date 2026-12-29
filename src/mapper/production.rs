@@ -1,12 +1,11 @@
 //! Resource planning for production mapping.
 
-use super::policy::{scaled, ProductionMappingPolicy};
+use super::policy::scaled;
 use super::runtime::{
     RuntimeConfig, CHUNKS_PER_WORKER, CHUNK_BYTES, PARALLEL_MEMORY_FLOOR, THREAD_STACK_BYTES,
 };
 
 pub(crate) fn runtime_config(
-    policy: ProductionMappingPolicy,
     max_mate_gap: u64,
     threads: usize,
     working_bytes: usize,
@@ -42,11 +41,7 @@ pub(crate) fn runtime_config(
         worker_count,
         input_batch_byte_target: CHUNK_BYTES,
         memory_budget_bytes,
-        score_policy: policy.score,
-        search_policy: super::policy::SearchPolicy {
-            validity_floor: policy.validity_floor,
-            max_mate_gap,
-        },
+        max_mate_gap,
     };
     Ok((runtime, working_bytes - total_bytes))
 }
@@ -54,20 +49,14 @@ pub(crate) fn runtime_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapper::model::AnalysisMode;
-    use crate::mapper::policy::SearchPolicy;
+    use crate::mapper::policy::DEFAULT_MAX_MATE_GAP;
 
     #[test]
     fn retained_chunk_headroom_only_limits_memory_bound_parallelism() {
         let plan = |mib: usize, threads: usize| {
-            runtime_config(
-                ProductionMappingPolicy::for_reference(AnalysisMode::Dna, 1_000_000),
-                SearchPolicy::DEFAULT_MAX_MATE_GAP,
-                threads,
-                mib * (1024 * 1024),
-            )
-            .unwrap()
-            .0
+            runtime_config(DEFAULT_MAX_MATE_GAP, threads, mib * (1024 * 1024))
+                .unwrap()
+                .0
         };
         assert_eq!(plan(51, 8).worker_count, 3);
         assert_eq!(plan(128, 8).worker_count, 7);

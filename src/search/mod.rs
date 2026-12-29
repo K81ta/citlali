@@ -1,10 +1,9 @@
-pub(crate) mod batch;
-mod builder;
-mod format;
-mod runtime;
+mod cursor;
+pub(crate) mod meth;
 
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 
 pub const INDEX_FILE_NAME: &str = "index.bin";
 
@@ -55,13 +54,6 @@ impl SearchSpace {
         }
     }
 
-    pub(crate) const fn radix(self) -> u32 {
-        match self {
-            Self::Dna => 4,
-            Self::C2t | Self::G2a => 3,
-        }
-    }
-
     pub(crate) fn digit(self, raw: u8) -> Option<u8> {
         match (self, raw.to_ascii_uppercase()) {
             (_, b'A') | (Self::G2a, b'G') => Some(0),
@@ -73,12 +65,14 @@ impl SearchSpace {
     }
 }
 
+pub(crate) fn index_path(root: &Path, space: SearchSpace) -> PathBuf {
+    root.join("search")
+        .join(space.directory_name())
+        .join(INDEX_FILE_NAME)
+}
+
 /// The index may have been omitted during preparation or removed afterwards.
-pub(crate) fn index_file_error(
-    space: SearchSpace,
-    path: &std::path::Path,
-    source: io::Error,
-) -> io::Error {
+pub(crate) fn index_file_error(space: SearchSpace, path: &Path, source: io::Error) -> io::Error {
     let error = crate::runtime::input_file_error("search index", path, source);
     if error.kind() != io::ErrorKind::NotFound {
         return error;
@@ -90,6 +84,6 @@ pub(crate) fn index_file_error(
     io::Error::new(error.kind(), format!("{error}. Run `citlali prepare --indexes {indexes}` on the original FASTA in a new output directory."))
 }
 
-pub(crate) use builder::build_component;
-pub(crate) use format::{build_memory_bound, index_path};
-pub use runtime::SearchIndex;
+pub(crate) use cursor::ContigCursor;
+pub(crate) use meth::build_component;
+pub use meth::MethIndex as SearchIndex;
