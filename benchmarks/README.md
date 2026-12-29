@@ -16,7 +16,7 @@ On four real libraries of 100,000 pairs each, the candidate used less CPU time t
 
 ## Historical comparison with other tools
 
-The [v0.3.0 comparison](https://github.com/K81ta/citlali/blob/v0.3.0/docs/reference/benchmarks.md) used 40,000 simulated hg38 chr22 pairs of 2 × 100 bp. Of 93,202 expected CpG calls, CITLALI 0.3.0 recovered 84,567 with 234 excess calls, Bismark 3.6.0 recovered 77,052 with 214 excess and BISCUIT 1.11.0 recovered 75,569 with 298 excess. The largest difference was on chimeras. The scorer excluded secondary alignments, including BISCUIT split evidence. The [supplementary clipping check](https://github.com/K81ta/citlali/blob/ac130e1dcb428bb4daf89257cad3128b5a976497/docs/reference/benchmarks.md#does-supplementary-clipping-affect-the-biscuit-result) records the rerun and input hashes. These results predate v0.4. The comparison did not measure speed.
+The [v0.3.0 comparison](https://github.com/K81ta/citlali/blob/v0.3.0/docs/reference/benchmarks.md) used 40,000 simulated hg38 chr22 pairs of 2 × 100 bp. Of 93,202 expected CpG calls, CITLALI 0.3.0 recovered 84,567 with 234 excess calls, Bismark 3.6.0 recovered 77,052 with 214 excess and BISCUIT 1.11.0 recovered 75,569 with 298 excess. The largest difference was on chimeras. The scorer excluded secondary alignments, including BISCUIT split evidence. The [supplementary clipping check](https://github.com/K81ta/citlali/blob/7284537e279f7065d3820f21ba6cf8e8353af50d/docs/reference/benchmarks.md#does-supplementary-clipping-affect-the-biscuit-result) records the rerun and input hashes. These results predate v0.4. The comparison did not measure speed.
 
 ## Run a fresh comparison
 

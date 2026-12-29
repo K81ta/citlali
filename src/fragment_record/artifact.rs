@@ -406,6 +406,12 @@ impl BlockEncoder {
         let first = columns[0].len();
         let other = columns[1..].iter().map(|c| c.len()).max().unwrap_or(0);
         let slack = |size| zstd_safe::compress_bound(size) - size;
+        // `compress_bound(n) - n` is slightly non-monotonic at 2048k + 1.
+        let other_slack = columns[1..]
+            .iter()
+            .map(|c| slack(c.len()))
+            .max()
+            .unwrap_or(0);
         // The first column holds the qualities of both mates. It typically
         // takes longer to compress than all remaining columns combined.
         if parallel
@@ -413,7 +419,7 @@ impl BlockEncoder {
             && other >= 32 * 1024
             && let Ok(_stack) = self.account.budget.reserve_now(STACK)
             && self
-                .prepare(decoded + slack(first) + slack(other), first, Some(other))
+                .prepare(decoded + slack(first) + other_slack, first, Some(other))
                 .is_ok()
         {
             let split = zstd_safe::compress_bound(first);
@@ -448,7 +454,7 @@ impl BlockEncoder {
         // In serial order an incompressible frame is replaced by its input,
         // so just one frame's slack is needed for the entire block.
         let largest = first.max(other);
-        let bytes = decoded + slack(largest);
+        let bytes = decoded + slack(first).max(other_slack);
         if let Err(error) = self.prepare(bytes, largest, None) {
             if !matches!(error, ArtifactError::Resource(_)) || self.main.is_none() {
                 return Err(error);

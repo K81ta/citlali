@@ -179,6 +179,7 @@ fn retains_source(selected: &AlignedSource, rival: &Hypothesis) -> bool {
     })
 }
 
+#[cfg(feature = "diagnostics")]
 fn conversion_violations(
     record: &FragmentRecord<&[u8]>,
     reference: &CanonicalReference,
@@ -218,25 +219,20 @@ fn conversion_violations(
     violations
 }
 
-/// A display choice may move coordinates, but may not repartition the
-/// observations between sources or change the junction and indel masks.
-/// Consequently every shared raw column remains in the same source.
-fn display_copy<'a>(
+/// Count physical columns withheld solely because retention cannot break
+/// a three-letter tie. Exact repeats still compete in both interpretations.
+/// Diagnostics-only: production records always keep the deterministic
+/// tie-break representative selected by `compare()`.
+#[cfg(feature = "diagnostics")]
+fn record_state_dependent_mask(
     record: &FragmentRecord<&[u8]>,
     reference: &CanonicalReference,
     best: &Hypothesis,
-    close: &'a [Hypothesis],
-    #[cfg(feature = "diagnostics")] unseen_bound: Option<i32>,
-    #[cfg(feature = "diagnostics")] margin: i32,
-) -> Option<&'a Hypothesis> {
-    #[cfg(feature = "diagnostics")]
+    close: &[Hypothesis],
+    unseen_bound: Option<i32>,
+    margin: i32,
+) {
     let sources = &best.sources;
-    #[cfg(not(feature = "diagnostics"))]
-    let sources = if best.sources.is_empty() {
-        &record.sources
-    } else {
-        &best.sources
-    };
     let same_layout = |a: &AlignedSource, b: &AlignedSource| {
         a.intervals.len() == b.intervals.len()
             && a.intervals.iter().enumerate().all(|(i, x)| {
@@ -261,13 +257,15 @@ fn display_copy<'a>(
                 .zip(sources)
                 .all(|(a, b)| same_layout(a, b))
     };
-    let (other, violations) = close
+    let Some((other, violations)) = close
         .iter()
         .filter(|r| same_copy_layout(r))
         .map(|r| (r, conversion_violations(record, reference, &r.sources)))
-        .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(a, b)))?;
+        .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(a, b)))
+    else {
+        return;
+    };
     let display = (violations < conversion_violations(record, reference, sources)).then_some(other);
-    #[cfg(feature = "diagnostics")]
     crate::diagnostics::state_dependent_mask(|| {
         // Count physical columns withheld solely because retention cannot
         // break a three-letter tie. Exact repeats still compete in both
@@ -305,7 +303,6 @@ fn display_copy<'a>(
         }
         withheld
     });
-    display
 }
 
 /// Require the same raw observations, even when a competitor puts another
@@ -574,35 +571,22 @@ pub(crate) fn capture<'a>(
             diagnostics.fragment = Some(ev);
         }
         #[cfg(feature = "diagnostics")]
-        let display = if record.equal_best_distinct_identity
+        if record.equal_best_distinct_identity
             && best
                 .sources
                 .iter()
                 .any(|s| s.chemistry != ChemistryComparison::Dna)
         {
-            display_copy(
+            record_state_dependent_mask(
                 &record,
                 reference,
                 best,
                 &rivals[..close],
                 unseen_bound,
                 margin,
-            )
-        } else {
-            None
-        };
-        let mut sources = std::mem::take(&mut best.sources);
-        // Insertion masking can repartition intervals. Only these ties
-        // need the original layout when display selection is deferred.
-        #[cfg(not(feature = "diagnostics"))]
-        if record.equal_best_distinct_identity
-            && sources.iter().any(|s| {
-                s.chemistry != ChemistryComparison::Dna
-                    && s.intervals.iter().any(|i| i.op == AlignedOp::Insertion)
-            })
-        {
-            best.sources.clone_from(&sources);
+            );
         }
+        let mut sources = std::mem::take(&mut best.sources);
         for (index, selected) in sources.iter_mut().enumerate() {
             let bounds = best.bounds(index, selected, unseen_bound);
             let competitor = rivals
@@ -640,26 +624,6 @@ pub(crate) fn capture<'a>(
             diagnostics.sources.push(support);
         }
         record.sources = sources;
-        // A tied mate still supplies a duplicate endpoint when its partner
-        // is placed. Only a fragment without a key or any accepted bases
-        // can safely use retention to choose its displayed coordinates.
-        if record.is_unplaced_by_ties() && record.sources.iter().all(|s| s.acceptance.is_none()) {
-            #[cfg(not(feature = "diagnostics"))]
-            let display = record
-                .sources
-                .iter()
-                .any(|s| s.chemistry != ChemistryComparison::Dna)
-                .then(|| display_copy(&record, reference, best, &rivals[..close]))
-                .flatten();
-            if let Some(display) = display {
-                for (selected, shown) in record.sources.iter_mut().zip(&display.sources) {
-                    selected.contig_id = shown.contig_id;
-                    selected.orientation = shown.orientation;
-                    selected.chemistry = shown.chemistry;
-                    selected.intervals.clone_from(&shown.intervals);
-                }
-            }
-        }
         #[cfg(any(test, feature = "diagnostics"))]
         for pair in record.sources.windows(2) {
             let same_mate = ReadRole::ALL

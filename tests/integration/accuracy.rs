@@ -253,3 +253,94 @@ fn chimeric_pbat_fragments() {
     // held (27,036 to 27,054), and CPU time on real PBAT fell by 9-16%.
     check(score("chimera", "pbat", "6"), [35_500, 900], [290, 5]);
 }
+
+#[test]
+fn repeated_dna_pair_does_not_emit_confident_subperfect_singleton() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let q = b"GGGATTAAGGGAGTGATTATACGGTATGTGGAGAAAAAGGTAGATG";
+    let t: Vec<u8> = q
+        .iter()
+        .map(|b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect();
+    let r2: Vec<u8> = q.iter().rev().copied().collect();
+    let mut fasta = String::new();
+    for i in 0..17 {
+        fasta.push_str(&format!(">decoy{i}\n{}\n", std::str::from_utf8(q).unwrap()));
+    }
+    let mut a = q.to_vec();
+    a[17..19].copy_from_slice(b"AC");
+    a.extend_from_slice(&t);
+    let mut b = q[..22].to_vec();
+    b.push(b'T');
+    b.extend_from_slice(&q[22..]);
+    b.extend_from_slice(&t);
+    fasta.push_str(&format!(">a\n{}\n", std::str::from_utf8(&a).unwrap()));
+    fasta.push_str(&format!(">b\n{}\n", std::str::from_utf8(&b).unwrap()));
+    let fa_path = root.join("ref.fa");
+    let ref_dir = root.join("ref");
+    fs::write(&fa_path, fasta).unwrap();
+    cli::assert_success(&cli::prepare_output(&fa_path, &ref_dir, &["-i", "dna"]));
+
+    let r1_path = root.join("r1.fq");
+    let r2_path = root.join("r2.fq");
+    let qual = "I".repeat(q.len());
+    fs::write(
+        &r1_path,
+        format!("@r\n{}\n+\n{qual}\n", std::str::from_utf8(q).unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        &r2_path,
+        format!("@r\n{}\n+\n{qual}\n", std::str::from_utf8(&r2).unwrap()),
+    )
+    .unwrap();
+    let out = root.join("run");
+    let status = Command::new(env!("CARGO_BIN_EXE_citlali"))
+        .args([
+            "run",
+            "dna",
+            "-r",
+            ref_dir.to_str().unwrap(),
+            "-1",
+            r1_path.to_str().unwrap(),
+            "-2",
+            r2_path.to_str().unwrap(),
+            "-t",
+            "1",
+            "-m",
+            "512MiB",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(out.join("alignments.bam"))
+        .unwrap();
+    let header = bam.read_header().unwrap();
+    let contigs: Vec<_> = header
+        .reference_sequences()
+        .keys()
+        .map(|name| name.to_string())
+        .collect();
+    let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+    assert_eq!(records.len(), 2);
+    for rec in records {
+        assert_eq!(rec.mapping_quality().unwrap().get(), 0);
+        if rec.flags().is_first_segment() {
+            let id = rec.reference_sequence_id().unwrap().unwrap();
+            assert_ne!(contigs[id], "a");
+        }
+    }
+}

@@ -214,6 +214,7 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
     assert_eq!(convert(&original, false), convert(&copy, false));
     let reads = [root.join("r1.fq"), root.join("r2.fq")];
     let paths = reads.each_ref().map(|p| p.as_path());
+    let mut placements = Vec::new();
     for (name, molecule) in [
         ("converted", convert(&original, false)),
         ("retained", retained),
@@ -237,11 +238,23 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
             .build_from_path(out.join("alignments.bam"))
             .unwrap();
         bam.read_header().unwrap();
-        let qualities: Vec<_> = bam
-            .records()
-            .map(|r| r.unwrap().mapping_quality().unwrap().get())
+        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        let qualities: Vec<_> = records
+            .iter()
+            .map(|r| r.mapping_quality().unwrap().get())
             .collect();
         assert_eq!(qualities, [0; 2], "{name}");
+        placements.push(
+            records
+                .iter()
+                .map(|r| {
+                    (
+                        r.reference_sequence_id().transpose().unwrap(),
+                        r.alignment_start().transpose().unwrap().map(usize::from),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
 
         let mut report = String::new();
         flate2::read::MultiGzDecoder::new(
@@ -251,6 +264,67 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
         .unwrap();
         assert!(report.is_empty(), "{name}: {report}");
     }
+    assert_eq!(placements[0], placements[1]);
+}
+
+#[test]
+fn single_end_directional_retention_does_not_move_a_tied_bam_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let q = b"GGGATTAAGGGAGTGATTATACGGTATGTGGAGAAAAAGGTAGATG";
+    let mut first = q.to_vec();
+    first[21] = b'T';
+    assert_eq!(q[21], b'C');
+    prepare_reference(root, &[("first", &first), ("second", q)]);
+    let reference = root.join("ref");
+    let read = root.join("r1.fq");
+    let mut placements = Vec::new();
+    for (name, seq) in [("converted", first.as_slice()), ("retained", q.as_slice())] {
+        let qual = vec![b'I'; seq.len()];
+        fs::write(
+            &read,
+            format!(
+                "@r\n{}\n+\n{}\n",
+                std::str::from_utf8(seq).unwrap(),
+                std::str::from_utf8(&qual).unwrap()
+            ),
+        )
+        .unwrap();
+        let out = root.join(name);
+        run(
+            root,
+            &[
+                "run",
+                "meth",
+                "-r",
+                reference.to_str().unwrap(),
+                "-1",
+                read.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "-d",
+                "directional",
+                "-e",
+                "bam,cx-report",
+            ],
+        );
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        assert_eq!(records.len(), 1, "{name}");
+        assert_eq!(records[0].mapping_quality().unwrap().get(), 0, "{name}");
+        placements.push((
+            records[0].reference_sequence_id().transpose().unwrap(),
+            records[0]
+                .alignment_start()
+                .transpose()
+                .unwrap()
+                .map(usize::from),
+        ));
+    }
+    assert_eq!(placements[0], placements[1]);
 }
 
 #[test]

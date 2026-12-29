@@ -1813,8 +1813,9 @@ impl Pipeline {
         let (rscore, right) = top(q2)?;
         let ceiling = q1.perfect() + q2.perfect();
         let independent = ceiling + lscore + rscore;
-        // With one unambiguous anchor, use the local search instead.
-        if left.len() <= 1 || right.len() <= 1 || independent < ceiling - DNA_PAIR_SLACK {
+        // With one unambiguous anchor, use the local search instead. Also
+        // fall through once the pair loses enough points to admit a deletion.
+        if left.len() <= 1 || right.len() <= 1 || independent <= ceiling - banded_sw::GAP_OPEN {
             return None;
         }
         let mut result = Choices::default();
@@ -1871,7 +1872,9 @@ impl Pipeline {
         }
         result.rank();
         let winner = result.hits.first()?;
-        if winner.score < independent - DNA_PAIR_SLACK || winner.score < ceiling - DNA_PAIR_SLACK {
+        if winner.score < independent - DNA_PAIR_SLACK
+            || winner.score <= ceiling - banded_sw::GAP_OPEN
+        {
             return None;
         }
         for (q, other) in [(q1, rscore), (q2, lscore)] {

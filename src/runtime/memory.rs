@@ -382,6 +382,15 @@ impl MemoryAccount {
         self.ensure(required_bytes.max(self.accounted_bytes))
     }
 
+    /// Admit `required_bytes` against the total budget without keeping the
+    /// progress reserve free. Restores the reserve before returning.
+    pub(crate) fn ensure_strict(&mut self, required_bytes: usize) -> Result<(), MemoryError> {
+        let reserve = std::mem::replace(&mut self.progress_reserve_bytes, 0);
+        let result = self.ensure(required_bytes);
+        self.progress_reserve_bytes = reserve;
+        result
+    }
+
     pub(crate) fn ensure(&mut self, required_bytes: usize) -> Result<(), MemoryError> {
         if required_bytes < self.accounted_bytes {
             let release = self.accounted_bytes - required_bytes;
@@ -515,6 +524,27 @@ mod tests {
         drop(held);
         let credit = budget.try_acquire_now(10, 11).unwrap().unwrap();
         assert_eq!(credit.bytes(), 10);
+    }
+
+    #[test]
+    fn ensure_strict_spends_only_the_progress_reserve_and_restores_it() {
+        let budget = MemoryBudget::new(100).unwrap();
+        let mut account = MemoryAccount::new(&budget, 30);
+        account.ensure(70).unwrap();
+        assert!(matches!(
+            account.ensure(90),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        account.ensure_strict(90).unwrap();
+        assert_eq!(account.accounted_bytes, 90);
+        assert_eq!(account.progress_reserve_bytes, 30);
+        assert_eq!(budget.snapshot().current_bytes, 90);
+        assert!(matches!(
+            account.ensure_strict(101),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        assert_eq!(account.accounted_bytes, 90);
+        assert_eq!(account.progress_reserve_bytes, 30);
     }
 
     #[test]

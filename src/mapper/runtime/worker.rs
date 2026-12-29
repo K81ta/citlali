@@ -134,7 +134,47 @@ impl MappingWorkers<'_> {
                 if self.mapper_stats.is_some() {
                     counts.add(flags);
                 }
+                // Pre-admit exceptional SA tag growth on split records with
+                // unusually long contig names before emission allocates them.
+                let sources = &record.as_record().sources;
+                let sa_guard = if sources.len() > 1 {
+                    let per_sa: usize = sources
+                        .iter()
+                        .map(|s| {
+                            self.context
+                                .reference
+                                .contig_by_internal_id(s.contig_id)
+                                .map_or(0, |c| c.name.len())
+                                .saturating_add(32)
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    let sa_est = per_sa.saturating_mul(sources.len().saturating_mul(2));
+                    if sa_est > projection {
+                        let extra = sa_est - projection;
+                        match credit
+                            .budget
+                            .try_acquire_now(extra, credit.progress_reserve_bytes)?
+                        {
+                            Some(guard) => Some(guard),
+                            None => {
+                                let snapshot = credit.budget.snapshot();
+                                return Err(MemoryError::MemoryUnavailable {
+                                    requested_bytes: extra,
+                                    reserved_progress_bytes: credit.progress_reserve_bytes,
+                                    current_bytes: snapshot.current_bytes,
+                                    limit_bytes: snapshot.limit_bytes,
+                                }
+                                .into());
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 emit(record, &mut scratch.projection)?;
+                drop(sa_guard);
                 let capacity = scratch.projection.capacity();
                 if capacity > projection {
                     reserved = reserved.saturating_add(capacity - projection);

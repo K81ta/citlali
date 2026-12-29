@@ -8,7 +8,7 @@ Open `citlali.html` for an overview. Keep `citlali.json` for comparisons across 
 
 Compare the mapped fraction with the share of mapped fragments at MAPQ 20 or higher. A large difference means many fragments have a reported location with limited support. Check reference choice, contaminants, read quality and library orientation before interpreting an increase in mapped yield.
 
-In **Bisulfite strands**, compare OT and OB for a directional library, or CTOT and CTOB for PBAT. A mixed library can contribute to all four. The percentages use classified fragments. Split placements, ties and low-confidence placements remain unclassified. Inspect that count too. A run restricted to one orientation can only classify the allowed strands. If you suspect a mixed protocol, check a non-directional subset.
+In **Bisulfite strands** (shown in `citlali.html` for `-d non-directional` runs), compare OT and OB for a directional library, or CTOT and CTOB for PBAT. Directional and PBAT runs record these counts in `citlali.json` under `mapping_summary.bisulfite_strands`. A mixed library can contribute to all four. The percentages use classified fragments. Split placements, ties and low-confidence placements remain unclassified. Inspect that count too. A run restricted to one orientation can only classify the allowed strands. If you suspect a mixed protocol, check a non-directional subset.
 
 ### Conversion and controls
 

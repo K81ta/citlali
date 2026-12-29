@@ -82,7 +82,18 @@ impl<'a> Context<'a> {
             rows_bytes += prepared.rows.heap_bytes();
             records.push(prepared);
             let bytes = rows_bytes + vec_bytes(&records);
-            if credit.ensure(bytes + scratch.heap_bytes()).is_err() || bytes > limit {
+            let needed = bytes + scratch.heap_bytes();
+            if let Err(error) = credit.ensure(needed) {
+                if reserve == 0 || needed > memory.limit_bytes() {
+                    return Err(error.to_string());
+                }
+                // Spend the progress reserve when room remains; otherwise emit
+                // the single record so the caller's sorters can spill and advance.
+                let _ = credit.ensure_strict(needed);
+                held = Some(record);
+                break;
+            }
+            if bytes > limit {
                 held = Some(record);
                 break;
             }

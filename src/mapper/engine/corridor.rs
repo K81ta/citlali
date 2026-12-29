@@ -255,7 +255,7 @@ impl Corridor {
             self.postings.extend(
                 index
                     .iter_coords(lo..hi.min(lo + POSTINGS_PER_KEY))
-                    .map(|p| p - offset),
+                    .filter_map(|p| p.checked_sub(offset)),
             );
         }
         self.postings.sort_unstable();
