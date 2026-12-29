@@ -21,7 +21,7 @@ pub(crate) struct Hypothesis {
     /// Upper bounds on the whole score of unseen competitors that could
     /// move R1 and R2, respectively. A missing pair inherits the fragment
     /// bound. Splitting or joining sources never changes the mate order.
-    pub(crate) unseen: Vec<Option<i32>>,
+    pub(crate) unseen: Option<[Option<i32>; 2]>,
     /// Additional competitors preserving the split, indexed by source.
     /// A whole-read rival still applies to every piece of its mate.
     pub(crate) split_bounds: Vec<[Option<i32>; 2]>,
@@ -36,25 +36,22 @@ impl Hypothesis {
         source: &AlignedSource,
         fragment: Option<i32>,
     ) -> [Option<i32>; 2] {
-        if self.unseen.len() != 2
-            || fragment
-                > self
-                    .unseen
-                    .iter()
-                    .chain(self.split_bounds.iter().flatten())
-                    .copied()
-                    .flatten()
-                    .max()
+        let Some(unseen) = self.unseen else {
+            return [fragment; 2];
+        };
+        if fragment > unseen[0].max(unseen[1])
+            && self
+                .split_bounds
+                .iter()
+                .flatten()
+                .all(|&limit| fragment > limit)
         {
             return [fragment; 2];
         }
         ReadRole::ALL.map(|role| {
             let m = role.index();
             let split = self.split_bounds.get(index).and_then(|v| v[m]);
-            source
-                .read_ranges(role)
-                .next()
-                .and(self.unseen[m].max(split))
+            source.read_ranges(role).next().and(unseen[m].max(split))
         })
     }
 }
@@ -706,7 +703,7 @@ mod tests {
                     interval(y, None, Some(79), 77),
                 ],
             )],
-            unseen: vec![],
+            unseen: None,
             split_bounds: vec![],
         }
     }
@@ -773,7 +770,7 @@ mod tests {
                     )],
                 ),
             ],
-            unseen: vec![],
+            unseen: None,
             split_bounds: vec![],
         };
         let a = run(vec![split(3), split(0)], None).into_record();
@@ -831,7 +828,7 @@ mod tests {
             h.sources[0].intervals[0].length = 40;
             h.sources
                 .push(source(0, ARM, vec![interval(500, Some(43), None, 37)]));
-            h.unseen = vec![whole, None];
+            h.unseen = Some([whole, None]);
             h.split_bounds = vec![[None, None], [Some(300), None]];
             let r = run(vec![h], Some(300)).into_record();
             assert_eq!(r.sources[0].accepts(110), clean);
@@ -874,7 +871,7 @@ mod tests {
             assert!(!a.equal_best_distinct_identity);
         }
         let mut q = pair(100, 300);
-        q.unseen = vec![None, Some(300)];
+        q.unseen = Some([None, Some(300)]);
         let a = run(vec![q], Some(300)).into_record();
         assert!(a.sources[0].accepts(100));
         assert!(!a.sources[0].accepts(300));
@@ -883,7 +880,7 @@ mod tests {
     #[test]
     fn unassigned_pair_bound_applies_even_with_explicit_mate_bounds() {
         let mut q = pair(100, 300);
-        q.unseen = vec![Some(270), Some(290)];
+        q.unseen = Some([Some(270), Some(290)]);
         let a = run(vec![q], Some(299)).into_record();
         assert!(a.sources[0].acceptance.is_none());
     }
@@ -897,7 +894,7 @@ mod tests {
         let mut q = pair(100, 300);
         let mate = q.sources[0].intervals.pop().unwrap();
         q.sources.push(source(1, ARM, vec![mate]));
-        q.unseen = vec![None, Some(300)];
+        q.unseen = Some([None, Some(300)]);
         let a = run(vec![q], Some(300)).into_record();
         assert!(a.sources[0].accepts(100));
         assert!(!a.sources[1].accepts(300));
@@ -919,7 +916,7 @@ mod tests {
                 ],
             ),
         ];
-        q.unseen = vec![Some(300), None];
+        q.unseen = Some([Some(300), None]);
         let a = run(vec![q], Some(300)).into_record();
         assert!(!a.sources[0].accepts(110));
         assert!(!a.sources[1].accepts(510));

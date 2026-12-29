@@ -1,6 +1,6 @@
-//! Selective competition between a known technical tail, local clipping,
-//! affine alignment and a second genomic origin. Endpoint scores are in
-//! physical query order, even when the two arms switch genomic strand.
+//! Competition between local clipping, affine alignment and a second
+//! genomic origin. Endpoint scores are in physical query
+//! order, even when the two arms switch genomic strand.
 use super::corridor::Hit;
 use super::verify::{Evidence, Prepared};
 use super::{Arm, ChemistryComparison, GenomicOrientation, MAX_BASES};
@@ -34,17 +34,16 @@ pub(crate) struct Diagonal<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Class {
-    Technical,
     Clip,
     Indel,
     Split,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Resolution {
     pub(crate) score: i32,
     pub(crate) class: Class,
     pub(crate) pieces: Vec<(Arm, Hit)>,
-    pub(crate) alternatives: Vec<Resolution>,
 }
 
 /// Charge the reference search, gap opening and junction in Q32 nats,
@@ -59,18 +58,6 @@ pub(super) fn global_split(mode: AnalysisMode, bases: u64) -> i32 {
         LN_TWO
     };
     ((bits * LN_TWO + (7 << 32)).max(12 << 32) + junction).div_ceil(1 << 31) as i32
-}
-
-/// The extra origin pays its genome-wide search cost plus ceil(log2(n+1))
-/// for the representative and its unexamined copies.
-pub(crate) fn mate_score(
-    concordant: i32,
-    discordant: i32,
-    unexamined_copies: usize,
-    global: i32,
-) -> (i32, i32) {
-    let bits = usize::BITS - unexamined_copies.leading_zeros();
-    (concordant, discordant.saturating_sub(global + bits as i32))
 }
 
 fn bit(mask: &[u64], i: usize) -> bool {
@@ -128,45 +115,45 @@ pub(crate) fn neutral_score(
     score
 }
 
-pub(crate) fn neutral_hit(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> i32 {
-    let (mut i, mut x, mut score) = (hit.read.start, hit.reference.start, hit.score);
-    for op in &hit.ops {
-        if matches!(op, AlignedOp::Match { .. }) && neutral_at(query, i, x, reference) {
-            score += i32::from(query.penalties()[i]);
-        }
-        i += usize::from(*op != AlignedOp::Deletion);
-        x += u64::from(*op != AlignedOp::Insertion);
-    }
-    score
-}
-
-/// Change only the chemistry of a fixed traceback. Gap and clipping costs
-/// cancel. At a CpG a converted base gets the same refund in either model.
-pub(super) fn opposite_delta(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> i32 {
-    let (mut i, mut x, mut delta) = (hit.read.start, hit.reference.start, 0);
+/// Score a fixed traceback and its change under the opposite chemistry.
+/// Gaps and clips cancel in the delta. Both chemistries refund a converted
+/// CpG, but only one needs an adjustment to the original alignment score.
+pub(super) fn hit_scores(
+    query: &Prepared,
+    hit: &Hit,
+    reference: &CanonicalReference,
+) -> (i32, i32) {
+    let (mut i, mut x) = (hit.read.start, hit.reference.start);
+    let (mut score, mut delta) = (hit.score, 0);
     let bytes = reference.packed_bases();
+    let c2t = query.arm.chemistry == ChemistryComparison::C2T;
     for op in &hit.ops {
         if matches!(op, AlignedOp::Match { .. }) {
-            let base = crate::reference::packed_base_at(bytes, x);
-            let advantage = match (query.bases()[i], base) {
-                (b'C', 8) => 1,
-                (b'G', 1) => -1,
-                (b'T', 2) if neutral_base(ChemistryComparison::G2A, b'T', x, reference) => 0,
-                (b'A', 4) if neutral_base(ChemistryComparison::C2T, b'A', x, reference) => 0,
-                (b'T', 2) => 1,
-                (b'A', 4) => -1,
-                _ => 0,
-            };
-            delta += advantage * i32::from(query.penalties()[i]);
+            let penalty = i32::from(query.penalties()[i]);
+            match (query.bases()[i], crate::reference::packed_base_at(bytes, x)) {
+                (b'T', 2) if neutral_base(ChemistryComparison::G2A, b'T', x, reference) => {
+                    if !c2t {
+                        score += penalty;
+                    }
+                }
+                (b'A', 4) if neutral_base(ChemistryComparison::C2T, b'A', x, reference) => {
+                    if c2t {
+                        score += penalty;
+                    }
+                }
+                (b'C', 8) | (b'T', 2) => delta += penalty,
+                (b'G', 1) | (b'A', 4) => delta -= penalty,
+                _ => {}
+            }
         }
         i += usize::from(*op != AlignedOp::Deletion);
         x += u64::from(*op != AlignedOp::Insertion);
     }
-    if query.arm.chemistry == ChemistryComparison::C2T {
-        -delta
-    } else {
-        delta
-    }
+    (score, if c2t { -delta } else { delta })
+}
+
+pub(super) fn opposite_delta(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> i32 {
+    hit_scores(query, hit, reference).1
 }
 
 fn xr(arm: Arm) -> bool {
@@ -184,6 +171,8 @@ fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
 struct Profile {
     span: Range<usize>,
     score: [i32; MAX_BASES + 1],
+    max_prefix: Option<i32>,
+    max_suffix: Option<i32>,
 }
 
 impl Profile {
@@ -191,6 +180,8 @@ impl Profile {
         let mut p = Self {
             span: d.query.bases().len()..0,
             score: [0; MAX_BASES + 1],
+            max_prefix: None,
+            max_suffix: None,
         };
         let len = d.query.bases().len();
         for j in 0..len {
@@ -209,6 +200,26 @@ impl Profile {
                     0
                 };
         }
+        // Both split classes require at least MIN_LOCAL_ARM bases and
+        // points on each side. Maximize independently, ignoring i <= j
+        // and the nonnegative cost of unassigned bases between them.
+        if len >= 2 * MIN_LOCAL_ARM {
+            let last = len - MIN_LOCAL_ARM;
+            if p.span.start == 0 && p.span.end >= MIN_LOCAL_ARM {
+                p.max_prefix = p.score[MIN_LOCAL_ARM..=last.min(p.span.end)]
+                    .iter()
+                    .copied()
+                    .max()
+                    .filter(|&v| v >= MIN_LOCAL_ARM as i32);
+            }
+            if p.span.end == len && p.span.start <= last {
+                p.max_suffix = p.score[MIN_LOCAL_ARM.max(p.span.start)..=last]
+                    .iter()
+                    .min()
+                    .map(|v| p.score[len] - v)
+                    .filter(|&v| v >= MIN_LOCAL_ARM as i32);
+            }
+        }
         p
     }
 
@@ -226,23 +237,20 @@ impl Profile {
             if cost(start) < cost(left) {
                 left = start;
             }
-            if self.valid(left..right) {
-                let score = self.score[right] - self.score[left] - ends(left..right, end);
-                if score > 0 && best.as_ref().is_none_or(|(s, _)| *s < score) {
-                    best = Some((score, left..right));
-                }
+            let score = self.score[right] - self.score[left] - ends(left..right, end);
+            if score > 0 && best.as_ref().is_none_or(|(s, _)| *s < score) {
+                best = Some((score, left..right));
             }
         }
         best
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Junction {
     score: i32,
     left: usize,
     right: usize,
-    fixed_left: usize,
     fixed_right: usize,
 }
 
@@ -250,10 +258,13 @@ struct Junction {
 /// Retaining the best A[i]+i*unassigned makes this linear in read length.
 /// The extrema of equally good breakpoints delimit the uncertain overlap.
 fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) -> Option<Junction> {
+    if a.span.start != 0 || b.span.end < n {
+        return None;
+    }
     let mut best: Option<Junction> = None;
     let mut prefix = None;
     for j in min_arm..=n.saturating_sub(min_arm) {
-        if a.span.start == 0 && j <= a.span.end && a.score[j] >= min_arm as i32 {
+        if j <= a.span.end && a.score[j] >= min_arm as i32 {
             let value = a.score[j] + j as i32 * UNASSIGNED;
             if prefix.is_none_or(|(v, _)| value > v) {
                 prefix = Some((value, j));
@@ -261,14 +272,15 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
         }
         let Some((value, i)) = prefix else { continue };
         let suffix = b.score[n] - b.score[j];
-        if j < b.span.start || n > b.span.end || suffix < min_arm as i32 {
+        if j < b.span.start || suffix < min_arm as i32 {
             continue;
         }
         let score = value + suffix - penalty - j as i32 * UNASSIGNED;
         match &mut best {
             Some(found) if found.score == score => {
-                found.fixed_left = found.fixed_left.min(i);
-                found.fixed_right = found.fixed_right.max(j);
+                // Prefix indices never decrease. The first tied pair
+                // already has the leftmost i, and j advances on each tie.
+                found.fixed_right = j;
             }
             Some(found) if found.score > score => {}
             _ => {
@@ -276,13 +288,12 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
                     score,
                     left: i,
                     right: j,
-                    fixed_left: i,
                     fixed_right: j,
                 })
             }
         }
     }
-    best.filter(|j| a.valid(0..j.left) && b.valid(j.right..n))
+    best
 }
 
 fn piece(d: &Diagonal<'_>, p: &Profile, range: Range<usize>, fixed: Range<usize>) -> (Arm, Hit) {
@@ -323,12 +334,12 @@ pub(crate) fn resolve(
     reference: &CanonicalReference,
     mode: AnalysisMode,
     arms: &[Diagonal<'_>],
-    technical_end: Option<usize>,
     discordant: bool,
-) -> Option<Resolution> {
-    let lead = arms.iter().min_by_key(|d| d.evidence.cost)?;
+) -> Vec<Resolution> {
+    let Some(lead) = arms.iter().min_by_key(|d| d.evidence.cost) else {
+        return Vec::new();
+    };
     let n = lead.query.bases().len();
-    let end = technical_end.unwrap_or(n).min(n);
     if !discordant
         && !lead
             .query
@@ -337,13 +348,23 @@ pub(crate) fn resolve(
             .enumerate()
             .any(|(i, &q)| q >= 20 && bit(&lead.evidence.mismatches, i))
     {
-        return None;
+        return Vec::new();
     }
     debug_assert!(arms.iter().all(|d| d.query.bases().len() == n));
     let profiles: Vec<_> = arms
         .iter()
         .map(|d| Profile::new(d, mode, reference))
         .collect();
+    resolve_profiles(reference, mode, arms, &profiles, n)
+}
+
+fn resolve_profiles(
+    reference: &CanonicalReference,
+    mode: AnalysisMode,
+    arms: &[Diagonal<'_>],
+    profiles: &[Profile],
+    n: usize,
+) -> Vec<Resolution> {
     let mut choices = Vec::new();
     let mut top = i32::MIN;
     let mut offer =
@@ -356,19 +377,13 @@ pub(crate) fn resolve(
                 score,
                 class,
                 pieces: make(),
-                alternatives: Vec::new(),
             });
         };
-    for (d, p) in arms.iter().zip(&profiles) {
-        if let Some((score, r)) = p.clip(end)
+    for (d, p) in arms.iter().zip(profiles) {
+        if let Some((score, r)) = p.clip(n)
             && r.len() < n
         {
-            let class = if r.start == 0 && r.end == end && end < n {
-                Class::Technical
-            } else {
-                Class::Clip
-            };
-            offer(&mut top, score, class, &|| {
+            offer(&mut top, score, Class::Clip, &|| {
                 vec![piece(d, p, r.clone(), r.clone())]
             });
         }
@@ -377,31 +392,37 @@ pub(crate) fn resolve(
                 .ops
                 .iter()
                 .any(|op| !matches!(op, AlignedOp::Match { .. }))
-            && orient(d.query.arm, n, hit.read.clone()).end <= end
         {
             let score = if mode == AnalysisMode::Meth {
-                neutral_hit(d.query, hit, reference)
+                hit_scores(d.query, hit, reference).0
             } else {
                 hit.score
             };
-            let score = score - ends(orient(d.query.arm, n, hit.read.clone()), end);
+            let score = score - clip_cost(hit, n);
             offer(&mut top, score, Class::Indel, &|| {
                 vec![(d.query.arm, hit.clone())]
             });
         }
     }
     let global = global_split(mode, reference.base_count());
-    if split_possible(end, global, top)
-        || (split_possible(end, LOCAL_SPLIT, top) && arms.iter().any(|a| a.local))
+    if split_possible(n, global, top)
+        || (split_possible(n, LOCAL_SPLIT, top) && arms.iter().any(|a| a.local))
     {
-        for (a, pa) in arms.iter().zip(&profiles) {
-            for (b, pb) in arms.iter().zip(&profiles) {
+        for (a, pa) in arms.iter().zip(profiles) {
+            let Some(pa_max) = pa.max_prefix else {
+                continue;
+            };
+            for (b, pb) in arms.iter().zip(profiles) {
+                let Some(pb_max) = pb.max_suffix else {
+                    continue;
+                };
                 let (penalty, min_arm) = if a.local || b.local {
                     (LOCAL_SPLIT, MIN_LOCAL_ARM)
                 } else {
                     (global, MIN_GLOBAL_ARM)
                 };
-                if !split_possible(end, penalty, top)
+                if pa_max + pb_max - penalty < top.saturating_sub(MARGIN)
+                    || !split_possible(n, penalty, top)
                     || (mode != AnalysisMode::Dna && xr(a.query.arm) != xr(b.query.arm))
                     || (a.query.arm == b.query.arm
                         && a.projected_start == b.projected_start
@@ -409,19 +430,19 @@ pub(crate) fn resolve(
                 {
                     continue;
                 }
-                if let Some(j) = junction(pa, pb, end, penalty, min_arm) {
+                if let Some(j) = junction(pa, pb, n, penalty, min_arm) {
                     // Guard the two bases beside each extremal breakpoint:
                     // chance matches can extend a bisulfite arm across a CpG.
                     // A contig boundary constrains how far the opposite arm
                     // could extend. Keep the representative CIGAR unchanged.
                     let guard = if mode == AnalysisMode::Dna { 0 } else { 2 };
-                    let left = j.fixed_left - guard.min(j.fixed_left.saturating_sub(pb.span.start));
+                    let left = j.left - guard.min(j.left.saturating_sub(pb.span.start));
                     let right =
                         j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
                     offer(&mut top, j.score, Class::Split, &|| {
                         vec![
                             piece(a, pa, 0..j.left, 0..left),
-                            piece(b, pb, j.right..end, right..end),
+                            piece(b, pb, j.right..n, right..n),
                         ]
                     });
                 }
@@ -431,24 +452,20 @@ pub(crate) fn resolve(
     // A strong internal DNA segment can leave two independently seeded
     // flanks. A two-way breakpoint cannot represent that placement. Extend
     // each end of the internal clip, paying for both additional origins.
-    if mode == AnalysisMode::Dna
-        && end >= 3 * MIN_GLOBAL_ARM
-        && split_possible(end, 2 * global, top)
-    {
-        for (mid, pm) in arms.iter().zip(&profiles) {
-            let Some((_, r)) = pm.clip(end) else { continue };
-            if r.start < MIN_GLOBAL_ARM || end - r.end < MIN_GLOBAL_ARM || r.len() < MIN_GLOBAL_ARM
-            {
+    if mode == AnalysisMode::Dna && n >= 3 * MIN_GLOBAL_ARM && split_possible(n, 2 * global, top) {
+        for (mid, pm) in arms.iter().zip(profiles) {
+            let Some((_, r)) = pm.clip(n) else { continue };
+            if r.start < MIN_GLOBAL_ARM || n - r.end < MIN_GLOBAL_ARM || r.len() < MIN_GLOBAL_ARM {
                 continue;
             }
             let middle = pm.score[r.end] - pm.score[r.start];
-            for (a, pa) in arms.iter().zip(&profiles) {
+            for (a, pa) in arms.iter().zip(profiles) {
                 if !pa.valid(0..r.start) || pa.score[r.start] <= global {
                     continue;
                 }
-                for (b, pb) in arms.iter().zip(&profiles) {
-                    let tail = pb.score[end] - pb.score[r.end];
-                    if !pb.valid(r.end..end) || tail <= global {
+                for (b, pb) in arms.iter().zip(profiles) {
+                    let tail = pb.score[n] - pb.score[r.end];
+                    if !pb.valid(r.end..n) || tail <= global {
                         continue;
                     }
                     let score = pa.score[r.start] + middle + tail - 2 * global;
@@ -456,7 +473,7 @@ pub(crate) fn resolve(
                         vec![
                             piece(a, pa, 0..r.start, 0..r.start),
                             piece(mid, pm, r.clone(), r.clone()),
-                            piece(b, pb, r.end..end, r.end..end),
+                            piece(b, pb, r.end..n, r.end..n),
                         ]
                     });
                 }
@@ -466,14 +483,18 @@ pub(crate) fn resolve(
     choices.retain(|r| r.score >= top.saturating_sub(MARGIN));
     // Prefer the simpler explanation for display only. The other tied
     // origins stay in competition when determining accepted coordinates.
-    let (index, _) = choices
+    if let Some((index, _)) = choices
         .iter()
         .enumerate()
         .filter(|(_, r)| r.score == top)
-        .min_by_key(|(_, r)| r.class)?;
-    let mut result = choices.swap_remove(index);
-    result.alternatives = choices;
-    Some(result)
+        .min_by_key(|(_, r)| r.class)
+    {
+        // Keep the original swap-remove order of the remaining alternatives.
+        let last = choices.len() - 1;
+        choices.swap(index, last);
+        choices.rotate_right(1);
+    }
+    choices
 }
 
 #[cfg(test)]
@@ -526,6 +547,115 @@ mod tests {
         }
     }
 
+    // Enumerate every valid pair independently of the running prefix maximum.
+    fn exhaustive_junction(
+        a: &Profile,
+        b: &Profile,
+        n: usize,
+        penalty: i32,
+        min: usize,
+    ) -> Option<Junction> {
+        let mut best: Option<Junction> = None;
+        for j in min..=n.saturating_sub(min) {
+            let suffix = b.score[n] - b.score[j];
+            if !b.valid(j..n) || suffix < min as i32 {
+                continue;
+            }
+            for i in min..=j {
+                if !a.valid(0..i) || a.score[i] < min as i32 {
+                    continue;
+                }
+                let score = a.score[i] + suffix - penalty - (j - i) as i32 * UNASSIGNED;
+                match &mut best {
+                    Some(h) if h.score == score => {
+                        h.left = h.left.min(i);
+                        h.fixed_right = j;
+                    }
+                    Some(h) if h.score > score => {}
+                    _ => {
+                        best = Some(Junction {
+                            score,
+                            left: i,
+                            right: j,
+                            fixed_right: j,
+                        })
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn split_bounds_preserve_ties_and_microhomology() {
+        let reference = reference(&[b'A'; 1024]);
+        let mut state = 57_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for trial in 0..384 {
+            let mode = [
+                AnalysisMode::Dna,
+                AnalysisMode::Meth,
+                AnalysisMode::MethPbat,
+            ][trial % 3];
+            let n = 38 + next() % 80;
+            let cut = n / 2;
+            let overlap = next() % 12;
+            let q = Prepared::new(OT, &vec![b'A'; n], &vec![35; n], &[6; 256]);
+            let mut arms = Vec::new();
+            for k in 0..5 {
+                let mut d = verify(&reference, &q, 128 * k);
+                d.local = trial % 2 == 0 || (k >= 3 && next() % 2 == 0);
+                for i in 0..n {
+                    let mismatch = match k {
+                        0 => i >= cut + overlap,
+                        1 => i < cut,
+                        2 => i < cut || (trial % 4 < 2 && i == n - 1),
+                        _ => next() % 5 == 0,
+                    };
+                    if mismatch {
+                        d.evidence.mismatches[i / 64] |= 1 << (i % 64);
+                        d.evidence.cost += 6;
+                    }
+                    if (k == 3 && i < overlap) || (k == 4 && i >= n - overlap) {
+                        d.evidence.outside[i / 64] |= 1 << (i % 64);
+                    }
+                }
+                arms.push(d);
+            }
+            let mut profiles: Vec<_> = arms
+                .iter()
+                .map(|d| Profile::new(d, mode, &reference))
+                .collect();
+            for (a, pa) in arms.iter().zip(&profiles) {
+                for (b, pb) in arms.iter().zip(&profiles) {
+                    let (cost, min) = if a.local || b.local {
+                        (LOCAL_SPLIT, MIN_LOCAL_ARM)
+                    } else {
+                        (global_split(mode, reference.base_count()), MIN_GLOBAL_ARM)
+                    };
+                    let expected = exhaustive_junction(pa, pb, n, cost, min);
+                    assert_eq!(junction(pa, pb, n, cost, min), expected);
+                    if let Some(j) = expected {
+                        assert!(pa.max_prefix.unwrap() + pb.max_suffix.unwrap() - cost >= j.score);
+                    }
+                }
+            }
+            // Disable both per-arm filters and their combined ceiling.
+            for p in &mut profiles {
+                p.max_prefix = Some(2 * n as i32);
+                p.max_suffix = Some(2 * n as i32);
+            }
+            assert_eq!(
+                resolve(&reference, mode, &arms, true),
+                resolve_profiles(&reference, mode, &arms, &profiles, n),
+                "trial {trial}",
+            );
+        }
+    }
+
     #[test]
     fn only_high_quality_residual_or_discordance_opens_the_resolver() {
         let reference = reference(&[b'A'; 64]);
@@ -533,24 +663,15 @@ mod tests {
         for q in [15, 35] {
             let query = Prepared::new(OT, &seq, &[q; 64], &[8; 256]);
             let arms = [verify(&reference, &query, 0)];
-            let find = |technical, discordant| {
-                resolve(
-                    &reference,
-                    AnalysisMode::MethDirectional,
-                    &arms,
-                    technical,
-                    discordant,
-                )
-            };
+            let find =
+                |discordant| resolve(&reference, AnalysisMode::MethDirectional, &arms, discordant);
             if q == 15 {
-                assert!(find(None, false).is_none());
+                assert!(find(false).is_empty());
             }
-            let clip = find(None, q == 15).unwrap();
+            let clip = &find(q == 15)[0];
             assert_eq!((clip.class, clip.score), (Class::Clip, 58));
             assert_eq!(clip.pieces[0].1.read, 0..32);
             assert_eq!(clip_cost(&clip.pieces[0].1, 64), 6);
-            let tech = find(Some(32), q == 15).unwrap();
-            assert_eq!((tech.class, tech.score), (Class::Technical, 64));
         }
     }
 
@@ -571,14 +692,7 @@ mod tests {
         let mut a = verify(&reference, &q, 0);
         a.aligned = Some(&hit);
         let b = verify(&reference, &q, 1);
-        let result = resolve(
-            &reference,
-            AnalysisMode::MethDirectional,
-            &[a, b],
-            None,
-            false,
-        )
-        .unwrap();
+        let result = &resolve(&reference, AnalysisMode::MethDirectional, &[a, b], false)[0];
         assert_eq!(result.class, Class::Indel);
         assert!(result.pieces[0].1.ops.contains(&AlignedOp::Insertion));
         assert_eq!(result.score, (seq.len() * 2) as i32 - 8);
@@ -602,7 +716,8 @@ mod tests {
             ];
             for local in [false, true] {
                 arms[1].local = local;
-                let result = resolve(&reference, mode, &arms, None, false).unwrap();
+                let results = resolve(&reference, mode, &arms, false);
+                let result = &results[0];
                 assert_eq!(result.class, Class::Split);
                 assert_eq!(
                     result.score,
@@ -616,7 +731,7 @@ mod tests {
                 assert_eq!(result.pieces[1].0, b);
                 assert_eq!(result.pieces[0].1.read, 0..32);
                 assert_eq!(result.pieces[1].1.read, 0..32);
-                assert_eq!(result.alternatives.len(), usize::from(!local));
+                assert_eq!(results.len() - 1, usize::from(!local));
             }
         }
         assert_ne!(xr(OT), xr(CTOT));
@@ -637,7 +752,7 @@ mod tests {
                 let q = query(arm, &raw);
                 let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
                 assert!(Profile::new(&arms[1], mode, &reference).valid(30..60));
-                let hit = resolve(&reference, mode, &arms, None, false).unwrap();
+                let hit = resolve(&reference, mode, &arms, false).remove(0);
                 assert_eq!(hit.class, Class::Split);
                 (hit.score, hit.pieces)
             });
@@ -682,7 +797,7 @@ mod tests {
                     reference: 0..24,
                     ops: vec![AlignedOp::Match { certain: true }; 24],
                 };
-                assert_eq!(neutral_hit(&q, &hit, &reference), 48);
+                assert_eq!(hit_scores(&q, &hit, &reference).0, 48);
             }
         }
         let q = query(OT, &b"AAG".repeat(8));
@@ -696,14 +811,7 @@ mod tests {
         let reference = reference(&[&raw[..36], &[b'A'; 28], &[b'G'; 64]].concat());
         let q = query(OT, &raw);
         let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
-        let result = resolve(
-            &reference,
-            AnalysisMode::MethDirectional,
-            &arms,
-            None,
-            false,
-        )
-        .unwrap();
+        let result = &resolve(&reference, AnalysisMode::MethDirectional, &arms, false)[0];
         assert_eq!(result.class, Class::Split);
         let uncertain: Vec<_> = result
             .pieces
@@ -720,14 +828,7 @@ mod tests {
         let reference = reference(&[[b'A'; 64], [b'G'; 64]].concat());
         let q = query(OT, &raw);
         let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
-        let result = resolve(
-            &reference,
-            AnalysisMode::MethDirectional,
-            &arms,
-            None,
-            false,
-        )
-        .unwrap();
+        let result = &resolve(&reference, AnalysisMode::MethDirectional, &arms, false)[0];
         assert_eq!(result.class, Class::Split);
         assert_eq!(
             result.score,
@@ -769,13 +870,6 @@ mod tests {
         let mode = AnalysisMode::MethDirectional;
         assert_eq!(d.evidence.cost, 0);
         assert!(Profile::new(&d, mode, &reference).valid(32..64));
-        assert!(resolve(&reference, mode, &[d], None, false).is_none());
-    }
-
-    #[test]
-    fn repeat_multiplicity_can_make_concordant_rescue_preferable() {
-        assert_eq!(mate_score(100, 134, 0, 32), (100, 102));
-        assert_eq!(mate_score(100, 134, 7, 32), (100, 99));
-        assert_eq!(mate_score(100, i32::MIN, usize::MAX, 32), (100, i32::MIN));
+        assert!(resolve(&reference, mode, &[d], false).is_empty());
     }
 }
