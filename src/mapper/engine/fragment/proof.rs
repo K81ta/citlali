@@ -8,12 +8,12 @@ use crate::mapper::engine::{
     residual, Arm, GenomicOrientation, MAX_BASES,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(in crate::mapper::engine) struct Column {
     /// R1 and R2 observation bits.
-    pub(super) reads: u8,
+    pub(in crate::mapper::engine) reads: u8,
     /// Minimum sequencing loss, even with an arbitrary reference.
-    pub(super) unavoidable: u8,
+    pub(in crate::mapper::engine) unavoidable: u8,
     /// Additional loss if the indexed representative changes symbol.
     pub(in crate::mapper::engine) extra: u8,
     // The opposite-alphabet refund can depend on a neighbouring base.
@@ -84,25 +84,29 @@ impl Column {
     }
 }
 
-pub(in crate::mapper::engine) struct Profile {
-    pub(in crate::mapper::engine) columns: Vec<Column>,
+pub(in crate::mapper::engine) struct Profile<'a> {
+    pub(in crate::mapper::engine) columns: &'a [Column],
     pub(in crate::mapper::engine) baseline: i32,
     pub(in crate::mapper::engine) perfect: i32,
     pub(in crate::mapper::engine) split: i32,
 }
 
-impl Profile {
+impl<'a> Profile<'a> {
     /// Charge edits on one read only. A zero weight lets a prepaid
     /// conflict disrupt a key for free, regardless of the allele chosen.
-    pub(in crate::mapper::engine) fn marginal(costs: impl Iterator<Item = u8>, split: i32) -> Self {
-        let columns = costs
-            .map(|extra| Column {
+    pub(in crate::mapper::engine) fn marginal(
+        scratch: &'a mut [Column; MAX_BASES],
+        costs: impl ExactSizeIterator<Item = u8>,
+        split: i32,
+    ) -> Self {
+        let columns = &mut scratch[..costs.len()];
+        for (c, extra) in columns.iter_mut().zip(costs) {
+            *c = Column {
                 reads: 1,
-                unavoidable: 0,
                 extra,
-                context: 0,
-            })
-            .collect::<Vec<_>>();
+                ..Column::default()
+            };
+        }
         Self {
             perfect: 2 * columns.len() as i32,
             columns,
@@ -111,11 +115,11 @@ impl Profile {
         }
     }
 
-    pub(super) fn new(columns: Vec<Column>, opening: i32) -> Self {
+    pub(in crate::mapper::engine) fn new(columns: &'a [Column], opening: i32) -> Self {
         let mut perfect = 0;
         let mut baseline = 0;
         let mut split = opening;
-        for &c in &columns {
+        for &c in columns {
             let b = i32::from(c.unavoidable);
             perfect += c.reward();
             baseline += b;
@@ -269,15 +273,12 @@ mod tests {
     #[test]
     fn adjacent_keys_can_share_an_affine_opening() {
         let p = Profile::new(
-            vec![
-                Column {
-                    reads: 1,
-                    unavoidable: 0,
-                    extra: 8,
-                    context: 0,
-                };
-                34
-            ],
+            &[Column {
+                reads: 1,
+                unavoidable: 0,
+                extra: 8,
+                context: 0,
+            }; 34],
             60,
         );
         assert_eq!(p.path_loss([0..17, 17..34].into_iter()), 14);
@@ -346,7 +347,7 @@ mod tests {
                             };
                             reads.push((orient(primary), other.map(orient)));
                         }
-                        let profile = Profile::new(columns, 26);
+                        let profile = Profile::new(&columns, 26);
                         let bounds: Vec<_> = (0..1usize << n)
                             .map(|bits| {
                                 profile.path_loss(

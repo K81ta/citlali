@@ -105,7 +105,11 @@ impl Query {
             if !d.capped || d.overflow || d.repeat_count > available {
                 continue;
             }
-            let profile = marginal.unwrap_or_else(|| self.joint.as_ref().unwrap().profile(s.arm));
+            let mut scratch = [fragment::Column::default(); MAX_BASES];
+            let joint = marginal
+                .is_none()
+                .then(|| self.profile(ctx, s.arm, &mut scratch));
+            let profile = marginal.or(joint.as_ref()).unwrap();
             let target = target + profile.baseline;
             let floor = self.perfect() - required - profile.baseline - STABLE;
             if floor <= 24 || target > profile.split || profile.loss(s.arm, &s.keys) >= target {
@@ -194,8 +198,12 @@ impl Query {
             if !d.capped || d.overflow || *budget == 0 {
                 continue;
             }
-            let proved = self.joint.as_ref().map_or(d.exhausted_cost, |joint| {
-                let profile = joint.profile(s.arm);
+            let mut scratch = [fragment::Column::default(); MAX_BASES];
+            let joint = self
+                .joint
+                .as_ref()
+                .map(|_| self.profile(ctx, s.arm, &mut scratch));
+            let proved = joint.as_ref().map_or(d.exhausted_cost, |profile| {
                 profile.loss(s.arm, &s.keys) - profile.baseline
             });
             if proved >= required {
@@ -234,10 +242,7 @@ impl Query {
                 continue;
             }
             let query = self.prepare(s.arm);
-            let baseline = self
-                .joint
-                .as_ref()
-                .map_or(0, |joint| joint.profile(s.arm).baseline);
+            let baseline = joint.as_ref().map_or(0, |p| p.baseline);
             let floor = (self.perfect() - required - baseline - STABLE).max(24);
             if (floor > 24 || run.cost > fallback) && self.screen(ctx, i, &query, &run, floor)? {
                 *budget -= run.cost;
@@ -344,7 +349,9 @@ impl Pipeline {
                 // The neutral alphabet has context-dependent free edits.
                 if ctx.mode != AnalysisMode::Meth && q.arms.iter().any(|a| a.decision.capped) {
                     let global = residual::global_split(ctx.mode, ctx.reference.base_count());
+                    let mut scratch = [fragment::Column::default(); MAX_BASES];
                     let profile = fragment::Profile::marginal(
+                        &mut scratch,
                         q.phred.iter().map(|&q| COSTS[usize::from(q)]),
                         global,
                     );

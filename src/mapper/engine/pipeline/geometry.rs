@@ -289,7 +289,9 @@ impl Geometry<'_> {
             {
                 continue;
             }
+            let mut scratch = [fragment::Column::default(); MAX_BASES];
             let profile = fragment::Profile::marginal(
+                &mut scratch,
                 e.bases.iter().enumerate().map(|(p, b)| {
                     let u = p.wrapping_sub(offsets[m]);
                     if u < len && charged[u] {

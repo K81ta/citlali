@@ -105,165 +105,147 @@ pub(super) fn split_ceiling(perfect: [i32; 2], fixed: i32, global: i32, disrupti
     shared_bound(perfect, [perfect[0] - global - disruption, fixed])
 }
 
-/// The two ends can cover different parts of a consensus. Reverse
-/// complementation exchanges the conversion alphabets, so at most two
-/// different physical profiles are needed, even for four search arms.
+// A regular high-quality agreement costs the same as the representative.
+// Store only the exceptions while choosing that representative.
 struct Correction {
     offset: u32,
     representative: (u8, u8),
     other: (u8, u8),
 }
 
+impl Correction {
+    fn column(&self, chemistry: ChemistryComparison) -> Column {
+        // U reverses to A. Relax its forward set to include T as well.
+        let obs = |(b, q)| Observation::new(if b == b'U' { b'T' } else { b }, q, chemistry);
+        Column::new(
+            obs(self.representative),
+            Some(obs(self.other)),
+            3,
+            chemistry,
+            false,
+        )
+    }
+}
+
 pub(super) struct Joint {
-    first: ChemistryComparison,
-    profile: Profile,
-    alternative: Option<Profile>,
+    len: usize,
     ends: [(u64, u64); 2],
     canonical: bool,
     corrections: Vec<Correction>,
     cuts: [usize; 2],
+    last: u8,
 }
 
 impl Joint {
-    pub(super) fn workspace_bytes(bases: usize, neutral: bool) -> usize {
-        // One prepared cost slice is live at a time. The variable length
-        // correction list can double in capacity on its final insertion.
-        size_of::<Self>().saturating_add(bases.saturating_mul(
-            (1 + usize::from(neutral)) * size_of::<Column>() + 1 + 2 * size_of::<Correction>(),
-        ))
+    pub(super) fn workspace_bytes(bases: usize) -> usize {
+        bases.max(4).saturating_mul(2 * size_of::<Correction>())
     }
 
-    pub(super) fn new(
-        ctx: MapperRunContext<'_>,
-        evidence: FragmentEvidenceView<'_, '_>,
-        raw: &[[Option<u32>; 2]],
-        bases: &[u8],
-        phred: &[u8],
-    ) -> Self {
-        use ChemistryComparison::*;
-        let first = match ctx.mode {
-            AnalysisMode::Dna => Dna,
-            AnalysisMode::MethDirectional | AnalysisMode::Meth => C2T,
-            AnalysisMode::MethPbat => G2A,
-        };
-        let global = residual::global_split(ctx.mode, ctx.reference.base_count());
-        let neutral = ctx.mode == AnalysisMode::Meth;
-        let mut ends = [(u64::MAX, 0); 2];
-        let mut canonical = true;
-        let mut corrections = Vec::new();
-        let mut cuts = [raw.len(); 2];
-        let mut ncuts = 0;
-        let mut columns = Vec::with_capacity(raw.len());
-        let mut second = neutral.then(|| Vec::with_capacity(raw.len()));
-        for (i, offsets) in raw.iter().enumerate() {
-            let rep = (bases[i], phred[i]);
-            let mut reads = 0;
-            for (m, &offset) in offsets.iter().enumerate() {
-                if let Some(x) = offset {
-                    reads |= 1 << m;
-                    ends[m].0 = ends[m].0.min(u64::from(x));
-                    ends[m].1 = ends[m].1.max(u64::from(x) + 1);
-                }
-            }
-            let other = if let [Some(x), Some(y)] = *offsets {
-                let get = |role, j: u32| {
-                    let r = evidence.read(role).unwrap();
-                    let b = r.sequence()[j as usize].to_ascii_uppercase();
-                    let b = if role == ReadRole::R2 {
-                        crate::output::complement_base(b)
-                    } else {
-                        b
-                    };
-                    (b, r.quality()[j as usize] - 33)
-                };
-                let left = get(ReadRole::R1, x);
-                Some(if left == rep {
-                    get(ReadRole::R2, y)
-                } else {
-                    left
-                })
-            } else {
-                None
-            };
-            if i > 0 && columns.last().is_some_and(|c: &Column| c.reads != reads) {
-                cuts[ncuts] = i;
-                ncuts += 1;
-            }
-            if let Some(other) = other
-                && (rep.0 != other.0 || rep.1 < 30)
-            {
-                corrections.push(Correction {
-                    offset: i as u32,
-                    representative: rep,
-                    other,
-                });
-            }
-            let regular = |b| matches!(b, b'A' | b'C' | b'G' | b'T');
-            canonical &= regular(rep.0) && other.is_none_or(|(b, _)| regular(b));
-            let column = |alphabet| {
-                let obs = |(b, q)| Observation::new(b, q, alphabet);
-                // U reverses to A. Giving it T's set also on the
-                // forward strand is a relaxation of the scoring alphabet.
-                let normalize = |(b, q)| (if b == b'U' { b'T' } else { b }, q);
-                let context = if neutral {
-                    Column::context(bases, i, alphabet)
-                } else {
-                    0
-                };
-                let mut col = Column::new(
-                    obs(normalize(rep)),
-                    other.map(normalize).map(obs),
-                    reads,
-                    alphabet,
-                    neutral && context == 0,
-                );
-                col.context = context;
-                col
-            };
-            columns.push(column(first));
-            if let Some(second) = &mut second {
-                second.push(column(G2A));
-            }
-        }
+    pub(super) fn new() -> Self {
         Self {
-            first,
-            profile: Profile::new(columns, global),
-            alternative: second.map(|v| Profile::new(v, global)),
-            ends,
-            canonical,
-            corrections,
-            cuts,
+            len: 0,
+            ends: [(u64::MAX, 0); 2],
+            canonical: true,
+            corrections: Vec::new(),
+            cuts: [0; 2],
+            last: 0,
         }
     }
 
-    pub(super) fn profile(&self, arm: Arm) -> &Profile {
-        if physical(arm) == self.first {
-            &self.profile
-        } else {
-            self.alternative.as_ref().unwrap()
+    pub(super) fn push(&mut self, raw: [Option<u32>; 2], rep: (u8, u8), other: Option<(u8, u8)>) {
+        let mut reads = 0;
+        for (m, offset) in raw.into_iter().enumerate() {
+            if let Some(x) = offset {
+                reads |= 1 << m;
+                self.ends[m].0 = self.ends[m].0.min(u64::from(x));
+                self.ends[m].1 = self.ends[m].1.max(u64::from(x) + 1);
+            }
         }
+        if self.last != reads && self.len != 0 {
+            self.cuts[usize::from(self.cuts[0] != 0)] = self.len;
+        }
+        self.last = reads;
+        let regular = |b| matches!(b, b'A' | b'C' | b'G' | b'T');
+        self.canonical &= regular(rep.0) && other.is_none_or(|(b, _)| regular(b));
+        if let Some(other) = other
+            && (rep.0 != other.0 || rep.1 < 30 || !regular(rep.0))
+        {
+            self.corrections.push(Correction {
+                offset: self.len as u32,
+                representative: rep,
+                other,
+            });
+        }
+        self.len += 1;
     }
 
     pub(super) fn perfect(&self) -> i32 {
-        self.profile.perfect
+        self.ends
+            .iter()
+            .map(|&(lo, hi)| 2 * hi.saturating_sub(lo) as i32)
+            .sum()
     }
 
-    pub(super) fn split_limit(&self) -> i32 {
-        let loss = self
-            .alternative
-            .as_ref()
-            .map_or(self.profile.split, |a| a.split.min(self.profile.split));
-        self.perfect() - loss
+    fn baseline(&self, chemistry: ChemistryComparison) -> i32 {
+        self.corrections
+            .iter()
+            .map(|c| i32::from(c.column(chemistry).unavoidable))
+            .sum()
     }
 
-    // Mapping masks on each read are intervals. Thus the set of reads
-    // present can change at most twice along a gapless fragment.
+    pub(super) fn split_limit(&self, ctx: MapperRunContext<'_>) -> i32 {
+        use ChemistryComparison::*;
+        let loss = |chem| {
+            self.corrections
+                .iter()
+                .map(|c| i32::from(c.column(chem).unavoidable.min(4)))
+                .sum::<i32>()
+        };
+        let prepaid = match ctx.mode {
+            AnalysisMode::Dna => loss(Dna),
+            AnalysisMode::MethDirectional => loss(C2T),
+            AnalysisMode::MethPbat => loss(G2A),
+            AnalysisMode::Meth => loss(C2T).min(loss(G2A)),
+        };
+        self.perfect() - residual::global_split(ctx.mode, ctx.reference.base_count()) - prepaid
+    }
+
+    pub(super) fn adjust(&self, bases: &[u8], arm: Arm, neutral: bool, extra: &mut [u8]) {
+        let chemistry = physical(arm);
+        for site in &self.corrections {
+            extra[site.offset as usize] = site.column(chemistry).extra;
+        }
+        if neutral || !self.canonical {
+            for (i, (&b, cost)) in bases.iter().zip(extra).enumerate() {
+                if !matches!(b, b'A' | b'C' | b'G' | b'T' | b'U')
+                    || (neutral
+                        && matches!(
+                            (chemistry, b),
+                            (ChemistryComparison::C2T, b'A')
+                                | (ChemistryComparison::G2A, b'T' | b'U')
+                        )
+                        && Column::context(bases, i, chemistry) == 0)
+                {
+                    *cost = 0;
+                }
+            }
+        }
+    }
+
+    pub(super) fn fill(&self, arm: Arm, columns: &mut [Column]) {
+        for site in &self.corrections {
+            columns[site.offset as usize].unavoidable = site.column(physical(arm)).unavoidable;
+        }
+    }
+
+    // Mapping masks are contiguous on each mate. The set of contributors
+    // changes at most twice along an ungapped alignment.
     pub(super) fn cuts(&self, reverse: bool) -> [usize; 2] {
+        let [a, b] = self.cuts.map(|cut| if cut == 0 { self.len } else { cut });
         if reverse {
-            let n = self.profile.columns.len();
-            [n - self.cuts[1], n - self.cuts[0]]
+            [self.len - b, self.len - a]
         } else {
-            self.cuts
+            [a, b]
         }
     }
 
@@ -276,7 +258,7 @@ impl Joint {
         evidence: FragmentEvidenceView<'_, '_>,
         h: &super::emit::Hypothesis,
     ) -> i32 {
-        let n = self.profile.columns.len();
+        let n = self.len;
         if self.canonical
             && let [s] = h.sources.as_slice()
             && s.intervals.iter().all(|r| r.is_match())
@@ -284,12 +266,10 @@ impl Joint {
         {
             let mut result = if h.score == 2 * n as i32 {
                 self.perfect()
-                    - self
-                        .profile(Arm {
-                            orientation: s.orientation,
-                            chemistry: s.chemistry,
-                        })
-                        .baseline
+                    - self.baseline(physical(Arm {
+                        orientation: s.orientation,
+                        chemistry: s.chemistry,
+                    }))
             } else {
                 let start = ctx.reference.contigs()[s.contig_id as usize].base_offset
                     + s.intervals[0].reference_start;

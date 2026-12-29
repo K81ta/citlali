@@ -142,7 +142,7 @@ struct Query {
     raw: Vec<Raw>,
     arms: Vec<Search>,
     single_role: bool,
-    joint: Option<Box<fragment::Joint>>,
+    joint: Option<fragment::Joint>,
     screened: Option<i32>,
     #[cfg(feature = "diagnostics")]
     injected: Vec<TruthAnchor>,
@@ -275,10 +275,11 @@ impl Search {
 
     // Clear both the single-edit guard and the actual whole-read margin.
     // MAX_TARGET limits the DP only, never an arm's eligibility.
-    fn target(&self, loss: i32, joint: Option<&fragment::Joint>) -> Option<usize> {
+    fn target(&self, loss: i32, q: &Query, ctx: MapperRunContext<'_>) -> Option<usize> {
         let target = (loss + MARGIN).max(9);
-        let proved = joint.map_or(self.decision.exhausted_cost, |joint| {
-            let profile = joint.profile(self.arm);
+        let proved = q.joint.as_ref().map_or(self.decision.exhausted_cost, |_| {
+            let mut scratch = [fragment::Column::default(); MAX_BASES];
+            let profile = q.profile(ctx, self.arm, &mut scratch);
             profile.loss(self.arm, &self.keys) - profile.baseline
         });
         (proved < target).then_some(target as usize)
@@ -473,8 +474,7 @@ impl Query {
             if !s.needs_work() {
                 continue;
             }
-            let Some(target) = s.target(s.loss().unwrap_or(self.perfect()), self.joint.as_deref())
-            else {
+            let Some(target) = s.target(s.loss().unwrap_or(self.perfect()), self, ctx) else {
                 continue;
             };
             let plan = s.plan(i, ctx, target, arm_budget(), self.joint.is_some());
@@ -504,7 +504,7 @@ impl Query {
         let budget = continuation_budget();
         for (i, s) in self.arms.iter().enumerate() {
             if s.needs_work()
-                && let Some(target) = s.target(loss, self.joint.as_deref())
+                && let Some(target) = s.target(loss, self, ctx)
             {
                 let arm = s.plan(i, ctx, target, budget, self.joint.is_some());
                 if arm.selected == 0 {
@@ -562,7 +562,13 @@ impl Query {
     /// A split rival can move its distant arm without forfeiting mate
     /// concordance. Only keys contained in that arm can seed this move.
     /// Query coordinates are physical, key coordinates reference-facing.
-    fn split_bound(&self, source: &AlignedSource, role: ReadRole, ceiling: i32) -> Option<i32> {
+    fn split_bound(
+        &self,
+        ctx: MapperRunContext<'_>,
+        source: &AlignedSource,
+        role: ReadRole,
+        ceiling: i32,
+    ) -> Option<i32> {
         let m = role.index();
         // A rival can shift a microhomologous junction. Only keys inside
         // the fixed part of the arm can force an edit there.
@@ -600,8 +606,9 @@ impl Query {
                     return None;
                 }
                 let mut costs = self.penalties(a.arm);
-                if let Some(joint) = &self.joint {
-                    let profile = joint.profile(a.arm);
+                if self.joint.is_some() {
+                    let mut scratch = [fragment::Column::default(); MAX_BASES];
+                    let profile = self.profile(ctx, a.arm, &mut scratch);
                     for (i, col) in profile.columns.iter().enumerate() {
                         let j = if a.arm.orientation == GenomicOrientation::Reverse {
                             self.raw.len() - 1 - i
@@ -624,6 +631,7 @@ impl Query {
 
     fn push(&mut self, evidence: FragmentEvidenceView<'_, '_>, raw: Raw) {
         let mut best = None;
+        let mut other = None;
         for role in ReadRole::ALL {
             let Some(offset) = raw[role.index()] else {
                 continue;
@@ -644,10 +652,17 @@ impl Query {
                 std::cmp::Reverse(i),
             );
             if best.is_none_or(|(old, _)| rank > old) {
-                best = Some((rank, b));
+                other = best.replace((rank, b)).map(|((_, q, _), b)| (b, q));
+            } else {
+                other = Some((b, q));
             }
         }
         let ((_, q, _), b) = best.unwrap();
+        if !self.single_role {
+            self.joint
+                .get_or_insert_with(fragment::Joint::new)
+                .push(raw, (b, q), other);
+        }
         self.raw.push(raw);
         self.bases.push(b);
         self.phred.push(q);
@@ -668,6 +683,46 @@ impl Query {
             out[j] = COSTS[usize::from(quality)];
         }
         out
+    }
+
+    fn weights(&self, arm: Arm, neutral: bool) -> [u8; MAX_BASES] {
+        let mut costs = [0; MAX_BASES];
+        for (extra, &q) in costs.iter_mut().zip(&self.phred) {
+            *extra = COSTS[usize::from(q)];
+        }
+        self.joint
+            .as_ref()
+            .unwrap()
+            .adjust(&self.bases, arm, neutral, &mut costs);
+        costs
+    }
+
+    fn profile<'a>(
+        &self,
+        ctx: MapperRunContext<'_>,
+        arm: Arm,
+        scratch: &'a mut [fragment::Column; MAX_BASES],
+    ) -> fragment::Profile<'a> {
+        let neutral = ctx.mode == AnalysisMode::Meth;
+        let extra = self.weights(arm, neutral);
+        let columns = &mut scratch[..self.raw.len()];
+        for (i, (col, r)) in columns.iter_mut().zip(&self.raw).enumerate() {
+            *col = fragment::Column {
+                reads: u8::from(r[0].is_some()) | (u8::from(r[1].is_some()) << 1),
+                extra: extra[i],
+                context: if neutral {
+                    fragment::Column::context(&self.bases, i, fragment::physical(arm))
+                } else {
+                    0
+                },
+                unavoidable: 0,
+            };
+        }
+        self.joint.as_ref().unwrap().fill(arm, columns);
+        fragment::Profile::new(
+            columns,
+            residual::global_split(ctx.mode, ctx.reference.base_count()),
+        )
     }
 
     fn prepare(&self, arm: Arm) -> Prepared {
@@ -906,7 +961,7 @@ impl Pipeline {
             + (MAX_BASES / 4) * size_of::<Key>();
         let observations = bases.saturating_mul(size_of::<Raw>() + 2);
         let profiles = if mates == 2 {
-            fragment::Joint::workspace_bytes(bases, mode == AnalysisMode::Meth)
+            fragment::Joint::workspace_bytes(bases)
         } else {
             0
         };
@@ -976,19 +1031,6 @@ impl Pipeline {
         jobs: &mut [Job<'_>],
         ctx: MapperRunContext<'_>,
     ) -> SearchResult<()> {
-        for job in &mut *jobs {
-            if let [q] = job.parts.as_mut_slice()
-                && !q.single_role
-            {
-                q.joint = Some(Box::new(fragment::Joint::new(
-                    ctx,
-                    FragmentEvidenceView::new(job.raw, &job.interpretation),
-                    &q.raw,
-                    &q.bases,
-                    &q.phred,
-                )));
-            }
-        }
         let count = jobs.iter().map(|j| j.parts.len()).sum();
         let mut reads = Vec::with_capacity(count);
         let mut ids = Vec::with_capacity(count);
@@ -1025,12 +1067,8 @@ impl Pipeline {
                         }
                         ids.push((i, m));
                         let mut read = q.prepare(arm);
-                        if let Some(joint) = &q.joint {
-                            let profile = joint.profile(arm);
-                            let mut costs = [0; MAX_BASES];
-                            for (dst, c) in costs.iter_mut().zip(&profile.columns) {
-                                *dst = c.extra;
-                            }
+                        if q.joint.is_some() {
+                            let mut costs = q.weights(arm, ctx.mode == AnalysisMode::Meth);
                             if orientation == GenomicOrientation::Reverse {
                                 costs[..q.bases.len()].reverse();
                             }
@@ -1121,7 +1159,8 @@ impl Choices {
                 // A representative key can break for no extra physical
                 // cost. Check against the joint winner, even on a clean
                 // early exit without any repeat list.
-                let profile = joint.profile(search.arm);
+                let mut scratch = [fragment::Column::default(); MAX_BASES];
+                let profile = q.profile(ctx, search.arm, &mut scratch);
                 let loss = profile.loss(search.arm, &search.keys);
                 let pending = search.keys.iter().any(|k| k.status == Status::Pending);
                 // Exhausting an arm leaves no more starts to nominate.
@@ -1215,7 +1254,7 @@ impl Choices {
         let whole = self.unseen;
         let ceiling = q.joint.as_ref().map_or_else(
             || q.perfect() - residual::global_split(ctx.mode, ctx.reference.base_count()),
-            |joint| joint.split_limit(),
+            |joint| joint.split_limit(ctx),
         );
         let Some(best) = self.hits.first().map(|h| h.score) else {
             return;
@@ -1228,7 +1267,7 @@ impl Choices {
         {
             hit.unseen = Some([whole; 2]);
             for source in &hit.sources {
-                let local = ReadRole::ALL.map(|role| q.split_bound(source, role, ceiling));
+                let local = ReadRole::ALL.map(|role| q.split_bound(ctx, source, role, ceiling));
                 self.unseen = self.unseen.max(local.into_iter().flatten().max());
                 hit.split_bounds.push(local);
             }
@@ -3036,7 +3075,7 @@ impl Pipeline {
                     split_bounds.resize(sources.len(), [None; 2]);
                     for (s, limit) in sources.iter().zip(&mut split_bounds) {
                         let limit = &mut limit[role.index()];
-                        *limit = q.split_bound(s, role, 0).map(|negative_loss| {
+                        *limit = q.split_bound(ctx, s, role, 0).map(|negative_loss| {
                             let separate = ceiling + negative_loss;
                             let Some(fixed) = fixed else { return separate };
                             let other = if role == ReadRole::R1 { q2 } else { q1 };

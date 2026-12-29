@@ -121,9 +121,9 @@ fn joint_key_limits_cover_enumerated_genomic_paths() {
                             }
                             let source = q.source(&reference, arm, start, lo..hi, &ops).unwrap();
                             let actual = fragment::score(ctx, evidence, &[source]);
-                            let joint =
-                                fragment::Joint::new(ctx, evidence, &q.raw, &q.bases, &q.phred);
-                            let profile = joint.profile(arm);
+                            let joint = q.joint.as_ref().unwrap();
+                            let mut scratch = [fragment::Column::default(); MAX_BASES];
+                            let profile = q.profile(ctx, arm, &mut scratch);
                             // Every synthetic key used here contains a documented
                             // mismatch, omitted base or gap. The oracle below also
                             // checks actual matching and nonmatching index symbols.
