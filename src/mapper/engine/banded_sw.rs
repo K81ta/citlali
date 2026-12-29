@@ -431,7 +431,7 @@ impl<'a> Band<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapper::proto_meth::{Arm, GenomicOrientation};
+    use crate::mapper::engine::{Arm, GenomicOrientation};
 
     fn check(raw: &[u8], reference: &[u8], shift: isize, costs: &[u8]) -> Option<Trace> {
         let arm = Arm {
@@ -604,6 +604,45 @@ mod tests {
                 })
                 .collect();
             check(&raw, &reference, shift, &costs);
+        }
+    }
+    #[test]
+    fn exhaustive_local_paths_agree_with_affine_alignment() {
+        // Enumerate operation strings starting at every possible pair of
+        // coordinates. A nonpositive prefix can always be discarded locally.
+        fn extend(q: &[u8], r: &[u8], score: i32, gap: u8) -> i32 {
+            if q.is_empty() || r.is_empty() {
+                return score;
+            }
+            let mut best = score;
+            for (op, a, b, delta) in [
+                (0, 1, 1, if q[0] == r[0] { 2 } else { -6 }),
+                (1, 1, 0, if gap == 1 { -2 } else { -8 }),
+                (2, 0, 1, if gap == 2 { -2 } else { -8 }),
+            ] {
+                if score + delta > 0 {
+                    best = best.max(extend(&q[a..], &r[b..], score + delta, op));
+                }
+            }
+            best
+        }
+        let template = b"AGTGAATGGATA";
+        for at in 0..=template.len() {
+            for insert in [b"A".as_slice(), b"TT"] {
+                let changed = [&template[..at], insert, &template[at..]].concat();
+                for (q, r) in [
+                    (template.as_slice(), changed.as_slice()),
+                    (&changed, template),
+                ] {
+                    let mut best = 0;
+                    for i in 0..q.len() {
+                        for j in 0..r.len() {
+                            best = best.max(extend(&q[i..], &r[j..], 0, 0));
+                        }
+                    }
+                    assert_eq!(check(q, r, 0, &vec![8; q.len()]).unwrap().score, best);
+                }
+            }
         }
     }
 }

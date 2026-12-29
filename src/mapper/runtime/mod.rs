@@ -22,7 +22,7 @@ mod preparation;
 mod worker;
 pub(crate) use preparation::{ChunkPreparation, OrderedSink};
 pub(crate) use worker::ProjectionScratch;
-use worker::{DiscoveryAdmission, MappedFragmentWork, MappingWorkers, WorkerScratch};
+use worker::{MappedFragmentWork, MappingWorkers, WorkerScratch};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
 const SCHEDULER_PROGRESS_RESERVE_BYTES: usize = 256 * 1024;
@@ -177,8 +177,7 @@ fn run_with_window<P: ChunkPreparation>(
         },
         progress_reserve_bytes: progress,
         memory: &memory,
-        proto_stats: crate::mapper::proto_meth::stats::Stats::enabled(),
-        discovery_admission: DiscoveryAdmission::new(),
+        mapper_stats: crate::mapper::engine::stats::Stats::enabled(),
         cancelled: &cancelled,
     };
     if active_workers == 1 {
@@ -221,7 +220,7 @@ fn run_with_window<P: ChunkPreparation>(
             &mut |chunk| sink.chunk(chunk).map_err(RuntimeError::Sink),
         )?;
     }
-    if let Some(stats) = &workers.proto_stats {
+    if let Some(stats) = &workers.mapper_stats {
         stats.report();
     }
     let memory = memory.snapshot();
@@ -451,7 +450,6 @@ struct StopWorkers<'a, 'ctx> {
 impl Drop for StopWorkers<'_, '_> {
     fn drop(&mut self) {
         self.window.stop(self.workers.cancelled);
-        self.workers.discovery_admission.wake_waiters();
     }
 }
 
@@ -1156,8 +1154,7 @@ mod tests {
             config: config(64 << 20),
             progress_reserve_bytes: 0,
             memory: &memory,
-            proto_stats: None,
-            discovery_admission: super::DiscoveryAdmission::new(),
+            mapper_stats: None,
             cancelled: &stop,
         };
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1414,8 +1411,7 @@ mod tests {
             },
             progress_reserve_bytes: 0,
             memory: &memory,
-            proto_stats: None,
-            discovery_admission: super::DiscoveryAdmission::new(),
+            mapper_stats: None,
             cancelled: &stop,
         };
         let mut batch = super::InputBatch::default();

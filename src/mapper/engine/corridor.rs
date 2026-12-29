@@ -470,7 +470,7 @@ impl Corridor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapper::proto_meth::{Arm, GenomicOrientation};
+    use crate::mapper::engine::{Arm, GenomicOrientation};
     use std::sync::OnceLock;
 
     const ARM: Arm = Arm {

@@ -324,27 +324,6 @@ impl CapturedFragmentRecord<&[u8]> {
     }
 }
 
-impl CapturedFragmentRecord {
-    /// The unrestricted solver owns its reads. Return its selected intervals
-    /// with the original FASTQ slices so both solvers use the same projection.
-    pub(crate) fn reborrow(
-        self,
-        raw: crate::input::FragmentView<'_>,
-    ) -> CapturedFragmentRecord<&[u8]> {
-        let mut bytes = std::iter::once(raw.r1().identity())
-            .chain(raw.reads().flat_map(|r| [r.sequence(), r.quality()]));
-        CapturedFragmentRecord {
-            record: self.record.map_bytes(|owned| {
-                let slice = bytes.next().unwrap();
-                debug_assert_eq!(slice, owned);
-                slice
-            }),
-            #[cfg(any(test, feature = "diagnostics"))]
-            evidence: self.evidence,
-        }
-    }
-}
-
 impl FragmentRecord {
     /// Heap capacity still owned once capture finishes.
     pub(crate) fn owned_heap_bytes(&self) -> usize {

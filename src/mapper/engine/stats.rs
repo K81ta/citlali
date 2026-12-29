@@ -10,10 +10,9 @@ pub(crate) struct Events {
     pub reopen: bool,
     pub intersection: bool,
     pub exhausted: bool,
-    pub fallback: bool,
 }
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 7] = [
     "certificate_early_exit",
     "dp_invocation",
     "corridor_rescue",
@@ -21,7 +20,6 @@ const NAMES: [&str; 8] = [
     "reopen",
     "tag_intersection",
     "repeat_exhausted",
-    "fallback",
 ];
 
 #[derive(Default)]
@@ -40,7 +38,6 @@ impl Counts {
             events.reopen,
             events.intersection,
             events.exhausted,
-            events.fallback,
         ]) {
             *count += u64::from(flag);
         }

@@ -2075,7 +2075,7 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         gap: u64,
         events: &mut Events,
-    ) -> Option<CapturedFragmentRecord<&'a [u8]>> {
+    ) -> CapturedFragmentRecord<&'a [u8]> {
         let dna = ctx.mode == AnalysisMode::Dna;
         let dp = self.corridor.dp_calls();
         let mut job = job;
@@ -2198,7 +2198,7 @@ impl Pipeline {
             limited_overlap && !events.reopen,
         );
         events.split = record.as_record().sources.len() > 1;
-        Some(record)
+        record
     }
 }
 
@@ -2700,7 +2700,7 @@ mod tests {
                 let score = merged_score(&merged.hits[0]);
                 assert_eq!(score == reopen_ceiling(raw, &open), exact);
                 let mut events = Events::default();
-                pipeline.finish(job, ctx, 500, &mut events).unwrap();
+                pipeline.finish(job, ctx, 500, &mut events);
                 assert_eq!(events.reopen, !exact);
             }
         }
@@ -2874,13 +2874,116 @@ mod tests {
             let raw = batch.fragment(0).unwrap();
             let mut job = Job::new(raw, interpreter.interpret_meth(raw));
             pipeline.search(std::slice::from_mut(&mut job), ctx);
-            let record = pipeline
-                .finish(job, ctx, 1000, &mut Events::default())
-                .unwrap();
+            let record = pipeline.finish(job, ctx, 1000, &mut Events::default());
             let r = record.as_record();
             assert!(r.equal_best_distinct_identity);
             assert_eq!(r.mapq, 0);
             assert!(r.sources[0].acceptance.is_none());
         }
+    }
+    #[test]
+    fn separated_mates_require_compatible_nonoverlapping_spans() {
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm {
+                orientation,
+                chemistry: ChemistryComparison::C2T,
+            };
+            let source = |start| {
+                emit::source(
+                    0,
+                    arm,
+                    vec![AlignedInterval {
+                        op: MATCH,
+                        length: 30,
+                        read_start: [Some(0), None],
+                        reference_start: start,
+                    }],
+                )
+            };
+            let left = source(100);
+            let agrees = |right: &AlignedSource| {
+                if orientation == GenomicOrientation::Forward {
+                    agreement(&left, right, 10)
+                } else {
+                    agreement(right, &left, 10)
+                }
+            };
+            for start in 99..=142 {
+                assert_eq!(agrees(&source(start)), (130..=140).contains(&start));
+            }
+            let mut right = source(130);
+            right.contig_id = 1;
+            assert!(!agrees(&right));
+            right = source(130);
+            right.chemistry = ChemistryComparison::G2A;
+            assert!(!agrees(&right));
+            right = source(130);
+            right.orientation = if orientation == GenomicOrientation::Forward {
+                GenomicOrientation::Reverse
+            } else {
+                GenomicOrientation::Forward
+            };
+            assert!(!agrees(&right));
+        }
+    }
+
+    #[test]
+    fn overlap_projection_preserves_gaps_certainty_and_raw_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let root = dir.path().join("idx");
+        std::fs::write(&fasta, b">x\nACGTACGTACGTACGTACGT\n").unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let q = Query {
+            raw: (0..10).map(|i| [Some(i), Some(9 - i)]).collect(),
+            ..Default::default()
+        };
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::Dna,
+        };
+        let project = |certain| {
+            let ops = [
+                MATCH,
+                MATCH,
+                AlignedOp::Match { certain },
+                AlignedOp::Insertion,
+                AlignedOp::Insertion,
+                AlignedOp::Deletion,
+                MATCH,
+            ];
+            q.source(&reference, arm, 10, 2..8, &ops).unwrap().intervals
+        };
+        let interval = |op, length, raw: Option<u32>, reference_start| AlignedInterval {
+            op,
+            length,
+            read_start: [raw, raw.map(|raw| 9 - raw)],
+            reference_start,
+        };
+        let matched = |certain| AlignedOp::Match { certain };
+        let gaps = [
+            interval(AlignedOp::Insertion, 2, Some(5), 13),
+            interval(AlignedOp::Deletion, 1, None, 13),
+        ];
+        assert_eq!(
+            project(false),
+            [
+                interval(matched(true), 2, Some(2), 10),
+                interval(matched(false), 1, Some(4), 12),
+                gaps[0],
+                gaps[1],
+                interval(matched(true), 1, Some(7), 14),
+            ]
+        );
+        assert_eq!(
+            project(true),
+            [
+                interval(matched(true), 3, Some(2), 10),
+                gaps[0],
+                gaps[1],
+                interval(matched(true), 1, Some(7), 14),
+            ]
+        );
     }
 }

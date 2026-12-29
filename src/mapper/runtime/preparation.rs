@@ -70,7 +70,7 @@ impl ChunkPreparation for KeepRecords {
         record_memory.ensure(record.as_record().owned_heap_bytes())?;
         chunk.records.push(MappedFragmentWork {
             record,
-            record_memory,
+            _record_memory: record_memory,
         });
         Ok(())
     }

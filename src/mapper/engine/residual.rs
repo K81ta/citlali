@@ -519,7 +519,7 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapper::proto_meth::{corridor::Corridor, verify::Outcome};
+    use crate::mapper::engine::{corridor::Corridor, verify::Outcome};
 
     const OT: Arm = Arm {
         orientation: GenomicOrientation::Forward,

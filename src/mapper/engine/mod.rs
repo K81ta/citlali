@@ -41,3 +41,6 @@ pub(crate) type Penalties = [u8; 256];
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod regression;

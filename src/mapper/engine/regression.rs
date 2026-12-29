@@ -1,0 +1,598 @@
+use super::{
+    pipeline::{Job, Pipeline},
+    stats::Events,
+};
+use crate::fragment::FragmentEvidenceView;
+use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+use crate::fragment_record::GenomicOrientation;
+use crate::fragment_record::{AnalysisMode, PhysicalResolution};
+use crate::input::{FastqInput, InputReader};
+use crate::mapper::align::{ComparisonPolicy, MethConversion};
+use crate::mapper::policy::ProductionMappingPolicy;
+use crate::mapper::runtime::run_captured_records;
+use crate::mapper::runtime::{MapperRunContext, RuntimeConfig};
+use crate::reference::CanonicalReference;
+use crate::runtime::memory::MemoryBudget;
+use crate::search::{SearchIndex, SearchSpace};
+use std::fs;
+fn config(context: MapperRunContext<'_>) -> RuntimeConfig {
+    let policy =
+        ProductionMappingPolicy::for_reference(context.mode, context.reference.base_count());
+    RuntimeConfig {
+        worker_count: 1,
+        input_batch_byte_target: 128,
+        memory_budget_bytes: 64 << 20,
+        score_policy: policy.score,
+        search_policy: super::super::policy::SearchPolicy {
+            validity_floor: policy.validity_floor,
+            ..Default::default()
+        },
+    }
+}
+
+fn random(n: usize) -> Vec<u8> {
+    let mut state = 7143183u64;
+    (0..n)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGT"[(state >> 32) as usize % 4]
+        })
+        .collect()
+}
+
+fn rc(bases: &[u8]) -> Vec<u8> {
+    bases
+        .iter()
+        .rev()
+        .map(|&b| crate::output::complement_base(b))
+        .collect()
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    reference: CanonicalReference,
+    indexes: Vec<SearchIndex>,
+}
+
+impl Fixture {
+    fn new(bases: &[u8]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let root = dir.path().join("ref");
+        fs::write(
+            &fasta,
+            [&b">first\nTGC\n>target\n"[..], bases, b"\n"].concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = SearchSpace::ALL
+            .into_iter()
+            .rev()
+            .map(|s| SearchIndex::open(&root, s, &reference).unwrap())
+            .collect();
+        Self {
+            dir,
+            reference,
+            indexes,
+        }
+    }
+
+    fn context(&self, mode: AnalysisMode) -> MapperRunContext<'_> {
+        MapperRunContext {
+            reference: &self.reference,
+            index: &self.indexes,
+            mode,
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+        }
+    }
+
+    fn input(&self, pairs: &[(&[u8], &[u8])]) -> FastqInput {
+        let paths = ["one.fq", "two.fq"].map(|name| self.dir.path().join(name));
+        for (i, path) in paths.iter().enumerate() {
+            let mut bytes = Vec::new();
+            for (j, &(first, second)) in pairs.iter().enumerate() {
+                let seq = [first, second][i];
+                bytes.extend(format!("@pair{j}\n").bytes());
+                bytes.extend(seq);
+                bytes.extend(b"\n+\n");
+                bytes.extend(vec![b'I'; seq.len()]);
+                bytes.push(b'\n');
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        FastqInput::paired(&paths[0], &paths[1])
+    }
+}
+#[test]
+fn inferred_overlap_round_trips_and_projects_in_both_directions() {
+    use crate::fragment_record::{
+        artifact::{ArtifactMetadata, ArtifactReader, ArtifactWriter, FORMAT_VERSION},
+        LibraryMetadata, RunSemanticCatalog,
+    };
+    use crate::output::bam::{BamConsumer, BamInput, BamOutputConfig};
+    use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
+    let bases = random(400);
+    let fixture = Fixture::new(&bases);
+    let mut context = fixture.context(AnalysisMode::Dna);
+    context.interpreter = context.interpreter.with_primer_lengths([3, 5]);
+    let left = &bases[30..130];
+    let right = rc(&bases[122..222]);
+    let input = fixture.input(&[(left, &right), (&right, left)]);
+    let batch = InputReader::new(vec![input], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let catalog = RunSemanticCatalog::new(
+        fixture.reference.reference_id(),
+        context.mode,
+        LibraryMetadata::new(true, Default::default()),
+    )
+    .unwrap();
+    let metadata = ArtifactMetadata::new(&catalog, &fixture.reference, &memory).unwrap();
+    let path = fixture.dir.path().join("paired.citlali-fragments");
+    assert_eq!(FORMAT_VERSION, 9);
+    let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
+    let mut expected = Vec::new();
+    for raw in batch.fragments() {
+        let interpretation = context.interpreter.interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        assert_eq!(evidence.physical_overlap(), None);
+        let mut pipeline = Pipeline::default();
+        let mut job = Job::new(raw, interpretation);
+        pipeline.search(std::slice::from_mut(&mut job), context);
+        let captured = pipeline
+            .finish(job, context, 1000, &mut Events::default())
+            .into_owned();
+        assert_eq!(captured.evidence().sources.len(), 1);
+        let record = captured.into_record();
+        assert_eq!(
+            record.physical.resolution,
+            PhysicalResolution::ReferenceSupported
+        );
+        assert_eq!(record.physical.fragment_length, Some(192));
+        let source = &record.sources[0];
+        assert_eq!(source.intervals.len(), 3);
+        assert_eq!(source.intervals[1].length, 8);
+        assert!(source.intervals[1].read_start.iter().all(Option::is_some));
+        assert_eq!(
+            source.reference_range(),
+            if raw.ordinal() == 0 { 33..217 } else { 35..219 }
+        );
+        record.validate().unwrap();
+        record.validate_bases().unwrap();
+        record.validate_reference_bounds(&metadata.contigs).unwrap();
+        writer.push(&record).unwrap();
+        expected.push(record);
+    }
+    writer.complete().unwrap();
+    let spill = SpillDiskTracker::new();
+    let consumer = BamConsumer::new(
+        context.reference,
+        &catalog,
+        BamInput::Archive,
+        BamOutputConfig {
+            bam_path: fixture.dir.path().join("reads.bam"),
+            compression_level: 1,
+            output_threads: 1,
+            external_sort: ExternalSortConfig {
+                temp_root: fixture.dir.path().into(),
+                run_budget_divisor: 2,
+                merge_fan_in: 4,
+            },
+        },
+        &memory,
+        &spill,
+    )
+    .unwrap();
+    let mut reader = ArtifactReader::open(&path, context.reference, &memory).unwrap();
+    for record in expected {
+        let decoded = reader.next_record().unwrap().unwrap();
+        assert_eq!(*decoded, record);
+        let projected = consumer.projector().project(&decoded).unwrap();
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected, consumer.projector().project(&record).unwrap());
+    }
+    assert!(reader.next_record().unwrap().is_none());
+}
+
+#[test]
+fn mixed_native_records_are_independent_of_workers_budget_and_batches() {
+    let bases = random(512);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let right = rc(&bases[300..400]);
+    let overlap = rc(&bases[100..200]);
+    let mut clipped = bases[50..150].to_vec();
+    for base in &mut clipped[..6] {
+        *base = crate::output::complement_base(*base);
+    }
+    let pairs = [
+        (&bases[50..150], right.as_slice()),
+        (b"NNNNNN", b"NNNNNN"),
+        (&bases[50..150], &overlap),
+        (&clipped, &right),
+    ]
+    .repeat(40);
+    let source = fixture.input(&pairs);
+    let mut expected = None;
+    for (workers, memory, batch) in [
+        (1, 4 << 20, 1),
+        (2, 64 << 20, 128),
+        (8, 64 << 20, 128),
+        (8, 4 << 20, 24576),
+        (8, 64 << 20, 24576),
+    ] {
+        let mut runtime = config(context);
+        runtime.worker_count = workers;
+        runtime.memory_budget_bytes = memory;
+        runtime.input_batch_byte_target = batch;
+        let mut records = Vec::new();
+        let stats = run_captured_records(vec![source.clone()], context, runtime, |record| {
+            records.push(record.into_record());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stats.memory.current_bytes, 0);
+        assert!(stats.memory.peak_bytes <= memory);
+        assert_eq!(records.len(), pairs.len());
+        assert_eq!(records[0].mapq, 60);
+        assert!(records[1].sources.is_empty());
+        assert_eq!(
+            records[2].physical.resolution,
+            PhysicalResolution::DirectOverlap
+        );
+        assert_eq!(records[2].mapq, 60);
+        let first = &records[3].sources[0].intervals[0];
+        assert_eq!(first.read_start, [Some(6), None]);
+        assert_eq!(first.length, 94);
+        assert_eq!(first.reference_start, 56);
+        assert_eq!(&records, expected.get_or_insert_with(|| records.clone()));
+    }
+}
+
+#[test]
+fn shifted_dna_clips_recover_gaps_in_both_orientations() {
+    use crate::fragment_record::AlignedOp;
+    let bases = random(500);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    for end in [210, 330] {
+        for op in [AlignedOp::Deletion, AlignedOp::Insertion] {
+            let mut fragment = bases[50..end].to_vec();
+            let pos = if op == AlignedOp::Deletion {
+                fragment.drain(18..20);
+                68
+            } else {
+                let i = fragment.len() - 16;
+                fragment.splice(i..i, *b"CC");
+                end - 16
+            };
+            let left = &fragment[..100];
+            let right = rc(&fragment[fragment.len() - 100..]);
+            let input = fixture.input(&[(left, &right), (&right, left)]);
+            let mut orientations = Vec::new();
+            run_captured_records(vec![input], context, config(context), |captured| {
+                let record = captured.as_record();
+                assert_eq!(
+                    record.physical.resolution == PhysicalResolution::DirectOverlap,
+                    end == 210
+                );
+                let source = record
+                    .sources
+                    .iter()
+                    .find(|s| s.intervals.iter().any(|i| i.op == op))
+                    .expect("clipped end should be recovered as a gap");
+                let gap = source.intervals.iter().find(|i| i.op == op).unwrap();
+                assert_eq!((gap.reference_start, gap.length), (pos as u64, 2));
+                assert_eq!(source.contig_id, 1);
+                orientations.push(source.orientation);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                orientations,
+                [GenomicOrientation::Forward, GenomicOrientation::Reverse]
+            );
+        }
+    }
+}
+
+#[test]
+fn shifted_repeat_keeps_the_original_location_in_the_gapped_search() {
+    use crate::fragment_record::AlignedOp;
+
+    let mut bases = random(21_000);
+    let origin = 20_009;
+    let mut read = bases[origin..origin + 102].to_vec();
+    read.drain(18..20);
+    // Put both ends behind repeated partial matches in the word index.
+    bases[origin - 8..origin].fill(b'T');
+    bases[origin + 102..origin + 110].fill(b'T');
+    for i in 0..20 {
+        let left = 100 + i * 150;
+        let right = 10_000 + left;
+        bases[left - 8..left].fill(b'A');
+        bases[left..left + 65].copy_from_slice(&read[..65]);
+        bases[right + 35..right + 100].copy_from_slice(&read[35..]);
+        bases[right + 100..right + 108].fill(b'A');
+    }
+    // A competing copy matches through the middle but misses both end
+    // windows. The gapped alignment must still beat this copy.
+    bases[100..200].copy_from_slice(&read);
+    for i in [4, 47, 88] {
+        bases[100 + i] = crate::output::complement_base(read[i]);
+    }
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let input = fixture.input(&[(&read, &rc(&read))]);
+    let mut placements = Vec::new();
+    run_captured_records(vec![input], context, config(context), |captured| {
+        let record = captured.as_record();
+        assert_eq!(
+            record.physical.resolution,
+            PhysicalResolution::DirectOverlap
+        );
+        let source = &record.sources[0];
+        let intervals = &source.intervals;
+        placements.push((source.contig_id, intervals[0].reference_start));
+        let gap = intervals.iter().find(|i| i.op == AlignedOp::Deletion);
+        assert_eq!(
+            gap.map(|i| (i.reference_start, i.length)),
+            Some((20_027, 2))
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(placements, [(1, origin as u64)]);
+}
+
+#[test]
+fn noisy_terminal_gaps_survive_overlap_refinement_in_both_orientations() {
+    use crate::fragment_record::AlignedOp;
+
+    let bases = random(500);
+    let fixture = Fixture::new(&bases);
+    let context = fixture.context(AnalysisMode::Dna);
+    let mut deletion = bases[50..162].to_vec();
+    deletion.drain(94..96);
+    let mut insertion = bases[50..159].to_vec();
+    insertion.insert(94, b'A');
+    for (fragment, op, length) in [
+        (deletion, AlignedOp::Deletion, 2),
+        (insertion, AlignedOp::Insertion, 1),
+    ] {
+        let left = &fragment[..100];
+        let mut right = rc(&fragment[10..]);
+        // Errors at both ends of the unshared tail interrupt terminal extension.
+        for i in [0, 9] {
+            right[i] = crate::output::complement_base(right[i]);
+        }
+        let input = fixture.input(&[(left, &right), (&right, left)]);
+        let mut placements = Vec::new();
+        run_captured_records(vec![input], context, config(context), |captured| {
+            let record = captured.as_record();
+            assert_eq!(
+                record.physical.resolution,
+                PhysicalResolution::DirectOverlap
+            );
+            let source = &record.sources[0];
+            assert_eq!(source.contig_id, 1);
+            assert_eq!(source.intervals[0].reference_start, 50);
+            let gap = source.intervals.iter().find(|i| i.op == op);
+            placements.push((
+                source.orientation,
+                gap.map(|i| (i.reference_start, i.length)),
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            placements,
+            [
+                (GenomicOrientation::Forward, Some((144, length))),
+                (GenomicOrientation::Reverse, Some((144, length))),
+            ],
+            "{op:?}"
+        );
+    }
+}
+fn reverse_complement(bases: &[u8]) -> Vec<u8> {
+    bases
+        .iter()
+        .rev()
+        .map(|b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            _ => unreachable!(),
+        })
+        .collect()
+}
+fn fastq(path: &std::path::Path, sequence: &[u8]) {
+    std::fs::write(
+        path,
+        [
+            b"@truth\n".as_slice(),
+            sequence,
+            b"\n+\n",
+            &vec![b'I'; sequence.len()],
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+}
+#[test]
+fn known_origins_survive_search_and_select_the_true_fragment() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut random = 562_u64;
+    let reference_bases: Vec<_> = (0..256)
+        .map(|_| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGT"[(random >> 62) as usize]
+        })
+        .collect();
+    let fasta = temp.path().join("truth.fa");
+    let artifact = temp.path().join("reference");
+    std::fs::write(
+        &fasta,
+        [b">truth\n".as_slice(), &reference_bases, b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &artifact).unwrap();
+    let reference = CanonicalReference::open(&artifact).unwrap();
+    let indexes: Vec<_> = crate::search::SearchSpace::ALL
+        .into_iter()
+        .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap())
+        .collect();
+    use AnalysisMode::{Dna, Meth, MethDirectional, MethPbat};
+    use ComparisonPolicy::Meth as Chemical;
+    use GenomicOrientation::{Forward, Reverse};
+    use MethConversion::{C2T, G2A};
+    let mut checked = 0;
+    for (mode, orientation, comparison) in [
+        (Dna, Forward, ComparisonPolicy::Dna),
+        (Dna, Reverse, ComparisonPolicy::Dna),
+        (Meth, Forward, Chemical(C2T)),
+        (Meth, Forward, Chemical(G2A)),
+        (Meth, Reverse, Chemical(C2T)),
+        (Meth, Reverse, Chemical(G2A)),
+        (MethDirectional, Forward, Chemical(C2T)),
+        (MethDirectional, Reverse, Chemical(G2A)),
+        (MethPbat, Forward, Chemical(G2A)),
+        (MethPbat, Reverse, Chemical(C2T)),
+    ] {
+        for layout in 0..3 {
+            let length = match layout {
+                0 => 32,
+                1 => 48,
+                _ => 96,
+            };
+            let mut fragment = reference_bases[64..64 + length].to_vec();
+            for b in &mut fragment {
+                if comparison == Chemical(C2T) && *b == b'C' {
+                    *b = b'T';
+                }
+                if comparison == Chemical(G2A) && *b == b'G' {
+                    *b = b'A';
+                }
+            }
+            if orientation == Reverse {
+                fragment = reverse_complement(&fragment);
+            }
+            let r1 = temp.path().join("r1.fq");
+            let r2 = temp.path().join("r2.fq");
+            fastq(&r1, &fragment[..32]);
+            let source = if layout == 0 {
+                FastqInput::single(r1)
+            } else {
+                fastq(&r2, &reverse_complement(&fragment[length - 32..]));
+                FastqInput::paired(r1, r2)
+            };
+            let context = MapperRunContext {
+                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+                mode,
+                reference: &reference,
+                index: &indexes,
+            };
+            run_captured_records(vec![source], context, config(context), |captured| {
+                let record = captured.as_record();
+                assert!(!record.equal_best_distinct_identity);
+                assert_eq!(record.sources.len(), 1);
+                let s = &record.sources[0];
+                assert_eq!(s.contig_id, 0);
+                assert_eq!(s.orientation, orientation);
+                assert_eq!(
+                    s.chemistry,
+                    crate::mapper::finalizer::chemistry_comparison(comparison)
+                );
+                let mut seen = [vec![], vec![]];
+                for (raw, pos) in s.columns() {
+                    for (mate, offset) in raw.into_iter().enumerate() {
+                        if let Some(offset) = offset {
+                            let physical = if mate == 0 {
+                                offset
+                            } else {
+                                length as u64 - 1 - offset
+                            };
+                            let expected = if orientation == Forward {
+                                physical
+                            } else {
+                                length as u64 - 1 - physical
+                            };
+                            assert_eq!(pos, Some(64 + expected));
+                            seen[mate].push(offset);
+                        }
+                    }
+                }
+                for (mate, offsets) in seen.iter_mut().enumerate() {
+                    offsets.sort_unstable();
+                    let count = if mate == 1 && layout == 0 { 0 } else { 32 };
+                    assert_eq!(*offsets, (0..count).collect::<Vec<_>>());
+                }
+                checked += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(checked, 30);
+}
+use crate::mapper::finalizer::build_record_shell;
+fn adapter_pair(a: &[u8], b: &[u8]) -> crate::input::InputBatch {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second] = ["one.fq", "two.fq"].map(|name| dir.path().join(name));
+    fastq(&first, a);
+    fastq(&second, b);
+    InputReader::new(vec![FastqInput::paired(first, second)], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap()
+}
+#[test]
+fn a_mate_made_of_adapter_does_not_shorten_its_partner() {
+    let adapter = b"AGATCGGA";
+    let batch = adapter_pair(adapter, b"CCGGTTAA");
+    let raw = batch.fragment(0).unwrap();
+    let input = FragmentInterpreter::new([MateAdapter::Sequence(adapter), MateAdapter::None])
+        .interpret(raw);
+    let evidence = FragmentEvidenceView::new(raw, &input);
+    let record = build_record_shell(evidence);
+    let facts = record.physical;
+    assert_eq!(facts.resolution, PhysicalResolution::AdapterSupported);
+    assert_eq!(facts.fragment_length, None);
+    assert_eq!(record.r1.template_end, 0);
+    assert_eq!(record.r2.unwrap().template_end, 8);
+}
+
+#[test]
+fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
+    let adapter = b"AGATCGGA";
+    let batch = adapter_pair(b"TTAAAGATCGGA", b"TTAA");
+    let raw = batch.fragment(0).unwrap();
+    for (profile, expected) in [
+        (
+            [MateAdapter::Sequence(adapter), MateAdapter::None],
+            PhysicalResolution::AdapterSupported,
+        ),
+        (
+            [MateAdapter::None; 2],
+            PhysicalResolution::ReferenceSupported,
+        ),
+    ] {
+        let input = FragmentInterpreter::new(profile).interpret(raw);
+        let evidence = FragmentEvidenceView::new(raw, &input);
+        let chosen = evidence.resolved_interpretation(4);
+        let selected = FragmentEvidenceView::new(raw, &chosen);
+        let record = build_record_shell(selected);
+        assert_eq!(record.physical.resolution, expected);
+        assert_eq!(record.physical.fragment_length, Some(4));
+        assert_eq!(record.r1.template_end, 4);
+        assert_eq!(record.r2.unwrap().template_end, 4);
+    }
+}
