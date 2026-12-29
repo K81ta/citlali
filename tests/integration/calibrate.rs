@@ -89,6 +89,16 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         }
         let placements = fs::read_to_string(out.join("calibrate-placements.tsv")).unwrap();
         assert_eq!(placements.lines().count(), 2);
+        let row: Vec<_> = placements.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(
+            row[6].parse::<u64>().unwrap(),
+            row[9..]
+                .iter()
+                .map(|n| n.parse::<u64>().unwrap())
+                .sum::<u64>()
+        );
+        assert!(metadata.contains("directionality\t"));
+        assert!(metadata.contains("adapter_kit\t"));
         assert_eq!(
             placements
                 .lines()

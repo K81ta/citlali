@@ -32,6 +32,7 @@ struct RunPreparation<'a> {
 /// The credit follows all the owned rows and frame bytes through reordering.
 struct PreparedChunk<'a> {
     first: u64,
+    read_qc: crate::report::ReadQc,
     tally: MappingSummary,
     records: Vec<PreparedRecord>,
     rows_bytes: usize,
@@ -80,6 +81,7 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
         let _ = credit.ensure_at_least(base.saturating_add(headroom));
         Ok(Box::new(PreparedChunk {
             first,
+            read_qc: Default::default(),
             tally: MappingSummary::default(),
             records,
             rows_bytes: 0,
@@ -103,7 +105,13 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
         record
             .validate_catalog(self.catalog)
             .map_err(RuntimeError::Sink)?;
-        let fixed = size_of::<PreparedChunk<'_>>() + vec_bytes(&chunk.records);
+        let base = size_of::<PreparedChunk<'_>>() + vec_bytes(&chunk.records);
+        chunk.read_qc.observe(
+            record,
+            &mut chunk.credit,
+            base + chunk.rows_bytes + chunk.frames.capacity(),
+        )?;
+        let fixed = base + chunk.read_qc.heap_bytes();
         if self.save {
             chunk
                 .frames
@@ -158,6 +166,10 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
         scratch: &mut ProjectionScratch,
     ) -> Result<(), String> {
         let record = captured.as_record();
+        self.downstream
+            .read_qc
+            .observe(record, &mut self.downstream.read_credit, 0)
+            .map_err(|e| e.to_string())?;
         match &mut self.archive {
             Some(writer) => writer.push_captured(&captured)?,
             None => self.tally.push(record),
@@ -173,6 +185,7 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
     fn chunk(&mut self, chunk: Box<PreparedChunk<'a>>) -> Result<(), String> {
         let PreparedChunk {
             first,
+            read_qc,
             tally,
             records,
             frames,
@@ -184,6 +197,10 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
             Some(writer) => writer.push_chunk(first, &frames, tally)?,
             None => self.tally.append(tally),
         }
+        self.downstream
+            .read_qc
+            .merge(read_qc, &mut self.downstream.read_credit)
+            .map_err(|e| e.to_string())?;
         self.downstream.push_batch(records, meth)
     }
 }

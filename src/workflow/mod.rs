@@ -1,5 +1,5 @@
 //! One-pass FragmentRecord workflow shared by normal runs and artifact export.
-use std::collections::BTreeMap;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -10,6 +10,7 @@ mod contigs;
 mod fragment_qc;
 mod parallel_export;
 mod prepared_run;
+mod read_qc;
 
 use crate::fragment_record::artifact::{
     ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION,
@@ -29,7 +30,7 @@ use crate::output::{BamConsumer, BamOutputConfig, BamProjector, DuplicateStates}
 use crate::reference::CanonicalReference;
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::{MemoryAccount, MemoryBudget};
 
 #[derive(Debug, Clone)]
 pub struct WorkflowOutputConfig {
@@ -107,7 +108,9 @@ impl ResolvedProducts<'_> {
 }
 
 struct DownstreamConsumers<'a> {
-    fragment_lengths: BTreeMap<u64, u64>,
+    read_credit: MemoryAccount,
+    histogram_credit: MemoryAccount,
+    read_qc: crate::report::ReadQc,
     fragment_qc: fragment_qc::Counts,
     contigs: ContigTally<'a>,
     molecule: Option<MoleculeConsumer<'a>>,
@@ -125,8 +128,6 @@ struct Preparer<'a> {
 }
 
 struct PreparedRecord {
-    /// Only of a mapped fragment.
-    fragment_length: Option<u64>,
     fragment_qc: fragment_qc::Bins,
     contig: Option<Option<u64>>,
     strand: Option<strands::BisulfiteStrand>,
@@ -147,10 +148,6 @@ impl Preparer<'_> {
         }
         Ok(PreparedRecord {
             fragment_qc: fragment_qc::Bins::prepare(record)?,
-            fragment_length: record
-                .physical
-                .fragment_length
-                .filter(|_| record.state() == crate::fragment_record::MappingState::Mapped),
             contig: contigs::contig_of(record),
             strand: if self.count_strands {
                 strands::BisulfiteStrand::vote(record)
@@ -211,9 +208,9 @@ impl<'a> DownstreamConsumers<'a> {
 
     fn push_prepared(&mut self, prepared: PreparedRecord) -> Result<(), String> {
         crate::runtime::cancel::check()?;
-        if let Some(bp) = prepared.fragment_length {
-            *self.fragment_lengths.entry(bp).or_default() += 1;
-        }
+        self.fragment_qc
+            .admit(&prepared.fragment_qc, &mut self.histogram_credit)
+            .map_err(|e| e.to_string())?;
         self.fragment_qc.add(prepared.fragment_qc);
         self.contigs.add(prepared.contig);
         if let (Some(strands), Some(vote)) = (&mut self.strands, prepared.strand) {
@@ -287,7 +284,12 @@ fn make_consumers<'a>(
         None
     };
     Ok(DownstreamConsumers {
-        fragment_lengths: BTreeMap::new(),
+        read_credit: MemoryAccount::new(memory, 0),
+        histogram_credit: MemoryAccount::new(memory, 0),
+        read_qc: crate::report::ReadQc {
+            r1: Default::default(),
+            r2: source.paired.then(Default::default),
+        },
         fragment_qc: fragment_qc::Counts::new(source.paired),
         contigs,
         molecule,
@@ -329,7 +331,9 @@ fn finalize(
     let elapsed_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
-        fragment_lengths,
+        read_credit: _read_credit,
+        histogram_credit: _histogram_credit,
+        read_qc,
         fragment_qc,
         contigs,
         molecule,
@@ -337,7 +341,9 @@ fn finalize(
         mut meth,
         strands,
     } = consumers;
-    mapping_summary.fragment_lengths = fragment_lengths.into();
+    mapping_summary.read_qc = read_qc;
+    mapping_summary.insert_sizes = fragment_qc.insert_sizes;
+    mapping_summary.fragment_lengths = fragment_qc.resolved.into();
     mapping_summary.fragment_mapq = fragment_qc.mapq;
     mapping_summary.outer_5p_spans = fragment_qc.spans;
     mapping_summary.bisulfite_strands = strands;
@@ -467,6 +473,8 @@ impl MappingReport {
             unmapped: summary.states[1],
             counts: summary.counts,
             fragment_lengths: Default::default(),
+            read_qc: Default::default(),
+            insert_sizes: Default::default(),
             fragment_mapq: Vec::new(),
             outer_5p_spans: None,
             bisulfite_strands: None,

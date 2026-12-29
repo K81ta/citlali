@@ -795,8 +795,15 @@ fn one_kit_across_lanes_threads_spill_and_calibration() {
         );
         if pairs == "40000" {
             let lengths = fs::read_to_string(out.join("calibrate-placements.tsv")).unwrap();
+            let column = lengths
+                .lines()
+                .next()
+                .unwrap()
+                .split('\t')
+                .position(|key| key == "no_template_reads")
+                .unwrap();
             assert_eq!(
-                lengths.lines().nth(1).unwrap().split('\t').next_back(),
+                lengths.lines().nth(1).unwrap().split('\t').nth(column),
                 Some("40000")
             );
         }

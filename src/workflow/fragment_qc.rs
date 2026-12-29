@@ -2,8 +2,13 @@
 use crate::fragment_record::{FragmentRecord, GenomicOrientation, MappingState};
 use crate::input::ReadRole;
 use crate::report::{FRAGMENT_MAPQ_BINS, OUTER_5P_BINS, OUTER_5P_BIN_WIDTH};
+use crate::runtime::memory::{btree_bytes, MemoryAccount, MemoryError};
+
+use std::collections::BTreeMap;
 
 pub(super) struct Counts {
+    pub(super) resolved: BTreeMap<u64, u64>,
+    pub(super) insert_sizes: BTreeMap<u64, u64>,
     pub(super) mapq: Vec<u64>,
     pub(super) spans: Option<Vec<u64>>,
 }
@@ -11,17 +16,35 @@ pub(super) struct Counts {
 impl Counts {
     pub(super) fn new(paired: bool) -> Self {
         Self {
+            resolved: BTreeMap::new(),
+            insert_sizes: BTreeMap::new(),
             mapq: vec![0; FRAGMENT_MAPQ_BINS],
             spans: paired.then(|| vec![0; OUTER_5P_BINS]),
         }
+    }
+
+    pub(super) fn admit(&self, bins: &Bins, credit: &mut MemoryAccount) -> Result<(), MemoryError> {
+        let Some(bp) = bins.length else { return Ok(()) };
+        let projected = |map: &BTreeMap<u64, u64>, add: bool| {
+            btree_bytes::<u64, u64>(map.len() + usize::from(add && !map.contains_key(&bp)))
+        };
+        credit.ensure(
+            projected(&self.insert_sizes, true)
+                .saturating_add(projected(&self.resolved, bins.resolved)),
+        )
     }
 
     pub(super) fn add(&mut self, bins: Bins) {
         if let Some(score) = bins.mapq {
             self.mapq[usize::from(score)] += 1;
         }
-        if let (Some(counts), Some(bin)) = (&mut self.spans, bins.span) {
-            counts[usize::from(bin)] += 1;
+        if let Some(bp) = bins.length {
+            if bins.resolved {
+                *self.resolved.entry(bp).or_default() += 1;
+            } else if let Some(counts) = &mut self.spans {
+                counts[usize::from(span_bin(bp))] += 1;
+            }
+            *self.insert_sizes.entry(bp).or_default() += 1;
         }
     }
 }
@@ -29,7 +52,8 @@ impl Counts {
 #[derive(Default)]
 pub(super) struct Bins {
     mapq: Option<u8>,
-    span: Option<u8>,
+    length: Option<u64>,
+    resolved: bool,
 }
 
 impl Bins {
@@ -49,7 +73,11 @@ impl Bins {
         }
         Ok(Self {
             mapq: Some(record.mapq),
-            span: outer_span(record).map(span_bin),
+            length: record
+                .physical
+                .fragment_length
+                .or_else(|| outer_span(record)),
+            resolved: record.physical.fragment_length.is_some(),
         })
     }
 }
@@ -177,7 +205,73 @@ mod tests {
         }
         assert_eq!(outer_span(&record), Some(15));
         record.sources[0].intervals[1].reference_start = 1 << 40;
-        assert_eq!(Bins::prepare(&record).unwrap().span, Some(100));
+        assert_eq!(
+            Bins::prepare(&record).unwrap().length.map(span_bin),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn insert_sizes_preserve_exact_spans_and_never_double_count() {
+        let mut counts = Counts::new(true);
+        let mut record = pair();
+        counts.add(Bins::prepare(&record).unwrap());
+        record.sources[0].intervals[1].reference_start += 1;
+        counts.add(Bins::prepare(&record).unwrap());
+        record.physical.fragment_length = Some(15);
+        counts.add(Bins::prepare(&record).unwrap());
+        record.sources.clear();
+        counts.add(Bins::prepare(&record).unwrap());
+        assert_eq!(counts.insert_sizes, BTreeMap::from([(15, 2), (16, 1)]));
+        assert_eq!(counts.resolved, BTreeMap::from([(15, 1)]));
+        assert_eq!(counts.spans.unwrap()[1], 2);
+    }
+
+    #[test]
+    fn worker_cycles_reserve_both_mates_before_resizing() {
+        let record = pair();
+        let base = 4096;
+        let bytes = base + 40 * size_of::<[u64; 7]>();
+        let budget = crate::runtime::memory::MemoryBudget::new(bytes).unwrap();
+        let mut credit = MemoryAccount::new(&budget, 0);
+        let mut qc = crate::report::ReadQc::default();
+        assert!(qc.observe(&record, &mut credit, base + 1).is_err());
+        assert_eq!(qc.heap_bytes(), 0);
+        qc.observe(&record, &mut credit, base).unwrap();
+        assert_eq!(budget.snapshot().current_bytes, base + qc.heap_bytes());
+        assert_eq!(budget.snapshot().current_bytes, bytes);
+    }
+
+    #[test]
+    fn histogram_growth_charges_distinct_keys_before_insertion() {
+        let limit = btree_bytes::<u64, u64>(11) + btree_bytes::<u64, u64>(1);
+        let budget = crate::runtime::memory::MemoryBudget::new(limit).unwrap();
+        let mut credit = MemoryAccount::new(&budget, 0);
+        let mut counts = Counts::new(true);
+        for bp in (1..=15).chain([1, 15]) {
+            let bins = Bins {
+                length: Some(bp),
+                resolved: bp == 1,
+                ..Default::default()
+            };
+            counts.admit(&bins, &mut credit).unwrap();
+            counts.add(bins);
+            assert_eq!(
+                budget.snapshot().current_bytes,
+                btree_bytes::<u64, u64>(counts.insert_sizes.len())
+                    + btree_bytes::<u64, u64>(counts.resolved.len())
+            );
+        }
+        assert!(counts
+            .admit(
+                &Bins {
+                    length: Some(16),
+                    ..Default::default()
+                },
+                &mut credit
+            )
+            .is_err());
+        assert_eq!(counts.insert_sizes.len(), 15);
     }
 
     #[test]

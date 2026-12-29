@@ -39,6 +39,9 @@ pub struct MappingReport {
     pub mapped: u64,
     pub unmapped: u64,
     pub counts: MappingCounts,
+    pub read_qc: ReadQc,
+    /// Resolved physical lengths and eligible disjoint outer spans, in bp.
+    pub insert_sizes: BTreeMap<u64, u64>,
     pub fragment_lengths: FragmentLengthReport,
     /// Mapped fragments by placement MAPQ, before duplicate grouping.
     pub fragment_mapq: Vec<u64>,
@@ -55,6 +58,40 @@ pub struct MappingReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_selection: Option<crate::fragment_record::AdapterSelection>,
     pub sample_library: SampleLibraryReport,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReadQc {
+    pub r1: MateQc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2: Option<MateQc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MateQc {
+    pub raw_bases: Vec<u64>,
+    pub phred_sum: Vec<u64>,
+    /// A, C, G, T and other bases at each raw cycle.
+    pub bases: Vec<[u64; 5]>,
+    #[serde(serialize_with = "serialize_gc")]
+    pub gc_percent: [u64; 101],
+    pub no_canonical_bases: u64,
+}
+
+fn serialize_gc<S: serde::Serializer>(bins: &[u64; 101], serializer: S) -> Result<S::Ok, S::Error> {
+    bins.as_slice().serialize(serializer)
+}
+
+impl Default for MateQc {
+    fn default() -> Self {
+        Self {
+            raw_bases: vec![],
+            phred_sum: vec![],
+            bases: vec![],
+            gc_percent: [0; 101],
+            no_canonical_bases: 0,
+        }
+    }
 }
 
 /// Each mapped fragment has one count, before duplicate grouping.
@@ -258,6 +295,8 @@ mod tests {
                     equal_best_distinct_identity: 1,
                     ..Default::default()
                 },
+                read_qc: Default::default(),
+                insert_sizes: Default::default(),
                 fragment_lengths: FragmentLengthReport::default(),
                 fragment_mapq: vec![0; FRAGMENT_MAPQ_BINS],
                 outer_5p_spans: Some(vec![0; OUTER_5P_BINS]),

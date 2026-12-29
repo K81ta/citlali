@@ -59,6 +59,7 @@ struct Job<'a> {
 
 /// The next records of a block, with the memory of their rows.
 struct Part {
+    read_qc: crate::report::ReadQc,
     records: Vec<PreparedRecord>,
     states: [u64; 2],
     /// The last record if others may follow in the block. It holds its memory
@@ -81,14 +82,37 @@ impl<'a> Context<'a> {
             Destination::Caller(..) => memory.limit_bytes() / 2,
         };
         let mut credit = MemoryAccount::new(memory, reserve);
+        let mut read_qc = crate::report::ReadQc::default();
+        // Only worker parts move into a queued box. The caller uses its stack.
+        let fixed = if matches!(destination, Destination::Worker(_)) {
+            size_of::<Part>()
+        } else {
+            0
+        };
+        credit.ensure(fixed).map_err(ArtifactError::Resource)?;
         let mut scratch = crate::output::bam::BamProjectionScratch::default();
         let (mut states, mut held) = ([0; 2], None);
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some(record) = block.next(&self.metadata, memory)? {
             let prepared = self.preparer.prepare(&record, &mut scratch)?;
             let meth = match &mut destination {
-                Destination::Worker(meth) => meth.as_deref_mut(),
-                Destination::Caller(_, downstream) => downstream.meth.as_mut().map(|m| m.builder()),
+                Destination::Worker(meth) => {
+                    read_qc
+                        .observe(
+                            &record,
+                            &mut credit,
+                            fixed + rows_bytes + vec_bytes(&records) + scratch.heap_bytes(),
+                        )
+                        .map_err(ArtifactError::Resource)?;
+                    meth.as_deref_mut()
+                }
+                Destination::Caller(_, downstream) => {
+                    downstream
+                        .read_qc
+                        .observe(&record, &mut downstream.read_credit, 0)
+                        .map_err(ArtifactError::Resource)?;
+                    downstream.meth.as_mut().map(|m| m.builder())
+                }
             };
             let rows = self
                 .preparer
@@ -99,7 +123,7 @@ impl<'a> Context<'a> {
             let previous_capacity = records.capacity();
             records.reserve(1);
             let bytes = rows_bytes + row_bytes + vec_bytes(&records);
-            let needed = bytes + scratch.heap_bytes();
+            let needed = fixed + bytes + scratch.heap_bytes() + read_qc.heap_bytes();
             let finish = if let Err(error) = credit.ensure(needed) {
                 let Destination::Caller(reader, downstream) = &mut destination else {
                     return Err(ArtifactError::Resource(error));
@@ -152,14 +176,17 @@ impl<'a> Context<'a> {
         }
         debug_assert_eq!(
             credit.accounted_bytes,
-            vec_bytes(&records)
+            fixed
+                + vec_bytes(&records)
                 + records
                     .iter()
                     .map(|record| record.rows.heap_bytes())
                     .sum::<usize>()
                 + scratch.heap_bytes()
+                + read_qc.heap_bytes()
         );
         Ok(Part {
+            read_qc,
             records,
             states,
             held,
@@ -275,6 +302,10 @@ pub(super) fn blocks<'a>(
                 WorkerOutcome::Prepared(prepared) => {
                     let (part, meth) = *prepared;
                     reader.tally_block(part.states);
+                    downstream
+                        .read_qc
+                        .merge(part.read_qc, &mut downstream.read_credit)
+                        .map_err(|e| e.to_string())?;
                     downstream.push_batch(part.records, meth)?;
                 }
                 WorkerOutcome::Retry(block) => {

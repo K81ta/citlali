@@ -39,6 +39,7 @@ pub(super) struct DiagnosticCycle {
 
 #[derive(Debug, Default)]
 pub(super) struct DiagnosticCounts {
+    pub bisulfite_strands: crate::report::BisulfiteStrandCounts,
     pub pairs: u64,
     pub mapped: u64,
     pub unmapped: u64,
@@ -296,13 +297,7 @@ impl InputCycles {
             let Some(read) = read else { continue };
             let bins = &mut self.0[role.index()];
             for (raw, (&base, &quality)) in read.sequence.iter().zip(&read.quality).enumerate() {
-                let nucleotide = match base.to_ascii_uppercase() {
-                    b'A' => 0,
-                    b'C' => 1,
-                    b'G' => 2,
-                    b'T' => 3,
-                    _ => 4,
-                };
+                let nucleotide = super::super::read_qc::nucleotide(base);
                 for (end, bp) in [(0, raw + 1), (3, read.sequence.len() - raw)] {
                     let point = bin(bins, role, end, bp);
                     point.bases[nucleotide] += 1;
@@ -338,6 +333,9 @@ impl PlacementDiagnostics {
         reference: &CanonicalReference,
     ) -> Result<(), String> {
         let mapped = record.state() == MappingState::Mapped;
+        if let Some(vote) = super::super::strands::BisulfiteStrand::vote(record) {
+            self.counts.bisulfite_strands.observe(vote);
+        }
         self.counts.pairs += 1;
         self.counts.mapped += u64::from(mapped);
         self.counts.unmapped += u64::from(!mapped);

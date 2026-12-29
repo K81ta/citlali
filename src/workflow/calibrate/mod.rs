@@ -62,13 +62,17 @@ pub(super) struct Counts {
     pub sites: u64,
 }
 
-fn native_args(request: &Request) -> Vec<String> {
-    let direction = match request.mode {
+fn directionality(mode: AnalysisMode) -> &'static str {
+    match mode {
         AnalysisMode::MethDirectional => "directional",
         AnalysisMode::MethPbat => "pbat",
         AnalysisMode::Meth => "non-directional",
         AnalysisMode::Dna => unreachable!(),
-    };
+    }
+}
+
+fn native_args(request: &Request) -> Vec<String> {
+    let direction = directionality(request.mode);
     let mut argv: Vec<_> = ["citlali", "run", "meth", "-r", "REF"]
         .map(str::to_owned)
         .into();
@@ -367,6 +371,8 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         })
         .collect();
     let report = Report {
+        directionality: directionality(request.mode),
+        adapter_kit: selection.kit,
         paired,
         end_3p,
         molecule_grouping: request.molecule_grouping,

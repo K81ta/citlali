@@ -17,6 +17,8 @@ const AXES: [&str; 4] = ["R1 5′", "R2 5′", "R1 3′", "R2 3′"];
 const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 
 pub(super) struct Report {
+    pub directionality: &'static str,
+    pub adapter_kit: Option<crate::fragment_record::AdapterKit>,
     pub paired: bool,
     pub end_3p: End3p,
     pub molecule_grouping: MoleculeGroupingPolicy,
@@ -111,6 +113,8 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
     table(root, "calibrate-metadata.tsv", "key\tvalue_json", |w| {
         for (key, value) in [
             ("citlali_version", text_json(env!("CARGO_PKG_VERSION"))),
+            ("directionality", text_json(r.directionality)),
+            ("adapter_kit", text_json(&r.adapter_kit)),
             ("reference_id", text_json(&r.reference)),
             (
                 if r.paired {
@@ -166,10 +170,18 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             },
         )?;
     }
-    table(root,"calibrate-placements.tsv",&r.unit_header("placement\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tpairs\tmapped\tunmapped\tno_template_reads"),|w|{
-        for (i,p) in r.placements.iter().enumerate(){let d=&p.diagnostics;writeln!(w,"{i}\t{}\t{}\t{}\t{}\t{}",end_values(p.trim),d.pairs,d.mapped,d.unmapped,d.no_template_reads)?;}
-        Ok(())
-    })?;
+    table(
+        root, "calibrate-placements.tsv",
+        &r.unit_header("placement\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tpairs\tmapped\tunmapped\tno_template_reads\tot\tctot\tctob\tob\tunclassified"),
+        |w| {
+            for (i, p) in r.placements.iter().enumerate() {
+                let d = &p.diagnostics;
+                let s = d.bisulfite_strands;
+                writeln!(w, "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", end_values(p.trim), d.pairs, d.mapped, d.unmapped, d.no_template_reads, s.ot, s.ctot, s.ctob, s.ob, s.unclassified)?;
+            }
+            Ok(())
+        },
+    )?;
     table(root,"calibrate-cycles.tsv","placement\tmate\tend\tdistance_bp\tcpg_m\tcpg_u\tcpg_called\tcompared\tnonconversion_mismatches\tclip_eligible\tclipped\traw_bases\tbase_a\tbase_c\tbase_g\tbase_t\tbase_other\tq_sum\tchg_m\tchg_u\tchg_called\tchh_m\tchh_u\tchh_called",|w|{
         for (i,p) in r.placements.iter().enumerate(){for c in &p.diagnostics.cycles{
             let [[cm,cu], [gm,gu], [hm,hu]] = c.methylation;
@@ -548,6 +560,8 @@ mod tests {
             },
         };
         let mut r = Report {
+            directionality: "directional",
+            adapter_kit: None,
             paired: true,
             end_3p: End3p::Read,
             molecule_grouping: MoleculeGroupingPolicy::Coordinate,
