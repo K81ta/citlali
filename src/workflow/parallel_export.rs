@@ -2,9 +2,9 @@
 //!
 //! The caller reads and checks the blocks. With more than one thread, workers
 //! prepare them ahead in memory of their own. The caller prepares a block itself
-//! if there are no workers, or if a worker could not finish it, for a defect or
-//! for lack of memory. It uses the memory of the sorts for that, so it takes only
-//! the block whose turn it is, and pushes it in small parts.
+//! if there are no workers or a worker ran out of memory. It shares memory
+//! with the sorts, so it takes only the block whose turn it is and pushes it
+//! in small parts.
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
@@ -13,10 +13,11 @@ use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 
 use super::{DownstreamConsumers, PreparedRecord, Preparer};
 use crate::fragment_record::artifact::{
-    AdmittedFragmentRecord, ArtifactMetadata, ArtifactReader, BlockRecords, StoredBlock,
+    AdmittedFragmentRecord, ArtifactError, ArtifactMetadata, ArtifactReader, BlockRecords,
+    StoredBlock,
 };
 use crate::methylation::aggregation::EvidenceBuilder;
-use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget};
+use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget, MemoryError};
 
 const STACK_BYTES: usize = 1024 * 1024;
 /// Read ahead for each thread besides the caller.
@@ -38,11 +39,22 @@ struct Context<'a> {
     worker_memory: MemoryBudget,
 }
 
-type Prepared<'a> = (Part, Option<EvidenceBuilder<'a>>);
+type Prepared<'a> = Box<(Part, Option<EvidenceBuilder<'a>>)>;
+
+enum WorkerOutcome<'a> {
+    Prepared(Prepared<'a>),
+    Retry(StoredBlock),
+    Fatal(String),
+}
+
+enum Destination<'b, 'a> {
+    Worker(Option<&'b mut EvidenceBuilder<'a>>),
+    Caller(&'b mut ArtifactReader, &'b mut DownstreamConsumers<'a>),
+}
 
 struct Job<'a> {
     block: StoredBlock,
-    done: Sender<Result<Prepared<'a>, StoredBlock>>,
+    done: Sender<WorkerOutcome<'a>>,
 }
 
 /// The next records of a block, with the memory of their rows.
@@ -56,48 +68,97 @@ struct Part {
 }
 
 impl<'a> Context<'a> {
-    /// Prepares records until the block ends, or until their rows exceed `limit`
-    /// or leave less than `reserve` of the memory free. The record that does so is
-    /// still included, so that every part makes progress.
+    /// Workers prepare a whole block or discard their private counts. The caller
+    /// updates the live counts once and emits small parts in order.
     fn prepare(
         &self,
         block: &mut BlockRecords,
-        mut meth: Option<&mut EvidenceBuilder<'_>>,
+        mut destination: Destination<'_, 'a>,
         memory: &MemoryBudget,
-        limit: usize,
-        reserve: usize,
-    ) -> Result<Part, String> {
+    ) -> Result<Part, ArtifactError> {
+        let reserve = match destination {
+            Destination::Worker(_) => 0,
+            Destination::Caller(..) => memory.limit_bytes() / 2,
+        };
         let mut credit = MemoryAccount::new(memory, reserve);
         let mut scratch = crate::output::bam::BamProjectionScratch::default();
         let (mut states, mut held) = ([0; 2], None);
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some(record) = block.next(&self.metadata, memory)? {
-            record.state().tally(&mut states);
             let prepared = self.preparer.prepare(&record, &mut scratch)?;
+            let meth = match &mut destination {
+                Destination::Worker(meth) => meth.as_deref_mut(),
+                Destination::Caller(_, downstream) => downstream.meth.as_mut().map(|m| m.builder()),
+            };
             let rows = self
                 .preparer
                 .grouping
-                .prepare(&record, meth.as_deref_mut().map(|m| || m.prepare(&record)))?;
+                .prepare(&record, meth.map(|m| || m.prepare(&record)))?;
             let prepared = prepared.with_grouping(rows);
-            rows_bytes += prepared.rows.heap_bytes();
-            records.push(prepared);
-            let bytes = rows_bytes + vec_bytes(&records);
+            let row_bytes = prepared.rows.heap_bytes();
+            let previous_capacity = records.capacity();
+            records.reserve(1);
+            let bytes = rows_bytes + row_bytes + vec_bytes(&records);
             let needed = bytes + scratch.heap_bytes();
-            if let Err(error) = credit.ensure(needed) {
-                if reserve == 0 || needed > memory.limit_bytes() {
-                    return Err(error.to_string());
+            let finish = if let Err(error) = credit.ensure(needed) {
+                let Destination::Caller(reader, downstream) = &mut destination else {
+                    return Err(ArtifactError::Resource(error));
+                };
+                if reserve == 0
+                    || needed > memory.limit_bytes()
+                    || !matches!(
+                        error,
+                        MemoryError::MemoryUnavailable { .. }
+                            | MemoryError::MemoryRequestTooLarge { .. }
+                    )
+                {
+                    return Err(ArtifactError::Resource(error));
                 }
-                // Spend the progress reserve when room remains; otherwise emit
-                // the single record so the caller's sorters can spill and advance.
-                let _ = credit.ensure_strict(needed);
+                match credit.ensure_strict(needed) {
+                    Ok(()) => {}
+                    Err(MemoryError::MemoryUnavailable { .. }) => {
+                        // The live builder already counted this record. Flush only
+                        // the admitted prefix, then charge the pending row once.
+                        records.shrink_to(previous_capacity);
+                        if !records.is_empty() {
+                            debug_assert!(
+                                credit.accounted_bytes >= rows_bytes + vec_bytes(&records)
+                            );
+                            reader.tally_block(states);
+                            downstream.push_batch(records, None)?;
+                            states = [0; 2];
+                        }
+                        drop(credit);
+                        downstream.spill_sorters()?;
+                        records = Vec::with_capacity(1);
+                        credit = MemoryAccount::new(memory, 0);
+                        credit
+                            .ensure_strict(row_bytes + vec_bytes(&records) + scratch.heap_bytes())
+                            .map_err(ArtifactError::Resource)?;
+                    }
+                    Err(error) => return Err(ArtifactError::Resource(error)),
+                }
+                true
+            } else {
+                reserve != 0 && bytes > PART_BYTES
+            };
+            record.state().tally(&mut states);
+            records.push(prepared);
+            if finish {
                 held = Some(record);
                 break;
             }
-            if bytes > limit {
-                held = Some(record);
-                break;
-            }
+            rows_bytes += row_bytes;
         }
+        debug_assert_eq!(
+            credit.accounted_bytes,
+            vec_bytes(&records)
+                + records
+                    .iter()
+                    .map(|record| record.rows.heap_bytes())
+                    .sum::<usize>()
+                + scratch.heap_bytes()
+        );
         Ok(Part {
             records,
             states,
@@ -107,22 +168,24 @@ impl<'a> Context<'a> {
     }
 
     fn run(&self, Job { block, done }: Job<'a>) {
-        // Only the caller needs the stored payload again. Release its bytes and
-        // their credit before handing off a success.
-        let result = self.prepare_whole(&block).ok_or(block);
+        let result = match self.prepare_whole(&block) {
+            Ok(prepared) => WorkerOutcome::Prepared(prepared),
+            Err(ArtifactError::Invalid(message)) => WorkerOutcome::Fatal(message),
+            Err(ArtifactError::Resource(MemoryError::Cancelled)) => {
+                WorkerOutcome::Fatal(MemoryError::Cancelled.to_string())
+            }
+            Err(ArtifactError::Resource(_)) => WorkerOutcome::Retry(block),
+        };
         // Nobody waits after an error of the caller.
         let _ = done.send(result);
     }
 
-    /// The whole block, or nothing. The caller finds the cause again.
-    fn prepare_whole(&self, block: &StoredBlock) -> Option<Prepared<'a>> {
+    fn prepare_whole(&self, block: &StoredBlock) -> Result<Prepared<'a>, ArtifactError> {
         let memory = &self.worker_memory;
         let mut meth = self.meth.as_ref().map(|meth| meth.fork(memory));
-        let mut records = block.decode(memory).ok()?;
-        let part = self
-            .prepare(&mut records, meth.as_mut(), memory, usize::MAX, 0)
-            .ok()?;
-        part.held.is_none().then_some((part, meth))
+        let mut records = block.decode(memory)?;
+        let part = self.prepare(&mut records, Destination::Worker(meth.as_mut()), memory)?;
+        Ok(Box::new((part, meth)))
     }
 }
 
@@ -181,7 +244,8 @@ pub(super) fn blocks<'a>(
                         waiting.push_back(result);
                         if worker_count == 0 {
                             // The caller finds it unprepared, right below.
-                            done.send(Err(block)).expect("the receiver waits");
+                            done.send(WorkerOutcome::Retry(block))
+                                .expect("the receiver waits");
                         } else {
                             jobs.send(Job { block, done }).expect("the queue is open");
                         }
@@ -207,20 +271,27 @@ pub(super) fn blocks<'a>(
             let prepared = done.ok_or("export thread stopped")?;
             waiting.pop_front();
             match prepared {
-                Ok((part, meth)) => {
+                WorkerOutcome::Fatal(message) => return Err(message),
+                WorkerOutcome::Prepared(prepared) => {
+                    let (part, meth) = *prepared;
                     reader.tally_block(part.states);
                     downstream.push_batch(part.records, meth)?;
                 }
-                Err(block) => {
-                    let mut records = block.decode(memory)?;
+                WorkerOutcome::Retry(block) => {
+                    let mut records = match block.decode(memory) {
+                        Err(ArtifactError::Resource(MemoryError::MemoryUnavailable { .. })) => {
+                            downstream.spill_sorters()?;
+                            block.decode(memory)?
+                        }
+                        result => result?,
+                    };
                     drop(block);
-                    // While the sorts need more than half of the memory, a part
-                    // is a single record.
-                    let reserve = memory.limit_bytes() / 2;
                     loop {
-                        let meth = downstream.meth.as_mut().map(|meth| meth.builder());
-                        let part =
-                            context.prepare(&mut records, meth, memory, PART_BYTES, reserve)?;
+                        let part = context.prepare(
+                            &mut records,
+                            Destination::Caller(reader, downstream),
+                            memory,
+                        )?;
                         let last = part.held.is_none();
                         reader.tally_block(part.states);
                         downstream.push_batch(part.records, None)?;

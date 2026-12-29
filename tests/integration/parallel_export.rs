@@ -184,15 +184,31 @@ impl Fixture {
         memory_bytes: usize,
         grouping: Option<MoleculeGroupingPolicy>,
     ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        self.export_tracked(
+            archive,
+            threads,
+            memory_bytes,
+            grouping,
+            &SpillDiskTracker::new(),
+        )
+    }
+
+    fn export_tracked(
+        &self,
+        archive: &Path,
+        threads: usize,
+        memory_bytes: usize,
+        grouping: Option<MoleculeGroupingPolicy>,
+        tracker: &SpillDiskTracker,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
         let config = self.export_config(threads, memory_bytes, grouping);
         let root = &config.root;
-        let tracker = SpillDiskTracker::new();
         let summary = export(
             archive,
             &self.reference,
             &config,
             Default::default(),
-            &tracker,
+            tracker,
         )
         .inspect_err(|_| {
             assert!(
@@ -200,6 +216,11 @@ impl Fixture {
                 "failed export published an output directory"
             )
         })?;
+        let runtime = &summary.runtime;
+        assert_eq!(runtime.downstream_memory_budget_bytes, memory_bytes);
+        assert!(
+            (1..=memory_bytes as u64).contains(&runtime.downstream_memory_budget_high_water_bytes)
+        );
         assert_eq!(
             summary.execution_summary.bam.as_deref(),
             Some("alignments.bam")
@@ -315,6 +336,24 @@ fn a_block_whose_rows_exceed_the_memory_is_exported_in_parts() {
     }
 }
 
+#[test]
+fn spilling_between_blocks_preserves_each_observation_and_record() {
+    let fixture = Fixture::new();
+    let archive = fixture.archive("spill", 6_000, 720 << 10);
+    for policy in [
+        MoleculeGroupingPolicy::Coordinate,
+        MoleculeGroupingPolicy::None,
+    ] {
+        let expected = fixture.export(&archive, 1, AMPLE, Some(policy)).unwrap();
+        let tracker = SpillDiskTracker::new();
+        let actual = fixture
+            .export_tracked(&archive, 4, 1200 << 10, Some(policy), &tracker)
+            .unwrap();
+        assert!(tracker.high_water_bytes() > 0);
+        assert_same(&format!("{policy:?}"), &actual, &expected);
+    }
+}
+
 const QUALITIES: usize = 0;
 const RECORD_FLAGS: usize = 5;
 
@@ -383,5 +422,28 @@ fn a_bad_block_ends_the_export_as_with_one_thread() {
     assert!(invalid.contains("physical resolution"), "{invalid}");
     for threads in [2, 4, 8] {
         assert_eq!(export(threads), invalid);
+    }
+}
+
+#[test]
+fn a_worker_reports_the_first_invalid_record_before_the_next_block() {
+    let mut fixture = Fixture::new();
+    // The first block decodes successfully but fails during preparation.
+    // The next block fails earlier in decoding.
+    let mapped = fixture
+        .records
+        .iter_mut()
+        .find(|r| !r.sources.is_empty())
+        .unwrap();
+    mapped.mapq = 61;
+    let archive = fixture.archive("adjacent", 600, 16 * 1024);
+    edit_column(&archive, 1, QUALITIES, |qualities| qualities[0] = 1);
+    let first = fixture.export(&archive, 1, AMPLE, None).unwrap_err();
+    assert!(first.contains("MAPQ 61"), "{first}");
+    for threads in [2, 4] {
+        assert_eq!(
+            fixture.export(&archive, threads, AMPLE, None).unwrap_err(),
+            first
+        );
     }
 }
