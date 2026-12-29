@@ -377,6 +377,7 @@ fn opposite_q30_alleles_never_inherit_a_representative_margin() {
             &[],
             search_config(ctx.mode),
             |_, candidates, decision, keys| {
+                let keys = keys.items();
                 assert!(decision.certificate.certified && !decision.capped);
                 assert_eq!(candidates.len(), 1);
                 assert!(keys.iter().any(|k| k.status == Status::Pending));

@@ -66,6 +66,7 @@ pub(crate) struct Keys {
     inline: [Key; INLINE],
     len: usize,
     long: Vec<Key>,
+    pub(super) deferred: Vec<(usize, std::ops::Range<usize>)>,
     // At most one key starts per four bases. One bit per key records
     // overlap with any interval already contributing to the certificate.
     covered: u128,
@@ -77,6 +78,7 @@ pub(crate) struct Keys {
 impl Keys {
     pub(super) fn heap_bytes(&self) -> usize {
         crate::runtime::memory::vec_bytes(&self.long)
+            + crate::runtime::memory::vec_bytes(&self.deferred)
     }
 
     /// Conversion is idempotent, so oriented raw and converted reads work
@@ -89,6 +91,7 @@ impl Keys {
         self.pending = 0;
         self.preferred = 0;
         self.long.clear();
+        self.deferred.clear();
         let mut symbols = [0; MAX_BASES];
         for (dst, &base) in symbols.iter_mut().zip(bases) {
             *dst = symbol(arm.space(), base);

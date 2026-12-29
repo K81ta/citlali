@@ -1,276 +1,91 @@
-//! Incremental proof of a margin from the unvisited posting lists.
-//! Retain the existing candidates and their verified scores across batches.
+//! Close only margins that can still change a decision.
 use super::*;
-use crate::mapper::engine::verify::NeutralProfile;
 
 impl Query {
-    // Fast rejection is conditional on the full diagonal. Keep the
-    // rejected key as a possible split seed, and the floor as a rank
-    // bound. A new competitive start takes the normal discovery path.
-    fn screen(
-        &self,
-        ctx: MapperRunContext<'_>,
-        i: usize,
-        query: &Prepared,
-        plan: &RepeatPlan,
-        floor: i32,
-    ) -> SearchResult<bool> {
-        let arm = &self.arms[i];
-        let index = ctx
-            .index
-            .iter()
-            .find(|s| s.space() == arm.arm.space())
-            .unwrap();
-        let mut neutral = (ctx.mode == AnalysisMode::Meth)
-            .then(|| NeutralProfile::new(arm.arm, &self.bases, query.penalties(), ctx.reference));
-        let costs = CostProfile::new(query);
-        let limit = (self.perfect() - floor) as u32;
-        let n = self.bases.len() as u64;
-        let mut cursor = crate::search::ContigCursor::new(ctx.reference);
-        for (k, range) in &plan.runs {
-            let offset = arm.keys[*k].start();
-            let check = |p| index.projected_at(p, offset);
-            let mut positions = range.clone().map(check);
-            let last_first = offset * 2 < self.bases.len();
-            let prefetch = |x: i64| {
-                let p = x.saturating_add(if last_first { n as i64 - 1 } else { 0 });
-                if p >= 0 && (p as u64) < ctx.reference.base_count() {
-                    ctx.reference.prefetch(p as u64);
-                }
-            };
-            let mut ahead = [None; 16];
-            for p in &mut ahead {
-                *p = positions.next().transpose()?;
-                if let Some(x) = p {
-                    prefetch(*x);
-                }
-            }
-            let mut slot = 0;
-            while let Some(x) = ahead[slot] {
-                ahead[slot] = positions.next().transpose()?;
-                if let Some(p) = ahead[slot] {
-                    prefetch(p);
-                }
-                slot = (slot + 1) % ahead.len();
-                if x < 0
-                    || !costs.can_reach(
-                        ctx.reference,
-                        x as u64,
-                        limit,
-                        neutral.is_some(),
-                        last_first,
-                    )
-                {
-                    continue;
-                }
-                let possible = if let Some(profile) = &mut neutral {
-                    profile
-                        .score(x, floor)
-                        .is_none_or(|v| v[0].max(v[1]) >= floor)
-                } else {
-                    x >= 0
-                        && cursor.locate(x as u64, n).is_some()
-                        && matches!(
-                            costs.verify_checked(ctx.reference, x as u64, limit),
-                            Outcome::Complete(_)
-                        )
-                };
-                if possible && !arm.candidates.iter().any(|c| c.projected_start == x) {
-                    return Ok(false);
-                }
-            }
+    pub(super) fn physical_bound(&self, ctx: MapperRunContext<'_>, a: &Search) -> (i32, i32) {
+        if let Some(pair) = a.physical.get() {
+            return pair;
         }
-        Ok(true)
+        let mut scratch = [fragment::Column::default(); MAX_BASES];
+        let p = self.profile(ctx, a.arm, &mut scratch);
+        let pair = (p.baseline, p.loss(a.arm, &a.keys));
+        a.physical.set(Some(pair));
+        pair
     }
 
-    // A whole posting list can be unaffordable even when the combinations
-    // needed for this pair's margin are cheap. Simulate the interval proof
-    // first. Remove every expensive key whose absence leaves it sufficient.
-    pub(super) fn close_margin(
+    pub(super) fn refine(
         &mut self,
         ctx: MapperRunContext<'_>,
-        marginal: Option<&fragment::Profile>,
-        target: i32,
+        targets: [i32; 2],
         required: i32,
         budget: &mut usize,
+        quota: &mut usize,
     ) -> SearchResult<bool> {
-        if *budget == 0 || self.keyless_orientation() {
-            return Ok(false);
-        }
         let mut changed = false;
+        let keyless = self.keyless_orientation();
         for i in 0..self.arms.len() {
-            let s = &self.arms[i];
-            let d = s.decision;
-            let available = (*budget).min(2 * arm_budget());
-            if !d.capped || d.overflow || d.repeat_count > available {
+            let a = &self.arms[i];
+            if !a.decision.capped || a.decision.overflow {
                 continue;
             }
             let mut scratch = [fragment::Column::default(); MAX_BASES];
-            let joint = marginal
-                .is_none()
-                .then(|| self.profile(ctx, s.arm, &mut scratch));
-            let profile = marginal.or(joint.as_ref()).unwrap();
-            let target = target + profile.baseline;
-            let floor = self.perfect() - required - profile.baseline - STABLE;
-            if floor <= 24 || target > profile.split || profile.loss(s.arm, &s.keys) >= target {
-                continue;
-            }
-            let index = ctx
-                .index
-                .iter()
-                .find(|x| x.space() == s.arm.space())
-                .unwrap();
-            let mut options = Vec::new();
-            for (k, key) in s.keys.iter().enumerate() {
-                if matches!(key.status, Status::Pending | Status::CappedRepeat) {
-                    let word = key.permuted();
-                    let r = index.isolate_tag_range(index.bucket_range(word), index.tag(word));
-                    options.push((k, r));
-                }
-            }
-            options.sort_unstable_by_key(|(k, r)| (r.len(), *k));
-            let mut keys = s.keys.clone();
-            let mut run = RepeatPlan {
-                arm: i,
-                cost: 0,
-                selected: 0,
-                runs: vec![],
-            };
-            for (k, r) in &options {
-                if run.cost + r.len() > available {
-                    break;
-                }
-                keys[*k].status = Status::ExaminedComplete;
-                run.selected |= 1 << k;
-                run.cost += r.len();
-            }
-            if run.selected == 0 || profile.loss(s.arm, &keys) < target {
-                continue;
-            }
-            let mut remainder = usize::MAX;
-            for (k, r) in options.into_iter().rev() {
-                if run.selected & (1 << k) != 0 {
-                    keys[k].status = s.keys[k].status;
-                    if profile.loss(s.arm, &keys) < target {
-                        keys[k].status = Status::ExaminedComplete;
-                        run.runs.push((k, r));
-                        continue;
-                    }
-                    run.cost -= r.len();
-                    run.selected ^= 1 << k;
-                }
-                remainder = remainder.min(r.len());
-            }
-            if run.selected == 0 {
-                continue;
-            }
-            *budget -= run.cost;
-            if !self.screen(ctx, i, &self.prepare(s.arm), &run, floor)? {
-                continue;
-            }
-            self.screened = self.screened.max(Some(floor - 1));
-            let a = &mut self.arms[i];
-            a.keys = keys;
-            a.split_pruned |= run.selected;
-            a.continued += run.cost;
-            if marginal.is_some() {
-                a.decision.exhausted_cost = profile.loss(a.arm, &a.keys);
-            }
-            a.decision.capped = remainder != usize::MAX;
-            a.decision.repeat_count = if a.decision.capped { remainder } else { 0 };
-            changed = true;
-        }
-        Ok(changed)
-    }
-
-    // Price the unvisited portion of an arm without replaying the ring.
-    // Complete it only if the resulting certificate can change the margin.
-    pub(super) fn finish_keys(
-        &mut self,
-        ctx: MapperRunContext<'_>,
-        required: i32,
-        budget: &mut usize,
-    ) -> SearchResult<bool> {
-        let mut changed = false;
-        for i in 0..self.arms.len() {
-            let s = &self.arms[i];
-            let d = s.decision;
-            if !d.capped || d.overflow || *budget == 0 {
-                continue;
-            }
-            let mut scratch = [fragment::Column::default(); MAX_BASES];
-            let joint = self
-                .joint
-                .as_ref()
-                .map(|_| self.profile(ctx, s.arm, &mut scratch));
-            let proved = joint.as_ref().map_or(d.exhausted_cost, |profile| {
-                profile.loss(s.arm, &s.keys) - profile.baseline
-            });
-            if proved >= required {
-                continue;
-            }
-            let fallback = (*budget).min(arm_budget().saturating_sub(s.continued));
-            let available = *budget;
-            if d.repeat_count > available {
-                continue;
-            }
-            let index = ctx
-                .index
-                .iter()
-                .find(|x| x.space() == s.arm.space())
-                .unwrap();
-            let mut run = RepeatPlan {
-                arm: i,
-                cost: 0,
-                selected: 0,
-                runs: vec![],
-            };
-            for (k, key) in s.keys.iter().enumerate() {
-                if !matches!(key.status, Status::Pending | Status::CappedRepeat) {
-                    continue;
-                }
-                let word = key.permuted();
-                let r = index.isolate_tag_range(index.bucket_range(word), index.tag(word));
-                run.cost += r.len();
-                if run.cost > available {
-                    break;
-                }
-                run.runs.push((k, r));
-                run.selected |= 1 << k;
-            }
-            if run.cost > available || run.selected == 0 {
-                continue;
-            }
-            let query = self.prepare(s.arm);
-            let baseline = joint.as_ref().map_or(0, |p| p.baseline);
-            let floor = (self.perfect() - required - baseline - STABLE).max(24);
-            if (floor > 24 || run.cost > fallback) && self.screen(ctx, i, &query, &run, floor)? {
-                *budget -= run.cost;
-                self.screened = self.screened.max(Some(floor - 1));
-                let arm = &mut self.arms[i];
-                arm.continued += run.cost;
-                arm.decision.capped = false;
-                arm.decision.repeat_count = 0;
-                arm.decision.rescue = Default::default();
-                for (k, range) in run.runs {
-                    arm.keys[k].status = if range.is_empty() {
-                        Status::BrokenZeroHits
-                    } else {
-                        arm.split_pruned |= 1 << k;
-                        Status::ExaminedComplete
-                    };
-                }
+            let joint = self.joint.is_some();
+            let profile = if joint {
+                Some(self.profile(ctx, a.arm, &mut scratch))
+            } else if ctx.mode != AnalysisMode::Meth {
+                Some(fragment::Profile::marginal(
+                    &mut scratch,
+                    self.phred.iter().map(|&q| COSTS[usize::from(q)]),
+                    residual::global_split(ctx.mode, ctx.reference.base_count()),
+                ))
             } else {
-                if run.cost > fallback {
-                    continue;
+                None
+            };
+            let baseline = profile.as_ref().map_or(0, |p| p.baseline);
+            let loss = if joint {
+                a.physical
+                    .get()
+                    .map_or_else(|| profile.as_ref().unwrap().loss(a.arm, &a.keys), |x| x.1)
+            } else {
+                profile
+                    .as_ref()
+                    .map_or(a.decision.exhausted_cost, |p| p.loss(a.arm, &a.keys))
+            };
+            let a = &mut self.arms[i];
+            if joint {
+                a.physical.set(Some((baseline, loss)));
+            } else {
+                changed |= a.decision.exhausted_cost != loss;
+                a.decision.exhausted_cost = loss;
+            }
+            if loss - baseline >= required || *budget == 0 || a.decision.repeat_count > *budget {
+                continue;
+            }
+            a.price(ctx, true);
+            let plan = a.select(
+                if keyless { None } else { profile.as_ref() },
+                targets,
+                *budget,
+            );
+            if plan.selected == 0 {
+                continue;
+            }
+            let query = prepare_query(a.arm, &self.bases, &self.phred, &COSTS);
+            let floor = (2 * self.bases.len() as i32 - required - baseline - STABLE).max(24);
+            let spent = a.consume(ctx, &self.bases, &query, &plan, floor, quota)?;
+            *budget -= spent;
+            if floor > 24 && spent != 0 {
+                self.screened = self.screened.max(Some(floor - 1));
+            }
+            if let Some(p) = profile
+                && a.decision.capped
+            {
+                let updated = p.loss(a.arm, &a.keys);
+                if joint {
+                    a.physical.set(Some((baseline, updated)));
+                } else {
+                    a.decision.exhausted_cost = updated;
                 }
-                *budget -= run.cost;
-                let arm = &mut self.arms[i];
-                for &(k, _) in &run.runs {
-                    arm.keys[k].status = Status::CappedRepeat;
-                }
-                let profile = (ctx.mode != AnalysisMode::Meth).then_some(&query);
-                arm.complete_repeats(query.penalties(), profile, ctx, run)?;
             }
             changed = true;
         }
@@ -339,32 +154,14 @@ impl Pipeline {
                 let c = &placements[m];
                 job.parts[m].perfect() - c.hits[0].score.max(c.unseen.unwrap_or(i32::MIN))
             });
+            let mut quota = 2 * arm_budget();
             for (m, (q, c)) in job.parts.iter_mut().zip(placements).enumerate() {
                 if c.unseen.is_none_or(|u| u <= q.perfect() - required) {
                     continue;
                 }
                 let before = q.arms.iter().map(|s| s.candidates.len()).sum::<usize>();
-                let mut changed = q.finish_keys(ctx, required, budget)?;
-                // Re-use all completed intervals, even overlapping ones.
-                // The neutral alphabet has context-dependent free edits.
-                if ctx.mode != AnalysisMode::Meth && q.arms.iter().any(|a| a.decision.capped) {
-                    let global = residual::global_split(ctx.mode, ctx.reference.base_count());
-                    let mut scratch = [fragment::Column::default(); MAX_BASES];
-                    let profile = fragment::Profile::marginal(
-                        &mut scratch,
-                        q.phred.iter().map(|&q| COSTS[usize::from(q)]),
-                        global,
-                    );
-                    for a in &mut q.arms {
-                        if a.decision.capped && !a.decision.overflow {
-                            let cost = profile.loss(a.arm, &a.keys);
-                            changed |= cost != a.decision.exhausted_cost;
-                            a.decision.exhausted_cost = cost;
-                        }
-                    }
-                    let target = (required - deficits[1 - m]).max(9);
-                    changed |= q.close_margin(ctx, Some(&profile), target, required, budget)?;
-                }
+                let target = (required - deficits[1 - m]).max(9);
+                let changed = q.refine(ctx, [target; 2], required, budget, &mut quota)?;
                 if changed {
                     if before == q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() {
                         c.refresh(q);

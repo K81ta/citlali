@@ -206,6 +206,8 @@ fn disrupted_read(
             },
             decision,
             keys,
+            runs: Vec::new(),
+            physical: Default::default(),
             candidates: Vec::new(),
             split_pruned: 0,
             continued: 0,

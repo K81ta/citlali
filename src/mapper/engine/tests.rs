@@ -74,6 +74,7 @@ fn a_probed_key_with_no_postings_is_not_keyless() {
         &[],
         config(),
         |i, table, decision, keys| {
+            let keys = keys.items();
             assert_eq!(table.len(), 0);
             assert_eq!(decision.keyless, i == 1);
             assert_eq!(keys.is_empty(), i == 1);

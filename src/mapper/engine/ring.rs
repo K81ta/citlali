@@ -231,6 +231,7 @@ impl Slot {
                 {
                     // Preserve room for a later, rarer run. A partially
                     // inserted bucket would end the entire arm as overflow.
+                    self.keys.deferred.push((h.key, range.clone()));
                     self.repeats.consider(TagRun {
                         range,
                         read_offset: key.start(),
@@ -424,7 +425,7 @@ impl Ring {
         reads: &[Prepared],
         incumbents: &[Option<i32>],
         config: Config,
-        mut emit: impl FnMut(usize, &Table, Decision, &[super::keys::Key]),
+        mut emit: impl FnMut(usize, &Table, Decision, &Keys),
     ) -> crate::search::Result<()> {
         assert!(config.candidate_cap > 0);
         assert!(incumbents.is_empty() || incumbents.len() == reads.len());
@@ -445,7 +446,7 @@ impl Ring {
                 if let Some(decision) =
                     slot.step(search, reference, query, &mut cursor, incumbent, config)?
                 {
-                    emit(i, &slot.table, decision, slot.keys.items());
+                    emit(i, &slot.table, decision, &slot.keys);
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
                         slot.reset(next, new_read);

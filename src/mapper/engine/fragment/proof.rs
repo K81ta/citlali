@@ -91,6 +91,14 @@ pub(in crate::mapper::engine) struct Profile<'a> {
     pub(in crate::mapper::engine) split: i32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Prefix {
+    best: i32,
+    insertion: i32,
+    prefix: i32,
+    result: i32,
+}
+
 impl<'a> Profile<'a> {
     /// Charge edits on one read only. A zero weight lets a prepaid
     /// conflict disrupt a key for free, regardless of the allele chosen.
@@ -146,47 +154,104 @@ impl<'a> Profile<'a> {
         residual::CLIP_OPEN * through.count_ones() as i32
     }
 
-    /// For the next column, store the cheapest extra loss with the last
-    /// disruption at each possible position. At the end of [l,r) discard
-    /// states with their last disruption before l. Since both endpoints
-    /// are monotone, a later disruption also satisfies every intervening
-    /// deadline. Insertions need a second state for the affine extension.
-    /// A deletion inside a key can be replaced by a disruption at its
-    /// right neighbour for at most the opening cost. Nothing is charged
-    /// twice when a two-base insertion touches two adjacent dependencies.
-    pub(in crate::mapper::engine) fn loss(&self, arm: Arm, keys: &[Key]) -> i32 {
+    fn span(&self, key: Key, reverse: bool) -> std::ops::Range<usize> {
         let n = self.columns.len();
-        debug_assert!(n <= MAX_BASES);
+        let mut span = if reverse {
+            n - key.dependency_end()..n - key.start()
+        } else {
+            key.start()..key.dependency_end()
+        };
+        span.start -= usize::from(self.columns[span.start].context < 0);
+        span.end += usize::from(self.columns[span.end - 1].context > 0);
+        span
+    }
+
+    fn deadlines<'b>(
+        &'b self,
+        reverse: bool,
+        keys: &'b [Key],
+        selected: u128,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + 'b {
+        (0..keys.len()).filter_map(move |j| {
+            let i = if reverse { keys.len() - 1 - j } else { j };
+            let key = keys[i];
+            (selected & (1 << i) != 0
+                || matches!(
+                    key.status,
+                    Status::ExaminedComplete | Status::BrokenZeroHits
+                ))
+            .then(|| self.span(key, reverse))
+        })
+    }
+
+    pub(in crate::mapper::engine) fn loss(&self, arm: Arm, keys: &[Key]) -> i32 {
+        self.path_loss(self.deadlines(arm.orientation == GenomicOrientation::Reverse, keys, 0))
+    }
+
+    // An added or withdrawn key first constrains the path at its right
+    // endpoint. Reuse every earlier state, including the affine extension.
+    pub(in crate::mapper::engine) fn planner<'b>(
+        &'b self,
+        arm: Arm,
+        keys: &'b [Key],
+    ) -> impl FnMut(u128) -> i32 + 'b {
         let reverse = arm.orientation == GenomicOrientation::Reverse;
-        let completed = keys.iter().enumerate().filter_map(|(i, _)| {
-            let k = keys[if reverse { keys.len() - 1 - i } else { i }];
-            matches!(k.status, Status::ExaminedComplete | Status::BrokenZeroHits).then(|| {
-                let mut span = if reverse {
-                    n - k.dependency_end()..n - k.start()
-                } else {
-                    k.start()..k.dependency_end()
-                };
-                span.start -= usize::from(self.columns[span.start].context < 0);
-                span.end += usize::from(self.columns[span.end - 1].context > 0);
-                span
-            })
-        });
-        self.path_loss(completed)
+        let mut previous = None;
+        let mut rows = [Prefix::default(); MAX_BASES + 1];
+        let mut last = [0; MAX_BASES];
+        move |selected| {
+            let start = match previous.replace(selected) {
+                None => 0,
+                Some(old) if old == selected => self.columns.len(),
+                Some(old) => {
+                    let delta = old ^ selected;
+                    let i = if reverse {
+                        127 - delta.leading_zeros()
+                    } else {
+                        delta.trailing_zeros()
+                    };
+                    self.span(keys[i as usize], reverse).end - 1
+                }
+            };
+            let spans = self
+                .deadlines(reverse, keys, selected)
+                .skip_while(|k| k.end <= start);
+            self.walk(spans, &mut last, start, &mut rows)
+        }
     }
 
     fn path_loss(&self, keys: impl Iterator<Item = std::ops::Range<usize>>) -> i32 {
+        self.walk(keys, &mut [0; MAX_BASES], 0, &mut [])
+    }
+
+    /// At each deadline discard paths whose last disruption preceded the
+    /// key. A deletion can be relaxed to a disruption at its right neighbour.
+    /// The affine state lets one insertion disrupt two adjacent keys.
+    fn walk(
+        &self,
+        keys: impl Iterator<Item = std::ops::Range<usize>>,
+        last: &mut [i32; MAX_BASES],
+        start: usize,
+        rows: &mut [Prefix],
+    ) -> i32 {
         let mut completed = keys.peekable();
-        let mut last = [0i32; MAX_BASES];
-        let mut best = 0;
-        let mut insertion = i32::MAX / 2;
-        let mut prefix = 0;
-        let mut result = self.split;
-        for (i, &c) in self.columns.iter().enumerate() {
+        let Prefix {
+            mut best,
+            mut insertion,
+            mut prefix,
+            mut result,
+        } = if start == 0 {
+            Prefix {
+                insertion: i32::MAX / 2,
+                result: self.split,
+                ..Prefix::default()
+            }
+        } else {
+            rows[start]
+        };
+        for (i, &c) in self.columns.iter().enumerate().skip(start) {
             let open = self.clip(i);
-            // Terminate before i. Keys extending into the suffix are hit
-            // by the clip itself. A prefix can precede any retained run.
             result = result.min(self.perfect - prefix + best + open);
-            // A shared insertion still pays the conflicting observations.
             insertion = insertion.min(best + banded_sw::GAP_OPEN - 2) + c.reward() + 2;
             prefix += c.reward() - i32::from(c.unavoidable);
             last[i] = (best + i32::from(c.extra))
@@ -195,6 +260,14 @@ impl<'a> Profile<'a> {
             best = best.min(last[i]);
             while let Some(k) = completed.next_if(|k| k.end == i + 1) {
                 best = *last[k].iter().min().unwrap();
+            }
+            if !rows.is_empty() {
+                rows[i + 1] = Prefix {
+                    best,
+                    insertion,
+                    prefix,
+                    result,
+                };
             }
         }
         result.min(self.baseline + best)
@@ -206,6 +279,49 @@ mod tests {
     use super::*;
     use crate::mapper::engine::verify::accepted;
     use ChemistryComparison::{Dna, C2T, G2A};
+
+    #[test]
+    fn prefix_reuse_matches_fresh_proofs_for_additions_and_removals() {
+        let mut columns = [Column::default(); 81];
+        for (i, c) in columns.iter_mut().enumerate() {
+            c.reads = if i < 7 {
+                1
+            } else if i < 66 {
+                3
+            } else {
+                2
+            };
+            c.extra = (i % 7 + 2) as u8;
+            c.unavoidable = u8::from(i % 13 == 0);
+            c.context = if i == 0 || i == 80 {
+                0
+            } else {
+                (i % 3) as i8 - 1
+            };
+        }
+        let profile = Profile::new(&columns, 42);
+        let keys =
+            std::array::from_fn::<_, 10, _>(|i| Key::interval(i * 7, i * 7 + 17, Status::Pending));
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm {
+                orientation,
+                chemistry: Dna,
+            };
+            let mut prove = profile.planner(arm, &keys);
+            for n in 0..2048 {
+                let mask = ((n * 137) ^ (n >> 2)) & 1023;
+                let mut fresh = keys;
+                for (i, k) in fresh.iter_mut().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        k.status = Status::ExaminedComplete;
+                    }
+                }
+                let expected = profile.loss(arm, &fresh);
+                assert_eq!(prove(mask), expected);
+                assert_eq!(prove(mask), expected);
+            }
+        }
+    }
 
     fn exact(
         a: Observation,
