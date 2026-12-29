@@ -162,22 +162,8 @@ impl MappingWorkers<'_> {
             / self.config.worker_count;
         let fitting = share.saturating_sub(FIXED + 512 * 1024) / PER_SLOT;
         let slots = batch.len().min(RING_SLOTS).min(fitting.max(1));
-        #[cfg(feature = "diagnostics")]
-        let override_search = crate::diagnostics::overrides_search();
-        #[cfg(not(feature = "diagnostics"))]
-        let override_search = false;
-        // The ring and the ordinary transient record share a worker-local
-        // reservation. Only a larger batch or an exceptional read can grow it.
-        if !override_search {
-            // Charge only slots with live jobs. Keep the high-water credit
-            // when a later batch is shorter, including the last partial batch.
-            scratch.admit(self, slots)?;
-        }
-        let fixed = if override_search {
-            0
-        } else {
-            FIXED + slots * PER_SLOT
-        };
+        scratch.admit(self, slots)?;
+        let fixed = FIXED + slots * PER_SLOT;
         let credit = scratch
             .memory
             .get_or_insert_with(|| MemoryAccount::new(self.memory, self.progress_reserve_bytes));
@@ -194,7 +180,7 @@ impl MappingWorkers<'_> {
             let range = begin..batch.len().min(begin + slots);
             crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
             let mut jobs = Vec::with_capacity(range.len());
-            if !override_search {
+            {
                 let mapper = scratch.pipeline.as_mut().unwrap();
                 for i in range.clone() {
                     let raw = batch.fragment(i).unwrap();
@@ -211,39 +197,28 @@ impl MappingWorkers<'_> {
                 }
                 mapper.search(&mut jobs, self.context);
             }
-            let mut jobs = jobs.into_iter();
-            for i in range {
+            for job in jobs {
                 if self.cancelled.load(Ordering::Acquire) {
                     return Err(RuntimeError::Cancelled);
                 }
-                let raw = batch.fragment(i).unwrap();
                 let mut flags = Events::default();
-                let proto = if !override_search {
-                    let mapper = scratch.pipeline.as_mut().unwrap();
-                    #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::begin_mapping();
-                    mapper.finish(
-                        jobs.next().unwrap(),
+                #[cfg(feature = "diagnostics")]
+                let ordinal = job.ordinal();
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::begin_mapping();
+                let record = scratch
+                    .pipeline
+                    .as_mut()
+                    .unwrap()
+                    .finish(
+                        job,
                         self.context,
                         self.config.search_policy.max_mate_gap,
                         &mut flags,
                     )
-                } else {
-                    None
-                };
-                let _fallback_credit;
-                let record = if let Some(record) = proto {
-                    #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::finish_mapping(raw.ordinal());
-                    record
-                } else {
-                    flags.fallback = true;
-                    let mapped = self
-                        .map_record(raw, scratch)?
-                        .ok_or(RuntimeError::Cancelled)?;
-                    _fallback_credit = mapped.record_memory;
-                    mapped.record.reborrow(raw)
-                };
+                    .expect("native mapping always emits a record");
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::finish_mapping(ordinal);
                 if self.proto_stats.is_some() {
                     flags.split = record.as_record().sources.len() > 1;
                     counts.add(flags);

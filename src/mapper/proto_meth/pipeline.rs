@@ -18,6 +18,7 @@ use crate::fragment_record::{
 use crate::input::{FragmentView, ReadRole};
 #[cfg(feature = "diagnostics")]
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
+use crate::mapper::policy::scaled;
 use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
 use std::cmp::Reverse;
@@ -25,20 +26,25 @@ use std::ops::Range;
 
 const MARGIN: i32 = 6;
 const MATCH: AlignedOp = AlignedOp::Match { certain: true };
-const CONFIG: Config = Config {
-    model: Model {
-        perfect_score: 0,
-        max_mate_bonus: 0,
-        min_open_cost: 8,
-        threshold: MARGIN as u32,
-    },
-    repeat_cap: 64,
-    probe_budget: 512,
-    candidate_cap: 128,
-    high_q: 20,
-    neutral: false,
-    isolated_errors: 2,
-};
+fn config() -> Config {
+    Config {
+        model: Model {
+            perfect_score: 0,
+            max_mate_bonus: 0,
+            min_open_cost: 8,
+            threshold: MARGIN as u32,
+        },
+        repeat_cap: scaled(64, 4),
+        probe_budget: scaled(512, 16),
+        candidate_cap: scaled(128, 4),
+        high_q: 20,
+        neutral: false,
+        isolated_errors: 2,
+    }
+}
+fn witnesses() -> usize {
+    scaled(16, 4)
+}
 const COSTS: Penalties = {
     let mut out = [8; 256];
     let mut q = 0;
@@ -71,6 +77,8 @@ struct Query {
     raw: Vec<Raw>,
     arms: Vec<Search>,
     single_role: bool,
+    #[cfg(feature = "diagnostics")]
+    injected: Vec<TruthAnchor>,
 }
 struct Search {
     arm: Arm,
@@ -108,7 +116,7 @@ impl Search {
         let mut starts = Vec::new();
         self.decision.repeat_count = 0;
         for (i, run) in runs {
-            if starts.len() + run.len() > CONFIG.probe_budget {
+            if starts.len() + run.len() > config().probe_budget {
                 self.decision.repeat_count = run.len();
                 break;
             }
@@ -344,6 +352,11 @@ pub(crate) struct Job<'a> {
 }
 
 impl<'a> Job<'a> {
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn ordinal(&self) -> u64 {
+        self.raw.ordinal()
+    }
+
     pub(crate) fn new(raw: FragmentView<'a>, mut interpretation: FragmentInterpretation) -> Self {
         let provisional_open = interpretation.take_provisional_dna().map(|length| {
             let open = interpretation;
@@ -473,7 +486,7 @@ impl Pipeline {
                         reads.push(q.prepare(arm));
                     }
                 }
-                let mut config = CONFIG;
+                let mut config = config();
                 config.neutral = ctx.mode == AnalysisMode::Meth;
                 if ctx.mode == AnalysisMode::Dna {
                     // Leave room for four independent DNA runs. A smaller
@@ -537,6 +550,14 @@ impl Pipeline {
             }
             q.arms = arms;
         }
+        #[cfg(feature = "diagnostics")]
+        for job in jobs {
+            if let Some(truth) = crate::diagnostics::TrueFragment::find(job.raw.r1().identity()) {
+                for part in &mut job.parts {
+                    part.inject(&truth, ctx);
+                }
+            }
+        }
     }
 }
 
@@ -570,9 +591,9 @@ impl Choices {
     }
     fn rank(&mut self) {
         self.hits.sort_by_key(|h| std::cmp::Reverse(h.score));
-        if self.hits.len() > 16 {
-            self.unseen = self.unseen.max(Some(self.hits[16].score));
-            self.hits.truncate(16);
+        if self.hits.len() > witnesses() {
+            self.unseen = self.unseen.max(Some(self.hits[witnesses()].score));
+            self.hits.truncate(witnesses());
         }
     }
     fn clear_lead(&self) -> bool {
@@ -743,6 +764,13 @@ impl Pipeline {
                 };
                 let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
                 let mut starts = std::collections::BTreeSet::new();
+                #[cfg(feature = "diagnostics")]
+                starts.extend(
+                    q.injected
+                        .iter()
+                        .filter(|a| a.arm == arm && a.start >= 0)
+                        .map(|a| a.start),
+                );
                 let mut loss = 0;
                 let mut limited = false;
                 let mut dropped = false;
@@ -763,7 +791,7 @@ impl Pipeline {
                 for (offset, tile) in tiles() {
                     let config = Config {
                         neutral: ctx.mode == AnalysisMode::Meth,
-                        ..CONFIG
+                        ..config()
                     };
                     self.ring.run(
                         index,
@@ -779,7 +807,7 @@ impl Pipeline {
                             for c in table.iter() {
                                 let start = c.projected_start - offset as i64;
                                 if start >= 0 {
-                                    if starts.len() < CONFIG.candidate_cap {
+                                    if starts.len() < config.candidate_cap {
                                         starts.insert(start);
                                     } else if !starts.contains(&start) {
                                         limited = true;
@@ -865,7 +893,7 @@ impl Pipeline {
             || reference.base_count() > 1 << 21
             || q.phred
                 .iter()
-                .filter(|&&qual| qual >= CONFIG.high_q)
+                .filter(|&&qual| qual >= config().high_q)
                 .count()
                 < 8
         {
@@ -893,9 +921,9 @@ impl Pipeline {
                         unseen: vec![],
                         split_bounds: vec![],
                     });
-                    if out.hits.len() > 16 {
+                    if out.hits.len() > witnesses() {
                         out.rank();
-                        limit = (q.perfect() - out.hits[15].score) as u32;
+                        limit = (q.perfect() - out.hits[witnesses() - 1].score) as u32;
                         if limit == 0 {
                             // The unvisited suffix can contain further exact copies.
                             out.unseen = Some(q.perfect());
@@ -1058,7 +1086,7 @@ impl Pipeline {
         // bound. Avoid constructing intervals for the remaining copies.
         // A diagonal can be nominated under both alphabets, so deduplicate
         // through offer() before counting it against the shortlist.
-        if projections.len() > 16 {
+        if projections.len() > witnesses() {
             projections.sort_by_key(|p| Reverse(p.0));
         }
         for (score, arm, start, trim) in projections {
@@ -1070,7 +1098,7 @@ impl Pipeline {
                 &[],
             ) {
                 result.offer(score, vec![source]);
-                if result.hits.len() > 16 {
+                if result.hits.len() > witnesses() {
                     break;
                 }
             }
@@ -1269,7 +1297,7 @@ impl Pipeline {
                     .iter()
                     .zip(&q.phred)
                     .filter(|(raw, qual)| {
-                        **qual >= CONFIG.high_q
+                        **qual >= config().high_q
                             && !ReadRole::ALL
                                 .into_iter()
                                 .any(|role| raw[role.index()].is_some_and(|x| observed(role, x)))
@@ -1599,7 +1627,8 @@ impl Pipeline {
         reference: &CanonicalReference,
         gap: u64,
     ) -> Option<Choices> {
-        let many = |q: &Query| q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() > 16;
+        let many =
+            |q: &Query| q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() > witnesses();
         if !many(q1) && !many(q2) {
             return None;
         }
@@ -1667,7 +1696,7 @@ impl Pipeline {
                 }
                 a.intervals.extend(b.intervals);
                 result.offer(score, vec![a]);
-                if result.hits.len() > 16 {
+                if result.hits.len() > witnesses() {
                     #[cfg(feature = "diagnostics")]
                     crate::diagnostics::anchor_budget_reached();
                     result.rank();
@@ -1925,16 +1954,16 @@ impl Pipeline {
             }
         }
         result.unseen = bounds[0].max(bounds[1]);
-        if let Some((std::cmp::Reverse(limit), ..)) = pairs.get(32) {
+        if let Some((std::cmp::Reverse(limit), ..)) = pairs.get(2 * witnesses()) {
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::anchor_budget_reached();
             result.unseen = result.unseen.max(Some(*limit));
         }
-        for &(Reverse(score), i, j, join) in pairs.iter().take(32) {
+        for &(Reverse(score), i, j, join) in pairs.iter().take(2 * witnesses()) {
             let mut scoped = bounds;
             // A discarded combination can only move the mate whose
             // placement differs from this particular display candidate.
-            for &(Reverse(limit), x, y, _) in pairs.iter().skip(32) {
+            for &(Reverse(limit), x, y, _) in pairs.iter().skip(2 * witnesses()) {
                 if x != i {
                     scoped[0] = scoped[0].max(Some(limit));
                 }
@@ -2174,6 +2203,113 @@ impl Pipeline {
 }
 
 #[cfg(feature = "diagnostics")]
+struct TruthAnchor {
+    arm: Arm,
+    start: i64,
+    contig: u64,
+    position: u64,
+    query: Range<usize>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Query {
+    // A truth block nominates a missing diagonal, never a score. Require the
+    // same eight contiguous compatible bases as the diagnostic seed contract.
+    fn inject(&mut self, truth: &crate::diagnostics::TrueFragment, ctx: MapperRunContext<'_>) {
+        let n = self.raw.len();
+        for &policy in ctx.mode.comparisons() {
+            for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+                if !ctx.mode.allows(policy, orientation) {
+                    continue;
+                }
+                let arm = Arm {
+                    orientation,
+                    chemistry: crate::mapper::finalizer::chemistry_comparison(policy),
+                };
+                let mut previous = None;
+                let mut run = 0;
+                for i in 0..n {
+                    let reverse = orientation == GenomicOrientation::Reverse;
+                    let j = if reverse { n - 1 - i } else { i };
+                    let [r1, r2] = self.raw[j];
+                    let physical = r1
+                        .map(|x| x as usize)
+                        .or_else(|| truth.length.checked_sub(r2? as usize + 1));
+                    let here = physical.and_then(|x| truth.locate(x, orientation, policy));
+                    let Some((id, pos)) = here else {
+                        run = 0;
+                        continue;
+                    };
+                    let base = if reverse {
+                        crate::output::complement_base(self.bases[j])
+                    } else {
+                        self.bases[j]
+                    };
+                    let digit = arm.space().digit(base);
+                    if digit.is_none()
+                        || ctx
+                            .reference
+                            .base_by_internal_id(id, pos)
+                            .ok()
+                            .and_then(|b| arm.space().digit(b))
+                            != digit
+                    {
+                        run = 0;
+                        continue;
+                    }
+                    if previous != Some((id, pos)) {
+                        run = 0;
+                    }
+                    previous = Some((id, pos + 1));
+                    run += 1;
+                    if run != 8 {
+                        continue;
+                    }
+                    let start =
+                        (ctx.reference.contigs()[id as usize].base_offset + pos) as i64 - i as i64;
+                    if self
+                        .injected
+                        .iter()
+                        .any(|a| a.arm == arm && a.start == start)
+                    {
+                        continue;
+                    }
+                    if n <= MAX_BASES {
+                        let query = self.prepare(arm);
+                        let search = self.arms.iter_mut().find(|s| s.arm == arm).unwrap();
+                        if search.candidates.iter().any(|c| c.projected_start == start) {
+                            continue;
+                        }
+                        let (state, score) =
+                            match query.verify(ctx.reference, start, u32::MAX, false) {
+                                Outcome::Complete(ev) => (State::Scored, -(ev.cost as i32)),
+                                _ => (State::OutsideContig, 0),
+                            };
+                        search.candidates.push(Candidate {
+                            projected_start: start,
+                            arm,
+                            state,
+                            score,
+                            trim: 0,
+                        });
+                        // The new diagonal was outside the original residual check.
+                        search.decision.certificate.certified = false;
+                        search.decision.residual = true;
+                    }
+                    self.injected.push(TruthAnchor {
+                        arm,
+                        start,
+                        contig: id,
+                        position: pos - 7,
+                        query: i - 7..i + 1,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
 fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
     use crate::diagnostics::{
         self as diag, AnchorOrigin, AnchorTrace, ComponentTrace, PlacementTrace, SpanTrace,
@@ -2194,6 +2330,13 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
                 diag::WordTally::default().finish(n, n, if i == 0 { examined } else { 0 });
             }
             for c in &search.candidates {
+                if part
+                    .injected
+                    .iter()
+                    .any(|a| a.arm == search.arm && a.start == c.projected_start)
+                {
+                    continue;
+                }
                 let start = c.projected_start.max(0) as u64;
                 let id = reference
                     .contigs()
@@ -2217,8 +2360,25 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference) {
             }
         }
     }
+    let discovered = anchors.len();
+    for part in &job.parts {
+        for a in &part.injected {
+            anchors.push(AnchorTrace {
+                origin: AnchorOrigin::Injected,
+                contig: diag::contig_name(a.contig),
+                support_reference_start: a.position,
+                support_reference_end: a.position + a.query.len() as u64,
+                physical_start: a.query.start,
+                physical_end: a.query.end,
+                mate: if part.raw[0][0].is_some() { 1 } else { 2 },
+                orientation: diag::strand(a.arm.orientation),
+                comparison: diag::comparison_name(comparison(a.arm.chemistry)),
+                subsampled: false,
+            });
+        }
+    }
     let count = anchors.len();
-    diag::anchors(anchors, 0, count);
+    diag::anchors(anchors, count - discovered, count);
     let overlap = FragmentEvidenceView::new(job.raw, &job.interpretation).physical_overlap();
     let relation = if let Some(n) = overlap {
         format!("overlap:{n}")
