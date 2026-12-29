@@ -142,7 +142,8 @@ pub(super) fn encode(
             + 1
             + record.cigar.len() * 4
             + if short_cigar.is_some() { 0 } else { 16 }
-            + 2 * record.seq.len()
+            + record.seq.len()
+            + record.seq.len().div_ceil(2)
             + text_bytes
             + read_group.len()
             + 64,

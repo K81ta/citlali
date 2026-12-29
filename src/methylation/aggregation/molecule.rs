@@ -1016,10 +1016,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
         Ok(())
     }
 
-    pub(crate) fn finishes_in_memory(&self) -> bool {
-        self.pat.is_none() && self.report_writer_bytes() == 0 && self.sorter.is_in_memory()
-    }
-
     /// The optional gzip encoders keep compressor states and buffers of their own.
     fn report_writer_bytes(&self) -> usize {
         const WRITER_BYTES: usize = 512 * 1024;
@@ -1032,13 +1028,12 @@ impl<'a> MolecularMethylationConsumer<'a> {
 
     pub fn finish(self) -> Result<MolecularMethylationMetrics, String> {
         let threads = self.coverage.output_threads.max(1);
-        self.finish_with_threads(threads, 0)
+        self.finish_with_threads(threads)
     }
 
     pub(crate) fn finish_with_threads(
         mut self,
         output_threads: usize,
-        headroom_bytes: usize,
     ) -> Result<MolecularMethylationMetrics, String> {
         let output_threads = output_threads.max(1);
         let report_writers = match self.report_writer_bytes() {
@@ -1056,7 +1051,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
             &coverage,
             output_threads,
             self.memory,
-            headroom_bytes.saturating_add(sort_headroom),
+            sort_headroom,
         )
         .map_err(|error| error.to_string())?;
         let mut reducer = Reducer::new(writer, &mut self.contig_calls.calls);

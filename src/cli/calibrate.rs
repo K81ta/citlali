@@ -72,8 +72,7 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     } else {
         return Err("--ends: R2 requires paired input (-2 or --interleaved)".into());
     };
-    let mut end_intervals = m.end_intervals(Default::default())?;
-    [end_intervals.ignore, end_intervals.ignore_3p] = args.meth.ignore_lengths(paired)?;
+    let end_intervals = m.end_intervals(args.meth.ignore_lengths(paired)?)?;
     calibrate::execute(Request {
         reference: m.reference,
         input: m.fastq.into_input(),

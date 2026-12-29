@@ -1,7 +1,6 @@
 //! One-pass FragmentRecord workflow shared by normal runs and artifact export.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Instant;
 
 use command::{OutputKind, OutputRequest, Outputs};
@@ -337,62 +336,16 @@ fn finalize(
     };
     let grouped_ms = elapsed_ms();
     let methylation_settings = meth.as_ref().map(MolecularMethylationConsumer::settings);
-    const OUTPUT_STACK_BYTES: usize = 1024 * 1024;
-    // Mapping workers have joined; reuse the whole requested budget for output.
+    // Release methylation storage before opening BAM. Each stage can use the
+    // entire thread budget for sorting and compression.
     let output_threads = products.config.output_threads.max(1);
-    let parallel = output_threads > 1;
-    // With both sorts in memory, only the BAM sink can still request
-    // additional credit. Leave it room when admitting the extra stack.
-    let bam_in_memory_bytes = bam.as_ref().and_then(BamConsumer::in_memory_finish_bytes);
-    let stack = if parallel
-        && meth
-            .as_ref()
-            .is_some_and(MolecularMethylationConsumer::finishes_in_memory)
-        && let Some(bytes) = bam_in_memory_bytes
-        && bytes.saturating_add(OUTPUT_STACK_BYTES) <= memory.limit_bytes()
-    {
-        memory
-            .try_acquire_now(OUTPUT_STACK_BYTES, bytes)
-            .map_err(|error| error.to_string())?
-    } else {
-        None
-    };
-    let (meth_threads, bam_threads, meth_headroom_bytes) = if stack.is_some() {
-        // BAM and methylation finalize concurrently: split the thread budget so
-        // combined active threads stay within `output_threads`.
-        let bam_share = (output_threads / 2).max(1);
-        let meth_share = (output_threads - bam_share).max(1);
-        (meth_share, bam_share, bam_in_memory_bytes.unwrap_or(0))
-    } else {
-        // Sequential finalization: each stage gets the full thread budget.
-        (output_threads, output_threads, 0)
-    };
-    let finish_meth = || {
-        meth.map(|meth| timed(|| meth.finish_with_threads(meth_threads, meth_headroom_bytes)))
-            .transpose()
-    };
-    let finish_bam = || {
-        bam.map(|bam| timed(|| bam.finish_with_threads(bam_threads, duplicates)))
-            .transpose()
-            .map_err(|error| error.to_string())
-    };
-    let (meth, bam_stats) = if let Some(_stack) = stack {
-        thread::scope(|scope| {
-            let bam = thread::Builder::new()
-                .name("citlali-bam".into())
-                .stack_size(OUTPUT_STACK_BYTES)
-                .spawn_scoped(scope, finish_bam)
-                .map_err(|error| format!("start BAM output thread: {error}"))?;
-            let meth = finish_meth();
-            let bam = bam
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            Ok::<_, String>((meth?, bam?))
-        })?
-    } else {
-        // Release the methylation sort and merge memory before opening BAM.
-        (finish_meth()?, finish_bam()?)
-    };
+    let meth = meth
+        .map(|meth| timed(|| meth.finish_with_threads(output_threads)))
+        .transpose()?;
+    let bam_stats = bam
+        .map(|bam| timed(|| bam.finish_with_threads(output_threads, duplicates)))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let (mut meth, methylation_finish_wall_time_ms) = meth.unzip();
     let mbias = meth.as_mut().and_then(|m| m.mbias.take());
     let (bam_stats, bam_finish_wall_time_ms) = bam_stats.unzip();

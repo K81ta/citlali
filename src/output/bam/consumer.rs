@@ -179,12 +179,6 @@ impl<'a> BamConsumer<'a> {
         Ok(DuplicateStates::new(bytes, credit))
     }
 
-    pub(crate) fn in_memory_finish_bytes(&self) -> Option<usize> {
-        self.coordinate_sorter
-            .is_in_memory()
-            .then_some(self.hts_bytes.saturating_add(self.decode_bytes))
-    }
-
     pub(crate) fn finish_with_threads(
         mut self,
         output_threads: usize,
