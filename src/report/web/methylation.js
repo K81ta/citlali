@@ -18,21 +18,19 @@ function coveragePlot(details) {
       const data = keys.filter((k) => k <= end).map((k, i) => [k, values[i]]);
       return [
         {
+          caption: [cumulative ? "Reference CpG cytosines covered at or above depth" : "CpG depth"],
           option: plot({
             min: 0.5,
             max: end + 0.5,
             x: "Depth (×)",
             y: cumulative
-              ? axis("Reference covered (%)", Math.min(100, 5 * niceStep(maximum(values) / 5)))
+              ? percentAxis(Math.min(100, 5 * niceStep(maximum(values) / 5)))
               : axis("CpG cytosines", undefined, true),
             series: [
               cumulative
                 ? {
-                    ...line("Coverage", data, "teal"),
+                    ...line("Coverage", data),
                     step: "middle",
-                    showSymbol: true,
-                    symbol: "circle",
-                    symbolSize: 6,
                   }
                 : bars("CpG cytosines", data),
             ],
@@ -53,14 +51,20 @@ function coveragePlot(details) {
         },
       ];
     });
-  tabs(byId("depth-tabs"), "View", ["Depth histogram", "Cumulative coverage (≥k×)"], draw);
+  tabs(byId("depth-tabs"), "View", ["Depth", "Cumulative"], draw);
+  if (range.tail) el(byId("depth-tabs"), "p", "note", range.tail);
   draw(0);
 }
 function mbiasPlot(mapping, execution) {
-  const box = card(byId("mbias"), "Methylation by position", "tall");
+  const box = byId("mbias");
+  el(
+    box,
+    "p",
+    "note",
+    "Methylation by position in the read, with the number of calls at each position below.",
+  );
   const controls = div(box, "controls");
-  const note = el(box, "p", "note");
-  const show = workspace(box, "m-bias");
+  const show = workspace(box, "m-bias", true, "mbias");
   let end = 0,
     context = 0,
     full = 0;
@@ -72,7 +76,8 @@ function mbiasPlot(mapping, execution) {
     const panels = (mapping.single_end ? ["r1"] : ["r1", "r2"]).map((mate, j) => ({
       title: mate.toUpperCase(),
       caption: [
-        mate.toUpperCase() +
+        "M-bias · " +
+          mate.toUpperCase() +
           " · " +
           ["CpG", "CHG", "CHH"][context] +
           " · " +
@@ -86,36 +91,53 @@ function mbiasPlot(mapping, execution) {
         return { n, total: n + c.c2t_u + c.g2a_u };
       }),
     }));
-    note.textContent =
-      "Line · methylation     /     Bars · observations" +
-      (panels.some((p) => p.ignore) ? "     /     Shading · excluded bases" : "");
     show(() =>
       profiles(
         panels,
         end ? "Distance from actual 3′ end (bp)" : "Position from 5′ end (bp)",
-        "Methylation (%)",
-        "M + U",
+        "Methylation",
+        ["CpG", "CHG", "CHH"][context] + " calls",
         true,
         full,
       ),
     );
   };
-  tabs(controls, "Read end", ["5′", "Actual 3′"], (i) => {
-    end = i;
-    draw();
-  });
-  tabs(controls, "Context", ["CpG", "CHG", "CHH"], (i) => {
-    context = i;
-    draw();
-  });
-  tabs(controls, "Y scale", ["Auto", "0–100%"], (i) => {
-    full = i;
-    draw();
-  });
+  tabs(
+    controls,
+    "Read end",
+    ["5′", "3′"],
+    (i) => {
+      end = i;
+      draw();
+    },
+    0,
+    true,
+  );
+  tabs(
+    controls,
+    "Context",
+    ["CpG", "CHG", "CHH"],
+    (i) => {
+      context = i;
+      draw();
+    },
+    0,
+    true,
+  );
+  tabs(
+    controls,
+    "Scale",
+    ["Auto", "0–100%"],
+    (i) => {
+      full = i;
+      draw();
+    },
+    0,
+    true,
+  );
   draw();
 }
 function renderAssay(mapping, execution) {
-  strandBalance(byId("strands"))(mapping.bisulfite_strands);
   if (execution.methylation_details) coveragePlot(execution.methylation_details);
   if (execution.mbias) mbiasPlot(mapping, execution);
 }

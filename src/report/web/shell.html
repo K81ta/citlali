@@ -6,16 +6,18 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'">
 <title>{title} · CITLALI</title>
 <style>{css}</style>
+<noscript><style>.interactive, nav {{ display: none }} .layout {{ display: block }}</style></noscript>
 </head>
 <body>
 <div class="layout">
 <nav aria-label="Report sections">
-<a class="brand" href="#overview"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"><path d="M4 9v8M10 4v18M16 8v10M22 11v4"/></svg>CITLALI</a>
+<a class="brand" href="#overview">CITLALI</a>
 <div id="links"></div>
 <div id="theme"></div>
 </nav>
 <main>
 {body}
+<noscript><p class="note">Enable JavaScript to explore the figures and export plots.</p></noscript>
 </main>
 </div>
 <script type="application/json" id="citlali-report-data">{data}</script>

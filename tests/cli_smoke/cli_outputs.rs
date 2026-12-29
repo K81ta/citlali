@@ -108,7 +108,7 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
         serde_json::json!({"histogram": {"46": 1}, "resolved": 1, "p25_bp": 46, "median_bp": 46, "p75_bp": 46})
     );
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
-    assert!(html.contains("<h2>Fragment Length (Insert Size)</h2>"));
+    assert!(html.contains("<h2>Fragment length</h2>"));
 
     let joint: u32 = (record.sources.iter())
         .flat_map(|source| &source.intervals)
@@ -421,7 +421,11 @@ fn export_inherits_or_overrides_duplicate_grouping_in_both_directions() {
                 );
                 // Explain the keys the current output actually used.
                 assert_eq!(
-                    html.contains("not checked for duplicates: 1 not mapped."),
+                    html.contains(if mode == "meth" {
+                        "not checked for duplicates: 1 not mapped."
+                    } else {
+                        "Not checked, unmapped</th><td>1</td>"
+                    }),
                     expected == &baseline
                 );
                 assert_same_file("alignments.bam", &replay, expected);

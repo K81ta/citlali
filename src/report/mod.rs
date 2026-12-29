@@ -388,7 +388,7 @@ mod tests {
         report.mapping_summary.methylation_directionality = Some("pbat");
         report.mapping_summary.bisulfite_strands = Some(Default::default());
         let html = html::render(&report);
-        assert!(html.contains("<h2>Bisulfite Strand Balance</h2>"));
+        assert!(html.contains("<h3>Bisulfite strands</h3>"));
         assert!(!html.contains("<h2>M-bias</h2>"));
         report.execution_summary.methylation_details = Some(Default::default());
         report.execution_summary.mbias = Some(Default::default());

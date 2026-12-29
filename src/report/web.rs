@@ -1,6 +1,7 @@
 //! The shared offline report envelope. Only trusted, bundled source is executable.
 use super::escape_html;
 use crate::fragment_record::{AdapterKit, SelectionMode};
+use std::fmt::Write as _;
 
 pub(crate) fn count(value: u64) -> String {
     let digits = value.to_string();
@@ -14,6 +15,13 @@ pub(crate) fn count(value: u64) -> String {
     out
 }
 
+pub(crate) fn percent(part: u64, whole: u64, decimals: usize) -> String {
+    if whole == 0 {
+        return "–".to_owned();
+    }
+    format!("{:.decimals$}%", 100.0 * part as f64 / whole as f64)
+}
+
 pub(crate) fn kit(kit: Option<AdapterKit>, mode: SelectionMode) -> &'static str {
     match kit {
         Some(AdapterKit::Truseq) => "TruSeq",
@@ -23,6 +31,44 @@ pub(crate) fn kit(kit: Option<AdapterKit>, mode: SelectionMode) -> &'static str 
         None if mode == SelectionMode::Custom => "Custom",
         None => "None",
     }
+}
+
+pub(crate) fn adapter_label(kit: &str) -> String {
+    if kit == "None" {
+        "No adapters".to_owned()
+    } else {
+        format!("{kit} adapters")
+    }
+}
+
+/// Rows of a label and a value, both HTML.
+pub(crate) fn table(html: &mut String, rows: &[(String, String)]) {
+    html.push_str("<div class=\"scroll\"><table><tbody>");
+    for (label, value) in rows {
+        write!(
+            html,
+            "<tr><th scope=\"row\">{label}</th><td>{value}</td></tr>"
+        )
+        .unwrap();
+    }
+    html.push_str("</tbody></table></div>");
+}
+
+/// Columns of numbers. The first column holds the row labels.
+pub(crate) fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
+    html.push_str("<div class=\"scroll\"><table class=\"num\"><thead><tr>");
+    for name in head {
+        write!(html, "<th scope=\"col\">{name}</th>").unwrap();
+    }
+    html.push_str("</tr></thead><tbody>");
+    for row in rows {
+        write!(html, "<tr><th scope=\"row\">{}</th>", row[0]).unwrap();
+        for value in &row[1..] {
+            write!(html, "<td>{value}</td>").unwrap();
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table></div>");
 }
 
 fn script_data(value: &impl serde::Serialize) -> String {

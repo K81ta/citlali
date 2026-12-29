@@ -1,5 +1,5 @@
 //! Static summary, file links and provenance remain readable without scripts.
-use super::web::count;
+use super::web::{count, number_table, percent, table};
 use super::{escape_html, web, WorkflowSummary};
 use crate::fragment_record::{MoleculeGroupingPolicy, MoleculeKeyCounts};
 use std::fmt::Write as _;
@@ -9,40 +9,31 @@ macro_rules! put {
     ($out:expr, $($arg:tt)*) => { write!($out, $($arg)*).expect("string formatting") };
 }
 
-fn percent(part: u64, whole: u64, decimals: usize) -> String {
-    if whole == 0 {
-        return "–".to_owned();
-    }
-    format!("{:.decimals$}%", 100.0 * part as f64 / whole as f64)
+fn meter(n: u64, total: u64, tone: &str) -> String {
+    format!(
+        r#"<span class="meter" aria-hidden="true"><i style="width:{};background:var(--{tone})"></i></span>"#,
+        percent(n, total.max(1), 4)
+    )
 }
 
-/// Rows of a label and a value, both HTML.
-fn table(html: &mut String, rows: &[(String, String)]) {
-    html.push_str("<div class=\"scroll\"><table><tbody>");
-    for (label, value) in rows {
-        put!(
-            html,
-            "<tr><th scope=\"row\">{label}</th><td>{value}</td></tr>"
-        );
+// Average both central observations, including pair spans in the plotted distribution.
+fn median_length(hist: &std::collections::BTreeMap<u64, u64>, total: u64) -> String {
+    if total == 0 {
+        return "–".into();
     }
-    html.push_str("</tbody></table></div>");
-}
-
-/// Columns of numbers. The first column holds the row labels.
-fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
-    html.push_str("<div class=\"scroll\"><table class=\"num\"><thead><tr>");
-    for name in head {
-        put!(html, "<th scope=\"col\">{name}</th>");
-    }
-    html.push_str("</tr></thead><tbody>");
-    for row in rows {
-        put!(html, "<tr><th scope=\"row\">{}</th>", row[0]);
-        for value in &row[1..] {
-            put!(html, "<td>{value}</td>");
-        }
-        html.push_str("</tr>");
-    }
-    html.push_str("</tbody></table></div>");
+    let at = |index| {
+        let mut seen = 0;
+        hist.iter()
+            .find_map(|(&bp, &n)| {
+                seen += n;
+                (seen > index).then_some(bp)
+            })
+            .expect("rank within the histogram")
+    };
+    let a = at((total - 1) / 2);
+    let b = at(total / 2);
+    let fraction = if (b - a) % 2 == 0 { "" } else { ".5" };
+    format!("{}{fraction} bp", count(a + (b - a) / 2))
 }
 
 /// The pairs that duplicate marking had to leave out, and why.
@@ -73,25 +64,30 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     let title = labels.sample_label.as_deref().unwrap_or("Mapping report");
     let protocol = mapping
         .methylation_directionality
-        .map_or_else(|| "DNA".to_owned(), |d| format!("Methylation · {d}"));
-    let layout = if mapping.single_end { "SE" } else { "PE" };
+        .map_or_else(|| "DNA".to_owned(), |d| format!("Methylation, {d}"));
+    let layout = if mapping.single_end {
+        "Single-end"
+    } else {
+        "Paired-end"
+    };
     let adapter = match mapping.adapter_selection {
         Some(s) => web::kit(s.kit, s.mode),
         None => "Unspecified",
     };
+    let adapters = web::adapter_label(adapter);
     let mut html = format!(
-        r#"<header id="overview" data-nav="Overview"><div class="kicker">Sample report</div><h1>{}</h1><div class="meta"><span>{protocol} · {layout} · {} · CITLALI {}</span>"#,
+        r#"<header id="overview" data-nav="Overview"><h1>{}</h1><p class="meta">{protocol} · {layout}"#,
         escape_html(title),
-        run.invocation,
-        escape_html(run.citlali_version)
     );
     if let Some(library) = &labels.library_label {
-        put!(html, "<span>Library · {}</span>", escape_html(library));
+        put!(html, " · {}", escape_html(library));
     }
     put!(
         html,
-        r#"<span class="badge">Adapter · {adapter}</span></div><dl class="stats">"#
+        r#" · {adapters} · CITLALI {}</p><dl class="stats">"#,
+        escape_html(run.citlali_version)
     );
+    let tied = mapping.counts.equal_best_distinct_identity;
     let (unit, column) = if mapping.single_end {
         ("reads", "Reads")
     } else {
@@ -106,6 +102,13 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             format!("{} {unit}", count(mapping.mapped)),
         ),
     ];
+    if !methylation {
+        stats.push((
+            "Tied for best",
+            percent(tied, pairs, 1),
+            format!("{} {unit}", count(tied)),
+        ));
+    }
     if let Some((molecules, _)) = grouped {
         let [duplicates, eligible] = [molecules.duplicates, molecules.eligible_fragments];
         stats.push((
@@ -127,55 +130,31 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             ));
         }
     }
+    if !methylation {
+        let total = mapping.insert_sizes.values().sum();
+        stats.push((
+            "Median length",
+            median_length(&mapping.insert_sizes, total),
+            format!("{} fragments", count(total)),
+        ));
+    }
     for (name, value, note) in stats {
-        let class = if value.len() > 9 { "n long" } else { "n" };
+        let class = if value.chars().count() > 10 {
+            "n long"
+        } else {
+            "n"
+        };
         put!(
             html,
             "<div><dt>{name}</dt><dd class=\"{class}\">{value}</dd><dd class=\"of\">{note}</dd></div>"
         );
     }
-    html.push_str("</dl></header><noscript>");
-    let tied = mapping.counts.equal_best_distinct_identity;
-    let outcomes = [
-        ("Mapped without tie", mapping.mapped - tied),
-        ("Tied for best", tied),
-        ("Unmapped", mapping.unmapped),
-    ];
-    number_table(
-        &mut html,
-        &["Placement", column, "Share"],
-        &outcomes.map(|(name, n)| vec![name.to_owned(), count(n), percent(n, pairs, 1)]),
-    );
-    html.push_str("</noscript>");
+    html.push_str("</dl></header>");
     if run.mbias.is_some() {
-        html.push_str(r#"<section id="mbias" data-nav="M-bias"><h2>M-bias</h2></section>"#);
-    }
-    let fragment = r#"<section id="length" data-nav="Fragment length"><h2>Fragment Length (Insert Size)</h2></section>"#;
-    if !methylation {
-        html.push_str(fragment);
-    }
-    let heading = if grouped.is_some() {
-        "Mapping &amp; Duplicates"
-    } else {
-        "Mapping"
-    };
-    put!(
-        html,
-        r#"<section id="mapping" data-nav="Mapping"><h2>{heading}</h2><div class="grid" id="mapping-plots"></div></section>"#
-    );
-    if let Some(strands) = mapping.bisulfite_strands {
-        html.push_str(r#"<section id="strands" data-nav="Strand balance"><h2>Bisulfite Strand Balance</h2><noscript>"#);
-        let mut row = strands.classified().map(count).to_vec();
-        row.push(count(strands.unclassified));
-        number_table(
-            &mut html,
-            &["OT", "CTOT", "CTOB", "OB", "Unclassified"],
-            &[row],
-        );
-        html.push_str("</noscript></section>");
+        html.push_str(r#"<section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section>"#);
     }
     if let Some(details) = details {
-        html.push_str(r#"<section id="coverage" data-nav="Methylation"><h2>Methylation &amp; CpG Coverage</h2><div class="grid"><div class="card contexts"><h3>Context methylation</h3>"#);
+        html.push_str(r#"<section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2><div class="pair"><div><h3>Methylation by context</h3>"#);
         let contexts = &details.context_calls;
         let rows = [
             ("CpG", &contexts.cg),
@@ -186,39 +165,104 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
             let total = calls.methylated + calls.unmethylated;
             vec![
                 name.to_owned(),
-                format!(
-                    r#"<strong>{}</strong><div class="track"><i style="width:{}"></i></div>"#,
-                    percent(calls.methylated, total, 2),
-                    percent(calls.methylated, total.max(1), 2)
-                ),
+                percent(calls.methylated, total, 2),
+                meter(calls.methylated, total, "blue"),
                 count(calls.methylated),
                 count(calls.unmethylated),
             ]
         });
-        let head = ["", "Level", "Methylated", "Unmethylated"];
+        let head = ["Context", "Level", "", "Methylated", "Unmethylated"];
         number_table(&mut html, &head, &rows);
         if contexts.cg.methylated + contexts.cg.unmethylated == 0 {
             html.push_str("<p>No CpG has a methylated or unmethylated call.</p>");
         }
-        html.push_str("<h3>Strand coverage</h3>");
+        html.push_str("<h3>Reference CpGs covered</h3>");
         let coverage = &details.cpg_coverage;
         let rows = [("Forward", coverage.forward), ("Reverse", coverage.reverse)].map(
             |(strand, covered)| {
                 vec![
                     strand.to_owned(),
                     count(covered.covered_cpgs),
-                    percent(covered.covered_cpgs, coverage.reference_cpgs, 1),
+                    percent(covered.covered_cpgs, coverage.reference_cpgs, 2),
                 ]
             },
         );
         number_table(&mut html, &["Strand", "Covered CpGs", "Share"], &rows);
-        html.push_str(r#"</div><div class="card" id="depth"><div class="head"><h3>CpG depth &amp; cumulative coverage</h3></div><div id="depth-tabs" class="controls"></div><div data-plots></div>"#);
-        html.push_str("</div></div></section>");
+        html.push_str(r#"</div><figure class="interactive" id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure></div></section>"#);
     }
-    if methylation {
-        html.push_str(fragment);
+    html.push_str(r#"<section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section>"#);
+    let heading = if grouped.is_some() {
+        "Mapping and duplicates"
+    } else {
+        "Mapping"
+    };
+    put!(
+        html,
+        r#"<section id="mapping" data-nav="Mapping"><h2>{heading}</h2><div class="pair"><div><h3>Placement</h3><div class="share" aria-hidden="true">"#
+    );
+    let outcomes = [
+        ("Mapped without tie", mapping.mapped - tied, "blue"),
+        ("Tied for best", tied, "blue-2"),
+        ("Unmapped", mapping.unmapped, "gray"),
+    ];
+    for (_, n, tone) in outcomes {
+        if n > 0 {
+            put!(html, r#"<i style="flex:{n};background:var(--{tone})"></i>"#);
+        }
     }
-    html.push_str(r#"<section id="reads" data-nav="Read QC"><h2>Read QC</h2></section><section id="files" data-nav="Files"><h2>Files</h2><div class="card">"#);
+    html.push_str("</div>");
+    number_table(&mut html, &["Outcome", column, "Share"], &outcomes.map(|(name,n,tone)| vec![
+        format!(r#"<i class="swatch" aria-hidden="true" style="background:var(--{tone})"></i>{name}"#),
+        count(n),percent(n,pairs,1)]));
+    html.push_str("</div>");
+    if let Some(strands) = mapping.bisulfite_strands {
+        html.push_str("<div><h3>Bisulfite strands</h3>");
+        let total = strands.classified().iter().sum();
+        let rows = [
+            ("OT", strands.ot, "blue"),
+            ("CTOT", strands.ctot, "blue-2"),
+            ("CTOB", strands.ctob, "rust-2"),
+            ("OB", strands.ob, "rust"),
+        ]
+        .map(|(name, n, tone)| {
+            vec![
+                name.to_owned(),
+                meter(n, total, tone),
+                count(n),
+                percent(n, total, 1),
+            ]
+        });
+        number_table(&mut html, &["Strand", "", column, "Share"], &rows);
+        put!(
+            html,
+            r#"<p class="note">Share of {} classified {unit}. {} are unclassified.</p></div>"#,
+            count(total),
+            count(strands.unclassified)
+        );
+    } else if let Some((m, _)) = grouped {
+        html.push_str("<div><h3>Duplicates</h3>");
+        let mut rows = vec![
+            vec![
+                "Checked for duplicates".to_owned(),
+                count(m.eligible_fragments),
+            ],
+            vec!["Duplicates".to_owned(), count(m.duplicates)],
+        ];
+        if let Some(k) = &m.key_counts {
+            for (reason, n) in [
+                ("uncertain fragment end", k.endpoint_unresolved),
+                ("tied for best", k.equal_best),
+                ("unmapped", k.no_placement),
+            ] {
+                rows.push(vec![format!("Not checked, {reason}"), count(n)]);
+            }
+        }
+        number_table(&mut html, &["Outcome", column], &rows);
+        html.push_str("</div>");
+    }
+    html.push_str(r#"</div><div class="pair interactive" id="mapping-plots"></div></section>
+<section class="interactive" id="reads" data-nav="Read quality"><h2>Read quality</h2></section>
+<section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#);
     let artifact = run.artifact.as_deref();
     let saved = artifact.filter(|_| run.invocation == "run");
     let pat = run.pat.as_ref();
@@ -263,72 +307,11 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     ));
     table(&mut html, &rows);
 
-    html.push_str(r#"</div></section><section id="details" data-nav="Details"><h2>Details</h2><details class="card"><summary>Settings</summary>"#);
-    let mut rows = Vec::new();
-    let mut add = |label: &str, value: String| rows.push((label.to_owned(), value));
-    if run.invocation == "export" {
-        add("Command", "citlali export".to_owned());
-        if let Some(artifact) = artifact {
-            add(
-                "Fragments",
-                format!("<code>{}</code>", escape_html(artifact)),
-            );
-        }
-        add(
-            "Mapped with",
-            format!("CITLALI {}", escape_html(&mapping.citlali_version)),
-        );
-    } else {
-        add("Command", format!("citlali run {}", summary.mode));
-    }
-    add(
-        "Reference",
-        format!("<code>{}</code>", escape_html(&mapping.reference_identity)),
-    );
-    if let Some(gap) = mapping.max_mate_gap {
-        add("Maximum unsequenced mate gap", format!("{gap} bp"));
-    }
-    add("Adapter kit", adapter.to_owned());
-    add(
-        "Version",
-        format!("CITLALI {}", escape_html(run.citlali_version)),
-    );
+    html.push_str("</div><div><h3>Read ends</h3>");
     let ends = &mapping.end_intervals;
     let applied = run
         .methylation_settings
-        .filter(|_| run.invocation == "export");
-    add(
-        "3′ lengths count from",
-        super::three_prime_start(ends.end_3p).to_owned(),
-    );
-    if let Some(settings) = applied {
-        add(
-            "Applied 3′ ignore counts from",
-            super::three_prime_start(settings.end_3p).to_owned(),
-        );
-    }
-    let grouping_name = |policy| match policy {
-        MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
-        MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
-    };
-    add(
-        "Duplicate grouping",
-        grouping_name(run.molecule_grouping).to_owned(),
-    );
-    if mapping.molecule_grouping != run.molecule_grouping {
-        add(
-            "Original duplicate grouping",
-            grouping_name(mapping.molecule_grouping).to_owned(),
-        );
-    }
-    table(&mut html, &rows);
-    if let Some((molecules, _)) = grouped
-        && let Some(keys) = &molecules.key_counts
-        && let Some(note) = unchecked_pairs(keys, column)
-    {
-        put!(html, "<p class=\"note\">{note}</p>");
-    }
-    html.push_str("<h3>Read ends</h3>");
+        .filter(|_| methylation && run.invocation == "export");
     let mut matrix = Vec::new();
     let mut end_row = |label: &str, bases: [u32; 2]| {
         let mut row = vec![label.to_owned(), bases[0].to_string()];
@@ -354,7 +337,72 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         &["Setting", "R1 (bp)", "R2 (bp)"][..columns],
         &matrix,
     );
-    html.push_str("</details></section>");
+    html.push_str("</div></div><h3>Settings</h3>");
+    let mut rows = Vec::new();
+    let mut add = |label: &str, value: String| rows.push((label.to_owned(), value));
+    if run.invocation == "export" {
+        add("Command", "<code>citlali export</code>".to_owned());
+        if let Some(artifact) = artifact {
+            add(
+                "Fragments",
+                format!("<code>{}</code>", escape_html(artifact)),
+            );
+        }
+        add(
+            "Mapped with",
+            format!("CITLALI {}", escape_html(&mapping.citlali_version)),
+        );
+    } else {
+        add(
+            "Command",
+            format!("<code>citlali run {}</code>", summary.mode),
+        );
+    }
+    add(
+        "Reference",
+        format!("<code>{}</code>", escape_html(&mapping.reference_identity)),
+    );
+    if let Some(gap) = mapping.max_mate_gap {
+        add("Maximum unsequenced mate gap", format!("{gap} bp"));
+    }
+    add("Adapter kit", adapter.to_owned());
+    add(
+        "Version",
+        format!("CITLALI {}", escape_html(run.citlali_version)),
+    );
+    add(
+        "3′ lengths count from",
+        super::three_prime_start(ends.end_3p).to_owned(),
+    );
+    if let Some(settings) = applied {
+        add(
+            "Applied 3′ ignore counts from",
+            super::three_prime_start(settings.end_3p).to_owned(),
+        );
+    }
+    let grouping_name = |policy| match policy {
+        MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
+        MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
+    };
+    add(
+        "Duplicate grouping",
+        grouping_name(run.molecule_grouping).to_owned(),
+    );
+    if mapping.molecule_grouping != run.molecule_grouping {
+        add(
+            "Original duplicate grouping",
+            grouping_name(mapping.molecule_grouping).to_owned(),
+        );
+    }
+    table(&mut html, &rows);
+    if methylation
+        && let Some((molecules, _)) = grouped
+        && let Some(keys) = &molecules.key_counts
+        && let Some(note) = unchecked_pairs(keys, column)
+    {
+        put!(html, "<p class=\"note\">{note}</p>");
+    }
+    html.push_str("</section>");
     let js = if methylation {
         concat!(
             include_str!("web/strands.js"),

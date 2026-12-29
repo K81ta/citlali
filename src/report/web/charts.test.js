@@ -16,7 +16,7 @@ const { rawCycles, gcCurve, profiles, histogramStats, sum } = runInNewContext(
 );
 for (const q of [0, 42, 50, 53, 93]) {
   const option = rawCycles([{ raw_bases: 2, phred_sum: 2 * q }], true);
-  assert.equal(option.series[0].data[0], q);
+  assert.equal(option.series[0].data[0][1], q);
   assert.ok(option.yAxis.max >= Math.max(42, q));
 }
 for (const length of [75, 100, 150, 151]) {
@@ -39,3 +39,35 @@ assert.equal(depth.limit, 30);
 assert.equal(depth.tail, 1);
 assert.equal(depth.last, 7800);
 assert.equal(histogramStats({ 100: 1, 101: 1 }, true).median, 100.5);
+
+// Both axes use the same one-based positions, including the edges of an ignored cycle.
+const { grid, series, xAxis, dataZoom } = panel.option;
+assert.ok(grid.every((g) => g.outerBoundsMode === "none"));
+assert.equal(grid[1].height, 44);
+assert.equal(xAxis[0].min, 0.5);
+assert.equal(xAxis[1].max, 100.5);
+assert.equal(dataZoom[0].xAxisIndex.join(","), "0,1");
+assert.equal(dataZoom[0].zoomOnMouseWheel, "ctrl");
+assert.equal(series[0].showSymbol, false);
+assert.equal(series[0].markArea.data[0][0].xAxis, 0.5);
+assert.equal(series[0].markArea.data[0][1].xAxis, 1.5);
+assert.equal(series[0].markLine.label.formatter, "1 bp ignored");
+assert.equal(series[1].step, "middle");
+assert.equal(series[1].yAxisIndex, 1);
+const [comparison] = profiles(
+  [{ rows, other: rows, names: ["A", "B"] }],
+  "Cycle",
+  "Methylation",
+  "Calls",
+  true,
+);
+assert.equal(comparison.option.series[1].name, "B");
+assert.match(
+  comparison.option.tooltip.formatter([{ dataIndex: 0 }]),
+  /A · Methylation.*\n.*\nB · Methylation/,
+);
+const gap = { raw_bases: 0, phred_sum: 0 };
+const one = { raw_bases: 1, phred_sum: 42 };
+const isolated = rawCycles([one, one, gap, one, gap], true).series[0];
+assert.equal(isolated.symbolSize(null, { dataIndex: 1 }), 0);
+assert.equal(isolated.symbolSize(null, { dataIndex: 3 }), 4);

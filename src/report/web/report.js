@@ -31,24 +31,21 @@ function histogramWindow(box, histogram, unit, redraw, fragment = false) {
   const { total, median, limit, last, tail } = histogramStats(histogram, fragment);
   let full = false;
   if (tail) {
-    const controls = div(box.querySelector(".head"), "actions tail");
-    const label = el(controls, "span", "note");
-    const toggle = button(controls, "Full range", () => {
+    const tools = div(box.querySelector(".head"), "actions");
+    const toggle = button(tools, "Full range", () => {
       full = !full;
-      mark();
+      toggle.textContent = full ? "Typical range" : "Full range";
       redraw();
     });
-    function mark() {
-      label.textContent = full
-        ? "Through " + count(last) + unit
-        : count(tail) + " beyond " + count(limit) + unit;
-      toggle.textContent = full ? "Typical range" : "Full range";
-    }
-    mark();
   }
-  return { total, median, end: () => (full ? last : limit) };
+  return {
+    total,
+    median,
+    end: () => (full ? last : limit),
+    tail: tail ? count(tail) + " beyond " + count(limit) + unit + "." : "",
+  };
 }
-function distribution(box, name, histogram, x, y, tone, resolved) {
+function distribution(box, name, histogram, x, y, resolved) {
   const keys = bins(histogram);
   const range = histogramWindow(box, histogram, resolved ? " bp" : " copies", draw, !!resolved);
   const { total, median } = range;
@@ -58,162 +55,120 @@ function distribution(box, name, histogram, x, y, tone, resolved) {
       box,
       "p",
       "note",
-      "Median " +
-        count(median) +
-        " bp · " +
-        count(known) +
-        " resolved physical lengths + " +
-        count(total - known) +
-        " eligible non-overlapping pair spans",
+      count(known) + " resolved lengths and " + count(total - known) + " pair spans. " + range.tail,
     );
   }
-  const show = workspace(box, name);
+  const show = workspace(box, name, true, resolved ? "hero" : "");
+  if (!resolved && range.tail) el(box, "p", "note", range.tail);
   function draw() {
     show(() => {
       if (!total) return [];
       const end = range.end();
       const data = keys.filter((k) => k <= end).map((k) => [k, histogram[k] || 0]);
-      return [
-        {
-          option: plot({
-            x,
-            max: end + 0.5,
-            y: axis(y, undefined, true),
-            series: [bars(y, data, tone)],
-            tip: (i) => {
-              const [k, v] = data[i];
-              const known = resolved?.[k] || 0;
-              return (
-                x +
-                "  " +
-                count(k) +
-                "\n" +
-                y +
-                "  " +
-                count(v) +
-                " / " +
-                count(total) +
-                "  ·  " +
-                percent(v, total) +
-                (resolved
-                  ? "\nResolved  " + count(known) + "    Pair spans  " + count(v - known)
-                  : "")
-              );
-            },
-          }),
+      const series = bars(y, data);
+      if (resolved) {
+        series.markLine = marker(median, "Median " + count(median) + " bp");
+        if (median > end * 0.7)
+          Object.assign(series.markLine.label, { align: "right", padding: [0, 6, 0, 0] });
+      } else if (data.length <= 8) {
+        series.label = {
+          show: true,
+          position: "top",
+          formatter: (p) => count(p.value[1]),
+          ...text("ink-secondary"),
+        };
+      }
+      const option = plot({
+        x,
+        min: 0.5,
+        max: end + 0.5,
+        y: axis(y, undefined, true),
+        series: [series],
+        tip: (i) => {
+          const [k, v] = data[i];
+          const known = resolved?.[k] || 0;
+          return (
+            x +
+            "  " +
+            count(k) +
+            "\n" +
+            y +
+            "  " +
+            count(v) +
+            " / " +
+            count(total) +
+            "  ·  " +
+            percent(v, total) +
+            (resolved ? "\nResolved  " + count(known) + "    Pair spans  " + count(v - known) : "")
+          );
         },
-      ];
+      });
+      if (resolved) option.xAxis.splitNumber = 8;
+      return [{ option }];
     });
   }
   draw();
 }
 function mappingCharts(mapping, molecules) {
   const grid = byId("mapping-plots");
-  const column = card(grid, "Placement", "wide");
-  const bar = div(column, "placement");
-  bar.setAttribute("data-plots", "");
-  const outcomes = div(column, "outcomes");
-  const tied = mapping.counts.equal_best_distinct_identity;
-  const parts = [
-    ["Mapped without tie", mapping.mapped - tied, "blue"],
-    ["Tied for best", tied, "amber"],
-    ["Unmapped", mapping.unmapped, "slate"],
-  ];
-  for (const [label, n, tone] of parts) {
-    const group = div(outcomes);
-    const p = el(group, "p");
-    el(p, "i", "dot").style.background = "var(--" + tone + ")";
-    el(p, "span", "", label);
-    el(group, "b", "number", count(n) + " (" + percent(n, mapping.fragments, 1) + ")");
-  }
-  workspace(
-    column,
-    "placement",
-    false,
-  )(() => [
-    {
-      caption: parts.map(
-        ([label, n]) => label + "   " + count(n) + " (" + percent(n, mapping.fragments, 1) + ")",
-      ),
-      option: {
-        grid: { left: 0, right: 0, top: 0, bottom: 0 },
-        xAxis: { type: "value", show: false, max: mapping.fragments || 1 },
-        yAxis: { type: "category", show: false, data: ["Input"] },
-        // A multiline tooltip needs more room than this narrow strip.
-        tooltip: {
-          trigger: "axis",
-          appendTo: document.body,
-          transitionDuration: 0,
-          hideDelay: 0,
-          backgroundColor: color("paper"),
-          borderColor: color("line"),
-          textStyle: { color: color("ink") },
-          formatter: () => {
-            const content = document.createElement("div");
-            for (const [label, n] of parts)
-              el(
-                content,
-                "div",
-                "",
-                label +
-                  "  " +
-                  count(n) +
-                  " / " +
-                  count(mapping.fragments) +
-                  "  ·  " +
-                  percent(n, mapping.fragments),
-              );
-            return content;
-          },
-        },
-        series: parts.map(([label, n, tone]) => ({
-          ...bars(label, [n], tone),
-          stack: "input",
-          barWidth: 14,
-        })),
-      },
-    },
-  ]);
-  const box = card(grid, "Mapping quality", molecules?.class_size_histogram ? "" : "wide");
-  el(box, "p", "", "MAPQ of mapped fragments before duplicate grouping");
+  const unit = mapping.single_end ? "Reads" : "Pairs";
+  const box = figure(grid, "Mapping quality");
   workspace(
     box,
     "mapq",
     false,
-  )(() => [
-    {
-      option: plot({
-        labels: mapping.fragment_mapq.map((_, i) => i),
-        x: "MAPQ",
-        y: axis("Fragments", undefined, true),
-        zoom: false,
-        series: [
-          { ...bars("Fragments", mapping.fragment_mapq), markLine: marker("x", 20, "MAPQ 20") },
-        ],
-        tip: (i) =>
-          "MAPQ  " +
-          i +
-          "\nFragments  " +
-          count(mapping.fragment_mapq[i]) +
-          " / " +
-          count(mapping.mapped) +
-          "  ·  " +
-          percent(mapping.fragment_mapq[i], mapping.mapped),
-      }),
-    },
-  ]);
+  )(() => {
+    if (!mapping.mapped) return [];
+    const option = plot({
+      min: -1,
+      max: 61,
+      x: "MAPQ",
+      y: axis(unit, undefined, true),
+      zoom: false,
+      series: [
+        {
+          ...bars(
+            unit,
+            mapping.fragment_mapq.map((v, i) => [i, v]),
+          ),
+          barWidth: 5,
+        },
+      ],
+      tip: (i) =>
+        "MAPQ  " +
+        i +
+        "\n" +
+        unit +
+        "  " +
+        count(mapping.fragment_mapq[i]) +
+        " / " +
+        count(mapping.mapped) +
+        "  ·  " +
+        percent(mapping.fragment_mapq[i], mapping.mapped),
+    });
+    option.xAxis.axisTick.customValues = option.xAxis.axisLabel.customValues = [
+      0, 10, 20, 30, 40, 50, 60,
+    ];
+    return [{ option }];
+  });
   if (molecules?.class_size_histogram) {
-    const copies = card(grid, "Copies per molecule");
+    const copies = figure(grid, "Copies per molecule");
+    distribution(
+      copies,
+      "copies",
+      molecules.class_size_histogram,
+      mapping.single_end ? "Reads per molecule" : "Read pairs per molecule",
+      "Molecules",
+    );
     el(
       copies,
       "p",
-      "",
+      "note",
       count(molecules.eligible_fragments) +
-        " eligible fragments  ·  " +
+        " eligible fragments · " +
         count(molecules.groups) +
         " molecules",
     );
-    distribution(copies, "copies", molecules.class_size_histogram, "Copies", "Molecules", "teal");
   }
 }
 // Convolve a four-bin moving average with a two-bin average. The kernel
@@ -236,85 +191,107 @@ function gcCurve(bins) {
 function readCharts(qc) {
   const parent = byId("reads");
   const mates = qc.r2 ? [qc.r1, qc.r2] : [qc.r1];
-  const controls = div(parent, "controls");
-  el(controls, "p", "", "Raw reads before trimming");
-  const grid = div(parent, "grid");
-  const quality = workspace(card(grid, "Mean quality by cycle"), "phred");
-  const composition = workspace(card(grid, "Base composition by cycle"), "bases");
-  const change = (index) => {
-    const mate = mates[index];
-    const rows = mate.raw_bases.map((raw_bases, i) => ({
+  const rows = mates.map((m) =>
+    m.raw_bases.map((raw_bases, i) => ({
       raw_bases,
-      bases: mate.bases[i],
-      phred_sum: mate.phred_sum[i],
-    }));
-    quality(() => (rows.length ? [{ option: rawCycles(rows, true) }] : []));
-    composition(() => (rows.length ? [{ option: rawCycles(rows, false) }] : []));
+      bases: m.bases[i],
+      phred_sum: m.phred_sum[i],
+    })),
+  );
+  el(parent, "p", "note", "Raw reads before trimming.");
+  const grid = div(parent, "pair");
+  const combined = (title, name, seriesFor, x, y, tip, max, min = 0) => {
+    workspace(
+      figure(grid, title),
+      name,
+    )(() => {
+      if (!max) return [];
+      const series = mates.map((m, j) =>
+        line("R" + (j + 1), seriesFor(m, j), j ? "rust" : "blue", j ? 1.5 : 2),
+      );
+      return [{ option: plot({ min, max, x, y: y(), series, legend: mates.length > 1, tip }) }];
+    });
   };
-  if (qc.r2) tabs(controls, "Raw mate", ["R1", "R2"], change);
-  change(0);
-  const gc = card(parent, "Read GC content");
+  const quality = rows.map((rs) =>
+    rs.map((r, i) => [i + 1, r.raw_bases ? r.phred_sum / r.raw_bases : null]),
+  );
+  const length = maximum(rows.map((r) => r.length));
+  combined(
+    "Mean base quality",
+    "phred",
+    (_, j) => quality[j],
+    "Cycle",
+    () => {
+      const peak = maximum(quality.map((s) => maximum(s.map((d) => d[1]))));
+      return phredAxis(peak);
+    },
+    (i) =>
+      "Cycle  " +
+      (i + 1) +
+      "\n" +
+      quality
+        .map(
+          (s, j) =>
+            "R" +
+            (j + 1) +
+            "  " +
+            (s[i]?.[1]?.toFixed(2) ?? "–") +
+            "  ·  " +
+            count(rows[j][i]?.raw_bases ?? 0) +
+            " bases",
+        )
+        .join("\n"),
+    length ? length + 0.5 : 0,
+    0.5,
+  );
   const totals = mates.map((m) => sum(m.gc_percent));
-  el(
-    gc,
-    "p",
-    "note",
-    "Smoothed curve · exact bin counts on hover  /  " +
+  combined(
+    "GC content of reads",
+    "read-gc",
+    (m) => gcCurve(m.gc_percent).map((n, i) => [i, n]),
+    "GC content (%)",
+    () => axis("", undefined, true),
+    (i) =>
+      "GC  " +
+      i +
+      "%\n" +
       mates
         .map(
           (m, j) =>
             "R" +
             (j + 1) +
-            "  ·  " +
+            "  " +
+            count(m.gc_percent[i]) +
+            " / " +
             count(totals[j]) +
-            " reads with A/C/G/T  ·  " +
-            count(m.no_canonical_bases) +
-            " without",
+            "  ·  " +
+            percent(m.gc_percent[i], totals[j]),
         )
-        .join("     /     "),
+        .join("\n"),
+    sum(totals) ? 100 : 0,
+  );
+  el(
+    grid.lastElementChild,
+    "p",
+    "note",
+    "Hover for exact counts on the smoothed curves. " +
+      mates.map((m, j) => count(m.no_canonical_bases) + " reads in R" + (j + 1)).join(" and ") +
+      " had no A, C, G or T.",
   );
   workspace(
-    gc,
-    "read-gc",
-  )(() => [
-    {
-      option: plot({
-        labels: qc.r1.gc_percent.map((_, i) => i),
-        x: "GC content (%)",
-        y: axis("Reads", undefined, true),
-        legend: mates.length > 1,
-        series: mates.map((m, i) => line("R" + (i + 1), gcCurve(m.gc_percent), colors[i])),
-        tip: (i) =>
-          "GC  " +
-          i +
-          "%\n" +
-          mates
-            .map(
-              (m, j) =>
-                "R" +
-                (j + 1) +
-                "  " +
-                count(m.gc_percent[i]) +
-                " / " +
-                count(totals[j]) +
-                "  ·  " +
-                percent(m.gc_percent[i], totals[j]),
-            )
-            .join("\n"),
-      }),
-    },
-  ]);
+    figure(parent, "Base composition"),
+    "bases",
+  )(() => rawPanels(rows, false, "Cycle", "Base composition"));
 }
 function renderReport() {
   const { mapping_summary: m, execution_summary: e } = report;
   mappingCharts(m, e.molecule_summary);
   distribution(
-    card(byId("length"), "Fragment length distribution", "tall"),
+    byId("length"),
     "fragment-length",
     m.insert_sizes,
     "Fragment length (bp)",
     "Fragments",
-    "blue",
     m.fragment_lengths.histogram,
   );
   readCharts(m.read_qc);

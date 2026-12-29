@@ -144,9 +144,9 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
             }
         );
         let html = fs::read_to_string(out.join("calibrate.html")).unwrap();
-        assert!(html.contains("<h2>End Diagnostics</h2>"));
-        assert!(html.contains("<h2>Bisulfite Strand Balance</h2>"));
-        assert!(!html.contains("<h2>Measured Effect of Trimming</h2>"));
+        assert!(html.contains("<h2>Read ends</h2>"));
+        assert!(html.contains("<h2>Placements</h2>"));
+        assert!(!html.contains("<h2>Effect of trimming</h2>"));
         assert!(html.contains(r#"href="calibrate-cycles.tsv""#));
         assert!(!html.contains(r#"href="calibrate-changes.tsv""#));
         let data: Value = serde_json::from_str(
@@ -199,7 +199,7 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
     );
 
     let html = fs::read_to_string(trim.join("calibrate.html")).unwrap();
-    assert!(html.contains("<h2>Measured Effect of Trimming</h2>"));
+    assert!(html.contains("<h2>Effect of trimming</h2>"));
     assert!(html.contains(r#"href="calibrate-sweep.tsv""#));
     assert!(html.contains(r#"href="calibrate-changes.tsv""#));
     assert!(!trim.join("calibrate-comparison.svg").exists());
@@ -238,7 +238,7 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         &["0\t1\tr1-3p\tadjacent", "1\t2\tr1-3p\tadjacent"],
     );
     let html = fs::read_to_string(no_zero.join("calibrate.html")).unwrap();
-    assert!(html.contains("<h2>Measured Effect of Trimming</h2>"));
+    assert!(html.contains("<h2>Effect of trimming</h2>"));
     assert!(!html.contains(r#""kind":"from_zero""#));
     let point = screen(
         "one-trim-point",
@@ -314,7 +314,7 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
     assert!(!named_only.join("calibrate-comparison.svg").exists());
     assert!(fs::read_to_string(named_only.join("calibrate.html"))
         .unwrap()
-        .contains("Compare Settings &amp; Production Command"));
+        .contains("<h2>Comparison</h2>"));
     assert!(named_changes
         .lines()
         .nth(1)

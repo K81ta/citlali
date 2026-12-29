@@ -7,685 +7,239 @@
 <title>Mapping report · CITLALI</title>
 <style>:root {
   color-scheme: light;
-  --bg: #f8fafc;
-  --paper: #fff;
-  --ink: #17243a;
-  --muted: #53647b;
-  --line: #e2e8f0;
-  --active: #e9f0ff;
-  --blue: #2563eb;
-  --teal: #0d9488;
-  --amber: #d97706;
-  --rose: #e11d48;
-  --purple: #7c3aed;
-  --slate: #64748b;
-  --bars: rgba(125, 130, 138, 0.2);
-  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  font:
-    15px/1.5 -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    Arial,
-    sans-serif;
-  background: var(--bg);
-  color: var(--ink);
-  scroll-padding-top: 20px;
+  --bg: #ffffff; --surface: #f6f7f7;
+  --ink: #1b1f23; --ink-secondary: #4a5159; --ink-muted: #666d75;
+  --rule: #dde1e4; --rule-strong: #858c94; --grid: #eceff1;
+  --accent-soft: #e9eff7;
+  --support: #d9dde1; --support-line: #868d95;
+  --exclude: #f8ece4;
+  --blue: #2e64a6; --rust: #a15421; --green: #26926c; --plum: #7e2d70; --gray: #7a8189;
+  --blue-2: #6792c4; --rust-2: #c67f50;
+  --sans: "Helvetica Neue", "Segoe UI", "Liberation Sans", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font: 15px/1.5 var(--sans);
+  font-variant-numeric: lining-nums tabular-nums;
+  background: var(--bg); color: var(--ink);
+  scroll-padding-top: 24px;
+  -webkit-text-size-adjust: 100%;
 }
 :root.dark {
   color-scheme: dark;
-  --bg: #0d1421;
-  --paper: #151f30;
-  --ink: #eef4ff;
-  --muted: #a7b8ce;
-  --line: #2a3a51;
-  --active: #203860;
-  --blue: #80adff;
-  --teal: #40d7c1;
-  --amber: #ffb758;
-  --rose: #ff7695;
-  --purple: #bf9bff;
-  --slate: #a3b4cb;
-  --bars: rgba(175, 180, 187, 0.22);
-}
-* {
-  box-sizing: border-box;
-}
-body,
-h1,
-h2,
-h3,
-p,
-dl,
-dd {
-  margin: 0;
-}
-[hidden] {
-  display: none !important;
-}
-.layout {
-  max-width: 1680px;
-  margin: auto;
-  padding: 0 clamp(16px, 3vw, 52px) 64px;
-  display: grid;
-  grid-template-columns: 190px minmax(0, 1fr);
-  gap: clamp(18px, 3vw, 48px);
-}
-nav {
-  position: sticky;
-  top: 0;
-  align-self: start;
-  display: flex;
-  flex-direction: column;
-  gap: 28px;
-  padding: 36px 0;
-  max-height: 100vh;
-  overflow: auto;
-}
-a {
-  color: var(--blue);
-  text-decoration: none;
-}
-a:hover {
-  text-decoration: underline;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-left: 10px;
-  letter-spacing: 0.12em;
-  font-weight: 800;
-  color: var(--ink);
-  font-size: 18px;
-}
-.brand svg {
-  color: var(--blue);
-  flex-shrink: 0;
-}
-#links {
-  display: flex;
-  gap: 4px;
-  flex-direction: column;
-}
-#links a {
-  display: block;
-  padding: 9px 12px;
-  color: var(--muted);
-  font-weight: 550;
-  font-size: 14px;
-  white-space: nowrap;
-  border-radius: 8px;
-}
-#links a:hover,
-#links a[aria-current] {
-  background: var(--active);
-  color: var(--blue);
-  text-decoration: none;
-}
-#theme {
-  padding-left: 8px;
-}
-header {
-  padding-top: 37px;
-}
-.kicker {
-  color: var(--blue);
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.115em;
-  margin-bottom: 6px;
-}
-h1 {
-  font-size: clamp(28px, 3vw, 40px);
-  line-height: 1.18;
-  letter-spacing: -0.035em;
-  overflow-wrap: anywhere;
-}
-h2 {
-  font-size: 22px;
-  line-height: 1.25;
-  letter-spacing: -0.025em;
-  margin: 34px 0 14px;
-}
-h3,
-summary {
-  font-size: 17px;
-  line-height: 1.35;
-  letter-spacing: -0.012em;
-  font-weight: 650;
-}
-h4 {
-  margin: 12px 0 0;
-  font-size: 14px;
-}
-p,
-small,
-.of,
-label {
-  color: var(--muted);
-  font-size: 14px;
-}
-p {
-  margin: 8px 0;
-  overflow-wrap: anywhere;
-}
-.note,
-.of {
-  font-size: 13px;
-}
-.badge {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-  background: var(--paper);
-  border: 1px solid var(--line);
-  padding: 5px 11px;
-  border-radius: 20px;
-}
-.row,
-.controls,
-.actions,
-.head,
-.meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-}
-.head {
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-.head h3 {
-  flex: 1 1 auto;
-}
-.meta {
-  margin-top: 10px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.stats,
-.grid {
-  display: grid;
-  gap: 16px;
-}
-.stats {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
-  margin-top: 24px;
-  gap: 12px;
-}
-.stats > div,
-.card {
-  background: var(--paper);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  min-width: 0;
-  padding: clamp(16px, 1.6vw, 26px);
-  box-shadow: 0 2px 4px #0f172a03;
-}
-.stats > div {
-  padding: 16px 18px;
-}
-dt {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-}
-.n,
-td,
-code,
-.number,
-pre {
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-}
-.n {
-  font-weight: 650;
-  font-size: clamp(23px, 2.1vw, 32px);
-  letter-spacing: -0.055em;
-  line-height: 1.45;
-  margin: 4px 0;
-}
-.n.long {
-  font-size: 22px;
-  overflow-wrap: anywhere;
-}
-.grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.grid > :only-child,
-.wide {
-  grid-column: 1 / -1;
-}
-.card + .grid,
-section > .card + .card,
-.grid + .card,
-.grid + .grid {
-  margin-top: 16px;
-}
-.controls {
-  margin: 12px 0;
-  gap: 10px 16px;
-}
-.actions {
-  gap: 4px;
-  margin-left: auto;
-}
-button,
-select {
-  font: inherit;
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--paper);
-  color: var(--ink);
-  padding: 6px 10px;
-  max-width: 100%;
-}
-button:hover,
-select:hover {
-  background: var(--active);
-  color: var(--blue);
-}
-button:focus-visible,
-select:focus-visible,
-a:focus-visible {
-  outline: 2px solid var(--blue);
-  outline-offset: 2px;
-}
-.actions button {
-  padding: 4px 8px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
-  padding: 3px;
-  gap: 2px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 9px;
-}
-.tabs button {
-  background: transparent;
-  border: none;
-  color: var(--muted);
-  padding: 5px 10px;
-}
-.tabs button[aria-pressed="true"] {
-  background: var(--active);
-  color: var(--blue);
-}
-label {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-select {
-  max-width: min(360px, 100%);
-}
-.plot {
-  width: 100%;
-  height: 295px;
-  min-width: 0;
-}
-.tall .plot {
-  height: 346px;
-}
-.strands .plot {
-  height: 190px;
-}
-.plots > div {
-  min-width: 0;
-}
-.empty {
-  display: grid;
-  place-items: center;
-  min-height: 150px;
-  color: var(--muted);
-  font-size: 14px;
-}
-.track {
-  display: flex;
-  background: var(--line);
-  border-radius: 4px;
-  overflow: hidden;
-  margin-top: 7px;
-  height: 5px;
-  min-width: 72px;
-}
-.track i {
-  background: var(--teal);
-}
-.outcomes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 24px;
-  margin: 12px 0 0;
-}
-.outcomes p {
-  margin: 0;
-  font-size: 12px;
-}
-.outcomes b {
-  display: block;
-  font-size: 13px;
-  margin-top: 2px;
-}
-.dot {
-  display: inline-block;
-  height: 8px;
-  width: 8px;
-  border-radius: 50%;
-  margin-right: 5px;
-}
-.scroll {
-  overflow: auto;
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 8px 0;
-  text-align: left;
-  font-size: 14px;
-}
-td,
-th {
-  padding: 10px 8px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: middle;
-}
-th {
-  font-weight: 550;
-  color: var(--muted);
-}
-tr:last-child td,
-tbody tr:last-child th {
-  border-bottom: none;
-}
-td {
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-thead th {
-  font-size: 12px;
-}
-.num :is(td, th):not(:first-child) {
-  text-align: right;
-  white-space: nowrap;
-}
-.num th:first-child {
-  white-space: nowrap;
-}
-.num button {
-  border: 0;
-  padding: 0;
-  background: none;
-  color: inherit;
-}
-.contexts :is(td, th) {
-  padding: 18px 6px;
-}
-summary {
-  cursor: pointer;
-}
-details h3 {
-  margin: 24px 0 10px;
-}
-.changed {
-  background: var(--active);
-  color: var(--blue);
-  font-weight: 700;
-}
-pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  padding: 16px;
-  background: var(--bg);
-  border-radius: 10px;
-  font-size: 14px;
-}
-.files {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 20px;
-}
-.grid > div {
-  min-width: 0;
-}
-.grid.single {
-  grid-template-columns: minmax(0, 1fr);
-}
-.contexts h3 + .scroll {
-  margin-bottom: 12px;
-}
-.contexts .scroll:last-child :is(th, td) {
-  padding: 10px 6px;
-}
-.export {
-  position: relative;
-}
-.export summary,
-.tail .note,
-.peak {
-  color: var(--muted);
-  font-size: 12px;
-}
-.export summary {
-  list-style: none;
-  padding: 5px 9px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-}
-.formats {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  background: var(--paper);
-  display: flex;
-  padding: 5px;
-  gap: 4px;
-  z-index: 5;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.tail + .actions {
-  margin-left: 0;
-}
-#depth .tail {
-  order: 1;
-  width: 100%;
-}
-#depth .tail + .actions {
-  margin-left: auto;
-}
-#depth .plot {
-  height: 315px;
-}
+  --bg: #15181b; --surface: #1e2226;
+  --ink: #e8eaec; --ink-secondary: #b9bfc5; --ink-muted: #959ca4;
+  --rule: #30363c; --rule-strong: #6d757d; --grid: #262b30;
+  --accent-soft: #1f2e3e;
+  --support: #363d44; --support-line: #747d86;
+  --exclude: #35261d;
+  --blue: #649fdb; --rust: #be642a; --green: #2a956f; --plum: #9a5d9e; --gray: #858d95;
+  --blue-2: #46729f; --rust-2: #985326;
+}
+* { box-sizing: border-box; }
+body, h1, h2, h3, h4, p, dl, dd, figure { margin: 0; }
+[hidden] { display: none !important; }
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--rule-strong); text-decoration-thickness: 1px; text-underline-offset: .18em; }
+a:hover { color: var(--ink); text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 
-.plots h4 {
-  display: inline-block;
-  margin: 0 12px 0 0;
-}
-.peak {
-  color: var(--amber);
-  font-weight: 600;
-}
-.overview {
-  padding: 12px 18px;
-}
-.overview .head,
-.overview table {
-  margin: 0;
-}
-.overview a {
-  font-size: 13px;
-}
-.overview :is(td, th) {
-  padding: 5px 8px;
-}
-.overview tbody tr {
-  cursor: pointer;
-}
-.overview tbody tr:hover {
-  background: var(--bg);
-}
-.overview .changed th {
-  color: var(--blue);
-}
-.baseline::after {
-  content: " · baseline";
-  font-size: 12px;
-}
-#diagnostics .controls {
-  gap: 8px;
-}
-#diagnostics .tabs button {
-  padding: 4px 8px;
-}
+.layout { max-width: 1304px; margin: auto; padding: 0 32px 96px; display: grid; grid-template-columns: 152px minmax(0, 1fr); column-gap: 56px; }
+
+/* Contents */
+nav { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow: auto; padding: 46px 0 24px; font-size: 13px; line-height: 18px; }
+.brand { display: block; font-weight: 700; letter-spacing: .04em; text-decoration: none; margin-bottom: 20px; }
+#links { border-left: 1px solid var(--rule); }
+#links a { display: block; margin-left: -1px; padding: 5px 0 5px 14px; border-left: 2px solid transparent; color: var(--ink-secondary); text-decoration: none; }
+#links a:hover { color: var(--ink); }
+#links a[aria-current] { color: var(--ink); font-weight: 700; border-left-color: var(--ink); }
+#theme { margin-top: 24px; }
+
+/* Masthead and key figures */
+header { padding-top: 40px; }
+h1 { font-size: 28px; line-height: 34px; font-weight: 700; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.meta { margin-top: 6px; font-size: 14px; line-height: 20px; color: var(--ink-secondary); }
+.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); column-gap: 24px; margin-top: 24px; padding: 14px 0 16px; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--rule); }
+.stats dt { font-size: 13px; line-height: 18px; color: var(--ink-secondary); }
+.stats .n { margin-top: 2px; font-size: 30px; line-height: 38px; font-weight: 400; letter-spacing: -.01em; }
+.stats .n.long { font-size: 24px; }
+.stats .of { font-size: 13px; line-height: 18px; color: var(--ink-muted); }
+
+/* Sections */
+section { margin-top: 64px; padding-top: 20px; border-top: 1px solid var(--rule); }
+header + section { margin-top: 36px; padding-top: 0; border-top: 0; }
+h2 { font-size: 20px; line-height: 28px; font-weight: 700; letter-spacing: -.005em; }
+h3 { font-size: 15px; line-height: 22px; font-weight: 700; }
+h4 { font-size: 13px; line-height: 18px; font-weight: 700; }
+.note { font-size: 14px; line-height: 20px; color: var(--ink-secondary); max-width: 72ch; }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 48px; margin-top: 24px; }
+.quad { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px 28px; margin-top: 16px; }
+.head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
+.head > :first-child { flex: 1 1 40%; min-width: 0; }
+.plot { width: 100%; height: 300px; }
+.plot.hero { height: 380px; }
+.plot.mbias { height: 372px; }
+.plot.small { height: 220px; }
+
+/* Controls: text and an underline */
+.controls { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 36px; margin: 12px 0 14px; }
+.tabs { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 16px; font-size: 13px; line-height: 18px; }
+.tabs > span { color: var(--ink-muted); }
+button { font: inherit; color: var(--ink-secondary); background: none; border: 0; padding: 4px 0; cursor: pointer; }
+button:hover { color: var(--ink); }
+.tabs button { border-bottom: 2px solid transparent; padding-bottom: 2px; }
+.tabs button[aria-pressed="true"] { color: var(--ink); font-weight: 700; border-bottom: 2px solid var(--ink); }
+.actions { display: flex; gap: 16px; font-size: 13px; line-height: 18px; }
+label { max-width: 100%; display: inline-flex; align-items: baseline; gap: 8px; font-size: 13px; color: var(--ink-muted); }
+select { font: inherit; color: var(--ink); background: var(--bg); border: 0; border-bottom: 1px solid var(--rule-strong); padding: 4px 2px; min-width: 0; max-width: 280px; }
+
+/* Tables */
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 20px; text-align: left; border-top: 1px solid var(--ink); border-bottom: 1px solid var(--ink); margin-top: 10px; }
+th, td { padding: 6px 16px 6px 0; font-weight: 400; vertical-align: baseline; }
+:is(th, td):last-child { padding-right: 0; }
+thead th { font-size: 13px; line-height: 18px; color: var(--ink-secondary); border-bottom: 1px solid var(--rule-strong); vertical-align: bottom; }
+tbody tr + tr > * { border-top: 1px solid var(--rule); }
+tbody tr:hover > * { background: var(--surface); }
+.num :is(th, td):not(:first-child) { text-align: right; white-space: nowrap; }
+tbody tr.selected > * { background: var(--accent-soft); }
+tr.selected > th { font-weight: 700; }
+th button { padding: 0; color: inherit; font-weight: inherit; }
+.meter { display: inline-block; width: 100%; min-width: 96px; height: 8px; background: var(--surface); vertical-align: 1px; }
+.meter i { display: block; height: 100%; background: var(--blue); }
+.swatch { display: inline-block; width: 10px; height: 10px; margin-right: 8px; vertical-align: -1px; }
+.key { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; font-size: 13px; line-height: 18px; color: var(--ink-secondary); }
+.share { display: flex; gap: 2px; height: 14px; margin-top: 16px; }
+.share i { min-width: 1px; }
+
+code, pre { font-family: var(--mono); font-size: .93em; }
+pre { margin: 10px 0 0; padding: 14px 16px; background: var(--surface); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+main, .pair > *, .quad > *, .plot, .controls > * { min-width: 0; }
+.meta, .stats dd, td code, th button { overflow-wrap: anywhere; }
+#diagnostics { margin-top: 22px; border-top: 1px solid var(--ink); padding-top: 16px; }
+#diagnostics .controls { column-gap: 18px; }
+#diagnostics .tabs { column-gap: 14px; }
+.controls + .controls { margin-top: 0; }
+.plots { margin-top: 0; }
+.pair > :only-child { grid-column: 1 / -1; }
+.plots > div { line-height: 18px; }
+.plots h4 { display: inline; }
+.peak:empty { display: none; }
+.peak { margin-left: 12px; font-size: 13px; color: var(--ink-secondary); }
+.empty { color: var(--ink-secondary); margin-top: 10px; }
+#length .plots, .scroll + .note { margin-top: 8px; }
+.scroll + h3, .pair + h3 { margin-top: 32px; }
+.pair + .pair, .pair + figure { margin-top: 40px; }
+.actions { white-space: nowrap; align-items: baseline; }
+.export { position: relative; }
+.export summary { list-style: none; cursor: pointer; color: var(--ink-secondary); padding: 4px 0; }
+.export summary::-webkit-details-marker { display: none; }
+.formats { position: absolute; z-index: 5; right: 0; background: var(--bg); border: 1px solid var(--rule-strong); }
+.formats button { display: block; padding: 6px 16px; }
+.formats button:hover { background: var(--surface); }
+#settings tbody tr:has(button) { cursor: pointer; }
+#settings th button { text-align: left; }
+#files table:not(.num) td { text-align: right; }
+#files table:not(.num) th { min-width: 7em; }
+#files code { overflow-wrap: anywhere; }
+#effect .plots { margin-top: 16px; }
+#depth .controls { margin: 2px 0; justify-content: space-between; column-gap: 12px; }
+#depth .note { font-size: 13px; align-self: center; }
+.command { margin-top: 32px; }
+pre code { font-size: inherit; }
+
 @media (max-width: 1099px) {
-  :root {
-    scroll-padding-top: 76px;
-  }
-  .layout {
-    display: block;
-  }
-  nav {
-    padding: 10px 0;
-    gap: 12px;
-    background: var(--bg);
-    flex-direction: row;
-    align-items: center;
-    z-index: 10;
-    border-bottom: 1px solid var(--line);
-    overflow: visible;
-  }
-  #links {
-    flex-direction: row;
-    overflow: auto;
-    scrollbar-width: thin;
-    flex: 1;
-  }
-  #theme {
-    padding: 0;
-  }
-  .brand {
-    padding-left: 0;
-    font-size: 0;
-    gap: 0;
-  }
-  header {
-    padding-top: 24px;
-  }
+  :root { scroll-padding-top: 60px; }
+  .layout { display: block; padding: 0 24px 64px; }
+  nav { display: flex; align-items: baseline; gap: 24px; padding: 10px 0; background: var(--bg); border-bottom: 1px solid var(--rule); z-index: 10; }
+  .brand { margin: 0; }
+  #links { display: flex; gap: 18px; flex: 1; overflow-x: auto; border: 0; scrollbar-width: none; }
+  #links a { padding: 3px 0; margin: 0; border: 0; white-space: nowrap; }
+  #links a[aria-current] { border-bottom: 2px solid var(--ink); }
+  #theme { margin: 0; }
+  header { padding-top: 28px; }
 }
-@media (max-width: 900px) {
-  .grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .stats {
-    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-  }
+@media (max-width: 760px) {
+  .layout { padding: 0 16px 48px; }
+  .pair { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+  .quad { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+  .stats .n { font-size: 26px; line-height: 32px; }
+  section { margin-top: 48px; }
+  .plot.hero, .plot.mbias { height: 320px; }
+  nav { gap: 12px; }
+  #theme .tabs { flex-wrap: nowrap; gap: 8px; }
+  #links { min-width: 0; }
+  .head > :first-child { flex-basis: auto; }
+  .stats .n.long { font-size: 20px; }
+  .quad { column-gap: 16px; }
+  .meter { min-width: 44px; }
+  :is(th, td):not(:last-child) { padding-right: 10px; }
 }
-@media (max-width: 540px) {
-  .layout {
-    padding: 0 12px 36px;
-  }
-  .stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .stats > div,
-  .card {
-    padding: 13px;
-  }
-  .stats > div:last-child:nth-child(odd) {
-    grid-column: 1/-1;
-  }
-  .tabs button {
-    padding: 5px 7px;
-  }
-  h2 {
-    font-size: 20px;
-  }
-  .plot,
-  .tall .plot {
-    height: 280px;
-  }
-  .head {
-    align-items: flex-start;
-  }
-  #links a {
-    font-size: 13px;
-    padding: 8px;
-  }
-  td,
-  th {
-    padding: 8px 4px;
-  }
-}
+/* beforeprint adds .printing, so ECharts measures the paper column before layout. */
+.printing .layout { display: block; width: 703px; padding: 0; }
+.printing nav { display: none; }
+.printing .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.printing .quad { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.printing .stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.printing .scroll { overflow: visible; }
+.printing .num thead th { white-space: normal; }
+.printing table { font-size: 12px; }
+.printing .head, .printing .controls, .printing .key { break-after: avoid; }
+.printing .quad, .printing .command { break-inside: avoid; }
+.printing :is(th, td):not(:last-child) { padding-right: 10px; }
+.printing .meter { min-width: 40px; }
+.printing .plot { height: 230px; }
+.printing :is(.plot.hero, .plot.mbias) { height: 290px; }
+.printing .plot.small { height: 180px; }
 @media print {
-  :root,
-  :root.dark {
-    color-scheme: light;
-    background: white;
-    --bg: white;
-    --paper: white;
-    --ink: black;
-    --muted: #374151;
-    --line: #ddd;
-    --blue: #1d4ed8;
-    --active: #eef2ff;
+  @page { margin: 10mm 12mm; }
+  :root, :root.dark {
+    color-scheme: light; --bg: #fff; --surface: #fff; --ink: #000; --ink-secondary: #333; --ink-muted: #555;
+    --rule: #ccc; --rule-strong: #777; --grid: #e6e6e6; --exclude: #f4f4f4; --accent-soft: #fff;
+    --support: #d9dde1; --support-line: #868d95;
+    --blue: #2e64a6; --rust: #a15421; --green: #26926c; --plum: #7e2d70; --gray: #7a8189; --blue-2: #6792c4; --rust-2: #c67f50;
+    font-size: 10pt;
   }
-  .layout {
-    display: block;
-    padding: 0;
-  }
-  .card,
-  .stats > div {
-    box-shadow: none;
-    break-inside: avoid;
-  }
-  nav,
-  .actions,
-  .tabs button[aria-pressed="false"] {
-    display: none;
-  }
-  h2 {
-    break-after: avoid;
-  }
-  .scroll {
-    overflow: visible;
-  }
-  .plot {
-    height: 250px;
-  }
-  * {
-    print-color-adjust: exact;
-  }
-}
-.placement .plot {
-  height: 16px;
-  border-radius: 4px;
-  overflow: hidden;
+  .layout { display: block; max-width: none; padding: 0; }
+  nav, .actions, .tabs button[aria-pressed="false"] { display: none; }
+  .tabs button[aria-pressed="true"] { border: 0; }
+  header { padding-top: 0; }
+  .stats { grid-template-columns: repeat(5, minmax(0, 1fr)); column-gap: 12px; }
+  .stats .n { font-size: 20pt; line-height: 26pt; }
+  .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .quad { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  h2, h3, h4, .note { break-after: avoid; }
+  figure, .plot, tr, .stats, .pair > * { break-inside: avoid; }
+  .scroll { overflow: visible; }
+  table { font-size: 9pt; line-height: 16px; margin-top: 6px; }
+  th, td { padding-block: 2px; }
+  section, #diagnostics, header + section { margin-top: 16px; padding-top: 8px; }
+  .pair:not(.plots), .pair + figure, .pair + h3, .scroll + h3, .command { margin-top: 14px; }
+  .controls, .key, #effect .plots { margin: 6px 0; }
+  pre { padding: 6px; font-size: 11px; line-height: 15px; }
+  .note { font-size: 12px; line-height: 16px; }
+  #reads > figure { display: inline-block; width: 100%; }
+  #files, #placements, #effect { break-inside: avoid; }
+  #settings, #placements { overflow-wrap: anywhere; }
+  #diagnostics .mbias { height: 264px; }
+  #settings :is(td, th) { padding-block: 1px; }
+  thead th { font-size: 8.5pt; }
+  a { text-decoration: none; }
+  * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 }
 </style>
+<noscript><style>.interactive, nav { display: none } .layout { display: block }</style></noscript>
 </head>
 <body>
 <div class="layout">
 <nav aria-label="Report sections">
-<a class="brand" href="#overview"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"><path d="M4 9v8M10 4v18M16 8v10M22 11v4"/></svg>CITLALI</a>
+<a class="brand" href="#overview">CITLALI</a>
 <div id="links"></div>
 <div id="theme"></div>
 </nav>
 <main>
-<header id="overview" data-nav="Overview"><div class="kicker">Sample report</div><h1>Mapping report</h1><div class="meta"><span>Methylation · directional · PE · run · CITLALI 0.4.0</span><span class="badge">Adapter · TruSeq</span></div><dl class="stats"><div><dt>Input</dt><dd class="n">8,000</dd><dd class="of">pairs</dd></div><div><dt>Mapped</dt><dd class="n">99.9%</dd><dd class="of">7,995 pairs</dd></div><div><dt>Duplicates</dt><dd class="n">14.4%</dd><dd class="of">1,139 of 7,934 pairs</dd></div><div><dt>CpG methylation</dt><dd class="n">67.9%</dd><dd class="of">8,550 calls</dd></div><div><dt>CHH methylation</dt><dd class="n">0.55%</dd><dd class="of">134,203 calls</dd></div></dl></header><noscript><div class="scroll"><table class="num"><thead><tr><th scope="col">Placement</th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">Mapped without tie</th><td>7,932</td><td>99.2%</td></tr><tr><th scope="row">Tied for best</th><td>63</td><td>0.8%</td></tr><tr><th scope="row">Unmapped</th><td>5</td><td>0.1%</td></tr></tbody></table></div></noscript><section id="mbias" data-nav="M-bias"><h2>M-bias</h2></section><section id="mapping" data-nav="Mapping"><h2>Mapping &amp; Duplicates</h2><div class="grid" id="mapping-plots"></div></section><section id="strands" data-nav="Strand balance"><h2>Bisulfite Strand Balance</h2><noscript><div class="scroll"><table class="num"><thead><tr><th scope="col">OT</th><th scope="col">CTOT</th><th scope="col">CTOB</th><th scope="col">OB</th><th scope="col">Unclassified</th></tr></thead><tbody><tr><th scope="row">3,927</th><td>0</td><td>0</td><td>4,005</td><td>63</td></tr></tbody></table></div></noscript></section><section id="coverage" data-nav="Methylation"><h2>Methylation &amp; CpG Coverage</h2><div class="grid"><div class="card contexts"><h3>Context methylation</h3><div class="scroll"><table class="num"><thead><tr><th scope="col"></th><th scope="col">Level</th><th scope="col">Methylated</th><th scope="col">Unmethylated</th></tr></thead><tbody><tr><th scope="row">CpG</th><td><strong>67.91%</strong><div class="track"><i style="width:67.91%"></i></div></td><td>5,806</td><td>2,744</td></tr><tr><th scope="row">CHG</th><td><strong>0.48%</strong><div class="track"><i style="width:0.48%"></i></div></td><td>204</td><td>41,915</td></tr><tr><th scope="row">CHH</th><td><strong>0.55%</strong><div class="track"><i style="width:0.55%"></i></div></td><td>738</td><td>133,465</td></tr></tbody></table></div><h3>Strand coverage</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col">Covered CpGs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">Forward</th><td>1,004</td><td>98.3%</td></tr><tr><th scope="row">Reverse</th><td>1,001</td><td>98.0%</td></tr></tbody></table></div></div><div class="card" id="depth"><div class="head"><h3>CpG depth &amp; cumulative coverage</h3></div><div id="depth-tabs" class="controls"></div><div data-plots></div></div></div></section><section id="length" data-nav="Fragment length"><h2>Fragment Length (Insert Size)</h2></section><section id="reads" data-nav="Read QC"><h2>Read QC</h2></section><section id="files" data-nav="Files"><h2>Files</h2><div class="card"><div class="scroll"><table><tbody><tr><th scope="row">Alignments</th><td><a href="alignments.bam"><code>alignments.bam</code></a></td></tr><tr><th scope="row">Alignment index</th><td><a href="alignments.bam.bai"><code>alignments.bam.bai</code></a></td></tr><tr><th scope="row">CpG coverage</th><td><a href="methylation.cov.gz"><code>methylation.cov.gz</code></a></td></tr><tr><th scope="row">Fragments, for <code>citlali export</code></th><td><a href="mapping.citlali-fragments"><code>mapping.citlali-fragments</code></a></td></tr><tr><th scope="row">All counts of this report</th><td><a href="citlali.json"><code>citlali.json</code></a></td></tr></tbody></table></div></div></section><section id="details" data-nav="Details"><h2>Details</h2><details class="card"><summary>Settings</summary><div class="scroll"><table><tbody><tr><th scope="row">Command</th><td>citlali run meth</td></tr><tr><th scope="row">Reference</th><td><code>sha256:eac095869d817d750d41b3213e0cd25a65ed5ac5c2b07cf96a0ee7a4ec97af83</code></td></tr><tr><th scope="row">Maximum unsequenced mate gap</th><td>1000 bp</td></tr><tr><th scope="row">Adapter kit</th><td>TruSeq</td></tr><tr><th scope="row">Version</th><td>CITLALI 0.4.0</td></tr><tr><th scope="row">3′ lengths count from</th><td>the end of every read</td></tr><tr><th scope="row">Duplicate grouping</th><td>By fragment coordinates</td></tr></tbody></table></div><p class="note">Pairs not checked for duplicates: 61 with placements tied for best, 5 not mapped.</p><h3>Read ends</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Setting</th><th scope="col">R1 (bp)</th><th scope="col">R2 (bp)</th></tr></thead><tbody><tr><th scope="row">Trim 5′</th><td>0</td><td>0</td></tr><tr><th scope="row">Trim 3′</th><td>0</td><td>0</td></tr><tr><th scope="row">Ignore 5′</th><td>0</td><td>0</td></tr><tr><th scope="row">Ignore 3′</th><td>0</td><td>0</td></tr></tbody></table></div></details></section>
+<header id="overview" data-nav="Overview"><h1>Mapping report</h1><p class="meta">Methylation, directional · Paired-end · TruSeq adapters · CITLALI 0.4.0</p><dl class="stats"><div><dt>Input</dt><dd class="n">8,000</dd><dd class="of">pairs</dd></div><div><dt>Mapped</dt><dd class="n">99.9%</dd><dd class="of">7,995 pairs</dd></div><div><dt>Duplicates</dt><dd class="n">14.4%</dd><dd class="of">1,139 of 7,934 pairs</dd></div><div><dt>CpG methylation</dt><dd class="n">67.9%</dd><dd class="of">8,550 calls</dd></div><div><dt>CHH methylation</dt><dd class="n">0.55%</dd><dd class="of">134,203 calls</dd></div></dl></header><section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section><section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2><div class="pair"><div><h3>Methylation by context</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Context</th><th scope="col">Level</th><th scope="col"></th><th scope="col">Methylated</th><th scope="col">Unmethylated</th></tr></thead><tbody><tr><th scope="row">CpG</th><td>67.91%</td><td><span class="meter" aria-hidden="true"><i style="width:67.9064%;background:var(--blue)"></i></span></td><td>5,806</td><td>2,744</td></tr><tr><th scope="row">CHG</th><td>0.48%</td><td><span class="meter" aria-hidden="true"><i style="width:0.4843%;background:var(--blue)"></i></span></td><td>204</td><td>41,915</td></tr><tr><th scope="row">CHH</th><td>0.55%</td><td><span class="meter" aria-hidden="true"><i style="width:0.5499%;background:var(--blue)"></i></span></td><td>738</td><td>133,465</td></tr></tbody></table></div><h3>Reference CpGs covered</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col">Covered CpGs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">Forward</th><td>1,004</td><td>98.33%</td></tr><tr><th scope="row">Reverse</th><td>1,001</td><td>98.04%</td></tr></tbody></table></div></div><figure class="interactive" id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure></div></section><section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section><section id="mapping" data-nav="Mapping"><h2>Mapping and duplicates</h2><div class="pair"><div><h3>Placement</h3><div class="share" aria-hidden="true"><i style="flex:7932;background:var(--blue)"></i><i style="flex:63;background:var(--blue-2)"></i><i style="flex:5;background:var(--gray)"></i></div><div class="scroll"><table class="num"><thead><tr><th scope="col">Outcome</th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--blue)"></i>Mapped without tie</th><td>7,932</td><td>99.2%</td></tr><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--blue-2)"></i>Tied for best</th><td>63</td><td>0.8%</td></tr><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--gray)"></i>Unmapped</th><td>5</td><td>0.1%</td></tr></tbody></table></div></div><div><h3>Bisulfite strands</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col"></th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">OT</th><td><span class="meter" aria-hidden="true"><i style="width:49.5083%;background:var(--blue)"></i></span></td><td>3,927</td><td>49.5%</td></tr><tr><th scope="row">CTOT</th><td><span class="meter" aria-hidden="true"><i style="width:0.0000%;background:var(--blue-2)"></i></span></td><td>0</td><td>0.0%</td></tr><tr><th scope="row">CTOB</th><td><span class="meter" aria-hidden="true"><i style="width:0.0000%;background:var(--rust-2)"></i></span></td><td>0</td><td>0.0%</td></tr><tr><th scope="row">OB</th><td><span class="meter" aria-hidden="true"><i style="width:50.4917%;background:var(--rust)"></i></span></td><td>4,005</td><td>50.5%</td></tr></tbody></table></div><p class="note">Share of 7,932 classified pairs. 63 are unclassified.</p></div></div><div class="pair interactive" id="mapping-plots"></div></section>
+<section class="interactive" id="reads" data-nav="Read quality"><h2>Read quality</h2></section>
+<section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3><div class="scroll"><table><tbody><tr><th scope="row">Alignments</th><td><a href="alignments.bam"><code>alignments.bam</code></a></td></tr><tr><th scope="row">Alignment index</th><td><a href="alignments.bam.bai"><code>alignments.bam.bai</code></a></td></tr><tr><th scope="row">CpG coverage</th><td><a href="methylation.cov.gz"><code>methylation.cov.gz</code></a></td></tr><tr><th scope="row">Fragments, for <code>citlali export</code></th><td><a href="mapping.citlali-fragments"><code>mapping.citlali-fragments</code></a></td></tr><tr><th scope="row">All counts of this report</th><td><a href="citlali.json"><code>citlali.json</code></a></td></tr></tbody></table></div></div><div><h3>Read ends</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Setting</th><th scope="col">R1 (bp)</th><th scope="col">R2 (bp)</th></tr></thead><tbody><tr><th scope="row">Trim 5′</th><td>0</td><td>0</td></tr><tr><th scope="row">Trim 3′</th><td>0</td><td>0</td></tr><tr><th scope="row">Ignore 5′</th><td>0</td><td>0</td></tr><tr><th scope="row">Ignore 3′</th><td>0</td><td>0</td></tr></tbody></table></div></div></div><h3>Settings</h3><div class="scroll"><table><tbody><tr><th scope="row">Command</th><td><code>citlali run meth</code></td></tr><tr><th scope="row">Reference</th><td><code>sha256:eac095869d817d750d41b3213e0cd25a65ed5ac5c2b07cf96a0ee7a4ec97af83</code></td></tr><tr><th scope="row">Maximum unsequenced mate gap</th><td>1000 bp</td></tr><tr><th scope="row">Adapter kit</th><td>TruSeq</td></tr><tr><th scope="row">Version</th><td>CITLALI 0.4.0</td></tr><tr><th scope="row">3′ lengths count from</th><td>the end of every read</td></tr><tr><th scope="row">Duplicate grouping</th><td>By fragment coordinates</td></tr></tbody></table></div><p class="note">Pairs not checked for duplicates: 61 with placements tied for best, 5 not mapped.</p></section>
+<noscript><p class="note">Enable JavaScript to explore the figures and export plots.</p></noscript>
 </main>
 </div>
 <script type="application/json" id="citlali-report-data">{"mode":"meth","mapping_summary":{"citlali_version":"0.4.0","methylation_directionality":"directional","reference_identity":"sha256:eac095869d817d750d41b3213e0cd25a65ed5ac5c2b07cf96a0ee7a4ec97af83","fragments":8000,"mapped":7995,"unmapped":5,"counts":{"equal_best_distinct_identity":63,"physical":{"direct_overlap_resolved":4927,"adapter_resolved":2433,"reference_resolved":587,"unresolved_pairs":53,"short_insert":2688,"technical_observations":139458},"search_limited":7,"component_confidence":{"multi_source_fragments":2,"components":4}},"read_qc":{"r1":{"raw_bases":[8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000],"phred_sum":[283830,284200,284146,285102,284424,284636,282948,285182,284094,284168,283546,283628,284754,283874,283634,284994,284798,284176,283890,284406,284626,284572,283740,283562,283554,284600,283668,284662,284408,284680,285584,284654,284582,284420,283640,283800,284128,284488,284300,284096,283522,283808,283806,284358,283752,284018,284022,284268,284034,284190,284594,284688,284888,284144,284042,284488,283796,284228,284104,284402,284590,284718,284374,283930,284252,284412,284298,283892,284166,284210,284092,283862,283774,284252,284102,283986,283576,283886,283782,284200,283738,284076,284242,284308,284636,284622,284560,284776,284098,284110,285064,284130,283904,284348,284292,284966,284474,284306,284042,283116],"bases":[[2264,61,1791,3884,0],[2296,85,1794,3825,0],[2251,75,1730,3944,0],[2246,59,1691,4004,0],[2344,69,1709,3878,0],[2271,73,1740,3916,0],[2241,60,1813,3886,0],[2356,60,1757,3827,0],[2322,69,1708,3901,0],[2364,60,1660,3916,0],[2259,72,1791,3878,0],[2319,50,1788,3843,0],[2306,68,1757,3869,0],[2312,62,1715,3911,0],[2301,63,1720,3916,0],[2218,79,1745,3958,0],[2211,71,1714,4004,0],[2242,89,1745,3924,0],[2312,64,1803,3821,0],[2295,67,1756,3882,0],[2305,66,1797,3832,0],[2276,76,1707,3941,0],[2207,80,1726,3987,0],[2378,77,1683,3862,0],[2308,64,1775,3853,0],[2288,58,1796,3858,0],[2184,73,1801,3942,0],[2272,69,1717,3942,0],[2266,77,1706,3951,0],[2224,66,1727,3983,0],[2207,73,1713,4007,0],[2257,83,1681,3979,0],[2326,50,1664,3960,0],[2225,71,1761,3943,0],[2250,65,1743,3942,0],[2176,79,1747,3998,0],[2196,71,1820,3913,0],[2233,84,1810,3873,0],[2304,82,1766,3848,0],[2320,64,1736,3880,0],[2244,82,1746,3928,0],[2183,82,1809,3926,0],[2191,78,1789,3942,0],[2205,63,1750,3982,0],[2290,58,1670,3982,0],[2282,63,1750,3905,0],[2247,91,1756,3906,0],[2186,69,1809,3936,0],[2284,77,1763,3876,0],[2295,82,1748,3875,0],[2334,59,1737,3870,0],[2245,65,1752,3938,0],[2374,86,1747,3793,0],[2343,60,1773,3824,0],[2262,121,1732,3885,0],[2274,118,1785,3823,0],[2297,98,1889,3716,0],[2370,122,1764,3744,0],[2347,113,1781,3759,0],[2343,119,1808,3730,0],[2395,111,1749,3745,0],[2320,147,1853,3680,0],[2325,169,1881,3625,0],[2423,176,1872,3529,0],[2310,233,1857,3600,0],[2424,219,1822,3535,0],[2365,281,1840,3514,0],[2446,292,1812,3450,0],[2329,290,1921,3460,0],[2378,334,1817,3471,0],[2299,336,1810,3555,0],[2338,375,1922,3365,0],[2259,323,1940,3478,0],[2350,354,1852,3444,0],[2414,379,1812,3395,0],[2270,381,1844,3505,0],[2239,475,1778,3508,0],[2358,476,1799,3367,0],[2316,495,1921,3268,0],[2384,494,1797,3325,0],[2305,473,1805,3417,0],[2322,562,1826,3290,0],[2411,507,1747,3335,0],[2229,667,1799,3305,0],[2386,591,1764,3259,0],[2514,580,1713,3193,0],[2423,592,1761,3224,0],[2492,576,1616,3316,0],[2507,622,1730,3141,0],[2635,568,1681,3116,0],[2611,618,1690,3081,0],[2591,598,1608,3203,0],[2718,565,1656,3061,0],[2747,631,1651,2971,0],[2751,536,1645,3068,0],[2844,585,1611,2960,0],[2843,564,1625,2968,0],[2896,568,1588,2948,0],[2963,530,1549,2958,0],[2980,553,1528,2939,0]],"gc_percent":[2,0,0,1,6,7,8,13,29,63,70,59,131,173,229,236,281,304,280,309,340,362,327,346,384,412,378,370,369,311,342,257,223,256,203,163,134,130,98,90,91,59,42,31,24,18,10,4,8,4,1,1,4,2,1,0,0,2,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"no_canonical_bases":0},"r2":{"raw_bases":[8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000,8000],"phred_sum":[284692,283918,284386,283802,283918,284158,284130,283814,284408,284280,283920,284794,285208,284114,284204,283902,283810,283624,284374,284432,283694,284302,284066,284652,284374,284818,284724,284566,284262,283490,283806,284766,283700,284458,283946,283714,284754,284324,284414,284912,284202,283626,284478,284184,283906,283684,284582,284148,284912,284128,284336,283824,284274,284030,284346,284480,284440,284182,284654,283704,283320,284534,283818,284052,284094,284760,284512,283808,283500,284144,284638,284422,284934,283960,283730,284444,284934,284302,284048,283600,284220,284182,283816,284010,284166,284480,284290,284012,283778,284338,284584,284778,284378,284958,284326,284226,284170,284336,283524,283766],"bases":[[3892,1834,9,2265,0],[3953,1749,22,2276,0],[3997,1713,29,2261,0],[3927,1756,32,2285,0],[3946,1718,37,2299,0],[3838,1738,39,2385,0],[3864,1791,65,2280,0],[3938,1773,61,2228,0],[4021,1752,53,2174,0],[3978,1703,75,2244,0],[3903,1745,61,2291,0],[3938,1835,59,2168,0],[3927,1745,73,2255,0],[3969,1723,73,2235,0],[3899,1773,70,2258,0],[4002,1699,76,2223,0],[3967,1701,61,2271,0],[3895,1735,85,2285,0],[3968,1744,73,2215,0],[3877,1764,71,2288,0],[3949,1792,70,2189,0],[3911,1736,70,2283,0],[3877,1801,67,2255,0],[3966,1746,75,2213,0],[3826,1773,80,2321,0],[3942,1683,84,2291,0],[3910,1800,50,2240,0],[3950,1757,80,2213,0],[3917,1742,58,2283,0],[3874,1792,79,2255,0],[3882,1777,90,2251,0],[3973,1704,50,2273,0],[3977,1803,77,2143,0],[3898,1692,87,2323,0],[3905,1757,75,2263,0],[3948,1704,69,2279,0],[3945,1718,79,2258,0],[3994,1670,76,2260,0],[4023,1695,71,2211,0],[3983,1691,77,2249,0],[4007,1709,73,2211,0],[3903,1713,63,2321,0],[3918,1742,59,2281,0],[3916,1770,76,2238,0],[4033,1795,55,2117,0],[3898,1755,65,2282,0],[3868,1735,58,2339,0],[3961,1659,72,2308,0],[3928,1705,69,2298,0],[3950,1756,82,2212,0],[3955,1810,63,2172,0],[3950,1739,113,2198,0],[3987,1668,120,2225,0],[3927,1724,131,2218,0],[3914,1728,118,2240,0],[3862,1753,161,2224,0],[3792,1754,218,2236,0],[3817,1717,243,2223,0],[3877,1720,250,2153,0],[3989,1630,267,2114,0],[3907,1682,299,2112,0],[3856,1694,350,2100,0],[3844,1771,368,2017,0],[3704,1725,429,2142,0],[3809,1737,397,2057,0],[3715,1687,412,2186,0],[3827,1627,475,2071,0],[3749,1657,427,2167,0],[3660,1726,522,2092,0],[3745,1617,498,2140,0],[3650,1669,509,2172,0],[3653,1667,524,2156,0],[3651,1641,593,2115,0],[3595,1633,676,2096,0],[3619,1637,634,2110,0],[3623,1636,681,2060,0],[3659,1593,638,2110,0],[3691,1523,706,2080,0],[3642,1574,758,2026,0],[3653,1611,758,1978,0],[3659,1522,820,1999,0],[3681,1532,783,2004,0],[3554,1557,843,2046,0],[3549,1484,807,2160,0],[3630,1529,834,2007,0],[3650,1485,828,2037,0],[3747,1441,810,2002,0],[3817,1432,792,1959,0],[3739,1484,811,1966,0],[3764,1427,790,2019,0],[3781,1490,789,1940,0],[3822,1453,770,1955,0],[3845,1431,785,1939,0],[3919,1373,788,1920,0],[3907,1418,768,1907,0],[4044,1359,761,1836,0],[4034,1357,801,1808,0],[4016,1331,763,1890,0],[4100,1318,829,1753,0],[4146,1275,747,1832,0]],"gc_percent":[1,3,1,0,1,6,8,18,47,36,62,90,126,182,232,207,257,291,321,304,358,325,341,359,391,398,368,398,365,368,340,253,237,195,216,173,144,113,94,81,67,49,61,21,22,18,12,5,9,7,2,3,1,4,2,2,0,3,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"no_canonical_bases":0}},"insert_sizes":{"50":55,"51":51,"52":55,"53":60,"54":50,"55":58,"56":61,"57":82,"58":54,"59":57,"60":67,"61":52,"62":51,"63":50,"64":57,"65":36,"66":55,"67":59,"68":36,"69":64,"70":41,"71":50,"72":54,"73":50,"74":63,"75":54,"76":56,"77":67,"78":54,"79":62,"80":60,"81":41,"82":42,"83":56,"84":35,"85":54,"86":44,"87":52,"88":51,"89":52,"90":50,"91":57,"92":68,"93":58,"94":48,"95":49,"96":52,"97":47,"98":48,"99":59,"100":31,"101":45,"102":36,"103":58,"104":52,"105":68,"106":49,"107":54,"108":58,"109":44,"110":57,"111":68,"112":56,"113":44,"114":54,"115":49,"116":61,"117":55,"118":57,"119":60,"120":47,"121":53,"122":43,"123":42,"124":74,"125":54,"126":52,"127":53,"128":59,"129":46,"130":67,"131":57,"132":53,"133":45,"134":53,"135":53,"136":70,"137":47,"138":61,"139":45,"140":50,"141":52,"142":51,"143":49,"144":51,"145":49,"146":56,"147":41,"148":63,"149":57,"150":59,"151":30,"152":43,"153":51,"154":57,"155":53,"156":61,"157":64,"158":55,"159":57,"160":55,"161":40,"162":73,"163":61,"164":43,"165":62,"166":56,"167":53,"168":39,"169":46,"170":59,"171":37,"172":62,"173":44,"174":62,"175":47,"176":64,"177":51,"178":44,"179":56,"180":52,"181":55,"182":37,"183":46,"184":57,"185":54,"186":48,"187":65,"188":50,"189":48,"190":41,"191":48,"192":62,"193":43,"194":67,"195":52,"196":51,"197":47,"198":55,"199":48,"200":49},"fragment_lengths":{"histogram":{"50":55,"51":51,"52":55,"53":60,"54":50,"55":58,"56":61,"57":82,"58":54,"59":57,"60":67,"61":52,"62":51,"63":50,"64":57,"65":36,"66":55,"67":59,"68":36,"69":64,"70":41,"71":50,"72":54,"73":50,"74":63,"75":54,"76":56,"77":67,"78":54,"79":62,"80":60,"81":41,"82":42,"83":56,"84":35,"85":54,"86":44,"87":52,"88":51,"89":52,"90":50,"91":57,"92":68,"93":58,"94":48,"95":49,"96":52,"97":47,"98":48,"99":59,"100":31,"101":45,"102":36,"103":58,"104":52,"105":68,"106":49,"107":54,"108":58,"109":44,"110":57,"111":68,"112":56,"113":44,"114":54,"115":49,"116":61,"117":55,"118":57,"119":60,"120":47,"121":53,"122":43,"123":42,"124":74,"125":54,"126":52,"127":53,"128":59,"129":46,"130":67,"131":57,"132":53,"133":45,"134":53,"135":53,"136":70,"137":47,"138":61,"139":45,"140":50,"141":52,"142":51,"143":49,"144":51,"145":49,"146":56,"147":41,"148":63,"149":57,"150":59,"151":30,"152":43,"153":51,"154":57,"155":53,"156":61,"157":64,"158":55,"159":57,"160":55,"161":40,"162":73,"163":61,"164":43,"165":62,"166":56,"167":53,"168":39,"169":46,"170":59,"171":37,"172":62,"173":44,"174":62,"175":47,"176":64,"177":51,"178":44,"179":56,"180":52,"181":55,"182":37,"183":46,"184":57,"185":54,"186":48,"187":65,"188":50,"189":48,"190":41,"191":48,"192":62,"193":43,"194":67,"195":52,"196":51,"197":47,"198":55,"199":48},"resolved":7943,"p25_bp":86,"median_bp":124,"p75_bp":161},"fragment_mapq":[63,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,33,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,51,51,53,88,48,49,58,77,51,56,7317],"outer_5p_spans":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,49,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"bisulfite_strands":{"ot":3927,"ctot":0,"ctob":0,"ob":4005,"unclassified":63},"end_intervals":{"trim":[0,0],"ignore":[0,0],"trim_3p":[0,0],"ignore_3p":[0,0],"end_3p":"read"},"molecule_grouping":"coordinate","max_mate_gap":1000,"adapter_candidates":[{"role":"r1","name":"truseq-r1","sequence":"AGATCGGAAGAGCACACGTCTGAACTCCAGTCA"},{"role":"r2","name":"truseq-r2","sequence":"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT"}],"adapter_selection":{"mode":"auto","status":"locked","kit":"truseq","sampled_fragments":8000,"votes":{"truseq":1945,"nextera":0,"mgi":0,"elevate":0}},"sample_library":{"sample_label":null,"library_label":null}},"execution_summary":{"invocation":"run","citlali_version":"0.4.0","methylation_settings":{"ignore":[0,0],"ignore_3p":[0,0],"end_3p":"read","end_excluded_bases":[0,0]},"bam_records":16000,"mapped_bam_records":15989,"methylation_sites":2005,"methylation_confidence_rejected_fragments":0,"molecule_summary":{"policy":"coordinate","eligible_fragments":7934,"groups":6795,"duplicates":1139,"class_size_histogram":{"1":5820,"2":832,"3":127,"4":11,"5":5},"key_counts":{"complete":7934,"no_placement":5,"equal_best":61,"source_unresolved":0,"assay_not_enabled":0,"endpoint_unresolved":0}},"molecule_grouping":"coordinate","per_contig":{"contigs":[{"name":"chr22_slice","mapped_fragments":7995,"context_calls":{"cg":{"methylated":5806,"unmethylated":2744,"no_call":5,"callable_sites":2005},"chg":{"methylated":204,"unmethylated":41915,"no_call":30,"callable_sites":null},"chh":{"methylated":738,"unmethylated":133465,"no_call":102,"callable_sites":null},"unresolved":{"methylated":0,"unmethylated":0,"no_call":0,"callable_sites":null}}}],"multi_contig_fragments":0},"methylation_details":{"context_calls":{"cg":{"methylated":5806,"unmethylated":2744,"no_call":5,"callable_sites":2005},"chg":{"methylated":204,"unmethylated":41915,"no_call":30,"callable_sites":null},"chh":{"methylated":738,"unmethylated":133465,"no_call":102,"callable_sites":null},"unresolved":{"methylated":0,"unmethylated":0,"no_call":0,"callable_sites":null}},"site_depth_histogram":{"1":112,"2":266,"3":375,"4":411,"5":369,"6":210,"7":135,"8":79,"9":30,"10":13,"11":5},"cpg_coverage":{"reference_cpgs":1021,"forward":{"covered_cpgs":1004,"fraction":0.9833496571988247},"reverse":{"covered_cpgs":1001,"fraction":0.980411361410382}}},"mbias":{"pre_exclusion":{"1":{"r1":[{"c2t_m":21,"c2t_u":11,"g2a_m":30,"g2a_u":12},{"c2t_m":0,"c2t_u":197,"g2a_m":1,"g2a_u":199},{"c2t_m":7,"c2t_u":572,"g2a_m":1,"g2a_u":660}],"r2":[{"c2t_m":1,"c2t_u":46,"g2a_m":3,"g2a_u":40},{"c2t_m":0,"c2t_u":193,"g2a_m":0,"g2a_u":207},{"c2t_m":1,"c2t_u":597,"g2a_m":0,"g2a_u":635}]},"2":{"r1":[{"c2t_m":36,"c2t_u":12,"g2a_m":35,"g2a_u":14},{"c2t_m":1,"c2t_u":197,"g2a_m":0,"g2a_u":185},{"c2t_m":4,"c2t_u":555,"g2a_m":6,"g2a_u":645}],"r2":[{"c2t_m":8,"c2t_u":19,"g2a_m":4,"g2a_u":30},{"c2t_m":0,"c2t_u":195,"g2a_m":0,"g2a_u":203},{"c2t_m":2,"c2t_u":612,"g2a_m":0,"g2a_u":626}]},"3":{"r1":[{"c2t_m":41,"c2t_u":11,"g2a_m":22,"g2a_u":13},{"c2t_m":3,"c2t_u":207,"g2a_m":1,"g2a_u":194},{"c2t_m":4,"c2t_u":603,"g2a_m":4,"g2a_u":650}],"r2":[{"c2t_m":7,"c2t_u":44,"g2a_m":10,"g2a_u":36},{"c2t_m":0,"c2t_u":221,"g2a_m":1,"g2a_u":182},{"c2t_m":4,"c2t_u":574,"g2a_m":4,"g2a_u":601}]},"4":{"r1":[{"c2t_m":21,"c2t_u":14,"g2a_m":26,"g2a_u":5},{"c2t_m":1,"c2t_u":211,"g2a_m":0,"g2a_u":203},{"c2t_m":3,"c2t_u":568,"g2a_m":6,"g2a_u":661}],"r2":[{"c2t_m":14,"c2t_u":32,"g2a_m":5,"g2a_u":35},{"c2t_m":2,"c2t_u":191,"g2a_m":0,"g2a_u":173},{"c2t_m":4,"c2t_u":596,"g2a_m":3,"g2a_u":648}]},"5":{"r1":[{"c2t_m":32,"c2t_u":19,"g2a_m":26,"g2a_u":9},{"c2t_m":0,"c2t_u":220,"g2a_m":0,"g2a_u":199},{"c2t_m":4,"c2t_u":564,"g2a_m":5,"g2a_u":621}],"r2":[{"c2t_m":16,"c2t_u":23,"g2a_m":11,"g2a_u":29},{"c2t_m":0,"c2t_u":186,"g2a_m":0,"g2a_u":198},{"c2t_m":4,"c2t_u":600,"g2a_m":3,"g2a_u":653}]},"6":{"r1":[{"c2t_m":24,"c2t_u":12,"g2a_m":38,"g2a_u":11},{"c2t_m":0,"c2t_u":203,"g2a_m":2,"g2a_u":187},{"c2t_m":3,"c2t_u":560,"g2a_m":2,"g2a_u":649}],"r2":[{"c2t_m":18,"c2t_u":21,"g2a_m":15,"g2a_u":20},{"c2t_m":0,"c2t_u":211,"g2a_m":1,"g2a_u":214},{"c2t_m":1,"c2t_u":575,"g2a_m":2,"g2a_u":605}]},"7":{"r1":[{"c2t_m":22,"c2t_u":10,"g2a_m":26,"g2a_u":15},{"c2t_m":0,"c2t_u":192,"g2a_m":2,"g2a_u":222},{"c2t_m":2,"c2t_u":606,"g2a_m":3,"g2a_u":655}],"r2":[{"c2t_m":18,"c2t_u":14,"g2a_m":22,"g2a_u":16},{"c2t_m":0,"c2t_u":231,"g2a_m":1,"g2a_u":163},{"c2t_m":5,"c2t_u":552,"g2a_m":7,"g2a_u":672}]},"8":{"r1":[{"c2t_m":33,"c2t_u":10,"g2a_m":17,"g2a_u":14},{"c2t_m":1,"c2t_u":162,"g2a_m":1,"g2a_u":212},{"c2t_m":2,"c2t_u":591,"g2a_m":1,"g2a_u":615}],"r2":[{"c2t_m":31,"c2t_u":18,"g2a_m":18,"g2a_u":21},{"c2t_m":0,"c2t_u":183,"g2a_m":0,"g2a_u":177},{"c2t_m":4,"c2t_u":645,"g2a_m":8,"g2a_u":638}]},"9":{"r1":[{"c2t_m":26,"c2t_u":7,"g2a_m":29,"g2a_u":9},{"c2t_m":1,"c2t_u":227,"g2a_m":1,"g2a_u":232},{"c2t_m":6,"c2t_u":632,"g2a_m":3,"g2a_u":678}],"r2":[{"c2t_m":23,"c2t_u":19,"g2a_m":19,"g2a_u":12},{"c2t_m":0,"c2t_u":201,"g2a_m":1,"g2a_u":182},{"c2t_m":1,"c2t_u":635,"g2a_m":2,"g2a_u":665}]},"10":{"r1":[{"c2t_m":23,"c2t_u":12,"g2a_m":28,"g2a_u":10},{"c2t_m":1,"c2t_u":203,"g2a_m":0,"g2a_u":209},{"c2t_m":0,"c2t_u":591,"g2a_m":1,"g2a_u":613}],"r2":[{"c2t_m":33,"c2t_u":14,"g2a_m":23,"g2a_u":11},{"c2t_m":1,"c2t_u":202,"g2a_m":1,"g2a_u":213},{"c2t_m":5,"c2t_u":596,"g2a_m":8,"g2a_u":649}]},"11":{"r1":[{"c2t_m":30,"c2t_u":9,"g2a_m":31,"g2a_u":7},{"c2t_m":1,"c2t_u":199,"g2a_m":1,"g2a_u":183},{"c2t_m":2,"c2t_u":571,"g2a_m":6,"g2a_u":657}],"r2":[{"c2t_m":27,"c2t_u":20,"g2a_m":23,"g2a_u":6},{"c2t_m":0,"c2t_u":234,"g2a_m":2,"g2a_u":205},{"c2t_m":0,"c2t_u":564,"g2a_m":5,"g2a_u":617}]},"12":{"r1":[{"c2t_m":25,"c2t_u":13,"g2a_m":17,"g2a_u":18},{"c2t_m":0,"c2t_u":177,"g2a_m":0,"g2a_u":187},{"c2t_m":1,"c2t_u":582,"g2a_m":2,"g2a_u":683}],"r2":[{"c2t_m":21,"c2t_u":15,"g2a_m":27,"g2a_u":17},{"c2t_m":1,"c2t_u":192,"g2a_m":3,"g2a_u":205},{"c2t_m":2,"c2t_u":610,"g2a_m":3,"g2a_u":639}]},"13":{"r1":[{"c2t_m":25,"c2t_u":8,"g2a_m":28,"g2a_u":9},{"c2t_m":0,"c2t_u":164,"g2a_m":1,"g2a_u":200},{"c2t_m":7,"c2t_u":596,"g2a_m":2,"g2a_u":671}],"r2":[{"c2t_m":25,"c2t_u":8,"g2a_m":33,"g2a_u":8},{"c2t_m":3,"c2t_u":201,"g2a_m":4,"g2a_u":192},{"c2t_m":3,"c2t_u":586,"g2a_m":2,"g2a_u":635}]},"14":{"r1":[{"c2t_m":19,"c2t_u":16,"g2a_m":17,"g2a_u":14},{"c2t_m":0,"c2t_u":188,"g2a_m":2,"g2a_u":200},{"c2t_m":9,"c2t_u":609,"g2a_m":9,"g2a_u":656}],"r2":[{"c2t_m":38,"c2t_u":11,"g2a_m":24,"g2a_u":6},{"c2t_m":1,"c2t_u":193,"g2a_m":2,"g2a_u":221},{"c2t_m":4,"c2t_u":606,"g2a_m":2,"g2a_u":648}]},"15":{"r1":[{"c2t_m":29,"c2t_u":14,"g2a_m":19,"g2a_u":12},{"c2t_m":2,"c2t_u":189,"g2a_m":2,"g2a_u":188},{"c2t_m":3,"c2t_u":606,"g2a_m":5,"g2a_u":636}],"r2":[{"c2t_m":25,"c2t_u":15,"g2a_m":30,"g2a_u":11},{"c2t_m":0,"c2t_u":169,"g2a_m":4,"g2a_u":184},{"c2t_m":2,"c2t_u":595,"g2a_m":5,"g2a_u":637}]},"16":{"r1":[{"c2t_m":26,"c2t_u":15,"g2a_m":36,"g2a_u":14},{"c2t_m":3,"c2t_u":194,"g2a_m":0,"g2a_u":200},{"c2t_m":6,"c2t_u":606,"g2a_m":3,"g2a_u":648}],"r2":[{"c2t_m":27,"c2t_u":12,"g2a_m":34,"g2a_u":8},{"c2t_m":1,"c2t_u":184,"g2a_m":0,"g2a_u":156},{"c2t_m":2,"c2t_u":645,"g2a_m":5,"g2a_u":601}]},"17":{"r1":[{"c2t_m":39,"c2t_u":14,"g2a_m":21,"g2a_u":15},{"c2t_m":0,"c2t_u":212,"g2a_m":1,"g2a_u":199},{"c2t_m":0,"c2t_u":591,"g2a_m":3,"g2a_u":669}],"r2":[{"c2t_m":26,"c2t_u":15,"g2a_m":27,"g2a_u":15},{"c2t_m":2,"c2t_u":211,"g2a_m":0,"g2a_u":239},{"c2t_m":4,"c2t_u":602,"g2a_m":2,"g2a_u":650}]},"18":{"r1":[{"c2t_m":27,"c2t_u":12,"g2a_m":47,"g2a_u":8},{"c2t_m":1,"c2t_u":205,"g2a_m":1,"g2a_u":181},{"c2t_m":5,"c2t_u":548,"g2a_m":4,"g2a_u":647}],"r2":[{"c2t_m":37,"c2t_u":12,"g2a_m":37,"g2a_u":11},{"c2t_m":0,"c2t_u":184,"g2a_m":0,"g2a_u":220},{"c2t_m":3,"c2t_u":601,"g2a_m":4,"g2a_u":653}]},"19":{"r1":[{"c2t_m":26,"c2t_u":8,"g2a_m":26,"g2a_u":7},{"c2t_m":1,"c2t_u":171,"g2a_m":0,"g2a_u":215},{"c2t_m":1,"c2t_u":565,"g2a_m":2,"g2a_u":621}],"r2":[{"c2t_m":37,"c2t_u":14,"g2a_m":23,"g2a_u":15},{"c2t_m":0,"c2t_u":201,"g2a_m":1,"g2a_u":186},{"c2t_m":5,"c2t_u":630,"g2a_m":3,"g2a_u":617}]},"20":{"r1":[{"c2t_m":25,"c2t_u":13,"g2a_m":32,"g2a_u":8},{"c2t_m":0,"c2t_u":200,"g2a_m":0,"g2a_u":180},{"c2t_m":8,"c2t_u":576,"g2a_m":0,"g2a_u":678}],"r2":[{"c2t_m":23,"c2t_u":12,"g2a_m":30,"g2a_u":10},{"c2t_m":0,"c2t_u":215,"g2a_m":1,"g2a_u":184},{"c2t_m":3,"c2t_u":614,"g2a_m":11,"g2a_u":623}]},"21":{"r1":[{"c2t_m":29,"c2t_u":11,"g2a_m":21,"g2a_u":8},{"c2t_m":0,"c2t_u":191,"g2a_m":1,"g2a_u":200},{"c2t_m":2,"c2t_u":599,"g2a_m":3,"g2a_u":652}],"r2":[{"c2t_m":34,"c2t_u":11,"g2a_m":22,"g2a_u":15},{"c2t_m":1,"c2t_u":201,"g2a_m":1,"g2a_u":202},{"c2t_m":1,"c2t_u":606,"g2a_m":4,"g2a_u":623}]},"22":{"r1":[{"c2t_m":23,"c2t_u":16,"g2a_m":37,"g2a_u":13},{"c2t_m":2,"c2t_u":164,"g2a_m":0,"g2a_u":179},{"c2t_m":5,"c2t_u":612,"g2a_m":6,"g2a_u":677}],"r2":[{"c2t_m":20,"c2t_u":21,"g2a_m":31,"g2a_u":7},{"c2t_m":2,"c2t_u":203,"g2a_m":7,"g2a_u":174},{"c2t_m":1,"c2t_u":599,"g2a_m":7,"g2a_u":611}]},"23":{"r1":[{"c2t_m":28,"c2t_u":12,"g2a_m":37,"g2a_u":15},{"c2t_m":1,"c2t_u":204,"g2a_m":2,"g2a_u":182},{"c2t_m":1,"c2t_u":611,"g2a_m":8,"g2a_u":680}],"r2":[{"c2t_m":30,"c2t_u":16,"g2a_m":27,"g2a_u":13},{"c2t_m":0,"c2t_u":191,"g2a_m":0,"g2a_u":223},{"c2t_m":4,"c2t_u":613,"g2a_m":1,"g2a_u":648}]},"24":{"r1":[{"c2t_m":24,"c2t_u":6,"g2a_m":36,"g2a_u":15},{"c2t_m":1,"c2t_u":176,"g2a_m":3,"g2a_u":201},{"c2t_m":3,"c2t_u":578,"g2a_m":1,"g2a_u":629}],"r2":[{"c2t_m":38,"c2t_u":5,"g2a_m":18,"g2a_u":14},{"c2t_m":3,"c2t_u":184,"g2a_m":0,"g2a_u":156},{"c2t_m":4,"c2t_u":605,"g2a_m":5,"g2a_u":692}]},"25":{"r1":[{"c2t_m":16,"c2t_u":8,"g2a_m":34,"g2a_u":6},{"c2t_m":1,"c2t_u":196,"g2a_m":0,"g2a_u":182},{"c2t_m":3,"c2t_u":595,"g2a_m":6,"g2a_u":630}],"r2":[{"c2t_m":28,"c2t_u":8,"g2a_m":39,"g2a_u":9},{"c2t_m":0,"c2t_u":208,"g2a_m":0,"g2a_u":195},{"c2t_m":3,"c2t_u":553,"g2a_m":2,"g2a_u":610}]},"26":{"r1":[{"c2t_m":19,"c2t_u":16,"g2a_m":27,"g2a_u":24},{"c2t_m":1,"c2t_u":173,"g2a_m":2,"g2a_u":182},{"c2t_m":1,"c2t_u":578,"g2a_m":6,"g2a_u":677}],"r2":[{"c2t_m":39,"c2t_u":9,"g2a_m":33,"g2a_u":17},{"c2t_m":0,"c2t_u":198,"g2a_m":1,"g2a_u":173},{"c2t_m":5,"c2t_u":546,"g2a_m":3,"g2a_u":639}]},"27":{"r1":[{"c2t_m":21,"c2t_u":12,"g2a_m":42,"g2a_u":6},{"c2t_m":0,"c2t_u":213,"g2a_m":1,"g2a_u":178},{"c2t_m":2,"c2t_u":590,"g2a_m":2,"g2a_u":636}],"r2":[{"c2t_m":26,"c2t_u":20,"g2a_m":18,"g2a_u":19},{"c2t_m":2,"c2t_u":219,"g2a_m":0,"g2a_u":181},{"c2t_m":0,"c2t_u":585,"g2a_m":1,"g2a_u":628}]},"28":{"r1":[{"c2t_m":29,"c2t_u":13,"g2a_m":29,"g2a_u":8},{"c2t_m":1,"c2t_u":199,"g2a_m":2,"g2a_u":205},{"c2t_m":0,"c2t_u":572,"g2a_m":2,"g2a_u":662}],"r2":[{"c2t_m":31,"c2t_u":8,"g2a_m":33,"g2a_u":11},{"c2t_m":0,"c2t_u":198,"g2a_m":1,"g2a_u":174},{"c2t_m":6,"c2t_u":632,"g2a_m":4,"g2a_u":650}]},"29":{"r1":[{"c2t_m":35,"c2t_u":17,"g2a_m":30,"g2a_u":15},{"c2t_m":0,"c2t_u":189,"g2a_m":1,"g2a_u":190},{"c2t_m":3,"c2t_u":571,"g2a_m":5,"g2a_u":681}],"r2":[{"c2t_m":26,"c2t_u":18,"g2a_m":24,"g2a_u":19},{"c2t_m":2,"c2t_u":163,"g2a_m":0,"g2a_u":196},{"c2t_m":0,"c2t_u":627,"g2a_m":3,"g2a_u":611}]},"30":{"r1":[{"c2t_m":32,"c2t_u":10,"g2a_m":17,"g2a_u":8},{"c2t_m":0,"c2t_u":189,"g2a_m":1,"g2a_u":210},{"c2t_m":8,"c2t_u":604,"g2a_m":4,"g2a_u":636}],"r2":[{"c2t_m":26,"c2t_u":15,"g2a_m":35,"g2a_u":15},{"c2t_m":3,"c2t_u":191,"g2a_m":5,"g2a_u":189},{"c2t_m":5,"c2t_u":581,"g2a_m":1,"g2a_u":618}]},"31":{"r1":[{"c2t_m":26,"c2t_u":11,"g2a_m":33,"g2a_u":5},{"c2t_m":0,"c2t_u":194,"g2a_m":2,"g2a_u":198},{"c2t_m":3,"c2t_u":604,"g2a_m":5,"g2a_u":712}],"r2":[{"c2t_m":44,"c2t_u":9,"g2a_m":22,"g2a_u":11},{"c2t_m":3,"c2t_u":174,"g2a_m":1,"g2a_u":212},{"c2t_m":6,"c2t_u":570,"g2a_m":8,"g2a_u":629}]},"32":{"r1":[{"c2t_m":32,"c2t_u":13,"g2a_m":34,"g2a_u":11},{"c2t_m":3,"c2t_u":199,"g2a_m":2,"g2a_u":207},{"c2t_m":4,"c2t_u":610,"g2a_m":4,"g2a_u":660}],"r2":[{"c2t_m":23,"c2t_u":19,"g2a_m":16,"g2a_u":10},{"c2t_m":0,"c2t_u":204,"g2a_m":0,"g2a_u":187},{"c2t_m":7,"c2t_u":578,"g2a_m":2,"g2a_u":680}]},"33":{"r1":[{"c2t_m":19,"c2t_u":19,"g2a_m":27,"g2a_u":14},{"c2t_m":0,"c2t_u":212,"g2a_m":0,"g2a_u":171},{"c2t_m":1,"c2t_u":595,"g2a_m":1,"g2a_u":644}],"r2":[{"c2t_m":21,"c2t_u":13,"g2a_m":36,"g2a_u":20},{"c2t_m":2,"c2t_u":203,"g2a_m":0,"g2a_u":178},{"c2t_m":7,"c2t_u":592,"g2a_m":5,"g2a_u":701}]},"34":{"r1":[{"c2t_m":31,"c2t_u":10,"g2a_m":29,"g2a_u":12},{"c2t_m":0,"c2t_u":211,"g2a_m":2,"g2a_u":197},{"c2t_m":4,"c2t_u":572,"g2a_m":4,"g2a_u":631}],"r2":[{"c2t_m":33,"c2t_u":11,"g2a_m":35,"g2a_u":7},{"c2t_m":4,"c2t_u":195,"g2a_m":3,"g2a_u":177},{"c2t_m":7,"c2t_u":644,"g2a_m":1,"g2a_u":602}]},"35":{"r1":[{"c2t_m":21,"c2t_u":14,"g2a_m":21,"g2a_u":13},{"c2t_m":1,"c2t_u":184,"g2a_m":4,"g2a_u":214},{"c2t_m":4,"c2t_u":632,"g2a_m":6,"g2a_u":649}],"r2":[{"c2t_m":28,"c2t_u":8,"g2a_m":38,"g2a_u":18},{"c2t_m":2,"c2t_u":198,"g2a_m":0,"g2a_u":184},{"c2t_m":3,"c2t_u":606,"g2a_m":1,"g2a_u":647}]},"36":{"r1":[{"c2t_m":32,"c2t_u":18,"g2a_m":33,"g2a_u":13},{"c2t_m":0,"c2t_u":211,"g2a_m":2,"g2a_u":209},{"c2t_m":4,"c2t_u":618,"g2a_m":4,"g2a_u":668}],"r2":[{"c2t_m":25,"c2t_u":9,"g2a_m":26,"g2a_u":8},{"c2t_m":0,"c2t_u":174,"g2a_m":2,"g2a_u":202},{"c2t_m":6,"c2t_u":611,"g2a_m":7,"g2a_u":674}]},"37":{"r1":[{"c2t_m":27,"c2t_u":9,"g2a_m":25,"g2a_u":10},{"c2t_m":2,"c2t_u":190,"g2a_m":0,"g2a_u":172},{"c2t_m":3,"c2t_u":558,"g2a_m":5,"g2a_u":648}],"r2":[{"c2t_m":33,"c2t_u":13,"g2a_m":25,"g2a_u":7},{"c2t_m":2,"c2t_u":203,"g2a_m":1,"g2a_u":191},{"c2t_m":5,"c2t_u":573,"g2a_m":7,"g2a_u":641}]},"38":{"r1":[{"c2t_m":29,"c2t_u":20,"g2a_m":32,"g2a_u":13},{"c2t_m":0,"c2t_u":180,"g2a_m":7,"g2a_u":211},{"c2t_m":5,"c2t_u":603,"g2a_m":7,"g2a_u":616}],"r2":[{"c2t_m":31,"c2t_u":11,"g2a_m":33,"g2a_u":14},{"c2t_m":0,"c2t_u":192,"g2a_m":0,"g2a_u":191},{"c2t_m":5,"c2t_u":605,"g2a_m":4,"g2a_u":678}]},"39":{"r1":[{"c2t_m":33,"c2t_u":6,"g2a_m":39,"g2a_u":14},{"c2t_m":0,"c2t_u":194,"g2a_m":1,"g2a_u":198},{"c2t_m":1,"c2t_u":590,"g2a_m":3,"g2a_u":634}],"r2":[{"c2t_m":39,"c2t_u":14,"g2a_m":22,"g2a_u":20},{"c2t_m":1,"c2t_u":181,"g2a_m":1,"g2a_u":199},{"c2t_m":2,"c2t_u":620,"g2a_m":2,"g2a_u":675}]},"40":{"r1":[{"c2t_m":20,"c2t_u":16,"g2a_m":23,"g2a_u":7},{"c2t_m":1,"c2t_u":229,"g2a_m":2,"g2a_u":178},{"c2t_m":6,"c2t_u":585,"g2a_m":8,"g2a_u":627}],"r2":[{"c2t_m":26,"c2t_u":10,"g2a_m":32,"g2a_u":17},{"c2t_m":1,"c2t_u":196,"g2a_m":2,"g2a_u":191},{"c2t_m":8,"c2t_u":603,"g2a_m":4,"g2a_u":641}]},"41":{"r1":[{"c2t_m":34,"c2t_u":12,"g2a_m":31,"g2a_u":20},{"c2t_m":1,"c2t_u":192,"g2a_m":2,"g2a_u":190},{"c2t_m":6,"c2t_u":585,"g2a_m":4,"g2a_u":639}],"r2":[{"c2t_m":38,"c2t_u":12,"g2a_m":26,"g2a_u":12},{"c2t_m":0,"c2t_u":197,"g2a_m":0,"g2a_u":201},{"c2t_m":2,"c2t_u":567,"g2a_m":2,"g2a_u":660}]},"42":{"r1":[{"c2t_m":29,"c2t_u":10,"g2a_m":38,"g2a_u":14},{"c2t_m":3,"c2t_u":210,"g2a_m":0,"g2a_u":184},{"c2t_m":2,"c2t_u":650,"g2a_m":4,"g2a_u":661}],"r2":[{"c2t_m":26,"c2t_u":6,"g2a_m":26,"g2a_u":6},{"c2t_m":0,"c2t_u":187,"g2a_m":1,"g2a_u":212},{"c2t_m":4,"c2t_u":576,"g2a_m":4,"g2a_u":645}]},"43":{"r1":[{"c2t_m":33,"c2t_u":5,"g2a_m":32,"g2a_u":13},{"c2t_m":1,"c2t_u":179,"g2a_m":3,"g2a_u":188},{"c2t_m":2,"c2t_u":622,"g2a_m":1,"g2a_u":691}],"r2":[{"c2t_m":23,"c2t_u":12,"g2a_m":23,"g2a_u":12},{"c2t_m":0,"c2t_u":192,"g2a_m":2,"g2a_u":211},{"c2t_m":3,"c2t_u":559,"g2a_m":5,"g2a_u":682}]},"44":{"r1":[{"c2t_m":22,"c2t_u":8,"g2a_m":31,"g2a_u":18},{"c2t_m":1,"c2t_u":200,"g2a_m":0,"g2a_u":211},{"c2t_m":0,"c2t_u":640,"g2a_m":4,"g2a_u":649}],"r2":[{"c2t_m":36,"c2t_u":11,"g2a_m":19,"g2a_u":14},{"c2t_m":1,"c2t_u":210,"g2a_m":2,"g2a_u":172},{"c2t_m":1,"c2t_u":645,"g2a_m":8,"g2a_u":638}]},"45":{"r1":[{"c2t_m":21,"c2t_u":14,"g2a_m":26,"g2a_u":9},{"c2t_m":0,"c2t_u":180,"g2a_m":3,"g2a_u":230},{"c2t_m":1,"c2t_u":605,"g2a_m":3,"g2a_u":671}],"r2":[{"c2t_m":24,"c2t_u":22,"g2a_m":23,"g2a_u":10},{"c2t_m":0,"c2t_u":205,"g2a_m":0,"g2a_u":198},{"c2t_m":5,"c2t_u":573,"g2a_m":2,"g2a_u":675}]},"46":{"r1":[{"c2t_m":29,"c2t_u":10,"g2a_m":27,"g2a_u":11},{"c2t_m":2,"c2t_u":229,"g2a_m":1,"g2a_u":207},{"c2t_m":3,"c2t_u":578,"g2a_m":1,"g2a_u":618}],"r2":[{"c2t_m":20,"c2t_u":18,"g2a_m":29,"g2a_u":7},{"c2t_m":0,"c2t_u":188,"g2a_m":3,"g2a_u":192},{"c2t_m":1,"c2t_u":603,"g2a_m":6,"g2a_u":627}]},"47":{"r1":[{"c2t_m":30,"c2t_u":12,"g2a_m":46,"g2a_u":17},{"c2t_m":0,"c2t_u":178,"g2a_m":0,"g2a_u":194},{"c2t_m":6,"c2t_u":662,"g2a_m":3,"g2a_u":645}],"r2":[{"c2t_m":23,"c2t_u":12,"g2a_m":16,"g2a_u":9},{"c2t_m":1,"c2t_u":228,"g2a_m":0,"g2a_u":195},{"c2t_m":9,"c2t_u":596,"g2a_m":4,"g2a_u":634}]},"48":{"r1":[{"c2t_m":34,"c2t_u":7,"g2a_m":21,"g2a_u":17},{"c2t_m":0,"c2t_u":161,"g2a_m":0,"g2a_u":195},{"c2t_m":6,"c2t_u":600,"g2a_m":3,"g2a_u":620}],"r2":[{"c2t_m":30,"c2t_u":14,"g2a_m":27,"g2a_u":6},{"c2t_m":2,"c2t_u":186,"g2a_m":1,"g2a_u":192},{"c2t_m":3,"c2t_u":596,"g2a_m":1,"g2a_u":641}]},"49":{"r1":[{"c2t_m":37,"c2t_u":13,"g2a_m":26,"g2a_u":6},{"c2t_m":2,"c2t_u":203,"g2a_m":1,"g2a_u":184},{"c2t_m":2,"c2t_u":570,"g2a_m":2,"g2a_u":627}],"r2":[{"c2t_m":30,"c2t_u":9,"g2a_m":24,"g2a_u":7},{"c2t_m":1,"c2t_u":215,"g2a_m":0,"g2a_u":184},{"c2t_m":8,"c2t_u":598,"g2a_m":2,"g2a_u":625}]},"50":{"r1":[{"c2t_m":34,"c2t_u":10,"g2a_m":26,"g2a_u":7},{"c2t_m":1,"c2t_u":201,"g2a_m":2,"g2a_u":189},{"c2t_m":3,"c2t_u":594,"g2a_m":11,"g2a_u":632}],"r2":[{"c2t_m":38,"c2t_u":15,"g2a_m":31,"g2a_u":10},{"c2t_m":0,"c2t_u":191,"g2a_m":0,"g2a_u":197},{"c2t_m":3,"c2t_u":617,"g2a_m":6,"g2a_u":703}]},"51":{"r1":[{"c2t_m":26,"c2t_u":9,"g2a_m":26,"g2a_u":9},{"c2t_m":1,"c2t_u":183,"g2a_m":2,"g2a_u":193},{"c2t_m":1,"c2t_u":565,"g2a_m":0,"g2a_u":630}],"r2":[{"c2t_m":24,"c2t_u":8,"g2a_m":28,"g2a_u":13},{"c2t_m":0,"c2t_u":206,"g2a_m":0,"g2a_u":183},{"c2t_m":4,"c2t_u":547,"g2a_m":2,"g2a_u":672}]},"52":{"r1":[{"c2t_m":33,"c2t_u":18,"g2a_m":22,"g2a_u":19},{"c2t_m":0,"c2t_u":205,"g2a_m":0,"g2a_u":212},{"c2t_m":5,"c2t_u":592,"g2a_m":1,"g2a_u":666}],"r2":[{"c2t_m":19,"c2t_u":7,"g2a_m":27,"g2a_u":8},{"c2t_m":2,"c2t_u":208,"g2a_m":2,"g2a_u":195},{"c2t_m":2,"c2t_u":638,"g2a_m":3,"g2a_u":647}]},"53":{"r1":[{"c2t_m":34,"c2t_u":16,"g2a_m":34,"g2a_u":11},{"c2t_m":2,"c2t_u":152,"g2a_m":3,"g2a_u":186},{"c2t_m":7,"c2t_u":585,"g2a_m":1,"g2a_u":651}],"r2":[{"c2t_m":30,"c2t_u":9,"g2a_m":23,"g2a_u":16},{"c2t_m":2,"c2t_u":193,"g2a_m":1,"g2a_u":217},{"c2t_m":4,"c2t_u":624,"g2a_m":3,"g2a_u":609}]},"54":{"r1":[{"c2t_m":21,"c2t_u":18,"g2a_m":23,"g2a_u":10},{"c2t_m":0,"c2t_u":164,"g2a_m":3,"g2a_u":191},{"c2t_m":4,"c2t_u":572,"g2a_m":6,"g2a_u":656}],"r2":[{"c2t_m":24,"c2t_u":21,"g2a_m":38,"g2a_u":10},{"c2t_m":1,"c2t_u":205,"g2a_m":0,"g2a_u":198},{"c2t_m":7,"c2t_u":597,"g2a_m":1,"g2a_u":624}]},"55":{"r1":[{"c2t_m":25,"c2t_u":13,"g2a_m":26,"g2a_u":25},{"c2t_m":2,"c2t_u":181,"g2a_m":0,"g2a_u":206},{"c2t_m":3,"c2t_u":538,"g2a_m":9,"g2a_u":623}],"r2":[{"c2t_m":26,"c2t_u":4,"g2a_m":17,"g2a_u":12},{"c2t_m":1,"c2t_u":172,"g2a_m":1,"g2a_u":179},{"c2t_m":2,"c2t_u":574,"g2a_m":3,"g2a_u":656}]},"56":{"r1":[{"c2t_m":30,"c2t_u":10,"g2a_m":26,"g2a_u":7},{"c2t_m":0,"c2t_u":186,"g2a_m":1,"g2a_u":148},{"c2t_m":2,"c2t_u":614,"g2a_m":0,"g2a_u":638}],"r2":[{"c2t_m":25,"c2t_u":9,"g2a_m":20,"g2a_u":13},{"c2t_m":1,"c2t_u":203,"g2a_m":0,"g2a_u":187},{"c2t_m":1,"c2t_u":561,"g2a_m":2,"g2a_u":617}]},"57":{"r1":[{"c2t_m":16,"c2t_u":13,"g2a_m":21,"g2a_u":13},{"c2t_m":1,"c2t_u":163,"g2a_m":1,"g2a_u":180},{"c2t_m":0,"c2t_u":577,"g2a_m":4,"g2a_u":601}],"r2":[{"c2t_m":24,"c2t_u":12,"g2a_m":23,"g2a_u":6},{"c2t_m":1,"c2t_u":181,"g2a_m":0,"g2a_u":182},{"c2t_m":1,"c2t_u":566,"g2a_m":1,"g2a_u":608}]},"58":{"r1":[{"c2t_m":19,"c2t_u":10,"g2a_m":28,"g2a_u":16},{"c2t_m":0,"c2t_u":188,"g2a_m":1,"g2a_u":203},{"c2t_m":5,"c2t_u":565,"g2a_m":3,"g2a_u":602}],"r2":[{"c2t_m":25,"c2t_u":13,"g2a_m":31,"g2a_u":6},{"c2t_m":4,"c2t_u":174,"g2a_m":2,"g2a_u":188},{"c2t_m":6,"c2t_u":530,"g2a_m":5,"g2a_u":602}]},"59":{"r1":[{"c2t_m":29,"c2t_u":9,"g2a_m":19,"g2a_u":18},{"c2t_m":1,"c2t_u":176,"g2a_m":3,"g2a_u":167},{"c2t_m":3,"c2t_u":548,"g2a_m":3,"g2a_u":601}],"r2":[{"c2t_m":26,"c2t_u":15,"g2a_m":17,"g2a_u":8},{"c2t_m":0,"c2t_u":188,"g2a_m":1,"g2a_u":235},{"c2t_m":4,"c2t_u":531,"g2a_m":2,"g2a_u":569}]},"60":{"r1":[{"c2t_m":25,"c2t_u":11,"g2a_m":20,"g2a_u":7},{"c2t_m":2,"c2t_u":175,"g2a_m":0,"g2a_u":181},{"c2t_m":5,"c2t_u":555,"g2a_m":4,"g2a_u":613}],"r2":[{"c2t_m":15,"c2t_u":9,"g2a_m":30,"g2a_u":9},{"c2t_m":0,"c2t_u":191,"g2a_m":0,"g2a_u":184},{"c2t_m":1,"c2t_u":609,"g2a_m":0,"g2a_u":624}]},"61":{"r1":[{"c2t_m":18,"c2t_u":12,"g2a_m":20,"g2a_u":7},{"c2t_m":0,"c2t_u":189,"g2a_m":0,"g2a_u":194},{"c2t_m":7,"c2t_u":558,"g2a_m":3,"g2a_u":573}],"r2":[{"c2t_m":31,"c2t_u":10,"g2a_m":36,"g2a_u":14},{"c2t_m":1,"c2t_u":176,"g2a_m":2,"g2a_u":173},{"c2t_m":3,"c2t_u":559,"g2a_m":4,"g2a_u":566}]},"62":{"r1":[{"c2t_m":31,"c2t_u":6,"g2a_m":26,"g2a_u":13},{"c2t_m":1,"c2t_u":183,"g2a_m":0,"g2a_u":195},{"c2t_m":3,"c2t_u":542,"g2a_m":1,"g2a_u":623}],"r2":[{"c2t_m":28,"c2t_u":12,"g2a_m":16,"g2a_u":12},{"c2t_m":1,"c2t_u":178,"g2a_m":1,"g2a_u":176},{"c2t_m":3,"c2t_u":532,"g2a_m":2,"g2a_u":598}]},"63":{"r1":[{"c2t_m":18,"c2t_u":17,"g2a_m":30,"g2a_u":10},{"c2t_m":0,"c2t_u":189,"g2a_m":2,"g2a_u":179},{"c2t_m":4,"c2t_u":518,"g2a_m":3,"g2a_u":605}],"r2":[{"c2t_m":22,"c2t_u":8,"g2a_m":28,"g2a_u":7},{"c2t_m":0,"c2t_u":152,"g2a_m":0,"g2a_u":184},{"c2t_m":8,"c2t_u":598,"g2a_m":3,"g2a_u":599}]},"64":{"r1":[{"c2t_m":26,"c2t_u":13,"g2a_m":25,"g2a_u":10},{"c2t_m":0,"c2t_u":189,"g2a_m":0,"g2a_u":169},{"c2t_m":3,"c2t_u":549,"g2a_m":7,"g2a_u":576}],"r2":[{"c2t_m":40,"c2t_u":8,"g2a_m":23,"g2a_u":10},{"c2t_m":1,"c2t_u":187,"g2a_m":1,"g2a_u":186},{"c2t_m":9,"c2t_u":501,"g2a_m":2,"g2a_u":553}]},"65":{"r1":[{"c2t_m":26,"c2t_u":11,"g2a_m":21,"g2a_u":14},{"c2t_m":0,"c2t_u":159,"g2a_m":0,"g2a_u":188},{"c2t_m":2,"c2t_u":537,"g2a_m":4,"g2a_u":603}],"r2":[{"c2t_m":29,"c2t_u":10,"g2a_m":23,"g2a_u":4},{"c2t_m":0,"c2t_u":170,"g2a_m":2,"g2a_u":181},{"c2t_m":4,"c2t_u":536,"g2a_m":3,"g2a_u":564}]},"66":{"r1":[{"c2t_m":15,"c2t_u":9,"g2a_m":25,"g2a_u":11},{"c2t_m":1,"c2t_u":166,"g2a_m":1,"g2a_u":164},{"c2t_m":4,"c2t_u":545,"g2a_m":3,"g2a_u":558}],"r2":[{"c2t_m":33,"c2t_u":14,"g2a_m":21,"g2a_u":11},{"c2t_m":0,"c2t_u":159,"g2a_m":3,"g2a_u":199},{"c2t_m":2,"c2t_u":521,"g2a_m":2,"g2a_u":532}]},"67":{"r1":[{"c2t_m":36,"c2t_u":6,"g2a_m":18,"g2a_u":15},{"c2t_m":1,"c2t_u":188,"g2a_m":0,"g2a_u":184},{"c2t_m":4,"c2t_u":545,"g2a_m":5,"g2a_u":557}],"r2":[{"c2t_m":22,"c2t_u":8,"g2a_m":26,"g2a_u":9},{"c2t_m":1,"c2t_u":183,"g2a_m":1,"g2a_u":167},{"c2t_m":5,"c2t_u":518,"g2a_m":5,"g2a_u":586}]},"68":{"r1":[{"c2t_m":24,"c2t_u":11,"g2a_m":30,"g2a_u":12},{"c2t_m":1,"c2t_u":161,"g2a_m":4,"g2a_u":171},{"c2t_m":7,"c2t_u":532,"g2a_m":1,"g2a_u":528}],"r2":[{"c2t_m":21,"c2t_u":12,"g2a_m":21,"g2a_u":10},{"c2t_m":2,"c2t_u":165,"g2a_m":1,"g2a_u":182},{"c2t_m":0,"c2t_u":523,"g2a_m":3,"g2a_u":581}]},"69":{"r1":[{"c2t_m":27,"c2t_u":10,"g2a_m":27,"g2a_u":5},{"c2t_m":0,"c2t_u":153,"g2a_m":1,"g2a_u":166},{"c2t_m":2,"c2t_u":492,"g2a_m":2,"g2a_u":584}],"r2":[{"c2t_m":29,"c2t_u":9,"g2a_m":18,"g2a_u":7},{"c2t_m":0,"c2t_u":151,"g2a_m":0,"g2a_u":165},{"c2t_m":2,"c2t_u":509,"g2a_m":3,"g2a_u":563}]},"70":{"r1":[{"c2t_m":14,"c2t_u":9,"g2a_m":24,"g2a_u":7},{"c2t_m":1,"c2t_u":195,"g2a_m":1,"g2a_u":173},{"c2t_m":0,"c2t_u":513,"g2a_m":1,"g2a_u":553}],"r2":[{"c2t_m":32,"c2t_u":8,"g2a_m":18,"g2a_u":10},{"c2t_m":2,"c2t_u":181,"g2a_m":2,"g2a_u":159},{"c2t_m":2,"c2t_u":508,"g2a_m":2,"g2a_u":602}]},"71":{"r1":[{"c2t_m":23,"c2t_u":8,"g2a_m":31,"g2a_u":5},{"c2t_m":2,"c2t_u":169,"g2a_m":0,"g2a_u":172},{"c2t_m":3,"c2t_u":520,"g2a_m":3,"g2a_u":523}],"r2":[{"c2t_m":19,"c2t_u":19,"g2a_m":24,"g2a_u":10},{"c2t_m":1,"c2t_u":144,"g2a_m":0,"g2a_u":165},{"c2t_m":2,"c2t_u":522,"g2a_m":6,"g2a_u":584}]},"72":{"r1":[{"c2t_m":38,"c2t_u":9,"g2a_m":19,"g2a_u":7},{"c2t_m":0,"c2t_u":182,"g2a_m":0,"g2a_u":170},{"c2t_m":4,"c2t_u":470,"g2a_m":1,"g2a_u":489}],"r2":[{"c2t_m":17,"c2t_u":5,"g2a_m":19,"g2a_u":12},{"c2t_m":0,"c2t_u":132,"g2a_m":1,"g2a_u":155},{"c2t_m":2,"c2t_u":500,"g2a_m":2,"g2a_u":531}]},"73":{"r1":[{"c2t_m":20,"c2t_u":10,"g2a_m":20,"g2a_u":5},{"c2t_m":1,"c2t_u":173,"g2a_m":0,"g2a_u":168},{"c2t_m":1,"c2t_u":468,"g2a_m":3,"g2a_u":546}],"r2":[{"c2t_m":22,"c2t_u":12,"g2a_m":23,"g2a_u":17},{"c2t_m":0,"c2t_u":187,"g2a_m":3,"g2a_u":139},{"c2t_m":2,"c2t_u":510,"g2a_m":2,"g2a_u":568}]},"74":{"r1":[{"c2t_m":17,"c2t_u":6,"g2a_m":22,"g2a_u":9},{"c2t_m":1,"c2t_u":160,"g2a_m":0,"g2a_u":153},{"c2t_m":5,"c2t_u":509,"g2a_m":1,"g2a_u":554}],"r2":[{"c2t_m":25,"c2t_u":8,"g2a_m":20,"g2a_u":11},{"c2t_m":0,"c2t_u":170,"g2a_m":2,"g2a_u":172},{"c2t_m":1,"c2t_u":511,"g2a_m":3,"g2a_u":567}]},"75":{"r1":[{"c2t_m":17,"c2t_u":4,"g2a_m":20,"g2a_u":8},{"c2t_m":2,"c2t_u":174,"g2a_m":0,"g2a_u":165},{"c2t_m":3,"c2t_u":498,"g2a_m":6,"g2a_u":507}],"r2":[{"c2t_m":23,"c2t_u":8,"g2a_m":33,"g2a_u":8},{"c2t_m":0,"c2t_u":152,"g2a_m":2,"g2a_u":173},{"c2t_m":0,"c2t_u":506,"g2a_m":3,"g2a_u":548}]},"76":{"r1":[{"c2t_m":24,"c2t_u":15,"g2a_m":26,"g2a_u":13},{"c2t_m":1,"c2t_u":185,"g2a_m":0,"g2a_u":154},{"c2t_m":2,"c2t_u":432,"g2a_m":4,"g2a_u":497}],"r2":[{"c2t_m":16,"c2t_u":13,"g2a_m":25,"g2a_u":7},{"c2t_m":0,"c2t_u":154,"g2a_m":1,"g2a_u":161},{"c2t_m":0,"c2t_u":493,"g2a_m":1,"g2a_u":575}]},"77":{"r1":[{"c2t_m":19,"c2t_u":12,"g2a_m":26,"g2a_u":7},{"c2t_m":1,"c2t_u":163,"g2a_m":2,"g2a_u":144},{"c2t_m":3,"c2t_u":475,"g2a_m":2,"g2a_u":555}],"r2":[{"c2t_m":22,"c2t_u":8,"g2a_m":31,"g2a_u":13},{"c2t_m":0,"c2t_u":173,"g2a_m":1,"g2a_u":154},{"c2t_m":0,"c2t_u":455,"g2a_m":3,"g2a_u":520}]},"78":{"r1":[{"c2t_m":29,"c2t_u":11,"g2a_m":27,"g2a_u":11},{"c2t_m":0,"c2t_u":146,"g2a_m":3,"g2a_u":163},{"c2t_m":3,"c2t_u":470,"g2a_m":3,"g2a_u":501}],"r2":[{"c2t_m":28,"c2t_u":11,"g2a_m":22,"g2a_u":9},{"c2t_m":0,"c2t_u":163,"g2a_m":5,"g2a_u":150},{"c2t_m":0,"c2t_u":468,"g2a_m":6,"g2a_u":535}]},"79":{"r1":[{"c2t_m":24,"c2t_u":14,"g2a_m":21,"g2a_u":19},{"c2t_m":1,"c2t_u":148,"g2a_m":0,"g2a_u":144},{"c2t_m":2,"c2t_u":467,"g2a_m":4,"g2a_u":500}],"r2":[{"c2t_m":25,"c2t_u":6,"g2a_m":23,"g2a_u":5},{"c2t_m":1,"c2t_u":139,"g2a_m":0,"g2a_u":145},{"c2t_m":2,"c2t_u":442,"g2a_m":1,"g2a_u":493}]},"80":{"r1":[{"c2t_m":25,"c2t_u":19,"g2a_m":24,"g2a_u":15},{"c2t_m":0,"c2t_u":169,"g2a_m":0,"g2a_u":179},{"c2t_m":3,"c2t_u":482,"g2a_m":0,"g2a_u":484}],"r2":[{"c2t_m":26,"c2t_u":17,"g2a_m":15,"g2a_u":13},{"c2t_m":1,"c2t_u":146,"g2a_m":3,"g2a_u":154},{"c2t_m":2,"c2t_u":472,"g2a_m":2,"g2a_u":522}]},"81":{"r1":[{"c2t_m":14,"c2t_u":4,"g2a_m":14,"g2a_u":5},{"c2t_m":1,"c2t_u":132,"g2a_m":1,"g2a_u":160},{"c2t_m":3,"c2t_u":467,"g2a_m":5,"g2a_u":463}],"r2":[{"c2t_m":25,"c2t_u":19,"g2a_m":22,"g2a_u":7},{"c2t_m":1,"c2t_u":132,"g2a_m":2,"g2a_u":131},{"c2t_m":6,"c2t_u":447,"g2a_m":1,"g2a_u":538}]},"82":{"r1":[{"c2t_m":16,"c2t_u":9,"g2a_m":17,"g2a_u":12},{"c2t_m":1,"c2t_u":126,"g2a_m":0,"g2a_u":142},{"c2t_m":2,"c2t_u":512,"g2a_m":1,"g2a_u":501}],"r2":[{"c2t_m":19,"c2t_u":8,"g2a_m":24,"g2a_u":10},{"c2t_m":0,"c2t_u":149,"g2a_m":2,"g2a_u":168},{"c2t_m":2,"c2t_u":439,"g2a_m":3,"g2a_u":523}]},"83":{"r1":[{"c2t_m":21,"c2t_u":12,"g2a_m":15,"g2a_u":2},{"c2t_m":1,"c2t_u":132,"g2a_m":0,"g2a_u":135},{"c2t_m":1,"c2t_u":444,"g2a_m":4,"g2a_u":542}],"r2":[{"c2t_m":23,"c2t_u":10,"g2a_m":18,"g2a_u":11},{"c2t_m":0,"c2t_u":136,"g2a_m":0,"g2a_u":181},{"c2t_m":6,"c2t_u":396,"g2a_m":1,"g2a_u":508}]},"84":{"r1":[{"c2t_m":23,"c2t_u":11,"g2a_m":19,"g2a_u":12},{"c2t_m":0,"c2t_u":171,"g2a_m":0,"g2a_u":138},{"c2t_m":9,"c2t_u":468,"g2a_m":6,"g2a_u":479}],"r2":[{"c2t_m":24,"c2t_u":8,"g2a_m":21,"g2a_u":8},{"c2t_m":1,"c2t_u":131,"g2a_m":1,"g2a_u":142},{"c2t_m":0,"c2t_u":442,"g2a_m":4,"g2a_u":500}]},"85":{"r1":[{"c2t_m":15,"c2t_u":8,"g2a_m":20,"g2a_u":5},{"c2t_m":0,"c2t_u":154,"g2a_m":3,"g2a_u":164},{"c2t_m":7,"c2t_u":431,"g2a_m":4,"g2a_u":512}],"r2":[{"c2t_m":28,"c2t_u":6,"g2a_m":19,"g2a_u":8},{"c2t_m":0,"c2t_u":156,"g2a_m":0,"g2a_u":160},{"c2t_m":7,"c2t_u":440,"g2a_m":9,"g2a_u":494}]},"86":{"r1":[{"c2t_m":19,"c2t_u":7,"g2a_m":22,"g2a_u":10},{"c2t_m":0,"c2t_u":145,"g2a_m":1,"g2a_u":150},{"c2t_m":3,"c2t_u":475,"g2a_m":1,"g2a_u":492}],"r2":[{"c2t_m":14,"c2t_u":11,"g2a_m":23,"g2a_u":5},{"c2t_m":1,"c2t_u":136,"g2a_m":0,"g2a_u":143},{"c2t_m":2,"c2t_u":440,"g2a_m":4,"g2a_u":519}]},"87":{"r1":[{"c2t_m":19,"c2t_u":4,"g2a_m":13,"g2a_u":9},{"c2t_m":1,"c2t_u":162,"g2a_m":1,"g2a_u":144},{"c2t_m":0,"c2t_u":456,"g2a_m":2,"g2a_u":484}],"r2":[{"c2t_m":23,"c2t_u":8,"g2a_m":33,"g2a_u":12},{"c2t_m":0,"c2t_u":160,"g2a_m":0,"g2a_u":139},{"c2t_m":3,"c2t_u":450,"g2a_m":4,"g2a_u":511}]},"88":{"r1":[{"c2t_m":18,"c2t_u":6,"g2a_m":21,"g2a_u":10},{"c2t_m":0,"c2t_u":137,"g2a_m":4,"g2a_u":179},{"c2t_m":1,"c2t_u":456,"g2a_m":2,"g2a_u":497}],"r2":[{"c2t_m":20,"c2t_u":7,"g2a_m":18,"g2a_u":12},{"c2t_m":3,"c2t_u":147,"g2a_m":1,"g2a_u":128},{"c2t_m":0,"c2t_u":432,"g2a_m":1,"g2a_u":503}]},"89":{"r1":[{"c2t_m":21,"c2t_u":15,"g2a_m":16,"g2a_u":8},{"c2t_m":0,"c2t_u":177,"g2a_m":1,"g2a_u":117},{"c2t_m":2,"c2t_u":432,"g2a_m":4,"g2a_u":479}],"r2":[{"c2t_m":13,"c2t_u":8,"g2a_m":18,"g2a_u":8},{"c2t_m":1,"c2t_u":133,"g2a_m":0,"g2a_u":139},{"c2t_m":4,"c2t_u":430,"g2a_m":2,"g2a_u":461}]},"90":{"r1":[{"c2t_m":20,"c2t_u":10,"g2a_m":20,"g2a_u":7},{"c2t_m":1,"c2t_u":124,"g2a_m":0,"g2a_u":140},{"c2t_m":1,"c2t_u":422,"g2a_m":5,"g2a_u":486}],"r2":[{"c2t_m":20,"c2t_u":11,"g2a_m":19,"g2a_u":9},{"c2t_m":1,"c2t_u":131,"g2a_m":0,"g2a_u":105},{"c2t_m":3,"c2t_u":442,"g2a_m":2,"g2a_u":465}]},"91":{"r1":[{"c2t_m":23,"c2t_u":7,"g2a_m":10,"g2a_u":4},{"c2t_m":3,"c2t_u":125,"g2a_m":4,"g2a_u":155},{"c2t_m":1,"c2t_u":443,"g2a_m":2,"g2a_u":502}],"r2":[{"c2t_m":17,"c2t_u":9,"g2a_m":19,"g2a_u":3},{"c2t_m":2,"c2t_u":134,"g2a_m":0,"g2a_u":155},{"c2t_m":0,"c2t_u":392,"g2a_m":1,"g2a_u":457}]},"92":{"r1":[{"c2t_m":20,"c2t_u":10,"g2a_m":10,"g2a_u":14},{"c2t_m":0,"c2t_u":115,"g2a_m":0,"g2a_u":153},{"c2t_m":0,"c2t_u":456,"g2a_m":3,"g2a_u":496}],"r2":[{"c2t_m":18,"c2t_u":11,"g2a_m":18,"g2a_u":9},{"c2t_m":0,"c2t_u":135,"g2a_m":1,"g2a_u":146},{"c2t_m":1,"c2t_u":439,"g2a_m":5,"g2a_u":462}]},"93":{"r1":[{"c2t_m":25,"c2t_u":7,"g2a_m":25,"g2a_u":12},{"c2t_m":0,"c2t_u":132,"g2a_m":0,"g2a_u":138},{"c2t_m":1,"c2t_u":449,"g2a_m":1,"g2a_u":460}],"r2":[{"c2t_m":19,"c2t_u":7,"g2a_m":25,"g2a_u":1},{"c2t_m":1,"c2t_u":146,"g2a_m":1,"g2a_u":148},{"c2t_m":4,"c2t_u":393,"g2a_m":4,"g2a_u":441}]},"94":{"r1":[{"c2t_m":20,"c2t_u":11,"g2a_m":21,"g2a_u":7},{"c2t_m":0,"c2t_u":137,"g2a_m":0,"g2a_u":152},{"c2t_m":5,"c2t_u":401,"g2a_m":3,"g2a_u":486}],"r2":[{"c2t_m":16,"c2t_u":6,"g2a_m":29,"g2a_u":5},{"c2t_m":1,"c2t_u":131,"g2a_m":1,"g2a_u":137},{"c2t_m":3,"c2t_u":469,"g2a_m":0,"g2a_u":471}]},"95":{"r1":[{"c2t_m":15,"c2t_u":12,"g2a_m":14,"g2a_u":17},{"c2t_m":0,"c2t_u":127,"g2a_m":0,"g2a_u":149},{"c2t_m":4,"c2t_u":414,"g2a_m":2,"g2a_u":498}],"r2":[{"c2t_m":16,"c2t_u":5,"g2a_m":16,"g2a_u":6},{"c2t_m":0,"c2t_u":135,"g2a_m":1,"g2a_u":167},{"c2t_m":4,"c2t_u":426,"g2a_m":1,"g2a_u":449}]},"96":{"r1":[{"c2t_m":18,"c2t_u":12,"g2a_m":21,"g2a_u":9},{"c2t_m":1,"c2t_u":130,"g2a_m":1,"g2a_u":138},{"c2t_m":2,"c2t_u":377,"g2a_m":5,"g2a_u":470}],"r2":[{"c2t_m":19,"c2t_u":5,"g2a_m":18,"g2a_u":10},{"c2t_m":0,"c2t_u":134,"g2a_m":1,"g2a_u":112},{"c2t_m":1,"c2t_u":416,"g2a_m":4,"g2a_u":487}]},"97":{"r1":[{"c2t_m":23,"c2t_u":8,"g2a_m":22,"g2a_u":5},{"c2t_m":0,"c2t_u":116,"g2a_m":0,"g2a_u":142},{"c2t_m":0,"c2t_u":385,"g2a_m":0,"g2a_u":466}],"r2":[{"c2t_m":15,"c2t_u":8,"g2a_m":26,"g2a_u":17},{"c2t_m":0,"c2t_u":131,"g2a_m":0,"g2a_u":143},{"c2t_m":0,"c2t_u":421,"g2a_m":2,"g2a_u":458}]},"98":{"r1":[{"c2t_m":20,"c2t_u":9,"g2a_m":18,"g2a_u":7},{"c2t_m":0,"c2t_u":118,"g2a_m":0,"g2a_u":132},{"c2t_m":4,"c2t_u":408,"g2a_m":7,"g2a_u":443}],"r2":[{"c2t_m":19,"c2t_u":10,"g2a_m":13,"g2a_u":8},{"c2t_m":1,"c2t_u":119,"g2a_m":1,"g2a_u":139},{"c2t_m":2,"c2t_u":387,"g2a_m":1,"g2a_u":435}]},"99":{"r1":[{"c2t_m":19,"c2t_u":6,"g2a_m":9,"g2a_u":7},{"c2t_m":0,"c2t_u":120,"g2a_m":0,"g2a_u":148},{"c2t_m":4,"c2t_u":449,"g2a_m":2,"g2a_u":437}],"r2":[{"c2t_m":16,"c2t_u":8,"g2a_m":13,"g2a_u":7},{"c2t_m":2,"c2t_u":131,"g2a_m":1,"g2a_u":131},{"c2t_m":0,"c2t_u":426,"g2a_m":3,"g2a_u":464}]},"100":{"r1":[{"c2t_m":12,"c2t_u":3,"g2a_m":18,"g2a_u":8},{"c2t_m":1,"c2t_u":126,"g2a_m":0,"g2a_u":138},{"c2t_m":2,"c2t_u":414,"g2a_m":2,"g2a_u":410}],"r2":[{"c2t_m":17,"c2t_u":11,"g2a_m":16,"g2a_u":4},{"c2t_m":0,"c2t_u":121,"g2a_m":1,"g2a_u":114},{"c2t_m":4,"c2t_u":397,"g2a_m":1,"g2a_u":452}]}},"far_end":{"1":{"r1":[{"c2t_m":0,"c2t_u":19,"g2a_m":0,"g2a_u":18},{"c2t_m":0,"c2t_u":65,"g2a_m":0,"g2a_u":65},{"c2t_m":1,"c2t_u":198,"g2a_m":1,"g2a_u":221}],"r2":[{"c2t_m":9,"c2t_u":5,"g2a_m":15,"g2a_u":3},{"c2t_m":0,"c2t_u":67,"g2a_m":0,"g2a_u":62},{"c2t_m":0,"c2t_u":189,"g2a_m":0,"g2a_u":224}]},"2":{"r1":[{"c2t_m":2,"c2t_u":8,"g2a_m":2,"g2a_u":11},{"c2t_m":0,"c2t_u":66,"g2a_m":0,"g2a_u":78},{"c2t_m":1,"c2t_u":213,"g2a_m":0,"g2a_u":200}],"r2":[{"c2t_m":16,"c2t_u":1,"g2a_m":10,"g2a_u":4},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":49},{"c2t_m":0,"c2t_u":203,"g2a_m":1,"g2a_u":216}]},"3":{"r1":[{"c2t_m":2,"c2t_u":17,"g2a_m":3,"g2a_u":18},{"c2t_m":0,"c2t_u":87,"g2a_m":0,"g2a_u":61},{"c2t_m":1,"c2t_u":191,"g2a_m":0,"g2a_u":189}],"r2":[{"c2t_m":8,"c2t_u":5,"g2a_m":4,"g2a_u":3},{"c2t_m":0,"c2t_u":68,"g2a_m":0,"g2a_u":59},{"c2t_m":0,"c2t_u":205,"g2a_m":1,"g2a_u":256}]},"4":{"r1":[{"c2t_m":3,"c2t_u":7,"g2a_m":2,"g2a_u":5},{"c2t_m":2,"c2t_u":63,"g2a_m":0,"g2a_u":50},{"c2t_m":4,"c2t_u":217,"g2a_m":0,"g2a_u":223}],"r2":[{"c2t_m":8,"c2t_u":2,"g2a_m":7,"g2a_u":1},{"c2t_m":0,"c2t_u":81,"g2a_m":1,"g2a_u":69},{"c2t_m":1,"c2t_u":191,"g2a_m":0,"g2a_u":221}]},"5":{"r1":[{"c2t_m":8,"c2t_u":6,"g2a_m":2,"g2a_u":10},{"c2t_m":0,"c2t_u":46,"g2a_m":0,"g2a_u":77},{"c2t_m":1,"c2t_u":212,"g2a_m":1,"g2a_u":217}],"r2":[{"c2t_m":9,"c2t_u":10,"g2a_m":9,"g2a_u":6},{"c2t_m":0,"c2t_u":76,"g2a_m":0,"g2a_u":70},{"c2t_m":1,"c2t_u":199,"g2a_m":0,"g2a_u":200}]},"6":{"r1":[{"c2t_m":4,"c2t_u":6,"g2a_m":6,"g2a_u":3},{"c2t_m":1,"c2t_u":72,"g2a_m":1,"g2a_u":81},{"c2t_m":0,"c2t_u":201,"g2a_m":0,"g2a_u":211}],"r2":[{"c2t_m":11,"c2t_u":2,"g2a_m":17,"g2a_u":2},{"c2t_m":0,"c2t_u":75,"g2a_m":0,"g2a_u":72},{"c2t_m":0,"c2t_u":176,"g2a_m":1,"g2a_u":205}]},"7":{"r1":[{"c2t_m":7,"c2t_u":4,"g2a_m":4,"g2a_u":6},{"c2t_m":0,"c2t_u":81,"g2a_m":0,"g2a_u":51},{"c2t_m":3,"c2t_u":179,"g2a_m":0,"g2a_u":221}],"r2":[{"c2t_m":4,"c2t_u":0,"g2a_m":9,"g2a_u":5},{"c2t_m":0,"c2t_u":74,"g2a_m":0,"g2a_u":81},{"c2t_m":0,"c2t_u":207,"g2a_m":0,"g2a_u":213}]},"8":{"r1":[{"c2t_m":8,"c2t_u":5,"g2a_m":6,"g2a_u":7},{"c2t_m":0,"c2t_u":65,"g2a_m":0,"g2a_u":51},{"c2t_m":2,"c2t_u":230,"g2a_m":0,"g2a_u":232}],"r2":[{"c2t_m":11,"c2t_u":4,"g2a_m":6,"g2a_u":5},{"c2t_m":1,"c2t_u":59,"g2a_m":1,"g2a_u":70},{"c2t_m":0,"c2t_u":202,"g2a_m":0,"g2a_u":187}]},"9":{"r1":[{"c2t_m":7,"c2t_u":4,"g2a_m":7,"g2a_u":5},{"c2t_m":0,"c2t_u":66,"g2a_m":0,"g2a_u":65},{"c2t_m":0,"c2t_u":224,"g2a_m":1,"g2a_u":213}],"r2":[{"c2t_m":7,"c2t_u":2,"g2a_m":8,"g2a_u":6},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":74},{"c2t_m":1,"c2t_u":210,"g2a_m":0,"g2a_u":218}]},"10":{"r1":[{"c2t_m":13,"c2t_u":4,"g2a_m":4,"g2a_u":6},{"c2t_m":1,"c2t_u":82,"g2a_m":0,"g2a_u":64},{"c2t_m":0,"c2t_u":206,"g2a_m":2,"g2a_u":235}],"r2":[{"c2t_m":6,"c2t_u":4,"g2a_m":8,"g2a_u":2},{"c2t_m":1,"c2t_u":69,"g2a_m":0,"g2a_u":52},{"c2t_m":0,"c2t_u":211,"g2a_m":1,"g2a_u":196}]},"11":{"r1":[{"c2t_m":6,"c2t_u":4,"g2a_m":6,"g2a_u":0},{"c2t_m":0,"c2t_u":84,"g2a_m":2,"g2a_u":64},{"c2t_m":1,"c2t_u":206,"g2a_m":3,"g2a_u":204}],"r2":[{"c2t_m":7,"c2t_u":5,"g2a_m":15,"g2a_u":3},{"c2t_m":0,"c2t_u":74,"g2a_m":0,"g2a_u":66},{"c2t_m":2,"c2t_u":181,"g2a_m":5,"g2a_u":225}]},"12":{"r1":[{"c2t_m":11,"c2t_u":6,"g2a_m":7,"g2a_u":2},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":76},{"c2t_m":0,"c2t_u":180,"g2a_m":1,"g2a_u":216}],"r2":[{"c2t_m":10,"c2t_u":6,"g2a_m":7,"g2a_u":7},{"c2t_m":0,"c2t_u":57,"g2a_m":0,"g2a_u":58},{"c2t_m":0,"c2t_u":204,"g2a_m":2,"g2a_u":214}]},"13":{"r1":[{"c2t_m":14,"c2t_u":3,"g2a_m":9,"g2a_u":3},{"c2t_m":1,"c2t_u":62,"g2a_m":0,"g2a_u":60},{"c2t_m":3,"c2t_u":181,"g2a_m":1,"g2a_u":236}],"r2":[{"c2t_m":10,"c2t_u":0,"g2a_m":6,"g2a_u":2},{"c2t_m":0,"c2t_u":48,"g2a_m":1,"g2a_u":63},{"c2t_m":3,"c2t_u":204,"g2a_m":1,"g2a_u":217}]},"14":{"r1":[{"c2t_m":23,"c2t_u":6,"g2a_m":11,"g2a_u":2},{"c2t_m":0,"c2t_u":73,"g2a_m":0,"g2a_u":65},{"c2t_m":0,"c2t_u":204,"g2a_m":1,"g2a_u":203}],"r2":[{"c2t_m":7,"c2t_u":7,"g2a_m":10,"g2a_u":4},{"c2t_m":0,"c2t_u":61,"g2a_m":1,"g2a_u":45},{"c2t_m":2,"c2t_u":203,"g2a_m":0,"g2a_u":235}]},"15":{"r1":[{"c2t_m":9,"c2t_u":7,"g2a_m":17,"g2a_u":4},{"c2t_m":0,"c2t_u":65,"g2a_m":2,"g2a_u":48},{"c2t_m":0,"c2t_u":191,"g2a_m":2,"g2a_u":225}],"r2":[{"c2t_m":7,"c2t_u":4,"g2a_m":7,"g2a_u":2},{"c2t_m":2,"c2t_u":63,"g2a_m":0,"g2a_u":70},{"c2t_m":0,"c2t_u":212,"g2a_m":0,"g2a_u":200}]},"16":{"r1":[{"c2t_m":13,"c2t_u":2,"g2a_m":17,"g2a_u":1},{"c2t_m":0,"c2t_u":61,"g2a_m":0,"g2a_u":65},{"c2t_m":1,"c2t_u":224,"g2a_m":2,"g2a_u":187}],"r2":[{"c2t_m":12,"c2t_u":7,"g2a_m":17,"g2a_u":4},{"c2t_m":0,"c2t_u":66,"g2a_m":0,"g2a_u":67},{"c2t_m":4,"c2t_u":221,"g2a_m":0,"g2a_u":224}]},"17":{"r1":[{"c2t_m":8,"c2t_u":7,"g2a_m":11,"g2a_u":9},{"c2t_m":0,"c2t_u":71,"g2a_m":1,"g2a_u":83},{"c2t_m":1,"c2t_u":196,"g2a_m":1,"g2a_u":203}],"r2":[{"c2t_m":13,"c2t_u":5,"g2a_m":7,"g2a_u":7},{"c2t_m":0,"c2t_u":83,"g2a_m":0,"g2a_u":69},{"c2t_m":0,"c2t_u":184,"g2a_m":0,"g2a_u":237}]},"18":{"r1":[{"c2t_m":13,"c2t_u":3,"g2a_m":15,"g2a_u":0},{"c2t_m":0,"c2t_u":60,"g2a_m":0,"g2a_u":69},{"c2t_m":3,"c2t_u":211,"g2a_m":1,"g2a_u":225}],"r2":[{"c2t_m":10,"c2t_u":7,"g2a_m":13,"g2a_u":2},{"c2t_m":0,"c2t_u":73,"g2a_m":0,"g2a_u":62},{"c2t_m":1,"c2t_u":199,"g2a_m":3,"g2a_u":210}]},"19":{"r1":[{"c2t_m":14,"c2t_u":5,"g2a_m":3,"g2a_u":7},{"c2t_m":0,"c2t_u":81,"g2a_m":1,"g2a_u":62},{"c2t_m":0,"c2t_u":223,"g2a_m":1,"g2a_u":225}],"r2":[{"c2t_m":12,"c2t_u":2,"g2a_m":9,"g2a_u":2},{"c2t_m":1,"c2t_u":53,"g2a_m":0,"g2a_u":74},{"c2t_m":1,"c2t_u":179,"g2a_m":0,"g2a_u":216}]},"20":{"r1":[{"c2t_m":9,"c2t_u":4,"g2a_m":14,"g2a_u":2},{"c2t_m":0,"c2t_u":76,"g2a_m":1,"g2a_u":58},{"c2t_m":0,"c2t_u":205,"g2a_m":0,"g2a_u":198}],"r2":[{"c2t_m":10,"c2t_u":4,"g2a_m":8,"g2a_u":1},{"c2t_m":0,"c2t_u":57,"g2a_m":0,"g2a_u":55},{"c2t_m":3,"c2t_u":202,"g2a_m":0,"g2a_u":234}]},"21":{"r1":[{"c2t_m":12,"c2t_u":3,"g2a_m":7,"g2a_u":4},{"c2t_m":0,"c2t_u":82,"g2a_m":0,"g2a_u":69},{"c2t_m":1,"c2t_u":212,"g2a_m":1,"g2a_u":218}],"r2":[{"c2t_m":11,"c2t_u":5,"g2a_m":4,"g2a_u":2},{"c2t_m":0,"c2t_u":59,"g2a_m":1,"g2a_u":68},{"c2t_m":0,"c2t_u":212,"g2a_m":2,"g2a_u":220}]},"22":{"r1":[{"c2t_m":8,"c2t_u":9,"g2a_m":11,"g2a_u":0},{"c2t_m":2,"c2t_u":67,"g2a_m":3,"g2a_u":57},{"c2t_m":0,"c2t_u":187,"g2a_m":3,"g2a_u":216}],"r2":[{"c2t_m":13,"c2t_u":5,"g2a_m":11,"g2a_u":5},{"c2t_m":0,"c2t_u":66,"g2a_m":0,"g2a_u":54},{"c2t_m":3,"c2t_u":206,"g2a_m":0,"g2a_u":235}]},"23":{"r1":[{"c2t_m":10,"c2t_u":6,"g2a_m":13,"g2a_u":1},{"c2t_m":1,"c2t_u":75,"g2a_m":0,"g2a_u":74},{"c2t_m":1,"c2t_u":208,"g2a_m":2,"g2a_u":227}],"r2":[{"c2t_m":9,"c2t_u":1,"g2a_m":15,"g2a_u":4},{"c2t_m":0,"c2t_u":70,"g2a_m":1,"g2a_u":60},{"c2t_m":1,"c2t_u":198,"g2a_m":1,"g2a_u":230}]},"24":{"r1":[{"c2t_m":15,"c2t_u":1,"g2a_m":2,"g2a_u":5},{"c2t_m":1,"c2t_u":70,"g2a_m":0,"g2a_u":37},{"c2t_m":2,"c2t_u":203,"g2a_m":0,"g2a_u":258}],"r2":[{"c2t_m":3,"c2t_u":3,"g2a_m":11,"g2a_u":7},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":59},{"c2t_m":1,"c2t_u":209,"g2a_m":1,"g2a_u":220}]},"25":{"r1":[{"c2t_m":8,"c2t_u":4,"g2a_m":12,"g2a_u":3},{"c2t_m":0,"c2t_u":75,"g2a_m":0,"g2a_u":52},{"c2t_m":1,"c2t_u":189,"g2a_m":0,"g2a_u":214}],"r2":[{"c2t_m":3,"c2t_u":3,"g2a_m":6,"g2a_u":3},{"c2t_m":0,"c2t_u":67,"g2a_m":0,"g2a_u":71},{"c2t_m":1,"c2t_u":185,"g2a_m":5,"g2a_u":205}]},"26":{"r1":[{"c2t_m":11,"c2t_u":0,"g2a_m":12,"g2a_u":1},{"c2t_m":0,"c2t_u":73,"g2a_m":0,"g2a_u":56},{"c2t_m":1,"c2t_u":189,"g2a_m":2,"g2a_u":218}],"r2":[{"c2t_m":7,"c2t_u":3,"g2a_m":11,"g2a_u":6},{"c2t_m":0,"c2t_u":63,"g2a_m":1,"g2a_u":58},{"c2t_m":0,"c2t_u":203,"g2a_m":0,"g2a_u":237}]},"27":{"r1":[{"c2t_m":10,"c2t_u":5,"g2a_m":6,"g2a_u":6},{"c2t_m":0,"c2t_u":83,"g2a_m":0,"g2a_u":56},{"c2t_m":1,"c2t_u":205,"g2a_m":1,"g2a_u":204}],"r2":[{"c2t_m":10,"c2t_u":1,"g2a_m":9,"g2a_u":2},{"c2t_m":0,"c2t_u":90,"g2a_m":1,"g2a_u":45},{"c2t_m":0,"c2t_u":210,"g2a_m":2,"g2a_u":216}]},"28":{"r1":[{"c2t_m":14,"c2t_u":3,"g2a_m":12,"g2a_u":6},{"c2t_m":0,"c2t_u":66,"g2a_m":1,"g2a_u":54},{"c2t_m":3,"c2t_u":216,"g2a_m":0,"g2a_u":214}],"r2":[{"c2t_m":11,"c2t_u":5,"g2a_m":4,"g2a_u":1},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":63},{"c2t_m":0,"c2t_u":197,"g2a_m":1,"g2a_u":231}]},"29":{"r1":[{"c2t_m":8,"c2t_u":4,"g2a_m":5,"g2a_u":9},{"c2t_m":1,"c2t_u":39,"g2a_m":0,"g2a_u":61},{"c2t_m":0,"c2t_u":206,"g2a_m":0,"g2a_u":189}],"r2":[{"c2t_m":12,"c2t_u":3,"g2a_m":8,"g2a_u":7},{"c2t_m":0,"c2t_u":58,"g2a_m":0,"g2a_u":69},{"c2t_m":2,"c2t_u":163,"g2a_m":0,"g2a_u":220}]},"30":{"r1":[{"c2t_m":12,"c2t_u":10,"g2a_m":9,"g2a_u":6},{"c2t_m":0,"c2t_u":56,"g2a_m":1,"g2a_u":72},{"c2t_m":1,"c2t_u":195,"g2a_m":0,"g2a_u":229}],"r2":[{"c2t_m":9,"c2t_u":1,"g2a_m":3,"g2a_u":3},{"c2t_m":0,"c2t_u":64,"g2a_m":1,"g2a_u":65},{"c2t_m":0,"c2t_u":209,"g2a_m":0,"g2a_u":207}]},"31":{"r1":[{"c2t_m":12,"c2t_u":1,"g2a_m":4,"g2a_u":3},{"c2t_m":2,"c2t_u":74,"g2a_m":0,"g2a_u":66},{"c2t_m":1,"c2t_u":199,"g2a_m":1,"g2a_u":214}],"r2":[{"c2t_m":13,"c2t_u":4,"g2a_m":10,"g2a_u":1},{"c2t_m":0,"c2t_u":74,"g2a_m":1,"g2a_u":67},{"c2t_m":0,"c2t_u":231,"g2a_m":2,"g2a_u":237}]},"32":{"r1":[{"c2t_m":7,"c2t_u":3,"g2a_m":4,"g2a_u":3},{"c2t_m":0,"c2t_u":79,"g2a_m":0,"g2a_u":58},{"c2t_m":2,"c2t_u":187,"g2a_m":1,"g2a_u":217}],"r2":[{"c2t_m":11,"c2t_u":8,"g2a_m":11,"g2a_u":6},{"c2t_m":1,"c2t_u":72,"g2a_m":0,"g2a_u":57},{"c2t_m":3,"c2t_u":192,"g2a_m":1,"g2a_u":225}]},"33":{"r1":[{"c2t_m":5,"c2t_u":8,"g2a_m":13,"g2a_u":10},{"c2t_m":1,"c2t_u":67,"g2a_m":0,"g2a_u":66},{"c2t_m":2,"c2t_u":204,"g2a_m":1,"g2a_u":226}],"r2":[{"c2t_m":9,"c2t_u":8,"g2a_m":11,"g2a_u":6},{"c2t_m":0,"c2t_u":72,"g2a_m":0,"g2a_u":72},{"c2t_m":0,"c2t_u":210,"g2a_m":0,"g2a_u":207}]},"34":{"r1":[{"c2t_m":9,"c2t_u":2,"g2a_m":14,"g2a_u":6},{"c2t_m":1,"c2t_u":78,"g2a_m":1,"g2a_u":72},{"c2t_m":3,"c2t_u":211,"g2a_m":0,"g2a_u":200}],"r2":[{"c2t_m":8,"c2t_u":4,"g2a_m":12,"g2a_u":4},{"c2t_m":0,"c2t_u":73,"g2a_m":0,"g2a_u":48},{"c2t_m":4,"c2t_u":202,"g2a_m":0,"g2a_u":211}]},"35":{"r1":[{"c2t_m":5,"c2t_u":6,"g2a_m":11,"g2a_u":11},{"c2t_m":1,"c2t_u":76,"g2a_m":0,"g2a_u":56},{"c2t_m":2,"c2t_u":216,"g2a_m":1,"g2a_u":238}],"r2":[{"c2t_m":6,"c2t_u":5,"g2a_m":3,"g2a_u":4},{"c2t_m":1,"c2t_u":90,"g2a_m":1,"g2a_u":77},{"c2t_m":2,"c2t_u":196,"g2a_m":2,"g2a_u":207}]},"36":{"r1":[{"c2t_m":3,"c2t_u":4,"g2a_m":8,"g2a_u":5},{"c2t_m":0,"c2t_u":44,"g2a_m":1,"g2a_u":72},{"c2t_m":0,"c2t_u":243,"g2a_m":2,"g2a_u":219}],"r2":[{"c2t_m":12,"c2t_u":10,"g2a_m":14,"g2a_u":5},{"c2t_m":0,"c2t_u":100,"g2a_m":1,"g2a_u":71},{"c2t_m":2,"c2t_u":215,"g2a_m":1,"g2a_u":233}]},"37":{"r1":[{"c2t_m":10,"c2t_u":5,"g2a_m":10,"g2a_u":3},{"c2t_m":1,"c2t_u":72,"g2a_m":0,"g2a_u":70},{"c2t_m":2,"c2t_u":176,"g2a_m":0,"g2a_u":206}],"r2":[{"c2t_m":11,"c2t_u":3,"g2a_m":8,"g2a_u":2},{"c2t_m":1,"c2t_u":61,"g2a_m":0,"g2a_u":61},{"c2t_m":1,"c2t_u":186,"g2a_m":0,"g2a_u":227}]},"38":{"r1":[{"c2t_m":11,"c2t_u":4,"g2a_m":13,"g2a_u":3},{"c2t_m":0,"c2t_u":65,"g2a_m":0,"g2a_u":62},{"c2t_m":3,"c2t_u":194,"g2a_m":1,"g2a_u":214}],"r2":[{"c2t_m":7,"c2t_u":4,"g2a_m":7,"g2a_u":3},{"c2t_m":0,"c2t_u":60,"g2a_m":0,"g2a_u":75},{"c2t_m":2,"c2t_u":210,"g2a_m":3,"g2a_u":208}]},"39":{"r1":[{"c2t_m":14,"c2t_u":6,"g2a_m":5,"g2a_u":10},{"c2t_m":0,"c2t_u":63,"g2a_m":0,"g2a_u":69},{"c2t_m":0,"c2t_u":200,"g2a_m":0,"g2a_u":211}],"r2":[{"c2t_m":15,"c2t_u":1,"g2a_m":14,"g2a_u":0},{"c2t_m":0,"c2t_u":69,"g2a_m":0,"g2a_u":74},{"c2t_m":0,"c2t_u":190,"g2a_m":1,"g2a_u":195}]},"40":{"r1":[{"c2t_m":5,"c2t_u":3,"g2a_m":14,"g2a_u":2},{"c2t_m":0,"c2t_u":74,"g2a_m":0,"g2a_u":61},{"c2t_m":2,"c2t_u":212,"g2a_m":2,"g2a_u":182}],"r2":[{"c2t_m":10,"c2t_u":5,"g2a_m":6,"g2a_u":0},{"c2t_m":0,"c2t_u":83,"g2a_m":0,"g2a_u":52},{"c2t_m":1,"c2t_u":197,"g2a_m":2,"g2a_u":218}]},"41":{"r1":[{"c2t_m":18,"c2t_u":3,"g2a_m":9,"g2a_u":5},{"c2t_m":0,"c2t_u":71,"g2a_m":0,"g2a_u":69},{"c2t_m":0,"c2t_u":201,"g2a_m":0,"g2a_u":208}],"r2":[{"c2t_m":20,"c2t_u":5,"g2a_m":9,"g2a_u":10},{"c2t_m":0,"c2t_u":66,"g2a_m":0,"g2a_u":73},{"c2t_m":2,"c2t_u":190,"g2a_m":3,"g2a_u":229}]},"42":{"r1":[{"c2t_m":5,"c2t_u":2,"g2a_m":9,"g2a_u":2},{"c2t_m":0,"c2t_u":54,"g2a_m":1,"g2a_u":60},{"c2t_m":1,"c2t_u":197,"g2a_m":0,"g2a_u":215}],"r2":[{"c2t_m":13,"c2t_u":8,"g2a_m":12,"g2a_u":5},{"c2t_m":3,"c2t_u":72,"g2a_m":0,"g2a_u":55},{"c2t_m":0,"c2t_u":227,"g2a_m":0,"g2a_u":206}]},"43":{"r1":[{"c2t_m":4,"c2t_u":5,"g2a_m":8,"g2a_u":2},{"c2t_m":0,"c2t_u":61,"g2a_m":0,"g2a_u":69},{"c2t_m":0,"c2t_u":193,"g2a_m":0,"g2a_u":222}],"r2":[{"c2t_m":12,"c2t_u":3,"g2a_m":10,"g2a_u":1},{"c2t_m":0,"c2t_u":66,"g2a_m":0,"g2a_u":63},{"c2t_m":1,"c2t_u":187,"g2a_m":0,"g2a_u":228}]},"44":{"r1":[{"c2t_m":9,"c2t_u":4,"g2a_m":8,"g2a_u":6},{"c2t_m":0,"c2t_u":57,"g2a_m":2,"g2a_u":52},{"c2t_m":0,"c2t_u":203,"g2a_m":2,"g2a_u":219}],"r2":[{"c2t_m":6,"c2t_u":0,"g2a_m":5,"g2a_u":8},{"c2t_m":0,"c2t_u":64,"g2a_m":0,"g2a_u":62},{"c2t_m":1,"c2t_u":221,"g2a_m":1,"g2a_u":195}]},"45":{"r1":[{"c2t_m":7,"c2t_u":3,"g2a_m":10,"g2a_u":2},{"c2t_m":0,"c2t_u":82,"g2a_m":0,"g2a_u":69},{"c2t_m":2,"c2t_u":208,"g2a_m":0,"g2a_u":241}],"r2":[{"c2t_m":7,"c2t_u":5,"g2a_m":8,"g2a_u":5},{"c2t_m":0,"c2t_u":60,"g2a_m":3,"g2a_u":70},{"c2t_m":0,"c2t_u":212,"g2a_m":2,"g2a_u":221}]},"46":{"r1":[{"c2t_m":6,"c2t_u":6,"g2a_m":7,"g2a_u":1},{"c2t_m":0,"c2t_u":67,"g2a_m":1,"g2a_u":62},{"c2t_m":0,"c2t_u":201,"g2a_m":0,"g2a_u":200}],"r2":[{"c2t_m":15,"c2t_u":4,"g2a_m":9,"g2a_u":2},{"c2t_m":2,"c2t_u":91,"g2a_m":1,"g2a_u":72},{"c2t_m":1,"c2t_u":193,"g2a_m":0,"g2a_u":198}]},"47":{"r1":[{"c2t_m":10,"c2t_u":6,"g2a_m":5,"g2a_u":1},{"c2t_m":1,"c2t_u":77,"g2a_m":0,"g2a_u":60},{"c2t_m":4,"c2t_u":217,"g2a_m":1,"g2a_u":231}],"r2":[{"c2t_m":10,"c2t_u":1,"g2a_m":17,"g2a_u":8},{"c2t_m":0,"c2t_u":59,"g2a_m":0,"g2a_u":66},{"c2t_m":2,"c2t_u":227,"g2a_m":3,"g2a_u":209}]},"48":{"r1":[{"c2t_m":9,"c2t_u":7,"g2a_m":11,"g2a_u":1},{"c2t_m":0,"c2t_u":61,"g2a_m":0,"g2a_u":66},{"c2t_m":3,"c2t_u":221,"g2a_m":1,"g2a_u":229}],"r2":[{"c2t_m":10,"c2t_u":3,"g2a_m":5,"g2a_u":8},{"c2t_m":0,"c2t_u":41,"g2a_m":0,"g2a_u":67},{"c2t_m":1,"c2t_u":196,"g2a_m":1,"g2a_u":201}]},"49":{"r1":[{"c2t_m":15,"c2t_u":4,"g2a_m":7,"g2a_u":5},{"c2t_m":0,"c2t_u":71,"g2a_m":0,"g2a_u":67},{"c2t_m":3,"c2t_u":199,"g2a_m":0,"g2a_u":199}],"r2":[{"c2t_m":13,"c2t_u":11,"g2a_m":9,"g2a_u":3},{"c2t_m":2,"c2t_u":59,"g2a_m":0,"g2a_u":56},{"c2t_m":0,"c2t_u":205,"g2a_m":1,"g2a_u":220}]},"50":{"r1":[{"c2t_m":12,"c2t_u":4,"g2a_m":10,"g2a_u":2},{"c2t_m":0,"c2t_u":59,"g2a_m":0,"g2a_u":69},{"c2t_m":2,"c2t_u":228,"g2a_m":3,"g2a_u":255}],"r2":[{"c2t_m":9,"c2t_u":2,"g2a_m":5,"g2a_u":2},{"c2t_m":1,"c2t_u":60,"g2a_m":0,"g2a_u":66},{"c2t_m":2,"c2t_u":204,"g2a_m":3,"g2a_u":227}]},"51":{"r1":[{"c2t_m":6,"c2t_u":2,"g2a_m":11,"g2a_u":4},{"c2t_m":0,"c2t_u":77,"g2a_m":0,"g2a_u":60},{"c2t_m":0,"c2t_u":203,"g2a_m":2,"g2a_u":215}],"r2":[{"c2t_m":6,"c2t_u":4,"g2a_m":8,"g2a_u":8},{"c2t_m":0,"c2t_u":73,"g2a_m":0,"g2a_u":54},{"c2t_m":1,"c2t_u":200,"g2a_m":0,"g2a_u":227}]},"52":{"r1":[{"c2t_m":3,"c2t_u":0,"g2a_m":8,"g2a_u":2},{"c2t_m":0,"c2t_u":69,"g2a_m":0,"g2a_u":64},{"c2t_m":2,"c2t_u":206,"g2a_m":1,"g2a_u":189}],"r2":[{"c2t_m":8,"c2t_u":12,"g2a_m":7,"g2a_u":9},{"c2t_m":1,"c2t_u":81,"g2a_m":0,"g2a_u":59},{"c2t_m":3,"c2t_u":198,"g2a_m":1,"g2a_u":215}]},"53":{"r1":[{"c2t_m":14,"c2t_u":3,"g2a_m":10,"g2a_u":5},{"c2t_m":0,"c2t_u":61,"g2a_m":0,"g2a_u":63},{"c2t_m":2,"c2t_u":216,"g2a_m":2,"g2a_u":173}],"r2":[{"c2t_m":15,"c2t_u":9,"g2a_m":8,"g2a_u":3},{"c2t_m":2,"c2t_u":48,"g2a_m":2,"g2a_u":51},{"c2t_m":3,"c2t_u":176,"g2a_m":0,"g2a_u":213}]},"54":{"r1":[{"c2t_m":4,"c2t_u":10,"g2a_m":10,"g2a_u":1},{"c2t_m":0,"c2t_u":72,"g2a_m":0,"g2a_u":64},{"c2t_m":2,"c2t_u":187,"g2a_m":0,"g2a_u":174}],"r2":[{"c2t_m":8,"c2t_u":5,"g2a_m":4,"g2a_u":4},{"c2t_m":0,"c2t_u":48,"g2a_m":1,"g2a_u":62},{"c2t_m":0,"c2t_u":175,"g2a_m":0,"g2a_u":208}]},"55":{"r1":[{"c2t_m":12,"c2t_u":1,"g2a_m":7,"g2a_u":4},{"c2t_m":1,"c2t_u":66,"g2a_m":0,"g2a_u":47},{"c2t_m":3,"c2t_u":186,"g2a_m":0,"g2a_u":204}],"r2":[{"c2t_m":5,"c2t_u":9,"g2a_m":10,"g2a_u":11},{"c2t_m":0,"c2t_u":62,"g2a_m":0,"g2a_u":57},{"c2t_m":1,"c2t_u":166,"g2a_m":1,"g2a_u":180}]},"56":{"r1":[{"c2t_m":6,"c2t_u":3,"g2a_m":9,"g2a_u":3},{"c2t_m":1,"c2t_u":71,"g2a_m":0,"g2a_u":68},{"c2t_m":0,"c2t_u":171,"g2a_m":0,"g2a_u":189}],"r2":[{"c2t_m":10,"c2t_u":5,"g2a_m":8,"g2a_u":5},{"c2t_m":0,"c2t_u":51,"g2a_m":0,"g2a_u":33},{"c2t_m":1,"c2t_u":189,"g2a_m":0,"g2a_u":194}]},"57":{"r1":[{"c2t_m":9,"c2t_u":4,"g2a_m":7,"g2a_u":2},{"c2t_m":0,"c2t_u":60,"g2a_m":0,"g2a_u":51},{"c2t_m":0,"c2t_u":170,"g2a_m":0,"g2a_u":186}],"r2":[{"c2t_m":3,"c2t_u":6,"g2a_m":2,"g2a_u":5},{"c2t_m":0,"c2t_u":42,"g2a_m":1,"g2a_u":52},{"c2t_m":0,"c2t_u":193,"g2a_m":0,"g2a_u":179}]},"58":{"r1":[{"c2t_m":8,"c2t_u":6,"g2a_m":7,"g2a_u":2},{"c2t_m":0,"c2t_u":62,"g2a_m":0,"g2a_u":51},{"c2t_m":2,"c2t_u":166,"g2a_m":0,"g2a_u":169}],"r2":[{"c2t_m":4,"c2t_u":3,"g2a_m":4,"g2a_u":8},{"c2t_m":0,"c2t_u":64,"g2a_m":0,"g2a_u":48},{"c2t_m":0,"c2t_u":176,"g2a_m":0,"g2a_u":167}]},"59":{"r1":[{"c2t_m":6,"c2t_u":7,"g2a_m":6,"g2a_u":2},{"c2t_m":0,"c2t_u":62,"g2a_m":0,"g2a_u":65},{"c2t_m":1,"c2t_u":144,"g2a_m":2,"g2a_u":174}],"r2":[{"c2t_m":11,"c2t_u":4,"g2a_m":8,"g2a_u":5},{"c2t_m":0,"c2t_u":61,"g2a_m":0,"g2a_u":39},{"c2t_m":2,"c2t_u":178,"g2a_m":1,"g2a_u":196}]},"60":{"r1":[{"c2t_m":5,"c2t_u":5,"g2a_m":12,"g2a_u":2},{"c2t_m":0,"c2t_u":53,"g2a_m":0,"g2a_u":58},{"c2t_m":0,"c2t_u":162,"g2a_m":0,"g2a_u":193}],"r2":[{"c2t_m":6,"c2t_u":4,"g2a_m":1,"g2a_u":1},{"c2t_m":1,"c2t_u":72,"g2a_m":0,"g2a_u":56},{"c2t_m":2,"c2t_u":174,"g2a_m":2,"g2a_u":174}]},"61":{"r1":[{"c2t_m":11,"c2t_u":2,"g2a_m":7,"g2a_u":7},{"c2t_m":0,"c2t_u":52,"g2a_m":1,"g2a_u":34},{"c2t_m":0,"c2t_u":153,"g2a_m":1,"g2a_u":174}],"r2":[{"c2t_m":4,"c2t_u":4,"g2a_m":7,"g2a_u":2},{"c2t_m":0,"c2t_u":64,"g2a_m":0,"g2a_u":57},{"c2t_m":3,"c2t_u":149,"g2a_m":0,"g2a_u":166}]},"62":{"r1":[{"c2t_m":11,"c2t_u":2,"g2a_m":2,"g2a_u":3},{"c2t_m":1,"c2t_u":53,"g2a_m":0,"g2a_u":54},{"c2t_m":1,"c2t_u":147,"g2a_m":0,"g2a_u":172}],"r2":[{"c2t_m":5,"c2t_u":2,"g2a_m":6,"g2a_u":0},{"c2t_m":0,"c2t_u":58,"g2a_m":0,"g2a_u":45},{"c2t_m":1,"c2t_u":140,"g2a_m":0,"g2a_u":178}]},"63":{"r1":[{"c2t_m":4,"c2t_u":4,"g2a_m":6,"g2a_u":2},{"c2t_m":0,"c2t_u":43,"g2a_m":0,"g2a_u":50},{"c2t_m":0,"c2t_u":153,"g2a_m":2,"g2a_u":157}],"r2":[{"c2t_m":7,"c2t_u":2,"g2a_m":5,"g2a_u":3},{"c2t_m":0,"c2t_u":38,"g2a_m":1,"g2a_u":54},{"c2t_m":1,"c2t_u":132,"g2a_m":0,"g2a_u":147}]},"64":{"r1":[{"c2t_m":16,"c2t_u":0,"g2a_m":9,"g2a_u":3},{"c2t_m":1,"c2t_u":58,"g2a_m":1,"g2a_u":41},{"c2t_m":2,"c2t_u":130,"g2a_m":1,"g2a_u":141}],"r2":[{"c2t_m":4,"c2t_u":5,"g2a_m":7,"g2a_u":5},{"c2t_m":0,"c2t_u":49,"g2a_m":0,"g2a_u":38},{"c2t_m":1,"c2t_u":141,"g2a_m":1,"g2a_u":169}]},"65":{"r1":[{"c2t_m":2,"c2t_u":3,"g2a_m":4,"g2a_u":2},{"c2t_m":0,"c2t_u":45,"g2a_m":0,"g2a_u":40},{"c2t_m":2,"c2t_u":150,"g2a_m":0,"g2a_u":152}],"r2":[{"c2t_m":6,"c2t_u":4,"g2a_m":8,"g2a_u":3},{"c2t_m":0,"c2t_u":45,"g2a_m":0,"g2a_u":42},{"c2t_m":2,"c2t_u":167,"g2a_m":0,"g2a_u":144}]},"66":{"r1":[{"c2t_m":3,"c2t_u":2,"g2a_m":9,"g2a_u":6},{"c2t_m":0,"c2t_u":46,"g2a_m":0,"g2a_u":54},{"c2t_m":0,"c2t_u":146,"g2a_m":0,"g2a_u":136}],"r2":[{"c2t_m":6,"c2t_u":2,"g2a_m":4,"g2a_u":2},{"c2t_m":0,"c2t_u":54,"g2a_m":1,"g2a_u":51},{"c2t_m":0,"c2t_u":150,"g2a_m":0,"g2a_u":122}]},"67":{"r1":[{"c2t_m":6,"c2t_u":0,"g2a_m":8,"g2a_u":3},{"c2t_m":1,"c2t_u":50,"g2a_m":0,"g2a_u":33},{"c2t_m":0,"c2t_u":103,"g2a_m":0,"g2a_u":134}],"r2":[{"c2t_m":10,"c2t_u":4,"g2a_m":4,"g2a_u":7},{"c2t_m":0,"c2t_u":62,"g2a_m":0,"g2a_u":38},{"c2t_m":0,"c2t_u":130,"g2a_m":0,"g2a_u":137}]},"68":{"r1":[{"c2t_m":5,"c2t_u":1,"g2a_m":5,"g2a_u":5},{"c2t_m":1,"c2t_u":37,"g2a_m":0,"g2a_u":44},{"c2t_m":0,"c2t_u":144,"g2a_m":1,"g2a_u":142}],"r2":[{"c2t_m":7,"c2t_u":2,"g2a_m":9,"g2a_u":2},{"c2t_m":0,"c2t_u":41,"g2a_m":0,"g2a_u":43},{"c2t_m":3,"c2t_u":140,"g2a_m":0,"g2a_u":122}]},"69":{"r1":[{"c2t_m":5,"c2t_u":0,"g2a_m":4,"g2a_u":1},{"c2t_m":0,"c2t_u":36,"g2a_m":0,"g2a_u":37},{"c2t_m":0,"c2t_u":136,"g2a_m":0,"g2a_u":121}],"r2":[{"c2t_m":7,"c2t_u":4,"g2a_m":5,"g2a_u":2},{"c2t_m":0,"c2t_u":34,"g2a_m":0,"g2a_u":40},{"c2t_m":0,"c2t_u":120,"g2a_m":1,"g2a_u":133}]},"70":{"r1":[{"c2t_m":7,"c2t_u":3,"g2a_m":1,"g2a_u":4},{"c2t_m":0,"c2t_u":37,"g2a_m":0,"g2a_u":34},{"c2t_m":0,"c2t_u":113,"g2a_m":1,"g2a_u":124}],"r2":[{"c2t_m":2,"c2t_u":1,"g2a_m":7,"g2a_u":0},{"c2t_m":0,"c2t_u":50,"g2a_m":0,"g2a_u":35},{"c2t_m":0,"c2t_u":131,"g2a_m":1,"g2a_u":131}]},"71":{"r1":[{"c2t_m":5,"c2t_u":0,"g2a_m":9,"g2a_u":3},{"c2t_m":0,"c2t_u":49,"g2a_m":0,"g2a_u":32},{"c2t_m":1,"c2t_u":113,"g2a_m":2,"g2a_u":137}],"r2":[{"c2t_m":4,"c2t_u":3,"g2a_m":0,"g2a_u":2},{"c2t_m":1,"c2t_u":53,"g2a_m":0,"g2a_u":46},{"c2t_m":0,"c2t_u":133,"g2a_m":0,"g2a_u":105}]},"72":{"r1":[{"c2t_m":5,"c2t_u":1,"g2a_m":4,"g2a_u":1},{"c2t_m":0,"c2t_u":21,"g2a_m":0,"g2a_u":30},{"c2t_m":0,"c2t_u":112,"g2a_m":0,"g2a_u":113}],"r2":[{"c2t_m":10,"c2t_u":2,"g2a_m":4,"g2a_u":2},{"c2t_m":0,"c2t_u":53,"g2a_m":0,"g2a_u":38},{"c2t_m":1,"c2t_u":134,"g2a_m":0,"g2a_u":111}]},"73":{"r1":[{"c2t_m":8,"c2t_u":2,"g2a_m":4,"g2a_u":4},{"c2t_m":0,"c2t_u":38,"g2a_m":0,"g2a_u":24},{"c2t_m":0,"c2t_u":106,"g2a_m":0,"g2a_u":120}],"r2":[{"c2t_m":2,"c2t_u":5,"g2a_m":3,"g2a_u":3},{"c2t_m":0,"c2t_u":53,"g2a_m":0,"g2a_u":28},{"c2t_m":0,"c2t_u":99,"g2a_m":1,"g2a_u":124}]},"74":{"r1":[{"c2t_m":6,"c2t_u":1,"g2a_m":3,"g2a_u":3},{"c2t_m":0,"c2t_u":43,"g2a_m":0,"g2a_u":50},{"c2t_m":1,"c2t_u":109,"g2a_m":2,"g2a_u":121}],"r2":[{"c2t_m":3,"c2t_u":1,"g2a_m":5,"g2a_u":3},{"c2t_m":0,"c2t_u":24,"g2a_m":0,"g2a_u":34},{"c2t_m":0,"c2t_u":115,"g2a_m":1,"g2a_u":101}]},"75":{"r1":[{"c2t_m":4,"c2t_u":4,"g2a_m":3,"g2a_u":1},{"c2t_m":0,"c2t_u":44,"g2a_m":0,"g2a_u":32},{"c2t_m":0,"c2t_u":109,"g2a_m":2,"g2a_u":111}],"r2":[{"c2t_m":5,"c2t_u":1,"g2a_m":4,"g2a_u":5},{"c2t_m":0,"c2t_u":41,"g2a_m":0,"g2a_u":32},{"c2t_m":1,"c2t_u":108,"g2a_m":1,"g2a_u":89}]},"76":{"r1":[{"c2t_m":3,"c2t_u":3,"g2a_m":9,"g2a_u":1},{"c2t_m":0,"c2t_u":27,"g2a_m":0,"g2a_u":22},{"c2t_m":0,"c2t_u":100,"g2a_m":0,"g2a_u":120}],"r2":[{"c2t_m":7,"c2t_u":7,"g2a_m":3,"g2a_u":5},{"c2t_m":1,"c2t_u":27,"g2a_m":0,"g2a_u":33},{"c2t_m":0,"c2t_u":95,"g2a_m":3,"g2a_u":82}]},"77":{"r1":[{"c2t_m":5,"c2t_u":2,"g2a_m":6,"g2a_u":0},{"c2t_m":0,"c2t_u":37,"g2a_m":0,"g2a_u":22},{"c2t_m":0,"c2t_u":87,"g2a_m":1,"g2a_u":107}],"r2":[{"c2t_m":2,"c2t_u":1,"g2a_m":4,"g2a_u":1},{"c2t_m":0,"c2t_u":34,"g2a_m":0,"g2a_u":26},{"c2t_m":0,"c2t_u":98,"g2a_m":0,"g2a_u":94}]},"78":{"r1":[{"c2t_m":4,"c2t_u":0,"g2a_m":7,"g2a_u":2},{"c2t_m":0,"c2t_u":32,"g2a_m":0,"g2a_u":26},{"c2t_m":0,"c2t_u":95,"g2a_m":1,"g2a_u":86}],"r2":[{"c2t_m":1,"c2t_u":3,"g2a_m":5,"g2a_u":0},{"c2t_m":0,"c2t_u":24,"g2a_m":0,"g2a_u":36},{"c2t_m":0,"c2t_u":103,"g2a_m":0,"g2a_u":91}]},"79":{"r1":[{"c2t_m":3,"c2t_u":2,"g2a_m":3,"g2a_u":1},{"c2t_m":0,"c2t_u":21,"g2a_m":0,"g2a_u":18},{"c2t_m":0,"c2t_u":79,"g2a_m":0,"g2a_u":96}],"r2":[{"c2t_m":4,"c2t_u":2,"g2a_m":6,"g2a_u":6},{"c2t_m":0,"c2t_u":29,"g2a_m":0,"g2a_u":21},{"c2t_m":1,"c2t_u":99,"g2a_m":2,"g2a_u":81}]},"80":{"r1":[{"c2t_m":12,"c2t_u":4,"g2a_m":2,"g2a_u":1},{"c2t_m":0,"c2t_u":25,"g2a_m":0,"g2a_u":33},{"c2t_m":0,"c2t_u":63,"g2a_m":0,"g2a_u":81}],"r2":[{"c2t_m":4,"c2t_u":6,"g2a_m":4,"g2a_u":3},{"c2t_m":0,"c2t_u":33,"g2a_m":0,"g2a_u":33},{"c2t_m":2,"c2t_u":91,"g2a_m":0,"g2a_u":69}]},"81":{"r1":[{"c2t_m":2,"c2t_u":2,"g2a_m":2,"g2a_u":2},{"c2t_m":0,"c2t_u":24,"g2a_m":0,"g2a_u":14},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":74}],"r2":[{"c2t_m":1,"c2t_u":1,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":26,"g2a_m":0,"g2a_u":23},{"c2t_m":2,"c2t_u":70,"g2a_m":0,"g2a_u":80}]},"82":{"r1":[{"c2t_m":1,"c2t_u":4,"g2a_m":5,"g2a_u":3},{"c2t_m":0,"c2t_u":21,"g2a_m":1,"g2a_u":26},{"c2t_m":1,"c2t_u":66,"g2a_m":0,"g2a_u":69}],"r2":[{"c2t_m":5,"c2t_u":3,"g2a_m":2,"g2a_u":2},{"c2t_m":0,"c2t_u":22,"g2a_m":0,"g2a_u":25},{"c2t_m":1,"c2t_u":90,"g2a_m":0,"g2a_u":75}]},"83":{"r1":[{"c2t_m":4,"c2t_u":0,"g2a_m":1,"g2a_u":2},{"c2t_m":0,"c2t_u":27,"g2a_m":0,"g2a_u":28},{"c2t_m":0,"c2t_u":75,"g2a_m":0,"g2a_u":71}],"r2":[{"c2t_m":5,"c2t_u":1,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":21,"g2a_m":0,"g2a_u":14},{"c2t_m":0,"c2t_u":70,"g2a_m":0,"g2a_u":67}]},"84":{"r1":[{"c2t_m":4,"c2t_u":3,"g2a_m":3,"g2a_u":0},{"c2t_m":0,"c2t_u":20,"g2a_m":0,"g2a_u":22},{"c2t_m":0,"c2t_u":62,"g2a_m":0,"g2a_u":80}],"r2":[{"c2t_m":5,"c2t_u":4,"g2a_m":2,"g2a_u":1},{"c2t_m":0,"c2t_u":29,"g2a_m":0,"g2a_u":17},{"c2t_m":0,"c2t_u":69,"g2a_m":1,"g2a_u":56}]},"85":{"r1":[{"c2t_m":1,"c2t_u":1,"g2a_m":2,"g2a_u":0},{"c2t_m":0,"c2t_u":23,"g2a_m":0,"g2a_u":13},{"c2t_m":0,"c2t_u":57,"g2a_m":3,"g2a_u":72}],"r2":[{"c2t_m":2,"c2t_u":2,"g2a_m":3,"g2a_u":1},{"c2t_m":0,"c2t_u":18,"g2a_m":0,"g2a_u":16},{"c2t_m":0,"c2t_u":61,"g2a_m":0,"g2a_u":73}]},"86":{"r1":[{"c2t_m":4,"c2t_u":0,"g2a_m":4,"g2a_u":0},{"c2t_m":0,"c2t_u":18,"g2a_m":0,"g2a_u":11},{"c2t_m":1,"c2t_u":60,"g2a_m":0,"g2a_u":71}],"r2":[{"c2t_m":0,"c2t_u":0,"g2a_m":4,"g2a_u":5},{"c2t_m":0,"c2t_u":17,"g2a_m":0,"g2a_u":17},{"c2t_m":0,"c2t_u":58,"g2a_m":0,"g2a_u":55}]},"87":{"r1":[{"c2t_m":6,"c2t_u":0,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":26,"g2a_m":0,"g2a_u":14},{"c2t_m":0,"c2t_u":64,"g2a_m":0,"g2a_u":79}],"r2":[{"c2t_m":2,"c2t_u":0,"g2a_m":0,"g2a_u":4},{"c2t_m":0,"c2t_u":32,"g2a_m":0,"g2a_u":17},{"c2t_m":0,"c2t_u":46,"g2a_m":0,"g2a_u":58}]},"88":{"r1":[{"c2t_m":2,"c2t_u":0,"g2a_m":5,"g2a_u":0},{"c2t_m":0,"c2t_u":13,"g2a_m":1,"g2a_u":13},{"c2t_m":0,"c2t_u":58,"g2a_m":0,"g2a_u":55}],"r2":[{"c2t_m":1,"c2t_u":0,"g2a_m":2,"g2a_u":1},{"c2t_m":0,"c2t_u":16,"g2a_m":2,"g2a_u":18},{"c2t_m":0,"c2t_u":49,"g2a_m":0,"g2a_u":53}]},"89":{"r1":[{"c2t_m":0,"c2t_u":2,"g2a_m":1,"g2a_u":1},{"c2t_m":0,"c2t_u":18,"g2a_m":0,"g2a_u":17},{"c2t_m":0,"c2t_u":44,"g2a_m":0,"g2a_u":35}],"r2":[{"c2t_m":0,"c2t_u":2,"g2a_m":3,"g2a_u":3},{"c2t_m":0,"c2t_u":33,"g2a_m":0,"g2a_u":11},{"c2t_m":2,"c2t_u":32,"g2a_m":1,"g2a_u":37}]},"90":{"r1":[{"c2t_m":3,"c2t_u":0,"g2a_m":1,"g2a_u":1},{"c2t_m":0,"c2t_u":13,"g2a_m":0,"g2a_u":10},{"c2t_m":0,"c2t_u":51,"g2a_m":0,"g2a_u":41}],"r2":[{"c2t_m":2,"c2t_u":1,"g2a_m":2,"g2a_u":1},{"c2t_m":0,"c2t_u":19,"g2a_m":0,"g2a_u":13},{"c2t_m":0,"c2t_u":51,"g2a_m":1,"g2a_u":62}]},"91":{"r1":[{"c2t_m":2,"c2t_u":0,"g2a_m":3,"g2a_u":0},{"c2t_m":0,"c2t_u":19,"g2a_m":0,"g2a_u":15},{"c2t_m":0,"c2t_u":39,"g2a_m":0,"g2a_u":32}],"r2":[{"c2t_m":0,"c2t_u":1,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":14,"g2a_m":0,"g2a_u":9},{"c2t_m":1,"c2t_u":28,"g2a_m":0,"g2a_u":45}]},"92":{"r1":[{"c2t_m":1,"c2t_u":5,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":12,"g2a_m":0,"g2a_u":15},{"c2t_m":0,"c2t_u":36,"g2a_m":0,"g2a_u":37}],"r2":[{"c2t_m":3,"c2t_u":1,"g2a_m":0,"g2a_u":1},{"c2t_m":0,"c2t_u":10,"g2a_m":0,"g2a_u":11},{"c2t_m":0,"c2t_u":48,"g2a_m":0,"g2a_u":35}]},"93":{"r1":[{"c2t_m":1,"c2t_u":0,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":11,"g2a_m":0,"g2a_u":10},{"c2t_m":0,"c2t_u":24,"g2a_m":1,"g2a_u":22}],"r2":[{"c2t_m":0,"c2t_u":2,"g2a_m":0,"g2a_u":3},{"c2t_m":0,"c2t_u":10,"g2a_m":0,"g2a_u":12},{"c2t_m":0,"c2t_u":28,"g2a_m":0,"g2a_u":26}]},"94":{"r1":[{"c2t_m":3,"c2t_u":0,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":9,"g2a_m":0,"g2a_u":6},{"c2t_m":1,"c2t_u":23,"g2a_m":0,"g2a_u":22}],"r2":[{"c2t_m":1,"c2t_u":1,"g2a_m":0,"g2a_u":1},{"c2t_m":0,"c2t_u":9,"g2a_m":0,"g2a_u":9},{"c2t_m":0,"c2t_u":30,"g2a_m":0,"g2a_u":32}]},"95":{"r1":[{"c2t_m":2,"c2t_u":0,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":10,"g2a_m":0,"g2a_u":8},{"c2t_m":0,"c2t_u":18,"g2a_m":0,"g2a_u":15}],"r2":[{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":2},{"c2t_m":0,"c2t_u":6,"g2a_m":0,"g2a_u":8},{"c2t_m":0,"c2t_u":28,"g2a_m":0,"g2a_u":23}]},"96":{"r1":[{"c2t_m":0,"c2t_u":0,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":5,"g2a_m":0,"g2a_u":8},{"c2t_m":0,"c2t_u":22,"g2a_m":0,"g2a_u":13}],"r2":[{"c2t_m":0,"c2t_u":3,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":3,"g2a_m":0,"g2a_u":4},{"c2t_m":0,"c2t_u":11,"g2a_m":0,"g2a_u":20}]},"97":{"r1":[{"c2t_m":1,"c2t_u":0,"g2a_m":0,"g2a_u":1},{"c2t_m":0,"c2t_u":7,"g2a_m":0,"g2a_u":7},{"c2t_m":0,"c2t_u":12,"g2a_m":0,"g2a_u":12}],"r2":[{"c2t_m":0,"c2t_u":4,"g2a_m":0,"g2a_u":1},{"c2t_m":0,"c2t_u":1,"g2a_m":0,"g2a_u":4},{"c2t_m":0,"c2t_u":14,"g2a_m":0,"g2a_u":15}]},"98":{"r1":[{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":2},{"c2t_m":0,"c2t_u":5,"g2a_m":0,"g2a_u":3},{"c2t_m":0,"c2t_u":12,"g2a_m":0,"g2a_u":8}],"r2":[{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":4},{"c2t_m":0,"c2t_u":15,"g2a_m":0,"g2a_u":4}]},"99":{"r1":[{"c2t_m":1,"c2t_u":0,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":1,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":6,"g2a_m":0,"g2a_u":5}],"r2":[{"c2t_m":0,"c2t_u":0,"g2a_m":1,"g2a_u":0},{"c2t_m":0,"c2t_u":2,"g2a_m":0,"g2a_u":2},{"c2t_m":0,"c2t_u":6,"g2a_m":0,"g2a_u":17}]},"100":{"r1":[{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":1},{"c2t_m":0,"c2t_u":1,"g2a_m":0,"g2a_u":4}],"r2":[{"c2t_m":0,"c2t_u":0,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":1,"g2a_m":0,"g2a_u":0},{"c2t_m":0,"c2t_u":2,"g2a_m":0,"g2a_u":1}]}}},"artifact":"mapping.citlali-fragments","bam":"alignments.bam","bam_index":"alignments.bam.bai","coverage":"methylation.cov.gz"}}</script>
@@ -1015,16 +569,15 @@ var echarts=(()=>{var oh=Object.defineProperty;var BD=Object.getOwnPropertyDescr
 "use strict";
 const byId = (id) => document.getElementById(id);
 const report = JSON.parse(byId("citlali-report-data").textContent);
-const colors = ["blue", "teal", "amber", "rose", "purple", "slate"];
 const color = (name) =>
   getComputedStyle(document.documentElement)
     .getPropertyValue("--" + name)
     .trim();
 const number = new Intl.NumberFormat("en-US");
-const count = (n) => number.format(n);
+const count = (n) => number.format(n).replace("-", "−");
 const sum = (values) => values.reduce((a, b) => a + b, 0);
 const ratio = (n, d) => (d ? (100 * n) / d : null);
-const percent = (n, d, digits = 2) => (d ? ratio(n, d).toFixed(digits) + "%" : "—");
+const percent = (n, d, digits = 2) => (d ? ratio(n, d).toFixed(digits) + "%" : "–");
 const maximum = (values) => values.reduce((max, n) => Math.max(max, n ?? 0), 0);
 
 function el(parent, tag, cls = "", text) {
@@ -1041,12 +594,15 @@ function button(parent, label, action) {
   item.onclick = action;
   return item;
 }
-function tabs(parent, name, labels, select, initial = 0) {
+function tabs(parent, name, labels, select, initial = 0, showLabel = false) {
   const group = div(parent, "tabs");
   group.setAttribute("role", "group");
   group.setAttribute("aria-label", name);
+  if (showLabel) el(group, "span", "", name);
   const mark = (i) =>
-    Array.from(group.children).forEach((b, j) => b.setAttribute("aria-pressed", i === j));
+    Array.from(group.querySelectorAll("button")).forEach((b, j) =>
+      b.setAttribute("aria-pressed", i === j),
+    );
   labels.forEach((label, i) =>
     button(group, label, () => {
       mark(i);
@@ -1056,8 +612,8 @@ function tabs(parent, name, labels, select, initial = 0) {
   mark(initial);
   return group;
 }
-function card(parent, title, cls = "") {
-  const box = div(parent, "card " + cls);
+function figure(parent, title) {
+  const box = el(parent, "figure");
   const head = div(box, "head");
   el(head, "h3", "", title);
   return box;
@@ -1065,11 +621,12 @@ function card(parent, title, cls = "") {
 function table(parent, head, rows) {
   const grid = el(div(parent, "scroll"), "table", "num");
   const row = el(el(grid, "thead"), "tr");
-  head.forEach((name) => el(row, "th", "", name));
+  head.forEach((name) => (el(row, "th", "", name).scope = "col"));
   const body = el(grid, "tbody");
   for (const cells of rows) {
     const tr = el(body, "tr");
     cells.forEach((cell, i) => el(tr, i ? "td" : "th", "", cell));
+    tr.cells[0].scope = "row";
   }
   return body;
 }
@@ -1078,9 +635,6 @@ function startReport() {
   const links = sections.map((section) => {
     const a = el(byId("links"), "a", "", section.dataset.nav);
     a.href = "#" + section.id;
-    a.onclick = () => {
-      if (section.id === "details") section.querySelector("details").open = true;
-    };
     return a;
   });
   const highlight = () => {
@@ -1126,91 +680,136 @@ function startReport() {
   let wasDark;
   window.addEventListener("beforeprint", () => {
     wasDark = document.documentElement.classList.contains("dark");
+    document.documentElement.classList.add("printing");
     theme(false);
   });
-  window.addEventListener("afterprint", () => theme(wasDark));
+  window.addEventListener("afterprint", () => {
+    document.documentElement.classList.remove("printing");
+    theme(wasDark);
+  });
   renderReport();
   highlight();
 }
 
-// Each workspace keeps its chart instances across tab changes and resizes.
+// Each figure keeps its chart instances across tab changes and resizes.
 const repaints = [];
 const resize = new ResizeObserver((entries) => {
   for (const { target } of entries) if (target.clientWidth) target.chart?.resize();
 });
-const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
-const line = (name, data, tone = "blue") => ({
-  name,
-  data,
-  type: "line",
-  showSymbol: false,
-  connectNulls: false,
-  lineStyle: { width: 2.4 },
+const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const tick = (n) => (Math.abs(n) < 10000 ? count(n) : compact.format(n).replace("-", "−"));
+const text = (tone = "ink-muted") => ({
   color: color(tone),
-  emphasis: { disabled: true },
+  fontFamily: color("sans"),
+  fontSize: 12,
 });
+const labelsFor = (formatter) => ({ ...text(), formatter, margin: 8, hideOverlap: true });
+function line(name, data, tone = "blue", width = 2) {
+  // A line cannot show a single observation between gaps. Mark only those points.
+  const present = (i) => data[i]?.[1] != null;
+  const isolated = (_, i) => present(i) && !present(i - 1) && !present(i + 1);
+  return {
+    name,
+    data,
+    type: "line",
+    color: color(tone),
+    showSymbol: data.some(isolated),
+    symbol: "circle",
+    symbolSize: (v, p) => (isolated(v, p.dataIndex) ? 4 : 0),
+    lineStyle: { width, cap: "round", join: "round", type: tone === "gray" ? [3, 3] : "solid" },
+    emphasis: { disabled: true },
+  };
+}
 const bars = (name, data, tone = "blue") => ({
   name,
   data,
   type: "bar",
   color: color(tone),
-  barMaxWidth: 38,
-  barCategoryGap: "10%",
+  barMaxWidth: 24,
+  barCategoryGap: 0,
+  emphasis: { disabled: true },
 });
-function marker(axis, value, label) {
+function marker(value, label, boundary = false) {
   return {
     silent: true,
     symbol: "none",
-    lineStyle: { type: "dashed", color: color("slate"), width: 1 },
-    label: {
-      show: !!label,
-      position: "insideEndTop",
-      formatter: label,
-      color: color("muted"),
-      fontSize: 11,
+    lineStyle: {
+      type: boundary ? "solid" : [6, 4],
+      color: color(boundary ? "rust" : "ink-secondary"),
+      width: 1,
     },
-    data: [{ [axis + "Axis"]: value }],
+    label: {
+      ...text("ink-secondary"),
+      position: "insideEndTop",
+      rotate: 0,
+      align: "left",
+      padding: [0, 0, 0, 6],
+      formatter: label,
+    },
+    data: [{ xAxis: value }],
   };
 }
-// Keep the last tick on a grid line even when the ceiling is a percentage.
-function niceStep(value) {
+function niceStep(value, support = false) {
   const unit = 10 ** Math.floor(Math.log10(value || 1));
-  const tick = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((n) => n * unit >= value);
-  return Number((tick * unit).toPrecision(5));
+  const step = [1, support ? 1.2 : 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(
+    (n) => n * unit >= value * (1 - 1e-9),
+  );
+  return Number((step * unit).toPrecision(5));
 }
 function axis(name, max, integer = false) {
   return {
     name,
-    nameTextStyle: { align: "left" },
+    nameLocation: "end",
+    nameGap: 10,
+    nameTextStyle: { ...text("ink-secondary"), align: "left", padding: [0, 0, 0, -44] },
     type: "value",
     min: 0,
     max,
-    interval: max ? max / (max === 100 ? 4 : 5) : undefined,
+    interval: max ? max / 5 : undefined,
     minInterval: integer ? 1 : undefined,
     splitNumber: 4,
-    axisLabel: { color: color("muted"), formatter: (n) => compact.format(n), hideOverlap: true },
-    splitLine: { lineStyle: { color: color("line") } },
+    axisLine: { show: false },
+    axisTick: { show: false },
+    axisLabel: labelsFor(tick),
+    splitLine: { lineStyle: { color: color("grid"), width: 1 } },
   };
 }
-function plot({ x, y, labels, series, tip, right, legend = false, zoom = true, min = 0, max }) {
-  const ink = color("muted");
-  if (right) right.nameTextStyle = { align: "right" };
+function percentAxis(top) {
+  return { ...axis("", top), axisLabel: labelsFor((v) => +v.toFixed(4) + "%") };
+}
+function plot({
+  x,
+  y,
+  labels,
+  series,
+  tip,
+  legend = false,
+  zoom = true,
+  min = 0,
+  max,
+  small = false,
+}) {
+  const baseline = { color: color("rule-strong"), width: 1 };
   return {
     grid: {
-      top: legend ? 48 : 34,
-      left: 12,
-      right: 16,
-      bottom: 38,
-      outerBoundsMode: "same",
-      outerBoundsContain: "axisLabel",
+      top: small ? 14 : legend ? 34 : 30,
+      left: small ? 34 : 44,
+      right: small ? 4 : 12,
+      bottom: 44,
+      outerBoundsMode: "none",
     },
     legend: {
       show: legend,
-      top: 0,
-      itemGap: 10,
-      textStyle: { color: ink },
+      selectedMode: false,
+      top: 2,
+      left: 0,
+      padding: 0,
+      itemGap: 18,
+      icon: "rect",
+      textStyle: text("ink-secondary"),
       itemWidth: 16,
-      itemHeight: 8,
+      itemHeight: 2,
+      data: series.map((s) => s.name),
     },
     xAxis: {
       type: labels ? "category" : "value",
@@ -1219,34 +818,39 @@ function plot({ x, y, labels, series, tip, right, legend = false, zoom = true, m
       max,
       name: x,
       nameLocation: "middle",
-      nameGap: 27,
+      nameGap: 26,
+      nameTextStyle: text("ink-secondary"),
       minInterval: 1,
       splitNumber: 6,
-      axisLabel: {
-        interval:
-          labels?.length >= 30
-            ? (i, v) => Number(v) % (labels.length > 110 ? 20 : 10) === 0 || i === 0
-            : "auto",
-        color: ink,
-        hideOverlap: true,
-        formatter: (n) => (labels || Number.isInteger(n) ? n : ""),
-      },
-      axisLine: { lineStyle: { color: color("line") } },
+      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) && v >= 0 ? tick(v) : "")),
+      axisLine: { show: true, onZero: false, lineStyle: baseline },
+      axisTick: { show: !labels, length: 4, lineStyle: baseline },
       splitLine: { show: false },
     },
-    yAxis: right ? [y, right] : y,
+    yAxis: y,
     tooltip: {
       trigger: "axis",
       confine: true,
       renderMode: "richText",
       transitionDuration: 0,
       hideDelay: 0,
-      backgroundColor: color("paper"),
-      borderColor: color("line"),
-      textStyle: { color: color("ink"), fontSize: 13, lineHeight: 21 },
-      axisPointer: { type: "cross", snap: true, label: { show: false } },
+      borderRadius: 0,
+      shadowBlur: 0,
+      shadowColor: "transparent",
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      backgroundColor: color("bg"),
+      borderColor: color("rule-strong"),
+      borderWidth: 1,
+      padding: [8, 10],
+      textStyle: { ...text("ink"), lineHeight: 18 },
+      axisPointer: {
+        type: "line",
+        snap: true,
+        lineStyle: { color: color("ink-muted"), width: 1, type: "solid" },
+      },
       position: ([px, py], params, dom, rect, { viewSize: [w, h], contentSize: [tw, th] }) => [
-        px + tw + 18 < w ? px + 18 : Math.max(0, px - tw - 18),
+        px + tw + 16 < w ? px + 16 : Math.max(0, px - tw - 16),
         Math.max(0, Math.min(h - th, py - th / 2)),
       ],
       formatter: (points) => (points?.[0] ? tip(points[0].dataIndex, points[0].axisValue) : ""),
@@ -1267,18 +871,21 @@ function plot({ x, y, labels, series, tip, right, legend = false, zoom = true, m
     series,
   };
 }
-function workspace(box, name, zoom = true) {
-  const tools = div(box.querySelector(".head"), "actions");
-  const plots = div(box.querySelector("[data-plots]") || box, "plots grid");
+function workspace(box, name, zoom = true, size = "", layout = "pair") {
+  const tools = box.querySelector(".actions") || div(box.querySelector(".head"), "actions");
+  const plots = div(box, "plots " + layout);
   const items = [];
   const reset =
     zoom &&
     button(tools, "Reset", () =>
       items[0].chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 }),
     );
-  if (reset) reset.hidden = true;
+  if (reset) {
+    reset.hidden = true;
+    tools.prepend(reset);
+  }
   const menu = el(tools, "details", "export");
-  el(menu, "summary", "", "Export ▾");
+  el(menu, "summary", "", "Export");
   const formats = div(menu, "formats");
   for (const type of ["svg", "png"])
     button(formats, type.toUpperCase(), () => {
@@ -1317,10 +924,10 @@ function workspace(box, name, zoom = true) {
     plots.querySelector(".empty")?.remove();
     if (!specs.length) el(plots, "p", "empty", "No observations for this selection");
     while (items.length < specs.length) {
-      const panel = div(plots);
+      const panel = el(plots, "div");
       const title = el(panel, "h4");
       const peak = el(panel, "span", "peak");
-      const host = div(panel, "plot");
+      const host = div(panel, "plot " + size);
       // The renderer cancels wheel events before checking the zoom modifier.
       // Leave the browser's default scrolling intact, including over SVG paths.
       if (zoom) {
@@ -1337,13 +944,17 @@ function workspace(box, name, zoom = true) {
       chart.on("datazoom", () => sync(item));
       items.push(item);
     }
-    const x = specs[0]?.option.xAxis;
+    const axes = specs[0]?.option.xAxis;
+    const x = Array.isArray(axes) ? axes.at(-1) : axes;
     const key = JSON.stringify([x?.name, x?.min, x?.max, x?.data]);
     if (domain !== key) range = null;
     domain = key;
     specs.forEach(({ title, option, caption, scale }, i) => {
       const item = items[i];
-      item.labels = item.caption = caption ?? (title ? [title] : []);
+      item.labels = item.caption = caption ?? [
+        box.querySelector(".head").firstElementChild.textContent,
+        ...(title ? [title] : []),
+      ];
       item.scale = scale;
       item.peak.textContent = "";
       if (range && option.dataZoom?.length) Object.assign(option.dataZoom[0], range);
@@ -1353,16 +964,16 @@ function workspace(box, name, zoom = true) {
       item.chart.setOption(
         {
           animation: false,
-          backgroundColor: color("paper"),
+          backgroundColor: color("bg"),
           aria: { enabled: true },
-          textStyle: { fontFamily: "Arial, sans-serif", color: color("muted") },
+          textStyle: { ...text() },
           ...option,
         },
         { notMerge: true },
       );
       if (zoom) sync(item);
     });
-    if (items.length > 1) {
+    if (zoom && items.length > 1) {
       items.forEach((item) => (item.chart.group = name));
       echarts.connect(name);
     }
@@ -1381,23 +992,60 @@ async function saveCharts(items, name, type) {
   const background = document.createElementNS(ns, "rect");
   background.setAttribute("width", "100%");
   background.setAttribute("height", "100%");
-  background.setAttribute("fill", color("paper"));
+  background.setAttribute("fill", color("bg"));
   svg.append(background);
   let width = 0,
     height = 0;
-  for (const { chart, caption } of items) {
-    const panel = new DOMParser().parseFromString(
-      chart.renderToSVGString(),
-      "image/svg+xml",
-    ).documentElement;
-    const dy = caption.length * 24;
-    caption.forEach((text, i) => {
+  // Wrap captions at the actual panel width. Keep all panel baselines aligned.
+  const context = document.createElement("canvas").getContext("2d");
+  context.font = "13px " + color("sans");
+  const captions = items.map(({ chart, caption }) =>
+    caption.flatMap((label) => {
+      const lines = [""];
+      for (const word of label.split(" ")) {
+        const next = (lines.at(-1) + " " + word).trim();
+        if (context.measureText(next).width > chart.getWidth() - 20) lines.push(word);
+        else lines[lines.length - 1] = next;
+      }
+      return lines;
+    }),
+  );
+  const key = items[0].panel.closest("section").querySelector(".key:not([hidden])");
+  const dy = maximum(captions.map((lines) => lines.length)) * 24 + (key ? 24 : 0);
+  if (key) {
+    let x = 10;
+    for (const entry of key.children) {
+      const swatch = document.createElementNS(ns, "rect");
+      swatch.setAttribute("x", x);
+      swatch.setAttribute("y", 6);
+      swatch.setAttribute("width", 10);
+      swatch.setAttribute("height", 10);
+      swatch.setAttribute("fill", getComputedStyle(entry.firstElementChild).backgroundColor);
+      const label = document.createElementNS(ns, "text");
+      label.setAttribute("x", x + 16);
+      label.setAttribute("y", 16);
+      label.setAttribute("font-family", color("sans"));
+      label.setAttribute("font-size", 13);
+      label.setAttribute("fill", color("ink"));
+      label.textContent = entry.textContent;
+      svg.append(swatch, label);
+      x += context.measureText(entry.textContent).width + 36;
+    }
+  }
+  for (const [index, { host, chart }] of items.entries()) {
+    chart.dispatchAction({ type: "hideTip" });
+    chart.dispatchAction({ type: "updateAxisPointer", currTrigger: "leave" });
+    chart.getZr().flush();
+    // Serialize the live SVG once. Re-parsing ECharts markup loses quoted font names.
+    const panel = host.querySelector("svg").cloneNode(true);
+    panel.removeAttribute("style");
+    captions[index].forEach((text, i) => {
       const label = document.createElementNS(ns, "text");
       label.textContent = text;
-      label.setAttribute("font-family", "Arial, sans-serif");
+      label.setAttribute("font-family", color("sans"));
       label.setAttribute("font-size", "13");
       label.setAttribute("x", width + 10);
-      label.setAttribute("y", i * 24 + 16);
+      label.setAttribute("y", i * 24 + (key ? 40 : 16));
       label.setAttribute("fill", color("ink"));
       svg.append(label);
     });
@@ -1432,34 +1080,36 @@ async function saveCharts(items, name, type) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 }
-function rawCycles(rows, quality, x = "Cycle (bp)") {
-  const labels = rows.map((_, i) => i + 1);
-  const bases = ["A", "C", "G", "T", "N / other"];
+const bases = ["A", "C", "G", "T", "Other"];
+const baseTones = ["green", "blue", "plum", "rust", "gray"];
+function phredAxis(peak) {
+  const y = axis("", Math.max(42, Math.ceil((peak + 1) / 5) * 5));
+  if (y.max === 42) y.interval = 7;
+  return y;
+}
+function rawCycles(rows, quality, x = "Cycle") {
   const series = quality
     ? [
-        {
-          ...line(
-            "Mean Phred",
-            rows.map((r) => (r.raw_bases ? r.phred_sum / r.raw_bases : null)),
-          ),
-          markLine: { ...marker("y", 20), data: [{ yAxis: 20 }, { yAxis: 30 }] },
-        },
+        line(
+          "Mean Phred",
+          rows.map((r, i) => [i + 1, r.raw_bases ? r.phred_sum / r.raw_bases : null]),
+        ),
       ]
     : bases.map((base, j) =>
         line(
           base,
-          rows.map((r) => ratio(r.bases[j], r.raw_bases)),
-          colors[j],
+          rows.map((r, i) => [i + 1, ratio(r.bases[j], r.raw_bases)]),
+          baseTones[j],
+          1.5,
         ),
       );
-  const peak = maximum(series.map((s) => maximum(s.data)));
-  const ceiling = quality
-    ? Math.max(42, Math.ceil((peak + 1) / 5) * 5)
-    : Math.min(100, Math.ceil((peak + 2) / 5) * 5);
-  const y = axis(quality ? "Mean Phred" : "Bases (%)", ceiling);
-  if (quality && ceiling === 42) y.interval = 7;
+  const peak = maximum(series.map((s) => maximum(s.data.map((d) => d[1]))));
+  const top = Math.min(100, Math.max(20, Math.ceil(peak / 20) * 20));
+  const y = quality ? phredAxis(peak) : percentAxis(top);
+  if (!quality) y.interval = top >= 60 ? 20 : 10;
   return plot({
-    labels,
+    min: 0.5,
+    max: rows.length + 0.5,
     x,
     y,
     series,
@@ -1469,12 +1119,12 @@ function rawCycles(rows, quality, x = "Cycle (bp)") {
       return (
         x +
         "  " +
-        labels[i] +
+        (i + 1) +
         "\nBases  " +
         count(r.raw_bases) +
         "\n" +
         (quality
-          ? "Mean Phred  " + (r.raw_bases ? (r.phred_sum / r.raw_bases).toFixed(2) : "—")
+          ? "Mean Phred  " + (r.raw_bases ? (r.phred_sum / r.raw_bases).toFixed(2) : "–")
           : bases
               .map(
                 (base, j) =>
@@ -1485,90 +1135,17 @@ function rawCycles(rows, quality, x = "Cycle (bp)") {
     },
   });
 }
-
-function strandBalance(parent, name = "Share of classified fragments") {
-  const box = card(parent, name, "strands");
-  const summary = el(box, "p");
-  const show = workspace(box, "bisulfite-strands", false);
-  return (s, label = "") => {
-    box.hidden = !s;
-    if (!s) {
-      show(() => []);
-      return;
-    }
-    const names = ["OT", "CTOT", "CTOB", "OB"];
-    const values = names.map((key) => s[key.toLowerCase()]);
-    const total = sum(values);
-    const share = (n) => (total ? percent(n, total, 1) : "0.0%");
-    summary.textContent =
-      label + count(total) + " classified  ·  " + count(s.unclassified) + " unclassified";
-    show(() =>
-      !total && !s.unclassified
-        ? []
-        : [
-            {
-              caption: [name, summary.textContent],
-              option: {
-                grid: {
-                  left: 53,
-                  right: Math.max(103, (count(maximum(values)).length + 11) * 7.6),
-                  top: 2,
-                  bottom: 4,
-                },
-                xAxis: { type: "value", min: 0, max: 100, show: false },
-                yAxis: {
-                  type: "category",
-                  inverse: true,
-                  data: names,
-                  axisTick: { show: false },
-                  axisLine: { show: false },
-                  axisLabel: { color: color("ink"), fontWeight: 600 },
-                },
-                tooltip: {
-                  trigger: "axis",
-                  renderMode: "richText",
-                  confine: true,
-                  formatter: (p) => {
-                    if (!p?.[0]) return "";
-                    const i = p[0].dataIndex;
-                    return (
-                      names[i] +
-                      "  " +
-                      count(values[i]) +
-                      " / " +
-                      count(total) +
-                      "  ·  " +
-                      share(values[i])
-                    );
-                  },
-                },
-                series: [
-                  {
-                    ...bars(
-                      "Classified (%)",
-                      values.map((v, i) => ({
-                        value: ratio(v, total) ?? 0,
-                        itemStyle: { color: color(colors[i]), borderRadius: 4 },
-                      })),
-                    ),
-                    barWidth: 20,
-                    showBackground: true,
-                    backgroundStyle: { color: color("bg"), borderRadius: 4 },
-                    label: {
-                      show: true,
-                      position: "right",
-                      fontFamily: "monospace",
-                      color: color("ink"),
-                      formatter: (p) =>
-                        count(values[p.dataIndex]) + " (" + share(values[p.dataIndex]) + ")",
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-    );
-  };
+function rawPanels(mates, quality, x, label) {
+  if (!mates.some((rows) => rows.some((r) => r.raw_bases))) return [];
+  const options = mates.map((rows) => rawCycles(rows, quality, x));
+  const y = options.reduce((a, b) => (a.yAxis.max >= b.yAxis.max ? a : b)).yAxis;
+  const max = maximum(options.map((o) => o.xAxis.max));
+  return options.map((option, i) => {
+    option.yAxis = y;
+    option.xAxis.max = max;
+    const title = "R" + (i + 1);
+    return { title, caption: [label + " · " + title], option };
+  });
 }
 
 // A run of biased cycles at either end can dominate even the 95th percentile.
@@ -1585,90 +1162,126 @@ function profileScale(values, peak) {
   if (!target) return 1;
   return Math.min(100, 5 * niceStep((target * 1.05) / 5));
 }
+// Each mate has a rate plot and a separate strip for its denominator.
+// For comparisons the strip follows A. Hover reports counts for both placements.
 function profiles(panels, x, y, denominator, methylation, full = false) {
-  const length = maximum(panels.map((p) => p.rows.length));
-  if (!panels.some((p) => p.rows.some((r) => r.total))) return [];
+  const groups = panels.map((p) => (p.other ? [p.rows, p.other] : [p.rows]));
+  if (!groups.flat().some((rows) => rows.some((r) => r.total))) return [];
+  const strip = denominator + (groups.some((g) => g.length > 1) ? " · A" : "");
+  const length = maximum(groups.flat().map((rows) => rows.length));
   const cycles = Array.from({ length }, (_, i) => i + 1);
-  const data = panels.map(({ rows }) =>
-    cycles.map((n, i) => [n, rows[i] ? ratio(rows[i].n, rows[i].total) : null]),
+  const data = groups.map((group) =>
+    group.map((rows) =>
+      cycles.map((n, i) => [n, rows[i] ? ratio(rows[i].n, rows[i].total) : null]),
+    ),
   );
   function scales(first, last, panel) {
-    const start = Math.max(0, Math.ceil(first) - 1);
-    const stop = Math.floor(last);
+    const start = Math.max(0, Math.ceil(first) - 1),
+      stop = Math.floor(last);
     const retained = [],
       peaks = [];
     let depth = 0;
-    data.forEach((series, j) => {
+    data.forEach((group, j) => {
       let peak = 0;
-      for (const [n, v] of series.slice(start, stop)) {
-        if (v === null) continue;
-        peak = Math.max(peak, v);
-        depth = Math.max(depth, panels[j].rows[n - 1].total);
-        if (n > (panels[j].ignore || 0)) retained.push(v);
-      }
+      group.forEach((series, k) => {
+        for (const [n, v] of series.slice(start, stop)) {
+          if (v === null) continue;
+          peak = Math.max(peak, v);
+          if (!k) depth = Math.max(depth, panels[j].rows[n - 1].total);
+          if (n > (panels[j].ignore || 0)) retained.push(v);
+        }
+      });
       peaks.push(peak);
     });
     const top = full ? 100 : profileScale(retained, maximum(peaks));
-    const right = axis(denominator, 5 * Math.max(1, niceStep(depth / 5)), true);
-    right.splitLine = { show: false };
-    const left = axis(y, top);
-    right.nameTextStyle = { align: "right" };
+    const max = niceStep(Math.max(1, depth), true);
     return {
-      axes: [left, right],
-      note: peaks[panel] > top ? "Above scale · peak " + peaks[panel].toFixed(2) + "%" : "",
+      axes: [
+        { ...percentAxis(top), gridIndex: 0 },
+        {
+          ...axis(strip, max, true),
+          gridIndex: 1,
+          interval: max,
+          splitLine: { show: false },
+          nameGap: 8,
+          nameTextStyle: { ...text("ink-secondary"), align: "left" },
+        },
+      ],
+      note: peaks[panel] > top ? "Peak " + peaks[panel].toFixed(2) + "%" : "",
     };
   }
-  return panels.map(({ title, rows, ignore, caption }, j) => {
-    if (!rows.some((r) => r.total)) title += " · No observations";
-    const pct = {
-      ...line(y, data[j]),
-      showSymbol: true,
-      symbolSize: 4,
-      symbol: "circle",
-      showAllSymbol: true,
-    };
-    if (ignore)
-      pct.markArea = {
-        silent: true,
-        itemStyle: { color: color("amber"), opacity: 0.22 },
-        data: [[{ xAxis: 0.5 }, { xAxis: Math.min(length, ignore) + 0.5 }]],
-      };
-    const background = bars(
-      denominator,
-      cycles.map((n, i) => [n, rows[i]?.total ?? 0]),
-      "bars",
+  return panels.map(({ title, rows, ignore, caption, names }, j) => {
+    if (!groups[j].some((g) => g.some((r) => r.total))) title += " · No observations";
+    const series = data[j].map((values, k) =>
+      line(names?.[k] ?? y, values, k ? "rust" : "blue", k ? 1.5 : 2),
     );
-    background.yAxisIndex = 1;
+    if (ignore) {
+      const edge = Math.min(length, ignore) + 0.5;
+      series[0].markArea = {
+        silent: true,
+        itemStyle: { color: color("exclude") },
+        data: [[{ xAxis: 0.5 }, { xAxis: edge }]],
+      };
+      series[0].markLine = marker(edge, count(ignore) + " bp ignored", true);
+    }
     const scale = (first, last) => scales(first, last, j);
-    const [left, right] = scale(0.5, length + 0.5).axes;
-    return {
-      title,
-      caption,
-      scale,
-      option: plot({
-        min: 0.5,
-        max: length + 0.5,
-        x,
-        y: left,
-        right,
-        series: [background, pct],
-        tip: (i) => {
-          const { n, total } = rows[i] ?? { n: 0, total: 0 };
-          return (
-            "Position  " +
-            (i + 1) +
-            " bp\n" +
-            y +
-            "  " +
-            percent(n, total) +
-            "\n" +
-            (methylation
-              ? "M  " + count(n) + "    U  " + count(total - n) + "\nTotal  " + count(total)
-              : "Events  " + count(n) + "\n" + denominator + "  " + count(total))
-          );
-        },
-      }),
-    };
+    const option = plot({
+      min: 0.5,
+      max: length + 0.5,
+      x,
+      y: scale(0.5, length + 0.5).axes,
+      legend: series.length > 1,
+      series,
+      tip: (i) =>
+        "Position  " +
+        (i + 1) +
+        " bp\n" +
+        groups[j]
+          .map((group, k) => {
+            const { n, total } = group[i] ?? { n: 0, total: 0 };
+            return (
+              (names ? names[k] + " · " : "") +
+              y +
+              "  " +
+              percent(n, total) +
+              "\n" +
+              (methylation
+                ? "M  " + count(n) + "    U  " + count(total - n) + "    Total  " + count(total)
+                : "Events  " + count(n) + "    " + denominator + "  " + count(total))
+            );
+          })
+          .join("\n"),
+    });
+    const grid = { left: 44, right: 8, outerBoundsMode: "none" };
+    option.grid = [
+      { ...grid, top: series.length > 1 ? 34 : 24, bottom: 128 },
+      { ...grid, bottom: 46, height: 44 },
+    ];
+    option.xAxis = [
+      {
+        ...option.xAxis,
+        gridIndex: 0,
+        name: "",
+        axisLabel: { show: false },
+        axisTick: { show: false },
+      },
+      { ...option.xAxis, gridIndex: 1 },
+    ];
+    option.axisPointer = { link: [{ xAxisIndex: "all" }] };
+    Object.assign(option.dataZoom[0], { xAxisIndex: [0, 1], minValueSpan: Math.min(9, length) });
+    series.push({
+      ...line(
+        strip,
+        cycles.map((n, i) => [n, rows[i]?.total ?? 0]),
+        "support-line",
+        1,
+      ),
+      xAxisIndex: 1,
+      yAxisIndex: 1,
+      step: "middle",
+      areaStyle: { color: color("support"), opacity: 1 },
+    });
+    return { title, caption, scale, option };
   });
 }
 function coveragePlot(details) {
@@ -1691,21 +1304,19 @@ function coveragePlot(details) {
       const data = keys.filter((k) => k <= end).map((k, i) => [k, values[i]]);
       return [
         {
+          caption: [cumulative ? "Reference CpG cytosines covered at or above depth" : "CpG depth"],
           option: plot({
             min: 0.5,
             max: end + 0.5,
             x: "Depth (×)",
             y: cumulative
-              ? axis("Reference covered (%)", Math.min(100, 5 * niceStep(maximum(values) / 5)))
+              ? percentAxis(Math.min(100, 5 * niceStep(maximum(values) / 5)))
               : axis("CpG cytosines", undefined, true),
             series: [
               cumulative
                 ? {
-                    ...line("Coverage", data, "teal"),
+                    ...line("Coverage", data),
                     step: "middle",
-                    showSymbol: true,
-                    symbol: "circle",
-                    symbolSize: 6,
                   }
                 : bars("CpG cytosines", data),
             ],
@@ -1726,14 +1337,20 @@ function coveragePlot(details) {
         },
       ];
     });
-  tabs(byId("depth-tabs"), "View", ["Depth histogram", "Cumulative coverage (≥k×)"], draw);
+  tabs(byId("depth-tabs"), "View", ["Depth", "Cumulative"], draw);
+  if (range.tail) el(byId("depth-tabs"), "p", "note", range.tail);
   draw(0);
 }
 function mbiasPlot(mapping, execution) {
-  const box = card(byId("mbias"), "Methylation by position", "tall");
+  const box = byId("mbias");
+  el(
+    box,
+    "p",
+    "note",
+    "Methylation by position in the read, with the number of calls at each position below.",
+  );
   const controls = div(box, "controls");
-  const note = el(box, "p", "note");
-  const show = workspace(box, "m-bias");
+  const show = workspace(box, "m-bias", true, "mbias");
   let end = 0,
     context = 0,
     full = 0;
@@ -1745,7 +1362,8 @@ function mbiasPlot(mapping, execution) {
     const panels = (mapping.single_end ? ["r1"] : ["r1", "r2"]).map((mate, j) => ({
       title: mate.toUpperCase(),
       caption: [
-        mate.toUpperCase() +
+        "M-bias · " +
+          mate.toUpperCase() +
           " · " +
           ["CpG", "CHG", "CHH"][context] +
           " · " +
@@ -1759,36 +1377,53 @@ function mbiasPlot(mapping, execution) {
         return { n, total: n + c.c2t_u + c.g2a_u };
       }),
     }));
-    note.textContent =
-      "Line · methylation     /     Bars · observations" +
-      (panels.some((p) => p.ignore) ? "     /     Shading · excluded bases" : "");
     show(() =>
       profiles(
         panels,
         end ? "Distance from actual 3′ end (bp)" : "Position from 5′ end (bp)",
-        "Methylation (%)",
-        "M + U",
+        "Methylation",
+        ["CpG", "CHG", "CHH"][context] + " calls",
         true,
         full,
       ),
     );
   };
-  tabs(controls, "Read end", ["5′", "Actual 3′"], (i) => {
-    end = i;
-    draw();
-  });
-  tabs(controls, "Context", ["CpG", "CHG", "CHH"], (i) => {
-    context = i;
-    draw();
-  });
-  tabs(controls, "Y scale", ["Auto", "0–100%"], (i) => {
-    full = i;
-    draw();
-  });
+  tabs(
+    controls,
+    "Read end",
+    ["5′", "3′"],
+    (i) => {
+      end = i;
+      draw();
+    },
+    0,
+    true,
+  );
+  tabs(
+    controls,
+    "Context",
+    ["CpG", "CHG", "CHH"],
+    (i) => {
+      context = i;
+      draw();
+    },
+    0,
+    true,
+  );
+  tabs(
+    controls,
+    "Scale",
+    ["Auto", "0–100%"],
+    (i) => {
+      full = i;
+      draw();
+    },
+    0,
+    true,
+  );
   draw();
 }
 function renderAssay(mapping, execution) {
-  strandBalance(byId("strands"))(mapping.bisulfite_strands);
   if (execution.methylation_details) coveragePlot(execution.methylation_details);
   if (execution.mbias) mbiasPlot(mapping, execution);
 }
@@ -1825,24 +1460,21 @@ function histogramWindow(box, histogram, unit, redraw, fragment = false) {
   const { total, median, limit, last, tail } = histogramStats(histogram, fragment);
   let full = false;
   if (tail) {
-    const controls = div(box.querySelector(".head"), "actions tail");
-    const label = el(controls, "span", "note");
-    const toggle = button(controls, "Full range", () => {
+    const tools = div(box.querySelector(".head"), "actions");
+    const toggle = button(tools, "Full range", () => {
       full = !full;
-      mark();
+      toggle.textContent = full ? "Typical range" : "Full range";
       redraw();
     });
-    function mark() {
-      label.textContent = full
-        ? "Through " + count(last) + unit
-        : count(tail) + " beyond " + count(limit) + unit;
-      toggle.textContent = full ? "Typical range" : "Full range";
-    }
-    mark();
   }
-  return { total, median, end: () => (full ? last : limit) };
+  return {
+    total,
+    median,
+    end: () => (full ? last : limit),
+    tail: tail ? count(tail) + " beyond " + count(limit) + unit + "." : "",
+  };
 }
-function distribution(box, name, histogram, x, y, tone, resolved) {
+function distribution(box, name, histogram, x, y, resolved) {
   const keys = bins(histogram);
   const range = histogramWindow(box, histogram, resolved ? " bp" : " copies", draw, !!resolved);
   const { total, median } = range;
@@ -1852,162 +1484,120 @@ function distribution(box, name, histogram, x, y, tone, resolved) {
       box,
       "p",
       "note",
-      "Median " +
-        count(median) +
-        " bp · " +
-        count(known) +
-        " resolved physical lengths + " +
-        count(total - known) +
-        " eligible non-overlapping pair spans",
+      count(known) + " resolved lengths and " + count(total - known) + " pair spans. " + range.tail,
     );
   }
-  const show = workspace(box, name);
+  const show = workspace(box, name, true, resolved ? "hero" : "");
+  if (!resolved && range.tail) el(box, "p", "note", range.tail);
   function draw() {
     show(() => {
       if (!total) return [];
       const end = range.end();
       const data = keys.filter((k) => k <= end).map((k) => [k, histogram[k] || 0]);
-      return [
-        {
-          option: plot({
-            x,
-            max: end + 0.5,
-            y: axis(y, undefined, true),
-            series: [bars(y, data, tone)],
-            tip: (i) => {
-              const [k, v] = data[i];
-              const known = resolved?.[k] || 0;
-              return (
-                x +
-                "  " +
-                count(k) +
-                "\n" +
-                y +
-                "  " +
-                count(v) +
-                " / " +
-                count(total) +
-                "  ·  " +
-                percent(v, total) +
-                (resolved
-                  ? "\nResolved  " + count(known) + "    Pair spans  " + count(v - known)
-                  : "")
-              );
-            },
-          }),
+      const series = bars(y, data);
+      if (resolved) {
+        series.markLine = marker(median, "Median " + count(median) + " bp");
+        if (median > end * 0.7)
+          Object.assign(series.markLine.label, { align: "right", padding: [0, 6, 0, 0] });
+      } else if (data.length <= 8) {
+        series.label = {
+          show: true,
+          position: "top",
+          formatter: (p) => count(p.value[1]),
+          ...text("ink-secondary"),
+        };
+      }
+      const option = plot({
+        x,
+        min: 0.5,
+        max: end + 0.5,
+        y: axis(y, undefined, true),
+        series: [series],
+        tip: (i) => {
+          const [k, v] = data[i];
+          const known = resolved?.[k] || 0;
+          return (
+            x +
+            "  " +
+            count(k) +
+            "\n" +
+            y +
+            "  " +
+            count(v) +
+            " / " +
+            count(total) +
+            "  ·  " +
+            percent(v, total) +
+            (resolved ? "\nResolved  " + count(known) + "    Pair spans  " + count(v - known) : "")
+          );
         },
-      ];
+      });
+      if (resolved) option.xAxis.splitNumber = 8;
+      return [{ option }];
     });
   }
   draw();
 }
 function mappingCharts(mapping, molecules) {
   const grid = byId("mapping-plots");
-  const column = card(grid, "Placement", "wide");
-  const bar = div(column, "placement");
-  bar.setAttribute("data-plots", "");
-  const outcomes = div(column, "outcomes");
-  const tied = mapping.counts.equal_best_distinct_identity;
-  const parts = [
-    ["Mapped without tie", mapping.mapped - tied, "blue"],
-    ["Tied for best", tied, "amber"],
-    ["Unmapped", mapping.unmapped, "slate"],
-  ];
-  for (const [label, n, tone] of parts) {
-    const group = div(outcomes);
-    const p = el(group, "p");
-    el(p, "i", "dot").style.background = "var(--" + tone + ")";
-    el(p, "span", "", label);
-    el(group, "b", "number", count(n) + " (" + percent(n, mapping.fragments, 1) + ")");
-  }
-  workspace(
-    column,
-    "placement",
-    false,
-  )(() => [
-    {
-      caption: parts.map(
-        ([label, n]) => label + "   " + count(n) + " (" + percent(n, mapping.fragments, 1) + ")",
-      ),
-      option: {
-        grid: { left: 0, right: 0, top: 0, bottom: 0 },
-        xAxis: { type: "value", show: false, max: mapping.fragments || 1 },
-        yAxis: { type: "category", show: false, data: ["Input"] },
-        // A multiline tooltip needs more room than this narrow strip.
-        tooltip: {
-          trigger: "axis",
-          appendTo: document.body,
-          transitionDuration: 0,
-          hideDelay: 0,
-          backgroundColor: color("paper"),
-          borderColor: color("line"),
-          textStyle: { color: color("ink") },
-          formatter: () => {
-            const content = document.createElement("div");
-            for (const [label, n] of parts)
-              el(
-                content,
-                "div",
-                "",
-                label +
-                  "  " +
-                  count(n) +
-                  " / " +
-                  count(mapping.fragments) +
-                  "  ·  " +
-                  percent(n, mapping.fragments),
-              );
-            return content;
-          },
-        },
-        series: parts.map(([label, n, tone]) => ({
-          ...bars(label, [n], tone),
-          stack: "input",
-          barWidth: 14,
-        })),
-      },
-    },
-  ]);
-  const box = card(grid, "Mapping quality", molecules?.class_size_histogram ? "" : "wide");
-  el(box, "p", "", "MAPQ of mapped fragments before duplicate grouping");
+  const unit = mapping.single_end ? "Reads" : "Pairs";
+  const box = figure(grid, "Mapping quality");
   workspace(
     box,
     "mapq",
     false,
-  )(() => [
-    {
-      option: plot({
-        labels: mapping.fragment_mapq.map((_, i) => i),
-        x: "MAPQ",
-        y: axis("Fragments", undefined, true),
-        zoom: false,
-        series: [
-          { ...bars("Fragments", mapping.fragment_mapq), markLine: marker("x", 20, "MAPQ 20") },
-        ],
-        tip: (i) =>
-          "MAPQ  " +
-          i +
-          "\nFragments  " +
-          count(mapping.fragment_mapq[i]) +
-          " / " +
-          count(mapping.mapped) +
-          "  ·  " +
-          percent(mapping.fragment_mapq[i], mapping.mapped),
-      }),
-    },
-  ]);
+  )(() => {
+    if (!mapping.mapped) return [];
+    const option = plot({
+      min: -1,
+      max: 61,
+      x: "MAPQ",
+      y: axis(unit, undefined, true),
+      zoom: false,
+      series: [
+        {
+          ...bars(
+            unit,
+            mapping.fragment_mapq.map((v, i) => [i, v]),
+          ),
+          barWidth: 5,
+        },
+      ],
+      tip: (i) =>
+        "MAPQ  " +
+        i +
+        "\n" +
+        unit +
+        "  " +
+        count(mapping.fragment_mapq[i]) +
+        " / " +
+        count(mapping.mapped) +
+        "  ·  " +
+        percent(mapping.fragment_mapq[i], mapping.mapped),
+    });
+    option.xAxis.axisTick.customValues = option.xAxis.axisLabel.customValues = [
+      0, 10, 20, 30, 40, 50, 60,
+    ];
+    return [{ option }];
+  });
   if (molecules?.class_size_histogram) {
-    const copies = card(grid, "Copies per molecule");
+    const copies = figure(grid, "Copies per molecule");
+    distribution(
+      copies,
+      "copies",
+      molecules.class_size_histogram,
+      mapping.single_end ? "Reads per molecule" : "Read pairs per molecule",
+      "Molecules",
+    );
     el(
       copies,
       "p",
-      "",
+      "note",
       count(molecules.eligible_fragments) +
-        " eligible fragments  ·  " +
+        " eligible fragments · " +
         count(molecules.groups) +
         " molecules",
     );
-    distribution(copies, "copies", molecules.class_size_histogram, "Copies", "Molecules", "teal");
   }
 }
 // Convolve a four-bin moving average with a two-bin average. The kernel
@@ -2030,85 +1620,107 @@ function gcCurve(bins) {
 function readCharts(qc) {
   const parent = byId("reads");
   const mates = qc.r2 ? [qc.r1, qc.r2] : [qc.r1];
-  const controls = div(parent, "controls");
-  el(controls, "p", "", "Raw reads before trimming");
-  const grid = div(parent, "grid");
-  const quality = workspace(card(grid, "Mean quality by cycle"), "phred");
-  const composition = workspace(card(grid, "Base composition by cycle"), "bases");
-  const change = (index) => {
-    const mate = mates[index];
-    const rows = mate.raw_bases.map((raw_bases, i) => ({
+  const rows = mates.map((m) =>
+    m.raw_bases.map((raw_bases, i) => ({
       raw_bases,
-      bases: mate.bases[i],
-      phred_sum: mate.phred_sum[i],
-    }));
-    quality(() => (rows.length ? [{ option: rawCycles(rows, true) }] : []));
-    composition(() => (rows.length ? [{ option: rawCycles(rows, false) }] : []));
+      bases: m.bases[i],
+      phred_sum: m.phred_sum[i],
+    })),
+  );
+  el(parent, "p", "note", "Raw reads before trimming.");
+  const grid = div(parent, "pair");
+  const combined = (title, name, seriesFor, x, y, tip, max, min = 0) => {
+    workspace(
+      figure(grid, title),
+      name,
+    )(() => {
+      if (!max) return [];
+      const series = mates.map((m, j) =>
+        line("R" + (j + 1), seriesFor(m, j), j ? "rust" : "blue", j ? 1.5 : 2),
+      );
+      return [{ option: plot({ min, max, x, y: y(), series, legend: mates.length > 1, tip }) }];
+    });
   };
-  if (qc.r2) tabs(controls, "Raw mate", ["R1", "R2"], change);
-  change(0);
-  const gc = card(parent, "Read GC content");
+  const quality = rows.map((rs) =>
+    rs.map((r, i) => [i + 1, r.raw_bases ? r.phred_sum / r.raw_bases : null]),
+  );
+  const length = maximum(rows.map((r) => r.length));
+  combined(
+    "Mean base quality",
+    "phred",
+    (_, j) => quality[j],
+    "Cycle",
+    () => {
+      const peak = maximum(quality.map((s) => maximum(s.map((d) => d[1]))));
+      return phredAxis(peak);
+    },
+    (i) =>
+      "Cycle  " +
+      (i + 1) +
+      "\n" +
+      quality
+        .map(
+          (s, j) =>
+            "R" +
+            (j + 1) +
+            "  " +
+            (s[i]?.[1]?.toFixed(2) ?? "–") +
+            "  ·  " +
+            count(rows[j][i]?.raw_bases ?? 0) +
+            " bases",
+        )
+        .join("\n"),
+    length ? length + 0.5 : 0,
+    0.5,
+  );
   const totals = mates.map((m) => sum(m.gc_percent));
-  el(
-    gc,
-    "p",
-    "note",
-    "Smoothed curve · exact bin counts on hover  /  " +
+  combined(
+    "GC content of reads",
+    "read-gc",
+    (m) => gcCurve(m.gc_percent).map((n, i) => [i, n]),
+    "GC content (%)",
+    () => axis("", undefined, true),
+    (i) =>
+      "GC  " +
+      i +
+      "%\n" +
       mates
         .map(
           (m, j) =>
             "R" +
             (j + 1) +
-            "  ·  " +
+            "  " +
+            count(m.gc_percent[i]) +
+            " / " +
             count(totals[j]) +
-            " reads with A/C/G/T  ·  " +
-            count(m.no_canonical_bases) +
-            " without",
+            "  ·  " +
+            percent(m.gc_percent[i], totals[j]),
         )
-        .join("     /     "),
+        .join("\n"),
+    sum(totals) ? 100 : 0,
+  );
+  el(
+    grid.lastElementChild,
+    "p",
+    "note",
+    "Hover for exact counts on the smoothed curves. " +
+      mates.map((m, j) => count(m.no_canonical_bases) + " reads in R" + (j + 1)).join(" and ") +
+      " had no A, C, G or T.",
   );
   workspace(
-    gc,
-    "read-gc",
-  )(() => [
-    {
-      option: plot({
-        labels: qc.r1.gc_percent.map((_, i) => i),
-        x: "GC content (%)",
-        y: axis("Reads", undefined, true),
-        legend: mates.length > 1,
-        series: mates.map((m, i) => line("R" + (i + 1), gcCurve(m.gc_percent), colors[i])),
-        tip: (i) =>
-          "GC  " +
-          i +
-          "%\n" +
-          mates
-            .map(
-              (m, j) =>
-                "R" +
-                (j + 1) +
-                "  " +
-                count(m.gc_percent[i]) +
-                " / " +
-                count(totals[j]) +
-                "  ·  " +
-                percent(m.gc_percent[i], totals[j]),
-            )
-            .join("\n"),
-      }),
-    },
-  ]);
+    figure(parent, "Base composition"),
+    "bases",
+  )(() => rawPanels(rows, false, "Cycle", "Base composition"));
 }
 function renderReport() {
   const { mapping_summary: m, execution_summary: e } = report;
   mappingCharts(m, e.molecule_summary);
   distribution(
-    card(byId("length"), "Fragment length distribution", "tall"),
+    byId("length"),
     "fragment-length",
     m.insert_sizes,
     "Fragment length (bp)",
     "Fragments",
-    "blue",
     m.fragment_lengths.histogram,
   );
   readCharts(m.read_qc);

@@ -6,11 +6,11 @@ Open `citlali.html` for an overview. Keep `citlali.json` for comparisons across 
 
 ### Mapping and strand balance
 
-Inspect the placement counts and the MAPQ distribution together. The dashed line marks MAPQ 20. A large peak below it can indicate that many fragments have a reported location with limited support.
+Inspect the placement counts and the MAPQ distribution together. A large peak below MAPQ 20 can indicate that many fragments have a reported location with limited support.
 
-**Bisulfite Strand Balance** shows OT, CTOT, CTOB and OB for every methylation protocol. Compare OT and OB for a directional library, or CTOT and CTOB for PBAT. Percentages use classified fragments. Split placements, ties and low-confidence placements contribute to the separate unclassified count.
+**Bisulfite strands** shows OT, CTOT, CTOB and OB for every methylation protocol. Compare OT and OB for a directional library, or CTOT and CTOB for PBAT. Percentages use classified fragments. Split placements, ties and low-confidence placements contribute to the separate unclassified count.
 
-**Read QC** includes unmapped reads and bases removed during trimming. Switch mates to inspect mean Phred and base composition by cycle. The GC plot shows smoothed counts for both mates together. Hover for the exact count in each 1% bin. Conversion changes base composition, so interpret GC in the context of the library protocol.
+**Read quality** includes unmapped reads and bases removed during trimming. Compare mean Phred on the same axes and base composition in adjacent panels. The GC plot shows smoothed counts for both mates together. Hover for the exact count in each 1% bin. Conversion changes base composition, so interpret GC in the context of the library protocol.
 
 ### Conversion and controls
 
@@ -26,13 +26,13 @@ Look up controls by name in `execution_summary.per_contig.contigs` in the JSON. 
 
 The duplicate percentage uses fragments eligible for grouping. Check how many were eligible, how many groups remain and how many CpGs have sufficient molecular depth for your analysis. Deep read coverage can come from repeated sequencing of a small number of molecules. For assays with fixed boundaries, review the [RRBS guidance](map.md#rrbs) before interpreting apparent duplication.
 
-Switch from **Depth histogram** to **Cumulative coverage** to see the fraction of reference CpG cytosines covered at or above a chosen depth. The histogram starts at depth one. Both views count the forward and reverse cytosines separately.
+Switch from **Depth** to **Cumulative** to see the fraction of reference CpG cytosines covered at or above a chosen depth. The histogram starts at depth one. Both views count the forward and reverse cytosines separately.
 
 ### Physical length and end bias
 
 Compare the length distribution with the library size selection, allowing for adapters in any laboratory size measurement. The histogram combines resolved fragment lengths and outer 5′ spans of eligible disjoint pairs in 1 bp bins. A peak of short inserts predicts frequent read-through. The resolved subset remains available in `mapping_summary.fragment_lengths`.
 
-In **M-bias**, compare each end with the interior of the same mate and context. Hover over a position to inspect methylated and unmethylated counts. The bars show their sum. Auto scales both panels to the visible cycles and labels peaks above the axis. Choose **0–100%** to see every peak. A single noisy cycle with few observations is weak evidence for a cut. A sustained shift shared by the start of one mate and the far end of the other suggests a physical end effect. [Choose trim or ignore](read-ends.md) according to whether the bases affect placement.
+In **M-bias**, compare each end with the interior of the same mate and context. Hover over a position to inspect methylated and unmethylated counts. The strip below each curve shows their sum. Auto scales both panels to the visible cycles and labels peaks above the axis. Choose **0–100%** to see every peak. A single noisy cycle with few observations is weak evidence for a cut. A sustained shift shared by the start of one mate and the far end of the other suggests a physical end effect. [Choose trim or ignore](read-ends.md) according to whether the bases affect placement.
 
 ## Export
 

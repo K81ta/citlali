@@ -281,75 +281,165 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
 }
 
 fn render(r: &Report) -> String {
+    use web::count;
     let title = "Methylation end calibration";
-    let layout = if r.paired { "PE" } else { "SE" };
+    let layout = if r.paired { "Paired-end" } else { "Single-end" };
     let grouping = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
         MoleculeGroupingPolicy::None => "Off (fragments counted separately)",
     };
-    let adapter = web::kit(r.adapter_kit, r.adapter_mode);
+    let adapters = web::adapter_label(web::kit(r.adapter_kit, r.adapter_mode));
+    let direction = if r.directionality == "pbat" {
+        "PBAT"
+    } else {
+        r.directionality
+    };
+    let unit = match (r.paired, r.actual_pairs) {
+        (true, 1) => "read pair",
+        (false, 1) => "read",
+        (true, _) => "read pairs",
+        (false, _) => "reads",
+    };
+    let quantity = |n: usize, label: &str| {
+        let suffix = if n == 1 { "" } else { "s" };
+        format!("{} {label}{suffix}", count(n as u64))
+    };
+    let lengths = |[a, b, c, d]: [u32; 4]| {
+        if r.paired {
+            format!("{a},{b} / {c},{d}")
+        } else {
+            format!("{a} / {c}")
+        }
+    };
     let mut html = format!(
-        r#"<header id="overview" data-nav="Overview"><div class="kicker">Calibration report</div>
-<h1>{title}</h1><div class="meta"><span>{} · {layout} · CITLALI {}</span><span class="badge">Adapter · {adapter}</span></div>
-<p>3′ origin · {} &nbsp; / &nbsp; Duplicate grouping · {grouping}</p><dl class="stats">"#,
-        r.directionality,
-        env!("CARGO_PKG_VERSION"),
-        crate::report::three_prime_start(r.end_3p),
+        r#"<header id="overview" data-nav="Overview"><h1>{title}</h1>
+<p class="meta">{direction} · {layout} · {adapters} · first {} {unit} · {}, {} · CITLALI {}</p></header>
+<section class="interactive" id="diagnostics" data-nav="Read ends"><div class="head"><h2>Read ends</h2></div></section>
+<section id="settings" data-nav="Measured settings"><h2>Measured settings</h2><p class="note"></p>"#,
+        count(r.actual_pairs),
+        quantity(r.conditions.len(), "setting"),
+        quantity(r.placements.len(), "placement"),
+        env!("CARGO_PKG_VERSION")
     );
-    for (name, value) in [
-        ("Requested", r.requested_pairs),
-        ("Observed", r.actual_pairs),
-        ("Distinct placements", r.placements.len() as u64),
-        ("Tested settings", r.conditions.len() as u64),
-    ] {
-        write!(
-            html,
-            r#"<div><dt>{name}</dt><dd class="n">{}</dd></div>"#,
-            web::count(value)
-        )
-        .unwrap();
-    }
-    write!(html,r#"</dl><p class="note">Input prefix · first {} {}</p></header>
-<noscript><div class="scroll"><table><thead><tr><th>Placement</th><th>Mapped</th><th>OT</th><th>CTOT</th><th>CTOB</th><th>OB</th><th>Unclassified</th></tr></thead><tbody>"#,web::count(r.actual_pairs),r.units()).unwrap();
-    for (i, p) in r.placements.iter().enumerate() {
-        let d = &p.diagnostics;
-        let s = d.bisulfite_strands;
-        write!(html,"<tr><th>P{i}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",d.mapped,s.ot,s.ctot,s.ctob,s.ob,s.unclassified).unwrap();
-    }
-    html.push_str(
-        r#"</tbody></table></div></noscript>
-<section id="settings" data-nav="Measured settings"><h2>Measured Settings</h2></section>
-<section id="diagnostics" data-nav="End diagnostics"><h2>End Diagnostics</h2></section>
-<section id="strands" data-nav="Strand balance"><h2>Bisulfite Strand Balance</h2><div class="grid"></div></section>"#,
+    let rows: Vec<_> = r
+        .conditions
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut name = format!("C{i}");
+            for case in &c.names {
+                write!(name, " · {}", escape_html(case)).unwrap();
+            }
+            let calls = c.counts.methylated + c.counts.unmethylated;
+            vec![
+                name,
+                lengths(c.setting.trim),
+                lengths(c.setting.ignore),
+                count(r.placements[c.placement].diagnostics.mapped),
+                count(calls),
+                web::percent(c.counts.methylated, calls, 2),
+            ]
+        })
+        .collect();
+    web::number_table(
+        &mut html,
+        &[
+            "Setting",
+            "Trim 5′ / 3′",
+            "Ignore 5′ / 3′",
+            "Mapped",
+            "CpG calls",
+            "Methylation",
+        ],
+        &rows,
     );
+    html.push_str(r#"</section><section class="interactive" id="compare" data-nav="Comparison"><div class="head"><h2>Comparison</h2></div></section>"#);
     if r.comparisons.iter().any(|c| c.axis.is_some()) {
-        html.push_str(r#"<section id="effect" data-nav="Trimming"><h2>Measured Effect of Trimming</h2></section>"#);
+        html.push_str(r#"<section class="interactive" id="effect" data-nav="Trimming"><div class="head"><h2>Effect of trimming</h2></div></section>"#);
     }
-    html.push_str(r#"<section id="compare" data-nav="Compare settings"><h2>Compare Settings &amp; Production Command</h2></section>
-<section id="files" data-nav="Source files"><h2>Source TSV Files</h2><div class="card files">"#);
-    for filename in [
-        Some("calibrate.tsv"),
-        Some("calibrate-metadata.tsv"),
-        Some("calibrate-placements.tsv"),
-        Some("calibrate-cycles.tsv"),
-        Some("calibrate-distributions.tsv"),
-        (!r.sweep.is_empty()).then_some("calibrate-sweep.tsv"),
-        (!r.comparisons.is_empty()).then_some("calibrate-changes.tsv"),
+    html.push_str(r#"<section id="placements" data-nav="Placements"><h2>Placements</h2>"#);
+    let rows: Vec<_> = r
+        .placements
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let d = &p.diagnostics;
+            let s = d.bisulfite_strands;
+            vec![
+                format!("P{i}"),
+                lengths(p.trim),
+                count(d.mapped),
+                count(d.unmapped),
+                count(s.ot),
+                count(s.ctot),
+                count(s.ctob),
+                count(s.ob),
+                count(s.unclassified),
+            ]
+        })
+        .collect();
+    web::number_table(
+        &mut html,
+        &[
+            "Placement",
+            "Trim 5′ / 3′",
+            "Mapped",
+            "Unmapped",
+            "OT",
+            "CTOT",
+            "CTOB",
+            "OB",
+            "Unclassified",
+        ],
+        &rows,
+    );
+    html.push_str(r#"</section><section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#);
+    let files: Vec<_> = [
+        ("Measured settings", Some("calibrate.tsv")),
+        ("Metadata", Some("calibrate-metadata.tsv")),
+        ("Placements", Some("calibrate-placements.tsv")),
+        ("Read ends", Some("calibrate-cycles.tsv")),
+        ("Distributions", Some("calibrate-distributions.tsv")),
+        (
+            "Trimming",
+            (!r.sweep.is_empty()).then_some("calibrate-sweep.tsv"),
+        ),
+        (
+            "Changes",
+            (!r.comparisons.is_empty()).then_some("calibrate-changes.tsv"),
+        ),
     ]
     .into_iter()
-    .flatten()
-    {
-        write!(html, r#"<a href="{filename}"><code>{filename}</code></a>"#).unwrap();
-    }
-    write!(
-        html,
-        r#"</div></section><section id="details" data-nav="Details"><h2>Details</h2>
-<details class="card"><summary>Provenance and placements</summary><p>Reference · <code>{}</code></p>
-<p>FASTQ prefix · <code>{}</code></p><div id="placement-table"></div></details></section>"#,
-        escape_html(&r.reference),
-        escape_html(&r.prefix_id)
-    )
-    .unwrap();
+    .filter_map(|(label, file)| {
+        let file = file?;
+        Some((
+            label.to_owned(),
+            format!(r#"<a href="{file}"><code>{file}</code></a>"#),
+        ))
+    })
+    .collect();
+    web::table(&mut html, &files);
+    html.push_str("</div><div><h3>Settings</h3>");
+    web::table(
+        &mut html,
+        &[
+            (format!("Requested {}", r.units()), count(r.requested_pairs)),
+            (
+                "3′ lengths count from".into(),
+                crate::report::three_prime_start(r.end_3p).into(),
+            ),
+            ("Duplicate grouping".into(), grouping.into()),
+            (
+                "Reference".into(),
+                format!("<code>{}</code>", escape_html(&r.reference)),
+            ),
+            (
+                "FASTQ prefix".into(),
+                format!("<code>{}</code>", escape_html(&r.prefix_id)),
+            ),
+        ],
+    );
+    html.push_str("</div></div></section>");
     web::render(
         title,
         &html,
@@ -503,7 +593,7 @@ mod tests {
             3
         );
         assert_eq!(data["comparisons"][0]["molecular"]["transitions"][1][0], 1);
-        assert!(html.contains("Measured Effect of Trimming"));
+        assert!(html.contains("Effect of trimming"));
         assert!(!dir.path().join("calibrate-diagnostic.svg").exists());
         assert!(!dir.path().join("calibrate-comparison.svg").exists());
         r.molecule_grouping = MoleculeGroupingPolicy::None;
