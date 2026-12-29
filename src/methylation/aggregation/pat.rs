@@ -84,14 +84,19 @@ impl<'a> PatOutput<'a> {
 
     /// Called CpGs in canonical forward coordinates, sorted and deduplicated
     /// on this contig by the caller. Only gaps between calls become dots.
-    pub(super) fn push_molecule(&mut self, contig: u64, calls: &[(u64, u8)]) -> Result<(), String> {
-        let Some((&(first, base), remaining)) = calls.split_first() else {
+    pub(super) fn push_molecule(
+        &mut self,
+        contig: u64,
+        calls: impl IntoIterator<Item = (u64, u8)>,
+    ) -> Result<(), String> {
+        let mut calls = calls.into_iter();
+        let Some((first, base)) = calls.next() else {
             return Ok(());
         };
         let start = self.rank.ordinal(contig, first)?;
         let mut pattern = vec![base];
         let mut previous = first;
-        for &(coordinate, base) in remaining {
+        for (coordinate, base) in calls {
             if coordinate <= previous {
                 return Err("PAT calls are not strictly coordinate-sorted".into());
             }
@@ -462,16 +467,14 @@ mod tests {
             };
             let path = dir.join(format!("{name}.pat.gz"));
             let mut output = PatOutput::new(reference, path, 6, &config, &memory, &spill).unwrap();
-            output.push_molecule(1, &[(1, b'T'), (4, b'C')]).unwrap();
+            output.push_molecule(1, [(1, b'T'), (4, b'C')]).unwrap();
             for _ in 0..2 {
-                output
-                    .push_molecule(0, &[(511, b'C'), (516, b'T')])
-                    .unwrap();
+                output.push_molecule(0, [(511, b'C'), (516, b'T')]).unwrap();
             }
             for _ in 0..2 {
-                output.push_molecule(0, &[(514, b'C')]).unwrap();
+                output.push_molecule(0, [(514, b'C')]).unwrap();
             }
-            output.push_molecule(0, &[]).unwrap();
+            output.push_molecule(0, []).unwrap();
             let stats = output.finish(1).unwrap();
             assert_eq!(
                 (stats.molecules, stats.patterns, stats.skipped_long),
@@ -594,7 +597,7 @@ mod tests {
         )
         .unwrap();
         let last = 2 * MAX_PATTERN_CPGS as u64;
-        output.push_molecule(0, &[(0, b'C'), (last, b'T')]).unwrap();
+        output.push_molecule(0, [(0, b'C'), (last, b'T')]).unwrap();
         let stats = output.finish(1).unwrap();
         assert_eq!(
             (stats.molecules, stats.patterns, stats.skipped_long),
@@ -644,7 +647,7 @@ mod tests {
                 output
                     .push_molecule(
                         0,
-                        &[
+                        [
                             (c0, if i % 2 == 0 { b'C' } else { b'T' }),
                             (c1, b'C'),
                             (c2, b'T'),

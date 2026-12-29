@@ -207,32 +207,42 @@ impl MoleculeKey {
         Self::Pair(ends)
     }
 
+    pub(crate) const MARKER_BYTES: usize = Self::END_BYTES + 1;
+    // A pair adds a second endpoint, a single read at most a tag and a u64.
+    pub(crate) const MAX_BYTES: usize = Self::MARKER_BYTES + Self::END_BYTES;
+
     /// Keys with the same first end sort together, pairs before a fragment
-    /// with only that mate placed.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + 2 * Self::END_BYTES);
-        match self {
-            Self::Pair([first, second]) => {
-                first.encode(KeyKind::Complete, &mut bytes);
-                second.encode_end(&mut bytes);
+    /// with only that mate placed. Only the used prefix enters the sort.
+    pub(crate) fn encode(&self) -> ([u8; Self::MAX_BYTES], u8) {
+        let mut bytes = [0; Self::MAX_BYTES];
+        let (first, tail) = bytes.split_at_mut(Self::MARKER_BYTES);
+        let len = match self {
+            Self::Pair([first_end, second]) => {
+                first_end.encode(KeyKind::Complete, first);
+                second.encode_end(tail);
+                Self::MAX_BYTES
             }
-            Self::OneMate(end) => end.encode(KeyKind::OneMate, &mut bytes),
+            Self::OneMate(end) => {
+                end.encode(KeyKind::OneMate, first);
+                Self::MARKER_BYTES
+            }
             Self::SingleEnd(end, length) => {
-                end.encode(KeyKind::Complete, &mut bytes);
+                end.encode(KeyKind::Complete, first);
                 // The tag keeps an unknown length apart from every known one.
-                bytes.push(u8::from(length.is_some()));
-                bytes.extend_from_slice(&length.unwrap_or(0).to_be_bytes());
+                tail[0] = u8::from(length.is_some());
+                tail[1..9].copy_from_slice(&length.unwrap_or(0).to_be_bytes());
+                Self::MARKER_BYTES + 9
             }
-        }
-        bytes
+        };
+        (bytes, len as u8)
     }
 
     /// Marks the second end of a pair, which its own key does not start with.
-    pub(crate) fn second_end_marker(&self) -> Option<Vec<u8>> {
+    pub(crate) fn second_end_marker(&self) -> Option<[u8; Self::MARKER_BYTES]> {
         let Self::Pair([_, second]) = self else {
             return None;
         };
-        let mut bytes = Vec::with_capacity(1 + Self::END_BYTES);
+        let mut bytes = [0; Self::MARKER_BYTES];
         second.encode(KeyKind::PairEnd, &mut bytes);
         Some(bytes)
     }
@@ -243,20 +253,18 @@ impl MoleculeKey {
 }
 
 impl MoleculeEndpoint {
-    fn encode(self, kind: KeyKind, bytes: &mut Vec<u8>) {
-        self.encode_end(bytes);
-        bytes.push(kind as u8);
+    fn encode(self, kind: KeyKind, bytes: &mut [u8]) {
+        self.encode_end(&mut bytes[..MoleculeKey::END_BYTES]);
+        bytes[MoleculeKey::END_BYTES] = kind as u8;
     }
 
-    fn encode_end(self, bytes: &mut Vec<u8>) {
-        let start = bytes.len();
-        let role = self.role.map_or(0, |role| role as u8);
-        bytes.extend_from_slice(&[role, chemistry_byte(self.chemistry)]);
-        bytes.extend_from_slice(&self.contig_id.to_be_bytes());
-        bytes.push(u8::from(self.orientation == GenomicOrientation::Reverse));
+    fn encode_end(self, bytes: &mut [u8]) {
+        bytes[0] = self.role.map_or(0, |role| role as u8);
+        bytes[1] = chemistry_byte(self.chemistry);
+        bytes[2..10].copy_from_slice(&self.contig_id.to_be_bytes());
+        bytes[10] = u8::from(self.orientation == GenomicOrientation::Reverse);
         // Flipping the sign bit makes the byte order the numeric order.
-        bytes.extend_from_slice(&(self.unclipped_5p ^ i64::MIN).to_be_bytes());
-        debug_assert_eq!(bytes.len() - start, MoleculeKey::END_BYTES);
+        bytes[11..].copy_from_slice(&(self.unclipped_5p ^ i64::MIN).to_be_bytes());
     }
 }
 
@@ -506,7 +514,7 @@ mod tests {
             assert_eq!(marker, dna(swapped(pair)).second_end_marker().unwrap());
             // The key starts with one end and the marker with the other.
             assert_ne!(
-                dna(pair).encode()[..MoleculeKey::END_BYTES],
+                dna(pair).encode().0[..MoleculeKey::END_BYTES],
                 marker[..MoleculeKey::END_BYTES]
             );
             keys.push(dna(pair).encode());
@@ -557,18 +565,23 @@ mod tests {
                 ReadRole::R1
             };
             clip(&mut one, other, u64::MAX);
-            let one = key(&one).encode();
+            let (one, len) = key(&one).encode();
+            assert_eq!(len, 20);
+            let one = &one[..usize::from(len)];
             let marker = key(&pair).second_end_marker().unwrap();
+            let (bytes, len) = key(&pair).encode();
+            assert_eq!(len, 39);
+            assert_eq!(marker.len(), 20);
             let shared = match role {
-                ReadRole::R1 => key(&pair).encode(),
-                ReadRole::R2 => marker,
+                ReadRole::R1 => &bytes[..usize::from(len)],
+                ReadRole::R2 => &marker[..],
             };
             assert_eq!(
                 one[..MoleculeKey::END_BYTES],
                 shared[..MoleculeKey::END_BYTES]
             );
             assert!(shared < one);
-            assert!(MoleculeKey::is_one_mate(&one) && !MoleculeKey::is_one_mate(&shared));
+            assert!(MoleculeKey::is_one_mate(one) && !MoleculeKey::is_one_mate(shared));
         }
     }
 
@@ -582,7 +595,9 @@ mod tests {
                     paired,
                 );
                 record.physical.fragment_length = length;
-                key(&record).encode()
+                let encoded = key(&record).encode();
+                assert_eq!(encoded.1, if paired { 39 } else { 29 });
+                encoded
             };
             let mut keys: Vec<_> = [None, Some(0), Some(72), Some(88)]
                 .map(with_length)

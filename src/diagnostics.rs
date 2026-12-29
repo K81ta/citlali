@@ -486,7 +486,7 @@ pub(crate) struct AcceptanceTally {
 
 impl AcceptanceTally {
     /// Every base of the template lacks a coordinate until `add` finds it.
-    pub(crate) fn new(record: &FragmentRecord) -> Self {
+    pub(crate) fn new<B: std::ops::Deref<Target = [u8]>>(record: &FragmentRecord<B>) -> Self {
         Self {
             without_coordinate: (ReadRole::ALL.into_iter())
                 .map(|role| record.raw_template_end(role))

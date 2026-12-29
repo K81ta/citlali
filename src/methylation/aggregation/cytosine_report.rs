@@ -69,12 +69,14 @@ impl<'a> Trinucleotides<'a> {
     fn load(&mut self, contig: &'a ContigRecord, position: u64) -> Result<(), String> {
         self.start = position.saturating_sub(FLANK);
         let end = position.saturating_add(WINDOW).min(contig.base_length);
-        self.bases = self
-            .reference
-            .sequence_by_internal_id(
+        self.bases.clear();
+        self.reference
+            .append_sequence(
                 contig.internal_id,
                 self.start,
                 end.saturating_sub(self.start),
+                &mut self.bases,
+                std::convert::identity,
             )
             .map_err(|error| error.to_string())?;
         self.contig = Some(contig);

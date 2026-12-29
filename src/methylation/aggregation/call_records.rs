@@ -48,9 +48,6 @@ impl SortRecordCodec<Row> for Codec {
     fn encode_record(&self, row: &Row, out: &mut SortEncoder<'_>) -> Result<(), postcard::Error> {
         out.postcard(row)
     }
-    fn decode_record(&self, encoded: &[u8]) -> Result<Row, String> {
-        postcard::from_bytes(encoded).map_err(|e| e.to_string())
-    }
 }
 
 pub(crate) struct CallRecords<'a> {
@@ -78,22 +75,16 @@ impl<'a> CallRecords<'a> {
     }
     pub(super) fn finish(self, path: &Path) -> Result<(), String> {
         let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
-        let mut scratch = Vec::new();
         self.rows
-            .finish(|row| write_row(&mut writer, &row, &mut scratch))
+            .finish_borrowed(|_, _, payload| {
+                writer
+                    .write_all(&(payload.len() as u64).to_le_bytes())
+                    .and_then(|()| writer.write_all(payload))
+                    .map_err(|e| e.to_string())
+            })
             .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())
     }
-}
-
-/// `scratch` keeps its allocation from row to row.
-fn write_row(writer: &mut impl Write, row: &Row, scratch: &mut Vec<u8>) -> Result<(), String> {
-    scratch.clear();
-    *scratch = postcard::to_extend(row, std::mem::take(scratch)).map_err(|e| e.to_string())?;
-    writer
-        .write_all(&(scratch.len() as u64).to_le_bytes())
-        .and_then(|()| writer.write_all(scratch))
-        .map_err(|e| e.to_string())
 }
 
 /// Reading one record at a time bounds memory by one representative's evidence,

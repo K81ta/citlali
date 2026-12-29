@@ -1,7 +1,9 @@
 //! Prepare each mapped fragment on its mapping worker, but publish only in input
 //! order. Serial runs bypass the chunk representation entirely.
 use crate::fragment_record::artifact::{ArtifactWriter, EncodedRecords};
-use crate::fragment_record::{CapturedFragmentRecord, MappingSummary, RunSemanticCatalog};
+use crate::fragment_record::{
+    CapturedFragmentRecord, FragmentRecord, MappingSummary, RunSemanticCatalog,
+};
 use crate::input::FastqInput;
 use crate::mapper::runtime::{
     open_input, run_ordered, ChunkPreparation, MapperRunContext, MappingInput, OrderedSink,
@@ -41,31 +43,14 @@ struct PreparedChunk<'a> {
 impl Preparer<'_> {
     fn prepare_live(
         &self,
-        captured: CapturedFragmentRecord<&[u8]>,
+        record: &FragmentRecord<&[u8]>,
         meth: Option<&mut EvidenceBuilder<'_>>,
         scratch: &mut ProjectionScratch,
     ) -> Result<PreparedRecord, String> {
-        let record = captured.into_record();
-        let prepared = self.prepare(&record, &mut scratch.bam)?;
-        let rows = if let Some(builder) = meth {
-            // EvidenceBuilder still requires an owned FragmentRecord. Reuse
-            // the storage only at that boundary, after BAM and v9 encoding.
-            let mut buffers = scratch.bytes.iter_mut();
-            let owned = record.map_bytes(|slice| {
-                let buf = buffers.next().unwrap();
-                buf.clear();
-                buf.extend_from_slice(slice);
-                std::mem::take(buf)
-            });
-            let rows = self
-                .grouping
-                .prepare(&owned, Some(|| builder.prepare(&owned)))?;
-            let mut buffers = scratch.bytes.iter_mut();
-            owned.map_bytes(|buf| *buffers.next().unwrap() = buf);
-            rows
-        } else {
-            self.grouping.prepare(&record, None::<fn() -> _>)?
-        };
+        let prepared = self.prepare(record, &mut scratch.bam)?;
+        let rows = self
+            .grouping
+            .prepare(record, meth.map(|builder| || builder.prepare(record)))?;
         Ok(prepared.with_grouping(rows))
     }
 }
@@ -130,7 +115,7 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
         crate::diagnostics::record(&captured);
         let prepared = self
             .preparer
-            .prepare_live(captured, chunk.meth.as_mut(), scratch)
+            .prepare_live(record, chunk.meth.as_mut(), scratch)
             .map_err(RuntimeError::Sink)?;
         chunk.rows_bytes = chunk.rows_bytes.saturating_add(prepared.rows.heap_bytes());
         let required = fixed
@@ -181,7 +166,7 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
         crate::diagnostics::record(&captured);
         let preparer = self.downstream.preparer();
         let meth = self.downstream.meth.as_mut().map(|m| m.builder());
-        let prepared = preparer.prepare_live(captured, meth, scratch)?;
+        let prepared = preparer.prepare_live(&captured.into_record(), meth, scratch)?;
         self.downstream.push_prepared(prepared)
     }
 
