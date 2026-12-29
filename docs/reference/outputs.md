@@ -18,6 +18,8 @@ Paths below are relative to `-o` unless stated otherwise. Both `run` and `export
 
 ## Reports
 
+The interactive HTML reports embed Apache ECharts and the data they display. Open them offline and use **Export** to save a view as SVG or PNG. The initial theme follows your system. Hold Ctrl while scrolling to zoom, drag to pan and use **Reset** to return to the starting view. Ordinary scrolling moves the page. Fragment length, copies per molecule and CpG depth initially show at least 99.5% of observations. Choose **Full range** to include the tail. A static summary remains available without JavaScript.
+
 With the same inputs, analysis settings and CITLALI version, changing the thread count, memory budget, or output directory leaves `citlali.json` and `citlali.html` byte-for-byte identical. The CLI prints elapsed time to standard error. The reports omit runtime and memory measurements, output checksums and internal file format versions.
 
 In `citlali.json`, `execution_summary` names output files relative to the report directory. For `export`, `artifact` gives only the input archive’s filename. The archive stays in its original directory. The reference identity appears in `mapping_summary.reference_identity` and under **Settings** in the HTML report.
@@ -66,6 +68,10 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | `fragments`, `mapped`, `unmapped` | Counts of input pairs or single reads |
 | `methylation_directionality` | Selected library orientation for methylation |
 | `adapter_selection` | Selection `mode`, decision `status`, selected `kit` (null if none), `sampled_fragments` and per-kit `votes`. See `adapter_candidates` for the sequences used after mate overrides. |
+| `read_qc.r1`, `read_qc.r2` | Raw cycle counts (`raw_bases`), Phred sums (`phred_sum`) and `bases` in A, C, G, T, other order. Array index zero is the first cycle. R2 is present for paired input. |
+| `read_qc.r1.gc_percent`, `read_qc.r2.gc_percent` | Read counts at rounded GC percentages from 0 to 100, using A+C+G+T as the denominator. Reads without canonical bases count separately in `no_canonical_bases`. |
+| `insert_sizes` | Mapped fragments by exact length in bp, combining resolved lengths with unclipped outer spans for untied, disjoint inward pairs with a single placement and one alignment per mate |
+| `outer_5p_spans` | Eligible unresolved pairs in 10 bp bins with overflow above 1,000 bp |
 | `fragment_lengths.resolved`, `fragment_lengths.median_bp` | Number with known physical length and median of that subset |
 | `bisulfite_strands` | Counts keyed by `ot`, `ob`, `ctot`, `ctob` and `unclassified` |
 
@@ -84,3 +90,17 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | `methylation_details.context_calls` | Each of `cg`, `chg` and `chh` provides `methylated`, `unmethylated` and `no_call` |
 | `per_contig.contigs[]` | Each entry has `name`, `mapped_fragments` and optional `context_calls` |
 | `mbias.pre_exclusion`, `mbias.far_end` | Profiles by 1-based distance from the read start or actual fragment end, then by mate (`r1`, `r2`) |
+
+## Calibration reports
+
+`calibrate meth` writes the offline `calibrate.html` and links to the following tab-separated files. Changing only ignore lengths reuses a placement, including its strand counts. Download figures from the report controls.
+
+| File | Contents |
+| --- | --- |
+| `calibrate-metadata.tsv` | Protocol, selected adapter kit, reference and prefix identities, requested and observed input counts, grouping and 3′ origin |
+| `calibrate.tsv` | Settings, placement IDs, CpG counts and production argument arrays |
+| `calibrate-placements.tsv` | Trim values, placement counts and one vote per mapped fragment for OT, CTOT, CTOB, OB or unclassified |
+| `calibrate-cycles.tsv` | Raw quality and base counts, M-bias, clipping and mismatch denominators and counts by mate and end |
+| `calibrate-distributions.tsv` | Physical fragment lengths, boundary support and contig counts |
+| `calibrate-sweep.tsv` | Trim lengths and condition IDs when a sweep was requested |
+| `calibrate-changes.tsv` | Placement changes, matched call transitions and unmatched counts when comparisons were measured |

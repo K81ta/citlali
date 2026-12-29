@@ -1,5 +1,6 @@
 //! JSON and HTML views of a completed workflow.
 mod html;
+pub(crate) mod web;
 
 use crate::fragment_record::{
     AdapterCandidateSummary, End3p, FragmentEndIntervals, MappingCounts, MoleculeGroupingPolicy,
@@ -39,6 +40,9 @@ pub struct MappingReport {
     pub mapped: u64,
     pub unmapped: u64,
     pub counts: MappingCounts,
+    pub read_qc: ReadQc,
+    /// Resolved physical lengths and eligible disjoint outer spans, in bp.
+    pub insert_sizes: BTreeMap<u64, u64>,
     pub fragment_lengths: FragmentLengthReport,
     /// Mapped fragments by placement MAPQ, before duplicate grouping.
     pub fragment_mapq: Vec<u64>,
@@ -55,6 +59,40 @@ pub struct MappingReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_selection: Option<crate::fragment_record::AdapterSelection>,
     pub sample_library: SampleLibraryReport,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReadQc {
+    pub r1: MateQc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2: Option<MateQc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MateQc {
+    pub raw_bases: Vec<u64>,
+    pub phred_sum: Vec<u64>,
+    /// A, C, G, T and other bases at each raw cycle.
+    pub bases: Vec<[u64; 5]>,
+    #[serde(serialize_with = "serialize_gc")]
+    pub gc_percent: [u64; 101],
+    pub no_canonical_bases: u64,
+}
+
+fn serialize_gc<S: serde::Serializer>(bins: &[u64; 101], serializer: S) -> Result<S::Ok, S::Error> {
+    bins.as_slice().serialize(serializer)
+}
+
+impl Default for MateQc {
+    fn default() -> Self {
+        Self {
+            raw_bases: vec![],
+            phred_sum: vec![],
+            bases: vec![],
+            gc_percent: [0; 101],
+            no_canonical_bases: 0,
+        }
+    }
 }
 
 /// Each mapped fragment has one count, before duplicate grouping.
@@ -258,6 +296,8 @@ mod tests {
                     equal_best_distinct_identity: 1,
                     ..Default::default()
                 },
+                read_qc: Default::default(),
+                insert_sizes: Default::default(),
                 fragment_lengths: FragmentLengthReport::default(),
                 fragment_mapq: vec![0; FRAGMENT_MAPQ_BINS],
                 outer_5p_spans: Some(vec![0; OUTER_5P_BINS]),
@@ -342,24 +382,48 @@ mod tests {
     }
 
     #[test]
+    fn methylation_dashboard_embeds_the_same_data_with_or_without_quantification() {
+        let mut report = test_report();
+        report.mode = "meth";
+        report.mapping_summary.methylation_directionality = Some("pbat");
+        report.mapping_summary.bisulfite_strands = Some(Default::default());
+        let html = html::render(&report);
+        assert!(html.contains("<h3>Bisulfite strands</h3>"));
+        assert!(!html.contains("<h2>M-bias</h2>"));
+        report.execution_summary.methylation_details = Some(Default::default());
+        report.execution_summary.mbias = Some(Default::default());
+        let html = html::render(&report);
+        assert!(html.contains("<h2>M-bias</h2>"));
+        assert_eq!(
+            web::check_document(&html),
+            serde_json::to_value(&report).unwrap()
+        );
+    }
+
+    #[test]
     fn html_renders_typed_values_and_escapes_untrusted_metadata() {
         let report = test_report();
         let html = html::render(&report);
-        assert!(html.contains("Read pairs</dt><dd class=\"n\">4<"));
+        assert!(html.contains("Input</dt><dd class=\"n\">4<"));
         assert!(html.contains("Mapped</dt><dd class=\"n\">75.0%<"));
-        assert!(html.contains("Mapped without a detected tie</th><td>2</td><td>50.0%</td>"));
-        assert!(html.contains("Mapped with placements tied for best</th><td>1</td><td>25.0%</td>"));
+        assert!(html.contains("Mapped without tie</th><td>2</td><td>50.0%</td>"));
+        assert!(html.contains("Tied for best</th><td>1</td><td>25.0%</td>"));
         assert!(!html.contains("Run time"));
         assert!(!html.contains("Mapping threads") && !html.contains("Methylation"));
         assert!(html.contains("<h1>A &amp; B</h1>"));
         assert!(html.contains("&lt;script&gt;"));
-        assert!(!html.contains("<script>"));
-        assert!(html.contains("R1 0, R2 0 bases"));
+        assert!(!html.contains("<script>alert"));
+        assert_eq!(html, html::render(&report));
+        assert_eq!(
+            web::check_document(&html),
+            serde_json::to_value(&report).unwrap()
+        );
+        assert!(html.contains("Trim 5′</th><td>0</td><td>0</td>"));
         let mut single = report;
         single.mapping_summary.single_end = true;
         let html = html::render(&single);
-        assert!(html.contains("Reads</dt>"));
-        assert!(html.contains("Trimmed at the read start (5′)</th><td>0 bases"));
-        assert!(!html.contains("R2 0 bases"));
+        assert!(html.contains("Reads</th>"));
+        assert!(html.contains("Trim 5′</th><td>0</td></tr>"));
+        assert!(!html.contains("R2 (bp)"));
     }
 }

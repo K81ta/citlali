@@ -21,7 +21,7 @@ use crate::reference::CanonicalReference;
 const ENDS: [&str; 4] = ["5p", "ordinary-3p", "read-through-3p", "raw-3p"];
 const MATES: [&str; 2] = ["R1", "R2"];
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(super) struct DiagnosticCycle {
     pub mate: &'static str,
     pub end: &'static str,
@@ -37,8 +37,9 @@ pub(super) struct DiagnosticCycle {
     pub raw_bases: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(super) struct DiagnosticCounts {
+    pub bisulfite_strands: crate::report::BisulfiteStrandCounts,
     pub pairs: u64,
     pub mapped: u64,
     pub unmapped: u64,
@@ -50,7 +51,7 @@ pub(super) struct DiagnosticCounts {
     pub contigs: BTreeMap<String, u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(super) struct FragmentLengths {
     pub known: BTreeMap<u64, u64>,
     pub separated: u64,
@@ -74,7 +75,7 @@ impl FragmentLengths {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub(super) struct PlacementDelta {
     pub gained: u64,
     pub lost: u64,
@@ -296,13 +297,7 @@ impl InputCycles {
             let Some(read) = read else { continue };
             let bins = &mut self.0[role.index()];
             for (raw, (&base, &quality)) in read.sequence.iter().zip(&read.quality).enumerate() {
-                let nucleotide = match base.to_ascii_uppercase() {
-                    b'A' => 0,
-                    b'C' => 1,
-                    b'G' => 2,
-                    b'T' => 3,
-                    _ => 4,
-                };
+                let nucleotide = super::super::read_qc::nucleotide(base);
                 for (end, bp) in [(0, raw + 1), (3, read.sequence.len() - raw)] {
                     let point = bin(bins, role, end, bp);
                     point.bases[nucleotide] += 1;
@@ -338,6 +333,9 @@ impl PlacementDiagnostics {
         reference: &CanonicalReference,
     ) -> Result<(), String> {
         let mapped = record.state() == MappingState::Mapped;
+        if let Some(vote) = super::super::strands::BisulfiteStrand::vote(record) {
+            self.counts.bisulfite_strands.observe(vote);
+        }
         self.counts.pairs += 1;
         self.counts.mapped += u64::from(mapped);
         self.counts.unmapped += u64::from(!mapped);

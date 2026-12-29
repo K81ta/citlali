@@ -89,6 +89,16 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         }
         let placements = fs::read_to_string(out.join("calibrate-placements.tsv")).unwrap();
         assert_eq!(placements.lines().count(), 2);
+        let row: Vec<_> = placements.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(
+            row[6].parse::<u64>().unwrap(),
+            row[9..]
+                .iter()
+                .map(|n| n.parse::<u64>().unwrap())
+                .sum::<u64>()
+        );
+        assert!(metadata.contains("directionality\t"));
+        assert!(metadata.contains("adapter_kit\t"));
         assert_eq!(
             placements
                 .lines()
@@ -110,7 +120,6 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
             files,
             [
                 "calibrate-cycles.tsv",
-                "calibrate-diagnostic.svg",
                 "calibrate-distributions.tsv",
                 "calibrate-metadata.tsv",
                 "calibrate-placements.tsv",
@@ -135,10 +144,29 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
             }
         );
         let html = fs::read_to_string(out.join("calibrate.html")).unwrap();
-        assert!(html.contains("End profiles before additional ignore"));
-        assert!(html.contains("Measured settings"));
-        assert!(!html.contains("Matched-input comparisons"));
-        assert!(!html.contains("Compare with <select"));
+        assert!(html.contains("<h2>Read ends</h2>"));
+        assert!(html.contains("<h2>Placements</h2>"));
+        assert!(!html.contains("<h2>Effect of trimming</h2>"));
+        assert!(html.contains(r#"href="calibrate-cycles.tsv""#));
+        assert!(!html.contains(r#"href="calibrate-changes.tsv""#));
+        let data: Value = serde_json::from_str(
+            html.split_once(r#"id="citlali-report-data">"#)
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert_eq!(data["paired"], paired);
+        assert_eq!(data["placements"].as_array().unwrap().len(), 1);
+        let counts = &data["placements"][0]["diagnostics"]["bisulfite_strands"];
+        for (key, n) in ["ot", "ctot", "ctob", "ob", "unclassified"]
+            .into_iter()
+            .zip(&row[9..])
+        {
+            assert_eq!(counts[key], n.parse::<u64>().unwrap());
+        }
     }
 
     let trim = screen(
@@ -170,8 +198,12 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         ["r2-5p\t0\t0", "r2-5p\t2\t1"]
     );
 
-    let comparison = fs::read_to_string(trim.join("calibrate-comparison.svg")).unwrap();
-    assert!(comparison.contains("Fixed ignore: 5′ 4,2; 3′ 1,0 bp (R1,R2)"));
+    let html = fs::read_to_string(trim.join("calibrate.html")).unwrap();
+    assert!(html.contains("<h2>Effect of trimming</h2>"));
+    assert!(html.contains(r#"href="calibrate-sweep.tsv""#));
+    assert!(html.contains(r#"href="calibrate-changes.tsv""#));
+    assert!(!trim.join("calibrate-comparison.svg").exists());
+    assert!(!trim.join("calibrate-diagnostic.svg").exists());
     let changes = fs::read_to_string(trim.join("calibrate-changes.tsv")).unwrap();
     assert!(changes.contains("\tr2-5p\tfrom_zero\t"));
     let assert_edges = |out: &Path, expected: &[&str]| {
@@ -205,10 +237,9 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
         &no_zero,
         &["0\t1\tr1-3p\tadjacent", "1\t2\tr1-3p\tadjacent"],
     );
-    let comparison = fs::read_to_string(no_zero.join("calibrate-comparison.svg")).unwrap();
-    assert!(comparison.contains("Read placement vs previous trim"));
-    assert!(!comparison.contains("placement vs 0 bp trim"));
-
+    let html = fs::read_to_string(no_zero.join("calibrate.html")).unwrap();
+    assert!(html.contains("<h2>Effect of trimming</h2>"));
+    assert!(!html.contains(r#""kind":"from_zero""#));
     let point = screen(
         "one-trim-point",
         false,
@@ -283,7 +314,7 @@ fn default_screen_maps_once_at_the_supplied_trim_and_cases_can_add_placements() 
     assert!(!named_only.join("calibrate-comparison.svg").exists());
     assert!(fs::read_to_string(named_only.join("calibrate.html"))
         .unwrap()
-        .contains("Matched-input comparisons"));
+        .contains("<h2>Comparison</h2>"));
     assert!(named_changes
         .lines()
         .nth(1)
@@ -762,9 +793,8 @@ fn calibrate_no_dedup_counts_identical_coordinate_paired_fragments_separately() 
 
     let html_no_dedup = fs::read_to_string(out_no_dedup.join("calibrate.html")).unwrap();
     assert!(html_no_dedup.contains("Off (fragments counted separately)"));
-    assert!(html_no_dedup.contains("without duplicate grouping"));
-    let svg_no_dedup = fs::read_to_string(out_no_dedup.join("calibrate-comparison.svg")).unwrap();
-    assert!(svg_no_dedup.contains("Duplicate grouping off."));
+    assert!(html_no_dedup.contains(r#""molecule_grouping":"none""#));
+    assert!(!out_no_dedup.join("calibrate-comparison.svg").exists());
 
     let verify_mode = |label: &str, dir: &Path, expect_no_dedup: bool| {
         let text = fs::read_to_string(dir.join("calibrate.tsv")).unwrap();

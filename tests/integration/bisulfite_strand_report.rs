@@ -33,8 +33,8 @@ fn check_report(root: &Path, expected: &Value, direction: Option<&str>) -> Value
     }
     let html = fs::read_to_string(root.join("citlali.html")).unwrap();
     assert_eq!(
-        html.contains("<h2>Bisulfite strands</h2>"),
-        direction == Some("non-directional")
+        html.contains("<h3>Bisulfite strands</h3>"),
+        direction.is_some()
     );
     json
 }
@@ -152,6 +152,22 @@ fn converted_strands_have_the_same_counts_in_run_and_archive_replay() {
         let mapping = check_report(&run, &expected, Some("non-directional"));
         let mapping = &mapping["mapping_summary"];
         assert_eq!(mapping["unmapped"], unmapped);
+        let qc = &mapping["read_qc"];
+        assert_eq!(qc.get("r2").is_some(), second.is_some());
+        for mate in qc.as_object().unwrap().values() {
+            let gc = mate["gc_percent"].as_array().unwrap();
+            assert_eq!(gc.len(), 101);
+            assert_eq!(
+                gc.iter().map(|v| v.as_u64().unwrap()).sum::<u64>()
+                    + mate["no_canonical_bases"].as_u64().unwrap(),
+                mapping["fragments"]
+            );
+            assert_eq!(
+                mate["phred_sum"][0],
+                40 * mate["raw_bases"][0].as_u64().unwrap()
+            );
+        }
+        assert!(mapping["insert_sizes"].is_object());
         assert_eq!(
             mapping["counts"]["component_confidence"]["multi_source_fragments"],
             splits

@@ -135,6 +135,6 @@ pub fn read_report(output: &Path, invocation: &str) -> serde_json::Value {
         serde_json::from_slice(&fs::read(output.join("citlali.json")).unwrap()).unwrap();
     assert_eq!(report["execution_summary"]["invocation"], invocation);
     let html = fs::read_to_string(output.join("citlali.html")).unwrap();
-    assert!(html.contains(&format!("<td>citlali {invocation}")));
+    assert!(html.contains(&format!("<td><code>citlali {invocation}")));
     report
 }

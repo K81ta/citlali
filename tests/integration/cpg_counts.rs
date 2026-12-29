@@ -242,11 +242,11 @@ fn only_a_cx_report_counts_the_sites_of_other_contexts() {
     for out in [plain, cx] {
         let html = fs::read_to_string(out.join("citlali.html")).unwrap();
         assert!(!html.contains("Cytosines</th>") && !html.contains("all contexts"));
-        assert!(html.contains("aria-label=\"CpG cytosines by depth\""));
-        assert!(html.contains("Molecules per covered CpG cytosine."));
+        assert!(html.contains("<h3>CpG depth</h3>"));
+        assert!(html.contains("Cumulative"));
         for (strand, covered) in ["Forward", "Reverse"].into_iter().zip(covered) {
             let share = 100.0 * covered as f64 / reference_cpgs as f64;
-            let row = format!("{strand}</th><td>{covered}</td><td>{share:.1}%</td>");
+            let row = format!("{strand}</th><td>{covered}</td><td>{share:.2}%</td>");
             assert!(html.replace(',', "").contains(&row), "{row}");
         }
     }

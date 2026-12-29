@@ -258,7 +258,7 @@ fn single_reads_preserve_flags_molecules_and_calls_through_all_commands() {
         assert_eq!(physical["adapter_resolved"], 2);
         assert_eq!(physical["unresolved_pairs"], 0);
         let html = fs::read_to_string(dir.join("citlali.html")).unwrap();
-        assert!(html.contains("<dt>Reads</dt>") && !html.contains("<h3>R2,"));
+        assert!(html.contains("<dd class=\"of\">reads</dd>") && !html.contains("<h3>R2,"));
         assert_eq!(
             summary["execution_summary"]["molecule_summary"]["duplicates"],
             1

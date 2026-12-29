@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<title>{title} · CITLALI</title>
+<style>{css}</style>
+<noscript><style>.interactive, nav {{ display: none }} .layout {{ display: block }}</style></noscript>
+</head>
+<body>
+<div class="layout">
+<nav aria-label="Report sections">
+<a class="brand" href="#overview">CITLALI</a>
+<div id="links"></div>
+<div id="theme"></div>
+</nav>
+<main>
+{body}
+<noscript><p class="note">Enable JavaScript to explore the figures and export plots.</p></noscript>
+</main>
+</div>
+<script type="application/json" id="citlali-report-data">{data}</script>
+<script>/*
+Custom modular build of Apache ECharts 6.1.0
+{licenses}
+*/
+{engine}
+</script>
+<script>
+"use strict";
+{common}
+{charts}
+{page}
+startReport();
+</script>
+</body>
+</html>
