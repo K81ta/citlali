@@ -9,7 +9,7 @@ use super::keys::{Key, Status};
 use super::residual::{self, Diagonal};
 use super::ring::{Config, Decision, Ring, DNA_PAIR_SLACK};
 use super::stats::Events;
-use super::verify::{Outcome, Prepared};
+use super::verify::{CostProfile, Outcome, Prepared};
 use super::{Arm, GenomicOrientation, Penalties, MAX_BASES};
 use crate::fragment::{FragmentEvidenceView, FragmentInterpretation};
 use crate::fragment_record::{
@@ -67,6 +67,54 @@ fn prepare_query(arm: Arm, bases: &[u8], phred: &[u8], costs: &Penalties) -> Pre
     } else {
         Prepared::new(arm, bases, phred, costs)
     }
+}
+
+type Pair = (Reverse<i32>, usize, usize, bool);
+
+struct Discarded {
+    best: i32,
+    mates: [usize; 2],
+    alternatives: [Option<i32>; 2],
+}
+
+impl Discarded {
+    fn excluding(&self, i: usize, j: usize) -> [Option<i32>; 2] {
+        let retained = [i, j];
+        std::array::from_fn(|m| {
+            if retained[m] == self.mates[m] {
+                self.alternatives[m]
+            } else {
+                Some(self.best)
+            }
+        })
+    }
+}
+
+fn retain_pairs(pairs: &mut Vec<Pair>, keep: usize) -> Option<Discarded> {
+    if pairs.len() <= keep {
+        pairs.sort_unstable();
+        return None;
+    }
+    let (retained, pivot, rest) = pairs.select_nth_unstable(keep);
+    let (Reverse(best), x, y, _) = *pivot;
+    retained.sort_unstable();
+    // The best discarded pair bounds every retained mate except its own.
+    // Each of those two exceptions needs just one alternative maximum.
+    let mut alternatives = [None; 2];
+    for &(Reverse(score), i, j, _) in rest.iter() {
+        if i != x {
+            alternatives[0] = alternatives[0].max(Some(score));
+        }
+        if j != y {
+            alternatives[1] = alternatives[1].max(Some(score));
+        }
+    }
+    pairs.truncate(keep);
+    Some(Discarded {
+        best,
+        mates: [x, y],
+        alternatives,
+    })
 }
 
 type Raw = [Option<u32>; 2];
@@ -142,6 +190,7 @@ impl Search {
         existing.sort_unstable();
         let max_loss = (q.perfect() - 24) as u32;
         let mut present = existing.into_iter().peekable();
+        let profile = (ctx.mode != AnalysisMode::Meth).then(|| CostProfile::new(&query));
         for start in starts {
             while present.peek().is_some_and(|&seen| seen < start) {
                 present.next();
@@ -149,7 +198,7 @@ impl Search {
             if present.peek() == Some(&start) {
                 continue;
             }
-            if ctx.mode == AnalysisMode::Meth {
+            let Some(profile) = &profile else {
                 // place() scores both chemistries in one pass, including
                 // raw flank penalties. Do not verify the same start twice.
                 extra.push(Candidate {
@@ -159,20 +208,22 @@ impl Search {
                     state: State::Pending,
                     trim: 0,
                 });
-            } else if let Outcome::Complete(ev) = query.verify(ctx.reference, start, max_loss) {
+                continue;
+            };
+            if let Outcome::Complete(cost) = profile.verify(ctx.reference, start, max_loss) {
                 if self
                     .decision
                     .winner
-                    .is_none_or(|(_, prior)| prior.cost > ev.cost)
+                    .is_none_or(|(_, prior)| prior.cost > cost)
                 {
                     // A newly discovered leader did not take part in the
                     // ring's residual check. Revisit its nonzero loss.
-                    self.decision.residual |= ev.cost != 0;
+                    self.decision.residual |= cost != 0;
                 }
                 extra.push(Candidate {
                     projected_start: start,
                     arm: self.arm,
-                    score: -(ev.cost as i32),
+                    score: -(cost as i32),
                     state: State::Scored,
                     trim: 0,
                 });
@@ -474,7 +525,7 @@ pub(crate) struct Pipeline {
     seeds: Vec<(usize, i64, i32, usize)>,
     flank_scores: Vec<Option<(u32, u32)>>,
     projections: Vec<(i32, Arm, i64, i8)>,
-    pairs: Vec<(Reverse<i32>, usize, usize, bool)>,
+    pairs: Vec<Pair>,
 }
 
 impl Pipeline {
@@ -2119,7 +2170,7 @@ impl Pipeline {
                 pairs.push((std::cmp::Reverse(score), i, j, compatible));
             }
         }
-        pairs.sort_unstable();
+        let discarded = retain_pairs(pairs, 2 * witnesses());
         let (std::cmp::Reverse(best), li, ri, joined) = pairs[0];
         // A disjoint origin must explain enough of its mate to justify
         // adding a second source, even when no concordant pair was found.
@@ -2164,21 +2215,16 @@ impl Pipeline {
             }
         }
         result.unseen = bounds[0].max(bounds[1]);
-        if let Some((std::cmp::Reverse(limit), ..)) = pairs.get(2 * witnesses()) {
+        if let Some(tail) = &discarded {
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::anchor_budget_reached();
-            result.unseen = result.unseen.max(Some(*limit));
+            result.unseen = result.unseen.max(Some(tail.best));
         }
-        for &(Reverse(score), i, j, join) in pairs.iter().take(2 * witnesses()) {
+        for &(Reverse(score), i, j, join) in pairs.iter() {
             let mut scoped = bounds;
-            // A discarded combination can only move the mate whose
-            // placement differs from this particular display candidate.
-            for &(Reverse(limit), x, y, _) in pairs.iter().skip(2 * witnesses()) {
-                if x != i {
-                    scoped[0] = scoped[0].max(Some(limit));
-                }
-                if y != j {
-                    scoped[1] = scoped[1].max(Some(limit));
+            if let Some(tail) = &discarded {
+                for (bound, limit) in scoped.iter_mut().zip(tail.excluding(i, j)) {
+                    *bound = (*bound).max(limit);
                 }
             }
             let mut sources = a.hits[i].sources.clone();
@@ -2655,6 +2701,44 @@ mod tests {
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::input::{FastqInput, InputReader};
     use crate::search::{SearchIndex, SearchSpace};
+
+    #[test]
+    fn retained_pairs_and_mate_limits_match_full_ranking() {
+        for (rows, cols) in [(1, 11), (13, 1), (3, 4), (16, 16)] {
+            let mut pairs = Vec::new();
+            for i in 0..rows {
+                for j in 0..cols {
+                    pairs.push((Reverse(((i + 3 * j) % 5) as i32 - 3), i, j, i == j));
+                }
+            }
+            let mut sorted = pairs.clone();
+            sorted.sort_unstable();
+            for keep in [1, 3, 8, 32, pairs.len() - 1, pairs.len(), pairs.len() + 1] {
+                let mut actual = pairs.clone();
+                let tail = retain_pairs(&mut actual, keep);
+                assert_eq!(actual, sorted[..keep.min(sorted.len())]);
+                assert_eq!(
+                    tail.as_ref().map(|d| d.best),
+                    sorted.get(keep).map(|p| p.0 .0)
+                );
+                for &(_, i, j, _) in &actual {
+                    let mut expected = [None; 2];
+                    for &(Reverse(score), x, y, _) in sorted.iter().skip(keep) {
+                        if x != i {
+                            expected[0] = expected[0].max(Some(score));
+                        }
+                        if y != j {
+                            expected[1] = expected[1].max(Some(score));
+                        }
+                    }
+                    assert_eq!(
+                        tail.as_ref().map_or([None; 2], |t| t.excluding(i, j)),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::input::InputBatch {
         let dir = tempfile::tempdir().unwrap();
