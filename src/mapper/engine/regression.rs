@@ -248,6 +248,56 @@ fn mixed_native_records_are_independent_of_workers_budget_and_batches() {
 }
 
 #[test]
+fn capped_converted_reads_are_independent_of_workers_and_batching() {
+    let target = random(100);
+    let mut bases = target.clone();
+    // Every key has many hits, but only the original contains both ends.
+    for _ in 0..80 {
+        for flank in [&target[..72], &target[28..]] {
+            bases.extend([b'N'; 100]);
+            bases.extend(flank);
+        }
+    }
+    let fixture = Fixture::new(&bases);
+    let ctx = fixture.context(AnalysisMode::MethDirectional);
+    let converted: Vec<_> = target
+        .iter()
+        .map(|&b| if b == b'C' { b'T' } else { b })
+        .collect();
+    let reverse = rc(&target);
+    let reverse_converted = rc(&converted);
+    let pairs = [
+        (target.as_slice(), reverse.as_slice()),
+        (converted.as_slice(), reverse_converted.as_slice()),
+    ]
+    .repeat(40);
+    let input = fixture.input(&pairs);
+    let mut expected = None;
+    for (workers, memory, batch) in [(1, 8 << 20, 128), (4, 64 << 20, 4096)] {
+        let runtime = RuntimeConfig {
+            worker_count: workers,
+            memory_budget_bytes: memory,
+            input_batch_byte_target: batch,
+            ..config()
+        };
+        let mut records = Vec::new();
+        run_captured_records(vec![input.clone()], ctx, runtime, |captured| {
+            records.push(captured.into_record());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(records.len(), pairs.len());
+        for mates in records.as_chunks::<2>().0 {
+            assert!(mates[0].mapq >= 20);
+            assert_eq!(mates[0].mapq, mates[1].mapq);
+            assert_eq!(mates[0].sources, mates[1].sources);
+            assert_eq!(mates[0].sources[0].reference_range(), 0..100);
+        }
+        assert_eq!(&records, expected.get_or_insert_with(|| records.clone()));
+    }
+}
+
+#[test]
 fn shifted_dna_clips_recover_gaps_in_both_orientations() {
     use crate::fragment_record::AlignedOp;
     let bases = random(500);

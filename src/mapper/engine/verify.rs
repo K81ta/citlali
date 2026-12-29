@@ -304,46 +304,40 @@ fn weighted_loss(weights: u64, mask: u64) -> u32 {
 /// verification needs this profile, and only the score survives that pass.
 pub(super) struct CostProfile<'a> {
     query: &'a Prepared,
+    reference: &'a CanonicalReference,
+    contigs: ContigCursor<'a>,
     weights: [[u64; WORDS]; 2],
     wide: bool,
 }
 
 impl<'a> CostProfile<'a> {
-    pub(super) fn new(query: &'a Prepared) -> Self {
-        let mut weights = [[0; WORDS]; 2];
+    pub(super) fn new(query: &'a Prepared, reference: &'a CanonicalReference) -> Self {
+        let mut profile = Self {
+            query,
+            reference,
+            contigs: ContigCursor::new(reference),
+            weights: [[0; WORDS]; 2],
+            wide: false,
+        };
         for (i, &penalty) in query.penalties().iter().enumerate() {
             if penalty >= 16 {
-                return Self {
-                    query,
-                    weights,
-                    wide: true,
-                };
+                profile.wide = true;
+                break;
             }
-            for (phase, words) in weights.iter_mut().enumerate() {
+            for (phase, words) in profile.weights.iter_mut().enumerate() {
                 let pos = i + phase;
                 words[pos / 16] |= u64::from(penalty) << (4 * lane(pos % 16));
             }
         }
-        Self {
-            query,
-            weights,
-            wide: false,
-        }
+        profile
     }
 
-    pub(super) fn verify(
-        &self,
-        reference: &CanonicalReference,
-        start: i64,
-        limit: u32,
-    ) -> Outcome<u32> {
+    pub(super) fn verify(&mut self, start: i64, limit: u32) -> Outcome<u32> {
+        let reference = self.reference;
         let Ok(start) = u64::try_from(start) else {
             return Outcome::OutsideContig;
         };
-        if ContigCursor::new(reference)
-            .locate(start, self.query.len as u64)
-            .is_none()
-        {
+        if self.contigs.locate(start, self.query.len as u64).is_none() {
             return Outcome::OutsideContig;
         }
         let fallback = || match self.query.scalar(reference, start, limit) {
@@ -379,15 +373,17 @@ impl<'a> CostProfile<'a> {
     }
 }
 
-pub(super) struct NeutralProfile {
+pub(super) struct NeutralProfile<'a> {
+    reference: &'a CanonicalReference,
+    contigs: ContigCursor<'a>,
     words: [ScoreWord; MAX_BASES.div_ceil(16)],
     words_len: usize,
     first: usize,
     len: usize,
 }
 
-impl NeutralProfile {
-    pub(super) fn new(query: &Prepared) -> Self {
+impl<'a> NeutralProfile<'a> {
+    pub(super) fn new(query: &Prepared, reference: &'a CanonicalReference) -> Self {
         let len = query.len;
         let mut words = [ScoreWord::default(); MAX_BASES.div_ceil(16)];
         for i in 0..len {
@@ -407,6 +403,8 @@ impl NeutralProfile {
             w.weights |= u64::from(query.penalties[i]) << shift;
         }
         Self {
+            reference,
+            contigs: ContigCursor::new(reference),
             words,
             words_len: len.div_ceil(16),
             first: usize::from(query.arm.chemistry == ChemistryComparison::G2A),
@@ -414,17 +412,13 @@ impl NeutralProfile {
         }
     }
 
-    pub(super) fn score(
-        &self,
-        reference: &CanonicalReference,
-        start: i64,
-    ) -> Option<([i32; 2], (u32, u32))> {
+    pub(super) fn score(&mut self, start: i64) -> Option<([i32; 2], (u32, u32))> {
         let start = u64::try_from(start).ok()?;
         let begin = start.checked_sub(1)?;
-        ContigCursor::new(reference).locate(begin, self.len as u64 + 2)?;
+        self.contigs.locate(begin, self.len as u64 + 2)?;
         // Validate exactly the same rounded words as may_be_irregular, including
         // the unused nibbles beside the two flanks. Align them as we score.
-        let bytes = reference.packed_bases();
+        let bytes = self.reference.packed_bases();
         let mut previous = u64::from(packed_base_at(bytes, begin));
         let first = (begin / 2) as usize;
         let offset = 1 + (begin & 1) as usize;
@@ -515,7 +509,7 @@ mod tests {
                             &phred,
                             &costs,
                         );
-                        let profile = CostProfile::new(&q);
+                        let mut profile = CostProfile::new(&q, &reference);
                         for start in (-1..=100).chain(460..=481) {
                             for limit in [0, 8, 64, u32::MAX] {
                                 let expected = match q.verify(&reference, start, limit) {
@@ -523,7 +517,7 @@ mod tests {
                                     Outcome::OutsideContig => Outcome::OutsideContig,
                                     Outcome::OverLimit => Outcome::OverLimit,
                                 };
-                                assert_eq!(profile.verify(&reference, start, limit), expected);
+                                assert_eq!(profile.verify(start, limit), expected);
                             }
                         }
                     }
@@ -565,10 +559,10 @@ mod tests {
                     &[8; 256],
                 )
             });
-            let profile = NeutralProfile::new(&queries[0]);
+            let mut profile = NeutralProfile::new(&queries[0], &reference);
             for start in 0..=sequence.len() as u64 {
                 let end = start + n as u64;
-                let scores = profile.score(&reference, start as i64);
+                let scores = profile.score(start as i64);
                 if start == 0 || reference.may_be_irregular(start - 1..end + 1) {
                     assert!(scores.is_none(), "start={start}, len={n}");
                 } else {
