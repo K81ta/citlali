@@ -482,7 +482,7 @@ fn omitted_overlap(
 ) -> Option<i32> {
     let ceiling = c.omitted?;
     if ceiling <= floor
-        || !q.single_role
+        || q.joint.is_some()
         || ctx.mode == AnalysisMode::Meth
         || c.unlocated == c.omitted
     {

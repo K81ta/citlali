@@ -787,13 +787,7 @@ fn overlapping_paths_pay_once_for_each_physical_event() {
                 x += u64::from(length);
             }
         }
-        emit::Hypothesis {
-            discovery: Default::default(),
-            score: 0,
-            sources,
-            unseen: None,
-            split_bounds: vec![],
-        }
+        emit::Hypothesis::new(0, sources)
     };
     let score = |ops: &[(AlignedOp, u32)], split| {
         let left = path(0, ops, split);

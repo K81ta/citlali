@@ -81,11 +81,8 @@ impl Pipeline {
         } else {
             mate
         };
-        // Price guarded ends only for the two mate lists. Both original
-        // lists outlive their guarded copies.
         let guards = if paired {
-            2 * (Choices::path_limit(mate_limit())
-                + mate_limit() * size_of::<Option<AlignedSource>>())
+            2 * mate_limit() * size_of::<bool>()
         } else {
             0
         };

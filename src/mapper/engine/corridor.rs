@@ -167,7 +167,7 @@ impl Corridor {
             .is_ok()
     }
 
-    /// A single projected seed may overhang either edge of a contig.
+    #[cfg(test)]
     pub(super) fn align(
         &mut self,
         reference: &CanonicalReference,
@@ -178,6 +178,7 @@ impl Corridor {
         self.align_above(reference, query, profile, projected_start, 0)
     }
 
+    /// A single projected seed may overhang either edge of a contig.
     pub(super) fn align_above(
         &mut self,
         reference: &CanonicalReference,
@@ -329,34 +330,21 @@ impl Corridor {
         before: bool,
         scope: CopyScope<'_>,
     ) -> (impl Iterator<Item = (i32, u64)> + use<>, Option<i32>) {
-        let scan = Self::scan_copies(reference, query, edge, gap, neutral, before, scope);
-        (scan.0.into_iter().filter(|&(score, _)| score >= 24), scan.1)
-    }
-
-    #[inline(always)]
-    fn scan_copies(
-        reference: &CanonicalReference,
-        query: &Prepared,
-        edge: u64,
-        gap: u64,
-        neutral: bool,
-        before: bool,
-        scope: CopyScope<'_>,
-    ) -> ([(i32, u64); 2], Option<i32>) {
+        let eligible =
+            |copies: [(i32, u64); 2]| copies.into_iter().filter(|&(score, _)| score >= 24);
         let CopyScope { floor, retained } = scope;
         let mut copies = [(23, 0); 2];
         // The inward edge is exclusive on the right. Locate its last
         // covered base even when the next contig begins at that edge.
         let inside = edge.saturating_sub(u64::from(!before));
         let Some((_, bounds)) = contig(reference, inside) else {
-            return (copies, None);
+            return (eligible(copies), None);
         };
         let n = query.bases().len() as u64;
         if gap > LOCAL || bounds.end - bounds.start < n {
-            return (copies, None);
+            return (eligible(copies), None);
         }
         let perfect = 2 * n as i32;
-        let costs = super::verify::CostProfile::new(query);
         let past = bounds.end - n + 1;
         // For a preceding query, x + n <= edge is disjoint. Form the
         // first overlapping start before clamping it to the contig.
@@ -383,7 +371,7 @@ impl Corridor {
                     hits[1].0.max(floor - 1)
                 };
                 let ceiling = (perfect - threshold).max(0) as u32;
-                if !costs.can_reach(reference, pos, ceiling, neutral, false) {
+                if !query.can_reach(reference, pos, ceiling, neutral, false) {
                     continue;
                 }
                 let limit = if neutral { u32::MAX } else { ceiling };
@@ -414,21 +402,10 @@ impl Corridor {
                 }
             }
         }
-        (copies, best_overlap)
+        (eligible(copies), best_overlap)
     }
 
-    pub(crate) fn rescue(
-        &mut self,
-        reference: &CanonicalReference,
-        index: &SearchIndex,
-        query: &Prepared,
-        anchor: u64,
-        max_mate_gap: u64,
-    ) -> &[Hit] {
-        self.rescue_side(reference, index, query, anchor, max_mate_gap, None)
-    }
-
-    pub(super) fn rescue_side(
+    pub(super) fn rescue(
         &mut self,
         reference: &CanonicalReference,
         index: &SearchIndex,
@@ -803,12 +780,12 @@ mod tests {
         let f = fixture();
         let mut work = Corridor::default();
         let query = prepared(&f.dna[301..451]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 101, 200);
+        let hits = work.rescue(&f.reference, &f.index, &query, 101, 200, None);
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].reference.clone(), hits[0].score), (301..451, 300));
         assert!(work.dp_calls() > 0);
         let query = prepared(&f.dna[6501..6621]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 80, 6500);
+        let hits = work.rescue(&f.reference, &f.index, &query, 80, 6500, None);
         assert_eq!(hits[0].reference, 6501..6621);
         assert!(!work.postings.is_empty());
         assert!(work.converted.len() <= 120 + 2 * W);
@@ -833,9 +810,9 @@ mod tests {
                     let query = prepared(&raw);
                     for shift in [-176, -55, -23, -16, -1, 0, 16, 23, 55, 176] {
                         let anchor = (start as i64 + shift) as u64;
-                        let hits = full.rescue(&f.reference, &f.index, &query, anchor, 220);
+                        let hits = full.rescue(&f.reference, &f.index, &query, anchor, 220, None);
                         for before in [true, false] {
-                            let actual = filtered.rescue_side(
+                            let actual = filtered.rescue(
                                 &f.reference,
                                 &f.index,
                                 &query,
@@ -869,11 +846,11 @@ mod tests {
         let mut raw = f.dna[2220..2320].to_vec();
         raw.insert(49, b'C');
         let query = prepared(&raw);
-        let hits = work.rescue(&f.reference, &f.index, &query, 2400, 420);
+        let hits = work.rescue(&f.reference, &f.index, &query, 2400, 420, None);
         assert_eq!(hits[0].reference, 2220..2320);
         assert!(hits[0].ops.contains(&AlignedOp::Insertion));
         let query = prepared(&f.dna[6960..7040]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 6995, 200);
+        let hits = work.rescue(&f.reference, &f.index, &query, 6995, 200, None);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|h| h.reference.end <= 7000));
     }
@@ -883,13 +860,13 @@ mod tests {
         let f = fixture();
         let mut work = Corridor::default();
         let query = prepared(&f.dna[701..781]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 777, 420);
+        let hits = work.rescue(&f.reference, &f.index, &query, 777, 420, None);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].score, hits[1].score);
         assert_eq!(hits[0].reference, 701..781);
         assert_eq!(hits[1].reference, 1053..1133);
         let query = prepared(&[b'A'; 80]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 1300, 100);
+        let hits = work.rescue(&f.reference, &f.index, &query, 1300, 100, None);
         assert_eq!(hits[0].score, 160);
         assert_eq!(hits[1].score, 160);
         assert_ne!(hits[0].reference, hits[1].reference);
@@ -911,7 +888,7 @@ mod tests {
         let mut work = Corridor::default();
         work.distant_peaks(&f.index, &query, 0..7000);
         assert!(work.postings.is_empty());
-        let hits = work.rescue(&f.reference, &f.index, &query, 4350, 500);
+        let hits = work.rescue(&f.reference, &f.index, &query, 4350, 500, None);
         assert_eq!(hits[0].reference, 4141..4216);
         assert_eq!(hits[0].score, 2 * 75 - 7 * 7);
     }
@@ -921,10 +898,10 @@ mod tests {
         let f = fixture();
         let mut work = Corridor::default();
         let query = prepared(&f.dna[4933..4950]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 5000, 150);
+        let hits = work.rescue(&f.reference, &f.index, &query, 5000, 150, None);
         assert_eq!(hits[0].reference, 4933..4950);
         let query = prepared(&f.dna[4975..4978]);
-        let hits = work.rescue(&f.reference, &f.index, &query, 4975, 0);
+        let hits = work.rescue(&f.reference, &f.index, &query, 4975, 0, None);
         assert_eq!(hits[0].reference, 4975..4978);
         assert_eq!(hits[0].score, 6);
     }

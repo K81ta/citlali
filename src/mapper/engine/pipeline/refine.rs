@@ -84,16 +84,13 @@ impl Pipeline {
             if capped && !flank {
                 continue;
             }
-            let before = quota;
             let target = (required - deficits[1 - m]).max(9);
-            if q.refine(ctx, [target; 2], required, flank, budget, &mut quota)? {
-                changed = true;
-                if before == quota {
-                    c.refresh(q);
-                } else {
-                    c.augment(self.place(q, ctx, events)?, Discovery::REFINEMENT, q);
-                }
+            match q.refine(ctx, [target; 2], required, flank, budget, &mut quota)? {
+                Refinement::Unchanged => continue,
+                Refinement::BoundsChanged => c.refresh(q),
+                Refinement::AddedCandidates => c.augment(self.place(q, ctx, events)?, q),
             }
+            changed = true;
         }
         Ok(changed)
     }
@@ -117,7 +114,7 @@ impl Job<'_> {
         let [source] = best.sources.as_slice() else {
             return None;
         };
-        if q.bases.len() > MAX_BASES || q.single_role {
+        if q.bases.len() > MAX_BASES || q.joint.is_none() {
             return None;
         }
         let arm = source_arm(source);
@@ -207,13 +204,7 @@ impl Job<'_> {
                 let hit = |m: usize| {
                     let p = &job.parts[m];
                     let s = p.source(ctx.reference, arm, starts[m], 0..p.raw.len(), &[])?;
-                    Some(Hypothesis {
-                        discovery: Discovery::PROJECTION,
-                        score: p.perfect() - loss[m],
-                        sources: vec![s],
-                        unseen: None,
-                        split_bounds: vec![],
-                    })
+                    Some(Hypothesis::new(p.perfect() - loss[m], vec![s]))
                 };
                 let Some((_, path)) = hit(0).and_then(|l| job.merge(&l, &hit(1)?)) else {
                     continue;

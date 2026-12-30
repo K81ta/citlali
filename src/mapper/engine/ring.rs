@@ -200,14 +200,14 @@ impl Slot {
                     Stage::ResolveDir
                 } else {
                     h.finished_keys = true;
-                    if !h.complete {
-                        h.rescue = self.repeats.rescue(
-                            index,
-                            config.probe_budget,
-                            config.candidate_cap,
-                            add,
-                        )?;
-                    }
+                    // Decide already finishes a complete arm at its last key.
+                    debug_assert!(!h.complete);
+                    h.rescue = self.repeats.rescue(
+                        index,
+                        config.probe_budget,
+                        config.candidate_cap,
+                        add,
+                    )?;
                     Stage::Verify
                 }
             }
@@ -319,7 +319,7 @@ impl Slot {
                 Stage::Decide
             }
             Stage::Decide => {
-                let losses = self.schedule.update(self.keys.items(), h.key, config.model);
+                let loss = self.schedule.update(self.keys.items(), h.key, config.model);
                 let capped = self.table.unresolved || self.repeats.rarest_count() != 0;
                 let prior = incumbent;
                 let best = h.best.max(prior);
@@ -331,12 +331,12 @@ impl Slot {
                 // A poor alignment on a losing arm does not invalidate the
                 // incumbent. A tied or close hit still blocks certification.
                 let mut certificate = config.model.decide(
-                    losses,
+                    loss,
                     best,
                     second,
                     (h.best >= prior && h.high_residual)
                         || h.rescue.uncertain
-                        || (config.isolated_errors != 0 && losses.1 <= 8),
+                        || (config.isolated_errors != 0 && loss <= 8),
                     self.table.unresolved,
                 );
                 // Keep probing through the one-edit margin when a capped
@@ -383,7 +383,7 @@ impl Slot {
                         #[cfg(feature = "diagnostics")]
                         words: [probed, self.occurrences[0], self.occurrences[1]],
                         intersected: h.rescue.uncertain && self.repeats.has_pair(),
-                        exhausted_cost: if self.table.unresolved { 0 } else { losses.1 },
+                        exhausted_cost: if self.table.unresolved { 0 } else { loss },
                         certificate,
                         rescue: h.rescue,
                         overflow: self.table.unresolved,

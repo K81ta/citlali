@@ -1,9 +1,6 @@
 //! Schedule and consume the unvisited suffixes of a query's posting
 //! lists. Discovery and proof refinement own the same per-arm cursor.
-use super::super::{
-    ring,
-    verify::{CostProfile, NeutralProfile},
-};
+use super::super::{ring, verify::NeutralProfile};
 use super::*;
 
 pub(super) const MAX_TARGET: usize = 32;
@@ -237,11 +234,10 @@ impl Search {
         plan: &RepeatPlan,
         floor: i32,
         quota: &mut usize,
-    ) -> SearchResult<usize> {
+    ) -> SearchResult<(usize, Refinement)> {
         let index = search_index(ctx, self.read.arm);
         let reference = ctx.reference;
         let query = &self.read;
-        let costs = CostProfile::new(query);
         let neutral = ctx.mode == AnalysisMode::Meth;
         let strict = floor > 24;
         let mut both = (strict && neutral).then(|| NeutralProfile::new(query, reference));
@@ -313,10 +309,10 @@ impl Search {
                 let score = if x < 0 {
                     None
                 } else if !neutral {
-                    costs
-                        .score(reference, &mut contigs, x as u64, limit, reverse)
+                    query
+                        .mismatch_cost(reference, &mut contigs, x as u64, limit, reverse)
                         .map(|loss| (-(loss as i32), State::Scored))
-                } else if (strict && !costs.can_reach(reference, x as u64, limit, true, reverse))
+                } else if (strict && !query.can_reach(reference, x as u64, limit, true, reverse))
                     || contigs.locate(x as u64, n).is_none()
                 {
                     None
@@ -360,8 +356,12 @@ impl Search {
                 Status::ExaminedComplete
             };
         }
+        let mut change = Refinement::BoundsChanged;
         if !extra.is_empty() {
             compact(&mut extra);
+            if !extra.is_empty() {
+                change = Refinement::AddedCandidates;
+            }
             self.candidates.retain(|c| {
                 c.state != State::Pruned
                     || extra
@@ -395,20 +395,30 @@ impl Search {
             .map(|(_, run)| run.len())
             .min()
             .unwrap_or(0);
-        if self.decision.capped {
-            self.decision.exhausted_cost = fragment::Profile::single(
-                &mut [fragment::Column::default(); MAX_BASES],
-                query.bases(),
-                query.penalties().iter().copied(),
-                neutral.then_some(query.arm.chemistry),
-                residual::global_split(ctx.mode, reference.base_count()),
-            )
-            .disruption(&self.keys, 0..query.bases().len(), 0);
-        } else {
+        if !self.decision.capped {
             self.decision.rescue = Default::default();
         }
-        Ok(spent)
+        Ok((spent, change))
     }
+
+    fn update_representative_loss(&mut self, ctx: MapperRunContext<'_>) {
+        let query = &self.read;
+        self.decision.exhausted_cost = fragment::Profile::single(
+            &mut [fragment::Column::default(); MAX_BASES],
+            query.bases(),
+            query.penalties().iter().copied(),
+            (ctx.mode == AnalysisMode::Meth).then_some(query.arm.chemistry),
+            residual::global_split(ctx.mode, ctx.reference.base_count()),
+        )
+        .disruption(&self.keys, 0..query.bases().len(), 0);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Refinement {
+    Unchanged,
+    BoundsChanged,
+    AddedCandidates,
 }
 
 impl Query {
@@ -478,11 +488,32 @@ impl Query {
             arm.fit(&s.runs, *budget);
             if arm.selected != 0 {
                 let mut quota = arm.cost;
-                *budget -= s.consume(ctx, &arm, 24, &mut quota)?;
+                *budget -= s.consume(ctx, &arm, 24, &mut quota)?.0;
+                if s.decision.capped {
+                    s.update_representative_loss(ctx);
+                }
                 changed = true;
             }
         }
         Ok(changed)
+    }
+
+    // Use original qualities throughout refinement. DNA verification
+    // lowers the penalty for N on the prepared representative.
+    fn single_profile<'a>(
+        &self,
+        scratch: &'a mut [fragment::Column; MAX_BASES],
+        arm: Arm,
+        neutral: bool,
+        split: i32,
+    ) -> fragment::Profile<'a> {
+        fragment::Profile::single(
+            scratch,
+            &self.bases,
+            self.phred.iter().map(|&q| COSTS[usize::from(q)]),
+            neutral.then(|| fragment::physical(arm)),
+            split,
+        )
     }
 
     pub(super) fn refine(
@@ -493,8 +524,8 @@ impl Query {
         flanks: bool,
         budget: &mut usize,
         quota: &mut usize,
-    ) -> SearchResult<bool> {
-        let mut changed = false;
+    ) -> SearchResult<Refinement> {
+        let mut change = Refinement::Unchanged;
         let keyless = self.keyless_orientation();
         for i in 0..self.arms.len() {
             let a = &self.arms[i];
@@ -506,11 +537,10 @@ impl Query {
             let profile = if joint {
                 self.profile(ctx, &a.read, &mut scratch)
             } else {
-                fragment::Profile::single(
+                self.single_profile(
                     &mut scratch,
-                    &self.bases,
-                    self.phred.iter().map(|&q| COSTS[usize::from(q)]),
-                    (ctx.mode == AnalysisMode::Meth).then(|| fragment::physical(a.read.arm)),
+                    a.read.arm,
+                    ctx.mode == AnalysisMode::Meth,
                     residual::global_split(ctx.mode, ctx.reference.base_count()),
                 )
             };
@@ -519,7 +549,9 @@ impl Query {
             if joint {
                 a.physical = Some(loss);
             } else {
-                changed |= a.decision.exhausted_cost != loss;
+                if a.decision.exhausted_cost != loss {
+                    change = change.max(Refinement::BoundsChanged);
+                }
                 a.decision.exhausted_cost = loss;
             }
             // Both the incumbent deficit and the path loss already
@@ -549,7 +581,7 @@ impl Query {
                 let reserve = if joint { 0 } else { STABLE - MARGIN };
                 (2 * self.bases.len() as i32 - required - reserve).max(24)
             };
-            let spent = a.consume(ctx, &plan, floor, quota)?;
+            let (spent, update) = a.consume(ctx, &plan, floor, quota)?;
             *budget -= spent;
             if floor > 24 && spent != 0 {
                 self.screened = self.screened.max(Some(floor - 1));
@@ -557,13 +589,40 @@ impl Query {
             if a.decision.capped {
                 let updated = profile.loss(a.read.arm, &a.keys);
                 if joint {
+                    a.update_representative_loss(ctx);
                     a.physical = Some(updated);
                 } else {
                     a.decision.exhausted_cost = updated;
                 }
             }
-            changed = true;
+            change = change.max(update);
         }
-        Ok(changed)
+        Ok(change)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dna_refinement_keeps_raw_quality_for_unknown_bases() {
+    let mut q = Query {
+        bases: vec![b'A'; 51],
+        phred: vec![40; 51],
+        ..Query::default()
+    };
+    q.bases[25] = b'N';
+    // A synthetic dependency spanning N makes the penalty difference observable.
+    let keys = [Key::interval(17, 34, Status::ExaminedComplete)];
+    for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+        let arm = Arm {
+            orientation,
+            chemistry: ChemistryComparison::Dna,
+        };
+        assert_eq!(q.prepare(arm).penalties()[25], 2);
+        let mut scratch = [fragment::Column::default(); MAX_BASES];
+        assert_eq!(
+            q.single_profile(&mut scratch, arm, false, 32)
+                .loss(arm, &keys),
+            8
+        );
     }
 }

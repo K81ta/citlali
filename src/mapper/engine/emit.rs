@@ -15,29 +15,7 @@ use crate::reference::CanonicalReference;
 use std::cmp::Ordering;
 use std::ops::Range;
 
-// A path can be nominated by several independent searches. Keep the
-// union of its discovery routes when normalizing duplicate paths.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Discovery(pub(super) u16);
-
-impl Discovery {
-    pub(super) const PROJECTION: Self = Self(1);
-    pub(super) const AFFINE: Self = Self(2);
-    pub(super) const SPLIT: Self = Self(4);
-    pub(super) const CORRIDOR: Self = Self(8);
-    pub(super) const CONTINUATION: Self = Self(16);
-    pub(super) const REFINEMENT: Self = Self(32);
-    pub(super) const RETRY: Self = Self(64);
-    pub(super) const CONSENSUS: Self = Self(128);
-    pub(super) const RANGE: Self = Self(256);
-
-    pub(super) fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
-
 pub(crate) struct Hypothesis {
-    pub(super) discovery: Discovery,
     pub(crate) score: i32,
     pub(crate) sources: Vec<AlignedSource>,
     /// Upper bounds on the whole score of unseen competitors that could
@@ -50,6 +28,15 @@ pub(crate) struct Hypothesis {
 }
 
 impl Hypothesis {
+    pub(super) fn new(score: i32, sources: Vec<AlignedSource>) -> Self {
+        Self {
+            score,
+            sources,
+            unseen: None,
+            split_bounds: Vec::new(),
+        }
+    }
+
     pub(super) fn overlap_length(&self) -> Option<usize> {
         self.sources
             .iter()
@@ -77,7 +64,6 @@ impl Hypothesis {
     // column withheld by another one.
     pub(super) fn absorb(&mut self, other: Self) {
         debug_assert!(same_identity(self, &other));
-        self.discovery = self.discovery.union(other.discovery);
         self.score = self.score.max(other.score);
         for (a, b) in self.sources.iter_mut().zip(&other.sources) {
             if b.intervals.iter().all(|r| !r.is_match() || r.is_certain()) {
@@ -799,10 +785,11 @@ pub(crate) fn capture<'a>(
         for k in 0..rivals.len() {
             let other = &rivals[k];
             let identical = same_identity(best, other);
+            // The retention class already requires one continuous source,
+            // equal intercepts and majority overlap on both mates.
             let same_origin = identical
                 || origin.as_ref().is_some_and(|key| {
                     Origin::of(other, evidence).is_some_and(|(other, _)| other == *key)
-                        && retains_source(&best.sources[0], other)
                 });
             if !same_origin {
                 count += 1;
@@ -959,10 +946,9 @@ mod tests {
         }
     }
     fn pair(x: u64, y: u64) -> Hypothesis {
-        Hypothesis {
-            discovery: Default::default(),
-            score: 300,
-            sources: vec![source(
+        Hypothesis::new(
+            300,
+            vec![source(
                 0,
                 ARM,
                 vec![
@@ -970,9 +956,7 @@ mod tests {
                     interval(y, None, Some(79), 77),
                 ],
             )],
-            unseen: None,
-            split_bounds: vec![],
-        }
+        )
     }
 
     fn retained(a: Range<u32>) -> Hypothesis {
@@ -1074,18 +1058,12 @@ mod tests {
     fn duplicate_nominations_intersect_certainty_across_partitions() {
         let mut a = pair(103, 200);
         let mut b = pair(103, 200);
-        a.discovery = Discovery::AFFINE;
-        b.discovery = Discovery::CORRIDOR;
         let runs = &mut b.sources[0].intervals;
         runs[0].length = 48;
         let mut end = interval(151, Some(51), None, 29);
         end.op = AlignedOp::Match { certain: false };
         runs.insert(1, end);
         a.absorb(b);
-        assert_eq!(
-            a.discovery.0,
-            Discovery::AFFINE.union(Discovery::CORRIDOR).0
-        );
         let c = run(vec![a], None);
         assert_eq!(
             c.as_record().certain_coordinate(ReadRole::R1, 50),
@@ -1141,24 +1119,23 @@ mod tests {
 
     #[test]
     fn shifted_junction_keeps_origin_confidence_but_withholds_boundary_bases() {
-        let split = |shift: u32| Hypothesis {
-            discovery: Default::default(),
-            score: 120,
-            sources: vec![
-                source(0, ARM, vec![interval(100, Some(3), None, 40 + shift)]),
-                source(
-                    0,
-                    ARM,
-                    vec![interval(
-                        500 + u64::from(shift),
-                        Some(43 + shift),
-                        None,
-                        37 - shift,
-                    )],
-                ),
-            ],
-            unseen: None,
-            split_bounds: vec![],
+        let split = |shift: u32| {
+            Hypothesis::new(
+                120,
+                vec![
+                    source(0, ARM, vec![interval(100, Some(3), None, 40 + shift)]),
+                    source(
+                        0,
+                        ARM,
+                        vec![interval(
+                            500 + u64::from(shift),
+                            Some(43 + shift),
+                            None,
+                            37 - shift,
+                        )],
+                    ),
+                ],
+            )
         };
         let a = run(vec![split(3), split(0)], None).into_record();
         assert!(a.equal_best_distinct_identity);
