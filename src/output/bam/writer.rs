@@ -29,8 +29,7 @@ use crate::reference::CanonicalReference;
 use crate::runtime::digest::hex_lower;
 
 use super::duplicate_states::DuplicateState;
-use super::encode::push_text;
-use super::sort_record::BamRecord;
+use super::sort_record::{BamRecord, FLAG_OFFSET};
 use super::{io_error, BamIndexKind, BamOutputError};
 
 const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
@@ -332,20 +331,28 @@ impl BamWriter {
     /// Completes a record with its duplicate state and writes it.
     pub(super) fn write_record(
         &mut self,
-        record: &mut BamRecord,
+        record: &BamRecord<impl AsRef<[u8]>>,
         state: DuplicateState,
     ) -> Result<(), BamOutputError> {
-        let start = self.writer.position();
+        let raw = record.bytes.as_ref();
+        let tag = state.zd_tag();
+        let length = raw
+            .len()
+            .checked_add(tag.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| BamOutputError::Projection("BAM record exceeds u32 bytes".to_owned()))?;
         let alignment_context = index_alignment_context(record)?;
+        let mut flag = record.flag();
         if state == DuplicateState::Duplicate {
-            record.set_flag(record.flag() | Flags::DUPLICATE.bits());
+            flag |= Flags::DUPLICATE.bits();
         }
-        push_text(&mut record.bytes, b"ZD", state.tag());
-        let length = u32::try_from(record.bytes.len())
-            .map_err(|_| BamOutputError::Projection("BAM record exceeds u32 bytes".to_owned()))?;
+        let start = self.writer.position();
         self.writer
             .write_all(&length.to_le_bytes())
-            .and_then(|()| self.writer.write_all(&record.bytes))
+            .and_then(|()| self.writer.write_all(&raw[..FLAG_OFFSET]))
+            .and_then(|()| self.writer.write_all(&flag.to_le_bytes()))
+            .and_then(|()| self.writer.write_all(&raw[FLAG_OFFSET + 2..]))
+            .and_then(|()| self.writer.write_all(tag))
             .map_err(|source| io_error("write BAM record", &self.path, source))?;
         let end = self.writer.position();
         let index = &mut self.index;
@@ -361,7 +368,7 @@ impl BamWriter {
             .records
             .checked_add(1)
             .ok_or_else(|| BamOutputError::Projection("BAM record counter overflow".to_owned()))?;
-        if record.flag() & Flags::UNMAPPED.bits() == 0 {
+        if flag & Flags::UNMAPPED.bits() == 0 {
             self.mapped_records = self.mapped_records.checked_add(1).ok_or_else(|| {
                 BamOutputError::Projection("BAM mapped-record counter overflow".to_owned())
             })?;
@@ -441,7 +448,9 @@ fn command_line() -> String {
 }
 
 /// None for a record without a position. An unmapped mate has that of its mapped mate.
-fn index_alignment_context(record: &BamRecord) -> Result<Option<AlignmentContext>, BamOutputError> {
+fn index_alignment_context(
+    record: &BamRecord<impl AsRef<[u8]>>,
+) -> Result<Option<AlignmentContext>, BamOutputError> {
     let Ok(contig) = usize::try_from(record.ref_id()) else {
         return Ok(None);
     };
@@ -797,8 +806,8 @@ mod tests {
         ];
         for state in states {
             let record = row("read".into(), 0, 5, &[(CigarCode::M, 60)]);
-            let mut record = encode(&record, "rg1").unwrap();
-            writer.write_record(&mut record, state).unwrap();
+            let record = encode(&record, "rg1").unwrap();
+            writer.write_record(&record, state).unwrap();
         }
         writer
             .finish(&directory.path().join("out.bam.bai"))
@@ -808,14 +817,19 @@ mod tests {
         let header = reader.read_header().unwrap();
         let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
         assert_eq!(records.len(), states.len());
-        for (record, state) in records.iter().zip(states) {
+        for ((record, state), expected) in records.iter().zip(states).zip([
+            "unresolved",
+            "singleton",
+            "resolved_group",
+            "resolved_group",
+        ]) {
             let duplicate = state == DuplicateState::Duplicate;
             assert_eq!(record.flags().is_duplicate(), duplicate);
             let (tag, value) = record.data().iter().last().unwrap();
             assert_eq!(tag.as_ref(), b"ZD");
             assert_eq!(
                 value,
-                &sam::alignment::record_buf::data::field::Value::from(state.tag())
+                &sam::alignment::record_buf::data::field::Value::from(expected)
             );
         }
     }
@@ -878,10 +892,7 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), 0, workers, kind).unwrap();
             for record in indexed_fixture() {
                 writer
-                    .write_record(
-                        &mut encode(&record, "rg1").unwrap(),
-                        DuplicateState::Singleton,
-                    )
+                    .write_record(&encode(&record, "rg1").unwrap(), DuplicateState::Singleton)
                     .unwrap();
             }
             writer.finish(&index_path).unwrap();
@@ -949,7 +960,7 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), 6, workers, CSI).unwrap();
             for rec in make_records() {
                 writer
-                    .write_record(&mut encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
+                    .write_record(&encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
                     .unwrap();
             }
             let stats = writer.finish(&csi_path).unwrap();

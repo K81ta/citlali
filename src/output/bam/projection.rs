@@ -559,15 +559,24 @@ fn build_aligned_piece(
     reference_bases: &mut Vec<u8>,
 ) -> Result<usize, String> {
     use std::fmt::Write as _;
-    let raw_ranges = || {
-        alignment
-            .iter()
-            .filter_map(|interval| interval.read_range(read.role, reverse))
+    // mate_alignments gives a contiguous run with no terminal deletions.
+    // Its two ends delimit the raw read span, including terminal insertions.
+    let first = &alignment[0];
+    let last = &alignment[alignment.len() - 1];
+    let (low, high) = if reverse {
+        (last, first)
+    } else {
+        (first, last)
     };
-    let min_raw = raw_ranges().map(|raw| raw.start).min().unwrap_or(0) as usize;
-    let end_raw = raw_ranges().map(|raw| raw.end).max().unwrap_or(0) as usize;
-    let pos = alignment[0].reference_start;
-    let end = alignment[alignment.len() - 1].reference_end();
+    let raw = |interval: &AlignedInterval| {
+        interval
+            .read_range(read.role, reverse)
+            .expect("piece ends consume read bases")
+    };
+    let min_raw = raw(low).start as usize;
+    let end_raw = raw(high).end as usize;
+    let pos = first.reference_start;
+    let end = last.reference_end();
     reference_bases.clear();
     reference
         .append_sequence(
@@ -583,28 +592,7 @@ fn build_aligned_piece(
     let (left_clip, right_clip) = if reverse { (clips.1, clips.0) } else { clips };
     let cigar = &mut draft.cigar;
     push_cigar(cigar, CigarCode::S, left_clip)?;
-    for interval in alignment {
-        let code = match interval.op {
-            // Runs that differ only in their certainty join here.
-            AlignedOp::Match { .. } => CigarCode::M,
-            AlignedOp::Insertion => CigarCode::I,
-            AlignedOp::Deletion => CigarCode::D,
-        };
-        push_cigar(cigar, code, interval.length as usize)?;
-    }
-    push_cigar(cigar, CigarCode::S, right_clip)?;
-    let read_consumed = cigar
-        .iter()
-        .filter(|op| matches!(op.code, CigarCode::M | CigarCode::I | CigarCode::S))
-        .map(|op| op.len as usize)
-        .sum::<usize>();
-    if read_consumed != read.sequence.len() {
-        return Err(format!(
-            "projected CIGAR consumes {read_consumed} read bases but raw read has {}",
-            read.sequence.len()
-        ));
-    }
-
+    let mut read_consumed = left_clip + right_clip;
     let mut nm = 0_u32;
     let md = &mut draft.md;
     let mut match_count = 0_u32;
@@ -614,9 +602,20 @@ fn build_aligned_piece(
             nm = nm.checked_add(edits).ok_or("NM overflow")?;
             Ok::<_, String>(())
         };
-        if interval.op == AlignedOp::Insertion {
-            add_edits(interval.length)?;
-            continue;
+        let len = interval.length as usize;
+        match interval.op {
+            // Runs that differ only in their certainty join in the CIGAR.
+            AlignedOp::Match { .. } => {
+                push_cigar(cigar, CigarCode::M, len)?;
+                read_consumed += len;
+            }
+            AlignedOp::Insertion => {
+                push_cigar(cigar, CigarCode::I, len)?;
+                read_consumed += len;
+                add_edits(interval.length)?;
+                continue;
+            }
+            AlignedOp::Deletion => push_cigar(cigar, CigarCode::D, len)?,
         }
         let bases = &reference_bases[(interval.reference_start - pos) as usize..]
             [..interval.length as usize];
@@ -627,7 +626,10 @@ fn build_aligned_piece(
             add_edits(interval.length)?;
             continue;
         };
-        let raw_bases = &read.sequence[raw.start as usize..raw.end as usize];
+        let raw_bases = read
+            .sequence
+            .get(raw.start as usize..raw.end as usize)
+            .ok_or("projected interval exceeds raw read length")?;
         for (index, &reference_base) in bases.iter().enumerate() {
             let read_base = if reverse {
                 complement_base(raw_bases[raw_bases.len() - 1 - index])
@@ -648,6 +650,14 @@ fn build_aligned_piece(
             }
         }
     }
+    push_cigar(cigar, CigarCode::S, right_clip)?;
+    if read_consumed != read.sequence.len() {
+        return Err(format!(
+            "projected CIGAR consumes {read_consumed} read bases but raw read has {}",
+            read.sequence.len()
+        ));
+    }
+
     write!(md, "{match_count}").map_err(format_error)?;
     draft.pos =
         i32::try_from(pos).map_err(|_| "BAM alignment coordinate exceeds i32".to_owned())?;

@@ -138,6 +138,50 @@ fn matches_merge_across_certainty_and_mate_boundaries() {
 }
 
 #[test]
+fn terminal_insertions_contribute_to_the_read_span_in_both_directions() {
+    use BaseEvent::{Deletion, Exact, Insertion};
+    let tmp = tempfile::tempdir().unwrap();
+    let fasta = tmp.path().join("ref.fa");
+    let root = tmp.path().join("ref");
+    fs::write(&fasta, b">c\nAAAAAAAAAAAA\n").unwrap();
+    crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let alignment = source(
+        0,
+        60,
+        3,
+        1,
+        &[
+            (Insertion, 2),
+            (Exact, 4),
+            (Deletion, 1),
+            (Exact, 3),
+            (Insertion, 1),
+        ],
+    );
+    for (role, base) in [(ReadRole::R1, b'A'), (ReadRole::R2, b'T')] {
+        let read = BamRead {
+            role,
+            sequence: &[base; READ_LEN as usize],
+            quality: &[b'I'; READ_LEN as usize],
+        };
+        let pieces = project_source_for_mate(
+            0,
+            &alignment,
+            &reference,
+            read,
+            &mut MateGeometry::default(),
+        )
+        .unwrap();
+        assert_eq!(pieces.len(), 1);
+        let piece = &pieces[0];
+        assert_eq!(cigar_string(&piece.cigar), "3S2I4M1D3M1I10S");
+        assert_eq!((piece.pos, piece.end, piece.nm), (1, 9, Some(4)));
+        assert_eq!(piece.md, "4^A3");
+    }
+}
+
+#[test]
 fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     let tmp = tempfile::tempdir().unwrap();
     let fasta = tmp.path().join("ref.fa");

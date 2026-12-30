@@ -216,7 +216,7 @@ fn push_cigar(out: &mut Vec<u8>, cigar: &[CigarOp]) {
     }
 }
 
-pub(super) fn push_text(out: &mut Vec<u8>, tag: &[u8; 2], text: &str) {
+fn push_text(out: &mut Vec<u8>, tag: &[u8; 2], text: &str) {
     out.extend(tag);
     out.push(b'Z');
     out.extend(text.as_bytes());

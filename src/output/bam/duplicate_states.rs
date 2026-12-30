@@ -12,11 +12,11 @@ pub(crate) enum DuplicateState {
 }
 
 impl DuplicateState {
-    pub(super) const fn tag(self) -> &'static str {
+    pub(super) const fn zd_tag(self) -> &'static [u8] {
         match self {
-            Self::Unresolved => "unresolved",
-            Self::Singleton => "singleton",
-            Self::Representative | Self::Duplicate => "resolved_group",
+            Self::Unresolved => b"ZDZunresolved\0",
+            Self::Singleton => b"ZDZsingleton\0",
+            Self::Representative | Self::Duplicate => b"ZDZresolved_group\0",
         }
     }
 }
