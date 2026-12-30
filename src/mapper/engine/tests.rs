@@ -939,8 +939,7 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                 )
             });
             for (i, q) in queries.iter().enumerate() {
-                let mut profile =
-                    verify::NeutralProfile::new(q.arm, &bases, q.penalties(), &reference);
+                let mut profile = verify::NeutralProfile::new(q, &reference);
                 assert!(profile.score(2040, i32::MIN).is_none());
                 for x in 513..580 {
                     let scored = profile.score(x, i32::MIN).unwrap();

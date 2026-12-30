@@ -377,7 +377,6 @@ impl Prepared {
 #[derive(Default, Clone, Copy)]
 struct ScoreWord {
     accept: [u64; 2],
-    refund: [u64; 2],
     weights: u64,
 }
 
@@ -564,42 +563,36 @@ pub(super) struct NeutralProfile<'a> {
 }
 
 impl<'a> NeutralProfile<'a> {
-    pub(super) fn new(
-        arm: Arm,
-        bases: &[u8],
-        penalties: &[u8],
-        reference: &'a CanonicalReference,
-    ) -> Self {
-        let len = bases.len();
+    pub(super) fn new(query: &Prepared, reference: &'a CanonicalReference) -> Self {
+        let len = query.len;
         let mut words = [[ScoreWord::default(); WORDS]; 2];
-        let mut packable = true;
-        for i in 0..len {
-            let base = match arm.orientation {
-                GenomicOrientation::Forward => bases[i],
-                GenomicOrientation::Reverse => crate::output::complement_base(bases[len - 1 - i]),
+        // One flanking cycle on either side of the alignment. The odd
+        // start has the same padding as the prepared odd phase.
+        let first = usize::from(query.arm.chemistry == ChemistryComparison::G2A);
+        let other = [ChemistryComparison::G2A, ChemistryComparison::C2T][first];
+        for (j, &base) in (1..).zip(query.bases()) {
+            words[0][j / 16].accept[1 - first] |=
+                u64::from(accepted(base, other)) << (4 * (15 - j % 16));
+        }
+        let mut carry = ScoreWord::default();
+        for (i, q) in query.phases[1][..(len + 3).div_ceil(16)].iter().enumerate() {
+            let w = &mut words[0][i];
+            w.accept[first] = q.accept.to_be();
+            w.weights = q.weights.to_be();
+            let w = *w;
+            let shift = |previous: u64, current: u64| previous << 60 | current >> 4;
+            words[1][i] = ScoreWord {
+                accept: std::array::from_fn(|j| shift(carry.accept[j], w.accept[j])),
+                weights: shift(carry.weights, w.weights),
             };
-            packable &= penalties[i] < 16;
-            for (phase, row) in words.iter_mut().enumerate() {
-                let j = 1 + phase + i;
-                let w = &mut row[j / 16];
-                let shift = 4 * (15 - j % 16);
-                for (k, chem) in [ChemistryComparison::C2T, ChemistryComparison::G2A]
-                    .into_iter()
-                    .enumerate()
-                {
-                    w.accept[k] |= u64::from(accepted(base, chem)) << shift;
-                }
-                w.refund[0] |= u64::from(base == b'A') << shift;
-                w.refund[1] |= u64::from(base == b'T') << shift;
-                w.weights |= u64::from(penalties[i]) << shift;
-            }
+            carry = w;
         }
         Self {
             reference,
             contigs: ContigCursor::new(reference),
             words,
-            packable,
-            first: usize::from(arm.chemistry == ChemistryComparison::G2A),
+            packable: query.packable,
+            first,
             len,
         }
     }
@@ -658,7 +651,10 @@ impl<'a> NeutralProfile<'a> {
             let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
             let at_c = c & ((g << 4) | (next >> 62));
             let bad = w.accept.map(|a| !occupied(packed & a));
-            let refund = [at_g & w.refund[0], at_c & w.refund[1]];
+            // A is the only query symbol with bit 0 in C2T.
+            // T is the only one with bit 3 in G2A.
+            const LOW: u64 = 0x1111_1111_1111_1111;
+            let refund = [at_g & w.accept[0] & LOW, at_c & (w.accept[1] >> 3) & LOW];
             if FLANKS {
                 // Reuse the current alphabet's score. Only the word
                 // straddling the midpoint and actual CpG refunds need
@@ -744,7 +740,7 @@ mod tests {
                             );
                             if wide {
                                 assert_eq!(
-                                    NeutralProfile::new(arm, &raw[..n], q.penalties(), &reference)
+                                    NeutralProfile::new(&q, &reference)
                                         .score(start as i64, i32::MIN),
                                     None
                                 );
@@ -886,18 +882,8 @@ mod tests {
                     &[8; 256],
                 )
             });
-            let mut profile = NeutralProfile::new(
-                queries[0].arm,
-                queries[0].bases(),
-                queries[0].penalties(),
-                &reference,
-            );
-            let mut opposite = NeutralProfile::new(
-                queries[1].arm,
-                queries[1].bases(),
-                queries[1].penalties(),
-                &reference,
-            );
+            let mut profile = NeutralProfile::new(&queries[0], &reference);
+            let mut opposite = NeutralProfile::new(&queries[1], &reference);
             for start in 0..=sequence.len() as u64 {
                 let end = start + n as u64;
                 let scores = profile.score(start as i64, i32::MIN);

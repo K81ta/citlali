@@ -441,14 +441,8 @@ impl Search {
         let costs = CostProfile::new(query);
         let neutral = ctx.mode == AnalysisMode::Meth;
         let strict = floor > 24;
-        let mut both = (strict && neutral).then(|| {
-            super::verify::NeutralProfile::new(
-                self.read.arm,
-                bases,
-                query.penalties(),
-                ctx.reference,
-            )
-        });
+        let mut both =
+            (strict && neutral).then(|| super::verify::NeutralProfile::new(query, ctx.reference));
         let n = bases.len() as u64;
         let limit = (2 * n as i32 - floor).max(0) as u32;
         let mut contigs = crate::search::ContigCursor::new(ctx.reference);
@@ -1925,14 +1919,8 @@ impl Pipeline {
             }
             let flank = (!neutral && compare_flanks)
                 .then(|| super::verify::FlankProfile::new(prepare(index)));
-            let mut profile = (neutral && search.candidates.len() > 1).then(|| {
-                super::verify::NeutralProfile::new(
-                    search.read.arm,
-                    &q.bases,
-                    search.read.penalties(),
-                    reference,
-                )
-            });
+            let mut profile = (neutral && search.candidates.len() > 1)
+                .then(|| super::verify::NeutralProfile::new(&search.read, reference));
             for (i, c) in search.candidates.iter().enumerate() {
                 let mut rescored = false;
                 let mut raw = None;
