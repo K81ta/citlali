@@ -96,40 +96,46 @@ impl<'a> Context<'a> {
     ) -> Result<Part, ArtifactError> {
         let (mut credit, fixed, reserve) = destination.credit(memory)?;
         let mut read_qc = crate::report::ReadQc::default();
-        let mut scratch = crate::output::bam::BamProjectionScratch::default();
+        let mut scratch = super::ProjectionScratch::default();
         let (mut states, mut held) = ([0; 2], None);
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
         while let Some(record) = block.next(&self.metadata, memory)? {
-            let prepared = self.preparer.prepare(&record, &mut scratch)?;
             let meth = match &mut destination {
                 Destination::Worker(meth) => {
                     read_qc
                         .observe(
                             &record,
                             &mut credit,
-                            fixed + rows_bytes + vec_bytes(&records) + scratch.heap_bytes(),
+                            fixed + rows_bytes + vec_bytes(&records) + scratch.capacity(),
                         )
                         .map_err(ArtifactError::Resource)?;
                     meth.as_deref_mut()
                 }
                 Destination::Caller(_, downstream) => {
-                    downstream
-                        .read_qc
-                        .observe(&record, &mut downstream.read_credit, 0)
-                        .map_err(ArtifactError::Resource)?;
+                    // A longer read can need cycles while the sorters hold the
+                    // shorter reads. Observation reserves both mates before counting.
+                    let observe = |downstream: &mut DownstreamConsumers<'_>| {
+                        downstream
+                            .read_qc
+                            .observe(&record, &mut downstream.read_credit, 0)
+                    };
+                    match observe(downstream) {
+                        Err(MemoryError::MemoryUnavailable { .. }) => {
+                            downstream.spill_sorters()?;
+                            observe(downstream)
+                        }
+                        result => result,
+                    }
+                    .map_err(ArtifactError::Resource)?;
                     downstream.meth.as_mut().map(|m| m.builder())
                 }
             };
-            let rows = self
-                .preparer
-                .grouping
-                .prepare(&record, meth.map(|m| || m.prepare(&record)))?;
-            let prepared = prepared.with_grouping(rows);
+            let prepared = self.preparer.prepare(&record, meth, &mut scratch)?;
             let row_bytes = prepared.rows.heap_bytes();
             let previous_capacity = records.capacity();
             records.reserve(1);
             let bytes = rows_bytes + row_bytes + vec_bytes(&records);
-            let needed = fixed + bytes + scratch.heap_bytes() + read_qc.heap_bytes();
+            let needed = fixed + bytes + scratch.capacity() + read_qc.heap_bytes();
             let finish = if let Err(error) = credit.ensure(needed) {
                 let Destination::Caller(reader, downstream) = &mut destination else {
                     return Err(ArtifactError::Resource(error));
@@ -163,7 +169,7 @@ impl<'a> Context<'a> {
                         records = Vec::with_capacity(1);
                         credit = MemoryAccount::new(memory, 0);
                         credit
-                            .ensure_strict(row_bytes + vec_bytes(&records) + scratch.heap_bytes())
+                            .ensure_strict(row_bytes + vec_bytes(&records) + scratch.capacity())
                             .map_err(ArtifactError::Resource)?;
                     }
                     Err(error) => return Err(ArtifactError::Resource(error)),
@@ -188,7 +194,7 @@ impl<'a> Context<'a> {
                     .iter()
                     .map(|record| record.rows.heap_bytes())
                     .sum::<usize>()
-                + scratch.heap_bytes()
+                + scratch.capacity()
                 + read_qc.heap_bytes()
         );
         Ok(Part {
@@ -388,6 +394,184 @@ mod tests {
             drop(credit);
             assert_eq!(worker.snapshot().current_bytes, 0);
         }
+    }
+
+    #[test]
+    fn retry_counts_each_read_once_and_spills_for_the_longer_read() {
+        use super::super::{
+            command::external_sort_config, make_consumers, AnalysisMode, ArtifactWriter, BamInput,
+            CanonicalReference, FragmentRecord, OutputKind, ResolvedProducts, RunSemanticCatalog,
+            SpillDiskTracker, WorkflowOutputConfig,
+        };
+        use crate::fragment_record::{
+            AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, ChemistryComparison,
+            GenomicOrientation, LibraryMetadata, RawTemplateRead,
+        };
+
+        // All reads share one block. The worker can prepare the short prefix,
+        // but the final read's QC alone exceeds its entire block budget.
+        const CYCLE: usize = size_of::<[u64; 7]>();
+        const LONG: usize = (BLOCKS_PER_WORKER * BLOCK_BYTES / CYCLE + 1).next_multiple_of(1024);
+        const SHORT: usize = LONG / 4;
+        const PREFIX: usize = 20;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let fasta = dir.join("ref.fa");
+        let root = dir.join("ref");
+        std::fs::write(&fasta, ">c\nACGT\n").unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let catalog = RunSemanticCatalog::new(
+            reference.reference_id(),
+            AnalysisMode::MethDirectional,
+            LibraryMetadata::new(false, Default::default()),
+        )
+        .unwrap();
+        let memory = MemoryBudget::new(8 * WORKER_BYTES).unwrap();
+        let path = dir.join("reads.citlali-fragments");
+        let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
+        let mut writer = ArtifactWriter::create(&path, &metadata, 8 << 20, &memory).unwrap();
+        for ordinal in 0..=PREFIX {
+            let len = if ordinal == PREFIX { LONG } else { SHORT };
+            let mut sequence = vec![b'A'; len];
+            sequence[..4].copy_from_slice(b"ACGT");
+            let mut record = FragmentRecord {
+                ordinal: ordinal as u64,
+                qname: format!("read{ordinal}").into_bytes(),
+                r1: RawTemplateRead {
+                    sequence,
+                    quality: vec![b'I'; len],
+                    template_end: 4,
+                },
+                r2: None,
+                physical: Default::default(),
+                equal_best_distinct_identity: false,
+                search_limited: false,
+                mapq: 60,
+                sources: vec![AlignedSource {
+                    contig_id: 0,
+                    orientation: GenomicOrientation::Forward,
+                    chemistry: ChemistryComparison::C2T,
+                    mapq: 60,
+                    tied: false,
+                    state_dependent: false,
+                    has_shared_coordinates: false,
+                    acceptance: Some(BaseAcceptance::Unrivaled),
+                    intervals: vec![AlignedInterval {
+                        op: AlignedOp::Match { certain: true },
+                        length: 4,
+                        read_start: [Some(0), None],
+                        reference_start: 0,
+                    }],
+                }],
+            };
+            record.physical.fragment_length = Some(4);
+            writer.push(&record).unwrap();
+        }
+        let expected = writer.complete().unwrap();
+        let spill = SpillDiskTracker::new();
+        let config = WorkflowOutputConfig {
+            root: dir.to_owned(),
+            temp_root: dir.to_owned(),
+            bam_sort: external_sort_config(dir.join("bam-sort")),
+            meth_sort: external_sort_config(dir.join("meth-sort")),
+            compression_level: 1,
+            output_threads: 1,
+            memory_bytes: memory.limit_bytes(),
+            outputs: super::super::OutputRequest {
+                mbias_report: true,
+                ..Default::default()
+            },
+            save_fragments: false,
+        };
+        let products = ResolvedProducts {
+            config: &config,
+            kinds: [OutputKind::Bam, OutputKind::Coverage]
+                .into_iter()
+                .collect(),
+        };
+        let mut downstream = make_consumers(
+            &reference,
+            &catalog,
+            &products,
+            BamInput::Archive,
+            &memory,
+            &spill,
+        )
+        .unwrap();
+
+        // Confirm that a worker counts a prefix before returning the original
+        // block and releasing all of its private read QC, M-bias and rows.
+        let open = || ArtifactReader::open(&path, &reference, &memory).unwrap();
+        {
+            let mut reader = open();
+            let context = Context {
+                metadata: reader.metadata().clone(),
+                preparer: downstream.preparer(),
+                meth: downstream.meth.as_ref().map(|meth| meth.fork_builder()),
+                worker_memory: MemoryBudget::new(BLOCKS_PER_WORKER * BLOCK_BYTES).unwrap(),
+            };
+            let block = reader.next_block().unwrap().unwrap();
+            assert!(reader.next_block().unwrap().is_none());
+            let (done, result) = bounded(1);
+            context.run(Job { block, done });
+            assert!(matches!(result.recv().unwrap(), WorkerOutcome::Retry(_)));
+            let usage = context.worker_memory.snapshot();
+            assert!(usage.peak_bytes >= CYCLE * SHORT);
+            assert_eq!(usage.current_bytes, 0);
+        }
+
+        // Packed bases and qualities occupy 5 bytes per 4 bases. After
+        // decoding the long read, its QC fits only if the sorter releases
+        // the prefix (at least 1.5 bytes per base of BAM sequence and quality).
+        let mut reader = open();
+        let columns = (PREFIX * SHORT + LONG) * 5 / 4;
+        let room = columns + (CYCLE + 2) * LONG + 6 * LONG;
+        let workers = worker_count(2, memory.limit_bytes());
+        assert_eq!(workers, usize::from(!cfg!(feature = "diagnostics")));
+        let pressure = memory
+            .reserve_now(
+                memory.limit_bytes()
+                    - memory.snapshot().current_bytes
+                    - workers * WORKER_BYTES
+                    - room,
+            )
+            .unwrap();
+        blocks(&mut reader, &mut downstream, &memory, 2).unwrap();
+        assert!(spill.high_water_bytes() > 0);
+        drop(pressure);
+        assert_eq!(reader.finish().unwrap(), expected);
+        let n = PREFIX as u64 + 1;
+        assert_eq!(expected.fragments, n);
+        let cycles = &downstream.read_qc.r1.raw_bases;
+        assert_eq!(cycles.len(), LONG);
+        assert!(cycles[..SHORT].iter().all(|&v| v == n));
+        assert!(cycles[SHORT..].iter().all(|&v| v == 1));
+        assert_eq!(downstream.fragment_qc.mapq[60], n);
+        assert_eq!(downstream.fragment_qc.resolved[&4], n);
+        assert_eq!(
+            downstream.contigs.finish(None).contigs[0].mapped_fragments,
+            n
+        );
+        let metrics = downstream.meth.unwrap().finish().unwrap();
+        assert_eq!(metrics.details.context_calls.cg.methylated, n);
+        let mbias = metrics.mbias.unwrap();
+        assert_eq!(mbias.pre_exclusion[&2].r1[0].c2t_m, n);
+        assert_eq!(mbias.far_end[&3].r1[0].c2t_m, n);
+        let bam = downstream
+            .bam
+            .unwrap()
+            .finish_with_threads(1, Default::default())
+            .unwrap();
+        assert_eq!((bam.records, bam.mapped_records), (n, n));
+        let mut reader = noodles_bam::io::reader::Builder
+            .build_from_path(bam.path)
+            .unwrap();
+        reader.read_header().unwrap();
+        let names = reader
+            .records()
+            .map(|row| row.unwrap().name().unwrap().to_string());
+        assert!(names.eq((0..n).map(|ordinal| format!("read{ordinal}"))));
     }
 
     #[test]

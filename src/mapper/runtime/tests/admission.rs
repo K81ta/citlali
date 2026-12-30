@@ -11,6 +11,7 @@ struct Heap {
     live: usize,
     peak: usize,
     underflow: bool,
+    initial_credit: usize,
     credit: usize,
     excess: usize,
 }
@@ -21,6 +22,9 @@ thread_local! {
 
 pub(in crate::mapper::runtime) fn credit(bytes: usize) {
     if let Some(mut h) = MEASURE.get() {
+        if h.initial_credit == 0 {
+            h.initial_credit = bytes;
+        }
         h.credit = bytes;
         MEASURE.set(Some(h));
     }
@@ -142,6 +146,7 @@ fn worker_credit_covers_live_and_peak_capacity() {
         let memory = MemoryBudget::new(limit << 20).unwrap();
         let stop = AtomicBool::new(false);
         let worker = MappingWorkers {
+            bam_enabled: true,
             context: MapperRunContext {
                 reference: &fixture.reference,
                 index: &indexes,
@@ -162,6 +167,7 @@ fn worker_credit_covers_live_and_peak_capacity() {
         if limit == 4 {
             let tiny = MemoryBudget::new(256 << 10).unwrap();
             let denied = MappingWorkers {
+                bam_enabled: true,
                 config: config(256 << 10),
                 memory: &tiny,
                 context: worker.context,
@@ -187,7 +193,7 @@ fn worker_credit_covers_live_and_peak_capacity() {
                     record.as_record(),
                     &fixture.reference,
                     "worker",
-                    &mut work.bam,
+                    work.bam(),
                 )
                 .unwrap();
                 count += 1;
@@ -260,6 +266,7 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
         .unwrap();
     let memory = MemoryBudget::new(32 << 20).unwrap();
     let worker = MappingWorkers {
+        bam_enabled: true,
         context: MapperRunContext {
             reference: &fixture.reference,
             index: std::slice::from_ref(&fixture.index),
@@ -272,6 +279,22 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
         mapper_stats: None,
         cancelled: &AtomicBool::new(false),
     };
+    let without_bam = MappingWorkers {
+        bam_enabled: false,
+        mapper_stats: None,
+        ..worker
+    };
+    let mut plain = WorkerScratch::default();
+    without_bam
+        .map_batch(&batch, &mut plain, |record, work| {
+            assert_eq!(record.as_record().sources.len(), 2);
+            assert_eq!(work.capacity(), 0);
+            Ok(())
+        })
+        .unwrap();
+    let base = memory.snapshot().current_bytes;
+    assert_eq!(memory.snapshot().peak_bytes, base);
+    drop(plain);
     for fail in [false, true] {
         let mut scratch = WorkerScratch::default();
         let mut during = 0;
@@ -283,10 +306,10 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
                 record.as_record(),
                 &fixture.reference,
                 "worker",
-                &mut work.bam,
+                work.bam(),
             )
             .unwrap();
-            assert!(work.bam.heap_bytes() > 32 * 1024);
+            assert!(work.capacity() > 32 * 1024);
             if fail {
                 Err(RuntimeError::Sink(String::new()))
             } else {
@@ -299,6 +322,9 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
             result.unwrap();
         }
         let retained = memory.snapshot().current_bytes;
+        let sa = 2 * 2 * 2 * (name.len() + 1 + 32);
+        assert_eq!(MEASURE.get().unwrap().initial_credit, base + 32 * 1024);
+        assert_eq!(during, base + sa);
         assert!(retained < during && retained == MEASURE.get().unwrap().credit);
         drop(scratch);
         let h = MEASURE.take().unwrap();

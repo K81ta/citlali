@@ -160,6 +160,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_histogram_admission_and_retry_count_only_the_new_fragment() {
+        let node = btree_bytes::<u64, u64>(1);
+        let memory = crate::runtime::memory::MemoryBudget::new(4 * node).unwrap();
+        let mut credit = MemoryAccount::new(&memory, 0);
+        let mut counts = Counts::new(true);
+        let bins = |length| {
+            let mut record = pair();
+            record.physical.fragment_length = Some(length);
+            Bins::prepare(&record).unwrap()
+        };
+        for length in 20..25 {
+            let next = bins(length);
+            counts.admit(&next, &mut credit).unwrap();
+            counts.add(next);
+        }
+        // The sixth distinct length grows both trees.
+        let held = memory.reserve_now(node).unwrap();
+        let next = bins(25);
+        assert!(matches!(
+            counts.admit(&next, &mut credit),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        assert_eq!(counts.mapq[0], 5);
+        assert!(!counts.insert_sizes.contains_key(&25));
+        assert!(!counts.resolved.contains_key(&25));
+        drop(held);
+        counts.admit(&next, &mut credit).unwrap();
+        counts.add(next);
+        assert_eq!(counts.mapq[0], 6);
+        assert_eq!(counts.insert_sizes, counts.resolved);
+        assert_eq!(counts.resolved.values().sum::<u64>(), 6);
+    }
+
+    #[test]
     fn mapped_scores_count_once_per_fragment_and_invalid_scores_fail() {
         let mut counts = Counts::new(true);
         let mut record = pair();

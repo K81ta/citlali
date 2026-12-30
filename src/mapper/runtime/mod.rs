@@ -179,6 +179,7 @@ pub(crate) fn run_ordered<P: ChunkPreparation>(
         window,
     } = input;
     let workers = MappingWorkers {
+        bam_enabled: preparation.bam_enabled(),
         context,
         config: RuntimeConfig {
             worker_count: active_workers,
@@ -1126,6 +1127,7 @@ mod tests {
         let memory = super::MemoryBudget::new(64 << 20).unwrap();
         let pairs = Pairs::new(b"CCAACACCAACCCC");
         let workers = super::MappingWorkers {
+            bam_enabled: false,
             context: MapperRunContext {
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
@@ -1375,6 +1377,7 @@ mod tests {
             // but not the query's two raw offsets per physical column.
             let memory = super::MemoryBudget::new(2 << 20).unwrap();
             let workers = super::MappingWorkers {
+                bam_enabled: false,
                 context: MapperRunContext {
                     interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                     mode: AnalysisMode::Dna,
@@ -1425,6 +1428,7 @@ mod tests {
         )
         .unwrap();
         let workers = super::MappingWorkers {
+            bam_enabled: false,
             context: MapperRunContext {
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,

@@ -13,13 +13,13 @@ mod prepared_run;
 mod read_qc;
 
 use crate::fragment_record::artifact::{
-    ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION,
+    ArtifactError, ArtifactMetadata, ArtifactReader, ArtifactWriter, EXTENSION,
 };
 use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, ReadGroupOverrides,
     RunSemanticCatalog,
 };
-use crate::mapper::runtime::RuntimeStats;
+use crate::mapper::runtime::{ProjectionScratch, RuntimeStats};
 use crate::methylation::aggregation::{
     BismarkCoverageConfig, EvidenceBuilder, MolecularMethylationConsumer,
 };
@@ -142,13 +142,19 @@ impl Preparer<'_> {
     fn prepare(
         &self,
         record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-        scratch: &mut crate::output::bam::BamProjectionScratch,
-    ) -> Result<PreparedRecord, String> {
-        let mut rows = Prepared::default();
-        if let Some(bam) = self.bam {
-            rows.bam = bam
-                .project_with_scratch(record, scratch)
-                .map_err(|error| error.to_string())?;
+        meth: Option<&mut EvidenceBuilder<'_>>,
+        scratch: &mut ProjectionScratch,
+    ) -> Result<PreparedRecord, ArtifactError> {
+        let bam = self
+            .bam
+            .map(|bam| bam.project_with_scratch(record, scratch.bam()))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let mut rows = self
+            .grouping
+            .prepare(record, meth.map(|builder| || builder.prepare(record)))?;
+        if let Some(bam) = bam {
+            rows.bam = bam;
         }
         Ok(PreparedRecord {
             fragment_qc: fragment_qc::Bins::prepare(record)?,
@@ -160,14 +166,6 @@ impl Preparer<'_> {
             },
             rows,
         })
-    }
-}
-
-impl PreparedRecord {
-    fn with_grouping(mut self, mut rows: Prepared) -> Self {
-        rows.bam = self.rows.bam;
-        self.rows = rows;
-        self
     }
 }
 

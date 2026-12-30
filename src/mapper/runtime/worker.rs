@@ -19,18 +19,23 @@ pub(super) struct WorkerScratch {
 
 #[derive(Default)]
 pub(crate) struct ProjectionScratch {
-    pub(crate) bam: crate::output::bam::BamProjectionScratch,
+    bam: Option<crate::output::bam::BamProjectionScratch>,
 }
 
 impl ProjectionScratch {
-    fn capacity(&self) -> usize {
-        self.bam.heap_bytes()
+    pub(crate) fn bam(&mut self) -> &mut crate::output::bam::BamProjectionScratch {
+        self.bam.get_or_insert_default()
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.bam.as_ref().map_or(0, |bam| bam.heap_bytes())
     }
 }
 
 const ORDINARY_SCRATCH: usize = 32 * 1024;
 
 pub(super) struct MappingWorkers<'a> {
+    pub(super) bam_enabled: bool,
     pub(super) context: MapperRunContext<'a>,
     pub(super) config: RuntimeConfig,
     pub(super) progress_reserve_bytes: usize,
@@ -61,7 +66,11 @@ impl MappingWorkers<'_> {
         let mut finish = 0;
         let mut resident = scratch.resident;
         let mut overlap = scratch.overlap.capacity_bytes();
-        let mut projection = ORDINARY_SCRATCH;
+        let mut projection = if self.bam_enabled {
+            ORDINARY_SCRATCH
+        } else {
+            0
+        };
         for raw in batch.fragments() {
             let bases = raw.reads().map(|r| r.sequence().len()).sum::<usize>();
             let (live, retained, work) = Pipeline::workspace_bytes(
@@ -74,13 +83,15 @@ impl MappingWorkers<'_> {
             slot = slot.max(live);
             finish = finish.max(work);
             overlap = overlap.max(FragmentInterpreter::workspace_bytes(raw));
-            // Sequence/quality in both orientations, reference, MD and
-            // CIGAR buffers.
-            projection = projection.max(
-                bases
-                    .saturating_mul(16)
-                    .saturating_add(raw.r1().identity().len().saturating_mul(2)),
-            );
+            if self.bam_enabled {
+                // Sequence/quality in both orientations, reference, MD and
+                // CIGAR buffers.
+                projection = projection.max(
+                    bases
+                        .saturating_mul(16)
+                        .saturating_add(raw.r1().identity().len().saturating_mul(2)),
+                );
+            }
         }
         // Retained capacities survive a switch from paired to single
         // reads. Charge them alongside the new batch's transient work.
@@ -134,6 +145,11 @@ impl MappingWorkers<'_> {
                 };
                 if self.mapper_stats.is_some() {
                     counts.add(flags);
+                }
+                if !self.bam_enabled {
+                    emit(record, &mut scratch.projection)?;
+                    debug_assert_eq!(scratch.projection.capacity(), 0);
+                    continue;
                 }
                 // Pre-admit exceptional SA tag growth on split records with
                 // unusually long contig names before emission allocates them.

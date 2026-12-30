@@ -16,6 +16,8 @@ pub(crate) trait OrderedSink<T> {
 pub(crate) trait ChunkPreparation: Sync {
     type Chunk: Send;
 
+    fn bam_enabled(&self) -> bool;
+
     fn start(
         &self,
         first: u64,
@@ -43,6 +45,11 @@ pub(super) struct CapturedChunk {
 
 impl ChunkPreparation for KeepRecords {
     type Chunk = CapturedChunk;
+
+    fn bam_enabled(&self) -> bool {
+        false
+    }
+
     fn start(
         &self,
         _first: u64,

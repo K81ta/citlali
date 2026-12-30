@@ -1,9 +1,7 @@
 //! Prepare each mapped fragment on its mapping worker, but publish only in input
 //! order. Serial runs bypass the chunk representation entirely.
 use crate::fragment_record::artifact::{ArtifactWriter, EncodedRecords};
-use crate::fragment_record::{
-    CapturedFragmentRecord, FragmentRecord, MappingSummary, RunSemanticCatalog,
-};
+use crate::fragment_record::{CapturedFragmentRecord, MappingSummary, RunSemanticCatalog};
 use crate::input::FastqInput;
 use crate::mapper::runtime::{
     open_input, run_ordered, ChunkPreparation, MapperRunContext, MappingInput, OrderedSink,
@@ -41,23 +39,12 @@ struct PreparedChunk<'a> {
     credit: MemoryAccount,
 }
 
-impl Preparer<'_> {
-    fn prepare_live(
-        &self,
-        record: &FragmentRecord<&[u8]>,
-        meth: Option<&mut EvidenceBuilder<'_>>,
-        scratch: &mut ProjectionScratch,
-    ) -> Result<PreparedRecord, String> {
-        let prepared = self.prepare(record, &mut scratch.bam)?;
-        let rows = self
-            .grouping
-            .prepare(record, meth.map(|builder| || builder.prepare(record)))?;
-        Ok(prepared.with_grouping(rows))
-    }
-}
-
 impl<'a> ChunkPreparation for RunPreparation<'a> {
     type Chunk = Box<PreparedChunk<'a>>;
+
+    fn bam_enabled(&self) -> bool {
+        self.preparer.bam.is_some()
+    }
 
     fn start(
         &self,
@@ -123,8 +110,8 @@ impl<'a> ChunkPreparation for RunPreparation<'a> {
         crate::diagnostics::record(&captured);
         let prepared = self
             .preparer
-            .prepare_live(record, chunk.meth.as_mut(), scratch)
-            .map_err(RuntimeError::Sink)?;
+            .prepare(record, chunk.meth.as_mut(), scratch)
+            .map_err(|e| RuntimeError::Sink(e.into()))?;
         chunk.rows_bytes = chunk.rows_bytes.saturating_add(prepared.rows.heap_bytes());
         let required = fixed
             .saturating_add(chunk.rows_bytes)
@@ -178,7 +165,7 @@ impl<'a> OrderedSink<Box<PreparedChunk<'a>>> for RunOutput<'a> {
         crate::diagnostics::record(&captured);
         let preparer = self.downstream.preparer();
         let meth = self.downstream.meth.as_mut().map(|m| m.builder());
-        let prepared = preparer.prepare_live(&captured.into_record(), meth, scratch)?;
+        let prepared = preparer.prepare(&captured.into_record(), meth, scratch)?;
         self.downstream.push_prepared(prepared)
     }
 

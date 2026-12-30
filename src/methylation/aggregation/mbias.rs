@@ -222,6 +222,46 @@ mod tests {
     }
 
     #[test]
+    fn failed_chunk_admission_does_not_count_either_end_twice() {
+        let node = btree_bytes::<u64, RawCycleEvidence>(1);
+        let memory = MemoryBudget::new(4 * node).unwrap();
+        let mut total = MbiasAccumulator::new(&memory, 0);
+        let prepare = || {
+            let mut chunk = MbiasAccumulator::new(&memory, 0);
+            let key = RawObservationKey {
+                role: ReadRole::R1,
+                raw_offset: 0,
+            };
+            chunk.observe(
+                key,
+                CytosineContext::Cg,
+                Conversion::C2T,
+                EvidenceDirection::Methylated,
+            )?;
+            chunk.observe_far_end(
+                key,
+                CytosineContext::Cg,
+                Conversion::C2T,
+                EvidenceDirection::Methylated,
+            )?;
+            Ok::<_, MemoryError>(chunk)
+        };
+        // A worker can count one end before running out of memory. Only
+        // the complete retry is joined to the live accumulator.
+        let held = memory.reserve_now(3 * node).unwrap();
+        assert!(matches!(
+            prepare(),
+            Err(MemoryError::MemoryUnavailable { .. })
+        ));
+        assert_eq!(memory.snapshot().current_bytes, held.bytes());
+        drop(held);
+        total.append(prepare().unwrap()).unwrap();
+        let data = total.into_data();
+        assert_eq!(data.pre_exclusion[&1].r1[0].c2t_m, 1);
+        assert_eq!(data.far_end[&1].r1[0].c2t_m, 1);
+    }
+
+    #[test]
     fn sparse_cycles_and_overflow_serialize_like_ordered_maps() {
         let memory = MemoryBudget::new(1024 * 1024).unwrap();
         let mut total = MbiasAccumulator::new(&memory, 0);
