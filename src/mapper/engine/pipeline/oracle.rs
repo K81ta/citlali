@@ -406,3 +406,88 @@ fn opposite_q30_alleles_never_inherit_a_representative_margin() {
         .unwrap();
     assert!(captured.as_record().mapq < 20);
 }
+
+#[test]
+fn local_junction_compares_every_outer_arm_in_both_nomination_orders() {
+    use super::tests::{pair, TEMPLATE};
+    use crate::search::{SearchIndex, SearchSpace};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("genome.fa");
+    let reverse = TEMPLATE[..50]
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect::<Vec<_>>();
+    std::fs::write(
+        &fasta,
+        [
+            b">anchor\n".as_slice(),
+            TEMPLATE,
+            b"\n>left\n",
+            &TEMPLATE[..50],
+            b"\n>right\n",
+            &reverse,
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes =
+        SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::MethDirectional,
+        interpreter,
+    };
+    let batch = pair(
+        &[&TEMPLATE[..50], &TEMPLATE[75..105], &TEMPLATE[0..80]].concat(),
+        80,
+        &[],
+    );
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+    let mut pipeline = Pipeline::default();
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let q = &job.parts[0];
+    let forward = Arm {
+        orientation: GenomicOrientation::Forward,
+        chemistry: ChemistryComparison::C2T,
+    };
+    let reverse = Arm {
+        orientation: GenomicOrientation::Reverse,
+        chemistry: ChemistryComparison::G2A,
+    };
+    let anchor = job.parts[1]
+        .source(&reference, forward, 120, 0..30, &[])
+        .unwrap();
+    for order in [[0, 1], [1, 0]] {
+        let mut pool = Choices::default();
+        for i in order {
+            let (arm, range) = [(forward, 0..50), (reverse, 30..80)][i].clone();
+            let position = reference.contigs()[1 + i].base_offset;
+            pool.offer(
+                94,
+                vec![q.source(&reference, arm, position, range, &[]).unwrap()],
+            );
+        }
+        assert!(pipeline.local_split(q, &mut pool, ctx, true, &anchor, 50));
+        let mut paired = pool
+            .hits
+            .iter()
+            .filter(|h| h.sources.len() == 2)
+            .map(|h| (h.sources[0].contig_id, h.score))
+            .collect::<Vec<_>>();
+        paired.sort_unstable();
+        assert_eq!(paired.len(), 2, "{paired:?}");
+        assert_eq!(paired[0].1, paired[1].1);
+        assert_eq!([paired[0].0, paired[1].0], [1, 2]);
+    }
+}

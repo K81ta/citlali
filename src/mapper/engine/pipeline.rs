@@ -2356,7 +2356,7 @@ impl Pipeline {
         // A retained affine leader may span the entire read. A second
         // outer flank can still pair with a locally verified inner arm.
         let end = q.raw[if first { n - 1 } else { 0 }][role.index()].unwrap() as u64 + 1;
-        let Some((main, extra)) = found.hits.iter().find_map(|h| {
+        let Some(extra) = found.hits.iter().find_map(|h| {
             let main = if first {
                 h.sources.first()?
             } else {
@@ -2365,7 +2365,7 @@ impl Pipeline {
             let last = main.read_ranges(role).map(|(_, r)| r.end).max()?;
             let extra = end.saturating_sub(last) as usize;
             (extra >= residual::MIN_LOCAL_ARM && extra + residual::MIN_LOCAL_ARM <= n)
-                .then_some((main, extra))
+                .then_some(extra)
         }) else {
             return false;
         };
@@ -2393,7 +2393,14 @@ impl Pipeline {
         if hits.is_empty() {
             return false;
         }
-        let query = q.prepare(arm);
+        let prepared = [const { std::cell::OnceCell::new() }; 4];
+        let prepare = |arm| {
+            let index = q.arms.iter().position(|s| s.arm == arm)?;
+            Some(prepared[index].get_or_init(|| q.prepare(arm)))
+        };
+        let Some(query) = prepare(arm) else {
+            return false;
+        };
         let mut diags = Vec::new();
         let offset = if arm.orientation == GenomicOrientation::Forward {
             r.start
@@ -2406,7 +2413,7 @@ impl Pipeline {
                 && let Outcome::Complete(ev) = query.verify(ctx.reference, start, u32::MAX)
             {
                 diags.push(Diagonal {
-                    query: &query,
+                    query,
                     projected_start: start,
                     evidence: ev,
                     local: true,
@@ -2417,11 +2424,6 @@ impl Pipeline {
         if diags.is_empty() {
             return false;
         }
-        let primary = if source_arm(main) == arm {
-            &query
-        } else {
-            &q.prepare(source_arm(main))
-        };
         // Re-use the same local arm for every competing outer copy.
         // Discounting the junction for the leader alone would manufacture
         // a margin equal to the difference in opening costs.
@@ -2431,9 +2433,9 @@ impl Pipeline {
             } else {
                 other.sources.last().unwrap()
             };
-            if source_arm(outer) != primary.arm {
+            let Some(primary) = prepare(source_arm(outer)) else {
                 continue;
-            }
+            };
             let Some((run, _)) = outer.read_ranges(role).find(|(i, _)| i.is_match()) else {
                 continue;
             };
@@ -2451,7 +2453,10 @@ impl Pipeline {
             };
             let c = &ctx.reference.contigs()[outer.contig_id as usize];
             let start = (c.base_offset + run.reference_start) as i64 - offset as i64;
-            if diags.iter().any(|d| !d.local && d.projected_start == start) {
+            if diags
+                .iter()
+                .any(|d| !d.local && d.projected_start == start && d.query.arm == primary.arm)
+            {
                 continue;
             }
             diags.push(Diagonal {
@@ -4167,7 +4172,11 @@ mod tests {
         }
     }
 
-    fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::input::InputBatch {
+    pub(super) fn pair(
+        template: &[u8],
+        length: usize,
+        errors: &[usize],
+    ) -> crate::input::InputBatch {
         let dir = tempfile::tempdir().unwrap();
         let paths = ["r1", "r2"].map(|name| dir.path().join(name));
         let mut mate: Vec<_> = template
