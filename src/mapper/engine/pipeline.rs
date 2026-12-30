@@ -395,14 +395,12 @@ impl Search {
             && let Some(p) = profile
         {
             let mut prove = p.planner(self.arm, &self.keys);
-            let possible = prove(plan.selected) - p.baseline;
+            let possible = prove(plan.selected);
             for target in targets {
                 if possible >= target {
                     for (i, r) in self.runs.iter().rev() {
                         let bit = 1 << i;
-                        if plan.selected & bit != 0
-                            && prove(plan.selected ^ bit) - p.baseline >= target
-                        {
+                        if plan.selected & bit != 0 && prove(plan.selected ^ bit) >= target {
                             plan.selected ^= bit;
                             plan.cost -= r.len();
                         }
@@ -454,6 +452,7 @@ impl Search {
         let mut prior = Vec::new();
         let mut compact = |extra: &mut Vec<Candidate>| {
             if prior.is_empty() {
+                prior.reserve_exact(self.candidates.len());
                 prior.extend(
                     self.candidates
                         .iter()
@@ -478,7 +477,9 @@ impl Search {
                 let x = positions.next().transpose()?;
                 if let Some(x) = x {
                     let p = x.saturating_add(if reverse { n as i64 - 1 } else { 0 });
-                    if p >= 0 && (p as u64) < ctx.reference.base_count() {
+                    if x >= 0 && !strict && !neutral {
+                        super::ring::prefetch_window(ctx.reference, x, n as usize);
+                    } else if p >= 0 && (p as u64) < ctx.reference.base_count() {
                         ctx.reference.prefetch(p as u64);
                     }
                 }
@@ -1890,12 +1891,7 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         events: &mut Events,
     ) -> Choices {
-        let mut result = Choices {
-            unseen: q.screened,
-            omitted: q.screened,
-            unlocated: q.screened,
-            ..Choices::default()
-        };
+        let mut result = Choices::default();
         let reference = ctx.reference;
         let n = q.bases.len();
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
@@ -1903,11 +1899,11 @@ impl Pipeline {
         let projections = &mut self.projections;
         seeds.clear();
         projections.clear();
-        seeds.reserve(count);
+        seeds.reserve_exact(count);
         if ctx.mode == AnalysisMode::Meth {
-            projections.reserve(2 * count);
+            projections.reserve_exact(2 * count);
         } else {
-            projections.reserve(count);
+            projections.reserve_exact(count);
         }
         // At most two orientations per conversion alphabet. Share the
         // scalar fallback with flank ranking and traceback.
@@ -1924,12 +1920,6 @@ impl Pipeline {
             events.exhausted |= d.rescue.exhausted || d.overflow;
             if d.certificate.certified || d.capped || d.overflow {
                 min_loss = min_loss.min(d.exhausted_cost);
-            }
-            if d.capped {
-                result.copies = result.copies.saturating_add(d.repeat_count);
-            }
-            if d.overflow || d.capped {
-                result.unseen = result.unseen.max(Some(q.perfect() - d.exhausted_cost));
             }
             let neutral = ctx.mode == AnalysisMode::Meth;
             let mut profile = (neutral && search.candidates.len() > 1).then(|| {
@@ -2074,18 +2064,7 @@ impl Pipeline {
             }
         }
         result.rank();
-        // One distinguishing high-quality base can break many overlapping
-        // keys. Require evidence beyond a single edit before trusting an
-        // incomplete search, even if the observed winner itself has errors.
-        if let (Some(best), Some(bound)) = (result.hits.first(), result.unseen.as_mut())
-            && ((result.hits.get(1).is_some_and(|h| h.score == *bound) && best.score - *bound <= 8)
-                || q.arms
-                    .iter()
-                    .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8))
-        {
-            result.one_edit = true;
-            *bound = (*bound).max(best.score - MARGIN + 1);
-        }
+        result.refresh(q);
         let high = strongest.is_none_or(|(_, high)| high);
         // Both chemistries were rescored at each discovered diagonal.
         let neutral_complete = ctx.mode == AnalysisMode::Meth
@@ -2128,9 +2107,15 @@ impl Pipeline {
         if high && seeds.len() > 8 {
             // A breakpoint can leave the correct short diagonal far down
             // the whole-read ranking. Compare flanks in physical order.
-            let mut halves = Vec::with_capacity(seeds.len());
             let profiles = [const { std::cell::OnceCell::new() }; 4];
-            let mut fourth = [[u32::MAX; 4]; 2];
+            let mut flanks = [[(u32::MAX, Reverse(i32::MIN), usize::MAX, usize::MAX); 8]; 2];
+            // A duplicated whole-read nominee leaves room for another
+            // tied flank in a damaged consensus, within the same 16 slots.
+            let keep = if q.joint.is_some() && best + residual::LOCAL_SPLIT <= q.perfect() {
+                8
+            } else {
+                4
+            };
             for i in 0..seeds.len() {
                 if let Some(next) = seeds.get(i + 8) {
                     super::ring::prefetch_window(reference, next.1, n);
@@ -2139,19 +2124,13 @@ impl Pipeline {
                 let query = prepare(idx);
                 let profile = profiles[idx].get_or_init(|| super::verify::FlankProfile::new(query));
                 let reverse = query.arm.orientation == GenomicOrientation::Reverse;
-                let mut limits = [fourth[0][3], fourth[1][3]];
+                let mut limits = flanks.each_ref().map(|side| side[keep - 1].0);
                 if reverse {
                     limits.swap(0, 1)
                 }
                 if let Some(mut costs) = profile.score(reference, &mut cursor, start, limits) {
                     if reverse {
                         costs.swap(0, 1)
-                    }
-                    for (best, cost) in fourth.iter_mut().zip(costs) {
-                        if cost < best[3] {
-                            best[3] = cost;
-                            best.sort_unstable();
-                        }
                     }
                     if ctx.mode == AnalysisMode::Meth && score == i32::MIN {
                         let Outcome::Complete(ev) =
@@ -2161,21 +2140,27 @@ impl Pipeline {
                         };
                         seeds[i].2 = residual::neutral_score(query, start, &ev, reference);
                     }
-                    halves.push((costs, i));
+                    for (side, cost) in flanks.iter_mut().zip(costs) {
+                        let key = (cost, Reverse(seeds[i].2), seeds[i].3, i);
+                        if key < side[keep - 1] {
+                            let at = side[..keep - 1].partition_point(|k| *k < key);
+                            side.copy_within(at..keep - 1, at + 1);
+                            side[at] = key;
+                        }
+                    }
                 }
             }
-            for side in 0..2 {
-                let key =
-                    |&(cost, i): &([u32; 2], usize)| (cost[side], Reverse(seeds[i].2), seeds[i].3);
-                if halves.len() > 4 {
-                    halves.select_nth_unstable_by_key(4, key);
-                }
-                let count = halves.len().min(4);
-                halves[..count].sort_unstable_by_key(key);
-                for &(_, i) in halves.iter().take(4) {
-                    if !selected[..selected_len].contains(&i) {
-                        selected[selected_len] = i;
-                        selected_len += 1;
+            for range in [0..4, 4..keep] {
+                for side in &flanks {
+                    for &(cost, _, _, i) in &side[range.clone()] {
+                        if cost <= side[3].0
+                            && i != usize::MAX
+                            && selected_len < selected.len()
+                            && !selected[..selected_len].contains(&i)
+                        {
+                            selected[selected_len] = i;
+                            selected_len += 1;
+                        }
                     }
                 }
             }

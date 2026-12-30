@@ -58,7 +58,9 @@ impl Query {
                 changed |= a.decision.exhausted_cost != loss;
                 a.decision.exhausted_cost = loss;
             }
-            if loss - baseline >= required || *budget == 0 || a.decision.repeat_count > *budget {
+            // Both the incumbent deficit and the path loss already
+            // include the unavoidable disagreement on shared columns.
+            if loss >= required || *budget == 0 || a.decision.repeat_count > *budget {
                 continue;
             }
             a.price(ctx, true);
@@ -71,7 +73,7 @@ impl Query {
                 continue;
             }
             let query = prepare_query(a.arm, &self.bases, &self.phred, &COSTS);
-            let floor = (2 * self.bases.len() as i32 - required - baseline - STABLE).max(24);
+            let floor = (2 * self.bases.len() as i32 - required - STABLE).max(24);
             let spent = a.consume(ctx, &self.bases, &query, &plan, floor, quota)?;
             *budget -= spent;
             if floor > 24 && spent != 0 {
