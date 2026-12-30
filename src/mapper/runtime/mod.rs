@@ -692,6 +692,8 @@ impl From<MemoryError> for RuntimeError {
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod admission;
+
     use super::{run_captured_records, MapperRunContext, RuntimeConfig, RuntimeError};
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::fragment_record::{AnalysisMode, FragmentRecord};

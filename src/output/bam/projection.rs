@@ -570,7 +570,13 @@ fn build_aligned_piece(
     let end = alignment[alignment.len() - 1].reference_end();
     reference_bases.clear();
     reference
-        .append_sequence(contig_id, pos, end - pos, reference_bases, |base| base)
+        .append_sequence(
+            contig_id,
+            pos,
+            end - pos,
+            reference_bases,
+            &crate::reference::BASE_PAIRS,
+        )
         .map_err(|error| error.to_string())?;
 
     let clips = (min_raw, read.sequence.len().saturating_sub(end_raw));

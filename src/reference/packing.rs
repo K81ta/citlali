@@ -130,7 +130,7 @@ pub(super) fn reserved_base_code() -> ReferenceError {
 }
 
 /// The two bases of every packed byte. The reserved code decodes to zero.
-pub(super) static BASE_PAIRS: [[u8; 2]; 256] = {
+pub(crate) const BASE_PAIRS: [[u8; 2]; 256] = {
     let bases = b"\0ACMGRSVTWYHKDBN";
     let mut pairs = [[0; 2]; 256];
     let mut pair = 0;
@@ -176,13 +176,16 @@ const LANES: u64 = 0x1111_1111_1111_1111;
 /// The lowest bit of every nibble that is not zero.
 #[inline]
 pub(crate) fn occupied(word: u64) -> u64 {
-    (word | (word >> 1) | (word >> 2) | (word >> 3)) & LANES
+    let pairs = word | (word >> 2);
+    (pairs | (pairs >> 1)) & LANES
 }
 
 /// Sixteen codes that are all exactly A, C, G or T: one bit in every nibble.
 #[inline]
 pub(super) fn definite(word: u64) -> bool {
-    word & word.wrapping_sub(LANES) == 0 && occupied(word) == LANES
+    // The first zero nibble borrows and sets its high bit. Otherwise
+    // subtraction is lane-wise and clears only a one-hot code.
+    word.wrapping_sub(LANES) & (word | (LANES << 3)) == 0
 }
 
 /// The verifier loads whole native words starting at the byte of the
@@ -233,6 +236,20 @@ mod tests {
             .chunks(2)
             .map(|pair| (pair[0] << 4) | pair.get(1).copied().unwrap_or(0))
             .collect()
+    }
+
+    #[test]
+    fn definite_checks_zero_and_ambiguous_codes_across_nibble_boundaries() {
+        for offset in 0..=12 {
+            let shift = 4 * offset;
+            for codes in 0..=u16::MAX {
+                let word = (LANES & !(0xffff << shift)) | (u64::from(codes) << shift);
+                assert_eq!(
+                    definite(word),
+                    (0..4).all(|i| ((codes >> (4 * i)) & 15).is_power_of_two())
+                );
+            }
+        }
     }
 
     #[test]

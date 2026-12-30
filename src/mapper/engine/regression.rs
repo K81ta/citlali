@@ -575,7 +575,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
     assert_eq!(checked, 30);
 }
 use crate::mapper::record::build_record_shell;
-fn adapter_pair(a: &[u8], b: &[u8]) -> crate::input::InputBatch {
+pub(super) fn adapter_pair(a: &[u8], b: &[u8]) -> crate::input::InputBatch {
     let dir = tempfile::tempdir().unwrap();
     let [first, second] = ["one.fq", "two.fq"].map(|name| dir.path().join(name));
     fastq(&first, a);
@@ -627,4 +627,274 @@ fn reference_and_input_ends_produce_the_same_suffix_but_keep_their_source() {
         assert_eq!(record.r1.template_end, 4);
         assert_eq!(record.r2.unwrap().template_end, 4);
     }
+}
+
+#[test]
+fn physical_overlap_does_not_change_the_observation_ceiling() {
+    let genome = random(500);
+    let fixture = Fixture::new(&genome);
+    let ctx = fixture.context(AnalysisMode::Dna);
+    for shared in [0, 50, 100, 150] {
+        let end = 350 - shared;
+        let batch = adapter_pair(&genome[50..200], &rc(&genome[end - 150..end]));
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, ctx.interpreter.interpret(raw));
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let captured = pipeline
+            .finish(job, ctx, 1000, &mut Events::default())
+            .unwrap();
+        assert_eq!(
+            captured.evidence().fragment.unwrap().best_score,
+            super::emit::fixed_score(600, 6)
+        );
+        assert_eq!(
+            captured.as_record().sources[0].reference_range(),
+            50..end as u64
+        );
+    }
+}
+
+#[test]
+fn adapter_evidence_excludes_readthrough_from_the_common_mask() {
+    let repeat = random(80);
+    let adapter = b"AGATCGGAAGAGCACACGTCT";
+    let left = [repeat.as_slice(), adapter].concat();
+    let right = [rc(&repeat).as_slice(), adapter].concat();
+    let genome = [left.as_slice(), &random(100), &rc(&right)].concat();
+    let fixture = Fixture::new(&genome);
+    let batch = adapter_pair(&left, &right);
+    let raw = batch.fragment(0).unwrap();
+    for confirmed in [false, true] {
+        let mut ctx = fixture.context(AnalysisMode::Dna);
+        if confirmed {
+            ctx.interpreter = FragmentInterpreter::new([MateAdapter::Sequence(adapter); 2]);
+        }
+        let mut job = Job::new(raw, ctx.interpreter.interpret(raw));
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let record = pipeline
+            .finish(job, ctx, 1000, &mut Events::default())
+            .unwrap();
+        let expected = if confirmed { repeat.len() } else { left.len() };
+        assert_eq!(
+            record.evidence().fragment.unwrap().best_score,
+            super::emit::fixed_score(4 * expected as i32, 6)
+        );
+        assert_eq!(
+            record.as_record().physical.fragment_length,
+            confirmed.then_some(80)
+        );
+    }
+}
+
+#[test]
+fn single_observations_match_verified_scores_including_cpg_refunds() {
+    use super::{emit, fragment, pipeline::COSTS, residual, verify, Arm};
+    use crate::fragment_record::{AlignedInterval, AlignedOp, ChemistryComparison};
+    let genome = b"ACGTCGTGNG";
+    let query = b"ATATNGTCAA";
+    let fixture = Fixture::new(genome);
+    let batch = adapter_pair(query, &rc(query));
+    let raw = batch.fragment(0).unwrap();
+    let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    for (mode, chemistry) in [
+        (AnalysisMode::Dna, ChemistryComparison::Dna),
+        (AnalysisMode::MethDirectional, ChemistryComparison::C2T),
+        (AnalysisMode::MethPbat, ChemistryComparison::G2A),
+        (AnalysisMode::Meth, ChemistryComparison::C2T),
+        (AnalysisMode::Meth, ChemistryComparison::G2A),
+    ] {
+        let ctx = fixture.context(mode);
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry,
+        };
+        let mut quality = [40; 10];
+        if mode == AnalysisMode::Dna {
+            quality[4] = 0;
+        }
+        let q = verify::Prepared::new(arm, query, &quality, &COSTS);
+        let offset = ctx.reference.contigs()[1].base_offset;
+        let verify::Outcome::Complete(ev) = q.verify(ctx.reference, offset as i64, u32::MAX) else {
+            panic!()
+        };
+        let expected = if mode == AnalysisMode::Meth {
+            residual::neutral_score(&q, offset as i64, &ev, ctx.reference)
+        } else {
+            20 - ev.cost as i32
+        };
+        for read_start in [[Some(0), None], [None, Some(9)]] {
+            let source = emit::source(
+                1,
+                arm,
+                vec![AlignedInterval {
+                    length: 10,
+                    read_start,
+                    reference_start: 0,
+                    op: AlignedOp::Match { certain: true },
+                }],
+            );
+            assert_eq!(fragment::score(ctx, evidence, &[source]), expected);
+        }
+    }
+}
+
+#[test]
+fn overlapping_paths_pay_once_for_each_physical_event() {
+    use super::{emit, fragment, overlap, residual, Arm};
+    use crate::fragment_record::{AlignedInterval, AlignedOp, ChemistryComparison};
+    let genome = vec![b'A'; 500];
+    let fixture = Fixture::new(&genome);
+    let ctx = fixture.context(AnalysisMode::Dna);
+    let batch = adapter_pair(&[b'A'; 100], &[b'T'; 100]);
+    let raw = batch.fragment(0).unwrap();
+    let interpretation = ctx.interpreter.interpret(raw);
+    let evidence = FragmentEvidenceView::new(raw, &interpretation);
+    let arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        chemistry: ChemistryComparison::Dna,
+    };
+    let m = AlignedOp::Match { certain: true };
+    let d = AlignedOp::Deletion;
+    let ins = AlignedOp::Insertion;
+    let path = |mate: usize, ops: &[(AlignedOp, u32)], split: bool| {
+        let mut x = 0;
+        let mut q = 0;
+        let mut sources = vec![emit::source(1, arm, vec![])];
+        for &(op, length) in ops {
+            if split && q == 50 {
+                sources.push(emit::source(1, arm, vec![]));
+                x = 200;
+            }
+            let mut read_start = [None; 2];
+            if op != d {
+                read_start[mate] = Some(if mate == 0 { q } else { 99 - q });
+                q += length;
+            }
+            sources.last_mut().unwrap().intervals.push(AlignedInterval {
+                op,
+                read_start,
+                length,
+                reference_start: x,
+            });
+            if op != ins {
+                x += u64::from(length);
+            }
+        }
+        emit::Hypothesis {
+            discovery: Default::default(),
+            score: 0,
+            sources,
+            unseen: None,
+            split_bounds: vec![],
+        }
+    };
+    let score = |ops: &[(AlignedOp, u32)], split| {
+        let left = path(0, ops, split);
+        let right = path(1, ops, split);
+        let (length, sources) = overlap::merge(&left, &right).unwrap();
+        assert_eq!(length, 100);
+        assert_eq!(sources.len(), 1 + usize::from(split));
+        fragment::score(ctx, evidence, &sources)
+    };
+    assert_eq!(score(&[(m, 50), (d, 1), (m, 50)], false), 400 - 8);
+    assert_eq!(score(&[(m, 50), (ins, 1), (m, 49)], false), 400 - 4 - 8);
+    assert_eq!(score(&[(m, 97)], false), 400 - 12 - 2 * residual::CLIP_OPEN);
+    assert_eq!(
+        score(&[(m, 25), (d, 1), (m, 50), (d, 1), (m, 25)], false),
+        400 - 16
+    );
+    assert_eq!(
+        score(&[(m, 50), (m, 50)], true),
+        400 - residual::global_split(ctx.mode, ctx.reference.base_count())
+    );
+    let split = path(0, &[(m, 50), (m, 50)], true);
+    let mut partial = path(1, &[(m, 50), (m, 50)], true);
+    partial.sources.remove(0);
+    assert!(overlap::merge(&split, &partial).is_none());
+    let mut wing = path(1, &[(m, 100)], false);
+    wing.sources[0].intervals[0].reference_start = 210;
+    let (insert, joined) = overlap::merge(&split, &wing).unwrap();
+    assert_eq!((insert, joined.len()), (160, 2));
+    assert_eq!(joined[1].intervals[1].read_start, [Some(60), Some(99)]);
+    partial
+        .sources
+        .push(path(1, &[(m, 50)], false).sources.remove(0));
+    assert!(overlap::merge(&split, &partial).is_none());
+    let mut shifted = path(1, &[(m, 50), (m, 50)], true);
+    shifted.sources[0].intervals[0].length -= 1;
+    assert!(overlap::merge(&split, &shifted).is_none());
+    let mut short = path(1, &[(m, 19)], false);
+    short.sources[0].intervals[0].read_start[1] = Some(18);
+    assert!(overlap::merge(&path(0, &[(m, 19)], false), &short).is_none());
+    assert!(overlap::merge(
+        &path(0, &[(m, 100)], false),
+        &path(1, &[(m, 50), (d, 1), (m, 50)], false)
+    )
+    .is_none());
+}
+
+#[test]
+fn coextensive_mates_cannot_resolve_a_tie_by_pairing_different_copies() {
+    let a = random(150);
+    let mut b = a.clone();
+    b[75] = if a[75] == b'C' { b'A' } else { b'C' };
+    let fixture = Fixture::new(&[&a[..], &[b'N'; 100], &b].concat());
+    let input = fixture.input(&[(&a, &rc(&b))]);
+    let mut records = Vec::new();
+    run_captured_records(
+        vec![input],
+        fixture.context(AnalysisMode::Dna),
+        config(),
+        |captured| {
+            records.push(captured.into_record());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].mapq, 0);
+    assert_eq!(records[0].sources.len(), 1);
+}
+
+#[test]
+fn gapped_overlap_reopens_a_clean_pair_on_another_contig() {
+    let bases = random(400);
+    let merged = &bases[..187];
+    let left = &merged[..100];
+    let right = &merged[87..];
+    let mut decoy = merged.to_vec();
+    decoy.remove(54);
+    decoy[133] = crate::output::complement_base(decoy[133]);
+    let origin = [left, &bases[200..365], right].concat();
+    let fixture = Fixture::new(&[&decoy[..], b"\n>origin\n", &rc(&origin)].concat());
+    let ctx = fixture.context(AnalysisMode::Dna);
+    let batch = adapter_pair(left, &rc(right));
+    let raw = batch.fragment(0).unwrap();
+    let interpretation = ctx.interpreter.interpret(raw);
+    let mut job = Job::new(raw, interpretation);
+    let mut pipeline = Pipeline::default();
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let mut events = Events::default();
+    let captured = pipeline.finish(job, ctx, 1000, &mut events).unwrap();
+    let record = captured.as_record();
+    assert!(events.reopen);
+    assert_eq!(record.sources.len(), 1);
+    let source = &record.sources[0];
+    assert_eq!(source.contig_id, 2);
+    assert_eq!(source.orientation, GenomicOrientation::Reverse);
+    assert_eq!(source.reference_range(), 0..365);
+    assert_eq!(
+        captured.evidence().fragment.unwrap().best_score,
+        super::emit::fixed_score(400, 6)
+    );
+    assert_eq!(record.mapq, 60);
 }

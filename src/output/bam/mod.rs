@@ -19,6 +19,8 @@ mod writer;
 pub(crate) use consumer::{BamConsumer, BamInput, BamProjector};
 pub(crate) use duplicate_states::{DuplicateState, DuplicateStates};
 use index::{choose_index_kind, BamIndexKind};
+#[cfg(test)]
+pub(crate) use projection::project_and_encode_with_scratch;
 pub(crate) use projection::BamProjectionScratch;
 pub(crate) use sort_record::BamRecord;
 

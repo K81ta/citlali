@@ -11,70 +11,91 @@ struct Interval {
     min_edit_cost: u8,
 }
 
-pub(crate) struct Schedule([Interval; MAX_KEYS]);
+pub(crate) struct Schedule {
+    intervals: [Interval; MAX_KEYS],
+    prefix: [[u16; 2]; MAX_KEYS + 1],
+}
+const _: () = assert!(MAX_KEYS * u8::MAX as usize <= u16::MAX as usize);
 
 impl Default for Schedule {
     fn default() -> Self {
-        Self([Interval::default(); MAX_KEYS])
+        Self {
+            intervals: [Interval::default(); MAX_KEYS],
+            prefix: [[0; 2]; MAX_KEYS + 1],
+        }
     }
 }
 
 impl Schedule {
-    /// Prepare once in O(read length + key count). Keys are sorted by
-    /// dependency end. The prefix count at each start is exactly p[i],
-    /// including keys ending at that start. Each span is at most 34 bp.
-    pub(crate) fn prepare(&mut self, keys: &[Key], penalties: &[u8]) {
+    /// Starts and dependency ends advance together for extracted keys.
+    /// Thus one cursor supplies each predecessor, including dependencies
+    /// ending at this start. Also handle synthetic keys ordered by end only.
+    pub(crate) fn prepare(&mut self, keys: &[Key], penalties: Option<&[u8]>) {
         debug_assert!(keys.is_sorted_by_key(|k| k.dependency_end()));
-        let mut prefix = [0u8; MAX_BASES + 1];
-        for (i, key) in keys.iter().enumerate() {
-            prefix[key.dependency_end()] = (i + 1) as u8;
-        }
-        for i in 1..=penalties.len() {
-            prefix[i] = prefix[i].max(prefix[i - 1]);
-        }
-        for (item, key) in self.0[..keys.len()].iter_mut().zip(keys) {
-            item.predecessor = prefix[key.start()];
-            item.min_edit_cost = *penalties[key.start()..key.dependency_end()]
-                .iter()
-                .min()
-                .unwrap();
+        self.prefix[..=keys.len()].fill([0; 2]);
+        let mut previous = 0;
+        for (item, key) in self.intervals[..keys.len()].iter_mut().zip(keys) {
+            while previous > 0 && keys[previous - 1].dependency_end() > key.start() {
+                previous -= 1;
+            }
+            while previous < keys.len() && keys[previous].dependency_end() <= key.start() {
+                previous += 1;
+            }
+            item.predecessor = previous as u8;
+            item.min_edit_cost = penalties.map_or(key.min_quality, |p| {
+                *p[key.start()..key.dependency_end()].iter().min().unwrap()
+            });
         }
     }
 
-    /// Empty runs cannot seed a candidate, but they prove an edit on
-    /// every diagonal. Pending and capped runs carry no weight.
-    fn disjoint_cost(&self, keys: &[Key], cap: u8) -> i32 {
-        let mut dp = [0; MAX_KEYS + 1];
-        for (i, key) in keys.iter().enumerate() {
-            let interval = self.0[i];
-            dp[i + 1] = if matches!(
-                key.status,
-                Status::ExaminedComplete | Status::BrokenZeroHits
-            ) {
-                dp[i].max(
-                    dp[usize::from(interval.predecessor)]
-                        + i32::from(interval.min_edit_cost.min(cap)),
-                )
-            } else {
-                dp[i]
-            };
+    /// A ring inserts at most one newly completed interval per step.
+    /// A capped run proves nothing. A zero-hit key contributes exactly
+    /// as much as a fully visited one. Only later prefixes can change.
+    pub(crate) fn update(&mut self, keys: &[Key], index: usize, model: Model) -> (i32, i32) {
+        if keys
+            .get(index)
+            .is_some_and(|k| matches!(k.status, Status::ExaminedComplete | Status::BrokenZeroHits))
+        {
+            self.recompute(keys, index, model);
         }
-        dp[keys.len()]
+        let [edits, gapped] = self.prefix[keys.len()];
+        (i32::from(edits), i32::from(gapped))
     }
 
-    /// A substitution, gap opening or breakpoint can disrupt one of a set
-    /// of disjoint keys. Extending across a whole intervening key forfeits
-    /// at least 17 matches. Cap the weights *before* maximizing, since the
-    /// maximizing set can differ between the two scoring models.
-    pub(crate) fn losses(&self, keys: &[Key], model: Model) -> (i32, i32) {
-        let cap = model.min_open_cost.min(2 * 17) as u8;
-        let edits = self.disjoint_cost(keys, u8::MAX);
-        let gapped = if self.0[..keys.len()].iter().all(|i| i.min_edit_cost <= cap) {
-            edits
-        } else {
-            self.disjoint_cost(keys, cap)
-        };
-        (edits, gapped)
+    fn recompute(&mut self, keys: &[Key], start: usize, model: Model) {
+        // Cap the weights before maximizing. A gap or breakpoint can
+        // disrupt a key for its opening cost. Extending across a whole
+        // intervening key forfeits at least 17 matches.
+        let cap = model.min_open_cost.min(2 * 17) as u16;
+        for (i, k) in keys.iter().enumerate().skip(start) {
+            let mut best = self.prefix[i];
+            if matches!(k.status, Status::ExaminedComplete | Status::BrokenZeroHits) {
+                let item = self.intervals[i];
+                let prior = self.prefix[usize::from(item.predecessor)];
+                let cost = u16::from(item.min_edit_cost);
+                best[0] = best[0].max(prior[0] + cost);
+                // Touching keys can share one insertion opening. Two
+                // lost matches and an extension cost six more. A third
+                // key would require crossing an entire intervening key.
+                let mut separated = usize::from(item.predecessor);
+                while separated > 0 && keys[separated - 1].dependency_end() == k.start() {
+                    separated -= 1;
+                }
+                let paired = self.prefix[separated][1] + cap + 6;
+                best[1] = best[1].max((prior[1] + cost.min(cap)).min(paired));
+            }
+            if i == start && start != 0 && self.prefix[i + 1] == best {
+                break;
+            }
+            self.prefix[i + 1] = best;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn losses(&mut self, keys: &[Key], model: Model) -> (i32, i32) {
+        self.recompute(keys, 0, model);
+        let [edits, gapped] = self.prefix[keys.len()];
+        (i32::from(edits), i32::from(gapped))
     }
 }
 
@@ -126,46 +147,13 @@ impl Model {
     }
 }
 
-// The packing bound charges the cheapest base in each disjoint
-// interval. Overlapping keys need not share that cheap base. Compute
-// the minimum cost of hitting every examined key: the first edit is
-// in the earliest-ending key, then only keys starting after it remain.
+#[cfg(test)]
 pub(super) fn disruption_cost(keys: &[Key], span: std::ops::Range<usize>, penalties: &[u8]) -> i32 {
-    disruption_cost_excluding(keys, span, penalties, 0)
-}
-
-pub(super) fn disruption_cost_excluding(
-    keys: &[Key],
-    span: std::ops::Range<usize>,
-    penalties: &[u8],
-    excluded: u128,
-) -> i32 {
-    let mut loss = [0; MAX_KEYS + 1];
-    for (i, key) in keys.iter().enumerate().rev() {
-        if !matches!(
-            key.status,
-            Status::BrokenZeroHits | Status::ExaminedComplete
-        ) || excluded & (1 << i) != 0
-            || key.start() < span.start
-            || key.dependency_end() > span.end
-        {
-            loss[i] = loss[i + 1];
-            continue;
-        }
-        let mut next = i + 1;
-        let mut best = i32::MAX;
-        for (x, &penalty) in penalties
-            .iter()
-            .enumerate()
-            .take(key.dependency_end())
-            .skip(key.start())
-        {
-            while next < keys.len() && keys[next].start() <= x {
-                next += 1;
-            }
-            best = best.min(i32::from(penalty.min(8)) + loss[next]);
-        }
-        loss[i] = best;
-    }
-    loss[0]
+    use super::fragment::{Column, Profile};
+    Profile::marginal(
+        &mut [Column::default(); MAX_BASES],
+        penalties.iter().map(|&p| p.min(8)),
+        i32::MAX,
+    )
+    .disruption(keys, span, 0)
 }

@@ -91,26 +91,61 @@ const MAX_CLIP: usize = super::residual::MIN_LOCAL_ARM - 1;
 fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
     let mut best = (0, 0);
     let n = query.bases().len();
-    for side in 0..2 {
-        let mut gain = -super::residual::CLIP_OPEN;
-        for offset in 0..MAX_CLIP {
+    let suffix = n - MAX_CLIP;
+    let mut last = ev.mismatches[suffix / 64] >> (suffix % 64);
+    if (n - 1) / 64 > suffix / 64 {
+        last |= ev.mismatches[(n - 1) / 64] << (64 - suffix % 64);
+    }
+    let left = ev.mismatches[0] & ((1 << MAX_CLIP) - 1);
+    let right = last.reverse_bits() >> (64 - MAX_CLIP);
+    for (side, mut bits) in [left, right].into_iter().enumerate() {
+        // Only a mismatch can increase the saving from a longer clip.
+        let mut refunded = -super::residual::CLIP_OPEN;
+        while bits != 0 {
+            let offset = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
             let i = if side == 0 { offset } else { n - 1 - offset };
-            gain -= 2;
-            if ev.mismatches[i / 64] & (1 << (i % 64)) != 0 {
-                gain += i32::from(query.penalties()[i]);
-                if gain > best.0 {
-                    let k = (offset + 1) as i8;
-                    let trim = if side == 0 { k } else { -k };
-                    best = (gain, trim);
-                }
+            refunded += i32::from(query.penalties()[i]);
+            let k = (offset + 1) as i8;
+            let gain = refunded - 2 * i32::from(k);
+            if gain > best.0 {
+                best = (gain, if side == 0 { k } else { -k });
             }
         }
     }
     best
 }
 
+fn high_residual(query: &Prepared, evidence: &Evidence, trim: i8, config: Config) -> bool {
+    let n = query.bases().len();
+    let lo = usize::from(trim.max(0) as u8);
+    let hi = n - usize::from((-trim).max(0) as u8);
+    let mut errors = 0;
+    let mut last = None;
+    for (block, &bits) in evidence.mismatches[..n.div_ceil(64)].iter().enumerate() {
+        let mut mask = bits;
+        while mask != 0 {
+            let i = block * 64 + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if i < lo || i >= hi || query.quality()[i] < config.high_q {
+                continue;
+            }
+            errors += 1;
+            if errors > config.isolated_errors
+                || i == 0
+                || i + 1 == n
+                || last.is_some_and(|j| i - j < 8)
+            {
+                return true;
+            }
+            last = Some(i);
+        }
+    }
+    false
+}
+
 impl Slot {
-    fn reset(&mut self, read: usize, query: &Prepared) {
+    fn reset(&mut self, read: usize, query: &Prepared, neutral: bool) {
         self.header = Header {
             read,
             ..Header::default()
@@ -122,8 +157,22 @@ impl Slot {
             self.occurrences = [0; 2];
         }
         self.repeats = Repeats::default();
-        self.keys.prepare(query.arm, query.bases(), query.quality());
-        self.schedule.prepare(self.keys.items(), query.penalties());
+        let priority = match &query.priority {
+            Some(p) => &p[..query.bases().len()],
+            None if neutral => query.penalties(),
+            None => query.quality(),
+        };
+        self.keys.prepare(query.arm, query.bases(), priority);
+        if neutral {
+            self.keys.neutral_weights(query);
+        }
+        // Joint priorities are signed off again with the physical path
+        // recurrence. Their independent weights can also reject an
+        // inadmissible representative-only stop here.
+        self.schedule.prepare(
+            self.keys.items(),
+            (!neutral && query.priority.is_none()).then(|| query.penalties()),
+        );
     }
 
     fn step(
@@ -145,7 +194,7 @@ impl Slot {
         };
         h.stage = match h.stage {
             Stage::IssueDir => {
-                if let Some(i) = self.keys.next(query.arm, len) {
+                if let Some(i) = self.keys.next(query.arm) {
                     h.key = i;
                     index.prefetch_dir(self.keys.items()[i].permuted());
                     Stage::ResolveDir
@@ -182,6 +231,7 @@ impl Slot {
                 {
                     // Preserve room for a later, rarer run. A partially
                     // inserted bucket would end the entire arm as overflow.
+                    self.keys.deferred.push((h.key, range.clone()));
                     self.repeats.consider(TagRun {
                         range,
                         read_offset: key.start(),
@@ -210,7 +260,11 @@ impl Slot {
                     let limit = h
                         .second
                         .map_or(u32::MAX, |s| config.model.perfect_score.abs_diff(s));
-                    let limit = if clip {
+                    // A representative-only cutoff does not order joint
+                    // placements. Every joint nominee needs an exact score.
+                    let limit = if query.priority.is_some() {
+                        u32::MAX
+                    } else if clip {
                         limit.saturating_add(6 * MAX_CLIP as u32)
                     } else if query.arm.chemistry == ChemistryComparison::Dna
                         && let Some(best) = h.best
@@ -247,25 +301,7 @@ impl Slot {
                                 self.winner = Some((candidate.projected_start, evidence));
                                 h.second = h.best;
                                 h.best = Some(score);
-                                let mut errors = 0;
-                                let mut last = None;
-                                h.high_residual =
-                                    query.quality().iter().enumerate().any(|(i, &q)| {
-                                        if i < usize::from(trim.max(0) as u8)
-                                            || i >= len - usize::from((-trim).max(0) as u8)
-                                            || q < config.high_q
-                                            || evidence.mismatches[i / 64] & (1 << (i % 64)) == 0
-                                        {
-                                            return false;
-                                        }
-                                        errors += 1;
-                                        let adjacent = last.is_some_and(|j| i - j < 8);
-                                        last = Some(i);
-                                        errors > config.isolated_errors
-                                            || adjacent
-                                            || i == 0
-                                            || i + 1 == len
-                                    });
+                                h.high_residual = high_residual(query, &evidence, trim, config);
                             } else if h.second.is_none_or(|second| score > second) {
                                 h.second = Some(score);
                             }
@@ -283,7 +319,7 @@ impl Slot {
                 Stage::Decide
             }
             Stage::Decide => {
-                let losses = self.schedule.losses(self.keys.items(), config.model);
+                let losses = self.schedule.update(self.keys.items(), h.key, config.model);
                 let capped = self.table.unresolved || self.repeats.rarest_count() != 0;
                 let prior = incumbent;
                 let best = h.best.max(prior);
@@ -305,13 +341,24 @@ impl Slot {
                 );
                 // Keep probing through the one-edit margin when a capped
                 // repeat could still be resolved by independent keys.
-                if certificate.certified && capped && self.keys.has_pending() {
+                if certificate.certified
+                    && (capped || query.priority.is_some())
+                    && self.keys.has_pending()
+                {
                     certificate.certified = best.is_some_and(|score| {
                         i64::from(score) - certificate.gapped_or_split
-                            >= i64::from(config.model.threshold.max(16))
+                            >= i64::from(config.model.threshold.max(if query.priority.is_some() {
+                                18
+                            } else {
+                                16
+                            }))
                     });
                 }
-                if certificate.certified || h.finished_keys || self.table.unresolved {
+                if certificate.certified
+                    || h.finished_keys
+                    || self.table.unresolved
+                    || (h.complete && !self.keys.has_pending())
+                {
                     // A discovered rival may still tie via a deletion.
                     if self.table.len() > 1
                         && best.is_some_and(|s| {
@@ -378,7 +425,7 @@ impl Ring {
         reads: &[Prepared],
         incumbents: &[Option<i32>],
         config: Config,
-        mut emit: impl FnMut(usize, &Table, Decision, &[super::keys::Key]),
+        mut emit: impl FnMut(usize, &Table, Decision, &Keys),
     ) -> crate::search::Result<()> {
         assert!(config.candidate_cap > 0);
         assert!(incumbents.is_empty() || incumbents.len() == reads.len());
@@ -387,7 +434,7 @@ impl Ring {
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {
-            self.slots[i].reset(i, read);
+            self.slots[i].reset(i, read, config.neutral);
         }
         let mut cursor = crate::search::ContigCursor::new(reference);
         let mut remaining = reads.len();
@@ -399,10 +446,10 @@ impl Ring {
                 if let Some(decision) =
                     slot.step(search, reference, query, &mut cursor, incumbent, config)?
                 {
-                    emit(i, &slot.table, decision, slot.keys.items());
+                    emit(i, &slot.table, decision, &slot.keys);
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
-                        slot.reset(next, new_read);
+                        slot.reset(next, new_read, config.neutral);
                         next += 1;
                     } else {
                         slot.header.read = reads.len();
@@ -429,4 +476,47 @@ fn hot_state_fits_per_worker() {
     assert_eq!(size_of::<Key>(), 8);
     assert_eq!(align_of::<Slot>(), 64);
     assert!(size_of::<Ring>() < 100_000);
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_clip_refunds_match_both_terminal_scans() {
+    use super::{Arm, GenomicOrientation, MAX_BASES};
+    let mut seed = 5231_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as u8
+    };
+    for n in 100..=MAX_BASES {
+        let quality: Vec<_> = (0..n).map(|_| next() % 41).collect();
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::C2T,
+        };
+        let penalties = std::array::from_fn(|i| (i / 5 + 2).min(8) as u8);
+        let query = Prepared::new(arm, &vec![b'C'; n], &quality, &penalties);
+        for density in [0, 1, 15, 64, 128, 255] {
+            let mut ev = Evidence::default();
+            for i in 0..n {
+                if next() < density {
+                    ev.mismatches[i / 64] |= 1 << (i % 64);
+                }
+            }
+            let mut best = (0, 0);
+            for suffix in [false, true] {
+                let mut gain = -super::residual::CLIP_OPEN;
+                for k in 1..=MAX_CLIP {
+                    let i = if suffix { n - k } else { k - 1 };
+                    gain -= 2;
+                    if ev.mismatches[i / 64] & (1 << (i % 64)) != 0 {
+                        gain += i32::from(query.penalties()[i]);
+                    }
+                    if gain > best.0 {
+                        best = (gain, if suffix { -(k as i8) } else { k as i8 });
+                    }
+                }
+            }
+            assert_eq!(terminal_clip(&query, &ev), best);
+        }
+    }
 }

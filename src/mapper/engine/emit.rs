@@ -15,7 +15,29 @@ use crate::reference::CanonicalReference;
 use std::cmp::Ordering;
 use std::ops::Range;
 
+// A path can be nominated by several independent searches. Keep the
+// union of its discovery routes when normalizing duplicate paths.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Discovery(pub(super) u16);
+
+impl Discovery {
+    pub(super) const PROJECTION: Self = Self(1);
+    pub(super) const AFFINE: Self = Self(2);
+    pub(super) const SPLIT: Self = Self(4);
+    pub(super) const CORRIDOR: Self = Self(8);
+    pub(super) const CONTINUATION: Self = Self(16);
+    pub(super) const REFINEMENT: Self = Self(32);
+    pub(super) const RETRY: Self = Self(64);
+    pub(super) const CONSENSUS: Self = Self(128);
+    pub(super) const RANGE: Self = Self(256);
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
 pub(crate) struct Hypothesis {
+    pub(super) discovery: Discovery,
     pub(crate) score: i32,
     pub(crate) sources: Vec<AlignedSource>,
     /// Upper bounds on the whole score of unseen competitors that could
@@ -28,6 +50,81 @@ pub(crate) struct Hypothesis {
 }
 
 impl Hypothesis {
+    pub(super) fn overlap_length(&self) -> Option<usize> {
+        self.sources
+            .iter()
+            .flat_map(|s| &s.intervals)
+            .find_map(|run| {
+                let [Some(x), Some(y)] = run.read_start else {
+                    return None;
+                };
+                Some(x as usize + y as usize + 1)
+            })
+    }
+
+    pub(super) fn path_bytes(&self) -> usize {
+        use crate::runtime::memory::vec_bytes;
+        vec_bytes(&self.sources)
+            + self
+                .sources
+                .iter()
+                .map(|s| vec_bytes(&s.intervals))
+                .sum::<usize>()
+    }
+
+    // The interval partition can depend on a breakpoint guard. Walk both
+    // partitions together so a less cautious nomination never restores a
+    // column withheld by another one.
+    pub(super) fn absorb(&mut self, other: Self) {
+        debug_assert!(same_identity(self, &other));
+        self.discovery = self.discovery.union(other.discovery);
+        self.score = self.score.max(other.score);
+        for (a, b) in self.sources.iter_mut().zip(&other.sources) {
+            if b.intervals.iter().all(|r| !r.is_match() || r.is_certain()) {
+                continue;
+            }
+            if a.intervals.len() == b.intervals.len()
+                && a.intervals
+                    .iter()
+                    .zip(&b.intervals)
+                    .all(|(x, y)| x.length == y.length)
+            {
+                for (x, y) in a.intervals.iter_mut().zip(&b.intervals) {
+                    if x.is_match() && !y.is_certain() {
+                        x.op = y.op;
+                    }
+                }
+                continue;
+            }
+            let mut merged = Vec::with_capacity(a.intervals.len() + b.intervals.len());
+            let (mut i, mut at) = (0, 0);
+            for r in &b.intervals {
+                let mut left = r.length;
+                while left > 0 {
+                    let x = a.intervals[i];
+                    let length = left.min(x.length - at);
+                    let mut part = x;
+                    part.length = length;
+                    part.read_start = raw_at(a, &x, at);
+                    if x.op != AlignedOp::Insertion {
+                        part.reference_start += u64::from(at);
+                    }
+                    if x.is_match() && !r.is_certain() {
+                        part.op = r.op;
+                    }
+                    merged.push(part);
+                    at += length;
+                    left -= length;
+                    if at == x.length {
+                        i += 1;
+                        at = 0;
+                    }
+                }
+            }
+            a.intervals = merged;
+        }
+    }
+
     /// Dropped pair combinations and unscoped fragment limits cannot be
     /// discarded when a single arm has its own repeat bound.
     pub(super) fn bounds(
@@ -84,12 +181,37 @@ fn identity(a: &AlignedSource, b: &AlignedSource) -> Ordering {
         .then_with(|| a.intervals.iter().map(key).cmp(b.intervals.iter().map(key)))
 }
 
+// Breakpoint guards can partition the same physical run differently.
+// Certainty is evidence about a placement, not part of its identity.
+fn same_path(a: &AlignedSource, b: &AlignedSource) -> bool {
+    if identity(a, b).is_eq() {
+        return true;
+    }
+    if a.contig_id != b.contig_id
+        || a.orientation != b.orientation
+        || a.chemistry != b.chemistry
+        || a.intervals[0].reference_start != b.intervals[0].reference_start
+    {
+        return false;
+    }
+    fn columns(s: &AlignedSource) -> impl Iterator<Item = (u64, [Option<u32>; 2], bool)> + '_ {
+        s.intervals.iter().flat_map(move |i| {
+            (0..i.length).map(move |k| {
+                let insertion = i.op == AlignedOp::Insertion;
+                let pos = i.reference_start + if insertion { 0 } else { u64::from(k) };
+                (pos, raw_at(s, i, k), insertion)
+            })
+        })
+    }
+    columns(a).eq(columns(b))
+}
+
 pub(super) fn same_identity(a: &Hypothesis, b: &Hypothesis) -> bool {
     a.sources.len() == b.sources.len()
         && a.sources
             .iter()
             .zip(&b.sources)
-            .all(|(x, y)| identity(x, y).is_eq())
+            .all(|(x, y)| same_path(x, y))
 }
 
 pub(super) fn compare(a: &Hypothesis, b: &Hypothesis) -> Ordering {
@@ -418,8 +540,9 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
             });
         }
     }
-    let base = |column: &AlignedInterval| {
-        ReadRole::ALL.into_iter().find_map(|role| {
+    // A shift must preserve the observation of every contributor.
+    let bases = |column: &AlignedInterval| {
+        ReadRole::ALL.map(|role| {
             let offset = column.read_start[role.index()]?;
             let mut b = record.raw_read(role)?.sequence[offset as usize].to_ascii_uppercase();
             if source.orientation.reverses(role) {
@@ -446,7 +569,7 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
         for j in (0..start).rev() {
             if !columns[j].is_match()
                 || columns[j].reference_end() != columns[j + 1].reference_start
-                || base(&columns[j]) != base(&columns[j + len])
+                || bases(&columns[j]) != bases(&columns[j + len])
             {
                 break;
             }
@@ -455,7 +578,7 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
         for j in i..columns.len() {
             if !columns[j].is_match()
                 || columns[j - 1].reference_end() != columns[j].reference_start
-                || base(&columns[j]) != base(&columns[j - len])
+                || bases(&columns[j]) != bases(&columns[j - len])
             {
                 break;
             }
@@ -508,6 +631,135 @@ pub(super) fn periodic_competitor<'a>(
     })
 }
 
+// Within one capture the assay, raw reads and permissible masks are
+// fixed. The signed intercept also determines the unclipped 5' endpoint
+// (intercept + 1 on a reversed mate). Do not use a duplicate-grouping
+// key here: it can exchange roles and omits the reference union.
+#[derive(PartialEq)]
+struct Origin {
+    contig: u64,
+    arm: Arm,
+    insert: u64,
+    intercepts: [i64; 2],
+    union: Range<u64>,
+}
+
+impl Origin {
+    fn of(
+        h: &Hypothesis,
+        evidence: FragmentEvidenceView<'_, '_>,
+    ) -> Option<(Self, [Range<u64>; 2])> {
+        let [s] = h.sources.as_slice() else {
+            return None;
+        };
+        let start = s.intervals.first()?.reference_start;
+        let mut end = start;
+        let mut insert = None;
+        let mut intercepts = [None; 2];
+        let mut spans = [0..0, 0..0];
+        let mut counts = [0; 2];
+        for r in &s.intervals {
+            if !r.is_certain() || r.reference_start != end || r.read_start == [None; 2] {
+                return None;
+            }
+            end = r.reference_end();
+            if let [Some(a), Some(b)] = r.read_start {
+                let length = u64::from(a) + u64::from(b) + 1;
+                if insert.replace(length).is_some_and(|old| old != length) {
+                    return None;
+                }
+            }
+            for role in ReadRole::ALL {
+                let m = role.index();
+                let Some(x) = r.read_start[m] else {
+                    continue;
+                };
+                let reverse = s.orientation.reverses(role);
+                let intercept = i64::try_from(r.reference_start)
+                    .ok()?
+                    .checked_add(if reverse { i64::from(x) } else { -i64::from(x) })?;
+                if intercepts[m]
+                    .replace(intercept)
+                    .is_some_and(|old| old != intercept)
+                {
+                    return None;
+                }
+                let cycles = r.read_range(role, reverse)?;
+                spans[m].start = if counts[m] == 0 {
+                    cycles.start
+                } else {
+                    spans[m].start.min(cycles.start)
+                };
+                spans[m].end = spans[m].end.max(cycles.end);
+                counts[m] += u64::from(r.length);
+            }
+        }
+        let insert = insert?;
+        if evidence
+            .physical_overlap()
+            .is_some_and(|n| n as u64 != insert)
+        {
+            return None;
+        }
+        for role in ReadRole::ALL {
+            let m = role.index();
+            let allowed = evidence.mapping_mask().range(role);
+            let span = &spans[m];
+            if span.start < allowed.start
+                || span.end > allowed.end
+                || span.end - span.start != counts[m]
+            {
+                return None;
+            }
+        }
+        Some((
+            Self {
+                contig: s.contig_id,
+                arm: Arm {
+                    orientation: s.orientation,
+                    chemistry: s.chemistry,
+                },
+                insert,
+                intercepts: [intercepts[0]?, intercepts[1]?],
+                union: start..end,
+            },
+            spans,
+        ))
+    }
+}
+
+// Only the winning class can affect the runner. Use its full intersection,
+// never a transitive chain of pairwise overlaps. Equal unions and fixed
+// intercepts mean every clipped terminal column is covered by the other
+// mate and no cycle can have been reassigned.
+fn retention_class(
+    best: &Hypothesis,
+    rivals: &[Hypothesis],
+    evidence: FragmentEvidenceView<'_, '_>,
+) -> Option<Origin> {
+    let (key, mut common) = Origin::of(best, evidence)?;
+    let mut longest = common.each_ref().map(|s| s.end - s.start);
+    let mut found = false;
+    for h in rivals {
+        let Some((other, ranges)) = Origin::of(h, evidence) else {
+            continue;
+        };
+        if other != key {
+            continue;
+        }
+        found = true;
+        for (m, r) in ranges.iter().enumerate() {
+            longest[m] = longest[m].max(r.end - r.start);
+            common[m].start = common[m].start.max(r.start);
+            common[m].end = common[m].end.min(r.end);
+            if 2 * common[m].end.saturating_sub(common[m].start) <= longest[m] {
+                return None;
+            }
+        }
+    }
+    found.then_some(key)
+}
+
 pub(crate) fn capture<'a>(
     reference: &CanonicalReference,
     evidence: FragmentEvidenceView<'a, '_>,
@@ -536,17 +788,31 @@ pub(crate) fn capture<'a>(
         {
             std::mem::swap(best, &mut rivals[k]);
         }
+        let origin = if uncertain_tail || rivals.is_empty() {
+            None
+        } else {
+            retention_class(best, rivals, evidence)
+        };
         let mut close = 0;
         let mut runner = None;
         let mut count = 0;
         for k in 0..rivals.len() {
             let other = &rivals[k];
-            if same_identity(best, other) {
-                continue;
+            let identical = same_identity(best, other);
+            let same_origin = identical
+                || origin.as_ref().is_some_and(|key| {
+                    Origin::of(other, evidence).is_some_and(|(other, _)| other == *key)
+                        && retains_source(&best.sources[0], other)
+                });
+            if !same_origin {
+                count += 1;
+                runner = runner.max(Some(other.score));
             }
-            count += 1;
-            runner = runner.max(Some(other.score));
-            if best.score.saturating_sub(other.score) < margin {
+            // Every close retention variant is still evidence about the
+            // complete raw tuple, including transitions from two reads to one.
+            if (!identical || best.sources != other.sources)
+                && best.score.saturating_sub(other.score) < margin
+            {
                 rivals.swap(k, close);
                 close += 1;
             }
@@ -568,7 +834,7 @@ pub(crate) fn capture<'a>(
             diagnostics.fragment = Some(ev);
         }
         #[cfg(feature = "diagnostics")]
-        if record.equal_best_distinct_identity
+        if rivals[..close].iter().any(|h| h.score == best.score)
             && best
                 .sources
                 .iter()
@@ -694,6 +960,7 @@ mod tests {
     }
     fn pair(x: u64, y: u64) -> Hypothesis {
         Hypothesis {
+            discovery: Default::default(),
             score: 300,
             sources: vec![source(
                 0,
@@ -706,6 +973,125 @@ mod tests {
             unseen: None,
             split_bounds: vec![],
         }
+    }
+
+    fn retained(a: Range<u32>) -> Hypothesis {
+        let mut h = pair(103, 200);
+        let runs = &mut h.sources[0].intervals;
+        runs.clear();
+        if a.start > 3 {
+            runs.push(interval(103, None, Some(79), a.start - 3));
+        }
+        runs.push(interval(
+            100 + u64::from(a.start),
+            Some(a.start),
+            Some(82 - a.start),
+            a.end - a.start,
+        ));
+        if a.end < 80 {
+            runs.push(interval(
+                100 + u64::from(a.end),
+                None,
+                Some(82 - a.end),
+                80 - a.end,
+            ));
+        }
+        h
+    }
+
+    #[test]
+    fn retention_changes_do_not_move_endpoints_or_restore_disputed_columns() {
+        let one = run(vec![retained(3..80)], None).into_record();
+        let key = one.molecule_key(MoleculeGroupingPolicy::Coordinate);
+        let mut expected = None;
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let hits = order.map(|i| retained([3..80, 4..80, 3..79].into_iter().nth(i).unwrap()));
+            let record = run(hits.into(), None).into_record();
+            assert_eq!(record.validate(), Ok(()));
+            assert_eq!(record.molecule_key(MoleculeGroupingPolicy::Coordinate), key);
+            assert!(!record.equal_best_distinct_identity);
+            assert_eq!(record.mapq, 60);
+            assert!(!record.sources[0].accepts(103));
+            assert_eq!(record.certain_coordinate(ReadRole::R2, 78), Some(104));
+            assert!(!record.sources[0].accepts(179));
+            assert_eq!(
+                record.sources[0].acceptance,
+                Some(BaseAcceptance::Shared(std::iter::once(104..179).collect()))
+            );
+            if let Some(earlier) = &expected {
+                assert_eq!(earlier, &record.sources);
+            }
+            expected = Some(record.sources);
+        }
+    }
+
+    #[test]
+    fn retention_requires_a_common_majority_across_the_entire_class() {
+        for ranges in [
+            [3..45, 17..59, 31..73],
+            [17..59, 31..73, 3..45],
+            [31..73, 3..45, 17..59],
+        ] {
+            let record = run(ranges.map(retained).into(), None).into_record();
+            assert!(record.equal_best_distinct_identity);
+            assert_eq!(record.mapq, 0);
+            record.validate().unwrap();
+        }
+        for ranges in [[3..45, 17..59], [17..59, 31..73]] {
+            assert_eq!(run(ranges.map(retained).into(), None).as_record().mapq, 60);
+        }
+    }
+
+    #[test]
+    fn a_common_start_cannot_hide_another_insert_mask_indel_or_chemistry() {
+        for k in 0..6 {
+            let mut b = retained(4..80);
+            let s = &mut b.sources[0];
+            match k {
+                0 => s.intervals[1].read_start[0] = Some(3),
+                1 => s.intervals[0].op = AlignedOp::Insertion,
+                2 => s.chemistry = ChemistryComparison::G2A,
+                3 => s.intervals[1].op = AlignedOp::Match { certain: false },
+                4 => s.intervals[1].length -= 1,
+                _ => s.intervals[1].read_start[0] = Some(2),
+            }
+            let record = run(vec![retained(3..80), b], None).into_record();
+            assert!(record.equal_best_distinct_identity, "case {k}");
+            record.validate().unwrap();
+        }
+        let bounded = run(vec![retained(3..80), retained(3..79)], Some(300));
+        assert!(bounded.as_record().mapq < 20);
+    }
+
+    #[test]
+    fn duplicate_nominations_intersect_certainty_across_partitions() {
+        let mut a = pair(103, 200);
+        let mut b = pair(103, 200);
+        a.discovery = Discovery::AFFINE;
+        b.discovery = Discovery::CORRIDOR;
+        let runs = &mut b.sources[0].intervals;
+        runs[0].length = 48;
+        let mut end = interval(151, Some(51), None, 29);
+        end.op = AlignedOp::Match { certain: false };
+        runs.insert(1, end);
+        a.absorb(b);
+        assert_eq!(
+            a.discovery.0,
+            Discovery::AFFINE.union(Discovery::CORRIDOR).0
+        );
+        let c = run(vec![a], None);
+        assert_eq!(
+            c.as_record().certain_coordinate(ReadRole::R1, 50),
+            Some(150)
+        );
+        assert_eq!(c.as_record().certain_coordinate(ReadRole::R1, 51), None);
     }
 
     #[test]
@@ -756,6 +1142,7 @@ mod tests {
     #[test]
     fn shifted_junction_keeps_origin_confidence_but_withholds_boundary_bases() {
         let split = |shift: u32| Hypothesis {
+            discovery: Default::default(),
             score: 120,
             sources: vec![
                 source(0, ARM, vec![interval(100, Some(3), None, 40 + shift)]),
@@ -886,6 +1273,19 @@ mod tests {
     }
 
     #[test]
+    fn discordant_pair_competes_with_its_own_anchor() {
+        let mut single = pair(100, 300);
+        let mate = single.sources[0].intervals.pop().unwrap();
+        let mut discordant = pair(100, 300);
+        discordant.score = 302;
+        discordant.sources = vec![single.sources[0].clone(), source(1, ARM, vec![mate])];
+        let record = run(vec![single, discordant], None).into_record();
+        assert_eq!(record.mapq, 6);
+        assert_eq!(record.sources[0].mapq, 60);
+        assert_eq!(record.sources[1].mapq, 6);
+    }
+
+    #[test]
     fn joined_mates_share_support_but_discordant_sources_have_independent_bounds() {
         let mut short = pair(100, 300);
         short.sources[0].intervals[1].length = 17;
@@ -959,6 +1359,23 @@ mod tests {
                 .sum::<usize>()
         };
         assert_eq!((count(ReadRole::R1), count(ReadRole::R2)), (2, 1));
+    }
+
+    #[test]
+    fn shared_insertions_compare_both_contributors_in_either_order() {
+        // In reference order the inserted column is (A,C) or (C,A)
+        // and its neighbouring match is (C,C).
+        for (left, right) in [(b"AC", b"GG"), (b"CC", b"GT"), (b"CC", b"GG")] {
+            let batch = super::super::regression::adapter_pair(left, right);
+            let raw = batch.fragment(0).unwrap();
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
+            let record = build_record_shell(FragmentEvidenceView::new(raw, &interpretation));
+            let mut ins = interval(100, Some(0), Some(1), 1);
+            ins.op = AlignedOp::Insertion;
+            let mut s = source(0, ARM, vec![ins, interval(100, Some(1), Some(0), 1)]);
+            mask_insertions(&record, &mut s);
+            assert_eq!(s.intervals[1].is_certain(), left != b"CC" || right != b"GG");
+        }
     }
 
     #[test]

@@ -86,7 +86,20 @@ pub(crate) fn scaled(limit: usize, factor: usize) -> usize {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ENLARGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn active() -> bool {
+    SESSION.get().is_some() || enlarged()
+}
+
 pub(crate) fn enlarged() -> bool {
+    #[cfg(test)]
+    if TEST_ENLARGE.get() {
+        return true;
+    }
     SESSION.get().is_some_and(|s| s.enlarge)
 }
 
@@ -354,16 +367,21 @@ struct MaskCounts {
     state_dependent: u64,
 }
 
-/// Start the trace of the next fragment on this worker.
-pub(crate) fn begin_mapping() {
-    if SESSION.get().is_some() {
+pub(crate) struct MappingGuard(u64);
+
+/// Always drain this worker's trace, including on a mapping error.
+pub(crate) fn begin_mapping(ordinal: u64) -> MappingGuard {
+    if active() {
         MAPPING.set(Some(Box::default()));
     }
+    MappingGuard(ordinal)
 }
 
-pub(crate) fn finish_mapping(ordinal: u64) {
-    if let Some(trace) = MAPPING.take() {
-        fragment(ordinal, |f| f.mapping = trace);
+impl Drop for MappingGuard {
+    fn drop(&mut self) {
+        if let Some(trace) = MAPPING.take() {
+            fragment(self.0, |f| f.mapping = trace);
+        }
     }
 }
 
@@ -688,7 +706,8 @@ fn load_truth(path: &Path) -> Result<HashMap<Vec<u8>, Truth>, String> {
 /// True coordinates of one fragment by position from the 5′ end of R1.
 pub(crate) struct TrueFragment {
     pub(crate) length: usize,
-    blocks: Vec<(u64, &'static TruthBlock)>,
+    blocks: &'static [TruthBlock],
+    contigs: &'static [String],
 }
 
 impl TrueFragment {
@@ -696,14 +715,15 @@ impl TrueFragment {
         let session = SESSION.get()?;
         let truth = session.truth.get(name)?;
         let contigs = session.contigs.get()?;
-        let blocks = truth.blocks.iter().map(|b| {
-            let contig = contigs.iter().position(|n| *n == b.contig)?;
-            Some((contig as u64, b))
-        });
-        Some(Self {
-            length: truth.length,
-            blocks: blocks.collect::<Option<_>>()?,
-        })
+        truth
+            .blocks
+            .iter()
+            .all(|b| contigs.contains(&b.contig))
+            .then_some(Self {
+                length: truth.length,
+                blocks: &truth.blocks,
+                contigs,
+            })
     }
 
     /// The contig and position, if this route could observe the base there.
@@ -713,10 +733,10 @@ impl TrueFragment {
         orientation: GenomicOrientation,
         comparison: ComparisonPolicy,
     ) -> Option<(u64, u64)> {
-        let &(contig, block) = self
+        let block = self
             .blocks
             .iter()
-            .find(|(_, b)| (b.first..b.first + b.length).contains(&query))?;
+            .find(|b| (b.first..b.first + b.length).contains(&query))?;
         if block.forward != (orientation == GenomicOrientation::Forward)
             || block.comparison != comparison_name(comparison)
         {
@@ -728,7 +748,10 @@ impl TrueFragment {
         } else {
             block.start + block.length as u64 - 1 - offset
         };
-        Some((contig, position))
+        Some((
+            self.contigs.iter().position(|n| *n == block.contig)? as u64,
+            position,
+        ))
     }
 }
 

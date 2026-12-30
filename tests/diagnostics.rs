@@ -547,8 +547,9 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
             .unwrap()
             .len()
     };
-    assert_eq!(witnesses(&observed[0]), 16);
-    assert_eq!(witnesses(&enlarged[0]), 64);
+    // The paired shortlist now competes alongside both single mates.
+    assert_eq!(witnesses(&observed[0]), 2 * 16 + 2);
+    assert_eq!(witnesses(&enlarged[0]), 2 * 64 + 2);
     assert_eq!(enlarged[0]["report"]["equal_best_distinct_identity"], true);
 }
 

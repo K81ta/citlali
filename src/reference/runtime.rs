@@ -188,7 +188,7 @@ impl CanonicalReference {
         length: u64,
     ) -> Result<Vec<u8>> {
         let mut output = Vec::new();
-        self.append_sequence(internal_id, start, length, &mut output, |base| base)?;
+        self.append_sequence(internal_id, start, length, &mut output, &BASE_PAIRS)?;
         Ok(output)
     }
 
@@ -216,7 +216,7 @@ impl CanonicalReference {
         start: u64,
         length: u64,
         output: &mut Vec<u8>,
-        project: impl Fn(u8) -> u8,
+        alphabet: &[[u8; 2]; 256],
     ) -> Result<()> {
         let record = self.contig_by_internal_id(internal_id)?;
         let end = start
@@ -233,22 +233,29 @@ impl CanonicalReference {
         output.reserve_exact(capacity);
         let mut position = record.base_offset + start;
         let end = record.base_offset + end;
+        let base = |pos| {
+            let b = alphabet[usize::from(packed_base_at(&self.bases, pos))][1];
+            if b == 0 {
+                return Err(reserved_base_code());
+            }
+            Ok(b)
+        };
         if position % 2 == 1 && position < end {
-            output.push(project(self.base_at(position)?));
+            output.push(base(position)?);
             position += 1;
         }
         let pairs = &self.bases[(position / 2) as usize..(end / 2).max(position / 2) as usize];
         let decoded = output.len();
         output.resize(decoded + 2 * pairs.len(), 0);
         for (bases, &pair) in output[decoded..].as_chunks_mut().0.iter_mut().zip(pairs) {
-            let decoded = BASE_PAIRS[usize::from(pair)];
+            let decoded = alphabet[usize::from(pair)];
             if decoded[0] == 0 || decoded[1] == 0 {
                 return Err(reserved_base_code());
             }
-            *bases = decoded.map(&project);
+            *bases = decoded;
         }
         if position < end && end % 2 == 1 {
-            output.push(project(self.base_at(end - 1)?));
+            output.push(base(end - 1)?);
         }
         Ok(())
     }
@@ -395,7 +402,7 @@ mod tests {
                             start as u64,
                             (end - start) as u64,
                             &mut projected,
-                            |b| b.to_ascii_lowercase(),
+                            &BASE_PAIRS.map(|p| p.map(|b| b.to_ascii_lowercase())),
                         )
                         .unwrap();
                     assert_eq!(projected[0], b'!');

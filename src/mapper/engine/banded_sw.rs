@@ -26,8 +26,8 @@ const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
 /// One-based alphabet digits. Zero denotes padding. Ambiguous query and
 /// reference bases must mismatch even when both are ambiguous.
 #[inline]
-pub(super) fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
-    if chemistry == ChemistryComparison::Dna {
+pub(super) const fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
+    if matches!(chemistry, ChemistryComparison::Dna) {
         return match b {
             b'A' => 1,
             b'C' => 2,
@@ -143,7 +143,7 @@ pub(super) fn alternate_start(
         let stop = hit.read.start * WIDTH;
         scratch[stop - WIDTH..stop].fill(0);
     }
-    let end = band.fill::<true, true>(scratch, hit.read.clone(), last);
+    let end = band.fill::<true, true>(scratch, hit.read.clone(), last, hit.score);
     if i32::from(end.score) != hit.score {
         return None;
     }
@@ -187,12 +187,16 @@ impl<'a> Band<'a> {
         &padded[..len]
     }
 
+    /// Scores below the inclusive floor may return zero.
     #[inline]
-    pub(super) fn score(&self) -> i32 {
+    pub(super) fn score(&self, floor: i32) -> i32 {
+        if floor > 2 * self.profile.len as i32 {
+            return 0;
+        }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU feature is checked at runtime.
-            return i32::from(unsafe { self.avx2() });
+            return i32::from(unsafe { self.avx2(floor.max(0) as i16) });
         }
         i32::from(self.scalar::<false>(&mut []).score)
     }
@@ -200,7 +204,7 @@ impl<'a> Band<'a> {
     // d = reference offset - query offset - projected + W. Column WIDTH
     // is a permanent zero sentinel for an up transition at the right edge.
     fn scalar<const TRACE: bool>(&self, trace: &mut [u8]) -> End {
-        self.fill::<TRACE, false>(trace, 0..self.profile.len, 0)
+        self.fill::<TRACE, false>(trace, 0..self.profile.len, 0, 0)
     }
 
     fn fill<const TRACE: bool, const ALTERNATE: bool>(
@@ -208,6 +212,7 @@ impl<'a> Band<'a> {
         trace: &mut [u8],
         rows: Range<usize>,
         last: usize,
+        target: i32,
     ) -> End {
         let mut padded = MaybeUninit::uninit();
         let reference = self.forward(&mut padded);
@@ -266,6 +271,15 @@ impl<'a> Band<'a> {
                         i: i + 1,
                         d,
                     };
+                }
+            }
+            if ALTERNATE {
+                // The alternate start is fixed to the first row.
+                // No restart is allowed and every remaining query
+                // base can contribute at most one match.
+                let need = (target - 2 * (rows.end - i - 1) as i32).max(1);
+                if h.iter().all(|&score| i32::from(score) < need) {
+                    return End::default();
                 }
             }
         }
@@ -501,7 +515,7 @@ impl<'a> Band<'a> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn avx2(&self) -> i16 {
+    unsafe fn avx2(&self, floor: i16) -> i16 {
         use std::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
         let open = _mm256_set1_epi16(OPEN);
@@ -578,6 +592,20 @@ impl<'a> Band<'a> {
                 left_shift(gap(h, l), (edge - OPEN).max(0)),
             );
             best = _mm256_max_epi16(best, _mm256_max_epi16(even, odd));
+            // The next anti-diagonal starts at padded row a+1. Even
+            // the leftmost lane can earn at most MATCH per remaining
+            // row. A gap cannot increase this upper bound.
+            if a % 16 == 15 {
+                let required = floor - (p.len + W - a - 1) as i16 * MATCH;
+                if best_edge < required
+                    && _mm256_movemask_epi8(_mm256_cmpgt_epi16(
+                        best,
+                        _mm256_set1_epi16(required - 1),
+                    )) == 0
+                {
+                    return 0;
+                }
+            }
         }
         let mut lanes = [0i16; W];
         // SAFETY: lanes holds exactly one unaligned 256-bit vector.
@@ -632,7 +660,11 @@ mod tests {
                 let band = Band::new(&profile, &reference[lo..len - hi], W as isize - lo as isize);
                 let expected = band.scalar::<false>(&mut []).score;
                 // SAFETY: checked AVX2 support above.
-                assert_eq!(unsafe { band.avx2() }, expected, "n={n}, lo={lo}, hi={hi}");
+                assert_eq!(unsafe { band.avx2(0) }, expected, "n={n}, lo={lo}, hi={hi}");
+                for floor in [expected, expected + 1, n as i16] {
+                    let score = band.score(i32::from(floor));
+                    assert!(score == i32::from(expected) || (score == 0 && expected < floor));
+                }
             }
         }
     }
@@ -705,6 +737,18 @@ mod tests {
             let end = band.scalar::<true>(&mut scalar);
             let optimum = end.score;
             let expected = band.trace_from(&scalar, end);
+            if trial < 512 {
+                let last = trial % WIDTH;
+                let best = band.fill::<true, true>(&mut scalar, at..n, last, 0);
+                for target in [i32::from(best.score), i32::from(optimum)] {
+                    let pruned = band.fill::<true, true>(&mut simd, at..n, last, target);
+                    if i32::from(best.score) >= target {
+                        assert_eq!(pruned.score, best.score);
+                    } else {
+                        assert!(i32::from(pruned.score) < target);
+                    }
+                }
+            }
             if optimum > 0 {
                 let mut padded = MaybeUninit::uninit();
                 // SAFETY: AVX2 checked above, optimum obtained from scalar DP.
@@ -729,7 +773,7 @@ mod tests {
         let band = Band::new(&profile, &reference, shift);
         let expected = band.scalar::<false>(&mut []).score;
         assert_eq!(
-            band.score(),
+            band.score(0),
             i32::from(expected),
             "n={}, m={}, shift={shift}",
             raw.len(),

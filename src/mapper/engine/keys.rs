@@ -66,14 +66,19 @@ pub(crate) struct Keys {
     inline: [Key; INLINE],
     len: usize,
     long: Vec<Key>,
+    pub(super) deferred: Vec<(usize, std::ops::Range<usize>)>,
     // At most one key starts per four bases. One bit per key records
     // overlap with any interval already contributing to the certificate.
     covered: u128,
+    pending: u128,
+    // The highest reliability class still in flight.
+    preferred: u128,
 }
 
 impl Keys {
     pub(super) fn heap_bytes(&self) -> usize {
         crate::runtime::memory::vec_bytes(&self.long)
+            + crate::runtime::memory::vec_bytes(&self.deferred)
     }
 
     /// Conversion is idempotent, so oriented raw and converted reads work
@@ -83,7 +88,10 @@ impl Keys {
         assert!(bases.len() <= MAX_BASES && bases.len() == quality.len());
         self.len = 0;
         self.covered = 0;
+        self.pending = 0;
+        self.preferred = 0;
         self.long.clear();
+        self.deferred.clear();
         let mut symbols = [0; MAX_BASES];
         for (dst, &base) in symbols.iter_mut().zip(bases) {
             *dst = symbol(arm.space(), base);
@@ -98,8 +106,49 @@ impl Keys {
                 }
                 self.long.push(item);
             }
+            self.pending |= 1 << self.len;
             self.len += 1;
         });
+    }
+
+    /// A refundable change cannot force an edit unless its context
+    /// also lies inside the same key. Keep these weights for subsequent
+    /// posting plans and for the overlap geometry.
+    pub(super) fn neutral_weights(&mut self, query: &super::verify::Prepared) {
+        use super::fragment::Column;
+        let bases = query.bases();
+        let chem = query.arm.chemistry;
+        let mut free = [0u16; MAX_BASES + 1];
+        for (i, &b) in bases.iter().enumerate() {
+            let possible = Column::refundable(chem, b) && Column::context(bases, i, chem) == 0;
+            free[i + 1] = free[i] + u16::from(possible);
+        }
+        for key in self.items_mut() {
+            let (l, r) = (key.start(), key.dependency_end());
+            if free[l] != free[r]
+                || Column::context(bases, l, chem) < 0
+                || Column::context(bases, r - 1, chem) > 0
+            {
+                key.min_quality = 0;
+            }
+        }
+    }
+
+    fn items_mut(&mut self) -> &mut [Key] {
+        if self.len > INLINE {
+            &mut self.long
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
+    #[cfg(test)]
+    /// The worst possible symbol change in the entire dependency,
+    /// including the context used for key selection, controls its proof.
+    pub(super) fn order_by_cost(&mut self, costs: &[u8]) {
+        for k in self.items_mut() {
+            k.min_quality = *costs[k.start()..k.dependency_end()].iter().min().unwrap();
+        }
     }
 
     pub(crate) fn items(&self) -> &[Key] {
@@ -111,15 +160,26 @@ impl Keys {
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        self.items().iter().any(|k| k.status == Status::Pending)
+        self.pending != 0
     }
 
     pub(crate) fn mark(&mut self, i: usize, status: Status) {
+        debug_assert_ne!(status, Status::Pending);
+        self.pending &= !(1 << i);
+        self.preferred &= self.pending;
         if matches!(status, Status::ExaminedComplete | Status::BrokenZeroHits) {
             let keys = self.items();
             let key = keys[i];
-            let left = keys.partition_point(|k| k.dependency_end() <= key.start());
-            let right = keys.partition_point(|k| k.start() < key.dependency_end());
+            // The bounded dependency span limits each walk to eight
+            // neighbours, independent of the read length.
+            let mut left = i;
+            let mut right = i + 1;
+            while left > 0 && keys[left - 1].dependency_end() > key.start() {
+                left -= 1;
+            }
+            while right < keys.len() && keys[right].start() < key.dependency_end() {
+                right += 1;
+            }
             self.covered |= (u128::MAX << left) & (u128::MAX >> (128 - right));
         }
         if self.len > INLINE {
@@ -131,19 +191,50 @@ impl Keys {
 
     /// Prefer independent evidence among equally reliable keys. Distance
     /// from the physical 5' end breaks ties, never excludes a key.
-    pub(crate) fn next(&self, arm: Arm, len: usize) -> Option<usize> {
-        self.items()
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| k.status == Status::Pending)
-            .max_by_key(|&(i, k)| {
-                let disjoint = self.covered & (1 << i) == 0;
-                let distance = match arm.orientation {
-                    GenomicOrientation::Forward => k.start(),
-                    GenomicOrientation::Reverse => len - k.dependency_end(),
-                };
-                (k.min_quality, disjoint, distance)
-            })
-            .map(|(i, _)| i)
+    pub(crate) fn next(&mut self, arm: Arm) -> Option<usize> {
+        if self.pending == 0 {
+            return None;
+        }
+        if self.preferred == 0 {
+            let mut best = 0;
+            let mut group = 0;
+            let mut pending = self.pending;
+            let keys = self.items();
+            while pending != 0 {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let q = keys[i].min_quality;
+                if q > best {
+                    best = q;
+                    group = 0;
+                }
+                if q == best {
+                    group |= 1 << i;
+                }
+            }
+            self.preferred = group;
+        }
+        let disjoint = self.preferred & !self.covered;
+        let choices = if disjoint != 0 {
+            disjoint
+        } else {
+            self.preferred
+        };
+        if arm.orientation == GenomicOrientation::Forward {
+            return Some(127 - choices.leading_zeros() as usize);
+        }
+        // Monotone ends. Preserve the last-index tie break for equal ends.
+        let first = choices.trailing_zeros() as usize;
+        let keys = self.items();
+        let mut last = first;
+        for i in first + 1..keys.len() {
+            if keys[i].dependency_end() != keys[first].dependency_end() {
+                break;
+            }
+            if choices & (1 << i) != 0 {
+                last = i;
+            }
+        }
+        Some(last)
     }
 }

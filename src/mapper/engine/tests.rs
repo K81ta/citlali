@@ -74,6 +74,7 @@ fn a_probed_key_with_no_postings_is_not_keyless() {
         &[],
         config(),
         |i, table, decision, keys| {
+            let keys = keys.items();
             assert_eq!(table.len(), 0);
             assert_eq!(decision.keyless, i == 1);
             assert_eq!(keys.is_empty(), i == 1);
@@ -114,32 +115,94 @@ fn key_order_is_adaptive_and_never_drops_short_read_ends() {
             orientation: GenomicOrientation::Reverse,
             ..ARM
         };
-        assert_eq!(keys.next(reverse, n), Some(0));
+        assert_eq!(keys.next(reverse), Some(0));
         let last = expected.len() - 1;
-        assert_eq!(keys.next(ARM, n), Some(last));
+        assert_eq!(keys.next(ARM), Some(last));
         keys.mark(last, Status::ExaminedComplete);
-        let next = keys.next(ARM, n).unwrap();
+        let next = keys.next(ARM).unwrap();
         assert!(keys.items()[next].dependency_end() <= keys.items()[last].start());
         quality[expected[last].dependency_end() - 1] = 0;
         keys.prepare(ARM, raw, &quality);
-        assert_ne!(keys.next(ARM, n), Some(last));
+        assert_ne!(keys.next(ARM), Some(last));
         for _ in 0..expected.len() {
-            let i = keys.next(ARM, n).unwrap();
+            let i = keys.next(ARM).unwrap();
             keys.mark(i, Status::BrokenZeroHits);
         }
-        assert!(keys.next(ARM, n).is_none());
+        assert!(keys.next(ARM).is_none());
     }
     keys.prepare(ARM, b"GGAAAGAGGAGAAGGATA", &[35; 18]);
-    assert_eq!(keys.next(ARM, 18), Some(0));
+    assert_eq!(keys.next(ARM), Some(0));
     assert_eq!(
         (keys.items()[0].start(), keys.items()[0].dependency_end()),
         (0, 18)
     );
 }
 
+#[test]
+fn priority_masks_and_incremental_certificates_match_full_rescans() {
+    let sequence = dna(MAX_BASES);
+    let mut keys = Keys::default();
+    let mut schedule = Schedule::default();
+    let mut seed = 183;
+    for n in (17..=MAX_BASES).step_by(3) {
+        let raw = &sequence[..n];
+        let mut costs = [0u8; MAX_BASES];
+        for c in &mut costs[..n] {
+            *c = (random(&mut seed) % 24) as u8;
+        }
+        let model = Model {
+            min_open_cost: (random(&mut seed) % 12) as u32,
+            ..MODEL
+        };
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm { orientation, ..ARM };
+            keys.prepare(arm, raw, &costs[..n]);
+            if n % 2 == 0 {
+                keys.order_by_cost(&[8; MAX_BASES]);
+            }
+            schedule.prepare(keys.items(), Some(&costs[..n]));
+            loop {
+                let expected = keys
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, key)| key.status == Status::Pending)
+                    .max_by_key(|(_, key)| {
+                        let free = keys.items().iter().all(|k| {
+                            !matches!(k.status, Status::BrokenZeroHits | Status::ExaminedComplete)
+                                || k.start() >= key.dependency_end()
+                                || k.dependency_end() <= key.start()
+                        });
+                        let distance = match orientation {
+                            GenomicOrientation::Forward => key.start(),
+                            GenomicOrientation::Reverse => n - key.dependency_end(),
+                        };
+                        (key.min_quality, free, distance)
+                    })
+                    .map(|(i, _)| i);
+                assert_eq!(keys.next(arm), expected);
+                assert_eq!(keys.has_pending(), expected.is_some());
+                let Some(i) = expected else { break };
+                let status = [
+                    Status::CappedRepeat,
+                    Status::BrokenZeroHits,
+                    Status::ExaminedComplete,
+                ][random(&mut seed) % 3];
+                keys.mark(i, status);
+                let mut full = Schedule::default();
+                full.prepare(keys.items(), Some(&costs[..n]));
+                assert_eq!(
+                    schedule.update(keys.items(), i, model),
+                    full.losses(keys.items(), model),
+                );
+            }
+        }
+    }
+}
+
 fn disjoint_cost(keys: &[Key], penalties: &[u8]) -> i32 {
     let mut schedule = Schedule::default();
-    schedule.prepare(keys, penalties);
+    schedule.prepare(keys, Some(penalties));
     schedule.losses(keys, MODEL).0
 }
 
@@ -212,8 +275,8 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
     keys[0] = Key::interval(0, 17, ExaminedComplete);
     assert_eq!(disjoint_cost(&keys, &penalties), 19);
     let mut schedule = Schedule::default();
-    schedule.prepare(&keys, &penalties);
-    let decide = |model: Model, second, residual, overflow| {
+    schedule.prepare(&keys, Some(&penalties));
+    let mut decide = |model: Model, second, residual, overflow| {
         model.decide(
             schedule.losses(&keys, model),
             Some(100),
@@ -479,7 +542,7 @@ fn sequential(
         let mut scores: Vec<i32> = candidates.iter().map(|&(_, score)| score).collect();
         scores.sort_unstable_by(|a, b| b.cmp(a));
         let mut schedule = Schedule::default();
-        schedule.prepare(keys.items(), query.penalties());
+        schedule.prepare(keys.items(), Some(query.penalties()));
         let certificate = MODEL.decide(
             schedule.losses(keys.items(), MODEL),
             scores.first().copied(),
@@ -487,7 +550,7 @@ fn sequential(
             high,
             false,
         );
-        let next = keys.next(query.arm, query.bases().len());
+        let next = keys.next(query.arm);
         if certificate.certified || next.is_none() {
             return (candidates, certificate);
         }
@@ -729,7 +792,7 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         .map(|raw| Prepared::new(ARM, raw, &[40; 250], &[8; 256]));
     let incumbents = [Some(0), Some(0), Some(0), Some(-4)];
     let config = Config {
-        neutral: true,
+        // Only directional searches share incumbents between arms.
         isolated_errors: 2,
         model: Model {
             perfect_score: 0,
@@ -876,8 +939,7 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                 )
             });
             for (i, q) in queries.iter().enumerate() {
-                let mut profile =
-                    verify::NeutralProfile::new(q.arm, &bases, q.penalties(), &reference);
+                let mut profile = verify::NeutralProfile::new(q, &reference);
                 assert!(profile.score(2040, i32::MIN).is_none());
                 for x in 513..580 {
                     let scored = profile.score(x, i32::MIN).unwrap();
@@ -937,4 +999,36 @@ fn overlapping_keys_need_a_shared_edit_or_separate_edits() {
     assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 5);
     keys[2].status = Status::ExaminedComplete;
     assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 13);
+}
+
+#[test]
+fn adjacent_dna_keys_share_an_insertion_opening() {
+    let bases = b"ACGGTCTGCCGAAGCCATTGGTAGTGCTCACAGC";
+    let mut keys = Keys::default();
+    keys.prepare(
+        Arm {
+            chemistry: ChemistryComparison::Dna,
+            ..ARM
+        },
+        bases,
+        &[30; 34],
+    );
+    assert_eq!(
+        keys.items().iter().map(|k| k.start()).collect::<Vec<_>>(),
+        [0, 10, 17]
+    );
+    let mut schedule = Schedule::default();
+    schedule.prepare(keys.items(), Some(&[8; 34]));
+    for i in 0..3 {
+        keys.mark(i, Status::ExaminedComplete);
+    }
+    let model = Model {
+        min_open_cost: 8,
+        ..MODEL
+    };
+    assert_eq!(schedule.losses(keys.items(), model), (16, 14));
+    assert_eq!(
+        certificate::disruption_cost(keys.items(), 0..34, &[8; 34]),
+        14
+    );
 }
