@@ -97,13 +97,41 @@ impl Pipeline {
                 || own.hits.first().map_or(0, |h| h.score),
                 |_| self.pairs[0].0 .0,
             );
+            // An unmaterialized mate may support a trace even when the
+            // shortlist has no nearby hit. Include pending traces as well.
+            let other = &job.parts[1 - i];
+            let mut light = mate
+                .projections
+                .iter()
+                .skip(witnesses())
+                .map(|h| (h.arm.orientation, h.start, i32::from(h.score)))
+                .chain(mate.deferred.iter().map(|d| {
+                    (
+                        other.arms[d.origin.idx].read.arm.orientation,
+                        d.origin.start,
+                        d.upper,
+                    )
+                }))
+                .collect::<Vec<_>>();
+            light.sort_unstable();
+            let reach = (q.raw.len() + other.raw.len() + 2 * banded_sw::W) as i64
+                + gap.min(i32::MAX as u64) as i64;
             let profiles = [const { std::cell::OnceCell::new() }; 4];
             for d in std::mem::take(&mut own.deferred) {
+                let strand = q.arms[d.origin.idx].read.arm.orientation;
+                let lo =
+                    light.partition_point(|&(r, x, _)| (r, x) < (strand, d.origin.start - reach));
+                let nearby = light[lo..]
+                    .iter()
+                    .take_while(|&&(r, x, _)| r == strand && x <= d.origin.start + reach)
+                    .map(|&(_, _, s)| fragment::shared_bound(p, [d.upper, s]))
+                    .max();
                 let known = mate
                     .hits
                     .iter()
                     .filter_map(|h| d.bound(q, h, p[1], i == 0, ctx, gap))
-                    .max();
+                    .max()
+                    .max(nearby);
                 if known.unwrap_or(d.upper) > best - MARGIN
                     && (known.is_some() || pricing.is_none())
                 {
@@ -136,7 +164,7 @@ impl Pipeline {
                 own.deferred.push(d);
             }
             if changed {
-                own.hits.sort_by(emit::compare);
+                own.hits.sort_by(|a, b| emit::compare(ctx.reference, a, b));
                 own.refresh(q);
             }
         }

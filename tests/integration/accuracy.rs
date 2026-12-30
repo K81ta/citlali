@@ -345,10 +345,18 @@ fn repeated_dna_pair_does_not_emit_confident_subperfect_singleton() {
     let records: Vec<_> = bam.records().map(Result::unwrap).collect();
     assert_eq!(records.len(), 2);
     for rec in records {
-        assert_eq!(rec.mapping_quality().unwrap().get(), 0);
-        if rec.flags().is_first_segment() {
-            let id = rec.reference_sequence_id().unwrap().unwrap();
-            assert_ne!(contigs[id], "a");
-        }
+        // The gapped copy at b now survives the 17 perfect but unpaired
+        // decoys. It pays 8 for the deletion versus 16 for two mismatches
+        // at a. Both records must support that same concordant placement.
+        let id = rec.reference_sequence_id().unwrap().unwrap();
+        assert_eq!(contigs[id], "b");
+        assert!(rec.flags().is_properly_segmented());
+        assert_eq!(rec.mapping_quality().unwrap().get(), 26);
+        let start = if rec.flags().is_first_segment() {
+            1
+        } else {
+            48
+        };
+        assert_eq!(rec.alignment_start().unwrap().unwrap().get(), start);
     }
 }

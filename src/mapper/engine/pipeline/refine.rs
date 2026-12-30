@@ -81,7 +81,9 @@ impl Pipeline {
             match q.refine(ctx, [target; 2], required, flank, budget, quota)? {
                 Refinement::Unchanged => continue,
                 Refinement::BoundsChanged => c.refresh(q),
-                Refinement::AddedCandidates => c.augment(self.place(q, ctx, events)?, q),
+                Refinement::AddedCandidates => {
+                    c.augment(self.place(q, ctx, events)?, q, ctx.reference)
+                }
             }
             return Ok(true);
         }

@@ -200,18 +200,60 @@ pub(super) fn same_identity(a: &Hypothesis, b: &Hypothesis) -> bool {
             .all(|(x, y)| same_path(x, y))
 }
 
-pub(super) fn compare(a: &Hypothesis, b: &Hypothesis) -> Ordering {
+fn canonical_source(
+    reference: &CanonicalReference,
+    a: &AlignedSource,
+    b: &AlignedSource,
+) -> Ordering {
+    let contigs = reference.contigs();
+    let key = |s: &AlignedSource| {
+        let c = &contigs[s.contig_id as usize];
+        (
+            c.m5,
+            s.intervals[0].reference_start,
+            s.orientation,
+            s.chemistry as u8,
+            &c.name,
+            c.base_length,
+        )
+    };
+    key(a).cmp(&key(b)).then_with(|| {
+        fn columns(s: &AlignedSource) -> impl Iterator<Item = (u64, [Option<u32>; 2], u8)> + '_ {
+            s.intervals.iter().flat_map(move |i| {
+                (0..i.length).map(move |k| {
+                    let op = match i.op {
+                        AlignedOp::Match { .. } => 0,
+                        AlignedOp::Insertion => 1,
+                        AlignedOp::Deletion => 2,
+                    };
+                    (
+                        i.reference_start + if op == 1 { 0 } else { u64::from(k) },
+                        raw_at(s, i, k),
+                        op,
+                    )
+                })
+            })
+        }
+        columns(a).cmp(columns(b))
+    })
+}
+
+pub(super) fn compare(reference: &CanonicalReference, a: &Hypothesis, b: &Hypothesis) -> Ordering {
     b.score.cmp(&a.score).then_with(|| {
         a.sources
             .iter()
             .zip(&b.sources)
-            .map(|(x, y)| identity(x, y))
+            .map(|(x, y)| canonical_source(reference, x, y))
             .find(|c| !c.is_eq())
             .unwrap_or_else(|| a.sources.len().cmp(&b.sources.len()))
     })
 }
 
-fn raw_at(source: &AlignedSource, run: &AlignedInterval, offset: u32) -> [Option<u32>; 2] {
+pub(super) fn raw_at(
+    source: &AlignedSource,
+    run: &AlignedInterval,
+    offset: u32,
+) -> [Option<u32>; 2] {
     ReadRole::ALL.map(|role| {
         let start = run.read_start[role.index()]?;
         Some(if source.orientation.reverses(role) {
@@ -366,7 +408,7 @@ fn record_state_dependent_mask(
         .iter()
         .filter(|r| same_copy_layout(r))
         .map(|r| (r, conversion_violations(record, reference, &r.sources)))
-        .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(a, b)))
+        .min_by(|(a, x), (b, y)| x.cmp(y).then_with(|| compare(reference, a, b)))
     else {
         return;
     };
@@ -765,8 +807,8 @@ pub(crate) fn capture<'a>(
         if let Some((k, _)) = rivals
             .iter()
             .enumerate()
-            .min_by(|(_, a), (_, b)| compare(a, b))
-            && compare(&rivals[k], best).is_lt()
+            .min_by(|(_, a), (_, b)| compare(reference, a, b))
+            && compare(reference, &rivals[k], best).is_lt()
         {
             std::mem::swap(best, &mut rivals[k]);
         }

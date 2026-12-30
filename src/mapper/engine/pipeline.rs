@@ -7,7 +7,7 @@ use super::corridor::{CopyScope, Corridor, Hit};
 use super::emit::{self, Hypothesis};
 use super::keys::{Key, Status};
 use super::residual::{self, Diagonal};
-use super::ring::{Config, Decision, Ring, DNA_PAIR_SLACK};
+use super::ring::{Config, Decision, Ring};
 use super::stats::Events;
 use super::verify::{Outcome, Prepared};
 use super::{fragment, overlap};
@@ -166,6 +166,26 @@ struct Projection {
     score: i16,
     rank: i16,
     trim: i8,
+}
+
+fn projection_order(
+    reference: &CanonicalReference,
+    start: i64,
+    arm: Arm,
+) -> ([u8; 16], i64, u8, u8, &str, u64) {
+    let contigs = reference.contigs();
+    let id = contigs
+        .partition_point(|c| c.base_offset as i64 <= start)
+        .saturating_sub(1);
+    let c = &contigs[id];
+    (
+        c.m5,
+        start - c.base_offset as i64,
+        arm.orientation as u8,
+        arm.chemistry as u8,
+        &c.name,
+        c.base_length,
+    )
 }
 
 impl Projection {
@@ -649,7 +669,13 @@ impl Pipeline {
                             );
                         }
                         ids.push((i, m));
-                        reads.push(q.ordered_read(arm, ctx.mode == AnalysisMode::Meth));
+                        let mut prepared = q.ordered_read(arm, ctx.mode == AnalysisMode::Meth);
+                        if q.separated {
+                            prepared.pair_slack =
+                                Some(residual::global_split(ctx.mode, ctx.reference.base_count())
+                                    as u32);
+                        }
+                        reads.push(prepared);
                     }
                 }
                 let config = search_config(ctx.mode);
@@ -714,6 +740,9 @@ impl Pipeline {
 // all keys have been visited. It is independent of the early-exit proof.
 #[derive(Default)]
 struct Choices {
+    // The materialized witnesses are a cache. Every scored paired
+    // projection remains available to the geometric join.
+    projections: Vec<Projection>,
     hits: Vec<Hypothesis>,
     path_bytes: usize,
     unseen: Option<i32>,
@@ -810,7 +839,7 @@ impl Paths {
         true
     }
 
-    fn record(&mut self, mut incoming: Choices, parts: &[Query]) {
+    fn record(&mut self, mut incoming: Choices, parts: &[Query], reference: &CanonicalReference) {
         let insert = self.visited.last().unwrap();
         if !incoming.hits.is_empty() && insert.covers(parts) {
             // Omitting an older proof only weakens the bound.
@@ -822,14 +851,14 @@ impl Paths {
         }
         incoming.reference_length = Some(insert.length);
         incoming.certified = false;
-        self.found.compete(incoming);
+        self.found.compete(incoming, reference);
     }
 
-    fn finish(mut self, presented: Choices) -> Choices {
+    fn finish(mut self, presented: Choices, reference: &CanonicalReference) -> Choices {
         if self.visited.is_empty() {
             return presented;
         }
-        self.found.compete(presented);
+        self.found.compete(presented, reference);
         self.found.certified &= self.found.clear_lead() && !self.found.blocked;
         self.found
     }
@@ -872,7 +901,8 @@ impl Choices {
 
     // A refreshed search may close seed bounds, never retract a trace.
     // Previous rank omissions still matter for split and affine joins.
-    fn augment(&mut self, newer: Self, q: &Query) {
+    fn augment(&mut self, newer: Self, q: &Query, reference: &CanonicalReference) {
+        self.projections = newer.projections;
         self.deferred = newer.deferred;
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
@@ -882,7 +912,7 @@ impl Choices {
         for h in newer.hits {
             self.store(h, mate_limit(), true);
         }
-        self.hits.sort_by(emit::compare);
+        self.hits.sort_by(|a, b| emit::compare(reference, a, b));
         self.certified = newer.certified && !self.blocked;
         if q.joint.is_some() {
             self.one_edit = newer.one_edit;
@@ -902,7 +932,7 @@ impl Choices {
         for h in &mut self.hits {
             h.score = joint.score(ctx, evidence, h);
         }
-        self.hits.sort_by(emit::compare);
+        self.hits.sort_by(|a, b| emit::compare(ctx.reference, a, b));
     }
 
     fn bound_consensus(
@@ -961,11 +991,11 @@ impl Choices {
     /// Preserve the winning geometry for projection, including the same
     /// deterministic tie break as capture. Keep the other geometry's
     /// witnesses and bounds even when its leader was discovered twice.
-    fn compete(&mut self, mut other: Self) -> bool {
+    fn compete(&mut self, mut other: Self, reference: &CanonicalReference) -> bool {
         let wins = other.hits.first().is_some_and(|h| {
             self.hits
                 .first()
-                .is_none_or(|first| emit::compare(h, first).is_lt())
+                .is_none_or(|first| emit::compare(reference, h, first).is_lt())
         });
         if wins {
             std::mem::swap(self, &mut other);
@@ -997,7 +1027,7 @@ impl Choices {
         for rival in other.hits {
             self.store(rival, fragment_limit(), true);
         }
-        self.hits.sort_by(emit::compare);
+        self.hits.sort_by(|a, b| emit::compare(reference, a, b));
         wins
     }
 
@@ -1052,8 +1082,8 @@ impl Choices {
         added
     }
 
-    fn rank(&mut self) {
-        self.hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+    fn rank(&mut self, reference: &CanonicalReference) {
+        self.hits.sort_by(|a, b| emit::compare(reference, a, b));
         if self.hits.len() > witnesses() {
             self.unlocated = self.unlocated.max(Some(self.hits[witnesses()].score));
             self.omitted = self.omitted.max(self.unlocated);
@@ -1215,6 +1245,47 @@ fn guard_inner(s: &mut AlignedSource, role: ReadRole) {
         *i.read_start[role.index()].as_mut().unwrap() -= INNER_GUARD;
     }
     i.length -= INNER_GUARD;
+}
+
+// A different tied anchor can guard two cycles even when the display
+// path keeps them. Preserve its coordinates and withhold only their votes.
+fn withhold_inner(sources: &mut [AlignedSource], role: ReadRole) {
+    let Some(end) = sources
+        .iter()
+        .flat_map(|s| s.read_ranges(role))
+        .map(|(_, r)| r.end)
+        .max()
+    else {
+        return;
+    };
+    let cut = end.saturating_sub(u64::from(INNER_GUARD));
+    for s in sources {
+        let mut intervals = Vec::new();
+        for i in &s.intervals {
+            let rev = s.orientation.reverses(role);
+            if !i.is_match() || i.read_range(role, rev).is_none_or(|r| r.end <= cut) {
+                intervals.push(*i);
+                continue;
+            }
+            let r = i.read_range(role, rev).unwrap();
+            let k = (r.end - cut.max(r.start)) as u32;
+            let at = if rev { k } else { i.length - k };
+            for (lo, hi, mask) in [(0, at, rev), (at, i.length, !rev)] {
+                if lo == hi {
+                    continue;
+                }
+                let mut part = *i;
+                part.read_start = emit::raw_at(s, i, lo);
+                part.reference_start += u64::from(lo);
+                part.length = hi - lo;
+                if mask {
+                    part.op = AlignedOp::Match { certain: false };
+                }
+                intervals.push(part);
+            }
+        }
+        s.intervals = intervals;
+    }
 }
 
 fn overlap_length(a: &Hypothesis, b: &Hypothesis) -> Option<usize> {
@@ -1390,7 +1461,7 @@ impl Pipeline {
                         result.offer(total, vec![source]);
                     }
                 }
-                result.rank();
+                result.rank(ctx.reference);
             }
         }
         if seeded.contains(&false) && result.hits.first().is_some_and(|h| h.score < q.perfect()) {
@@ -1433,7 +1504,7 @@ impl Pipeline {
                     let score = q.perfect() - ev.cost as i32;
                     out.store(Hypothesis::new(score, vec![source]), mate_limit(), false);
                     if out.hits.len() > witnesses() {
-                        out.rank();
+                        out.rank(reference);
                         limit = (q.perfect() - out.hits[witnesses() - 1].score) as u32;
                         if limit == 0 {
                             // The unvisited suffix can contain further exact copies.
@@ -1488,7 +1559,7 @@ impl Pipeline {
                 }
             }
         }
-        out.rank();
+        out.rank(reference);
         out
     }
 
@@ -1521,7 +1592,20 @@ impl Pipeline {
         let reference = ctx.reference;
         let n = q.bases.len();
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
-        // Whole and flank order share the same stable discovery index.
+        // Whole and flank ties use physical order, including for the
+        // affine display allowance. Keep the input only as an index.
+        let mut order_keys: Vec<_> = q
+            .arms
+            .iter()
+            .flat_map(|a| a.candidates.iter().map(|c| (c.projected_start, c.arm)))
+            .enumerate()
+            .collect();
+        order_keys
+            .sort_unstable_by_key(|&(_, (start, arm))| projection_order(reference, start, arm));
+        let mut canonical = vec![0; count];
+        for (rank, (index, _)) in order_keys.into_iter().enumerate() {
+            canonical[index] = rank;
+        }
         // Only the best eight of each can enter the affine shortlist.
         fn insert<T: Copy + Ord>(list: &mut [T; 8], key: T) {
             if key < list[7] {
@@ -1572,6 +1656,23 @@ impl Pipeline {
                     super::ring::prefetch_window(reference, next.projected_start, n);
                 }
                 let mut score = i32::MIN;
+                let mut trim = c.trim;
+                if q.separated && !neutral && c.state == State::Pruned {
+                    // Verification already retained the bound. Close the
+                    // diagonal before the two geometric streams are joined.
+                    if let Outcome::Complete(ev) =
+                        search.read.verify(reference, c.projected_start, u32::MAX)
+                    {
+                        let (gain, clip) =
+                            if n >= 100 && ctx.mode != AnalysisMode::Dna && ev.cost > 8 {
+                                super::ring::terminal_clip(&search.read, &ev)
+                            } else {
+                                (0, 0)
+                            };
+                        score = q.perfect() - ev.cost as i32 + gain;
+                        trim = clip;
+                    }
+                }
                 if c.state == State::Scored {
                     score = q.perfect() + c.score;
                 }
@@ -1638,7 +1739,7 @@ impl Pipeline {
                         score,
                         search.read.arm,
                         c.projected_start,
-                        c.trim,
+                        trim,
                     ));
                 }
                 if (c.state == State::Scored || (c.state == State::Pending && rescored))
@@ -1647,7 +1748,33 @@ impl Pipeline {
                     strongest = Some((score, d.residual || c.state == State::Pending));
                     any_proof = d.certificate.certified;
                 }
-                let key = (Reverse(score), order, index, c.projected_start);
+                // A partial projection has no whole-read score. Prefer the
+                // longest available flank before breaking physical ties.
+                let flank_score = if c.state == State::OutsideContig {
+                    let start = c.projected_start;
+                    let end = start + n as i64;
+                    let contigs = reference.contigs();
+                    let first = contigs
+                        .partition_point(|c| (c.base_offset + c.base_length) as i64 <= start);
+                    let span = contigs[first..]
+                        .iter()
+                        .take_while(|c| (c.base_offset as i64) < end)
+                        .map(|c| {
+                            end.min((c.base_offset + c.base_length) as i64)
+                                - start.max(c.base_offset as i64)
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    i32::MIN + span as i32
+                } else {
+                    score
+                };
+                let key = (
+                    Reverse(flank_score),
+                    canonical[order],
+                    index,
+                    c.projected_start,
+                );
                 insert(&mut whole, key);
                 order += 1;
                 if compare_flanks {
@@ -1672,7 +1799,7 @@ impl Pipeline {
         // bound. Avoid constructing intervals for the remaining copies.
         // A diagonal can be nominated under both alphabets, so deduplicate
         // through offer() before counting it against the shortlist.
-        if projections.len() > witnesses() {
+        if q.separated || !projections.is_empty() {
             if let Some(joint) = &q.joint {
                 for p in projections.iter_mut().filter(|p| p.trim == 0) {
                     let loss = joint.projection_loss(
@@ -1684,7 +1811,17 @@ impl Pipeline {
                     p.rank = i16::try_from(q.perfect() - loss).expect("short-read physical score");
                 }
             }
-            projections.sort_by_key(|p| Reverse((p.rank, p.score)));
+            projections.sort_unstable_by_key(|p| {
+                (
+                    Reverse((p.rank, p.score)),
+                    projection_order(reference, p.start, p.arm),
+                    p.trim,
+                )
+            });
+            projections.dedup_by_key(|p| (p.start, p.arm, p.trim));
+            if q.separated {
+                result.projections.clone_from(projections);
+            }
         }
         for &Projection {
             score,
@@ -1705,12 +1842,14 @@ impl Pipeline {
                 result.offer(score, vec![source]);
                 if result.hits.len() > witnesses() {
                     result.path_bytes -= result.hits.pop().unwrap().path_bytes();
-                    result.omitted = result.omitted.max(Some(i32::from(rank)));
+                    if !q.separated {
+                        result.omitted = result.omitted.max(Some(i32::from(rank)));
+                    }
                     break;
                 }
             }
         }
-        result.rank();
+        result.rank(ctx.reference);
         result.refresh(q);
         let high = strongest.is_none_or(|(_, high)| high);
         // Both chemistries were rescored at each discovered diagonal.
@@ -1816,7 +1955,7 @@ impl Pipeline {
                         _ => None,
                     },
                 };
-                let order = ordinal;
+                let order = canonical[ordinal];
                 ordinal += 1;
                 if ev.is_none() {
                     let contigs = reference.contigs();
@@ -1947,7 +2086,13 @@ impl Pipeline {
             Self::resolve_into(q, ctx, &diags, false, &mut result);
         }
         result.omitted = result.omitted.max(omitted);
-        result.rank();
+        if q.separated {
+            // Gapped paths cannot be reconstructed from a projection. Keep
+            // these in the bounded path arena until their mate is priced.
+            result.hits.sort_by(|a, b| emit::compare(reference, a, b));
+        } else {
+            result.rank(ctx.reference);
+        }
         result.refresh(q);
         result.certified &= result.clear_lead();
         if let Some(best) = result.hits.first().filter(|h| h.sources.len() == 1) {
@@ -2029,8 +2174,8 @@ impl Pipeline {
             {
                 result.offer(score, vec![s]);
             }
-            if result.hits.len() > 2 * witnesses() {
-                result.rank();
+            if !q.separated && result.hits.len() > 2 * witnesses() {
+                result.rank(ctx.reference);
             }
         };
         offer(h);
@@ -2334,109 +2479,10 @@ impl Pipeline {
         for (score, source) in local {
             rescued |= found.offer_rescue(score, source, first);
         }
-        found.hits.sort_by(emit::compare);
+        found
+            .hits
+            .sort_by(|a, b| emit::compare(ctx.reference, a, b));
         rescued
-    }
-
-    /// Intersect near-best DNA projections before either shortlist is
-    /// truncated. Look up the legal interval in reference order, including
-    /// the full inner gap on both strands.
-    fn nominate_ranges(
-        q1: &Query,
-        q2: &Query,
-        reference: &CanonicalReference,
-        gap: u64,
-    ) -> Option<[Choices; 2]> {
-        let many =
-            |q: &Query| q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() > witnesses();
-        if (!many(q1) && !many(q2)) || q1.keyless_orientation() || q2.keyless_orientation() {
-            return None;
-        }
-        let top = |q: &Query| {
-            let all = q
-                .arms
-                .iter()
-                .flat_map(|s| &s.candidates)
-                .filter(|c| c.state == State::Scored && c.trim == 0);
-            let best = all.clone().map(|c| c.score).max()?;
-            let mut scored: Vec<_> = all
-                .filter(|c| c.score >= best - DNA_PAIR_SLACK)
-                .copied()
-                .collect();
-            scored.sort_unstable_by_key(|c| c.projected_start);
-            Some((best, scored))
-        };
-        let (lscore, left) = top(q1)?;
-        let (rscore, right) = top(q2)?;
-        let ceiling = q1.perfect() + q2.perfect();
-        let independent = ceiling + lscore + rscore;
-        // With one unambiguous anchor, use the local search instead. Also
-        // fall through once the pair loses enough points to admit a deletion.
-        if left.len() <= 1 || right.len() <= 1 || ceiling - banded_sw::GAP_OPEN >= independent {
-            return None;
-        }
-
-        let gap = i64::try_from(gap).unwrap_or(i64::MAX);
-        let mut pool = [Choices::default(), Choices::default()];
-        let mut supported = false;
-        'ranges: for l in left {
-            let forward = l.arm.orientation == GenomicOrientation::Forward;
-            let (lo, hi) = if forward {
-                let end = l.projected_start + q1.raw.len() as i64;
-                (end, end.saturating_add(gap))
-            } else {
-                let start = l.projected_start - q2.raw.len() as i64;
-                (start.saturating_sub(gap), start)
-            };
-            let begin = right.partition_point(|c| c.projected_start < lo);
-            for r in right[begin..]
-                .iter()
-                .take_while(|c| c.projected_start <= hi)
-            {
-                let score = ceiling + l.score + r.score;
-                if l.arm != r.arm || score < independent - DNA_PAIR_SLACK {
-                    continue;
-                }
-                // Keep room for the first supporting join even if many
-                // weaker legal pairs sort before it in reference order.
-                let strong = ceiling - banded_sw::GAP_OPEN < score;
-                if !strong && !supported && pool.iter().any(|p| p.hits.len() + 1 >= witnesses()) {
-                    continue;
-                }
-                let at = |q: &Query, c: &Candidate| {
-                    q.source(
-                        reference,
-                        c.arm,
-                        c.projected_start as u64,
-                        0..q.raw.len(),
-                        &[],
-                    )
-                };
-                let (Some(a), Some(b)) = (at(q1, &l), at(q2, r)) else {
-                    continue;
-                };
-                if a.contig_id != b.contig_id {
-                    continue;
-                }
-                // Independently perfect copies need not form a legal pair.
-                // If every such join can lose to a gap, leave nomination to
-                // ordinary placement. A single ungapped decoy cannot stand
-                // in for the unexamined affine alternatives.
-                supported |= strong;
-                for (p, s, value) in [
-                    (0, a, q1.perfect() + l.score),
-                    (1, b, q2.perfect() + r.score),
-                ] {
-                    pool[p].offer(value, vec![s]);
-                }
-                // The ordinary rank cutoff still bounds every unselected
-                // start. These nominations can only enlarge the shortlist.
-                if pool.iter().any(|p| p.hits.len() >= witnesses()) {
-                    break 'ranges;
-                }
-            }
-        }
-        supported.then_some(pool)
     }
 
     fn place_single(
@@ -2477,7 +2523,7 @@ impl Pipeline {
                 Refinement::AddedCandidates => {
                     let mut fresh = self.place(q, ctx, events)?;
                     fresh.score_consensus(q, ctx, evidence);
-                    choices.augment(fresh, q);
+                    choices.augment(fresh, q, ctx.reference);
                 }
             }
         }
@@ -2501,7 +2547,11 @@ impl Pipeline {
         let first = usize::from(plans[1].priority() < plans[0].priority());
         for i in [first, 1 - first] {
             if parts[i].extend(ctx, std::mem::take(&mut plans[i]), budget)? {
-                choices[i].augment(self.place(&parts[i], ctx, events)?, &parts[i]);
+                choices[i].augment(
+                    self.place(&parts[i], ctx, events)?,
+                    &parts[i],
+                    ctx.reference,
+                );
                 // A local search beside a clear anchor can recover a copy
                 // without replaying the other mate's global posting lists.
                 if choices[i].clear_lead() {
@@ -2556,7 +2606,7 @@ impl Pipeline {
                     events,
                     FragmentEvidenceView::new(job.raw, &job.interpretation),
                 )?;
-                paths.record(joint, &job.parts);
+                paths.record(joint, &job.parts, ctx.reference);
             }
             return Ok(true);
         }
@@ -2573,7 +2623,7 @@ impl Pipeline {
     ) -> SearchResult<Choices> {
         let mut paths = paths.unwrap_or_default();
         let Some((q1, rest)) = job.parts.split_first_mut() else {
-            return Ok(paths.finish(Choices::default()));
+            return Ok(paths.finish(Choices::default(), ctx.reference));
         };
         let Some(q2) = rest.first_mut() else {
             let open = job.open.unwrap_or(job.interpretation);
@@ -2591,12 +2641,12 @@ impl Pipeline {
                         h.score -= residual::CLIP_OPEN;
                     }
                 }
-                a.rank();
+                a.rank(ctx.reference);
             }
             if q1.joint.is_none() {
                 a.bound_split_pieces(q1, ctx);
             }
-            return Ok(paths.finish(a));
+            return Ok(paths.finish(a, ctx.reference));
         };
         postings::coordinate([q1, q2], ctx, gap)?;
         // When both reads span the entire insert, pairing different copies
@@ -2614,27 +2664,12 @@ impl Pipeline {
                         .into_iter()
                         .all(|role| mask.range(role).end == length as u64)
                 });
-        let nominated = if ctx.mode == AnalysisMode::Dna && !coextensive {
-            Self::nominate_ranges(q1, q2, ctx.reference, gap)
-        } else {
-            None
-        };
         let mut budget = continuation_budget();
         if ctx.mode == AnalysisMode::Meth {
             q1.extend_alone(ctx)?;
             q2.extend_alone(ctx)?;
         }
         let mut placements = [self.place(q1, ctx, events)?, self.place(q2, ctx, events)?];
-        if let Some(nominated) = nominated {
-            for (p, extra) in placements.iter_mut().zip(nominated) {
-                for h in extra.hits {
-                    p.store(h, mate_limit(), true);
-                }
-                p.blocked |= extra.blocked;
-                p.hits.sort_by(emit::compare);
-                p.certified &= p.clear_lead();
-            }
-        }
         if ctx.mode != AnalysisMode::Meth {
             self.continue_pair(&mut job.parts, &mut placements, ctx, events, &mut budget)?;
         }
@@ -2651,7 +2686,7 @@ impl Pipeline {
                     ctx,
                     gap,
                     coextensive,
-                    placements.each_ref(),
+                    placements.each_mut(),
                     &mut paths,
                     &mut self.pairs,
                 )
@@ -2688,12 +2723,14 @@ impl Pipeline {
                 .zip(b.hits.first())
                 .is_some_and(|(l, r)| adjacent(l, r, gap));
             let needs_rescue = |hits: &Choices, q: &Query| {
-                !concordant
-                    || !hits.clear_lead()
+                hits.hits.is_empty()
                     || hits.missing_flank(q)
-                    || hits
-                        .unseen
-                        .is_some_and(|u| hits.hits[0].score - u <= STABLE)
+                    || (!concordant
+                        && (q.keyless_orientation()
+                            || q.arms.iter().any(|a| {
+                                a.keys.iter().any(|k| k.status == Status::BrokenZeroHits)
+                            })
+                            || hits.hits[0].score < q.perfect()))
             };
             let try_a = needs_rescue(a, q1);
             let try_b = needs_rescue(b, q2);
@@ -2754,7 +2791,7 @@ impl Pipeline {
                         let q = &mut job.parts[m];
                         let plan = q.continuation(ctx);
                         if q.extend(ctx, plan, &mut budget)? {
-                            placements[m].augment(self.place(q, ctx, events)?, q);
+                            placements[m].augment(self.place(q, ctx, events)?, q, ctx.reference);
                             restarted = true;
                             break;
                         }
@@ -2771,12 +2808,12 @@ impl Pipeline {
         if a.hits.is_empty() {
             b.bound_split_pieces(q2, ctx);
             b.certified = false;
-            return Ok(paths.finish(b));
+            return Ok(paths.finish(b, ctx.reference));
         }
         if b.hits.is_empty() {
             a.bound_split_pieces(q1, ctx);
             a.certified = false;
-            return Ok(paths.finish(a));
+            return Ok(paths.finish(a, ctx.reference));
         }
         let pairs = &mut self.pairs;
         let pairs::Pricing {
@@ -2784,6 +2821,8 @@ impl Pipeline {
             guards_b,
             discordant,
             discarded,
+            unresolved,
+            withhold,
         } = pricing.unwrap();
         let evidence = FragmentEvidenceView::new(job.raw, &job.interpretation);
         let global = residual::global_split(ctx.mode, ctx.reference.base_count());
@@ -2803,7 +2842,7 @@ impl Pipeline {
                 .fold(best, i32::max),
         );
         for (bound, pending) in bounds.iter_mut().zip(affine_bounds) {
-            *bound = (*bound).max(pending);
+            *bound = (*bound).max(pending).max(unresolved);
         }
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot
@@ -2835,7 +2874,7 @@ impl Pipeline {
             }
             let (left, right) = (&a.hits[i], &b.hits[j]);
             let shared = kind == PairKind::Shared;
-            let sources = if shared {
+            let mut sources = if shared {
                 // Reconstruct only retained shared paths, on the unguarded mates.
                 job.merge(left, right).expect("priced shared path").1
             } else {
@@ -2860,6 +2899,14 @@ impl Pipeline {
                 sources.extend(tail);
                 sources
             };
+            for (m, role, k, guarded) in [
+                (0, ReadRole::R1, i, guards_a[i]),
+                (1, ReadRole::R2, j, guards_b[j]),
+            ] {
+                if withhold[m][k] && (shared || !guarded) {
+                    withhold_inner(&mut sources, role);
+                }
+            }
             let mut split_bounds = Vec::new();
             if score == best && ctx.mode != AnalysisMode::Dna && sources.len() > 1 {
                 for (q, role, h, mate) in [
@@ -2947,9 +2994,11 @@ impl Pipeline {
                 result.store(h, fragment_limit(), false);
             }
         }
-        result.hits.sort_by(emit::compare);
+        result
+            .hits
+            .sort_by(|a, b| emit::compare(ctx.reference, a, b));
         result.certified = certified && result.clear_lead();
-        let mut result = paths.finish(result);
+        let mut result = paths.finish(result, ctx.reference);
         if let Some(best) = result.hits.first() {
             result.reference_length = best.overlap_length().or(result.reference_length);
         }
@@ -3023,7 +3072,7 @@ impl Pipeline {
         let initial = insert.length;
         paths.visit(insert);
         if retry.parts.len() == 2 {
-            paths.record(result, &retry.parts);
+            paths.record(result, &retry.parts, ctx.reference);
         } else {
             paths.found = result;
             paths.found.reference_length = Some(initial);
@@ -3266,7 +3315,10 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
     diag::searched([count, if overlap.is_some() { count } else { 0 }, 1]);
     // capture consumes the winner's sources. Apply its stable tie order
     // and identity test here while every source is still available.
-    let winner = result.hits.iter().min_by(|a, b| emit::compare(a, b));
+    let winner = result
+        .hits
+        .iter()
+        .min_by(|a, b| emit::compare(reference, a, b));
     diag::placement(|| PlacementTrace {
         selected_relation: Some(relation(overlap)),
         witnesses: winner
@@ -3496,15 +3548,11 @@ mod tests {
             Pipeline::default()
                 .search(std::slice::from_mut(&mut job), ctx)
                 .unwrap();
-            let pool =
-                Pipeline::nominate_ranges(&job.parts[0], &job.parts[1], &reference, 50).unwrap();
-            for p in pool {
-                assert!(p.hits.len() <= witnesses());
-                assert!(p
-                    .hits
-                    .iter()
-                    .any(|h| h.sources[0].contig_id == target as u64));
-            }
+            let result = Pipeline::default()
+                .solve(&mut job, ctx, 50, &mut Events::default(), None)
+                .unwrap();
+            assert_eq!(result.hits[0].score, 300);
+            assert_eq!(result.hits[0].sources[0].contig_id, target as u64);
         }
     }
 
@@ -3803,7 +3851,7 @@ mod tests {
                 ctx,
                 0,
                 false,
-                ends.each_ref(),
+                ends.each_mut(),
                 &mut Paths::default(),
                 &mut pairs,
             );
@@ -4399,7 +4447,24 @@ mod tests {
             // A unique exact representative does not resolve the
             // disagreement between the two observations.
             assert!(!short.clear_lead());
-            assert_eq!(short.hits[0].sources[0].contig_id, 0);
+            // The observed tails make the two physical placements tie.
+            // Select the same digest even if FASTA order is reversed.
+            let tied: Vec<_> = short
+                .hits
+                .iter()
+                .take_while(|h| h.score == short.hits[0].score)
+                .map(|h| h.sources[0].contig_id)
+                .collect();
+            assert!(tied.contains(&0) && tied.contains(&1));
+            assert_eq!(
+                tied[0],
+                reference
+                    .contigs()
+                    .iter()
+                    .min_by_key(|c| c.m5)
+                    .unwrap()
+                    .internal_id
+            );
             let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
             assert!(events.reopen);
             let record = record.as_record();
@@ -4687,7 +4752,7 @@ mod tests {
         assert!(i64::from(prior.hits[0].score) < reopen_ceiling(raw, &open.interpretation, false));
         let mut paths = Paths::default();
         paths.visit(Insert::new(job.raw, &job.interpretation).unwrap());
-        paths.record(prior, &open.parts);
+        paths.record(prior, &open.parts, ctx.reference);
         let prior = pipeline
             .solve(&mut open, ctx, 500, &mut events, Some(paths))
             .unwrap();

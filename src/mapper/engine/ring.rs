@@ -88,7 +88,7 @@ pub(super) fn prefetch_window(reference: &CanonicalReference, start: i64, len: u
 // Score short terminal clips before opening affine alignment. A tail
 // long enough to support another origin still needs the split resolver.
 const MAX_CLIP: usize = super::residual::MIN_LOCAL_ARM - 1;
-fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
+pub(super) fn terminal_clip(query: &Prepared, ev: &Evidence) -> (i32, i8) {
     let mut best = (0, 0);
     let n = query.bases().len();
     let suffix = n - MAX_CLIP;
@@ -142,6 +142,26 @@ fn high_residual(query: &Prepared, evidence: &Evidence, trim: i8, config: Config
         }
     }
     false
+}
+
+fn verification_limit(best: Option<i32>, second: Option<i32>, query: &Prepared, clip: bool) -> u32 {
+    let (Some(first), Some(next)) = (best, second) else {
+        return u32::MAX;
+    };
+    if query.priority.is_some() {
+        return u32::MAX;
+    }
+    let mut limit = next.unsigned_abs();
+    if let Some(slack) = query.pair_slack {
+        limit = limit.max(first.unsigned_abs().saturating_add(slack));
+    } else if query.arm.chemistry == ChemistryComparison::Dna {
+        limit = limit.max(first.unsigned_abs().saturating_add(DNA_PAIR_SLACK as u32));
+    }
+    if clip {
+        limit.saturating_add(6 * MAX_CLIP as u32)
+    } else {
+        limit
+    }
 }
 
 impl Slot {
@@ -261,20 +281,7 @@ impl Slot {
                         && query.arm.chemistry != super::ChemistryComparison::Dna
                         && config.isolated_errors != 0
                         && len >= 100;
-                    let limit = h.second.map_or(u32::MAX, i32::unsigned_abs);
-                    // A representative-only cutoff does not order joint
-                    // placements. Every joint nominee needs an exact score.
-                    let limit = if query.priority.is_some() {
-                        u32::MAX
-                    } else if clip {
-                        limit.saturating_add(6 * MAX_CLIP as u32)
-                    } else if query.arm.chemistry == ChemistryComparison::Dna
-                        && let Some(best) = h.best
-                    {
-                        limit.max(best.unsigned_abs().saturating_add(DNA_PAIR_SLACK as u32))
-                    } else {
-                        limit
-                    };
+                    let limit = verification_limit(h.best, h.second, query, clip);
                     match query.verify_with_cursor(
                         reference,
                         candidate.projected_start,
@@ -282,7 +289,13 @@ impl Slot {
                         cursor,
                     ) {
                         Outcome::OutsideContig => candidate.state = State::OutsideContig,
-                        Outcome::OverLimit => candidate.state = State::Pruned,
+                        Outcome::OverLimit => {
+                            candidate.state = State::Pruned;
+                            // Preserve the coordinate and its best possible net
+                            // score even after the maximum early-clip refund.
+                            let refund = if clip { 6 * MAX_CLIP as u32 } else { 0 };
+                            candidate.score = -(limit.saturating_sub(refund) as i32);
+                        }
                         Outcome::Complete(evidence) => {
                             let (gain, trim) = if clip && evidence.cost > 8 {
                                 terminal_clip(query, &evidence)
@@ -513,4 +526,29 @@ fn sparse_clip_refunds_match_both_terminal_scans() {
             assert_eq!(terminal_clip(&query, &ev), best);
         }
     }
+}
+
+#[test]
+fn paired_verification_retains_competitive_nonleaders_and_clip_refunds() {
+    use super::{Arm, GenomicOrientation};
+    let mut read = Prepared::new(
+        Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::C2T,
+        },
+        &[b'A'; 100],
+        &[40; 100],
+        &super::pipeline::COSTS,
+    );
+    read.pair_slack = Some(64);
+    for (first, next, want) in [(0, 0, 64), (-8, -12, 72), (-8, -90, 90)] {
+        for clip in [false, true] {
+            let refund = if clip { 6 * MAX_CLIP as u32 } else { 0 };
+            assert_eq!(
+                verification_limit(Some(first), Some(next), &read, clip),
+                want + refund
+            );
+        }
+    }
+    assert_eq!(verification_limit(Some(0), None, &read, true), u32::MAX);
 }

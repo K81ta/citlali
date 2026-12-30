@@ -26,6 +26,7 @@ pub(crate) struct Prepared {
     packable: bool,
     pub(super) refundable: Mask,
     phases: [[Word; WORDS]; 2],
+    pub(super) pair_slack: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +178,7 @@ impl Prepared {
             packable: true,
             refundable: [0; MAX_BASES.div_ceil(64)],
             phases: [[Word::default(); WORDS]; 2],
+            pair_slack: None,
         };
         for i in 0..len {
             let (base, q) = match arm.orientation {

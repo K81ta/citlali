@@ -662,7 +662,7 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
         ("late", true, 6),
         ("early", true, 6),
         ("unique", false, 0),
-        // C/T alone changes the displayed copy, never the three-letter score.
+        // C/T changes the digest but preserves the three-letter score.
         ("conversion-only", true, 6),
         ("late-high", true, 148),
     ] {
@@ -707,8 +707,16 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
             assert_eq!(records.len(), 2, "{case} {mode}");
             for (record, pos) in records.iter().zip([121, 165]) {
                 let contig = record.reference_sequence_id().unwrap().unwrap();
-                assert!(
-                    canonical.contigs()[contig].name.starts_with("true-"),
+                // Converted copies have identical physical scores. Their
+                // names and digests, not the FASTA ordinal, select the display.
+                let display = canonical
+                    .contigs()
+                    .iter()
+                    .min_by_key(|c| (c.m5, &c.name))
+                    .unwrap();
+                assert_eq!(
+                    canonical.contigs()[contig].name,
+                    display.name,
                     "{case} {mode}"
                 );
                 let leading_clip = record.cigar().iter().next().unwrap().unwrap();
@@ -865,7 +873,7 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
 #[test]
 fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
     use citlali::fragment_record::{
-        artifact::ArtifactReader, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+        artifact::ArtifactReader, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyDerivability,
     };
     use citlali::runtime::memory::MemoryBudget;
     use std::io::Read;
@@ -929,8 +937,19 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
             assert_eq!(record.sources.len(), 2);
             assert!(record.sources[0].mapq >= 20 && record.sources[1].tied);
             let current = record.molecule_key(MoleculeGroupingPolicy::Coordinate);
-            assert!(matches!(current, MoleculeKeyDerivability::Complete(_)));
-            assert_eq!(key.get_or_insert_with(|| current.clone()), &current);
+            let MoleculeKeyDerivability::Complete(MoleculeKey::Pair(mut ends)) = current else {
+                panic!("expected both endpoints")
+            };
+            // IDs are local to each dictionary. Compare the selected
+            // sequence and both endpoints in the same coordinate system.
+            let digest = reference.contigs()[ends[1].contig_id as usize].m5;
+            assert_eq!(
+                digest,
+                reference.contigs()[1..].iter().map(|c| c.m5).min().unwrap()
+            );
+            ends[1].contig_id = 1 + u64::from(order[ends[1].contig_id as usize - 1] == cpg);
+            let normalized = (digest, ends);
+            assert_eq!(*key.get_or_insert(normalized), normalized);
         }
         let mut coverage = String::new();
         flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
