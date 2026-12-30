@@ -2846,16 +2846,16 @@ impl Pipeline {
         });
         let limited = dna && aligned && clear && !result.certified;
         let shortened = job.raw.reads().any(|r| r.sequence().len() > q.raw.len());
-        let uncertain = !result.certified
-            && (!clear
-                || !aligned
-                || (!dna
-                    && best.is_some_and(|h| {
-                        h.sources
-                            .iter()
-                            .flat_map(|s| &s.intervals)
-                            .any(|r| !r.is_match())
-                    })));
+        let uncertain = !result.certified && (!clear || !aligned);
+        // A gap can explain a false overlap without excluding a clean
+        // separated insert. Keep the raw-score ceiling for both assays.
+        let gapped = !result.certified
+            && best.is_some_and(|h| {
+                h.sources
+                    .iter()
+                    .flat_map(|s| &s.intervals)
+                    .any(|r| !r.is_match())
+            });
         let costly = best.is_some_and(|h| {
             q.joint.as_ref().is_some_and(|j| {
                 j.perfect() - h.score
@@ -2871,7 +2871,7 @@ impl Pipeline {
             || best.is_none_or(|h| i64::from(h.score) < reopen_ceiling(job.raw, &open, dna));
         let retry = if masked
             || (uncertain && dna)
-            || ((uncertain || shortened || costly) && can_improve())
+            || ((uncertain || gapped || shortened || costly) && can_improve())
         {
             Some(Job::new(job.raw, open))
         } else {

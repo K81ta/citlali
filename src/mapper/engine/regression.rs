@@ -862,3 +862,39 @@ fn coextensive_mates_cannot_resolve_a_tie_by_pairing_different_copies() {
     assert_eq!(records[0].mapq, 0);
     assert_eq!(records[0].sources.len(), 1);
 }
+
+#[test]
+fn gapped_overlap_reopens_a_clean_pair_on_another_contig() {
+    let bases = random(400);
+    let merged = &bases[..187];
+    let left = &merged[..100];
+    let right = &merged[87..];
+    let mut decoy = merged.to_vec();
+    decoy.remove(54);
+    decoy[133] = crate::output::complement_base(decoy[133]);
+    let origin = [left, &bases[200..365], right].concat();
+    let fixture = Fixture::new(&[&decoy[..], b"\n>origin\n", &rc(&origin)].concat());
+    let ctx = fixture.context(AnalysisMode::Dna);
+    let batch = adapter_pair(left, &rc(right));
+    let raw = batch.fragment(0).unwrap();
+    let interpretation = ctx.interpreter.interpret(raw);
+    let mut job = Job::new(raw, interpretation);
+    let mut pipeline = Pipeline::default();
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let mut events = Events::default();
+    let captured = pipeline.finish(job, ctx, 1000, &mut events).unwrap();
+    let record = captured.as_record();
+    assert!(events.reopen);
+    assert_eq!(record.sources.len(), 1);
+    let source = &record.sources[0];
+    assert_eq!(source.contig_id, 2);
+    assert_eq!(source.orientation, GenomicOrientation::Reverse);
+    assert_eq!(source.reference_range(), 0..365);
+    assert_eq!(
+        captured.evidence().fragment.unwrap().best_score,
+        super::emit::fixed_score(400, 6)
+    );
+    assert_eq!(record.mapq, 60);
+}
