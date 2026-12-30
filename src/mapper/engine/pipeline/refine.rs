@@ -18,6 +18,7 @@ impl Query {
         ctx: MapperRunContext<'_>,
         targets: [i32; 2],
         required: i32,
+        flanks: bool,
         budget: &mut usize,
         quota: &mut usize,
     ) -> SearchResult<bool> {
@@ -64,16 +65,23 @@ impl Query {
                 continue;
             }
             a.price(ctx, true);
-            let plan = a.select(
+            let mut plan = a.select(
                 if keyless { None } else { profile.as_ref() },
                 targets,
                 *budget,
             );
+            if flanks && plan.selected == 0 {
+                plan = a.discover(i, required, *budget, joint);
+            }
             if plan.selected == 0 {
                 continue;
             }
             let query = prepare_query(a.arm, &self.bases, &self.phred, &COSTS);
-            let floor = (2 * self.bases.len() as i32 - required - STABLE).max(24);
+            let floor = if flanks {
+                24
+            } else {
+                (2 * self.bases.len() as i32 - required - STABLE).max(24)
+            };
             let spent = a.consume(ctx, &self.bases, &query, &plan, floor, quota)?;
             *budget -= spent;
             if floor > 24 && spent != 0 {
@@ -143,13 +151,11 @@ impl Pipeline {
         let best = self.pairs[0].0 .0;
         let prior = previous.and_then(|(_, p)| p.hits.first()).map(|h| h.score);
         let score = prior.map_or(best, |s| s.max(best));
-        if self.pairs.get(1).is_some_and(|p| score - p.0 .0 < MARGIN)
+        let capped = self.pairs.get(1).is_some_and(|p| score - p.0 .0 < MARGIN)
             || previous
-                .is_some_and(|(_, p)| p.hits.get(1).is_some_and(|h| score - h.score < MARGIN))
-        {
-            return Ok(false);
-        }
+                .is_some_and(|(_, p)| p.hits.get(1).is_some_and(|h| score - h.score < MARGIN));
         let required = job.parts[0].perfect() + job.parts[1].perfect() - score + MARGIN;
+        let anchors = placements.each_ref().map(|c| c.clear_lead());
         let deficits: [i32; 2] = std::array::from_fn(|m| {
             let c = &placements[m];
             job.parts[m].perfect() - c.hits[0].score.max(c.unseen.unwrap_or(i32::MIN))
@@ -160,9 +166,21 @@ impl Pipeline {
             if c.unseen.is_none_or(|u| u <= q.perfect() - required) {
                 continue;
             }
+            // A whole-read floor cannot rank a split prefix. Discover
+            // the missing arm even when a rival already caps MAPQ.
+            let flank = anchors[1 - m]
+                && q.arms.iter().all(|a| a.continued == 0)
+                && q.perfect() - c.hits[0].score >= residual::LOCAL_SPLIT
+                && required >= residual::global_split(ctx.mode, ctx.reference.base_count())
+                && (c.missing_flank(q)
+                    || c.hits[0].sources.len() > 1
+                    || c.hits[0].sources[0].intervals.iter().any(|i| !i.is_match()));
+            if capped && !flank {
+                continue;
+            }
             let before = quota;
             let target = (required - deficits[1 - m]).max(9);
-            if q.refine(ctx, [target; 2], required, budget, &mut quota)? {
+            if q.refine(ctx, [target; 2], required, flank, budget, &mut quota)? {
                 changed = true;
                 if before == quota {
                     c.refresh(q);

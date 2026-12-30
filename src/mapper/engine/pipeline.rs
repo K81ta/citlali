@@ -1486,6 +1486,20 @@ impl Choices {
             self.hits.truncate(witnesses());
         }
     }
+    fn missing_flank(&self, q: &Query) -> bool {
+        self.hits.first().is_some_and(|h| {
+            h.sources.len() == 1
+                && h.sources[0]
+                    .intervals
+                    .iter()
+                    .filter(|r| r.op != AlignedOp::Deletion)
+                    .map(|r| r.length as usize)
+                    .sum::<usize>()
+                    + residual::MIN_LOCAL_ARM
+                    <= q.bases.len()
+        })
+    }
+
     fn clear_lead(&self) -> bool {
         self.hits.first().is_some_and(|first| {
             self.hits
@@ -2356,29 +2370,24 @@ impl Pipeline {
         anchor: &AlignedSource,
         gap: u64,
     ) -> bool {
-        let Some(leader) = found.hits.first() else {
-            return false;
-        };
-        // The outer source remains the anchor when a genome-wide split
-        // was found first. A nearer inner source can still win.
-        let main = if first {
-            &leader.sources[0]
-        } else {
-            leader.sources.last().unwrap()
-        };
         let role = if first { ReadRole::R1 } else { ReadRole::R2 };
-        let Some(last) = main.read_ranges(role).map(|(_, r)| r.end).max() else {
+        let n = q.raw.len();
+        // A retained affine leader may span the entire read. A second
+        // outer flank can still pair with a locally verified inner arm.
+        let end = q.raw[if first { n - 1 } else { 0 }][role.index()].unwrap() as u64 + 1;
+        let Some((main, extra)) = found.hits.iter().find_map(|h| {
+            let main = if first {
+                h.sources.first()?
+            } else {
+                h.sources.last()?
+            };
+            let last = main.read_ranges(role).map(|(_, r)| r.end).max()?;
+            let extra = end.saturating_sub(last) as usize;
+            (extra >= residual::MIN_LOCAL_ARM && extra + residual::MIN_LOCAL_ARM <= n)
+                .then_some((main, extra))
+        }) else {
             return false;
         };
-        let n = q.raw.len();
-        let extra = q
-            .raw
-            .iter()
-            .filter(|raw| raw[role.index()].is_some_and(|i| u64::from(i) >= last))
-            .count();
-        if extra < residual::MIN_LOCAL_ARM || extra + residual::MIN_LOCAL_ARM > n {
-            return false;
-        }
         let r = if first { n - extra..n } else { 0..extra };
         let arm = source_arm(anchor);
         // The candidate here is only the clipped tail. Its projected
@@ -2538,7 +2547,7 @@ impl Pipeline {
             }
             let query = q.prepare(arm);
             let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
-            if found.unseen.is_some() {
+            if found.unseen.is_some() || a.continued > 0 {
                 let floor = found
                     .hits
                     .iter()
@@ -2762,6 +2771,7 @@ impl Pipeline {
                     ctx,
                     [loss + STABLE, loss + MARGIN],
                     loss + STABLE,
+                    false,
                     &mut allowance,
                     &mut quota,
                 )? {
@@ -2960,6 +2970,9 @@ impl Pipeline {
                 &mut self.pairs,
             )
         });
+        // Completion can close a mate's unseen ceiling without
+        // recovering a local affine path nominated by the anchor.
+        let local = placements.each_ref().map(|p| !p.clear_lead());
         if priced.is_some()
             && self.refine_pair(job, &mut placements, ctx, events, previous, &mut budget)?
         {
@@ -2986,29 +2999,16 @@ impl Pipeline {
                 .first()
                 .zip(b.hits.first())
                 .is_some_and(|(l, r)| adjacent(l, r, gap));
-            let clipped = |choices: &Choices, q: &Query| {
-                choices.hits.first().is_some_and(|p| {
-                    p.sources.len() == 1
-                        && p.sources[0]
-                            .intervals
-                            .iter()
-                            .filter(|i| i.op != AlignedOp::Deletion)
-                            .map(|i| i.length as usize)
-                            .sum::<usize>()
-                            + residual::MIN_LOCAL_ARM
-                            <= q.bases.len()
-                })
-            };
             let needs_rescue = |hits: &Choices, q: &Query| {
                 !concordant
                     || !hits.clear_lead()
-                    || clipped(hits, q)
+                    || hits.missing_flank(q)
                     || hits
                         .unseen
                         .is_some_and(|u| hits.hits[0].score - u <= STABLE)
             };
-            let try_a = needs_rescue(&a, q1);
-            let try_b = needs_rescue(&b, q2);
+            let try_a = local[0] || needs_rescue(&a, q1);
+            let try_b = local[1] || needs_rescue(&b, q2);
             // Coverage belongs to this exact side, chemistry, contig
             // and inner endpoint. A retry cannot invalidate old hits.
             let scope = |mate: &Choices, first: bool| {
@@ -3053,8 +3053,8 @@ impl Pipeline {
                     l.sources.len() == 1
                         && r.sources.len() == 1
                         && adjacent(l, r, gap)
-                        && !clipped(&a, q1)
-                        && !clipped(&b, q2)
+                        && !a.missing_flank(q1)
+                        && !b.missing_flank(q2)
                 })
             {
                 let mut changed = [false; 2];
