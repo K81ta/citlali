@@ -16,7 +16,7 @@ pub(super) const GAP_OPEN: i32 = OPEN as i32;
 
 /// A deletion costs at least OPEN. An insertion also loses a match.
 pub(super) fn competitive(perfect: i32, best: i32) -> bool {
-    perfect.saturating_sub(GAP_OPEN) >= best
+    perfect.saturating_sub(GAP_OPEN) > best.saturating_sub(6)
 }
 const EXTEND: i16 = 2;
 // Local scores never exceed the score of a perfect query. All subtractions

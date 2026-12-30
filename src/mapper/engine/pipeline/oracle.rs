@@ -399,7 +399,7 @@ fn opposite_q30_alleles_never_inherit_a_representative_margin() {
     }
     let mut result = pipeline.place(q, ctx, &mut Events::default()).unwrap();
     result.score_consensus(q, ctx, evidence);
-    result.bound_consensus(q, ctx);
+    result.bound_consensus(q, ctx, evidence);
     assert!(!result.certified && !result.clear_lead());
     assert_eq!(result.hits[0].score, 4 * n as i32 - loss);
     let captured = pipeline

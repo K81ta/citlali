@@ -1,0 +1,553 @@
+//! Price untraced diagonals in fragment units, keeping their coordinates.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct AffineOrigin {
+    pub(super) idx: usize,
+    pub(super) start: i64,
+    pub(super) diagonal: i32,
+    pub(super) high: bool,
+}
+
+impl AffineOrigin {
+    pub(super) fn same_diagonal(self, hit: &Hit) -> bool {
+        !self.high
+            && hit.reference.start as i64 - hit.read.start as i64 == self.start
+            && hit
+                .ops
+                .iter()
+                .all(|op| matches!(op, AlignedOp::Match { .. }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Deferred {
+    pub(super) origin: AffineOrigin,
+    pub(super) upper: i32,
+}
+
+impl Deferred {
+    fn bound(
+        self,
+        q: &Query,
+        mate: &Hypothesis,
+        mate_perfect: i32,
+        first: bool,
+        ctx: MapperRunContext<'_>,
+        gap: u64,
+    ) -> Option<i32> {
+        let arm = q.arms[self.origin.idx].read.arm;
+        let n = q.raw.len() as i64;
+        let w = banded_sw::W as i64;
+        let mut bound = None;
+        for s in &mate.sources {
+            if s.orientation != arm.orientation
+                || (s.chemistry != arm.chemistry && ctx.mode != AnalysisMode::Meth)
+            {
+                continue;
+            }
+            let c = &ctx.reference.contigs()[s.contig_id as usize];
+            let x = self.origin.start - c.base_offset as i64;
+            if x >= c.base_length as i64 || x + n <= 0 {
+                continue;
+            }
+            let lo = s.intervals[0].reference_start as i64;
+            let hi = s.intervals.last()?.reference_end() as i64;
+            if x < hi + w && x + n > lo - w {
+                return Some(fragment::shared_bound(
+                    [q.perfect(), mate_perfect],
+                    [self.upper, mate.score],
+                ));
+            }
+            let distance = if first == (arm.orientation == GenomicOrientation::Forward) {
+                lo - (x + n)
+            } else {
+                x - hi
+            };
+            if distance >= -w && distance <= (gap as i64).saturating_add(w) {
+                bound = Some(self.upper + mate.score);
+            }
+        }
+        bound
+    }
+}
+
+impl Pipeline {
+    // A new trace can change the independent leaders, the rescue scope
+    // and the winning product. Reprice before committing any limits.
+    pub(super) fn close_affine(
+        &mut self,
+        job: &Job<'_>,
+        found: &mut [Choices; 2],
+        ctx: MapperRunContext<'_>,
+        gap: u64,
+        pricing: Option<&pairs::Pricing>,
+    ) -> Option<[Option<i32>; 2]> {
+        let mut bounds = [None; 2];
+        let mut changed = false;
+        for i in 0..2 {
+            let [a, b] = &mut *found;
+            let (own, mate) = if i == 0 { (a, b) } else { (b, a) };
+            if own.deferred.is_empty() {
+                continue;
+            }
+            let q = &job.parts[i];
+            let p = [q.perfect(), job.parts[1 - i].perfect()];
+            let best = pricing.map_or_else(
+                || own.hits.first().map_or(0, |h| h.score),
+                |_| self.pairs[0].0 .0,
+            );
+            let profiles = [const { std::cell::OnceCell::new() }; 4];
+            for d in std::mem::take(&mut own.deferred) {
+                let known = mate
+                    .hits
+                    .iter()
+                    .filter_map(|h| d.bound(q, h, p[1], i == 0, ctx, gap))
+                    .max();
+                if known.unwrap_or(d.upper) > best - MARGIN
+                    && (known.is_some() || pricing.is_none())
+                {
+                    let read = &q.arms[d.origin.idx].read;
+                    let profile =
+                        profiles[d.origin.idx].get_or_init(|| banded_sw::Profile::new(read));
+                    let hit =
+                        self.corridor
+                            .align_above(ctx.reference, read, profile, d.origin.start, 0);
+                    if let Some(h) = &hit {
+                        self.offer_affine(q, ctx, d.origin, profile, h, own);
+                    }
+                    q.affine
+                        .borrow_mut()
+                        .push((d.origin.idx, d.origin.start, hit));
+                    own.certified = false;
+                    changed = true;
+                    continue;
+                }
+                let mut upper = d.upper.max(known.unwrap_or(i32::MIN));
+                if let Some(price) = pricing {
+                    upper = upper.max(d.upper + mate.hits[0].score + price.discordant);
+                }
+                if let Some(u) = mate.unseen {
+                    upper = upper.max(fragment::shared_bound(p, [d.upper, u]));
+                }
+                if upper > best - STABLE {
+                    bounds[i] = bounds[i].max(Some(upper));
+                }
+                own.deferred.push(d);
+            }
+            if changed {
+                own.hits.sort_by(emit::compare);
+                own.refresh(q);
+            }
+        }
+        (!changed).then_some(bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{pair, TEMPLATE};
+    use super::*;
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+    use crate::mapper::engine::verify::Evidence;
+    use crate::mapper::mapq::MapqEvidence;
+    use crate::search::{SearchIndex, SearchSpace};
+
+    fn prepared(n: usize) -> Prepared {
+        Prepared::new(
+            Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::Dna,
+            },
+            &TEMPLATE[..n],
+            &vec![40; n],
+            &COSTS,
+        )
+    }
+
+    #[test]
+    fn affine_acceptance_and_display_have_distinct_integer_boundaries() {
+        let p = 200;
+        for deficit in [0, 2, 3, 10, 11] {
+            assert_eq!(banded_sw::competitive(p, p - deficit), deficit >= 3);
+        }
+        let mut ev = Evidence::default();
+        ev.mismatches[0] = 1 | (1 << 19);
+        let read = prepared(20);
+        let loss = ev.edit_loss(&read, &[(4, 12)], false, &mut [0; MAX_BASES + 1]);
+        assert_eq!(loss.gap(), 16);
+        for max in [7, 8, 15, 16, 17, 18] {
+            let threshold = p - max - 1;
+            assert_eq!(p - loss.gap() > threshold, max >= 16);
+            assert_eq!(p - banded_sw::GAP_OPEN > threshold, max >= 8);
+        }
+        let phred = |loss| {
+            MapqEvidence::new(
+                emit::fixed_score(p, MARGIN),
+                Some(emit::fixed_score(p - loss, MARGIN)),
+                60,
+            )
+            .mapq(false)
+        };
+        assert_eq!(phred(loss.gap()), 53);
+        assert_eq!(phred(banded_sw::GAP_OPEN + 2), 33);
+    }
+
+    #[test]
+    fn clipping_includes_interior_costs_long_prefixes_and_both_openings() {
+        let read = prepared(40);
+        for (bits, expected) in [
+            (1 << 17, 8),
+            (0b11111 | 1 << 17, 24),
+            (0b11111 | 0b111 << 37, 28),
+        ] {
+            let mut ev = Evidence::default();
+            ev.mismatches[0] = bits;
+            let loss = ev.edit_loss(&read, &[], false, &mut [0; MAX_BASES + 1]);
+            assert_eq!(loss.clip, expected);
+        }
+    }
+
+    #[test]
+    fn enumerate_clips_and_seed_preserving_edits_on_small_references() {
+        // Enumerate every binary reference against a fixed read, with
+        // a one-base seed on the original diagonal. A single gap may
+        // move only one side of that seed. Two openings can move both.
+        let n = 8;
+        let read = prepared(n);
+        for bits in 0..1u64 << n {
+            let mut ev = Evidence::default();
+            ev.mismatches[0] = bits;
+            let cost =
+                |a: usize, b: usize| (a..b).filter(|&i| bits & (1 << i) != 0).count() as i32 * 8;
+            let mut clipped = i32::MAX;
+            for lo in 0..n {
+                for hi in lo + 1..=n {
+                    clipped = clipped.min(
+                        cost(lo, hi)
+                            + 2 * (lo + n - hi) as i32
+                            + residual::CLIP_OPEN * (i32::from(lo > 0) + i32::from(hi < n)),
+                    );
+                }
+            }
+            for seed in 0..n {
+                if bits & (1 << seed) != 0 {
+                    continue;
+                }
+                let loss = ev.edit_loss(&read, &[(seed, seed + 1)], false, &mut [0; MAX_BASES + 1]);
+                assert_eq!(loss.clip, clipped);
+                let mut exact = i32::MAX;
+                for left in 0..=seed {
+                    for right in seed + 1..=n {
+                        if left == 0 && right == n {
+                            continue;
+                        }
+                        for insertion in [false, true] {
+                            let fee = banded_sw::GAP_OPEN + 2 * i32::from(insertion);
+                            let score = cost(left, right)
+                                + fee * (i32::from(left > 0) + i32::from(right < n));
+                            exact = exact.min(score);
+                            assert!(loss.gap() <= score);
+                        }
+                    }
+                }
+                for max in 0..=24 {
+                    assert!(exact > max || loss.gap() <= max);
+                }
+            }
+        }
+    }
+
+    fn with_reference(bases: &[u8], test: impl FnOnce(MapperRunContext<'_>)) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("ref.fa");
+        std::fs::write(&fasta, [b">truth\n".as_slice(), bases, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes =
+            SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        test(MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::MethDirectional,
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+        });
+    }
+
+    fn reads(first: &[u8], last: &[u8], errors: &[(usize, u8)]) -> crate::input::InputBatch {
+        use crate::input::{FastqInput, InputReader};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["r1", "r2"].map(|name| dir.path().join(name));
+        let mut mate: Vec<_> = last
+            .iter()
+            .rev()
+            .copied()
+            .map(crate::output::complement_base)
+            .collect();
+        let mut quality = vec![b'I'; mate.len()];
+        for &(i, q) in errors {
+            mate[i] = crate::output::complement_base(mate[i]);
+            quality[i] = b'!' + q;
+        }
+        for (path, (seq, qual)) in paths
+            .iter()
+            .zip([(first, vec![b'I'; first.len()]), (&mate, quality)])
+        {
+            std::fs::write(path, [b"@x\n", seq, b"\n+\n", &qual, b"\n"].concat()).unwrap();
+        }
+        InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn decoys(seq: &[u8]) -> Vec<u8> {
+        let mut fasta = seq.to_vec();
+        for i in 0..6 {
+            fasta.extend_from_slice(format!("\n>far{i}\n").as_bytes());
+            fasta.extend_from_slice(&seq[..35]);
+            fasta.extend_from_slice(&[b'A'; 65]);
+        }
+        fasta
+    }
+
+    fn add_decoys(q: &mut Query, ctx: MapperRunContext<'_>) {
+        let a = q
+            .arms
+            .iter_mut()
+            .find(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+            .unwrap();
+        for c in &ctx.reference.contigs()[1..] {
+            let start = c.base_offset as i64;
+            if a.candidates.iter().any(|c| c.projected_start == start) {
+                continue;
+            }
+            let Outcome::Complete(ev) = a.read.verify(ctx.reference, start, u32::MAX) else {
+                panic!()
+            };
+            a.candidates.push(Candidate {
+                projected_start: start,
+                arm: a.read.arm,
+                score: -(ev.cost as i32),
+                trim: 0,
+                state: State::Scored,
+            });
+        }
+    }
+
+    #[test]
+    fn provisional_overlap_accounts_for_both_open_mask_clip_fees() {
+        let seq = &TEMPLATE[..98];
+        let batch = reads(
+            &[seq, b"AA"].concat(),
+            &[b"AA".as_slice(), seq].concat(),
+            &[],
+        );
+        let raw = batch.fragment(0).unwrap();
+        with_reference(&decoys(seq), |ctx| {
+            let open = ctx.interpreter.interpret_meth(raw);
+            let open = open.without_direct_overlap().unwrap_or(open);
+            let mut job = Job::new(raw, open.with_reference_length(98));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let q = &mut job.parts[0];
+            let evidence = FragmentEvidenceView::new(raw, &open);
+            assert_eq!(
+                q.joint.as_ref().unwrap().clip_fee(evidence.mapping_mask()),
+                12
+            );
+            add_decoys(q, ctx);
+            let mut result = pipeline
+                .place_single(q, ctx, &mut Events::default(), evidence)
+                .unwrap();
+            assert_eq!(q.affine.borrow().len(), 4);
+            let best = result.hits[0].score;
+            assert_eq!(best, 380);
+            assert!(result.omitted.is_some());
+            assert!(result.unseen.unwrap() <= best - MARGIN);
+            let record = emit::capture(
+                ctx.reference,
+                evidence,
+                &mut result.hits,
+                result.unseen,
+                MARGIN,
+                false,
+                false,
+            );
+            assert!(record.as_record().sources[0]
+                .effective_acceptance()
+                .is_some());
+        });
+    }
+
+    #[test]
+    fn isolated_joint_disagreement_does_not_create_a_search_limit() {
+        let seq = &TEMPLATE[..52];
+        let batch = pair(seq, 52, &[25]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(seq, |ctx| {
+            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let q = &job.parts[0];
+            let a = q
+                .arms
+                .iter()
+                .find(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+                .unwrap();
+            assert!(
+                q.profile(ctx, &a.read, &mut [fragment::Column::default(); MAX_BASES])
+                    .baseline
+                    > 0
+            );
+            assert_eq!(a.decision.winner.unwrap().1.cost, 0);
+            let record = pipeline
+                .finish(job, ctx, 500, &mut Events::default())
+                .unwrap();
+            assert!(!record.as_record().search_limited);
+        });
+    }
+
+    #[test]
+    fn distant_untraced_decoys_cannot_explain_a_concordant_mate() {
+        let right: Vec<_> = TEMPLATE[..100].iter().rev().copied().collect();
+        let genome = [TEMPLATE, &right].concat();
+        let batch = reads(&genome[..100], &right, &[(30, 20), (55, 20)]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(&decoys(&genome), |ctx| {
+            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            assert_eq!(job.parts.len(), 2);
+            add_decoys(&mut job.parts[0], ctx);
+            assert_eq!(
+                pipeline
+                    .place(&job.parts[1], ctx, &mut Events::default())
+                    .unwrap()
+                    .hits[0]
+                    .score,
+                188
+            );
+            let mut events = Events::default();
+            let first = pipeline.place(&job.parts[0], ctx, &mut events).unwrap();
+            assert!(!first.deferred.is_empty());
+            let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
+            let r = record.as_record();
+            assert_eq!(r.mapq, 60);
+            assert!(r.sources.iter().all(|s| s.effective_acceptance().is_some()));
+        });
+    }
+
+    #[test]
+    fn same_diagonal_low_quality_clips_do_not_compete_with_the_full_read() {
+        for shared in [true, false] {
+            let right = if shared {
+                TEMPLATE[60..].to_vec()
+            } else {
+                TEMPLATE[..100].iter().rev().copied().collect()
+            };
+            let genome = if shared {
+                TEMPLATE.to_vec()
+            } else {
+                [TEMPLATE, &right].concat()
+            };
+            let batch = reads(&genome[..100], &right, &[(0, 10)]);
+            let raw = batch.fragment(0).unwrap();
+            with_reference(&genome, |ctx| {
+                let initial = ctx.interpreter.interpret_meth(raw);
+                let mut job = Job::new(raw, initial.without_direct_overlap().unwrap_or(initial));
+                let mut pipeline = Pipeline::default();
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let q = &job.parts[1];
+                let mut events = Events::default();
+                let choices = pipeline.place(q, ctx, &mut events).unwrap();
+                assert_eq!(choices.hits[0].score, 196);
+                assert!(!choices
+                    .hits
+                    .iter()
+                    .any(|h| matches!(consumed_query_len(&h.sources[0]), 98 | 99)));
+                let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
+                assert_eq!(record.as_record().mapq, 60);
+                assert!(record
+                    .as_record()
+                    .sources
+                    .iter()
+                    .all(|s| s.effective_acceptance().is_some()));
+            });
+        }
+    }
+
+    #[test]
+    fn improving_clips_shifted_hits_and_indels_survive_on_a_clean_arm() {
+        let batch = reads(&TEMPLATE[..100], &TEMPLATE[60..], &[]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(TEMPLATE, |ctx| {
+            let initial = ctx.interpreter.interpret_meth(raw);
+            let mut job = Job::new(raw, initial.without_direct_overlap().unwrap_or(initial));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let q = &job.parts[0];
+            let idx = q
+                .arms
+                .iter()
+                .position(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+                .unwrap();
+            let profile = banded_sw::Profile::new(&q.arms[idx].read);
+            for (diagonal, start, op, expected) in [
+                (196, 1, MATCH, false),
+                (192, 1, MATCH, false),
+                (190, 1, MATCH, true),
+                (196, 2, MATCH, true),
+                (196, 1, AlignedOp::Insertion, true),
+                (196, 1, AlignedOp::Deletion, true),
+            ] {
+                let mut hit = Hit {
+                    score: 198,
+                    read: 1..100,
+                    reference: start..start + 99,
+                    ops: vec![MATCH; 99],
+                };
+                match op {
+                    AlignedOp::Insertion => {
+                        hit.ops[45] = op;
+                        hit.reference.end -= 1;
+                        hit.score -= 10;
+                    }
+                    AlignedOp::Deletion => {
+                        hit.ops.insert(45, op);
+                        hit.reference.end += 1;
+                        hit.score -= 8;
+                    }
+                    _ => {}
+                }
+                let mut choices = Choices::default();
+                pipeline.offer_affine(
+                    q,
+                    ctx,
+                    AffineOrigin {
+                        idx,
+                        start: 0,
+                        diagonal,
+                        high: false,
+                    },
+                    &profile,
+                    &hit,
+                    &mut choices,
+                );
+                assert_eq!(!choices.hits.is_empty(), expected);
+            }
+        });
+    }
+}

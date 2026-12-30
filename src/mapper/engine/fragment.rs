@@ -186,6 +186,25 @@ impl Joint {
             .sum()
     }
 
+    // A path can avoid the opening charge by dropping an entire
+    // observation span, at the expense of all its match rewards.
+    pub(super) fn clip_fee(&self, mask: crate::fragment::FragmentEndMask) -> i32 {
+        ReadRole::ALL
+            .into_iter()
+            .map(|role| {
+                let (lo, hi) = self.ends[role.index()];
+                if lo < hi {
+                    let range = mask.range(role);
+                    let fee = residual::CLIP_OPEN
+                        * (i32::from(lo > range.start) + i32::from(hi < range.end));
+                    fee.min(2 * (hi - lo) as i32)
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
     fn baseline(&self, chemistry: ChemistryComparison) -> i32 {
         self.corrections
             .iter()

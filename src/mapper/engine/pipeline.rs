@@ -25,6 +25,8 @@ use crate::search::Result as SearchResult;
 use std::cmp::Reverse;
 use std::ops::Range;
 
+mod affine;
+use affine::{AffineOrigin, Deferred};
 mod capacity;
 mod geometry;
 #[cfg(test)]
@@ -190,6 +192,9 @@ struct Query {
     joint: Option<fragment::Joint>,
     screened: Option<i32>,
     alternate: Option<Candidate>,
+    separated: bool,
+    // Spend the display allowance once per query, even after continuation.
+    affine: std::cell::RefCell<Vec<(usize, i64, Option<Hit>)>>,
     #[cfg(feature = "diagnostics")]
     injected: Vec<TruthAnchor>,
 }
@@ -547,6 +552,7 @@ impl<'a> Job<'a> {
                     continue;
                 }
                 let mut part = Query::single((range.end - range.start) as usize);
+                part.separated = raw.reads().len() == 2;
                 for i in 0..range.end - range.start {
                     let offset = if role == ReadRole::R1 {
                         range.start + i
@@ -711,7 +717,10 @@ struct Choices {
     unseen: Option<i32>,
     // A discarded verified alignment need not disrupt the seed keys.
     omitted: Option<i32>,
-    // Only full, verified projections have a reusable coordinate.
+    // Coordinates whose affine display allowance ran out. They can
+    // still compete with a mate or another pending path.
+    deferred: Vec<Deferred>,
+    // Only omissions without a reusable coordinate belong here.
     unlocated: Option<i32>,
     one_edit: bool,
     best_overlap: Option<i32>,
@@ -862,6 +871,7 @@ impl Choices {
     // A refreshed search may close seed bounds, never retract a trace.
     // Previous rank omissions still matter for split and affine joins.
     fn augment(&mut self, newer: Self, q: &Query) {
+        self.deferred = newer.deferred;
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
         self.omitted = self.omitted.max(newer.omitted);
@@ -893,12 +903,17 @@ impl Choices {
         self.hits.sort_by(emit::compare);
     }
 
-    fn bound_consensus(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
+    fn bound_consensus(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        evidence: FragmentEvidenceView<'_, '_>,
+    ) {
         let joint = q.joint.as_ref().unwrap();
         self.omitted = self.omitted.max(q.screened);
-        let mut bound = self
-            .omitted
-            .map(|s| joint.perfect() - (q.perfect() - s).max(0));
+        let mut bound = self.omitted.map(|s| {
+            joint.perfect() - joint.clip_fee(evidence.mapping_mask()) - (q.perfect() - s).max(0)
+        });
         if q.keyless_orientation() || q.arms.is_empty() {
             bound = bound.max(self.unseen.map(|_| joint.perfect()));
         }
@@ -1669,7 +1684,6 @@ impl Pipeline {
             }
             projections.sort_by_key(|p| Reverse((p.rank, p.score)));
         }
-        let mut best_projection = None;
         for &Projection {
             score,
             arm,
@@ -1686,9 +1700,6 @@ impl Pipeline {
                 usize::from(trim.max(0) as u8)..n - usize::from((-trim).max(0) as u8),
                 &[],
             ) {
-                if best_projection.is_none_or(|(s, _)| score > s) {
-                    best_projection = Some((score, start));
-                }
                 result.offer(score, vec![source]);
                 if result.hits.len() > witnesses() {
                     result.path_bytes -= result.hits.pop().unwrap().path_bytes();
@@ -1714,21 +1725,39 @@ impl Pipeline {
             return Self::unseeded(q, reference);
         }
         let best = result.hits.first().map_or(24, |h| h.score);
-        // Tied copies compete symmetrically. Skipping the first one
-        // would let an indel improve only the other copy.
-        let best_start = best_projection
-            .filter(|_| result.hits.get(1).is_none_or(|h| h.score < best))
-            .map(|(_, start)| start);
-        let affine = count > 1 && banded_sw::competitive(q.perfect(), best);
-        if count == 0 || (!high && !affine) || best == q.perfect() {
+        if count == 0 {
             return result;
         }
-        result.certified = false;
-        // Keep a bounded whole-read shortlist and add flank candidates
-        // for the linear split solver. Discovery order breaks score ties.
-        // Non-directional reads can nominate a start under both
-        // chemistries. Allow the same four entries per alphabet.
-        let affine_limit = if ctx.mode == AnalysisMode::Meth { 8 } else { 4 };
+        // Work in representative units but subtract the physical deficit
+        // for a merged query. Its additional observations can pay for an
+        // edit that would not be competitive on the representative alone.
+        let perfect = q.perfect();
+        let physical = |h: &Hypothesis| {
+            let Some(joint) = &q.joint else {
+                return h.score;
+            };
+            let [s] = h.sources.as_slice() else { return 0 };
+            if consumed_query_len(s) != n || !s.intervals.iter().all(|i| i.is_match()) {
+                return 0;
+            }
+            let start = reference.contigs()[s.contig_id as usize].base_offset
+                + s.intervals[0].reference_start;
+            perfect - joint.projection_loss(ctx, source_arm(s), start, perfect - h.score)
+        };
+        let mut leaders = [i32::MIN; 2];
+        for h in &result.hits {
+            let score = physical(h);
+            if score > leaders[1] {
+                leaders[1] = score;
+                leaders.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
+        let accept = leaders[0].max(0) - MARGIN;
+        // An independent runner need not form a pair. Until the mate is
+        // known it cannot reduce the refinement window.
+        let runner = if q.separated { i32::MIN } else { leaders[1] };
+        let display = runner.max(leaders[0].max(0) - STABLE);
+        let affine_limit = if neutral { 8 } else { 4 };
         let top = count.min(if high { 8 } else { affine_limit });
         let mut finalists = Vec::new();
         let mut selected = [empty; 16];
@@ -1758,73 +1787,127 @@ impl Pipeline {
             }
         }
         let profiles = [const { std::cell::OnceCell::new() }; 4];
-        let mut floor = best.saturating_sub(MARGIN).max(24);
-        for (i, &(Reverse(score), _, idx, start)) in selected[..selected_len].iter().enumerate() {
-            let split = high && (best <= q.perfect() - 16 || score >= best - 24);
-            let compete = affine && i < affine_limit && Some(start) != best_start;
-            if !compete && !split {
+        // Assess every discovered diagonal before restricting the flank
+        // solver. A gap on either side leaves one entire prefix/suffix.
+        // Two openings can straddle the seed, so cap that loss at 16.
+        let mut plan = Vec::with_capacity(count);
+        let mut prefix = [0; MAX_BASES + 1];
+        let mut ordinal = 0;
+        for (idx, search) in q.arms.iter().enumerate() {
+            let query = prepare(idx);
+            if search.candidates.is_empty() {
                 continue;
             }
-            let query = prepare(idx);
-            let search = &q.arms[idx];
-            let evidence = if split {
-                match search.decision.winner {
+            let spans = super::keys::matched_spans(query);
+            let baseline = if q.joint.is_some() && !neutral {
+                q.profile(ctx, query, &mut [fragment::Column::default(); MAX_BASES])
+                    .baseline
+            } else {
+                0
+            };
+            for c in &search.candidates {
+                let start = c.projected_start;
+                let ev = match search.decision.winner {
                     Some((x, ev)) if x == start => Some(ev),
                     _ => match query.verify(reference, start, u32::MAX) {
                         Outcome::Complete(ev) => Some(ev),
                         _ => None,
                     },
-                }
-            } else {
-                None
-            };
-            let profile = || profiles[idx].get_or_init(|| banded_sw::Profile::new(query));
-            // A damaged leading diagonal still needs local extension for
-            // terminal gaps, even if no competing start was discovered.
-            let repair =
-                split && i == 0 && !compete && (best <= q.perfect() - 16 || evidence.is_none());
-            let hit = if repair || compete {
-                self.corridor.align_above(
-                    reference,
-                    query,
-                    profile(),
-                    start,
-                    if repair { 0 } else { floor },
-                )
-            } else {
-                None
-            };
-            if let Some(h) = &hit
-                && let Some(s) = q.hit_source(reference, query.arm, h)
-            {
-                let (score, delta) = hit_scores(ctx, query, h);
-                if ctx.mode == AnalysisMode::Meth {
-                    let other = score + delta;
-                    if other >= 24 {
-                        let mut flipped = s.clone();
-                        flipped.chemistry = opposite(flipped.chemistry);
-                        result.offer(other, vec![flipped]);
+                };
+                let order = ordinal;
+                ordinal += 1;
+                if ev.is_none() {
+                    let contigs = reference.contigs();
+                    let first = contigs
+                        .partition_point(|c| (c.base_offset + c.base_length) as i64 <= start);
+                    if contigs
+                        .get(first)
+                        .is_none_or(|c| c.base_offset as i64 >= start + n as i64)
+                    {
+                        continue;
                     }
                 }
-                floor = floor.max(score - MARGIN);
-                result.offer(score, vec![s]);
-                if result.hits.len() > 2 * witnesses() {
-                    result.rank();
+                let loss = ev.as_ref().map_or(
+                    super::verify::EditLoss {
+                        one: banded_sw::GAP_OPEN,
+                        clip: residual::CLIP_OPEN + 2,
+                    },
+                    |ev| ev.edit_loss(query, &spans, neutral, &mut prefix),
+                );
+                let flank = selected[..selected_len].iter().find(|k| k.1 == order);
+                let split =
+                    high && flank.is_some_and(|key| best <= perfect - 16 || key.0 .0 >= best - 24);
+                let score = ev.as_ref().map_or(i32::MIN, |e| perfect - e.cost as i32);
+                plan.push((
+                    loss.gap() + baseline,
+                    Reverse(score),
+                    order,
+                    idx,
+                    start,
+                    split,
+                    loss.clip,
+                ));
+            }
+        }
+        plan.sort_unstable();
+        let mut cache = q.affine.borrow_mut();
+        let mut omitted = None;
+        for (loss, Reverse(diagonal), _, idx, start, split, clip_loss) in plan {
+            let query = prepare(idx);
+            let upper = perfect - loss;
+            let required = diagonal != perfect && (upper > accept || perfect - clip_loss > accept);
+            let origin = AffineOrigin {
+                idx,
+                start,
+                diagonal,
+                high,
+            };
+            let profile = || profiles[idx].get_or_init(|| banded_sw::Profile::new(query));
+            let cached = cache.iter().find(|(i, x, _)| *i == idx && *x == start);
+            // The verified full diagonal already attains the SW optimum.
+            let hit = if diagonal == perfect {
+                None
+            } else if let Some((_, _, h)) = cached {
+                h.clone()
+            } else if required || (upper > display && cache.len() < affine_limit) {
+                // Local SW reports an inclusive floor. Refunds and joint
+                // observations lack a fixed correction, so disable it there.
+                let floor = if neutral || q.joint.is_some() || q.separated || split {
+                    0
+                } else {
+                    accept.min(display) + 1
+                };
+                let h = self
+                    .corridor
+                    .align_above(reference, query, profile(), start, floor);
+                if cache.len() < affine_limit {
+                    cache.push((idx, start, h.clone()));
                 }
-                if let Some(other) = banded_sw::alternate_start(
-                    reference,
-                    query,
-                    h,
-                    profile(),
-                    &mut self.corridor.scratch,
-                ) && let Some(s) = q.hit_source(reference, query.arm, &other)
-                {
-                    result.offer(hit_scores(ctx, query, &other).0, vec![s]);
+                h
+            } else {
+                if upper > display {
+                    debug_assert!(cache.len() >= affine_limit);
+                    if q.separated {
+                        result.deferred.push(Deferred { origin, upper });
+                    } else {
+                        omitted = omitted.max(Some(upper));
+                    }
                 }
+                None
+            };
+            if required || split {
+                result.certified = false;
+            }
+            if let Some(h) = &hit {
+                self.offer_affine(q, ctx, origin, profile(), h, &mut result);
             }
             if !split {
                 continue;
             }
+            let evidence = match query.verify(reference, start, u32::MAX) {
+                Outcome::Complete(ev) => Some(ev),
+                _ => None,
+            };
             if let Some(ev) = evidence {
                 finalists.push((idx, start, ev, hit));
             } else {
@@ -1858,8 +1941,13 @@ impl Pipeline {
                 aligned: hit.as_ref(),
             })
             .collect();
-        Self::resolve_into(q, ctx, &diags, false, &mut result);
+        if !diags.is_empty() {
+            Self::resolve_into(q, ctx, &diags, false, &mut result);
+        }
+        result.omitted = result.omitted.max(omitted);
         result.rank();
+        result.refresh(q);
+        result.certified &= result.clear_lead();
         if let Some(best) = result.hits.first().filter(|h| h.sources.len() == 1) {
             let placed = consumed_query_len(&best.sources[0]);
             // An unassigned high-quality tail can clear the reporting
@@ -1887,6 +1975,68 @@ impl Pipeline {
             }
         }
         result
+    }
+
+    fn offer_affine(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        origin: AffineOrigin,
+        profile: &banded_sw::Profile,
+        h: &Hit,
+        result: &mut Choices,
+    ) {
+        let reference = ctx.reference;
+        let query = &q.arms[origin.idx].read;
+        let mut offer = |hit: &Hit| {
+            let (score, delta) = hit_scores(ctx, query, hit);
+            let same = origin.same_diagonal(hit);
+            let keep = |arm, score| {
+                if !same {
+                    return true;
+                }
+                // Neutral refunds can change either full-length score.
+                // Compare each clip to its own chemistry's projection.
+                let diagonal = if ctx.mode == AnalysisMode::Meth {
+                    let read = &q.arms.iter().find(|a| a.read.arm == arm).unwrap().read;
+                    let Outcome::Complete(ev) = read.verify(reference, origin.start, u32::MAX)
+                    else {
+                        return true;
+                    };
+                    residual::neutral_score(read, origin.start, &ev, reference)
+                } else {
+                    origin.diagonal
+                };
+                diagonal < 24 || score > diagonal
+            };
+            if ctx.mode == AnalysisMode::Meth {
+                let arm = Arm {
+                    chemistry: opposite(query.arm.chemistry),
+                    ..query.arm
+                };
+                let other = score + delta;
+                if other >= 24
+                    && keep(arm, other)
+                    && let Some(s) = q.hit_source(reference, arm, hit)
+                {
+                    result.offer(other, vec![s]);
+                }
+            }
+            if keep(query.arm, score)
+                && let Some(s) = q.hit_source(reference, query.arm, hit)
+            {
+                result.offer(score, vec![s]);
+            }
+            if result.hits.len() > 2 * witnesses() {
+                result.rank();
+            }
+        };
+        offer(h);
+        if let Some(other) =
+            banded_sw::alternate_start(reference, query, h, profile, &mut self.corridor.scratch)
+        {
+            offer(&other);
+        }
     }
 
     fn resolve_into(
@@ -2220,7 +2370,7 @@ impl Pipeline {
         let independent = ceiling + lscore + rscore;
         // With one unambiguous anchor, use the local search instead. Also
         // fall through once the pair loses enough points to admit a deletion.
-        if left.len() <= 1 || right.len() <= 1 || banded_sw::competitive(ceiling, independent) {
+        if left.len() <= 1 || right.len() <= 1 || ceiling - banded_sw::GAP_OPEN >= independent {
             return None;
         }
 
@@ -2247,7 +2397,7 @@ impl Pipeline {
                 }
                 // Keep room for the first supporting join even if many
                 // weaker legal pairs sort before it in reference order.
-                let strong = !banded_sw::competitive(ceiling, score);
+                let strong = ceiling - banded_sw::GAP_OPEN < score;
                 if !strong && !supported && pool.iter().any(|p| p.hits.len() + 1 >= witnesses()) {
                     continue;
                 }
@@ -2329,7 +2479,7 @@ impl Pipeline {
                 }
             }
         }
-        choices.bound_consensus(q, ctx);
+        choices.bound_consensus(q, ctx, evidence);
         choices.bound_split_pieces(q, ctx);
         Ok(choices)
     }
@@ -2489,7 +2639,7 @@ impl Pipeline {
         let mut quota = 2 * arm_budget();
         // Every restart visits a new insert/window, changes a key proof,
         // or consumes a finite posting suffix. Never reuse a former price.
-        let (concordant, anchored_a, anchored_b, pricing) = loop {
+        let (concordant, anchored_a, anchored_b, pricing, affine_bounds) = loop {
             if self.consensus(job, placements.each_ref(), ctx, events, &mut paths)? {
                 continue;
             }
@@ -2503,6 +2653,11 @@ impl Pipeline {
                     &mut self.pairs,
                 )
             });
+            let Some(affine_bounds) =
+                self.close_affine(job, &mut placements, ctx, gap, pricing.as_ref())
+            else {
+                continue;
+            };
             if pricing.is_some()
                 && quota != 0
                 && placements.iter().zip(&job.parts).any(|(p, q)| {
@@ -2606,7 +2761,7 @@ impl Pipeline {
                     continue;
                 }
             }
-            break (concordant, anchored_a, anchored_b, pricing);
+            break (concordant, anchored_a, anchored_b, pricing, affine_bounds);
         };
         let [mut a, mut b] = placements;
         let (q1, q2) = (&job.parts[0], &job.parts[1]);
@@ -2644,6 +2799,9 @@ impl Pipeline {
                 .filter_map(|c| c.hits.first().map(|h| h.score))
                 .fold(best, i32::max),
         );
+        for (bound, pending) in bounds.iter_mut().zip(affine_bounds) {
+            *bound = (*bound).max(pending);
+        }
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot
         // independently refute a better alignment outside that corridor.
@@ -3963,6 +4121,108 @@ mod tests {
             let q = &both.parts[0];
             assert!(q.arms.iter().any(|s| s.decision.keyless));
             assert!(!q.keyless_orientation());
+        }
+    }
+
+    #[test]
+    fn a_shared_deletion_competes_with_a_low_quality_substitution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("ref.fa");
+        let l = b"AGGA".repeat(5);
+        let r = b"GGGA".repeat(5);
+        let read = [l.as_slice(), b"T", &r].concat();
+        let mate: Vec<_> = read
+            .iter()
+            .rev()
+            .copied()
+            .map(crate::output::complement_base)
+            .collect();
+        std::fs::write(
+            &fasta,
+            [
+                b">W\n".as_slice(),
+                &l,
+                b"G",
+                &r,
+                b"\n>D\n",
+                &l,
+                b"GT",
+                &r,
+                b"\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+            .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        for paired in [false, true] {
+            let adapter = b"ACGTACGT";
+            let interpreter = FragmentInterpreter::new(
+                [if paired {
+                    MateAdapter::Sequence(adapter)
+                } else {
+                    MateAdapter::None
+                }; 2],
+            );
+            let ctx = MapperRunContext {
+                reference: &reference,
+                index: &indexes,
+                mode: AnalysisMode::MethDirectional,
+                interpreter,
+            };
+            let paths = ["r1", "r2"].map(|s| dir.path().join(s));
+            for (path, seq) in paths.iter().zip([&read, &mate]) {
+                let mut quality = vec![b'I'; 41];
+                quality[20] = b'+'; // Q10
+                let tail = if paired { adapter.as_slice() } else { &[] };
+                quality.resize(41 + tail.len(), b'!');
+                std::fs::write(
+                    path,
+                    [b"@x\n".as_slice(), seq, tail, b"\n+\n", &quality, b"\n"].concat(),
+                )
+                .unwrap();
+            }
+            let input = if paired {
+                FastqInput::paired(&paths[0], &paths[1])
+            } else {
+                FastqInput::single(&paths[0])
+            };
+            let batch = InputReader::new(vec![input], 4096)
+                .unwrap()
+                .next_batch()
+                .unwrap()
+                .unwrap();
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let mut events = Events::default();
+            let result = pipeline
+                .solve(&mut job, ctx, 500, &mut events, None)
+                .unwrap();
+            let scores = [0, 1].map(|id| {
+                result
+                    .hits
+                    .iter()
+                    .filter(|h| h.sources[0].contig_id == id)
+                    .map(|h| h.score)
+                    .max()
+            });
+            assert_eq!(
+                scores,
+                if paired {
+                    [Some(156); 2]
+                } else {
+                    [Some(78), Some(74)]
+                }
+            );
+            let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
+            assert_eq!(record.as_record().mapq, if paired { 0 } else { 13 });
         }
     }
 

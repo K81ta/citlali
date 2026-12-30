@@ -59,6 +59,22 @@ impl Key {
     }
 }
 
+/// Recover seed spans in reference-facing order without widening the
+/// hot ring key. The terminal partial Huffman symbol is dependency only.
+pub(super) fn matched_spans(query: &super::verify::Prepared) -> Vec<(usize, usize)> {
+    let mut symbols = [0; MAX_BASES];
+    let n = query.bases().len();
+    let space = query.arm.space();
+    for (dst, &b) in symbols.iter_mut().zip(query.bases()) {
+        *dst = symbol(space, b);
+    }
+    let mut spans = Vec::new();
+    for_each_key(space, &symbols[..n], n, |k| {
+        spans.push((k.start, k.start + usize::from(k.matched_bp)))
+    });
+    spans
+}
+
 const INLINE: usize = 32;
 
 #[derive(Default)]

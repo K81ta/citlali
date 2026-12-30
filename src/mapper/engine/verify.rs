@@ -34,7 +34,69 @@ pub(crate) struct Evidence {
     pub(crate) outside: Mask,
 }
 
+/// Minimum costs on the original diagonal. A converted mismatch or a
+/// prepaid disagreement cannot be charged a second time.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EditLoss {
+    pub(super) one: i32,
+    pub(super) clip: i32,
+}
+
+impl EditLoss {
+    pub(super) fn gap(self) -> i32 {
+        self.one.min(2 * super::banded_sw::GAP_OPEN)
+    }
+}
+
 impl Evidence {
+    pub(super) fn edit_loss(
+        &self,
+        query: &Prepared,
+        spans: &[(usize, usize)],
+        neutral: bool,
+        prefix: &mut [i32; MAX_BASES + 1],
+    ) -> EditLoss {
+        let n = query.len;
+        prefix[0] = 0;
+        for i in 0..n {
+            let bit = 1 << (i % 64);
+            let mismatch = self.mismatches[i / 64] & bit != 0;
+            let refundable = neutral && query.refundable[i / 64] & bit != 0;
+            let cost = query.priority.as_ref().map_or(query.penalties[i], |p| p[i]);
+            prefix[i + 1] = prefix[i]
+                + if mismatch && !refundable {
+                    i32::from(cost)
+                } else {
+                    0
+                };
+        }
+        // Recover all matching spans, including multiple keys which
+        // nominated a single start. Extra spans only weaken the bound.
+        let fixed = spans
+            .iter()
+            .filter(|&&(s, e)| e <= n && prefix[e] == prefix[s])
+            .map(|&(s, e)| prefix[e].min(prefix[n] - prefix[s]))
+            .min()
+            .unwrap_or(0);
+        let fee = super::residual::CLIP_OPEN;
+        let mut clip = prefix[n];
+        let mut left = i32::MAX;
+        // The right clip starts at end. Keep at least one aligned base
+        // between openings, updating the left minimum after using it.
+        for end in 1..n {
+            let right = 2 * (n - end) as i32;
+            clip = clip.min(fee + right + prefix[end].min(prefix[n] - prefix[n - end]));
+            if end > 1 {
+                clip = clip.min(2 * fee + right + prefix[end] + left);
+            }
+            left = left.min(2 * end as i32 - prefix[end]);
+        }
+        EditLoss {
+            one: super::banded_sw::GAP_OPEN + fixed,
+            clip,
+        }
+    }
+
     pub(super) fn prefix_cost(&self, query: &Prepared, end: usize) -> u32 {
         let mut cost = 0;
         for (word, &bits) in self.mismatches[..end.div_ceil(64)].iter().enumerate() {
