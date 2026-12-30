@@ -153,7 +153,7 @@ pub(super) fn external_sort_config(root: PathBuf) -> ExternalSortConfig {
         // Molecules, BAM records and methylation rows can coexist. Leave
         // a fourth share for merge heads, record decoding and codecs.
         run_budget_divisor: 4,
-        merge_fan_in: 64,
+        merge_fan_in: ExternalSortConfig::ADAPTIVE_MERGE_FAN_IN,
     }
 }
 
