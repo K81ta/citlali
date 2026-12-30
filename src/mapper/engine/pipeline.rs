@@ -187,7 +187,7 @@ struct Search {
     candidates: Vec<Candidate>,
     keys: Vec<Key>,
     runs: Vec<Run>,
-    physical: std::cell::Cell<Option<(i32, i32)>>,
+    physical: Option<i32>,
     // Whole-query pruning can discard a competitive partial alignment.
     split_pruned: u128,
     continued: usize,
@@ -589,7 +589,7 @@ impl Search {
         self.runs
             .retain(|(i, _)| self.keys[*i].status == Status::CappedRepeat);
         self.continued += spent;
-        self.physical.set(None);
+        self.physical = None;
         #[cfg(feature = "diagnostics")]
         {
             self.decision.words[2] += spent;
@@ -742,7 +742,7 @@ impl Query {
                 costs[..self.bases.len()].copy_from_slice(a.read.penalties());
                 if self.joint.is_some() {
                     let mut scratch = [fragment::Column::default(); MAX_BASES];
-                    let profile = self.profile(ctx, a.read.arm, &mut scratch);
+                    let profile = self.profile(ctx, &a.read, &mut scratch);
                     for (i, col) in profile.columns.iter().enumerate() {
                         let j = if a.read.arm.orientation == GenomicOrientation::Reverse {
                             self.raw.len() - 1 - i
@@ -801,31 +801,40 @@ impl Query {
         self.bases.push(b);
         self.phred.push(q);
     }
-    fn weights(&self, arm: Arm, neutral: bool) -> [u8; MAX_BASES] {
-        let mut costs = [0; MAX_BASES];
-        for (extra, &q) in costs.iter_mut().zip(&self.phred) {
-            *extra = COSTS[usize::from(q)];
+    fn ordered_read(&self, arm: Arm, neutral: bool) -> Prepared {
+        let mut read = self.prepare(arm);
+        if let Some(joint) = &self.joint {
+            let mut costs = [0; MAX_BASES];
+            for (extra, &q) in costs.iter_mut().zip(&self.phred) {
+                *extra = COSTS[usize::from(q)];
+            }
+            joint.adjust(&self.bases, arm, neutral, &mut costs);
+            if arm.orientation == GenomicOrientation::Reverse {
+                costs[..self.bases.len()].reverse();
+            }
+            read.priority = Some(costs);
         }
-        self.joint
-            .as_ref()
-            .unwrap()
-            .adjust(&self.bases, arm, neutral, &mut costs);
-        costs
+        read
     }
 
     fn profile<'a>(
         &self,
         ctx: MapperRunContext<'_>,
-        arm: Arm,
+        read: &Prepared,
         scratch: &'a mut [fragment::Column; MAX_BASES],
     ) -> fragment::Profile<'a> {
         let neutral = ctx.mode == AnalysisMode::Meth;
-        let extra = self.weights(arm, neutral);
+        let arm = read.arm;
+        let extra = read.priority.as_ref().unwrap();
         let columns = &mut scratch[..self.raw.len()];
         for (i, (col, r)) in columns.iter_mut().zip(&self.raw).enumerate() {
             *col = fragment::Column {
                 reads: u8::from(r[0].is_some()) | (u8::from(r[1].is_some()) << 1),
-                extra: extra[i],
+                extra: extra[if arm.orientation == GenomicOrientation::Forward {
+                    i
+                } else {
+                    self.raw.len() - 1 - i
+                }],
                 context: if neutral {
                     fragment::Column::context(&self.bases, i, fragment::physical(arm))
                 } else {
@@ -1102,15 +1111,7 @@ impl Pipeline {
                             );
                         }
                         ids.push((i, m));
-                        let mut read = q.prepare(arm);
-                        if q.joint.is_some() {
-                            let mut costs = q.weights(arm, ctx.mode == AnalysisMode::Meth);
-                            if orientation == GenomicOrientation::Reverse {
-                                costs[..q.bases.len()].reverse();
-                            }
-                            read.priority = Some(costs);
-                        }
-                        reads.push(read);
+                        reads.push(q.ordered_read(arm, ctx.mode == AnalysisMode::Meth));
                     }
                 }
                 let config = search_config(ctx.mode);
@@ -1246,8 +1247,13 @@ impl Choices {
             self.union(h, route, mate_limit());
         }
         self.hits.sort_by(emit::compare);
-        self.refresh(q);
-        self.certified = newer.certified && self.clear_lead() && !self.blocked;
+        self.certified = newer.certified && !self.blocked;
+        if q.joint.is_some() {
+            self.one_edit = newer.one_edit;
+        } else {
+            self.refresh(q);
+            self.certified &= self.clear_lead();
+        }
     }
 
     fn score_consensus(
@@ -1257,17 +1263,22 @@ impl Choices {
         evidence: FragmentEvidenceView<'_, '_>,
     ) {
         let joint = q.joint.as_ref().unwrap();
+        for h in &mut self.hits {
+            h.score = joint.score(ctx, evidence, h);
+            h.discovery = h.discovery.union(Discovery::CONSENSUS);
+        }
+        self.hits.sort_by(emit::compare);
+    }
+
+    fn bound_consensus(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
+        let joint = q.joint.as_ref().unwrap();
+        self.omitted = self.omitted.max(q.screened);
         let mut bound = self
             .omitted
             .map(|s| joint.perfect() - (q.perfect() - s).max(0));
         if q.keyless_orientation() || q.arms.is_empty() {
             bound = bound.max(self.unseen.map(|_| joint.perfect()));
         }
-        for h in &mut self.hits {
-            h.score = joint.score(ctx, evidence, h);
-            h.discovery = h.discovery.union(Discovery::CONSENSUS);
-        }
-        self.hits.sort_by(emit::compare);
         for search in &q.arms {
             let d = search.decision;
             if d.overflow {
@@ -1276,15 +1287,20 @@ impl Choices {
                 // A representative key can break for no extra physical
                 // cost. Check against the joint winner, even on a clean
                 // early exit without any repeat list.
-                let (baseline, loss) = q.physical_bound(ctx, search);
-                let pending = search.keys.iter().any(|k| k.status == Status::Pending);
-                // Exhausting an arm leaves no more starts to nominate.
-                // A free disagreement across all keys can nevertheless
-                // hide a second copy even in that finite search.
-                let alias = baseline > 0
-                    && loss <= baseline
-                    && joint.aliases(search.read.arm, &search.keys);
-                if d.capped || pending || alias {
+                // Even after the last run, free disagreements can
+                // admit another representative across every key.
+                let unresolved = d.capped
+                    || search.keys.iter().any(|k| k.status == Status::Pending)
+                    || joint.aliases(search.read.arm, &search.keys);
+                if !unresolved && !self.certified {
+                    continue;
+                }
+                let loss = search.physical.unwrap_or_else(|| {
+                    let mut scratch = [fragment::Column::default(); MAX_BASES];
+                    q.profile(ctx, &search.read, &mut scratch)
+                        .loss(search.read.arm, &search.keys)
+                });
+                if unresolved {
                     bound = bound.max(Some(joint.perfect() - loss));
                 }
                 self.certified &= self
@@ -1299,14 +1315,6 @@ impl Choices {
             bound = bound.max(Some(first.score - MARGIN + 1));
         }
         self.unseen = bound;
-        for h in &mut self.hits {
-            if h.unseen.is_some() {
-                h.unseen = Some([bound; 2]);
-                for limit in h.split_bounds.iter().flatten().flatten() {
-                    self.unseen = self.unseen.max(Some(*limit));
-                }
-            }
-        }
         self.certified &= self.clear_lead();
     }
 
@@ -2706,45 +2714,41 @@ impl Pipeline {
             q.extend(ctx, plan, &mut continuation_budget())?;
         }
         let mut choices = self.place(q, ctx, events)?;
-        if let Some(joint) = &q.joint
-            && q.arms.iter().any(|s| s.decision.capped)
+        let Some(joint) = &q.joint else {
+            return Ok(choices);
+        };
+        let representative = choices.leading();
+        choices.score_consensus(q, ctx, evidence);
+        let best = choices.hits.first().map(|h| h.score);
+        if q.arms.iter().any(|a| a.decision.capped)
+            && choices
+                .hits
+                .get(1)
+                .is_none_or(|h| best.unwrap() - h.score >= MARGIN)
         {
-            let mut best = i32::MIN;
-            let mut runner = i32::MIN;
-            for h in &choices.hits {
-                let score = joint.score(ctx, evidence, h);
-                runner = runner.max(score.min(best));
-                best = best.max(score);
-            }
-            if runner == i32::MIN || best - runner >= MARGIN {
-                let loss = if best == i32::MIN {
-                    q.perfect()
+            let loss = best.map_or(q.perfect(), |s| joint.perfect() - s);
+            let spent = q.arms.iter().map(|s| s.continued).sum::<usize>();
+            let mut allowance = (4 * continuation_budget()).saturating_sub(spent);
+            let mut quota = 2 * arm_budget();
+            if q.refine(
+                ctx,
+                [loss + STABLE, loss + MARGIN],
+                loss + STABLE,
+                false,
+                &mut allowance,
+                &mut quota,
+            )? {
+                if quota == 2 * arm_budget() {
+                    choices.refresh_from(q, representative);
                 } else {
-                    joint.perfect() - best
-                };
-                let spent = q.arms.iter().map(|s| s.continued).sum::<usize>();
-                let mut allowance = (4 * continuation_budget()).saturating_sub(spent);
-                let mut quota = 2 * arm_budget();
-                if q.refine(
-                    ctx,
-                    [loss + STABLE, loss + MARGIN],
-                    loss + STABLE,
-                    false,
-                    &mut allowance,
-                    &mut quota,
-                )? {
-                    if quota == 2 * arm_budget() {
-                        choices.refresh(q);
-                    } else {
-                        choices.augment(self.place(q, ctx, events)?, Discovery::REFINEMENT, q);
-                    }
+                    let mut fresh = self.place(q, ctx, events)?;
+                    fresh.score_consensus(q, ctx, evidence);
+                    choices.augment(fresh, Discovery::REFINEMENT, q);
                 }
             }
         }
-        if q.joint.is_some() {
-            choices.bound_split_pieces(q, ctx);
-            choices.score_consensus(q, ctx, evidence);
-        }
+        choices.bound_consensus(q, ctx);
+        choices.bound_split_pieces(q, ctx);
         Ok(choices)
     }
 

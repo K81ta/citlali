@@ -123,7 +123,11 @@ fn joint_key_limits_cover_enumerated_genomic_paths() {
                             let actual = fragment::score(ctx, evidence, &[source]);
                             let joint = q.joint.as_ref().unwrap();
                             let mut scratch = [fragment::Column::default(); MAX_BASES];
-                            let profile = q.profile(ctx, arm, &mut scratch);
+                            let profile = q.profile(
+                                ctx,
+                                &q.ordered_read(arm, ctx.mode == AnalysisMode::Meth),
+                                &mut scratch,
+                            );
                             // Every synthetic key used here contains a documented
                             // mismatch, omitted base or gap. The oracle below also
                             // checks actual matching and nonmatching index symbols.
@@ -399,6 +403,7 @@ fn opposite_q30_alleles_never_inherit_a_representative_margin() {
     }
     let mut result = pipeline.place(q, ctx, &mut Events::default()).unwrap();
     result.score_consensus(q, ctx, evidence);
+    result.bound_consensus(q, ctx);
     assert!(!result.certified && !result.clear_lead());
     assert_eq!(result.hits[0].score, 4 * n as i32 - loss);
     let captured = pipeline

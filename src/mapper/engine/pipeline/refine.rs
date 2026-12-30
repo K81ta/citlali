@@ -2,17 +2,6 @@
 use super::*;
 
 impl Query {
-    pub(super) fn physical_bound(&self, ctx: MapperRunContext<'_>, a: &Search) -> (i32, i32) {
-        if let Some(pair) = a.physical.get() {
-            return pair;
-        }
-        let mut scratch = [fragment::Column::default(); MAX_BASES];
-        let p = self.profile(ctx, a.read.arm, &mut scratch);
-        let pair = (p.baseline, p.loss(a.read.arm, &a.keys));
-        a.physical.set(Some(pair));
-        pair
-    }
-
     pub(super) fn refine(
         &mut self,
         ctx: MapperRunContext<'_>,
@@ -32,7 +21,7 @@ impl Query {
             let mut scratch = [fragment::Column::default(); MAX_BASES];
             let joint = self.joint.is_some();
             let profile = if joint {
-                Some(self.profile(ctx, a.read.arm, &mut scratch))
+                Some(self.profile(ctx, &a.read, &mut scratch))
             } else if ctx.mode != AnalysisMode::Meth {
                 Some(fragment::Profile::marginal(
                     &mut scratch,
@@ -42,20 +31,12 @@ impl Query {
             } else {
                 None
             };
-            let baseline = profile.as_ref().map_or(0, |p| p.baseline);
-            let loss = if joint {
-                a.physical.get().map_or_else(
-                    || profile.as_ref().unwrap().loss(a.read.arm, &a.keys),
-                    |x| x.1,
-                )
-            } else {
-                profile
-                    .as_ref()
-                    .map_or(a.decision.exhausted_cost, |p| p.loss(a.read.arm, &a.keys))
-            };
+            let loss = profile
+                .as_ref()
+                .map_or(a.decision.exhausted_cost, |p| p.loss(a.read.arm, &a.keys));
             let a = &mut self.arms[i];
             if joint {
-                a.physical.set(Some((baseline, loss)));
+                a.physical = Some(loss);
             } else {
                 changed |= a.decision.exhausted_cost != loss;
                 a.decision.exhausted_cost = loss;
@@ -96,7 +77,7 @@ impl Query {
             {
                 let updated = p.loss(a.read.arm, &a.keys);
                 if joint {
-                    a.physical.set(Some((baseline, updated)));
+                    a.physical = Some(updated);
                 } else {
                     a.decision.exhausted_cost = updated;
                 }
@@ -108,7 +89,14 @@ impl Query {
 }
 impl Choices {
     // No new finalist or flank. Only the discovery ceiling changed.
+    pub(super) fn leading(&self) -> [Option<i32>; 2] {
+        [0, 1].map(|i| self.hits.get(i).map(|p| p.score))
+    }
     pub(super) fn refresh(&mut self, q: &Query) {
+        self.refresh_from(q, self.leading());
+    }
+
+    pub(super) fn refresh_from(&mut self, q: &Query, [best, runner]: [Option<i32>; 2]) {
         self.omitted = self.omitted.max(q.screened);
         self.unlocated = self.unlocated.max(q.screened);
         self.unseen = self.omitted;
@@ -122,19 +110,19 @@ impl Choices {
                 self.unseen = self.unseen.max(Some(q.perfect() - d.exhausted_cost));
             }
         }
-        self.one_edit = false;
-        if self.hits.first().is_some_and(|h| h.score < q.perfect()) && q.keyless_orientation() {
+        if best.is_some_and(|s| s < q.perfect()) && q.keyless_orientation() {
             self.unseen = Some(q.perfect());
             self.certified = false;
         }
-        if let (Some(best), Some(bound)) = (self.hits.first(), self.unseen.as_mut()) {
-            if (self.hits.get(1).is_some_and(|h| h.score == *bound) && best.score - *bound <= 8)
+        self.one_edit = false;
+        if let (Some(best), Some(bound)) = (best, self.unseen.as_mut()) {
+            if (runner == Some(*bound) && best - *bound <= 8)
                 || q.arms
                     .iter()
                     .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8)
             {
                 self.one_edit = true;
-                *bound = (*bound).max(best.score - MARGIN + 1);
+                *bound = (*bound).max(best - MARGIN + 1);
             }
         }
     }
