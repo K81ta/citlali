@@ -23,6 +23,9 @@ use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{
     BismarkCoverageConfig, EvidenceBuilder, MolecularMethylationConsumer,
 };
+pub use crate::methylation::non_conversion::{
+    NonConversionContext, NonConversionFilter, NonConversionRate,
+};
 pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::BamInput;
