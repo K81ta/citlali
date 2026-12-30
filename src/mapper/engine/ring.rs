@@ -167,11 +167,7 @@ impl Slot {
         // inadmissible representative-only stop here.
         self.schedule.prepare(
             self.keys.items(),
-            if query.priority.is_some() {
-                priority
-            } else {
-                query.penalties()
-            },
+            query.priority.is_none().then(|| query.penalties()),
         );
     }
 

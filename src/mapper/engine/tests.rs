@@ -160,7 +160,7 @@ fn priority_masks_and_incremental_certificates_match_full_rescans() {
             if n % 2 == 0 {
                 keys.order_by_cost(&[8; MAX_BASES]);
             }
-            schedule.prepare(keys.items(), &costs[..n]);
+            schedule.prepare(keys.items(), Some(&costs[..n]));
             loop {
                 let expected = keys
                     .items()
@@ -190,7 +190,7 @@ fn priority_masks_and_incremental_certificates_match_full_rescans() {
                 ][random(&mut seed) % 3];
                 keys.mark(i, status);
                 let mut full = Schedule::default();
-                full.prepare(keys.items(), &costs[..n]);
+                full.prepare(keys.items(), Some(&costs[..n]));
                 assert_eq!(
                     schedule.update(keys.items(), i, model),
                     full.losses(keys.items(), model),
@@ -202,7 +202,7 @@ fn priority_masks_and_incremental_certificates_match_full_rescans() {
 
 fn disjoint_cost(keys: &[Key], penalties: &[u8]) -> i32 {
     let mut schedule = Schedule::default();
-    schedule.prepare(keys, penalties);
+    schedule.prepare(keys, Some(penalties));
     schedule.losses(keys, MODEL).0
 }
 
@@ -275,7 +275,7 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
     keys[0] = Key::interval(0, 17, ExaminedComplete);
     assert_eq!(disjoint_cost(&keys, &penalties), 19);
     let mut schedule = Schedule::default();
-    schedule.prepare(&keys, &penalties);
+    schedule.prepare(&keys, Some(&penalties));
     let mut decide = |model: Model, second, residual, overflow| {
         model.decide(
             schedule.losses(&keys, model),
@@ -542,7 +542,7 @@ fn sequential(
         let mut scores: Vec<i32> = candidates.iter().map(|&(_, score)| score).collect();
         scores.sort_unstable_by(|a, b| b.cmp(a));
         let mut schedule = Schedule::default();
-        schedule.prepare(keys.items(), query.penalties());
+        schedule.prepare(keys.items(), Some(query.penalties()));
         let certificate = MODEL.decide(
             schedule.losses(keys.items(), MODEL),
             scores.first().copied(),

@@ -93,8 +93,7 @@ impl Pipeline {
             .max(pairs)
             .max(fragment_limit() * size_of::<Hypothesis>());
         let posting = (joint_extra + candidates + extension.max(refine)) * size_of::<Candidate>()
-            + (candidates + joint_extra) * size_of::<i64>()
-            + 8 * size_of::<RepeatPlan>();
+            + (candidates + joint_extra) * size_of::<i64>();
         // Up to sixteen finalists, plus contig edge fragments or
         // local diagonals from the bounded set of rescued hits.
         let diagonals = mate_limit() + 16.max(scaled(8, 4));

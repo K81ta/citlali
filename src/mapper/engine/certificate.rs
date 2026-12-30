@@ -30,7 +30,7 @@ impl Schedule {
     /// Starts and dependency ends advance together for extracted keys.
     /// Thus one cursor supplies each predecessor, including dependencies
     /// ending at this start. Also handle synthetic keys ordered by end only.
-    pub(crate) fn prepare(&mut self, keys: &[Key], penalties: &[u8]) {
+    pub(crate) fn prepare(&mut self, keys: &[Key], penalties: Option<&[u8]>) {
         debug_assert!(keys.is_sorted_by_key(|k| k.dependency_end()));
         self.prefix[..=keys.len()].fill([0; 2]);
         let mut previous = 0;
@@ -42,10 +42,9 @@ impl Schedule {
                 previous += 1;
             }
             item.predecessor = previous as u8;
-            item.min_edit_cost = *penalties[key.start()..key.dependency_end()]
-                .iter()
-                .min()
-                .unwrap();
+            item.min_edit_cost = penalties.map_or(key.min_quality, |p| {
+                *p[key.start()..key.dependency_end()].iter().min().unwrap()
+            });
         }
     }
 

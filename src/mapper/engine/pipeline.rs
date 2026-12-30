@@ -9,7 +9,7 @@ use super::keys::{Key, Status};
 use super::residual::{self, Diagonal};
 use super::ring::{Config, Decision, Ring, DNA_PAIR_SLACK};
 use super::stats::Events;
-use super::verify::{CostProfile, Outcome, Prepared};
+use super::verify::{Outcome, Prepared};
 use super::{fragment, overlap};
 use super::{Arm, GenomicOrientation, Penalties, MAX_BASES};
 use crate::fragment::{FragmentEvidenceView, FragmentInterpretation};
@@ -30,6 +30,10 @@ mod geometry;
 #[cfg(test)]
 mod oracle;
 mod pairs;
+mod postings;
+use postings::{arm_budget, continuation_budget};
+#[cfg(test)]
+use postings::{disjoint_runs, RepeatPlan, MAX_TARGET};
 mod refine;
 
 const MARGIN: i32 = 6;
@@ -79,6 +83,10 @@ pub(super) const COSTS: Penalties = {
     }
     out
 };
+
+fn search_index(ctx: MapperRunContext<'_>, arm: Arm) -> &crate::search::SearchIndex {
+    ctx.index.iter().find(|s| s.space() == arm.space()).unwrap()
+}
 
 fn prepare_query(arm: Arm, bases: &[u8], phred: &[u8], costs: &Penalties) -> Prepared {
     if arm.chemistry == ChemistryComparison::Dna && bases.contains(&b'N') {
@@ -193,495 +201,9 @@ struct Search {
     continued: usize,
 }
 
-const MAX_TARGET: usize = 32;
-
-fn continuation_budget() -> usize {
-    scaled(4096, 16)
-}
-
-// A failed whole-read proof should leave room to explore both flanks
-// of either mate. Non-directional arms have this allowance independently.
-fn arm_budget() -> usize {
-    scaled(1024, 16)
-}
-
-// Each suffix pays only for postings that have not already been examined.
-// The successor of a selected key is the first disjoint start. Dependency
-// ends are monotone, so one reverse cursor suffices for every DP row.
-fn disjoint_runs(keys: &[Key], costs: &[usize], target: usize, joint: bool) -> (usize, u128) {
-    debug_assert!(target <= MAX_TARGET && keys.len() <= MAX_KEYS);
-    let mut dp = [[usize::MAX; MAX_TARGET + 1]; MAX_KEYS + 1];
-    dp[keys.len()][0] = 0;
-    let mut next = keys.len();
-    let mut successors = [0; MAX_KEYS];
-    let mut weights = [0; MAX_KEYS];
-    for (i, key) in keys.iter().enumerate().rev() {
-        while next > i + 1 && keys[next - 1].start() >= key.dependency_end() {
-            next -= 1;
-        }
-        successors[i] = next;
-        let weight = if joint {
-            usize::from(key.min_quality)
-        } else {
-            usize::from(COSTS[usize::from(key.min_quality)])
-        };
-        weights[i] = weight;
-        dp[i][0] = 0;
-        for t in 1..=target {
-            let take = costs[i].saturating_add(dp[next][t.saturating_sub(weight)]);
-            dp[i][t] = dp[i + 1][t].min(take);
-        }
-    }
-    let mut selected = 0;
-    let mut remaining = target;
-    let mut i = 0;
-    while remaining != 0 && i < keys.len() {
-        if dp[i][remaining] == dp[i + 1][remaining] {
-            i += 1;
-        } else {
-            if keys[i].status == Status::CappedRepeat {
-                selected |= 1 << i;
-            }
-            remaining = remaining.saturating_sub(weights[i]);
-            i = successors[i];
-        }
-    }
-    (dp[0][target], selected)
-}
-
 type Run = (usize, Range<usize>);
 
-#[derive(Default)]
-struct RepeatPlan {
-    arm: usize,
-    selected: u128,
-    cost: usize,
-}
-
-impl RepeatPlan {
-    fn fit(&mut self, runs: &[Run], budget: usize) {
-        if self.cost <= budget {
-            return;
-        }
-        let limit = budget.min(arm_budget());
-        self.cost = 0;
-        self.selected = 0;
-        for (i, run) in runs {
-            if run.len() > limit - self.cost {
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::anchor_budget_reached();
-                break;
-            }
-            self.cost += run.len();
-            self.selected |= 1 << i;
-        }
-    }
-}
-
-#[derive(Default)]
-struct Continuation {
-    plans: Vec<RepeatPlan>,
-    cost: usize,
-    limited: bool,
-}
-
-impl Continuation {
-    fn priority(&self) -> (bool, usize) {
-        (self.limited, self.cost)
-    }
-}
-
-impl Search {
-    fn has_split_rivals(&self) -> bool {
-        self.decision.capped || self.split_pruned != 0
-    }
-
-    fn needs_work(&self) -> bool {
-        self.decision.capped && !self.decision.overflow && !self.decision.certificate.certified
-    }
-
-    fn loss(&self) -> Option<i32> {
-        self.candidates
-            .iter()
-            .filter(|c| c.state == State::Scored)
-            .map(|c| -c.score)
-            .min()
-    }
-
-    // The ring already resolved every capped tag. Only a genuinely
-    // unvisited key can require another directory lookup.
-    fn price(&mut self, ctx: MapperRunContext<'_>, pending: bool) {
-        if pending && self.keys.iter().any(|k| k.status == Status::Pending) {
-            let index = ctx
-                .index
-                .iter()
-                .find(|s| s.space() == self.read.arm.space())
-                .unwrap();
-            self.runs.reserve_exact(
-                self.keys
-                    .iter()
-                    .filter(|k| k.status == Status::Pending)
-                    .count(),
-            );
-            for (i, k) in self
-                .keys
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, k)| k.status == Status::Pending)
-            {
-                let word = k.permuted();
-                let run = index.isolate_tag_range(index.bucket_range(word), index.tag(word));
-                self.runs.push((i, run));
-                k.status = Status::CappedRepeat;
-            }
-        }
-        self.runs.sort_unstable_by_key(|(i, r)| (r.len(), *i));
-    }
-
-    #[cfg(test)]
-    fn defer_fixture(&mut self, ctx: MapperRunContext<'_>) {
-        self.runs.clear();
-        for k in &mut self.keys {
-            if k.status == Status::CappedRepeat {
-                k.status = Status::Pending;
-            }
-        }
-        self.price(ctx, true);
-    }
-
-    fn discover(&mut self, arm: usize, loss: i32, budget: usize, joint: bool) -> RepeatPlan {
-        let mut costs = [0; MAX_KEYS];
-        for (i, k) in self.keys.iter().enumerate() {
-            if k.status == Status::Pending {
-                costs[i] = usize::MAX;
-            }
-        }
-        for (i, run) in &self.runs {
-            costs[*i] = run.len();
-        }
-        let target = (loss + MARGIN).max(9) as usize;
-        let (cost, selected) = if target <= MAX_TARGET {
-            disjoint_runs(&self.keys, &costs, target, joint)
-        } else {
-            (usize::MAX, 0)
-        };
-        let mut plan = RepeatPlan {
-            arm,
-            selected,
-            cost,
-        };
-        plan.fit(&self.runs, budget);
-        plan
-    }
-
-    // Start with all affordable intervals, then withdraw expensive ones
-    // while preserving the strongest attainable margin. A complete finite
-    // search can also close an arm whose interval bound alone is too loose.
-    fn select(
-        &self,
-        profile: Option<&fragment::Profile<'_>>,
-        targets: [i32; 2],
-        budget: usize,
-    ) -> RepeatPlan {
-        let mut plan = RepeatPlan::default();
-        for (i, r) in &self.runs {
-            if r.len() > budget - plan.cost {
-                break;
-            }
-            plan.selected |= 1 << i;
-            plan.cost += r.len();
-        }
-        let all = plan.selected.count_ones() as usize == self.runs.len();
-        if plan.selected != 0
-            && let Some(p) = profile
-        {
-            let mut prove = p.planner(self.read.arm, &self.keys);
-            let possible = prove(plan.selected);
-            for target in targets {
-                if possible >= target {
-                    for (i, r) in self.runs.iter().rev() {
-                        let bit = 1 << i;
-                        if plan.selected & bit != 0 && prove(plan.selected ^ bit) >= target {
-                            plan.selected ^= bit;
-                            plan.cost -= r.len();
-                        }
-                    }
-                    return plan;
-                }
-                if all {
-                    break;
-                }
-            }
-        }
-        if all {
-            plan
-        } else {
-            RepeatPlan::default()
-        }
-    }
-
-    // Both discovery and margin refinement advance these exact cursors.
-    // Verify a surviving start on this pass, keep it for ranking, and
-    // leave the suffix pending if candidate storage fills. Never credit a
-    // key until its final posting was consumed.
-    fn consume(
-        &mut self,
-        ctx: MapperRunContext<'_>,
-        bases: &[u8],
-        plan: &RepeatPlan,
-        floor: i32,
-        quota: &mut usize,
-    ) -> SearchResult<usize> {
-        let index = ctx
-            .index
-            .iter()
-            .find(|s| s.space() == self.read.arm.space())
-            .unwrap();
-        let query = &self.read;
-        let costs = CostProfile::new(query);
-        let neutral = ctx.mode == AnalysisMode::Meth;
-        let strict = floor > 24;
-        let mut both =
-            (strict && neutral).then(|| super::verify::NeutralProfile::new(query, ctx.reference));
-        let n = bases.len() as u64;
-        let limit = (2 * n as i32 - floor).max(0) as u32;
-        let mut contigs = crate::search::ContigCursor::new(ctx.reference);
-        let mut extra = Vec::new();
-        let mut spent = 0;
-        let cap = (*quota).min(plan.cost);
-        let mut prior = Vec::new();
-        let mut compact = |extra: &mut Vec<Candidate>| {
-            if prior.is_empty() {
-                prior.reserve_exact(self.candidates.len());
-                prior.extend(
-                    self.candidates
-                        .iter()
-                        .filter(|c| c.state != State::Pruned)
-                        .map(|c| c.projected_start),
-                );
-                prior.sort_unstable();
-            }
-            extra.sort_unstable_by_key(|c| c.projected_start);
-            extra.dedup_by_key(|c| c.projected_start);
-            let mut rest = prior.as_slice();
-            extra.retain(|c| {
-                while let Some((&x, next)) = rest.split_first() {
-                    if x >= c.projected_start {
-                        return x != c.projected_start;
-                    }
-                    rest = next;
-                }
-                true
-            });
-        };
-        'runs: for (k, range) in &mut self.runs {
-            if plan.selected & (1 << *k) == 0 {
-                continue;
-            }
-            let empty = range.start == range.end;
-            let offset = self.keys[*k].start();
-            let reverse = offset * 2 < bases.len();
-            // Pipeline independent reference reads across a block of
-            // postings. Neutral candidates are fetched during ranking.
-            const AHEAD: usize = 24;
-            let mut starts = [0; AHEAD];
-            let decode = |i: usize| {
-                let x = index.projected_at(i, offset)?;
-                if (strict || !neutral) && x >= 0 {
-                    if strict {
-                        let p = x as u64 + if reverse { n.saturating_sub(24) } else { 0 };
-                        ctx.reference.prefetch(p);
-                        ctx.reference.prefetch(p + 23);
-                    } else {
-                        super::ring::prefetch_window(ctx.reference, x, n as usize);
-                    }
-                }
-                SearchResult::Ok(x)
-            };
-            for (slot, i) in starts.iter_mut().zip(range.clone()) {
-                *slot = decode(i)?;
-            }
-            let mut slot = 0;
-            while range.start < range.end {
-                let x = starts[slot];
-                if range.len() > AHEAD {
-                    starts[slot] = decode(range.start + AHEAD)?;
-                }
-                slot = if slot + 1 == AHEAD { 0 } else { slot + 1 };
-                let score = if x < 0 {
-                    None
-                } else if !neutral {
-                    costs
-                        .score(
-                            ctx.reference,
-                            &mut contigs,
-                            x as u64,
-                            limit,
-                            strict && reverse,
-                        )
-                        .map(|loss| (-(loss as i32), State::Scored))
-                } else if (strict
-                    && !costs.can_reach(ctx.reference, x as u64, limit, true, reverse))
-                    || contigs.locate(x as u64, n).is_none()
-                {
-                    None
-                } else {
-                    // The ranker evaluates both chemistries and the raw
-                    // flanks. Keep irregular windows for its scalar fallback.
-                    (!both
-                        .as_mut()
-                        .and_then(|p| p.score(x, floor))
-                        .is_some_and(|s| s[0].max(s[1]) < floor))
-                    .then_some((0, State::Pending))
-                };
-                if let Some((score, state)) = score {
-                    if extra.len() == cap {
-                        compact(&mut extra);
-                        if extra.len() == cap {
-                            #[cfg(feature = "diagnostics")]
-                            crate::diagnostics::anchor_budget_reached();
-                            break 'runs;
-                        }
-                    }
-                    if extra.is_empty() && extra.capacity() == 0 {
-                        extra.reserve_exact(cap);
-                    }
-                    extra.push(Candidate {
-                        projected_start: x,
-                        arm: self.read.arm,
-                        score,
-                        state,
-                        trim: 0,
-                    });
-                } else {
-                    self.split_pruned |= 1 << *k;
-                }
-                spent += 1;
-                range.start += 1;
-            }
-            self.keys[*k].status = if empty {
-                Status::BrokenZeroHits
-            } else {
-                Status::ExaminedComplete
-            };
-        }
-        if !extra.is_empty() {
-            compact(&mut extra);
-            self.candidates.retain(|c| {
-                c.state != State::Pruned
-                    || extra
-                        .binary_search_by_key(&c.projected_start, |e| e.projected_start)
-                        .is_err()
-            });
-            if !neutral {
-                extra.sort_unstable_by_key(|c| (Reverse(c.score), c.projected_start));
-                if let Some(best) = extra.first()
-                    && self.loss().is_none_or(|loss| best.score > -loss)
-                {
-                    self.decision.residual = best.score != 0;
-                }
-            }
-            *quota -= extra.len();
-            self.candidates.reserve_exact(extra.len());
-            self.candidates.extend(extra);
-        }
-        self.runs
-            .retain(|(i, _)| self.keys[*i].status == Status::CappedRepeat);
-        self.continued += spent;
-        self.physical = None;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.decision.words[2] += spent;
-        }
-        self.decision.capped = !self.runs.is_empty();
-        self.decision.repeat_count = self
-            .runs
-            .iter()
-            .map(|(_, run)| run.len())
-            .min()
-            .unwrap_or(0);
-        if self.decision.capped {
-            self.decision.exhausted_cost =
-                super::certificate::disruption_cost(&self.keys, 0..bases.len(), query.penalties());
-        } else {
-            self.decision.rescue = Default::default();
-        }
-        Ok(spent)
-    }
-}
-
 impl Query {
-    fn continue_independently(&mut self, ctx: MapperRunContext<'_>) -> SearchResult<()> {
-        let perfect = self.perfect();
-        for (i, s) in self.arms.iter_mut().enumerate() {
-            let loss = s.loss().unwrap_or(perfect);
-            if !s.needs_work() || s.decision.exhausted_cost >= (loss + MARGIN).max(9) {
-                continue;
-            }
-            s.price(ctx, false);
-            let plan = s.discover(i, loss, arm_budget(), self.joint.is_some());
-            if plan.selected != 0 {
-                s.consume(ctx, &self.bases, &plan, 24, &mut arm_budget())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn continuation(&mut self, ctx: MapperRunContext<'_>) -> Continuation {
-        debug_assert_ne!(ctx.mode, AnalysisMode::Meth);
-        let mut plan = Continuation::default();
-        if !self.arms.iter().any(Search::needs_work) {
-            return plan;
-        }
-        let incumbent = self.arms.iter().filter_map(Search::loss).min();
-        if ctx.mode == AnalysisMode::Dna
-            && incumbent.is_some_and(|loss| loss > 8)
-            && self.raw.len() >= 48
-        {
-            return plan;
-        }
-        let loss = incumbent.unwrap_or(self.perfect());
-        let budget = continuation_budget();
-        for (i, s) in self.arms.iter_mut().enumerate() {
-            if s.needs_work() && s.decision.exhausted_cost < (loss + MARGIN).max(9) {
-                s.price(ctx, false);
-                let arm = s.discover(i, loss, budget, self.joint.is_some());
-                if arm.selected == 0 {
-                    plan.limited = true;
-                } else {
-                    plan.cost += arm.cost;
-                    plan.plans.push(arm);
-                }
-            }
-        }
-        plan.limited |= plan.cost > budget;
-        plan.plans.sort_unstable_by_key(|a| (a.cost, a.arm));
-        plan
-    }
-
-    fn extend(
-        &mut self,
-        ctx: MapperRunContext<'_>,
-        plan: Continuation,
-        budget: &mut usize,
-    ) -> SearchResult<bool> {
-        #[cfg(feature = "diagnostics")]
-        if plan.limited || plan.cost > *budget {
-            crate::diagnostics::anchor_budget_reached();
-        }
-        let mut changed = false;
-        for mut arm in plan.plans {
-            let s = &mut self.arms[arm.arm];
-            arm.fit(&s.runs, *budget);
-            if arm.selected != 0 {
-                let mut quota = arm.cost;
-                *budget -= s.consume(ctx, &self.bases, &arm, 24, &mut quota)?;
-                changed = true;
-            }
-        }
-        Ok(changed)
-    }
-
     fn with_capacity(n: usize) -> Self {
         Self {
             bases: Vec::with_capacity(n),
@@ -1089,7 +611,7 @@ impl Pipeline {
                     orientation,
                     chemistry,
                 };
-                let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
+                let index = search_index(ctx, arm);
                 reads.clear();
                 ids.clear();
                 incumbents.clear();
@@ -1625,7 +1147,7 @@ impl Pipeline {
                     orientation,
                     chemistry: crate::mapper::record::chemistry_comparison(comparison),
                 };
-                let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
+                let index = search_index(ctx, arm);
                 let mut starts = Vec::with_capacity(config().candidate_cap);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2369,7 +1891,7 @@ impl Pipeline {
                     .min(contig.base_length - 1)
             };
         let sub = prepare_query(arm, &q.bases[r.clone()], &q.phred[r.clone()], &COSTS);
-        let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
+        let index = search_index(ctx, arm);
         let hits = self.corridor.rescue(ctx.reference, index, &sub, pos, gap);
         if hits.is_empty() {
             return false;
@@ -2510,7 +2032,7 @@ impl Pipeline {
                 continue;
             }
             let query = &a.read;
-            let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
+            let index = search_index(ctx, arm);
             if found.unseen.is_some() || a.continued > 0 {
                 let floor = found
                     .hits
@@ -2705,12 +2227,7 @@ impl Pipeline {
         events: &mut Events,
         evidence: FragmentEvidenceView<'_, '_>,
     ) -> SearchResult<Choices> {
-        if ctx.mode == AnalysisMode::Meth {
-            q.continue_independently(ctx)?;
-        } else {
-            let plan = q.continuation(ctx);
-            q.extend(ctx, plan, &mut continuation_budget())?;
-        }
+        q.extend_alone(ctx)?;
         let mut choices = self.place(q, ctx, events)?;
         let Some(joint) = &q.joint else {
             return Ok(choices);
@@ -2897,8 +2414,8 @@ impl Pipeline {
         }
         let mut budget = continuation_budget();
         if ctx.mode == AnalysisMode::Meth {
-            q1.continue_independently(ctx)?;
-            q2.continue_independently(ctx)?;
+            q1.extend_alone(ctx)?;
+            q2.extend_alone(ctx)?;
         }
         let mut placements = [self.place(q1, ctx, events)?, self.place(q2, ctx, events)?];
         for (p, extra) in placements.iter_mut().zip(nominated) {
@@ -3786,7 +3303,7 @@ mod tests {
         };
         for remaining in [1, 0] {
             let mut quota = 1;
-            assert_eq!(s.consume(ctx, &q.bases, &plan, 100, &mut quota).unwrap(), 1);
+            assert_eq!(s.consume(ctx, &plan, 100, &mut quota).unwrap(), 1);
             assert_eq!(quota, 0);
             assert_eq!(s.decision.capped, remaining != 0);
             assert_eq!(s.runs.iter().map(|r| r.1.len()).sum::<usize>(), remaining);
