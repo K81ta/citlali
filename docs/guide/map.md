@@ -45,6 +45,17 @@ citlali run meth -r refs/genome -1 R1.fastq.gz -2 R2.fastq.gz \
 
 The default outputs include an indexed BAM and strand-specific CpG coverage. Review the [M-bias profiles](read-ends.md) before choosing an exclusion for end repair. When a base still aligns reliably, you can exclude its methylation evidence later.
 
+### Optional molecule filtering
+
+By default CITLALI reports CH and CpY retention and keeps every selected representative. Review [retention and controls](results.md#interpret-molecule-retention) before enabling a filter. For a library where the default CH rule is appropriate, use the following command.
+
+```sh
+citlali run meth -r refs/genome -1 R1.fastq.gz -2 R2.fastq.gz \
+  -d directional --filter-non-conversion -o results/libA-filtered
+```
+
+This excludes a molecule from methylation counts when it has at least five retained CH calls and at least 50% CH retention. Include at least one methylation product if you set `--emit`. You may include BAM alongside it.
+
 ### Combining lanes
 
 List all lanes of the same library together so that duplicate marking spans lanes. Keep the order identical after `-1` and `-2`. Process independently prepared libraries separately, even if they share a donor.

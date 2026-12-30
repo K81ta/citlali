@@ -115,6 +115,10 @@ impl Fixture {
                 emit: Some(emit.iter().copied().collect()),
                 mbias_report: true,
                 grouping_override,
+                non_conversion_filter: Some(citlali::workflow::NonConversionFilter {
+                    min_rate: "20%".parse().unwrap(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             Default::default(),
@@ -153,6 +157,15 @@ fn low_memory_falls_back_to_sorting_without_changing_the_outputs() {
             let [array, sorted] = [&array, &sorted].map(|out| fs::read(out.join(&file)).unwrap());
             assert!(array == sorted, "{file} differs");
         }
+        let qc = array_report
+            .execution_summary
+            .methylation_details
+            .as_ref()
+            .unwrap()
+            .non_conversion
+            .as_ref()
+            .unwrap();
+        assert!(qc.applied_filter.as_ref().unwrap().excluded_representatives > 0);
         // Only the large budget has held the counts of all CpGs.
         let counts = 16
             * array_report
@@ -205,7 +218,7 @@ fn only_a_cx_report_counts_the_sites_of_other_contexts() {
 
     // Everything but those sites is the same, and follows from the CpG table.
     let [without, with] = [&without, &with].map(|r| &r["execution_summary"]["methylation_details"]);
-    for field in ["site_depth_histogram", "cpg_coverage"] {
+    for field in ["site_depth_histogram", "cpg_coverage", "non_conversion"] {
         assert_eq!(without[field], with[field]);
     }
     let cpgs: Vec<_> = (0..fixture.genome.len() - 1)

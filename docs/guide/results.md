@@ -22,6 +22,27 @@ Use the methylated (M) and unmethylated (U) counts in each context. The reported
 
 Look up controls by name in `execution_summary.per_contig.contigs` in the JSON. Compare control depth as well as rates. A missing control or zero calls gives no conversion estimate.
 
+### Interpret molecule retention
+
+**Molecule non-conversion** flags representatives with at least five retained calls and at least 50% retention. The fixed comparison stays the same in every export. CH covers CHG and CHH, while CpY uses only resolved CC and CT. Excluding CpA from the test can raise or lower the rate. For example, five retained CA calls and five converted CT calls give 50% CH retention and 0% CpY retention. Five retained CT calls and six converted CA calls give about 45% CH and 100% CpY.
+
+Genuine non-CpG methylation can produce high retention, including at CC or CT. Compare the tissue, protocol and controls before attributing the signal to conversion. Filtering also removes calls from controls and can inflate apparent conversion efficiency. Estimate it from the unfiltered data first.
+
+Use matched exports to measure the effect. A saved fragment archive preserves placements and grouping settings. The filter is never saved, so each export starts with filtering off.
+
+```sh
+citlali export results/libA/mapping.citlali-fragments -r refs/genome \
+  -e coverage,cx-report,pat -o results/libA-unfiltered
+citlali export results/libA/mapping.citlali-fragments -r refs/genome \
+  -e coverage,cx-report,pat --filter-non-conversion \
+  --non-conversion-context cpy --non-conversion-min-rate 70% \
+  --non-conversion-min-retained 5 -o results/libA-cpy
+```
+
+The rate accepts positive fixed-point decimals up to 1 or explicit percentages up to 100%, such as `.7`, `0.70` or `70%`. Use digits after a decimal point and omit signs, exponents and spaces. After dropping trailing fractional zeros and allowing two extra decimal places for percentages, at most 38 places are supported. The reduced numerator and denominator must fit unsigned 64-bit integers. The minimum retained count is a positive integer in the same range. All three overrides require `--filter-non-conversion`.
+
+Compare **Removed M** and **Removed U** for each context with changes in coverage. The histogram omits molecules with fewer than five callable sites. A custom minimum below five can still exclude one of those molecules. See the [JSON field definitions](../reference/outputs.md#molecule-non-conversion).
+
 ### Duplication and depth
 
 The duplicate percentage uses fragments eligible for grouping. Check how many were eligible, how many groups remain and how many CpGs have sufficient molecular depth for your analysis. Deep read coverage can come from repeated sequencing of a small number of molecules. For assays with fixed boundaries, review the [RRBS guidance](map.md#rrbs) before interpreting apparent duplication.

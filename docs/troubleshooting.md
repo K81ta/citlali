@@ -8,6 +8,10 @@ The first column gives searchable excerpts. Paths, record numbers and format ver
 
 | Error text | Likely cause | Fix |
 | --- | --- | --- |
+| `--filter-non-conversion` required | A threshold or context was supplied alone. | Enable the filter explicitly or remove all overrides for QC alone. |
+| `requires a methylation library and at least one methylation output` | A DNA archive or BAM-only output was selected. | Use a methylation archive and include a product such as `coverage`. |
+| `expected a positive decimal` or `rate is too precise` | The rate is out of range or cannot be represented exactly. | Use `0.5` or `50%` for one half. Bare `50` is out of range. |
+| `expected a positive integer` | The retained count is zero, signed, fractional or too large. | Use digits only, for example `5`. |
 | `output already exists` | The destination contains results or is a file. | Give `-o` a new or empty directory. Keep earlier results for comparison. |
 | `unsupported prepared reference format` | The executable cannot read this generation of reference. | [Prepare a new directory](install.md#upgrade-a-prepared-reference) from the original FASTA. |
 | `cannot read search index` | The selected mode's index is missing or inaccessible. | Check `-r`, permissions and the indicated file. Rebuild with `-i meth` or `-i dna` if omitted. |
@@ -18,6 +22,12 @@ The first column gives searchable excerpts. Paths, record numbers and format ver
 | `only bam can be written for a DNA library` | The requested output requires converted reads. | Use `--emit bam` for ordinary DNA. For converted DNA, check the original mapping mode. |
 | `FragmentRecord artifact reference mismatch` | The saved mapping and reference disagree. | Find the original reference, including control sequences and contig order. |
 | `this fragment file uses format` | The archive was written with an incompatible release. | Export with the producing release or remap the FASTQs. |
+
+## Check unexpectedly low methylation coverage
+
+Check **Evaluated** and **Excluded** under methylation. If all representatives were excluded, coverage and PAT can be empty even with a populated BAM and unchanged M-bias. The CpG report still lists reportable reference positions with zero counts. Re-export without any filter options to recover unfiltered methylation from the archive.
+
+A large **<5 sites** count means many representatives have little callable evidence. Compare CH and CpY, read lengths, excluded ends and placement confidence. These molecules remain in the denominator of the fixed flagged shares. Inspect [matched exports](guide/results.md#interpret-molecule-retention) before adjusting thresholds.
 
 ## Size a cluster job
 

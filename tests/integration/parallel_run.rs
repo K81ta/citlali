@@ -76,7 +76,7 @@ fn prepared_run_matches_serial_across_threads_and_optional_products() {
         ],
     );
     for paired in [false, true] {
-        for mask in 0..8 {
+        for mask in 0..16 {
             let mut reference: Option<BTreeMap<String, Vec<u8>>> = None;
             for threads in ["1", "2", "8"] {
                 let out = format!("out-{threads}");
@@ -108,6 +108,15 @@ fn prepared_run_matches_serial_across_threads_and_optional_products() {
                     if (mask & (1 << bit)) != 0 {
                         args.push(flag);
                     }
+                }
+                if mask & 8 != 0 {
+                    args.extend([
+                        "--filter-non-conversion",
+                        "--non-conversion-min-rate",
+                        "1%",
+                        "--non-conversion-min-retained",
+                        "1",
+                    ]);
                 }
                 invoke(root, &args);
                 let current = outcomes(&root.join(out));

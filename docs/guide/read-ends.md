@@ -25,6 +25,8 @@ Lengths are in bases, in raw sequencing order. One number applies to both mates.
 
 Ignore lengths start after trimming. For example, `--trim 4,0 --ignore 2,0` removes the first four bases of R1 from placement and excludes its first six bases from methylation. R2 is unchanged.
 
+Trim and ignore windows also affect [molecule retention](results.md#interpret-molecule-retention). The caller combines the remaining evidence from both mates before testing the molecule. The M-bias profiles show observations before these counting exclusions and before molecule filtering. Calibration uses its own CpG calls and has no non-conversion filter.
+
 ### Choose the origin for a 3′ length
 
 - **`--end-3p read`** is the default. Count back from the last template base in every read, before any recognized adapter. Use this for a problem at the tail of each read.
