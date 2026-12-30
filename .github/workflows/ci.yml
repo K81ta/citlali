@@ -78,13 +78,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/picard.jar
           key: picard-3.5.0-${{ env.PICARD_SHA256 }}
-      - name: Download and verify Picard
+      - name: Download Picard
         if: steps.picard.outputs.cache-hit != 'true'
         run: |
           curl --fail --silent --show-error --location --retry 3 \
             https://github.com/broadinstitute/picard/releases/download/3.5.0/picard.jar \
             --output "$RUNNER_TEMP/picard.jar"
-          echo "$PICARD_SHA256  $RUNNER_TEMP/picard.jar" | sha256sum --check
+      - name: Verify downloaded or cached Picard
+        run: echo "$PICARD_SHA256  $RUNNER_TEMP/picard.jar" | sha256sum --check
       - name: Validate BAM interoperability
         run: |
           python3 tests/bam_interop.py target/debug/citlali "$RUNNER_TEMP/picard.jar"
@@ -123,6 +124,26 @@ jobs:
           --volume "$PWD:/docs" --workdir /docs
           zensical/zensical:0.1.7@sha256:15a49523da2c9c2b306f7aa757ce97dbfab7b7aede0fc157e322a2013c01f75c build --strict --clean
 
+  dependencies:
+    name: Dependency policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install cargo-deny 0.22.3
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive.tar.gz" -o deny.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tar.gz" | sha256sum --check
+          tar -xzf deny.tar.gz "$archive/cargo-deny"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - run: cargo deny --workspace --locked check licenses bans sources
+
   minimum-rust:
     name: CLI on the minimum Rust version
     runs-on: ubuntu-24.04
@@ -153,7 +174,7 @@ jobs:
 
   # Keep the existing required check. A skipped or cancelled job must not pass it.
   test:
-    needs: [rust, diagnostics, minimum-rust, docs]
+    needs: [rust, diagnostics, minimum-rust, docs, dependencies]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -166,9 +187,10 @@ jobs:
           DIAGNOSTICS: ${{ needs.diagnostics.result }}
           MINIMUM_RUST: ${{ needs.minimum-rust.result }}
           DOCS: ${{ needs.docs.result }}
+          DEPENDENCIES: ${{ needs.dependencies.result }}
         run: |
           failed=0
-          for job in RUST DIAGNOSTICS MINIMUM_RUST DOCS; do
+          for job in RUST DIAGNOSTICS MINIMUM_RUST DOCS DEPENDENCIES; do
             if [[ "${!job}" != success ]]; then
               printf "%s: %s\n" "$job" "${!job}" >&2
               failed=1
