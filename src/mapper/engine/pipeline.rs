@@ -2181,6 +2181,12 @@ impl Pipeline {
                 if l.arm != r.arm || score < independent - DNA_PAIR_SLACK {
                     continue;
                 }
+                // Keep room for the first supporting join even if many
+                // weaker legal pairs sort before it in reference order.
+                let strong = !banded_sw::competitive(ceiling, score);
+                if !strong && !supported && pool.iter().any(|p| p.hits.len() + 1 >= witnesses()) {
+                    continue;
+                }
                 let at = |q: &Query, c: &Candidate| {
                     q.source(
                         reference,
@@ -2200,7 +2206,7 @@ impl Pipeline {
                 // If every such join can lose to a gap, leave nomination to
                 // ordinary placement. A single ungapped decoy cannot stand
                 // in for the unexamined affine alternatives.
-                supported |= !banded_sw::competitive(ceiling, score);
+                supported |= strong;
                 for (p, s, value) in [
                     (0, a, q1.perfect() + l.score),
                     (1, b, q2.perfect() + r.score),
@@ -3310,6 +3316,50 @@ mod tests {
             plan.cost -= 1;
         }
         assert_eq!(s.keys[0].status, Status::ExaminedComplete);
+    }
+
+    #[test]
+    fn weaker_legal_pairs_leave_room_for_support_in_either_contig_order() {
+        let mut weak = TEMPLATE.to_vec();
+        weak[5] = crate::output::complement_base(weak[5]);
+        for first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("idx");
+            let fasta = dir.path().join("ref.fa");
+            let target = if first { 0 } else { witnesses() };
+            let mut genome = Vec::new();
+            for i in 0..=witnesses() {
+                genome.extend(format!(">copy{i}\n").bytes());
+                genome.extend(if i == target { TEMPLATE } else { &weak });
+                genome.push(b'\n');
+            }
+            std::fs::write(&fasta, genome).unwrap();
+            crate::reference::prepare_reference(&fasta, &root).unwrap();
+            let reference = CanonicalReference::open(&root).unwrap();
+            let index = SearchIndex::open(&root, SearchSpace::Dna, &reference).unwrap();
+            let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+            let ctx = MapperRunContext {
+                reference: &reference,
+                index: &[index],
+                mode: AnalysisMode::Dna,
+                interpreter,
+            };
+            let batch = pair(TEMPLATE, 75, &[]);
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret(raw));
+            Pipeline::default()
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let pool =
+                Pipeline::nominate_ranges(&job.parts[0], &job.parts[1], &reference, 50).unwrap();
+            for p in pool {
+                assert!(p.hits.len() <= witnesses());
+                assert!(p
+                    .hits
+                    .iter()
+                    .any(|h| h.sources[0].contig_id == target as u64));
+            }
+        }
     }
 
     #[test]
