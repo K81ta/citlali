@@ -13,8 +13,6 @@ const ARM: Arm = Arm {
     chemistry: ChemistryComparison::C2T,
 };
 const MODEL: Model = Model {
-    perfect_score: 100,
-    max_mate_bonus: 2,
     min_open_cost: 15,
     threshold: 6,
 };
@@ -279,41 +277,32 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
     let mut decide = |model: Model, second, residual, overflow| {
         model.decide(
             schedule.losses(&keys, model).1,
-            Some(100),
+            Some(0),
             second,
             residual,
             overflow,
         )
     };
-    let c = decide(MODEL, Some(92), false, false);
-    assert_eq!((c.gapped_or_split, c.certified), (83, true));
-    assert!(!decide(MODEL, Some(93), false, false).certified);
+    let c = decide(MODEL, Some(-6), false, false);
+    assert_eq!((c.gapped_or_split, c.certified), (-19, true));
+    assert!(!decide(MODEL, Some(-5), false, false).certified);
     assert!(!decide(MODEL, None, true, false).certified);
     assert!(!decide(MODEL, None, false, true).certified);
-    assert!(
-        !decide(
+    for (min_open_cost, expected) in [(2, (-5, false)), (3, (-7, true))] {
+        let c = decide(
             Model {
-                min_open_cost: 3,
+                min_open_cost,
                 ..MODEL
             },
             None,
             false,
-            false
-        )
-        .certified
-    );
-    assert!(
-        !decide(
-            Model {
-                max_mate_bonus: 14,
-                ..MODEL
-            },
-            None,
             false,
-            false
-        )
-        .certified
-    );
+        );
+        assert_eq!((c.gapped_or_split, c.certified), expected);
+    }
+    // An unseen gapped competitor at the margin is safe, one point closer is not.
+    assert!(MODEL.decide(19, Some(-13), None, false, false).certified);
+    assert!(!MODEL.decide(19, Some(-14), None, false, false).certified);
 }
 
 #[test]
@@ -518,7 +507,7 @@ fn ring_refill_agrees_with_sequential_exact_tag_enumeration() {
             assert_eq!(certificate, decision.certificate, "read {i}");
             assert!(!decision.overflow && !decision.rescue.uncertain);
             if certificate.certified {
-                assert_eq!(expected, [(256 + i as i64 * 17, 100)]);
+                assert_eq!(expected, [(256 + i as i64 * 17, 0)]);
                 certified += 1;
             }
         },
@@ -576,7 +565,7 @@ fn sequential(
                 query.penalties(),
                 query.arm.chemistry,
             );
-            let score = MODEL.perfect_score - e.cost as i32;
+            let score = -(e.cost as i32);
             if candidates.iter().all(|&(_, s)| s < score) {
                 high = e.cost > 0;
             }
@@ -636,7 +625,7 @@ fn repeats_and_overflow_never_certify_or_lose_the_representative() {
                 );
                 assert!(table
                     .iter()
-                    .all(|c| c.projected_start % 96 == 0 && c.score == 100));
+                    .all(|c| c.projected_start % 96 == 0 && c.score == 0));
             },
         )
         .unwrap();
@@ -712,21 +701,15 @@ fn unseen_bound_covers_every_unprobed_contiguous_window() {
                 let mut scores = Vec::new();
                 for (start, window) in seq[..boundary].windows(100).enumerate() {
                     let evidence = oracle(window, query.bases(), query.penalties(), chemistry);
-                    let score = MODEL.perfect_score - evidence.cost as i32;
+                    let score = -(evidence.cost as i32);
                     scores.push(score);
                     if !table.iter().any(|c| c.projected_start == start as i64) {
-                        assert!(
-                            i64::from(score) + i64::from(MODEL.max_mate_bonus)
-                                <= i64::from(MODEL.perfect_score - decision.exhausted_cost)
-                                    + i64::from(MODEL.max_mate_bonus)
-                        );
+                        assert!(score <= -decision.exhausted_cost);
                     }
                 }
                 scores.sort_unstable_by(|a, b| b.cmp(a));
                 if decision.certificate.certified {
-                    assert!(
-                        scores[0] - scores[1] >= (MODEL.threshold + MODEL.max_mate_bonus) as i32
-                    );
+                    assert!(scores[0] - scores[1] >= MODEL.threshold as i32);
                 }
                 assert_eq!(decision.certificate.certified, i < 2);
             },
@@ -753,8 +736,6 @@ fn a_single_diagonal_can_certify_isolated_substitutions_and_a_terminal_clip() {
         .collect();
     let config = Config {
         model: Model {
-            perfect_score: 0,
-            max_mate_bonus: 0,
             min_open_cost: 8,
             threshold: 6,
         },
@@ -795,8 +776,6 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         // Only directional searches share incumbents between arms.
         isolated_errors: 2,
         model: Model {
-            perfect_score: 0,
-            max_mate_bonus: 0,
             min_open_cost: 8,
             threshold: 6,
         },
@@ -839,8 +818,6 @@ fn one_error_after_a_capped_key_probes_beyond_the_first_margin() {
         repeat_cap: 2,
         isolated_errors: 2,
         model: Model {
-            perfect_score: 0,
-            max_mate_bonus: 0,
             min_open_cost: 8,
             threshold: 6,
         },
@@ -896,17 +873,11 @@ fn dna_pruning_keeps_late_near_best_copies_for_pairing() {
         config,
         |_, table, d, _| {
             assert!(!d.certificate.certified);
-            assert!(
-                table
-                    .iter()
-                    .filter(|c| c.score == MODEL.perfect_score)
-                    .count()
-                    >= 2
-            );
+            assert!(table.iter().filter(|c| c.score == 0).count() >= 2);
             for (start, loss) in [(1800, 8), (1900, 16)] {
                 let c = table.iter().find(|c| c.projected_start == start).unwrap();
                 assert_eq!(c.state, candidates::State::Scored);
-                assert_eq!(c.score, MODEL.perfect_score - loss);
+                assert_eq!(c.score, -loss);
             }
             let far = table.iter().find(|c| c.projected_start == 2000).unwrap();
             assert_eq!(far.state, candidates::State::Pruned);

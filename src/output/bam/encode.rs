@@ -108,6 +108,22 @@ pub(super) struct BamProjectedRecord<Q = Vec<u8>> {
     pub(super) equal_best: bool,
 }
 
+fn long_cigar_placeholder<Q>(
+    record: &ProjectedRecord<Q>,
+    read_length: u32,
+    end: i64,
+) -> Result<[u32; 2], BamOutputError> {
+    let span = end
+        .checked_sub(i64::from(record.pos))
+        .ok_or_else(|| BamOutputError::Projection("CIGAR reference span overflow".to_owned()))?;
+    if read_length >= 1 << 28 || !(0..1 << 28).contains(&span) {
+        return Err(BamOutputError::Projection(
+            "long CIGAR read length or reference span exceeds 28 bits".to_owned(),
+        ));
+    }
+    Ok([read_length << 4 | SOFT_CLIP, (span as u32) << 4 | SKIP])
+}
+
 /// Encodes a record without its duplicate flag and `ZD` tag. Grouping supplies
 /// both later, so the tag comes last.
 pub(super) fn encode(
@@ -128,6 +144,11 @@ pub(super) fn encode(
     // The fixed fields count at most 65,535 operations. A longer CIGAR moves to
     // the CG tag, and two operations with the same spans take its place.
     let short_cigar = u16::try_from(record.cigar.len()).ok();
+    let placeholder = if short_cigar.is_none() {
+        Some(long_cigar_placeholder(record, read_length, end)?)
+    } else {
+        None
+    };
     let bin = if record.placed() {
         region_bin(record.pos as u32, (end - 1) as u32)
     } else {
@@ -161,12 +182,11 @@ pub(super) fn encode(
     out.extend(record.tlen.to_le_bytes());
     out.extend_from_slice(qname);
     out.push(0);
-    if short_cigar.is_some() {
-        push_cigar(&mut out, &record.cigar);
+    if let Some([clip, skip]) = placeholder {
+        out.extend(clip.to_le_bytes());
+        out.extend(skip.to_le_bytes());
     } else {
-        let span = (end - i64::from(record.pos)) as u32;
-        out.extend((read_length << 4 | SOFT_CLIP).to_le_bytes());
-        out.extend((span << 4 | SKIP).to_le_bytes());
+        push_cigar(&mut out, &record.cigar);
     }
     out.extend(record.seq.chunks(2).map(|pair| {
         let second = pair.get(1).map_or(0, |&base| base_code(base));
@@ -416,6 +436,40 @@ mod tests {
             let encoded = encode(&projected, "rg1").unwrap();
             assert!(encoded.bytes == reference(&projected), "{projected:?}");
         }
+    }
+
+    #[test]
+    fn long_cigar_lengths_must_fit_before_shifting() {
+        const LIMIT: u32 = 1 << 28;
+        let mut record = ProjectedRecord::<Vec<u8>>::default();
+        assert_eq!(
+            long_cigar_placeholder(&record, LIMIT - 1, i64::from(LIMIT - 1)).unwrap(),
+            [0xffff_fff4, 0xffff_fff3]
+        );
+        for (read, span) in [(LIMIT, 1), (1, i64::from(LIMIT)), (1, 1_i64 << 32), (1, -1)] {
+            assert!(matches!(
+                long_cigar_placeholder(&record, read, span),
+                Err(BamOutputError::Projection(_))
+            ));
+        }
+        record.pos = -1;
+        assert!(matches!(
+            long_cigar_placeholder(&record, 1, i64::MAX),
+            Err(BamOutputError::Projection(_))
+        ));
+    }
+
+    #[test]
+    fn long_cigar_span_is_checked_during_encoding() {
+        let mut cigar = [(CigarCode::M, 1), (CigarCode::D, 1)].repeat(32_768);
+        cigar[1].1 = (1 << 28) - cigar.len() as u32;
+        let mut projected = record(&cigar, 0);
+        assert!(encode(&projected, "rg1").unwrap().bytes == reference(&projected));
+        projected.record.cigar[1].len += 1;
+        assert!(matches!(
+            encode(&projected, "rg1"),
+            Err(BamOutputError::Projection(_))
+        ));
     }
 
     #[test]

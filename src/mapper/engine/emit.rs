@@ -470,7 +470,6 @@ fn confidence(
     bound: Option<i32>,
     atoms: u64,
     margin: i32,
-    rivals: usize,
 ) -> MapqEvidence {
     let score = |n| fixed_score(n, margin);
     let mut evidence = MapqEvidence::new(
@@ -483,10 +482,7 @@ fn confidence(
     {
         evidence.physical_atoms = atoms;
         evidence.aligned_atoms = atoms;
-        evidence.observed_competitors = rivals as u64;
     }
-    #[cfg(not(any(test, feature = "diagnostics")))]
-    let _ = rivals;
     evidence
 }
 
@@ -781,6 +777,7 @@ pub(crate) fn capture<'a>(
         };
         let mut close = 0;
         let mut runner = None;
+        #[cfg(any(test, feature = "diagnostics"))]
         let mut count = 0;
         for k in 0..rivals.len() {
             let other = &rivals[k];
@@ -792,7 +789,10 @@ pub(crate) fn capture<'a>(
                     Origin::of(other, evidence).is_some_and(|(other, _)| other == *key)
                 });
             if !same_origin {
-                count += 1;
+                #[cfg(any(test, feature = "diagnostics"))]
+                {
+                    count += 1;
+                }
                 runner = runner.max(Some(other.score));
             }
             // Every close retention variant is still evidence about the
@@ -813,12 +813,14 @@ pub(crate) fn capture<'a>(
             unseen_bound.max(uncertain_tail.then_some(best.score - 1)),
             best.sources.iter().map(aligned).sum(),
             margin,
-            count,
         );
         record.mapq = ev.mapq(record.equal_best_distinct_identity);
         #[cfg(any(test, feature = "diagnostics"))]
         {
-            diagnostics.fragment = Some(ev);
+            diagnostics.fragment = Some(MapqEvidence {
+                observed_competitors: count,
+                ..ev
+            });
         }
         #[cfg(feature = "diagnostics")]
         if rivals[..close].iter().any(|h| h.score == best.score)
@@ -846,14 +848,7 @@ pub(crate) fn capture<'a>(
                 .max();
             let bound = bounds[0].max(bounds[1]);
             record.search_limited |= bound.is_some();
-            let mut support = confidence(
-                best.score,
-                competitor,
-                bound,
-                aligned(selected),
-                margin,
-                count,
-            );
+            let mut support = confidence(best.score, competitor, bound, aligned(selected), margin);
             support.unresolved_competitor |= periodic_competitor(selected, reference, |role| {
                 record.raw_read(role).map(|r| r.sequence)
             });
@@ -871,7 +866,10 @@ pub(crate) fn capture<'a>(
                 };
             }
             #[cfg(any(test, feature = "diagnostics"))]
-            diagnostics.sources.push(support);
+            diagnostics.sources.push(MapqEvidence {
+                observed_competitors: count,
+                ..support
+            });
         }
         record.sources = sources;
         #[cfg(any(test, feature = "diagnostics"))]
@@ -1299,6 +1297,22 @@ mod tests {
         assert!(!a.sources[1].accepts(510));
         assert!(a.sources[1].accepts(610));
         assert_eq!(a.validate(), Ok(()));
+    }
+
+    #[test]
+    fn diagnostics_count_rivals_outside_the_winning_origin() {
+        let result = run(
+            vec![
+                pair(100, 300),
+                pair(100, 300),
+                pair(200, 400),
+                pair(300, 500),
+            ],
+            None,
+        );
+        let evidence = result.evidence();
+        assert_eq!(evidence.fragment.unwrap().observed_competitors, 2);
+        assert_eq!(evidence.sources[0].observed_competitors, 2);
     }
 
     #[test]

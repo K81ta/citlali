@@ -257,9 +257,7 @@ impl Slot {
                         && query.arm.chemistry != super::ChemistryComparison::Dna
                         && config.isolated_errors != 0
                         && len >= 100;
-                    let limit = h
-                        .second
-                        .map_or(u32::MAX, |s| config.model.perfect_score.abs_diff(s));
+                    let limit = h.second.map_or(u32::MAX, i32::unsigned_abs);
                     // A representative-only cutoff does not order joint
                     // placements. Every joint nominee needs an exact score.
                     let limit = if query.priority.is_some() {
@@ -269,13 +267,7 @@ impl Slot {
                     } else if query.arm.chemistry == ChemistryComparison::Dna
                         && let Some(best) = h.best
                     {
-                        limit.max(
-                            config
-                                .model
-                                .perfect_score
-                                .abs_diff(best)
-                                .saturating_add(DNA_PAIR_SLACK as u32),
-                        )
+                        limit.max(best.unsigned_abs().saturating_add(DNA_PAIR_SLACK as u32))
                     } else {
                         limit
                     };
@@ -294,7 +286,7 @@ impl Slot {
                                 (0, 0)
                             };
                             candidate.trim = trim;
-                            let score = config.model.perfect_score - evidence.cost as i32 + gain;
+                            let score = gain - evidence.cost as i32;
                             candidate.score = score;
                             candidate.state = State::Scored;
                             if h.best.is_none_or(|best| score > best) {
@@ -361,9 +353,7 @@ impl Slot {
                 {
                     // A discovered rival may still tie via a deletion.
                     if self.table.len() > 1
-                        && best.is_some_and(|s| {
-                            super::banded_sw::competitive(config.model.perfect_score, s)
-                        })
+                        && best.is_some_and(|s| super::banded_sw::competitive(0, s))
                     {
                         certificate.certified = false;
                     }
@@ -430,7 +420,7 @@ impl Ring {
         assert!(config.candidate_cap > 0);
         assert!(incumbents.is_empty() || incumbents.len() == reads.len());
         // Every possible penalized score must fit the compact candidate.
-        assert!(config.model.perfect_score >= i32::MIN + super::MAX_BASES as i32 * 255);
+        const { assert!(super::MAX_BASES <= i32::MAX as usize / 255) };
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {

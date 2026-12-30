@@ -43,8 +43,6 @@ const MATCH: AlignedOp = AlignedOp::Match { certain: true };
 fn config() -> Config {
     Config {
         model: Model {
-            perfect_score: 0,
-            max_mate_bonus: 0,
             min_open_cost: banded_sw::GAP_OPEN as u32,
             threshold: MARGIN as u32,
         },

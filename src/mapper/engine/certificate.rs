@@ -113,8 +113,6 @@ impl Schedule {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Model {
-    pub(crate) perfect_score: i32,
-    pub(crate) max_mate_bonus: u32,
     /// A proven lower bound on the cheapest gap, clip or split. Use zero
     /// when no positive opening cost is guaranteed.
     pub(crate) min_open_cost: u32,
@@ -129,7 +127,7 @@ pub(crate) struct Certificate {
 
 impl Model {
     /// Observed scores are lower bounds for the winner and upper bounds
-    /// for competitors. No mate evidence is assumed for the winner.
+    /// for competitors. A perfect arm scores zero before pairing.
     pub(crate) fn decide(
         self,
         gapped_cost: i32,
@@ -138,12 +136,10 @@ impl Model {
         unexplained_high_q: bool,
         overflow: bool,
     ) -> Certificate {
-        let bonus = i64::from(self.max_mate_bonus);
-        let maximum = i64::from(self.perfect_score) + bonus;
         // Capping each weight and allowing shared openings can only
         // lower the loss relative to substitutions alone.
-        let gapped_or_split = maximum - if overflow { 0 } else { i64::from(gapped_cost) };
-        let second = runner_up.map_or(i64::MIN, |s| i64::from(s) + bonus);
+        let gapped_or_split = if overflow { 0 } else { -i64::from(gapped_cost) };
+        let second = runner_up.map_or(i64::MIN, i64::from);
         let competitor = second.max(gapped_or_split);
         let certified = !unexplained_high_q
             && !overflow
