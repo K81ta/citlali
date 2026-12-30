@@ -3,6 +3,35 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { runInNewContext } = require("node:vm");
+
+// Exercise the vendored engine's option cloning and recursive updates.
+const bundle = readFileSync(join(__dirname, "../assets/echarts.min.js"), "utf8");
+const engine = runInNewContext(bundle + "\necharts", { setTimeout, clearTimeout });
+const chart = engine.init(null, null, { renderer: "svg", ssr: true, width: 300, height: 200 });
+try {
+  chart.setOption({
+    animation: false,
+    xAxis: {},
+    yAxis: {},
+    series: [{ type: "bar", data: [1, 2] }],
+    textStyle: { fontSize: 15 },
+  });
+  const defaults = { rich: { label: { color: "blue" } } };
+  Object.setPrototypeOf(chart.getModel().option.textStyle, defaults);
+  chart.setOption({
+    textStyle: { constructor: "ignored", ["__proto__"]: {}, rich: { label: { color: "red" } } },
+  });
+  const style = chart.getModel().option.textStyle;
+  assert.equal(defaults.rich.label.color, "blue");
+  assert.equal(style.rich.label.color, "red");
+  assert.equal(style.fontSize, 15);
+  assert.equal(Object.hasOwn(style, "constructor"), false);
+  assert.equal(Object.hasOwn(style, "__proto__"), false);
+  assert.match(chart.renderToSVGString(), /^<svg/);
+} finally {
+  chart.dispose();
+}
+
 const source = ["common", "charts", "report", "strands"]
   .map((name) => readFileSync(join(__dirname, name + ".js"), "utf8"))
   .join("\n");
