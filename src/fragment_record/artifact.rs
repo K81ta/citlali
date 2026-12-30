@@ -70,18 +70,29 @@ const BLOCK_HEADER: usize = 4 + 4 + 8 + 8 * COLUMNS + 4 + 4;
 const CATALOG_EXPANSION: usize = 8;
 const COMPRESSION_LEVEL: i32 = 3; // Zstandard's default one-shot level.
 
-fn compression_workspace(input_bytes: usize) -> usize {
+fn checked_workspace(bytes: usize) -> Result<usize> {
+    // SAFETY: ZSTD_isError only inspects the scalar return code.
+    if unsafe { zstd_safe::zstd_sys::ZSTD_isError(bytes) } != 0 {
+        return Err(err(zstd_safe::get_error_name(bytes)));
+    }
+    Ok(bytes)
+}
+
+fn compression_workspace(input_bytes: usize) -> Result<usize> {
     // SAFETY: These upstream size queries take scalar parameters by value only.
     // The estimate covers one-shot compression with a known source size and no dictionary.
     unsafe {
         let params = zstd_safe::zstd_sys::ZSTD_getCParams(COMPRESSION_LEVEL, input_bytes as u64, 0);
-        zstd_safe::zstd_sys::ZSTD_estimateCCtxSize_usingCParams(params)
+        checked_workspace(zstd_safe::zstd_sys::ZSTD_estimateCCtxSize_usingCParams(
+            params,
+        ))
     }
 }
-fn decompression_workspace() -> usize {
+
+fn decompression_workspace() -> Result<usize> {
     // SAFETY: No inputs or pointers. One-shot decompression uses our output as its
     // history window, not a streaming buffer sized from the incoming frame.
-    unsafe { zstd_safe::zstd_sys::ZSTD_estimateDCtxSize() }
+    checked_workspace(unsafe { zstd_safe::zstd_sys::ZSTD_estimateDCtxSize() })
 }
 
 #[derive(Debug)]
@@ -377,11 +388,14 @@ impl BlockEncoder {
 
     fn prepare(&mut self, bytes: usize, largest: usize, other: Option<usize>) -> Result<()> {
         let workspace = |ctx: &Option<zstd_safe::CCtx<'_>>, size| {
-            compression_workspace(size).max(ctx.as_ref().map_or(0, zstd_safe::CCtx::sizeof))
+            compression_workspace(size)
+                .map(|bytes| bytes.max(ctx.as_ref().map_or(0, zstd_safe::CCtx::sizeof)))
         };
-        let mut reserved = workspace(&self.main, largest);
+        let mut reserved = workspace(&self.main, largest)?;
         if let Some(other) = other {
-            reserved += workspace(&self.helper, other);
+            reserved = reserved
+                .checked_add(workspace(&self.helper, other)?)
+                .ok_or("artifact compression workspace overflow")?;
         } else {
             self.helper = None;
         }
@@ -418,9 +432,18 @@ impl BlockEncoder {
             && first >= 64 * 1024
             && other >= 32 * 1024
             && let Ok(_stack) = self.account.budget.reserve_now(STACK)
-            && self
-                .prepare(decoded + slack(first) + other_slack, first, Some(other))
-                .is_ok()
+            && match self.prepare(
+                decoded
+                    .checked_add(slack(first))
+                    .and_then(|bytes| bytes.checked_add(other_slack))
+                    .ok_or("artifact compression buffer overflow")?,
+                first,
+                Some(other),
+            ) {
+                Ok(()) => true,
+                Err(ArtifactError::Resource(_)) => false,
+                Err(error) => return Err(error),
+            }
         {
             let split = zstd_safe::compress_bound(first);
             let (left, right) = self.payload.split_at_mut(split);
@@ -454,7 +477,9 @@ impl BlockEncoder {
         // In serial order an incompressible frame is replaced by its input,
         // so just one frame's slack is needed for the entire block.
         let largest = first.max(other);
-        let bytes = decoded + slack(first).max(other_slack);
+        let bytes = decoded
+            .checked_add(slack(first).max(other_slack))
+            .ok_or("artifact compression buffer overflow")?;
         if let Err(error) = self.prepare(bytes, largest, None) {
             if !matches!(error, ArtifactError::Resource(_)) || self.main.is_none() {
                 return Err(error);
@@ -953,7 +978,7 @@ impl StoredBlock {
         let (mut bytes, credit) = codec_buffer(memory, decoded.iter().sum(), 0)?;
         {
             let _workspace = memory
-                .reserve_now(decompression_workspace())
+                .reserve_now(decompression_workspace()?)
                 .map_err(ArtifactError::Resource)?;
             let mut context = zstd_safe::DCtx::create();
             let (mut stored, mut output) = (&self.payload[..], &mut bytes[..]);
@@ -1303,23 +1328,51 @@ mod tests {
     }
 
     #[test]
+    fn codec_errors_and_overflow_are_rejected_before_reservation() {
+        assert!(matches!(
+            checked_workspace(usize::MAX),
+            Err(ArtifactError::Invalid(_))
+        ));
+        let memory = MemoryBudget::new(1 << 20).unwrap();
+        let mut encoder = BlockEncoder::new(&memory);
+        assert!(matches!(
+            encoder.prepare(usize::MAX, 512, Some(512)),
+            Err(ArtifactError::Invalid(_))
+        ));
+        assert!(encoder.main.is_none() && encoder.helper.is_none());
+        assert_eq!(memory.snapshot().peak_bytes, 0);
+    }
+
+    #[test]
     fn block_codec_contexts_fit_the_upstream_one_shot_estimates() {
-        for size in [512, 128 * 1024, 1024 * 1024] {
+        // Exercise fresh contexts on both sides of the parameter tiers and
+        // recheck after each reuse, including a smaller final column.
+        for size in [0, 1, 512, MAX_BLOCK].into_iter().chain(
+            [16, 32, 64, 128, 256, 512, 1024, 2048]
+                .into_iter()
+                .flat_map(|kib| (kib * 1024 - 1)..=(kib * 1024 + 1)),
+        ) {
             let raw = vec![b'A'; size];
             let mut output = vec![0; zstd_safe::compress_bound(size)];
+            let mut decoded = vec![0; size];
             let mut writer = zstd_safe::CCtx::create();
             let mut reader = zstd_safe::DCtx::create();
-            // One context serves columns of all sizes up to the largest.
-            for size in [size / 100, size, size / 3] {
-                let raw = &raw[..size];
+            let write_limit = compression_workspace(size).unwrap();
+            let read_limit = decompression_workspace().unwrap();
+            for len in [size, size / 100, size, size / 3] {
                 let n = writer
-                    .compress(output.as_mut_slice(), raw, COMPRESSION_LEVEL)
+                    .compress(output.as_mut_slice(), &raw[..len], COMPRESSION_LEVEL)
                     .unwrap();
-                let decoded = reader.decompress(vec![0; size].as_mut_slice(), &output[..n]);
-                assert_eq!(decoded.unwrap(), size);
+                assert_eq!(
+                    reader
+                        .decompress(&mut decoded[..len], &output[..n])
+                        .unwrap(),
+                    len
+                );
+                assert!(decoded[..len] == raw[..len]);
+                assert!(writer.sizeof() <= write_limit, "size={size}, len={len}");
+                assert!(reader.sizeof() <= read_limit, "size={size}, len={len}");
             }
-            assert!(writer.sizeof() <= compression_workspace(size));
-            assert!(reader.sizeof() <= decompression_workspace());
         }
     }
 
@@ -1475,7 +1528,7 @@ mod tests {
         // Not enough for the block, for the codec, and for the record.
         for more in [
             block_bytes - 1,
-            block_bytes + decompression_workspace(),
+            block_bytes + decompression_workspace().unwrap(),
             block_bytes + 2 * 64 * 1024,
         ] {
             let budget = MemoryBudget::new(retained + more).unwrap();
@@ -1493,7 +1546,7 @@ mod tests {
         // Leave one byte less than the codec and its output require.
         let largest = 64 * 1024 + 4;
         let slack = zstd_safe::compress_bound(largest) - largest;
-        let required = compression_workspace(largest) + block_bytes + slack;
+        let required = compression_workspace(largest).unwrap() + block_bytes + slack;
         let hold = memory
             .reserve_now(memory.limit_bytes() - memory.snapshot().current_bytes - (required - 1))
             .unwrap();
@@ -1568,6 +1621,33 @@ mod tests {
     }
 
     #[test]
+    fn one_byte_short_of_parallel_admission_retries_serially() {
+        let mut record = unmapped(0);
+        record.r1 = read(&b"ACGT".repeat(48 * 1024), 0);
+        let block = encode(&[record]);
+        let run = |limit, parallel| {
+            let budget = MemoryBudget::new(limit).unwrap();
+            let mut encoder = BlockEncoder::new(&budget);
+            let mut lengths = ColumnLengths::default();
+            let payload = encoder
+                .encode(&block.columns, true, &mut lengths)
+                .unwrap()
+                .to_vec();
+            assert_eq!(encoder.helper.is_some(), parallel);
+            assert_eq!(
+                budget.snapshot().current_bytes,
+                encoder.account.accounted_bytes
+            );
+            drop(encoder);
+            assert_eq!(budget.snapshot().current_bytes, 0);
+            (budget.snapshot().peak_bytes, (payload, lengths))
+        };
+        let (peak, expected) = run(32 << 20, true);
+        assert_eq!(run(peak, true).1, expected);
+        assert_eq!(run(peak - 1, false).1, expected);
+    }
+
+    #[test]
     fn neither_chunks_nor_the_budget_change_the_bytes() {
         let fixture = Fixture::new();
         let records: Vec<_> = (0..17).map(unmapped).collect();
@@ -1589,7 +1669,7 @@ mod tests {
         }
         assert_eq!(writer.complete().unwrap(), expected);
 
-        let tight = MemoryBudget::new(compression_workspace(target) + 64 * 1024).unwrap();
+        let tight = MemoryBudget::new(compression_workspace(target).unwrap() + 64 * 1024).unwrap();
         fixture.write("tight", &records, target, &tight).unwrap();
         let bytes = |name| std::fs::read(fixture.path(name)).unwrap();
         assert_eq!(bytes("direct"), bytes("chunked"));
@@ -1685,7 +1765,7 @@ mod tests {
             assert_eq!(decode_all(&block, &metadata, &memory).unwrap(), records);
 
             // Little more than the intact block needs.
-            let decoder = block.payload.len() + decompression_workspace();
+            let decoder = block.payload.len() + decompression_workspace().unwrap();
             let used = memory.snapshot().current_bytes;
             let budget = MemoryBudget::new(decoder + 16 * 1024).unwrap();
             assert!(decode_all(&block, &metadata, &budget).is_ok());
