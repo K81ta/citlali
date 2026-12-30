@@ -6,29 +6,20 @@ pub(crate) use bam::{BamConsumer, BamOutputConfig};
 pub(crate) use bam::{BamProjector, BamRecord, DuplicateState, DuplicateStates};
 
 /// Case-preserving IUPAC complement, or zero for an invalid byte.
+#[inline]
 pub(crate) fn complement_base(base: u8) -> u8 {
-    let lower = base.is_ascii_lowercase();
-    let upper = match base.to_ascii_uppercase() {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' | b'U' => b'A',
-        b'R' => b'Y',
-        b'Y' => b'R',
-        b'S' => b'S',
-        b'W' => b'W',
-        b'K' => b'M',
-        b'M' => b'K',
-        b'B' => b'V',
-        b'D' => b'H',
-        b'H' => b'D',
-        b'V' => b'B',
-        b'N' => b'N',
-        _ => return 0,
+    const COMPLEMENT: [u8; 256] = {
+        let mut table = [0; 256];
+        let pairs = b"ATCGRYSWKMBDHVNU";
+        let mut i = 0;
+        while i < pairs.len() {
+            let a = pairs[i];
+            let b = b"TAGCYRSWMKVHDBNA"[i];
+            table[a as usize] = b;
+            table[a.to_ascii_lowercase() as usize] = b.to_ascii_lowercase();
+            i += 1;
+        }
+        table
     };
-    if lower {
-        upper.to_ascii_lowercase()
-    } else {
-        upper
-    }
+    COMPLEMENT[usize::from(base)]
 }

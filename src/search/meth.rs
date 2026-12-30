@@ -97,7 +97,7 @@ pub(crate) const fn huff_sym_from_digit(space: SearchSpace, digit: u8) -> u8 {
 }
 
 #[inline]
-pub(crate) fn huff_sym_from_ascii(space: SearchSpace, raw: u8) -> u8 {
+pub(crate) const fn huff_sym_from_ascii(space: SearchSpace, raw: u8) -> u8 {
     match space.digit(raw) {
         Some(digit) => huff_sym_from_digit(space, digit),
         None => AMBIGUOUS,
@@ -413,10 +413,20 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
 
 #[inline]
 pub(crate) fn symbol(space: SearchSpace, raw: u8) -> u8 {
-    match space {
-        SearchSpace::Dna => space.digit(raw).unwrap_or(AMBIGUOUS),
-        _ => huff_sym_from_ascii(space, raw),
-    }
+    const SYMBOLS: [[u8; 256]; 3] = {
+        let mut table = [[AMBIGUOUS; 256]; 3];
+        let mut i = 0;
+        while i < 256 {
+            if let Some(d) = SearchSpace::Dna.digit(i as u8) {
+                table[SearchSpace::Dna as usize][i] = d;
+            }
+            table[SearchSpace::C2t as usize][i] = huff_sym_from_ascii(SearchSpace::C2t, i as u8);
+            table[SearchSpace::G2a as usize][i] = huff_sym_from_ascii(SearchSpace::G2a, i as u8);
+            i += 1;
+        }
+        table
+    };
+    SYMBOLS[space as usize][usize::from(raw)]
 }
 
 pub(crate) fn for_each_key(

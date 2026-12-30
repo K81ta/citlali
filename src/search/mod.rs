@@ -54,7 +54,7 @@ impl SearchSpace {
         }
     }
 
-    pub(crate) fn digit(self, raw: u8) -> Option<u8> {
+    pub(crate) const fn digit(self, raw: u8) -> Option<u8> {
         match (self, raw.to_ascii_uppercase()) {
             (_, b'A') | (Self::G2a, b'G') => Some(0),
             (_, b'C') | (Self::C2t, b'T') => Some(1),
