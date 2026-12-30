@@ -27,7 +27,6 @@ fn magic(space: SearchSpace) -> &'static [u8; 8] {
 pub(crate) const SYNCMER_K: usize = 13;
 pub(crate) const SYNCMER_S: usize = 7;
 pub(crate) const SYNCMER_M: usize = SYNCMER_K - SYNCMER_S + 1; // 7
-pub(crate) const SYNCMER_OFFSET: usize = 3; // 0-based center of 7 internal 7-mers
 
 const MIN_DIR_BITS: u8 = 8;
 const MAX_DIR_BITS: u8 = 26;
@@ -362,7 +361,8 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
         s_win = ((s_win << 2) | u32::from(sym)) & s_mask;
         run += 1;
         if run >= SYNCMER_S {
-            ranks[pos % SYNCMER_M] = table[s_win as usize];
+            let [_, a, b, c, d, e, f] = ranks;
+            ranks = [a, b, c, d, e, f, table[s_win as usize]];
         }
         if run < SYNCMER_K {
             continue;
@@ -371,17 +371,11 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
         if start >= emit_end {
             break;
         }
-        let base = pos + 1 - SYNCMER_M;
-        let center = ranks[(base + SYNCMER_OFFSET) % SYNCMER_M];
-        // Strict leftmost tie-breaking: left neighbors must be strictly greater,
-        // right neighbors greater or equal. Homopolymers never select center.
-        if ranks[base % SYNCMER_M] > center
-            && ranks[(base + 1) % SYNCMER_M] > center
-            && ranks[(base + 2) % SYNCMER_M] > center
-            && ranks[(base + 4) % SYNCMER_M] >= center
-            && ranks[(base + 5) % SYNCMER_M] >= center
-            && ranks[(base + 6) % SYNCMER_M] >= center
-        {
+        // The center must be the leftmost minimum. Equal ranks
+        // to its right are harmless. A full run replaces all seven
+        // registers before we inspect them after an ambiguous symbol.
+        let [a, b, c, center, d, e, f] = ranks;
+        if a.min(b).min(c) > center && d.min(e).min(f) >= center {
             if DNA {
                 let Some(word) = symbols.get(start..start + DNA_KEY_LEN) else {
                     break;
