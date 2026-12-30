@@ -259,26 +259,19 @@ impl Query {
                 }) {
                     return None;
                 }
-                let mut costs = [0; MAX_BASES];
-                costs[..self.bases.len()].copy_from_slice(a.read.penalties());
-                if self.joint.is_some() {
-                    let mut scratch = [fragment::Column::default(); MAX_BASES];
-                    let profile = self.profile(ctx, &a.read, &mut scratch);
-                    for (i, col) in profile.columns.iter().enumerate() {
-                        let j = if a.read.arm.orientation == GenomicOrientation::Reverse {
-                            self.raw.len() - 1 - i
-                        } else {
-                            i
-                        };
-                        costs[j] = if col.context == 0 { col.extra } else { 0 };
-                    }
-                }
-                let loss = super::certificate::disruption_cost_excluding(
-                    &a.keys,
-                    orient(&fixed),
-                    &costs,
-                    a.split_pruned,
-                );
+                let read = &a.read;
+                let costs = read
+                    .priority
+                    .as_ref()
+                    .map_or(read.penalties(), |p| &p[..self.bases.len()]);
+                let loss = fragment::Profile::single(
+                    &mut [fragment::Column::default(); MAX_BASES],
+                    read.bases(),
+                    costs.iter().copied(),
+                    (ctx.mode == AnalysisMode::Meth).then_some(read.arm.chemistry),
+                    i32::MAX,
+                )
+                .disruption(&a.keys, orient(&fixed), a.split_pruned);
                 Some(ceiling - loss)
             })
             .max()
@@ -3363,9 +3356,14 @@ mod tests {
                             weight = 0;
                             break;
                         }
-                        end = k.dependency_end();
-                        weight +=
-                            usize::from(*penalties[k.start()..end].iter().min().unwrap()).min(8);
+                        end = k.dependency_end() + 1;
+                        weight += usize::from(
+                            *penalties[k.start()..k.dependency_end()]
+                                .iter()
+                                .min()
+                                .unwrap(),
+                        )
+                        .min(8);
                         cost += costs[i];
                     }
                     if weight >= target {

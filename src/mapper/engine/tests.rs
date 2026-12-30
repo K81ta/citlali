@@ -792,7 +792,7 @@ fn incumbent_bounds_empty_arms_without_hiding_close_rivals() {
         .map(|raw| Prepared::new(ARM, raw, &[40; 250], &[8; 256]));
     let incumbents = [Some(0), Some(0), Some(0), Some(-4)];
     let config = Config {
-        neutral: true,
+        // Only directional searches share incumbents between arms.
         isolated_errors: 2,
         model: Model {
             perfect_score: 0,
@@ -999,4 +999,36 @@ fn overlapping_keys_need_a_shared_edit_or_separate_edits() {
     assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 5);
     keys[2].status = Status::ExaminedComplete;
     assert_eq!(certificate::disruption_cost(&keys, 0..50, &costs), 13);
+}
+
+#[test]
+fn adjacent_dna_keys_share_an_insertion_opening() {
+    let bases = b"ACGGTCTGCCGAAGCCATTGGTAGTGCTCACAGC";
+    let mut keys = Keys::default();
+    keys.prepare(
+        Arm {
+            chemistry: ChemistryComparison::Dna,
+            ..ARM
+        },
+        bases,
+        &[30; 34],
+    );
+    assert_eq!(
+        keys.items().iter().map(|k| k.start()).collect::<Vec<_>>(),
+        [0, 10, 17]
+    );
+    let mut schedule = Schedule::default();
+    schedule.prepare(keys.items(), Some(&[8; 34]));
+    for i in 0..3 {
+        keys.mark(i, Status::ExaminedComplete);
+    }
+    let model = Model {
+        min_open_cost: 8,
+        ..MODEL
+    };
+    assert_eq!(schedule.losses(keys.items(), model), (16, 14));
+    assert_eq!(
+        certificate::disruption_cost(keys.items(), 0..34, &[8; 34]),
+        14
+    );
 }

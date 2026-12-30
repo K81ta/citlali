@@ -1,7 +1,7 @@
 //! Schedule and consume the unvisited suffixes of a query's posting
 //! lists. Discovery and proof refinement own the same per-arm cursor.
 use super::super::{
-    certificate, ring,
+    ring,
     verify::{CostProfile, NeutralProfile},
 };
 use super::*;
@@ -19,13 +19,13 @@ pub(super) fn arm_budget() -> usize {
 }
 
 // Each suffix pays only for postings that have not already been examined.
-// The successor of a selected key is the first disjoint start. Dependency
+// Leave a base between keys so one insertion cannot underpay. Dependency
 // ends are monotone, so one reverse cursor suffices for every DP row.
 pub(super) fn disjoint_runs(
     keys: &[Key],
     costs: &[usize],
     target: usize,
-    joint: bool,
+    weighted: bool,
 ) -> (usize, u128) {
     debug_assert!(target <= MAX_TARGET && keys.len() <= MAX_KEYS);
     let mut dp = [[usize::MAX; MAX_TARGET + 1]; MAX_KEYS + 1];
@@ -34,11 +34,11 @@ pub(super) fn disjoint_runs(
     let mut successors = [0; MAX_KEYS];
     let mut weights = [0; MAX_KEYS];
     for (i, key) in keys.iter().enumerate().rev() {
-        while next > i + 1 && keys[next - 1].start() >= key.dependency_end() {
+        while next > i + 1 && keys[next - 1].start() > key.dependency_end() {
             next -= 1;
         }
         successors[i] = next;
-        let weight = if joint {
+        let weight = if weighted {
             usize::from(key.min_quality)
         } else {
             usize::from(COSTS[usize::from(key.min_quality)])
@@ -163,7 +163,7 @@ impl Search {
         self.price(ctx, true);
     }
 
-    fn discover(&mut self, arm: usize, loss: i32, budget: usize, joint: bool) -> RepeatPlan {
+    fn discover(&mut self, arm: usize, loss: i32, budget: usize, weighted: bool) -> RepeatPlan {
         let mut costs = [0; MAX_KEYS];
         for (i, k) in self.keys.iter().enumerate() {
             if k.status == Status::Pending {
@@ -175,7 +175,7 @@ impl Search {
         }
         let target = (loss + MARGIN).max(9) as usize;
         let (cost, selected) = if target <= MAX_TARGET {
-            disjoint_runs(&self.keys, &costs, target, joint)
+            disjoint_runs(&self.keys, &costs, target, weighted)
         } else {
             (usize::MAX, 0)
         };
@@ -396,8 +396,14 @@ impl Search {
             .min()
             .unwrap_or(0);
         if self.decision.capped {
-            self.decision.exhausted_cost =
-                certificate::disruption_cost(&self.keys, 0..query.bases().len(), query.penalties());
+            self.decision.exhausted_cost = fragment::Profile::single(
+                &mut [fragment::Column::default(); MAX_BASES],
+                query.bases(),
+                query.penalties().iter().copied(),
+                neutral.then_some(query.arm.chemistry),
+                residual::global_split(ctx.mode, reference.base_count()),
+            )
+            .disruption(&self.keys, 0..query.bases().len(), 0);
         } else {
             self.decision.rescue = Default::default();
         }
@@ -438,7 +444,7 @@ impl Query {
             let loss = if independent { s.loss() } else { incumbent }.unwrap_or(perfect);
             if s.decision.exhausted_cost < (loss + MARGIN).max(9) {
                 s.price(ctx, false);
-                let arm = s.discover(i, loss, budget, self.joint.is_some());
+                let arm = s.discover(i, loss, budget, independent || self.joint.is_some());
                 plan.limited |= !independent && arm.selected == 0;
                 plan.cost += arm.cost;
                 plan.plans[i] = arm;
@@ -498,19 +504,17 @@ impl Query {
             let mut scratch = [fragment::Column::default(); MAX_BASES];
             let joint = self.joint.is_some();
             let profile = if joint {
-                Some(self.profile(ctx, &a.read, &mut scratch))
-            } else if ctx.mode != AnalysisMode::Meth {
-                Some(fragment::Profile::marginal(
-                    &mut scratch,
-                    self.phred.iter().map(|&q| COSTS[usize::from(q)]),
-                    residual::global_split(ctx.mode, ctx.reference.base_count()),
-                ))
+                self.profile(ctx, &a.read, &mut scratch)
             } else {
-                None
+                fragment::Profile::single(
+                    &mut scratch,
+                    &self.bases,
+                    self.phred.iter().map(|&q| COSTS[usize::from(q)]),
+                    (ctx.mode == AnalysisMode::Meth).then(|| fragment::physical(a.read.arm)),
+                    residual::global_split(ctx.mode, ctx.reference.base_count()),
+                )
             };
-            let loss = profile
-                .as_ref()
-                .map_or(a.decision.exhausted_cost, |p| p.loss(a.read.arm, &a.keys));
+            let loss = profile.loss(a.read.arm, &a.keys);
             let a = &mut self.arms[i];
             if joint {
                 a.physical = Some(loss);
@@ -524,13 +528,14 @@ impl Query {
                 continue;
             }
             a.price(ctx, true);
-            let mut plan = a.select(
-                if keyless { None } else { profile.as_ref() },
-                targets,
-                *budget,
-            );
+            let mut plan = a.select((!keyless).then_some(&profile), targets, *budget);
             if flanks && plan.selected == 0 {
-                plan = a.discover(i, required, *budget, joint);
+                plan = a.discover(
+                    i,
+                    required,
+                    *budget,
+                    joint || ctx.mode == AnalysisMode::Meth,
+                );
             }
             if plan.selected == 0 {
                 continue;
@@ -549,10 +554,8 @@ impl Query {
             if floor > 24 && spent != 0 {
                 self.screened = self.screened.max(Some(floor - 1));
             }
-            if let Some(p) = profile
-                && a.decision.capped
-            {
-                let updated = p.loss(a.read.arm, &a.keys);
+            if a.decision.capped {
+                let updated = profile.loss(a.read.arm, &a.keys);
                 if joint {
                     a.physical = Some(updated);
                 } else {

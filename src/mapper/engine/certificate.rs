@@ -74,7 +74,15 @@ impl Schedule {
                 let prior = self.prefix[usize::from(item.predecessor)];
                 let cost = u16::from(item.min_edit_cost);
                 best[0] = best[0].max(prior[0] + cost);
-                best[1] = best[1].max(prior[1] + cost.min(cap));
+                // Touching keys can share one insertion opening. Two
+                // lost matches and an extension cost six more. A third
+                // key would require crossing an entire intervening key.
+                let mut separated = usize::from(item.predecessor);
+                while separated > 0 && keys[separated - 1].dependency_end() == k.start() {
+                    separated -= 1;
+                }
+                let paired = self.prefix[separated][1] + cap + 6;
+                best[1] = best[1].max((prior[1] + cost.min(cap)).min(paired));
             }
             if i == start && start != 0 && self.prefix[i + 1] == best {
                 break;
@@ -139,46 +147,13 @@ impl Model {
     }
 }
 
-// The packing bound charges the cheapest base in each disjoint
-// interval. Overlapping keys need not share that cheap base. Compute
-// the minimum cost of hitting every examined key: the first edit is
-// in the earliest-ending key, then only keys starting after it remain.
+#[cfg(test)]
 pub(super) fn disruption_cost(keys: &[Key], span: std::ops::Range<usize>, penalties: &[u8]) -> i32 {
-    disruption_cost_excluding(keys, span, penalties, 0)
-}
-
-pub(super) fn disruption_cost_excluding(
-    keys: &[Key],
-    span: std::ops::Range<usize>,
-    penalties: &[u8],
-    excluded: u128,
-) -> i32 {
-    let mut loss = [0; MAX_KEYS + 1];
-    for (i, key) in keys.iter().enumerate().rev() {
-        if !matches!(
-            key.status,
-            Status::BrokenZeroHits | Status::ExaminedComplete
-        ) || excluded & (1 << i) != 0
-            || key.start() < span.start
-            || key.dependency_end() > span.end
-        {
-            loss[i] = loss[i + 1];
-            continue;
-        }
-        let mut next = i + 1;
-        let mut best = i32::MAX;
-        for (x, &penalty) in penalties
-            .iter()
-            .enumerate()
-            .take(key.dependency_end())
-            .skip(key.start())
-        {
-            while next < keys.len() && keys[next].start() <= x {
-                next += 1;
-            }
-            best = best.min(i32::from(penalty.min(8)) + loss[next]);
-        }
-        loss[i] = best;
-    }
-    loss[0]
+    use super::fragment::{Column, Profile};
+    Profile::marginal(
+        &mut [Column::default(); MAX_BASES],
+        penalties.iter().map(|&p| p.min(8)),
+        i32::MAX,
+    )
+    .disruption(keys, span, 0)
 }

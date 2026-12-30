@@ -145,7 +145,7 @@ fn high_residual(query: &Prepared, evidence: &Evidence, trim: i8, config: Config
 }
 
 impl Slot {
-    fn reset(&mut self, read: usize, query: &Prepared) {
+    fn reset(&mut self, read: usize, query: &Prepared, neutral: bool) {
         self.header = Header {
             read,
             ..Header::default()
@@ -157,17 +157,21 @@ impl Slot {
             self.occurrences = [0; 2];
         }
         self.repeats = Repeats::default();
-        let priority = query
-            .priority
-            .as_ref()
-            .map_or(query.quality(), |p| &p[..query.bases().len()]);
+        let priority = match &query.priority {
+            Some(p) => &p[..query.bases().len()],
+            None if neutral => query.penalties(),
+            None => query.quality(),
+        };
         self.keys.prepare(query.arm, query.bases(), priority);
+        if neutral {
+            self.keys.neutral_weights(query);
+        }
         // Joint priorities are signed off again with the physical path
         // recurrence. Their independent weights can also reject an
         // inadmissible representative-only stop here.
         self.schedule.prepare(
             self.keys.items(),
-            query.priority.is_none().then(|| query.penalties()),
+            (!neutral && query.priority.is_none()).then(|| query.penalties()),
         );
     }
 
@@ -430,7 +434,7 @@ impl Ring {
         assert!(reads.iter().all(|r| r.arm.space() == search.space()));
         let mut next = reads.len().min(RING_SLOTS);
         for (i, read) in reads[..next].iter().enumerate() {
-            self.slots[i].reset(i, read);
+            self.slots[i].reset(i, read, config.neutral);
         }
         let mut cursor = crate::search::ContigCursor::new(reference);
         let mut remaining = reads.len();
@@ -445,7 +449,7 @@ impl Ring {
                     emit(i, &slot.table, decision, &slot.keys);
                     remaining -= 1;
                     if let Some(new_read) = reads.get(next) {
-                        slot.reset(next, new_read);
+                        slot.reset(next, new_read, config.neutral);
                         next += 1;
                     } else {
                         slot.header.read = reads.len();

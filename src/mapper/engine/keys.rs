@@ -111,16 +111,42 @@ impl Keys {
         });
     }
 
+    /// A refundable change cannot force an edit unless its context
+    /// also lies inside the same key. Keep these weights for subsequent
+    /// posting plans and for the overlap geometry.
+    pub(super) fn neutral_weights(&mut self, query: &super::verify::Prepared) {
+        use super::fragment::Column;
+        let bases = query.bases();
+        let chem = query.arm.chemistry;
+        let mut free = [0u16; MAX_BASES + 1];
+        for (i, &b) in bases.iter().enumerate() {
+            let possible = Column::refundable(chem, b) && Column::context(bases, i, chem) == 0;
+            free[i + 1] = free[i] + u16::from(possible);
+        }
+        for key in self.items_mut() {
+            let (l, r) = (key.start(), key.dependency_end());
+            if free[l] != free[r]
+                || Column::context(bases, l, chem) < 0
+                || Column::context(bases, r - 1, chem) > 0
+            {
+                key.min_quality = 0;
+            }
+        }
+    }
+
+    fn items_mut(&mut self) -> &mut [Key] {
+        if self.len > INLINE {
+            &mut self.long
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
     #[cfg(test)]
     /// The worst possible symbol change in the entire dependency,
     /// including the context used for key selection, controls its proof.
     pub(super) fn order_by_cost(&mut self, costs: &[u8]) {
-        let keys = if self.len > INLINE {
-            &mut self.long[..]
-        } else {
-            &mut self.inline[..self.len]
-        };
-        for k in keys {
+        for k in self.items_mut() {
             k.min_quality = *costs[k.start()..k.dependency_end()].iter().min().unwrap();
         }
     }

@@ -834,9 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn cpg_refunds_apply_to_verification_but_keep_seed_weights() {
+    fn cpg_refunds_apply_to_verification_and_seed_weights() {
         use super::super::{
-            certificate::disruption_cost,
+            fragment::{Column, Profile},
             keys::{Key, Status},
         };
         let reference = reference(&b"CG".repeat(20));
@@ -849,9 +849,15 @@ mod tests {
             let e = verify(&reference, &q, 0).evidence;
             assert!(e.cost > 0);
             assert_eq!(neutral_score(&q, 0, &e, &reference), 80);
-            // A refund needs reference context. Treating every possible
-            // A/T refund as free would erase almost every seed weight.
-            assert!(disruption_cost(&keys, 0..40, q.penalties()) > 0);
+            let mut scratch = [Column::default(); super::super::MAX_BASES];
+            let profile = Profile::single(
+                &mut scratch,
+                q.bases(),
+                q.penalties().iter().copied(),
+                Some(arm.chemistry),
+                42,
+            );
+            assert_eq!(profile.disruption(&keys, 0..40, 0), 0);
         }
     }
 

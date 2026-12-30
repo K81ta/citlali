@@ -168,19 +168,6 @@ impl<'a> End<'a> {
                 let mut prefix = [0; MAX_BASES + 1];
                 let left = (a.read.arm.orientation == GenomicOrientation::Forward) == (m == 0);
                 let mut cursor = 0;
-                let mut refundable = [0u16; MAX_BASES + 1];
-                let alphabet = fragment::physical(a.read.arm);
-                if ctx.mode == AnalysisMode::Meth {
-                    for (p, &base) in q.bases.iter().enumerate() {
-                        let potential = matches!(
-                            (alphabet, base),
-                            (ChemistryComparison::C2T, b'A') | (ChemistryComparison::G2A, b'T')
-                        );
-                        let free =
-                            potential && fragment::Column::context(&q.bases, p, alphabet) == 0;
-                        refundable[p + 1] = refundable[p] + u16::from(free);
-                    }
-                }
                 for i in 0..a.keys.len() {
                     let key = a.keys[if left { i } else { a.keys.len() - i - 1 }];
                     if !matches!(
@@ -194,22 +181,17 @@ impl<'a> End<'a> {
                     } else {
                         (n - key.dependency_end(), n - key.start())
                     };
-                    if ctx.mode == AnalysisMode::Meth {
-                        let (p, qend) = if m == 0 { (l, r) } else { (n - r, n - l) };
-                        if refundable[p] != refundable[qend]
-                            || fragment::Column::context(&q.bases, p, alphabet) < 0
-                            || fragment::Column::context(&q.bases, qend - 1, alphabet) > 0
-                        {
-                            continue;
-                        }
-                    }
                     while cursor < r {
                         prefix[cursor + 1] = prefix[cursor];
                         cursor += 1;
                     }
                     // Leave one intervening base. An insertion covering
                     // two keys then costs at least 6+3*4 >= 2*8.
-                    let cost = i32::from(COSTS[usize::from(key.min_quality)]);
+                    let cost = i32::from(if ctx.mode == AnalysisMode::Meth {
+                        key.min_quality
+                    } else {
+                        COSTS[usize::from(key.min_quality)]
+                    });
                     prefix[r] = prefix[r].max(prefix[l.saturating_sub(1)] + cost);
                 }
                 for (i, d) in unknown.iter_mut().enumerate() {

@@ -129,10 +129,7 @@ impl Prepared {
             prepared.penalties[i] = penalty;
             prepared.packable &= penalty < 16;
             prepared.min_penalty = prepared.min_penalty.min(penalty);
-            if matches!(
-                (arm.chemistry, base),
-                (ChemistryComparison::C2T, b'A') | (ChemistryComparison::G2A, b'T')
-            ) {
+            if super::fragment::Column::refundable(arm.chemistry, base) {
                 mark(&mut prepared.refundable, i);
             }
             let shift = 4 * (15 - i % 16);

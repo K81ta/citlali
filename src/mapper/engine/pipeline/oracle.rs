@@ -514,3 +514,86 @@ fn local_junction_compares_every_outer_arm_in_both_nomination_orders() {
             .all(|h| overlap_length(h, &mate.hits[0]).is_none()));
     }
 }
+
+#[test]
+fn neutral_single_read_refunds_survive_unresolved_postings() {
+    use crate::search::{SearchIndex, SearchSpace};
+    let bases =
+        b"ACCTGATTCGCTAACGTTGCTGCTAACGTACTATGTCTACAATCTGATACTGGCAAATTGTGAAAAGCCATTCGTCTTGGAGATGT";
+    let mut copy = *bases;
+    for i in [11, 37] {
+        assert_eq!(&copy[i..i + 2], b"TA");
+        copy[i..i + 2].copy_from_slice(b"CG");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let copies = [&copy[..], b"NNNN"].concat().repeat(arm_budget() + 1);
+    std::fs::write(
+        path("ref"),
+        [b">repeats\n".as_slice(), &copies, b"\n"].concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        path("fq"),
+        [b"@r\n".as_slice(), bases, b"\n+\n", &[b'?'; 86], b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&path("ref"), &path("idx")).unwrap();
+    let reference = CanonicalReference::open(&path("idx")).unwrap();
+    let indexes = SearchSpace::ALL.map(|s| SearchIndex::open(&path("idx"), s, &reference).unwrap());
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::Meth,
+        interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+    };
+    let batch = InputReader::new(vec![FastqInput::single(path("fq"))], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+    let mut pipeline = Pipeline::default();
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let q = &mut job.parts[0];
+    assert!(q.joint.is_none());
+    let check = |q: &Query| {
+        let mut seen = 0;
+        for a in q
+            .arms
+            .iter()
+            .filter(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+        {
+            let Outcome::Complete(ev) = a.read.verify(&reference, 0, u32::MAX) else {
+                panic!()
+            };
+            assert!(ev.cost > 0);
+            assert_eq!(
+                residual::neutral_score(&a.read, 0, &ev, &reference),
+                q.perfect()
+            );
+            assert!(a.decision.capped && !a.decision.certificate.certified);
+            assert_eq!(a.decision.exhausted_cost, 0);
+            seen += 1;
+        }
+        assert_eq!(seen, 2);
+    };
+    check(q);
+    q.extend_alone(ctx).unwrap();
+    q.refine(
+        ctx,
+        [9, 18],
+        18,
+        false,
+        &mut arm_budget(),
+        &mut arm_budget(),
+    )
+    .unwrap();
+    check(q);
+    let mut choices = Choices::default();
+    choices.refresh(q);
+    assert_eq!(choices.unseen, Some(q.perfect()));
+}

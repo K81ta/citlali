@@ -21,6 +21,13 @@ pub(in crate::mapper::engine) struct Column {
 }
 
 impl Column {
+    pub(in crate::mapper::engine) fn refundable(chem: ChemistryComparison, base: u8) -> bool {
+        matches!(
+            (chem, base),
+            (ChemistryComparison::C2T, b'A') | (ChemistryComparison::G2A, b'T')
+        )
+    }
+
     pub(super) fn new(
         a: Observation,
         b: Option<Observation>,
@@ -29,11 +36,7 @@ impl Column {
         neutral: bool,
     ) -> Self {
         let mask = super::verify::accepted(a.base, chemistry);
-        let free = neutral
-            && matches!(
-                (chemistry, a.base),
-                (ChemistryComparison::C2T, b'A') | (ChemistryComparison::G2A, b'T')
-            );
+        let free = neutral && Self::refundable(chemistry, a.base);
         let (unavoidable, extra) = match b {
             None => (0, a.cost),
             Some(b) => {
@@ -123,6 +126,29 @@ impl<'a> Profile<'a> {
         }
     }
 
+    pub(in crate::mapper::engine) fn single(
+        scratch: &'a mut [Column; MAX_BASES],
+        bases: &[u8],
+        costs: impl ExactSizeIterator<Item = u8>,
+        neutral: Option<ChemistryComparison>,
+        split: i32,
+    ) -> Self {
+        if let Some(chem) = neutral {
+            for (i, (col, cost)) in scratch[..bases.len()].iter_mut().zip(costs).enumerate() {
+                let a = Observation {
+                    base: bases[i],
+                    cost: i32::from(cost),
+                };
+                let context = Column::context(bases, i, chem);
+                *col = Column::new(a, None, 1, chem, context == 0);
+                col.context = context;
+            }
+            Self::new(&scratch[..bases.len()], split)
+        } else {
+            Self::marginal(scratch, costs, split)
+        }
+    }
+
     pub(in crate::mapper::engine) fn new(columns: &'a [Column], opening: i32) -> Self {
         let mut perfect = 0;
         let mut baseline = 0;
@@ -182,6 +208,28 @@ impl<'a> Profile<'a> {
                 ))
             .then(|| self.span(key, reverse))
         })
+    }
+
+    // For a fixed split arm both the columns and keys face the reference.
+    // A dependency extending beyond the fixed span cannot force an edit.
+    pub(in crate::mapper::engine) fn disruption(
+        &self,
+        keys: &[Key],
+        fixed: std::ops::Range<usize>,
+        excluded: u128,
+    ) -> i32 {
+        self.path_loss(keys.iter().enumerate().filter_map(|(i, &key)| {
+            if excluded & (1 << i) != 0
+                || !matches!(
+                    key.status,
+                    Status::ExaminedComplete | Status::BrokenZeroHits
+                )
+            {
+                return None;
+            }
+            let span = self.span(key, false);
+            (fixed.start <= span.start && span.end <= fixed.end).then_some(span)
+        }))
     }
 
     pub(in crate::mapper::engine) fn loss(&self, arm: Arm, keys: &[Key]) -> i32 {
