@@ -323,13 +323,13 @@ impl Corridor {
     pub(super) fn local_copies(
         reference: &CanonicalReference,
         query: &Prepared,
-        anchor: u64,
+        edge: u64,
         gap: u64,
         neutral: bool,
         before: bool,
         scope: CopyScope<'_>,
     ) -> (impl Iterator<Item = (i32, u64)> + use<>, Option<i32>) {
-        let scan = Self::scan_copies(reference, query, anchor, gap, neutral, before, scope);
+        let scan = Self::scan_copies(reference, query, edge, gap, neutral, before, scope);
         (scan.0.into_iter().filter(|&(score, _)| score >= 24), scan.1)
     }
 
@@ -337,7 +337,7 @@ impl Corridor {
     fn scan_copies(
         reference: &CanonicalReference,
         query: &Prepared,
-        anchor: u64,
+        edge: u64,
         gap: u64,
         neutral: bool,
         before: bool,
@@ -345,27 +345,31 @@ impl Corridor {
     ) -> ([(i32, u64); 2], Option<i32>) {
         let CopyScope { floor, retained } = scope;
         let mut copies = [(23, 0); 2];
-        let Some((_, bounds)) = contig(reference, anchor) else {
+        // The inward edge is exclusive on the right. Locate its last
+        // covered base even when the next contig begins at that edge.
+        let inside = edge.saturating_sub(u64::from(!before));
+        let Some((_, bounds)) = contig(reference, inside) else {
             return (copies, None);
         };
         let n = query.bases().len() as u64;
         if gap > LOCAL || bounds.end - bounds.start < n {
             return (copies, None);
         }
-        let lo = anchor.saturating_sub(gap).max(bounds.start);
-        let hi = (anchor + gap).min(bounds.end - n);
         let perfect = 2 * n as i32;
         let costs = super::verify::CostProfile::new(query);
         let past = bounds.end - n + 1;
+        // For a preceding query, x + n <= edge is disjoint. Form the
+        // first overlapping start before clamping it to the contig.
         let (range, overlap) = if before {
+            let split = edge.saturating_sub(n - 1).max(bounds.start);
             (
-                lo..anchor.min(hi) + 1,
-                anchor + 1..(anchor + n + 1).min(past),
+                edge.saturating_sub(n + gap).max(bounds.start)..split,
+                split..(edge + 1).min(past),
             )
         } else {
             (
-                anchor..hi + 1,
-                anchor.saturating_sub(n).max(bounds.start)..anchor.min(past),
+                edge..(edge + gap + 1).min(past),
+                edge.saturating_sub(n).max(bounds.start)..edge.min(past),
             )
         };
         let mut best_overlap = None;
@@ -686,7 +690,7 @@ mod tests {
                     let hits = Corridor::local_copies(
                         &f.reference,
                         &q,
-                        501,
+                        if before { 576 } else { 501 },
                         200,
                         neutral,
                         before,
@@ -711,7 +715,7 @@ mod tests {
         let copies = Corridor::local_copies(
             &f.reference,
             &prepared(&f.dna[701..781]),
-            877,
+            957,
             176,
             false,
             true,
@@ -732,7 +736,7 @@ mod tests {
             let (hits, overlap) = Corridor::local_copies(
                 &f.reference,
                 &q,
-                501,
+                if before { 576 } else { 501 },
                 200,
                 false,
                 before,
@@ -746,7 +750,7 @@ mod tests {
             let (_, unseen) = Corridor::local_copies(
                 &f.reference,
                 &q,
-                501,
+                if before { 576 } else { 501 },
                 200,
                 false,
                 before,
@@ -756,6 +760,41 @@ mod tests {
                 },
             );
             assert!(unseen.is_none_or(|u| u < 150));
+        }
+    }
+
+    #[test]
+    fn overlap_partition_preserves_both_contig_edges_for_either_mate() {
+        use GenomicOrientation::{Forward, Reverse};
+        let f = fixture();
+        for orientation in [Forward, Reverse] {
+            for first in [false, true] {
+                let before = first == (orientation == Forward);
+                for start in [0, 6900, 7000, 7400] {
+                    let mut raw = f.dna[start..start + 100].to_vec();
+                    if orientation == Reverse {
+                        raw.reverse();
+                        raw.iter_mut()
+                            .for_each(|b| *b = crate::output::complement_base(*b));
+                    }
+                    let q = Prepared::new(Arm { orientation, ..ARM }, &raw, &[30; 100], &[8; 256]);
+                    let edge = start as u64 + if before { 80 } else { 100 };
+                    let (mut hits, overlap) = Corridor::local_copies(
+                        &f.reference,
+                        &q,
+                        edge,
+                        200,
+                        false,
+                        before,
+                        CopyScope {
+                            floor: 120,
+                            retained: &[],
+                        },
+                    );
+                    assert_eq!(overlap, Some(200));
+                    assert!(hits.all(|(_, pos)| pos != start as u64));
+                }
+            }
         }
     }
 

@@ -498,7 +498,9 @@ fn omitted_overlap(
             {
                 continue;
             }
-            let pos = d.projected_start as u64;
+            let Ok(pos) = u64::try_from(d.projected_start) else {
+                continue;
+            };
             if anchors.iter().flat_map(|h| &h.sources).any(|s| {
                 let base = ctx.reference.contigs()[s.contig_id as usize].base_offset;
                 source_arm(s) == a.read.arm

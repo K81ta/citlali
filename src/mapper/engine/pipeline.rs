@@ -2005,17 +2005,15 @@ impl Pipeline {
         };
         let before = first == (anchor.orientation == GenomicOrientation::Forward);
         let c = &ctx.reference.contigs()[anchor.contig_id as usize];
-        let start = if before {
-            anchor.intervals[0]
-                .reference_start
-                .saturating_sub(q.raw.len() as u64)
+        let edge = if before {
+            anchor.intervals[0].reference_start
         } else {
-            anchor
-                .intervals
-                .last()
-                .unwrap()
-                .reference_end()
-                .min(c.base_length - 1)
+            anchor.intervals.last().unwrap().reference_end()
+        };
+        let start = if before {
+            edge.saturating_sub(q.raw.len() as u64)
+        } else {
+            edge.min(c.base_length - 1)
         };
         let mut rescued = self.local_split(q, found, ctx, first, anchor, gap);
         let mut local = vec![];
@@ -2062,7 +2060,7 @@ impl Pipeline {
                 let (copies, overlap) = Corridor::local_copies(
                     ctx.reference,
                     query,
-                    c.base_offset + start,
+                    c.base_offset + edge,
                     gap,
                     ctx.mode == AnalysisMode::Meth,
                     before,
