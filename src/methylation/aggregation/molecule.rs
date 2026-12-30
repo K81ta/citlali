@@ -1,4 +1,6 @@
 //! Direct FragmentRecord methylation evidence and site reduction.
+mod non_conversion;
+pub(crate) use non_conversion::NonConversion;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -239,6 +241,8 @@ impl RawCycleEvidence {
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MethylationDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_conversion: Option<NonConversion>,
     pub context_calls: ContextBreakdown,
     /// CpG cytosines by molecule depth. The strands count separately.
     pub site_depth_histogram: BTreeMap<u64, u64>,
@@ -636,6 +640,7 @@ pub struct MolecularMethylationConsumer<'a> {
     reference: &'a CanonicalReference,
     coverage: BismarkCoverageConfig,
     builder: EvidenceBuilder<'a>,
+    non_conversion: Option<NonConversion>,
     contig_calls: ContigCalls,
     cpgs: CpgStore<'a>,
     /// The site calls that do not go to the CpG array.
@@ -693,6 +698,8 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let all_sites = coverage.cx_report_path.is_some();
         Ok(Self {
             reference,
+            non_conversion: (!coverage.cpg_only)
+                .then(|| NonConversion::new(coverage.non_conversion_filter)),
             contig_calls: ContigCalls::new(reference.contigs().len(), all_sites, memory)?,
             // A calibration quantifies a small sample many times, which is
             // cheaper to sort than to look up in all CpGs of the reference.
@@ -1019,6 +1026,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
         evidence: MolecularEvidence,
         group_ordinal: u64,
     ) -> Result<(), String> {
+        if let Some(qc) = &mut self.non_conversion
+            && qc.exclude(&evidence.totals)?
+        {
+            return Ok(());
+        }
         if let Some(pat) = &mut self.pat
             && let Some(contig) = evidence.pat_contig
         {
@@ -1172,6 +1184,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                     .expect("requested comparison journal"),
             )?;
         }
+        metrics.details.non_conversion = self.non_conversion.map(NonConversion::finish);
         metrics.details.context_calls = context_calls;
         metrics.details.site_depth_histogram = site_depth_histogram;
         metrics.details.cpg_coverage = cpg_coverage;
@@ -1493,6 +1506,7 @@ mod tests {
             consumer.finish().map(|metrics| metrics.details)
         };
         let details = run(BismarkCoverageConfig::calibration(None)).unwrap();
+        assert!(details.non_conversion.is_none());
         assert_eq!(details.context_calls.cg.methylated, 1);
         assert_eq!(details.cpg_coverage.reference_cpgs, 0);
         assert!(run(BismarkCoverageConfig::cpg(None)).is_err());

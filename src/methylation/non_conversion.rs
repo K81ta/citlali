@@ -43,6 +43,31 @@ impl NonConversionRate {
     }
 }
 
+impl std::fmt::Display for NonConversionRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // CLI rates always terminate. Library callers can also supply e.g. 1/3.
+        let denominator = u128::from(self.denominator);
+        let scaled = u128::from(self.numerator) * 100;
+        let mut value = (scaled / denominator).to_string();
+        let mut remainder = scaled % denominator;
+        if remainder != 0 {
+            value.push('.');
+            for _ in 0..64 {
+                remainder *= 10;
+                value.push(char::from(b'0' + (remainder / denominator) as u8));
+                remainder %= denominator;
+                if remainder == 0 {
+                    break;
+                }
+            }
+            if remainder != 0 {
+                return write!(f, "{}/{}", self.numerator, self.denominator);
+            }
+        }
+        write!(f, "{value}%")
+    }
+}
+
 impl FromStr for NonConversionRate {
     type Err = &'static str;
 
@@ -76,7 +101,7 @@ impl FromStr for NonConversionRate {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct NonConversionFilter {
     pub context: NonConversionContext,
     pub min_rate: NonConversionRate,

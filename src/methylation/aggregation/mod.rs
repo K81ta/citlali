@@ -19,6 +19,8 @@ mod molecule;
 mod pat;
 
 pub use mbias::MbiasData;
+#[cfg(test)]
+pub(crate) use molecule::NonConversion;
 pub(crate) use molecule::{observation_can_call, ContigCalls, EvidenceBuilder, MolecularEvidence};
 pub use molecule::{
     ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
@@ -64,6 +66,7 @@ impl<'a> ContigCursor<'a> {
 pub struct BismarkCoverageConfig {
     pub(crate) coverage_path: Option<PathBuf>,
     pub(crate) cpg_only: bool,
+    pub(crate) non_conversion_filter: Option<super::non_conversion::NonConversionFilter>,
     pub(crate) calibration_calls: Option<PathBuf>,
     pub(crate) pat_root: Option<PathBuf>,
     pub(crate) cx_report_path: Option<PathBuf>,
@@ -95,6 +98,7 @@ impl BismarkCoverageConfig {
         Self {
             coverage_path: None,
             cpg_only: false,
+            non_conversion_filter: None,
             calibration_calls: None,
             pat_root: None,
             cx_report_path: None,

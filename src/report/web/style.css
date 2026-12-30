@@ -133,8 +133,12 @@ main, .pair > *, .quad > *, .plot, .controls > * { min-width: 0; }
 #files table:not(.num) th { min-width: 7em; }
 #files code { overflow-wrap: anywhere; }
 #effect .plots { margin-top: 16px; }
-#depth .controls { margin: 2px 0; justify-content: space-between; column-gap: 12px; }
-#depth .note { font-size: 13px; align-self: center; }
+#coverage > h3 { margin-top: 24px; }
+#coverage .scroll + .note { text-wrap: balance; }
+#coverage .note + .note { margin-top: 10px; }
+#coverage .num tbody th { overflow-wrap: anywhere; }
+:is(#depth, #retention) .controls { margin: 2px 0; justify-content: space-between; column-gap: 12px; }
+:is(#depth, #retention) .note { font-size: 13px; align-self: center; }
 .command { margin-top: 32px; }
 pre code { font-size: inherit; }
 

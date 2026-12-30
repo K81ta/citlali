@@ -32,11 +32,11 @@ try {
   chart.dispose();
 }
 
-const source = ["common", "charts", "report", "strands"]
+const source = ["common", "charts", "report", "strands", "methylation"]
   .map((name) => readFileSync(join(__dirname, name + ".js"), "utf8"))
   .join("\n");
-const { rawCycles, gcCurve, profiles, histogramStats, sum } = runInNewContext(
-  source + "\n({rawCycles, gcCurve, profiles, histogramStats, sum})",
+const { rawCycles, gcCurve, profiles, histogramStats, retentionOption, sum } = runInNewContext(
+  source + "\n({rawCycles, gcCurve, profiles, histogramStats, retentionOption, sum})",
   {
     ResizeObserver: class {},
     document: { getElementById: () => ({ textContent: "{}" }) },
@@ -100,3 +100,16 @@ const one = { raw_bases: 1, phred_sum: 42 };
 const isolated = rawCycles([one, one, gap, one, gap], true).series[0];
 assert.equal(isolated.symbolSize(null, { dataIndex: 1 }), 0);
 assert.equal(isolated.symbolSize(null, { dataIndex: 3 }), 4);
+
+const retention = Array(20).fill(0);
+retention[10] = 1;
+retention[19] = 3;
+const fixed = retentionOption(retention);
+assert.equal(fixed.series[0].markLine.data[0].xAxis, 50);
+assert.equal(fixed.series[0].markArea, undefined);
+assert.match(fixed.tooltip.formatter([{ dataIndex: 10 }]), /50% to <55%.*\n.*1\n.*25.00%/);
+assert.match(fixed.tooltip.formatter([{ dataIndex: 19 }]), /95% to 100%/);
+const filtered = retentionOption(retention, { numerator: 7, denominator: 10 }).series[0];
+assert.equal(filtered.markArea.data[0][0].xAxis, 70);
+assert.equal(filtered.markLine.data[1].xAxis, 70);
+assert.equal(retentionOption(retention, { numerator: 1, denominator: 2 }).series[0].markLine.data.length, 1);

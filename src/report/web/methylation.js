@@ -139,5 +139,69 @@ function mbiasPlot(mapping, execution) {
 }
 function renderAssay(mapping, execution) {
   if (execution.methylation_details) coveragePlot(execution.methylation_details);
+  if (execution.methylation_details?.non_conversion) retentionPlot(execution.methylation_details.non_conversion);
   if (execution.mbias) mbiasPlot(mapping, execution);
+}
+
+function retentionOption(histogram, rate) {
+  const total = sum(histogram);
+  const series = bars("Molecules", histogram.map((n, i) => [5 * i + 2.5, n]));
+  series.markLine = marker(50, "50%");
+  if (rate) {
+    const cutoff = ratio(rate.numerator, rate.denominator);
+    series.markArea = {
+      silent: true,
+      itemStyle: { color: color("exclude") },
+      data: [[{ xAxis: cutoff }, { xAxis: 100 }]],
+    };
+    if (cutoff !== 50) {
+      const { label, lineStyle } = marker(cutoff, +cutoff.toPrecision(5) + "%", true);
+      if (cutoff > 80 || (cutoff >= 25 && cutoff < 50)) {
+        label.align = "right";
+        label.padding = [0, 6, 0, 0];
+      } else if (cutoff > 50) {
+        series.markLine.label.align = "right";
+        series.markLine.label.padding = [0, 6, 0, 0];
+      }
+      series.markLine.data.push({ xAxis: cutoff, label, lineStyle });
+    }
+  }
+  const option = plot({
+    x: "Retention",
+    max: 100,
+    zoom: false,
+    y: axis("Molecules", undefined, true),
+    series: [series],
+    tip: (i) =>
+      "Retention  " + 5 * i + "% to " + (i === 19 ? "100%" : "<" + 5 * (i + 1) + "%") +
+      "\nMolecules  " + count(histogram[i]) +
+      "\nShare of N ≥ 5  " + percent(histogram[i], total),
+  });
+  option.xAxis.interval = 20;
+  option.xAxis.axisLabel = labelsFor((v) => v + "%");
+  option.grid.right = 22;
+  return option;
+}
+
+function retentionPlot(qc) {
+  const box = byId("retention");
+  const filter = qc.applied_filter;
+  const initial = filter?.context === "cpy" ? 1 : 0;
+  const show = workspace(box, "non-cpg-retention", false);
+  const note = el(box, "p", "note");
+  const labels = ["CH", "CpY"];
+  const draw = (i) => show(() => {
+    const context = labels[i].toLowerCase();
+    const { retention_histogram: hist, insufficient_callable_sites: low } = qc.pre_filter[context];
+    const rate = filter?.context === context ? filter.min_rate : null;
+    const total = sum(hist);
+    note.textContent = "N ≥ 5 sites: " + count(total) + " plotted · <5 sites: " + count(low) +
+      (rate ? " · Shading shows the rate threshold only." : "");
+    return total ? [{
+      caption: ["Non-CpG retention per molecule · " + labels[i] + " · N ≥ 5 sites"],
+      option: retentionOption(hist, rate),
+    }] : [];
+  });
+  tabs(byId("retention-tabs"), "Context", labels, draw, initial, true);
+  draw(initial);
 }
